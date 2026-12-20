@@ -23,6 +23,12 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Print the version of the Hub launch protocol supported by this engine.
+    #[arg(long, hide = true, exclusive = true)]
+    hub_protocol: bool,
+    /// Locate the .NET runtime for this specific installation without starting it.
+    #[arg(long, hide = true, exclusive = true)]
+    hub_dotnet: bool,
     /// A Unity installation (or its `Editor/Data`) to take the release's files from instead of
     /// the Hub's installation or the downloaded Editor archive. Same as `UNBOUND_UNITY`.
     #[arg(long, global = true, value_name = "DIR")]
@@ -1034,6 +1040,21 @@ fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
     let cli = Cli::parse_from(normalize_cli_args(std::env::args_os()));
+    if cli.hub_protocol {
+        println!("{}", unbound_project::launcher::HUB_PROTOCOL);
+        return Ok(());
+    }
+    if cli.hub_dotnet {
+        println!("{}", unbound_host::dotnet_root()?.display());
+        return Ok(());
+    }
+    // SAFETY: process setup is single-threaded. Consume the Hub's private launch
+    // handles before starting the runtime or any child tools.
+    let _engine_lease = if matches!(cli.command, Some(Command::Edit { hub: false, .. })) {
+        unsafe { hub::attach()? }
+    } else {
+        None
+    };
     // Before any thread starts: the project is opened again in-process (by the runtime), and
     // reads these.
     unbound_runtime::stage_profile::set_log_sink(|line| tracing::info!("{line}"));
@@ -1974,6 +1995,21 @@ mod cli_tests {
     fn bare_unbound_parses_to_default_hub_mode() {
         let cli = Cli::try_parse_from(["unbound"]).unwrap();
         assert!(cli.command.is_none());
+    }
+
+    #[test]
+    fn hub_probes_cannot_accidentally_start_an_editor() {
+        assert!(
+            Cli::try_parse_from(["unbound", "--hub-protocol"])
+                .unwrap()
+                .hub_protocol
+        );
+        assert!(
+            Cli::try_parse_from(["unbound", "--hub-dotnet"])
+                .unwrap()
+                .hub_dotnet
+        );
+        assert!(Cli::try_parse_from(["unbound", "--hub-dotnet", "--hub-protocol"]).is_err());
     }
 
     #[test]

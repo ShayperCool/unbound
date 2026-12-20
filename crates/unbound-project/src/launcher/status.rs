@@ -52,6 +52,11 @@ pub fn attach_status(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether this Editor started under Hub supervision.
+pub fn launched_from_hub() -> bool {
+    STARTUP.get().is_some()
+}
+
 /// For the Hub only. A lost connection must not interrupt normal Editor startup.
 pub fn report_status(message: &str) {
     if let Some(log) = STARTUP.get()

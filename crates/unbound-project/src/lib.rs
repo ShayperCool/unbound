@@ -742,6 +742,7 @@ impl Project {
                 profile.data.family
             );
         }
+        launcher::report_status("Check Unity reference files");
         let install = UnityInstall::find(version, profile.release())?;
         let data = unbound_dir(&root);
         if let Some(refused) = refused_project_data(&root, &data) {
@@ -760,6 +761,7 @@ impl Project {
             Some(policy) => policy.clone(),
             None => packages::PackagePolicy::resolve_for_project(&data)?,
         };
+        launcher::report_status("Resolve packages");
         let resolution = packages::resolve_with_policy(
             &packages_root,
             &install,

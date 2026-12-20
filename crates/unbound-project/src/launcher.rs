@@ -4,7 +4,7 @@
 mod desktop;
 mod status;
 pub use desktop::{pick_folder_native, show_startup_error};
-pub use status::{HUB_PROTOCOL, attach_status, report_ready, report_status};
+pub use status::{HUB_PROTOCOL, attach_status, launched_from_hub, report_ready, report_status};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -432,6 +432,10 @@ pub fn scaffold_project(
         unity_version.trim()
     };
 
+    anyhow::ensure!(
+        !version.chars().any(char::is_control),
+        "Invalid Unity version"
+    );
     version
         .parse::<UnityVersion>()
         .context("Invalid Unity version")?;
@@ -1637,6 +1641,7 @@ mod tests {
             assert!(create(name, "").is_err(), "{name}");
         }
         assert!(create("Demo", "invalid version").is_err());
+        assert!(create("Demo", "6000.0.71f1\nextra").is_err());
         assert!(!root.exists());
         let dir = root.join("Demo");
         std::fs::create_dir_all(&dir).unwrap();

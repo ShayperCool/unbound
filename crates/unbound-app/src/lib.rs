@@ -783,6 +783,7 @@ fn run_internal(
         presenter: None,
         overlay,
         overlay_screenshot_saved: false,
+        notify_hub_on_present: unbound_project::launcher::launched_from_hub(),
         secondary_screenshot_dir: std::env::var_os("UNBOUND_EDIT_SECONDARY_SCREENSHOT_DIR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from),
@@ -909,6 +910,7 @@ struct App {
     presenter: Option<render::Presenter>,
     overlay: Option<Box<dyn overlay::EditorOverlay>>,
     overlay_screenshot_saved: bool,
+    notify_hub_on_present: bool,
     secondary_screenshot_dir: Option<PathBuf>,
     secondary_windows: HashMap<WindowId, SecondaryWindowHost>,
     secondary_id_to_winit: HashMap<overlay::SecondaryWindowId, WindowId>,
@@ -1904,6 +1906,10 @@ impl App {
                     self.settings.last_main_thread_ms,
                     cursor_locked,
                 );
+                if self.notify_hub_on_present && presented && self.error.is_none() {
+                    self.notify_hub_on_present = false;
+                    unbound_project::launcher::report_ready();
+                }
                 presented_with_hardware_vsync = presented && presenter.is_hardware_vsync_active();
                 if let Some(start) = pres_start {
                     unbound_runtime::stage_profile::emit_first_frame_present(

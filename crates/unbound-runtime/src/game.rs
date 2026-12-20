@@ -629,10 +629,12 @@ impl Game {
         let mut project = project.clone();
         apply_define_overrides(&mut project.settings);
         let scan_start = crate::stage_profile::is_enabled().then(Instant::now);
+        unbound_project::launcher::report_status("Scan project assets and plug-ins");
         let asset_watcher = state::start_asset_watcher(&project);
         let (mut plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
         let scan_dur_ms = scan_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
         let runtime_start = crate::stage_profile::is_enabled().then(Instant::now);
+        unbound_project::launcher::report_status("Start .NET runtime");
         let runtime = ManagedRuntime::start()?;
         let runtime_start_ms = runtime_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
         let db_start = crate::stage_profile::is_enabled().then(Instant::now);
@@ -692,6 +694,7 @@ impl Game {
         let api = Box::new(native_api::api());
         let config = serde_json::to_vec(&config)?;
         let began = Instant::now();
+        unbound_project::launcher::report_status("Open scene");
         let status = unsafe { start(&*api, config.as_ptr(), config.len() as i32) };
         if status != 0 {
             bail!("the game failed to start (see the log above)");

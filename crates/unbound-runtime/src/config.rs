@@ -563,6 +563,7 @@ pub fn prepare_with_scan(
     let mut request =
         project.compile_request(&graph, options.mode, editor, options.code_optimization);
     request.path_map = crate::view::compile_path_map(project);
+    unbound_project::launcher::report_status("Compile C# scripts");
     let compiled: CompileResponse = runtime.call("compile", &request)?;
     if compiled.failed > 0 {
         let mut message = String::new();
@@ -584,6 +585,7 @@ pub fn prepare_with_scan(
         compiled.cached,
         compiled.milliseconds
     );
+    unbound_project::launcher::report_status("Prepare script assemblies");
     let facades = ensure_facades(project, runtime)?;
 
     let assemblies = assembly_configs(

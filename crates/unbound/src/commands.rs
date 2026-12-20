@@ -121,6 +121,7 @@ fn open_in_editor_with_options(
         tracing::warn!("ProjectSettings/ProjectVersion.txt is not completed: {e:#}");
     }
     write_package_lock(&project);
+    unbound_project::launcher::report_status("Import project assets");
     let meta_start = Instant::now();
     let context = unbound_assets::new_meta::MetaContext::for_install(
         &unbound_project::install::playback_engines(&project.install.data),
@@ -2537,6 +2538,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         unbound_mcp::McpToolsMode::resolve(edit.mcp_tools.as_deref(), mcp_tools_env.as_deref())
             .map_err(|msg| anyhow::anyhow!("{msg}"))?;
 
+    unbound_project::launcher::report_status("Read project settings");
     let project = open_in_editor(args)?;
     let target = args.resolved_target();
     crate::editor_launch::install(&project.install.editor_executable());
@@ -2628,6 +2630,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         virtual_players: Vec::new(),
     };
 
+    unbound_project::launcher::report_status("Initialize graphics device");
     let gpu_started = choose_graphics_device(&project, edit.forced_device, true, edit.force_gfx_mt);
     configure_editor_mobile_texture_bypass();
     if let Err(e) = &gpu_started {
@@ -2738,8 +2741,10 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         return session.run_headless_loop(frames, screenshot, headless_overlay);
     }
 
-    // Record opened project in Unbound Hub's recent projects store.
-    unbound_project::launcher::record_recent_project(&project.root);
+    // A supervising Hub owns the live library and saves it after the first Editor frame.
+    if !unbound_project::launcher::launched_from_hub() {
+        unbound_project::launcher::record_recent_project(&project.root);
+    }
 
     if ime_supported {
         unbound_app::initialize_ime();
@@ -2800,6 +2805,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         Some(gui_bridge),
     )
     .with_prewarm_progress(bg_prewarm.as_ref().map(|bg| bg.progress.clone()));
+    unbound_project::launcher::report_status("Create editor window");
     unbound_app::run_with_overlay(
         Box::new(session),
         backend,
@@ -2828,7 +2834,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     )?;
     drop(bg_prewarm);
     if reopen_hub_flag.load(std::sync::atomic::Ordering::SeqCst) {
-        return crate::hub::launch(edit.theme, None, None);
+        return crate::hub::reopen(edit.theme);
     }
     Ok(())
 }
