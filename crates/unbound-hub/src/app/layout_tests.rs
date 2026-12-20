@@ -57,6 +57,15 @@ impl Screen {
         })
     }
 
+    fn assert_no_compatibility_field(&self) {
+        for shape in &self.0 {
+            if let egui::Shape::Text(t) = &shape.shape {
+                assert_ne!(t.galley.text(), "Unity version");
+                assert_ne!(t.galley.text(), unbound_compat::DEFAULT_RELEASE);
+            }
+        }
+    }
+
     fn control(&self, label: &str) -> Rect {
         let text = self
             .0
@@ -110,11 +119,7 @@ fn folder_picker_and_engine_share_edges_and_control_height() {
             .boxes()
             .find(|r| r.left() > path.right() && (r.center().y - path.center().y).abs() < 2.)
             .expect("folder picker");
-        let engine = if create {
-            screen.row(&[unbound_compat::DEFAULT_RELEASE, "Unbound 1.2.3"])
-        } else {
-            screen.control("Unbound 1.2.3")
-        };
+        let engine = screen.control("Unbound 1.2.3");
         assert!(
             (picker.right() - engine.right()).abs() <= 0.5,
             "picker {picker:?} and engine {engine:?}"
@@ -221,7 +226,8 @@ fn creation_fields_stay_visible_above_the_footer_at_minimum_height() {
     hub.form(true);
     for size in [vec2(700., 480.), vec2(880., 610.), vec2(1160., 760.)] {
         let screen = Screen::draw(&ctx, size, &mut hub);
-        let fields = screen.row(&[unbound_compat::DEFAULT_RELEASE, "Unbound 1.2.3"]);
+        screen.assert_no_compatibility_field();
+        let fields = screen.control("Unbound 1.2.3");
         let actions = screen.row(&["Cancel", "Create project"]);
         assert!(fields.bottom() + 10. <= actions.top());
         assert_eq!(actions.right(), fields.right());
@@ -251,11 +257,8 @@ fn compact_form_shows_validation_message_without_clipping() {
     let Some(Dialog::Form(form)) = &mut hub.dialog else {
         panic!()
     };
-    form.unity = "wrong-version".into();
-    let msg = format!(
-        "Enter a Unity version such as {}.",
-        unbound_compat::DEFAULT_RELEASE
-    );
+    form.folder = "TestFolder".into();
+    let msg = "Target directory already exists.".to_string();
     form.error = Some(msg.clone());
     let screen = Screen::draw(&ctx, vec2(700., 480.), &mut hub);
     let (bounds, clip) = screen
@@ -272,7 +275,7 @@ fn compact_form_shows_validation_message_without_clipping() {
     assert!(bounds.bottom() < screen.control("Create project").top());
 
     // The error disappearing while typing must not transfer focus to a different field.
-    let pos = screen.control("wrong-version").right_center() - vec2(20., 0.);
+    let pos = screen.control("TestFolder").right_center() - vec2(20., 0.);
     let size = vec2(700., 480.);
     for pressed in [true, false] {
         Screen::frame(
@@ -296,6 +299,36 @@ fn compact_form_shows_validation_message_without_clipping() {
     let Some(Dialog::Form(form)) = &hub.dialog else {
         panic!()
     };
-    assert_eq!(form.unity, "wrong-versionabc");
+    assert_eq!(form.folder, "TestFolderabc");
     assert!(form.error.is_none());
+}
+
+#[test]
+fn library_shows_the_engine_and_both_project_details_at_minimum_size() {
+    let (mut hub, ctx) = fixture();
+    let path = PathBuf::from("project");
+    hub.selected = Some(path.clone());
+    hub.store.projects.push(ProjectEntry {
+        path: path.clone(),
+        name: "Test project".into(),
+        unity_version: unbound_compat::DEFAULT_RELEASE.into(),
+        render_pipeline: "Built-in".into(),
+        last_opened_unix: 0,
+        pinned: false,
+    });
+    hub.prefs.project(&path).set_engine("1.2.3".into());
+    for size in [vec2(700., 480.), vec2(880., 480.), vec2(1160., 760.)] {
+        let screen = Screen::draw(&ctx, size, &mut hub);
+        screen.assert_no_compatibility_field();
+        screen.control("Unbound 1.2.3");
+        for label in [
+            "Render pipeline",
+            "Built-in",
+            "Last opened",
+            "Not opened yet",
+        ] {
+            assert!(screen.0.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t)
+                if t.galley.text() == label && s.clip_rect.contains_rect(t.visual_bounding_rect()))), "{label} clipped at {size:?}");
+        }
+    }
 }

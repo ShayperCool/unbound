@@ -112,7 +112,6 @@ impl Hub {
             folder: String::new(),
             version: self.default_version(),
             template: ProjectTemplate::default(),
-            unity: unbound_compat::DEFAULT_RELEASE.into(),
             error: None,
             focus: true,
         }));
@@ -122,13 +121,12 @@ impl Hub {
         let mut path = launcher::sanitize_user_path(&f.folder);
         anyhow::ensure!(!path.as_os_str().is_empty(), "Choose a folder first.");
         if f.create {
-            let _: unbound_compat::UnityVersion = f.unity.trim().parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "Enter a Unity version such as {}.",
-                    unbound_compat::DEFAULT_RELEASE
-                )
-            })?;
-            path = launcher::scaffold_project(&path, &f.name, f.unity.trim(), f.template)?;
+            path = launcher::scaffold_project(
+                &path,
+                &f.name,
+                unbound_compat::DEFAULT_RELEASE,
+                f.template,
+            )?;
         }
         let path = launcher::canonical_clean(&path);
         let mut next = self.store.clone();
@@ -245,50 +243,26 @@ impl Hub {
                         .version
                         .or_else(|| self.default_version());
                 }
-                let mut engine = |ui: &mut Ui| {
-                    if self.engines.iter().any(|e| e.protocol == 1) {
-                        let label = f
-                            .version
-                            .as_ref()
-                            .map(|v| format!("Unbound {v}"))
-                            .unwrap_or_else(|| "Select version".into());
-                        select(ui, t, "Engine", &label, |ui| {
-                            for engine in self.engines.iter().filter(|e| e.protocol == 1) {
-                                if choice(
-                                    ui,
-                                    f.version.as_ref() == Some(&engine.version),
-                                    &format!("Unbound {}", engine.version),
-                                ) {
-                                    f.version = Some(engine.version.clone());
-                                    f.chosen = true;
-                                }
+                if self.engines.iter().any(|e| e.protocol == 1) {
+                    let label = f
+                        .version
+                        .as_ref()
+                        .map(|v| format!("Unbound {v}"))
+                        .unwrap_or_else(|| "Select version".into());
+                    select(ui, t, "Engine", &label, |ui| {
+                        for engine in self.engines.iter().filter(|e| e.protocol == 1) {
+                            if choice(
+                                ui,
+                                f.version.as_ref() == Some(&engine.version),
+                                &format!("Unbound {}", engine.version),
+                            ) {
+                                f.version = Some(engine.version.clone());
+                                f.chosen = true;
                             }
-                        });
-                    } else {
-                        if f.create {
-                            ui.label(title("Engine", 15.));
                         }
-                        ui.label(RichText::new("Choose an engine later in Projects.").color(t.dim));
-                    }
-                };
-                if f.create {
-                    ui.columns(2, |cols| {
-                        let ui = &mut cols[0];
-                        ui.label(title("Unity version", 15.));
-                        if t.field(
-                            ui,
-                            &mut f.unity,
-                            unbound_compat::DEFAULT_RELEASE,
-                            ui.available_width(),
-                        )
-                        .changed()
-                        {
-                            f.error = None;
-                        }
-                        engine(&mut cols[1]);
                     });
                 } else {
-                    engine(ui);
+                    ui.label(RichText::new("Choose an engine later in Projects.").color(t.dim));
                 }
                 if let Some(error) = &f.error {
                     ui.horizontal_top(|ui| {

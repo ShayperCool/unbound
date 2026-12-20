@@ -429,10 +429,19 @@ impl Hub {
                 .show(ui, |ui| {
                     let compact = body.height() < 600.;
                     let dy = if compact { 48. } else { 58. };
-                    let (_, bounds) = ui.allocate_space(vec2(
-                        ui.available_width(),
-                        if compact { 432. } else { 525. },
-                    ));
+                    // On short windows both cards fit by omitting the second heading.
+                    let tight = viewport.height() < 382.;
+                    let launch_top = if compact { 120. } else { 155. };
+                    let gap = if tight {
+                        GAP
+                    } else if compact {
+                        51.
+                    } else {
+                        62.
+                    };
+                    let details_top = launch_top + dy * 2. + gap;
+                    let (_, bounds) =
+                        ui.allocate_space(vec2(ui.available_width(), details_top + dy * 2. + GAP));
                     let x = bounds.left();
                     let top = bounds.top();
                     let right = bounds.right();
@@ -506,20 +515,28 @@ impl Hub {
                     {
                         ui.ctx().copy_text(path.display().to_string());
                     }
-                    let mut by = top + if compact { 104. } else { 133. };
-                    for (head, rows) in [("Launch settings", 2), ("Project details", 3)] {
-                        text(ui, pos2(x, by), bounds.width(), head, bold(17.), t.text);
-                        let card = Rect::from_min_size(
-                            pos2(x, by + 22.),
-                            vec2(bounds.width(), dy * rows as f32),
-                        );
+                    for (heading, y, first) in [
+                        (Some("Launch settings"), launch_top, 0),
+                        ((!tight).then_some("Project details"), details_top, 2),
+                    ] {
+                        if let Some(heading) = heading {
+                            text(
+                                ui,
+                                pos2(x, top + y - 22.),
+                                bounds.width(),
+                                heading,
+                                bold(17.),
+                                t.text,
+                            );
+                        }
+                        let card =
+                            Rect::from_min_size(pos2(x, top + y), vec2(bounds.width(), dy * 2.));
                         t.card(ui, card);
-                        for i in 0..rows {
-                            let index = if rows == 2 { i } else { 2 + i };
+                        for i in 0..2 {
+                            let index = first + i;
                             let (icon, key) = [
                                 (Icon::Box, "Engine"),
                                 (Icon::Package, "Packages"),
-                                (Icon::Layers2, "Unity version"),
                                 (Icon::Scan, "Render pipeline"),
                                 (Icon::Clock3, "Last opened"),
                             ][index];
@@ -585,8 +602,7 @@ impl Hub {
                                 });
                             } else {
                                 let value = match index {
-                                    2 => p.unity_version.clone(),
-                                    3 => p.render_pipeline.clone(),
+                                    2 => p.render_pipeline.clone(),
                                     _ => relative(p.last_opened_unix),
                                 };
                                 let font = bold(15.);
@@ -606,7 +622,6 @@ impl Hub {
                                 );
                             }
                         }
-                        by = card.bottom() + if compact { 29. } else { 40. };
                     }
                 });
         });

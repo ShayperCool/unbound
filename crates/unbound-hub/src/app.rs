@@ -90,7 +90,6 @@ struct Form {
     folder: String,
     version: Option<String>,
     template: ProjectTemplate,
-    unity: String,
     error: Option<String>,
     focus: bool,
 }

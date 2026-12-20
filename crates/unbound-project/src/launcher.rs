@@ -100,9 +100,7 @@ impl ProjectTemplate {
             Self::TwoDUrp => {
                 "2D Universal Render Pipeline project with 2D Sprite and URP packages."
             }
-            Self::Empty => {
-                "Minimal Unity 6000.0 project with an empty SampleScene and default settings."
-            }
+            Self::Empty => "An empty scene with default project settings.",
         }
     }
 }
