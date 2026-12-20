@@ -105,6 +105,7 @@ const GFX_OP_KEYWORD: u8 = 8;
 const GFX_OP_DRAW: u8 = 9;
 const GFX_OP_INSTANCED_BATCH: u8 = 45;
 const GFX_OP_DRAW_INDEX_RANGE: u8 = 46;
+const GFX_OP_DRAW_INDEX_RANGES: u8 = 52;
 /// `op::DRAW` flag bit matching `unbound_render::commands::DRAW_FLAG_REUSE_PROPERTIES`.
 const GFX_DRAW_FLAG_REUSE_PROPERTIES: u8 = 32;
 const GFX_PROP_VECTOR_KIND: u8 = 1;
@@ -3568,6 +3569,8 @@ pub struct DrawTable {
     used_mat_slot_gen: u32,
     /// Scratch buffer for lightmap STs when emitting lightmapped auto-instanced batches.
     instanced_lm_st_scratch: Vec<[f32; 4]>,
+    /// Scratch buffer for coalescing contiguous & non-contiguous static-batched index ranges.
+    sb_ranges_scratch: Vec<(u32, u32)>,
 }
 
 // SAFETY: `DrawTable` lives inside `RenderWorld` behind its global `Mutex` and is only accessed
@@ -4224,27 +4227,35 @@ fn emit_sorted_segments(
         }
 
         // -----------------------------------------------------------------
-        // Path 1: Coalesce consecutive contiguous static-batched draws.
+        // Path 1: Coalesce consecutive static-batched draws (contiguous ranges merge into one
+        // `DrawIndexRange`; non-contiguous gaps coalesce into one `DrawIndexRanges` multi-draw).
         // -----------------------------------------------------------------
         let can_static_head = allow_static_coalesce
             && head.sb_index_count > 0
             && i + 1 < key_count
             && (!head_lightmapped || head_baked_static_st);
         if can_static_head {
-            let mut batch_count = head.sb_index_count;
-            let batch_start = head.sb_index_start;
+            let head_has_model = (head.flags & ENTRY_FLAG_HAS_MODEL) != 0;
+            rw.draw_tables[table_id].sb_ranges_scratch.clear();
+            rw.draw_tables[table_id]
+                .sb_ranges_scratch
+                .push((head.sb_index_start, head.sb_index_count));
             for j in (i + 1)..key_count {
                 let nk = rw.draw_tables[table_id].sort_keys[j];
                 if nk.index < 0 {
                     break;
                 }
+                let next_mirrored = ((nk.state_mat >> 32) & 1) != 0;
                 let next = rw.draw_tables[table_id].entries[nk.index as usize];
+                let next_has_model = (next.flags & ENTRY_FLAG_HAS_MODEL) != 0;
                 if next.material_handle != head_mat
                     || next.mesh_handle != head_mesh
                     || next.sb_index_count == 0
-                    || next.sb_index_start != batch_start + batch_count
                     || next.rendering_layer_mask != head_rlm
                     || next.static_batch_root_id != head.static_batch_root_id
+                    || next_has_model != head_has_model
+                    || next_mirrored != head_mirrored
+                    || (head_has_model && next.model != head.model)
                     || (is_explicit_pass && next.explicit_pass != head.explicit_pass)
                 {
                     break;
@@ -4279,7 +4290,13 @@ fn emit_sorted_segments(
                         break;
                     }
                 }
-                batch_count += next.sb_index_count;
+                let ranges = &mut rw.draw_tables[table_id].sb_ranges_scratch;
+                let last = ranges.last_mut().unwrap();
+                if next.sb_index_start == last.0.saturating_add(last.1) {
+                    last.1 = last.1.saturating_add(next.sb_index_count);
+                } else {
+                    ranges.push((next.sb_index_start, next.sb_index_count));
+                }
                 total_tris += next.triangles;
                 total_verts += next.vertices;
                 batch_len += 1;
@@ -4293,7 +4310,7 @@ fn emit_sorted_segments(
                     &mut current_kw_bits,
                     target_kw_bits,
                 );
-                encode_draw_index_range(&mut dt.stream_bytes, batch_start, batch_count, 0);
+                encode_draw_index_ranges(&mut dt.stream_bytes, &dt.sb_ranges_scratch);
                 let model = if (head.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
                     &head.model
                 } else {
@@ -5343,6 +5360,21 @@ fn encode_draw_index_range(
 }
 
 #[inline]
+fn encode_draw_index_ranges(buf: &mut Vec<u8>, ranges: &[(u32, u32)]) {
+    if ranges.len() == 1 {
+        encode_draw_index_range(buf, ranges[0].0, ranges[0].1, 0);
+        return;
+    }
+    buf.reserve(5 + ranges.len() * 8);
+    buf.push(GFX_OP_DRAW_INDEX_RANGES);
+    buf.extend_from_slice(&(ranges.len() as u32).to_le_bytes());
+    for &(first, count) in ranges {
+        buf.extend_from_slice(&first.to_le_bytes());
+        buf.extend_from_slice(&count.to_le_bytes());
+    }
+}
+
+#[inline]
 fn encode_instanced_batch_models(
     buf: &mut Vec<u8>,
     entries: &[NativeDrawEntry],
@@ -5872,7 +5904,9 @@ mod tests {
         let e0 = make_entry(100, 0, 200, 1, 77, 0, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 1);
         let e1 = make_entry(100, 1, 200, 1, 77, 36, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 1);
         let e2 = make_entry(100, 2, 200, 1, 77, 100, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 1);
-        for (slot, mut entry) in [e0, e1, e2].into_iter().enumerate() {
+        // Control: different rendering_layer_mask MUST NOT coalesce into the multi-draw batch.
+        let e3 = make_entry(100, 3, 200, 1, 77, 136, 36, ENTRY_FLAG_IS_STATIC_BATCHED, 4);
+        for (slot, mut entry) in [e0, e1, e2, e3].into_iter().enumerate() {
             entry.renderer_slot = slot as u32;
             rw.draw_table_mut(0).set_slot(
                 slot as u32,
@@ -5914,15 +5948,80 @@ mod tests {
         assert_eq!(res.segment_count, 1);
         let dt = rw.draw_table_mut(0);
         let seg = dt.segments[0];
+        // e0+e1 merge contiguously to [0..72], then coalesce with non-contiguous e2 [100..136]
+        // into one DrawIndexRanges multi-draw; e3 has a distinct rendering_layer_mask and stays separate.
         assert_eq!(seg.draw_commands, 2);
         assert_eq!(seg.draws, 2);
         assert_eq!(seg.internal_set_passes, 0);
-        assert_eq!(seg.triangles, 36);
-        assert_eq!(seg.vertices, 72);
-        assert_eq!(res.stream_bytes_len, 13 + 134 + 134);
-        assert_eq!(dt.stream_bytes[0], GFX_OP_DRAW_INDEX_RANGE);
-        let coalesced_count = u32::from_le_bytes(dt.stream_bytes[5..9].try_into().unwrap());
-        assert_eq!(coalesced_count, 72);
+        assert_eq!(seg.triangles, 48);
+        assert_eq!(seg.vertices, 96);
+        assert_eq!(dt.stream_bytes[0], GFX_OP_DRAW_INDEX_RANGES);
+        let range_count = u32::from_le_bytes(dt.stream_bytes[1..5].try_into().unwrap());
+        assert_eq!(range_count, 2);
+        assert_eq!(
+            u32::from_le_bytes(dt.stream_bytes[5..9].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(dt.stream_bytes[9..13].try_into().unwrap()),
+            72
+        );
+        assert_eq!(
+            u32::from_le_bytes(dt.stream_bytes[13..17].try_into().unwrap()),
+            100
+        );
+        assert_eq!(
+            u32::from_le_bytes(dt.stream_bytes[17..21].try_into().unwrap()),
+            36
+        );
+
+        // Control: purely contiguous static-batched entries still emit single-range DrawIndexRange.
+        {
+            let dt_reset = rw.draw_table_mut(0);
+            dt_reset.reset(2);
+            dt_reset.sort_keys.clear();
+        }
+        let mut seq2 = 1i64;
+        for (slot, mut entry) in [e0, e1].into_iter().enumerate() {
+            entry.renderer_slot = slot as u32;
+            rw.draw_table_mut(0).set_slot(
+                slot as u32,
+                2,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                &[entry],
+                None,
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut seq2,
+            );
+        }
+        let params2 = NativeShadowEmitParams {
+            stamp: 2,
+            sequence_start: seq2,
+            ..params
+        };
+        let res2 = sort_and_emit_mixed(&mut rw, 0, &params2, &[], &[]);
+        assert_eq!(res2.emitted_direct, 1);
+        let dt2 = rw.draw_table_mut(0);
+        assert_eq!(dt2.segments[0].draw_commands, 1);
+        assert_eq!(dt2.stream_bytes[0], GFX_OP_DRAW_INDEX_RANGE);
+        assert_eq!(
+            u32::from_le_bytes(dt2.stream_bytes[1..5].try_into().unwrap()),
+            0
+        );
+        assert_eq!(
+            u32::from_le_bytes(dt2.stream_bytes[5..9].try_into().unwrap()),
+            72
+        );
     }
 
     #[test]

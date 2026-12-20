@@ -256,6 +256,7 @@ impl UnityRenderer {
                         self.state.state_override = None;
                         self.state.instanced_batch = None;
                         self.state.draw_index_range = None;
+                        self.state.draw_index_ranges.clear();
                         open = false;
                     }
                     &Command::ResolveTexture {
@@ -629,6 +630,14 @@ impl UnityRenderer {
                         base_vertex,
                     } => {
                         self.state.draw_index_range = Some((first_index, index_count, base_vertex));
+                        self.state.draw_index_ranges.clear();
+                    }
+                    &Command::DrawIndexRanges { ranges } => {
+                        self.state.draw_index_range = None;
+                        self.state.draw_index_ranges.clear();
+                        self.state
+                            .draw_index_ranges
+                            .extend_from_slice(batch.visible(ranges));
                     }
                     &Command::SrpBatching(_) => {
                         // The per-material draw plan cache (`SrpMaterialCache`) validates all
@@ -1081,7 +1090,77 @@ impl UnityRenderer {
                         } else {
                             Vec::new()
                         };
-                        let index_range = self.state.draw_index_range.take();
+                        let mut index_range = self.state.draw_index_range.take();
+                        let mut multi_draw: Option<MultiDrawBatch> = None;
+                        if !self.state.draw_index_ranges.is_empty() {
+                            if let Some(mesh) = self.resources.meshes.get(&draw.mesh) {
+                                let idx_stride = if mesh.index_format == wgpu::IndexFormat::Uint16 {
+                                    2u64
+                                } else {
+                                    4u64
+                                };
+                                let max_indices = (mesh.index.size() / idx_stride) as u32;
+                                let range_start = self.batch.multi_draw_ranges.len() as u32;
+                                let indirect_byte_offset =
+                                    (self.batch.multi_draw_indirect_args.len() * 4) as u64;
+                                let mut first_valid: Option<(u32, u32)> = None;
+                                let mut valid_count = 0u32;
+                                let mut total_indices = 0u64;
+                                for pair in self.state.draw_index_ranges.chunks_exact(2) {
+                                    let clamped_start = pair[0].min(max_indices);
+                                    let clamped_count =
+                                        pair[1].min(max_indices.saturating_sub(clamped_start));
+                                    if clamped_count == 0 {
+                                        continue;
+                                    }
+                                    if first_valid.is_none() {
+                                        first_valid = Some((clamped_start, clamped_count));
+                                    }
+                                    self.batch
+                                        .multi_draw_ranges
+                                        .push((clamped_start, clamped_count));
+                                    self.batch.multi_draw_indirect_args.extend_from_slice(&[
+                                        clamped_count,
+                                        1,
+                                        clamped_start,
+                                        0,
+                                        0,
+                                    ]);
+                                    valid_count += 1;
+                                    total_indices += u64::from(clamped_count);
+                                }
+                                self.state.draw_index_ranges.clear();
+                                if valid_count == 0 {
+                                    if instanced_batch.is_some() {
+                                        self.state.instanced_floats = instanced_floats;
+                                    }
+                                    if dots.is_some() {
+                                        self.state.dots_visible = dots_visible;
+                                    }
+                                    self.state.draw_setup = None;
+                                    continue;
+                                } else if valid_count == 1 {
+                                    // Roll back the scratch entry and use the normal single-range draw.
+                                    self.batch.multi_draw_ranges.truncate(range_start as usize);
+                                    self.batch
+                                        .multi_draw_indirect_args
+                                        .truncate((indirect_byte_offset / 4) as usize);
+                                    let (s, c) = first_valid.unwrap();
+                                    index_range = Some((s, c, 0));
+                                } else {
+                                    let (s, c) = first_valid.unwrap();
+                                    index_range = Some((s, c, 0));
+                                    multi_draw = Some(MultiDrawBatch {
+                                        indirect_byte_offset,
+                                        range_start,
+                                        range_count: valid_count,
+                                        total_indices,
+                                    });
+                                }
+                            } else {
+                                self.state.draw_index_ranges.clear();
+                            }
+                        }
                         // Taken first: a draw's indices and shape never pass to a later draw.
                         let indices = self.state.draw_indices.take();
                         let raw_shape = self.state.draw_shape.take();
@@ -1223,6 +1302,23 @@ impl UnityRenderer {
                                                 next_pass.windows.push(copy);
                                             }
                                             self.draw_from_first_vertex(&mut d);
+                                            if let Some(md) = multi_draw
+                                                && d.indirect.is_none()
+                                                && d.base_vertex == 0
+                                            {
+                                                if d.instances != 1 || d.first_instance != 0 {
+                                                    let inst = d.instances.max(1);
+                                                    let base =
+                                                        (md.indirect_byte_offset / 4) as usize;
+                                                    for r in 0..md.range_count as usize {
+                                                        self.batch.multi_draw_indirect_args
+                                                            [base + r * 5 + 1] = inst;
+                                                        self.batch.multi_draw_indirect_args
+                                                            [base + r * 5 + 4] = d.first_instance;
+                                                    }
+                                                }
+                                                d.multi_draw = Some(md);
+                                            }
                                             draws += 1;
                                             let need_depth = next_pass.target.depth.is_some();
                                             next_pass.msaa_marked = true;
@@ -1239,6 +1335,22 @@ impl UnityRenderer {
                                             pass.windows.push(copy);
                                         }
                                         self.draw_from_first_vertex(&mut d);
+                                        if let Some(md) = multi_draw
+                                            && d.indirect.is_none()
+                                            && d.base_vertex == 0
+                                        {
+                                            if d.instances != 1 || d.first_instance != 0 {
+                                                let inst = d.instances.max(1);
+                                                let base = (md.indirect_byte_offset / 4) as usize;
+                                                for r in 0..md.range_count as usize {
+                                                    self.batch.multi_draw_indirect_args
+                                                        [base + r * 5 + 1] = inst;
+                                                    self.batch.multi_draw_indirect_args
+                                                        [base + r * 5 + 4] = d.first_instance;
+                                                }
+                                            }
+                                            d.multi_draw = Some(md);
+                                        }
                                         draws += 1;
                                         let need_msaa = !pass.msaa_marked;
                                         let need_depth =
@@ -1324,6 +1436,22 @@ impl UnityRenderer {
                                             pass.windows.push(copy);
                                         }
                                         self.draw_from_first_vertex(&mut d);
+                                        if let Some(md) = multi_draw
+                                            && d.indirect.is_none()
+                                            && d.base_vertex == 0
+                                        {
+                                            if d.instances != 1 || d.first_instance != 0 {
+                                                let inst = d.instances.max(1);
+                                                let base = (md.indirect_byte_offset / 4) as usize;
+                                                for r in 0..md.range_count as usize {
+                                                    self.batch.multi_draw_indirect_args
+                                                        [base + r * 5 + 1] = inst;
+                                                    self.batch.multi_draw_indirect_args
+                                                        [base + r * 5 + 4] = d.first_instance;
+                                                }
+                                            }
+                                            d.multi_draw = Some(md);
+                                        }
                                         draws += 1;
                                         let need_depth = pass.target.depth.is_some();
                                         pass.msaa_marked = true;
@@ -1760,6 +1888,22 @@ impl UnityRenderer {
                                         d.first_instance = d
                                             .first_instance
                                             .wrapping_mul(self.state.instance_multiplier);
+                                    }
+                                    if let Some(md) = multi_draw
+                                        && d.indirect.is_none()
+                                        && d.base_vertex == 0
+                                    {
+                                        if d.instances != 1 || d.first_instance != 0 {
+                                            let inst = d.instances.max(1);
+                                            let base = (md.indirect_byte_offset / 4) as usize;
+                                            for r in 0..md.range_count as usize {
+                                                self.batch.multi_draw_indirect_args
+                                                    [base + r * 5 + 1] = inst;
+                                                self.batch.multi_draw_indirect_args
+                                                    [base + r * 5 + 4] = d.first_instance;
+                                            }
+                                        }
+                                        d.multi_draw = Some(md);
                                     }
                                     if let Some(limits) = mesh_batch_limits
                                         && limits[0] > 0.0

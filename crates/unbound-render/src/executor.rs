@@ -273,6 +273,18 @@ impl Target {
     }
 }
 
+/// Coalesced non-contiguous static-batched index ranges attached to one [`PlannedDraw`].
+#[derive(Debug, Clone, Copy)]
+struct MultiDrawBatch {
+    /// Byte offset inside `BatchState::multi_draw_indirect_buf` (`range_count` × 20-byte entries).
+    indirect_byte_offset: u64,
+    /// Fallback `(first_index, index_count)` slice inside `BatchState::multi_draw_ranges`.
+    range_start: u32,
+    range_count: u32,
+    /// Total index count summed across all ranges (for exact `RenderStats::triangles` reporting).
+    total_indices: u64,
+}
+
 struct PlannedDraw {
     bindings: DrawBindings,
     vertex: wgpu::Buffer,
@@ -307,6 +319,8 @@ struct PlannedDraw {
     first_instance: u32,
     /// Counts read on the GPU: the arguments buffer, its offset, whether indexed.
     indirect: Option<(wgpu::Buffer, u64, bool)>,
+    /// Coalesced non-contiguous static-batched index ranges drawn from `multi_draw_indirect_buf`.
+    multi_draw: Option<MultiDrawBatch>,
     /// A BatchRendererGroup draw's instance data window, copied into its uniform block before
     /// the draw (uniform buffer mode, [`super::dots::window`]).
     window: Option<WindowCopy>,
@@ -436,6 +450,8 @@ struct State {
     instanced_floats: Vec<f32>,
     /// Explicit index range `(first_index, index_count, base_vertex)` for the next draw (`DrawIndexRange`).
     draw_index_range: Option<(u32, u32, i32)>,
+    /// Non-contiguous static-batched `(first_index, index_count)` pairs for the next draw (`DrawIndexRanges`).
+    draw_index_ranges: Vec<u32>,
 }
 
 /// A draw's place in a mesh-instancing call replayed as one draw per instance.
@@ -880,6 +896,12 @@ struct DrawBatchAndStagingState {
     white_draw_uniform: Option<u32>,
     /// Deduplicated non-white per-draw color uniform slots for compiled draws in the current batch.
     draw_color_uniforms: rustc_hash::FxHashMap<[u32; 4], u32>,
+    /// Fallback CPU `(first_index, index_count)` ranges for coalesced static-batch multi-draws.
+    multi_draw_ranges: Vec<(u32, u32)>,
+    /// Tightly packed 5-`u32` `DrawIndexedIndirectArgs` entries for coalesced static-batch multi-draws.
+    multi_draw_indirect_args: Vec<u32>,
+    /// Pooled GPU `INDIRECT | COPY_DST` buffer holding `multi_draw_indirect_args` for the current submit.
+    multi_draw_indirect_buf: Option<wgpu::Buffer>,
 }
 
 struct ShaderGlobalState {

@@ -40,12 +40,15 @@ namespace UnityEngine
             CombineInternal(gos, staticBatchRoot, requireReadable: true, trackSceneCombined: false);
         }
 
+        static bool? s_StandaloneStaticBatchingEnabled;
+
         /// <summary>Resets cached scene-static scan state on domain/test reset and destroys
         /// runtime combined meshes created by automatic Play-mode scene batching.</summary>
         internal static void ResetDomainState()
         {
             s_LastSceneRendererCount = -1;
             s_LastSceneEpoch = -1;
+            s_StandaloneStaticBatchingEnabled = null;
             s_SceneCandidates.Clear();
             if (s_SceneCombinedMeshes.Count > 0)
             {
@@ -59,16 +62,67 @@ namespace UnityEngine
             }
         }
 
+        static bool IsStandaloneStaticBatchingEnabled()
+        {
+            if (s_StandaloneStaticBatchingEnabled.HasValue)
+                return s_StandaloneStaticBatchingEnabled.Value;
+            bool enabled = true;
+            if ((Native.IsReady || Native.DocumentLoaderOverride != null) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            {
+                string direct = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
+                string path = System.IO.File.Exists(direct) ? direct : null;
+                if (path == null)
+                {
+                    string underAssets = System.IO.Path.Combine(ProjectInfo.ProjectPath, "assets", "ProjectSettings", "ProjectSettings.asset");
+                    if (System.IO.File.Exists(underAssets))
+                        path = underAssets;
+                }
+                if (path != null)
+                {
+                    string targetName = Application.platform switch
+                    {
+                        RuntimePlatform.Android => "Android",
+                        RuntimePlatform.IPhonePlayer => "iPhone",
+                        RuntimePlatform.WebGLPlayer => "WebGL",
+                        _ => "Standalone",
+                    };
+                    try
+                    {
+                        foreach (var doc in Native.LoadDocuments(path))
+                        {
+                            if (doc.ClassId != 129) continue;
+                            var list = doc.Body.Get("m_BuildTargetBatching");
+                            if (list?.Items == null) break;
+                            for (int i = 0; i < list.Items.Length; i++)
+                            {
+                                var entry = list.Items[i];
+                                if (string.Equals(entry?.Get("m_BuildTarget")?.AsString(), targetName, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (entry.Get("m_StaticBatching") is YNode sb)
+                                        enabled = sb.AsInt(1) != 0;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            s_StandaloneStaticBatchingEnabled = enabled;
+            return enabled;
+        }
+
         /// <summary>Automatically static-batches newly registered scene <c>BatchingStatic</c>
         /// renderers when <c>PlayerSettings</c> enables static batching for the active build target.
         /// O(1) no-op on steady-state frames.</summary>
         internal static void CombineSceneStaticIfNeeded()
         {
             // Automatic static batching combines BatchingStatic meshes into runtime-only
-            // "Combined Mesh (root: scene)" assets during Play mode / player builds only.
+            // "Combined Mesh (root: scene)" assets during Play mode / standalone player builds only.
             // Never overwrite Edit-mode MeshFilter.m_Mesh references (saving or Play-mode
             // snapshotting would serialize unpersisted runtime meshes as {fileID: 0}).
-            if (!EditorSession.IsPlaying)
+            if (!Application.IsPlayingRuntime)
                 return;
             int regCount = RenderRegistry.Renderers.Count;
             int epoch = RenderRegistry.Renderers.Generation;
@@ -77,7 +131,10 @@ namespace UnityEngine
             s_LastSceneRendererCount = regCount;
             s_LastSceneEpoch = epoch;
             if (regCount < 2) return;
-            if (!EditorHooks.Current.IsStaticBatchingEnabled(EditorHooks.Current.ActiveBuildTarget))
+            bool staticEnabled = ProjectInfo.IsStandalonePlayer
+                ? IsStandaloneStaticBatchingEnabled()
+                : EditorHooks.Current.IsStaticBatchingEnabled(EditorHooks.Current.ActiveBuildTarget);
+            if (!staticEnabled)
                 return;
             s_SceneCandidates.Clear();
             var renderers = RenderRegistry.Renderers;

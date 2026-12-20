@@ -5102,3 +5102,192 @@ SubShader {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn draw_index_ranges_multi_draw_skips_gap_and_renders_both_disjoint_ranges() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound-draw-index-ranges-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("MultiDrawVertexColor.shader"),
+        r#"Shader "Tests/MultiDrawVertexColor" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+        struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; };
+        v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.color = v.color; return o; }
+        float4 frag(v2f i) : SV_Target { return i.color; }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    let shader_settings = unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let mesh_h = 9801u64;
+    let mat_h = 9802u64;
+    let rt_h = 9803u64;
+
+    // 3 disjoint quads across X: left [-1..-0.4] (red), middle [-0.3..0.3] (green, culled gap),
+    // right [0.4..1.0] (blue). Index ranges: [0..6] left, [6..12] middle gap, [12..18] right.
+    let quad_verts = |x0: f32, x1: f32, c: [u8; 4]| {
+        (
+            [
+                [x0, -1.0f32, 0.0],
+                [x1, -1.0, 0.0],
+                [x1, 1.0, 0.0],
+                [x0, 1.0, 0.0],
+            ],
+            [c; 4],
+        )
+    };
+    let (p0, c0) = quad_verts(-1.0, -0.4, [255, 0, 0, 255]);
+    let (p1, c1) = quad_verts(-0.3, 0.3, [0, 255, 0, 255]);
+    let (p2, c2) = quad_verts(0.4, 1.0, [0, 0, 255, 255]);
+    let mut positions = Vec::with_capacity(12);
+    positions.extend_from_slice(&p0);
+    positions.extend_from_slice(&p1);
+    positions.extend_from_slice(&p2);
+    let mut colors = Vec::with_capacity(12);
+    colors.extend_from_slice(&c0);
+    colors.extend_from_slice(&c1);
+    colors.extend_from_slice(&c2);
+    let indices = [
+        0i32, 1, 2, 0, 2, 3, // left (0..6)
+        4, 5, 6, 4, 6, 7, // middle gap (6..12)
+        8, 9, 10, 8, 10, 11, // right (12..18)
+    ];
+    let prepacked =
+        owned::pack_particle_mesh_soa(&positions, &[], &[], &colors, [&[]; 8], &indices, 18);
+
+    renderer.apply(Upload::UploadMeshPrepacked(mesh_h, prepacked));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/MultiDrawVertexColor".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 30,
+            height: 10,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+
+    // Encode via binary stream so DrawIndexRanges decode + multi-draw execution are both verified.
+    let mut src_batch = commands::CommandBatch::default();
+    src_batch.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    src_batch.push(Command::Clear {
+        flags: 1,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    src_batch.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    let r = src_batch.push_visible(&[0u32, 6, 12, 6]);
+    src_batch.push(Command::DrawIndexRanges { ranges: r });
+    src_batch.push(Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_h,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    let mut w = commands::Writer::default();
+    w.write_batch(&src_batch);
+    let decoded = commands::parse(&w.bytes).expect("decode DrawIndexRanges");
+    renderer.frame.frame_stats = Default::default();
+    renderer.execute(decoded);
+    renderer.flush_deferred();
+
+    assert_eq!(renderer.frame.frame_stats.draw_calls, 1);
+    assert_eq!(renderer.frame.frame_stats.triangles, 4);
+    assert_eq!(
+        renderer.read_pixels(rt_h, [4, 5, 1, 1], false).unwrap(),
+        vec![255, 0, 0, 255],
+        "first range (left red quad) must render"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [15, 5, 1, 1], false).unwrap(),
+        vec![0, 0, 0, 255],
+        "omitted gap range (middle green quad) must NOT render"
+    );
+    assert_eq!(
+        renderer.read_pixels(rt_h, [26, 5, 1, 1], false).unwrap(),
+        vec![0, 0, 255, 255],
+        "second range (right blue quad) must render"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

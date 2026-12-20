@@ -406,6 +406,13 @@ pub enum Command {
         index_count: u32,
         base_vertex: i32,
     },
+    /// Coalesces multiple non-contiguous static-batched index ranges (`[first_index, index_count]`
+    /// pairs stored in [`CommandBatch::visible`]) into one draw plan (dispatched via
+    /// `multi_draw_indexed_indirect` when supported, or batched `draw_indexed` calls sharing one
+    /// pipeline/bind-group/buffer bind).
+    DrawIndexRanges {
+        ranges: ArenaRange,
+    },
     /// Mirrors `GraphicsSettings.useScriptableRenderPipelineBatching`: enables per-material state
     /// deduplication across consecutive draws sharing the same material and pass state.
     SrpBatching(bool),
@@ -1014,6 +1021,8 @@ mod op {
     pub const PUBLISH_EDITOR_PREVIEW: u8 = 50;
     /// Composites a screen-space selection silhouette outline from a mask texture onto a target.
     pub const SELECTION_OUTLINE: u8 = 51;
+    /// Multiple non-contiguous static-batched `(first_index, index_count)` ranges for the next `DRAW`.
+    pub const DRAW_INDEX_RANGES: u8 = 52;
 }
 
 /// The sizes of a `DrawIndices` index on the wire: 16-bit indices, and 32-bit ones from render
@@ -1525,6 +1534,31 @@ fn parse_reader(mut r: Reader<'_>) -> Result<CommandBatch, String> {
                 index_count: r.u32()?,
                 base_vertex: r.i32()?,
             },
+            op::DRAW_INDEX_RANGES => {
+                let count = r.u32()? as usize;
+                if count == 0 {
+                    return Err("DrawIndexRanges with zero count".into());
+                }
+                let u32_count = count
+                    .checked_mul(2)
+                    .ok_or("DrawIndexRanges count overflows")?;
+                let byte_len = u32_count
+                    .checked_mul(4)
+                    .ok_or("DrawIndexRanges byte length overflows")?;
+                let raw = r.take(byte_len)?;
+                let start = out.visible.len() as u32;
+                out.visible.reserve(u32_count);
+                for chunk in raw.chunks_exact(4) {
+                    out.visible
+                        .push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                }
+                Command::DrawIndexRanges {
+                    ranges: ArenaRange {
+                        start,
+                        len: u32_count as u32,
+                    },
+                }
+            }
             op::SRP_BATCHING => Command::SrpBatching(r.u8()? != 0),
             op::VIEWPORT_TAG => Command::ViewportTag(r.u8()? != 0),
             op::DRAW_INDICES if INDEXED_DRAWS => {
@@ -2145,6 +2179,14 @@ impl Writer {
                 self.u32(*first_index);
                 self.u32(*index_count);
                 self.u32(*base_vertex as u32);
+            }
+            Command::DrawIndexRanges { ranges } => {
+                let vals = batch.visible(*ranges);
+                self.bytes.push(op::DRAW_INDEX_RANGES);
+                self.u32((vals.len() / 2) as u32);
+                for &v in vals {
+                    self.u32(v);
+                }
             }
             Command::SrpBatching(enabled) => {
                 self.bytes.push(op::SRP_BATCHING);
@@ -3374,6 +3416,10 @@ mod tests {
             first_index: 120,
             index_count: 360,
             base_vertex: -4,
+        });
+        let multi_ranges = batch.push_visible(&[0u32, 36, 100, 72]);
+        batch.push(Command::DrawIndexRanges {
+            ranges: multi_ranges,
         });
         batch.push(Command::SrpBatching(true));
         batch.push(Command::SrpBatching(false));

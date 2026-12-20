@@ -302,6 +302,37 @@ impl UnityRenderer {
                 self.batch.draw_buffer_gen = self.batch.draw_buffer_gen.wrapping_add(1).max(1);
             }
         }
+        let multi_draw_indirect_buf =
+            if !self.batch.multi_draw_indirect_args.is_empty() && self.gpu.indirect_execution {
+                let bytes = (self.batch.multi_draw_indirect_args.len() * 4) as u64;
+                if self
+                    .batch
+                    .multi_draw_indirect_buf
+                    .as_ref()
+                    .is_none_or(|b| b.size() < bytes)
+                {
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("unbound multi-draw indirect args"),
+                        size: staging::rounded_buffer_size(
+                            bytes,
+                            4096,
+                            device.limits().max_buffer_size,
+                        ),
+                        usage: wgpu::BufferUsages::INDIRECT | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.batch.multi_draw_indirect_buf = Some(buffer);
+                }
+                let buf = self.batch.multi_draw_indirect_buf.as_ref().unwrap();
+                self.gpu.queue.write_buffer(
+                    buf,
+                    0,
+                    bytemuck::cast_slice(&self.batch.multi_draw_indirect_args),
+                );
+                Some(buf.clone())
+            } else {
+                None
+            };
         let compiled_buffer = if compiled_has_used {
             self.shaders
                 .compiled
@@ -1498,12 +1529,35 @@ impl UnityRenderer {
                                 rp.set_scissor_rect(s[0], s[1], s[2], s[3]);
                                 current_scissor = Some(s);
                             }
-                            match &d.indirect {
-                                Some((args, offset, true)) => {
+                            match (&d.indirect, d.multi_draw) {
+                                (Some((args, offset, true)), _) => {
                                     rp.draw_indexed_indirect(args, *offset)
                                 }
-                                Some((args, offset, false)) => rp.draw_indirect(args, *offset),
-                                None => rp.draw_indexed(
+                                (Some((args, offset, false)), _) => rp.draw_indirect(args, *offset),
+                                (None, Some(md)) => {
+                                    if let Some(mdi_buf) = multi_draw_indirect_buf.as_ref() {
+                                        rp.multi_draw_indexed_indirect(
+                                            mdi_buf,
+                                            md.indirect_byte_offset,
+                                            md.range_count,
+                                        );
+                                    } else {
+                                        let inst_range = d.first_instance
+                                            ..d.first_instance.saturating_add(d.instances);
+                                        let r_start = md.range_start as usize;
+                                        let r_end = r_start + md.range_count as usize;
+                                        for &(first, count) in
+                                            &self.batch.multi_draw_ranges[r_start..r_end]
+                                        {
+                                            rp.draw_indexed(
+                                                first..first.saturating_add(count),
+                                                0,
+                                                inst_range.clone(),
+                                            );
+                                        }
+                                    }
+                                }
+                                (None, None) => rp.draw_indexed(
                                     d.range.clone(),
                                     d.base_vertex,
                                     d.first_instance..d.first_instance.saturating_add(d.instances),
@@ -1511,7 +1565,11 @@ impl UnityRenderer {
                             }
                         }
                         let instances = u64::from(d.instances.max(1));
-                        let idx_count = d.range.len() as u64;
+                        let idx_count = if let Some(md) = d.multi_draw {
+                            md.total_indices
+                        } else {
+                            d.range.len() as u64
+                        };
                         let tri_count = (idx_count / 3).saturating_mul(instances);
                         let vtx_count = if d.vertex_sections.vertices > 0 {
                             u64::from(d.vertex_sections.vertices)

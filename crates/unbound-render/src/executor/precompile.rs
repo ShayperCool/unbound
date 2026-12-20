@@ -591,6 +591,10 @@ impl UnityRenderer {
                 } => {
                     scan.draw_index_range = Some((first_index, index_count));
                 }
+                &Command::DrawIndexRanges { ranges } => {
+                    let vals = batch.visible(ranges);
+                    scan.draw_index_range = (vals.len() >= 2).then_some((vals[0], vals[1]));
+                }
                 Command::Dispatch(d) => {
                     let keywords = batch.names(d.keywords);
                     let properties = batch.properties(d.properties);

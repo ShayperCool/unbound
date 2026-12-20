@@ -859,5 +859,55 @@ namespace UnityEngine.Tests
             // Control: flushing/resetting the stream clears property-set reuse state before matching.
             Assert.False(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
         }
+
+        [Fact]
+        public void StaticBatching_CombineSceneStaticRunsInStandalonePlayerAndRespectsEditModeGuard()
+        {
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevPlaying = EditorSession.IsPlaying;
+            try
+            {
+                var mesh = MakeQuadMesh(withNormalsAndTangents: false, readable: true);
+                var mat = MakeInstancedForwardMaterial(out _, enableInstancing: false);
+
+                GameObject MakeStaticGo(string name, float x)
+                {
+                    var go = Track(new GameObject(name));
+                    go.m_StaticEditorFlags = 4u; // BatchingStatic
+                    go.transform.position = new Vector3(x, 0f, 5f);
+                    go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                    go.AddComponent<MeshRenderer>().sharedMaterial = mat;
+                    return go;
+                }
+
+                var a = MakeStaticGo("StaticA", 0f);
+                var b = MakeStaticGo("StaticB", 3f);
+
+                // Control: Edit mode (not playing, not standalone) must NEVER combine.
+                ProjectInfo.IsDesktopPlayer = false;
+                EditorSession.IsPlaying = false;
+                StaticBatchingUtility.ResetDomainState();
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                Assert.False(a.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.False(b.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+
+                // Standalone player (IsDesktopPlayer = true, EditorSession.IsPlaying = false) MUST combine.
+                ProjectInfo.IsDesktopPlayer = true;
+                EditorSession.IsPlaying = false;
+                StaticBatchingUtility.ResetDomainState();
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                Assert.True(a.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.True(b.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.Same(
+                    a.GetComponent<MeshFilter>().sharedMesh,
+                    b.GetComponent<MeshFilter>().sharedMesh);
+            }
+            finally
+            {
+                StaticBatchingUtility.ResetDomainState();
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                EditorSession.IsPlaying = prevPlaying;
+            }
+        }
     }
 }

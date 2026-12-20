@@ -520,6 +520,9 @@ impl UnityRenderer {
                 uniforms: Vec::new(),
                 white_draw_uniform: None,
                 draw_color_uniforms: Default::default(),
+                multi_draw_ranges: Vec::new(),
+                multi_draw_indirect_args: Vec::new(),
+                multi_draw_indirect_buf: None,
             },
             shader_state: ShaderGlobalState {
                 known_props: KnownProps::new(),
@@ -596,6 +599,7 @@ impl UnityRenderer {
                 instanced_batch: None,
                 instanced_floats: Vec::new(),
                 draw_index_range: None,
+                draw_index_ranges: Vec::new(),
             },
         }
     }
@@ -862,6 +866,8 @@ impl UnityRenderer {
         self.batch.uniforms.clear();
         self.batch.white_draw_uniform = None;
         self.batch.draw_color_uniforms.clear();
+        self.batch.multi_draw_ranges.clear();
+        self.batch.multi_draw_indirect_args.clear();
         self.shaders.compute_bindings.begin();
         self.shaders.compiled.begin_frame();
         self.batch.staging_uploads.clear();
