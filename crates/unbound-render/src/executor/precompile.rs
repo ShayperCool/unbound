@@ -731,10 +731,10 @@ impl UnityRenderer {
                         );
                         let depth_bias_bits = scan.depth_bias.map(f32::to_bits);
                         let target_format_key = target.format_key();
-                        let srp_warm = material.srp_cache.iter().any(|slot| {
-                            let Some(cached) = slot.as_deref() else {
-                                return false;
-                            };
+                        let effective_index16 =
+                            shape.index16 || mesh.index_format == wgpu::IndexFormat::Uint16;
+                        let color_unorm8 = mesh.sections.color_unorm8;
+                        let srp_warm = material.srp_cache.values().any(|cached| {
                             cached.pass == draw.pass
                                 && (draw.pass != -3
                                     || Some(cached.pass_tags_id) == scan.pass_tags_id)
@@ -746,7 +746,8 @@ impl UnityRenderer {
                                 && cached.state_override == scan.state_override
                                 && cached.target_format_key == target_format_key
                                 && cached.topology == topology
-                                && cached.index16 == shape.index16
+                                && cached.index16 == effective_index16
+                                && cached.color_unorm8 == color_unorm8
                                 && cached.winding_flip == winding_turned
                         });
                         if srp_warm {

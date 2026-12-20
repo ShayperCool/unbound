@@ -681,6 +681,15 @@ impl SrpMaterialCacheMap {
         self.entries.clear();
     }
 
+    #[inline]
+    pub(super) fn values(&self) -> impl Iterator<Item = &SrpMaterialCache> {
+        self.last
+            .as_ref()
+            .map(|(_, v)| v.as_ref())
+            .into_iter()
+            .chain(self.entries.values().map(Box::as_ref))
+    }
+
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SrpMaterialCache) -> bool) {
         if let Some((_, v)) = self.last.as_ref()
             && !keep(v)
