@@ -13,6 +13,7 @@ using Xunit;
 
 namespace Unbound.ApiTools.Tests;
 
+[Collection("ILPostProcessing")]
 public class CompilerOptimizationTests
 {
     static List<string> BclRefs() =>

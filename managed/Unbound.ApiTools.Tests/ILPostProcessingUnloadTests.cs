@@ -10,6 +10,7 @@ using Xunit;
 
 namespace Unbound.ApiTools.Tests;
 
+[Collection("ILPostProcessing")]
 public class ILPostProcessingUnloadTests
 {
     static CompileRequest BuildIlppRequest(string root, string processorSource, int targetCount, string cacheSubdir = "cache")
