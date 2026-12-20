@@ -379,4 +379,45 @@ public class CompilerRetentionTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void FileHashCacheAnchorsRacyCutoffToLoadTimeAcrossSlowCompiles()
+    {
+        // Regression: SaveIfDirty previously stamped recordedAtTicks with DateTime.UtcNow.Ticks
+        // at save time instead of when the cache was opened at compile start. If a compile took
+        // > 2 seconds, a file written right as the compile started was falsely marked non-racy,
+        // so a same-length, identical-mtime overwrite served a stale hash on the next load.
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var cacheDir = Path.Combine(root, "cache");
+            var src = Path.Combine(root, "Leaf.cs");
+            var startUtc = DateTime.UtcNow.AddSeconds(-5);
+            File.WriteAllText(src, "public class C { public const int V = 10; }");
+            File.SetLastWriteTimeUtc(src, startUtc);
+
+            // Simulate a compile that opened the cache at startUtc (same instant as the edit)
+            // and saved 5 seconds later (current UtcNow).
+            var slowCompile = FileHashCache.Load(cacheDir, openedAtTicks: startUtc.Ticks);
+            var h1 = slowCompile.GetHash(src);
+            slowCompile.SaveIfDirty();
+
+            // Same-length, identical-mtime overwrite must NOT reuse h1 on the next load.
+            File.WriteAllText(src, "public class C { public const int V = 20; }");
+            File.SetLastWriteTimeUtc(src, startUtc);
+            var nextCompile = FileHashCache.Load(cacheDir);
+            var h2 = nextCompile.GetHash(src);
+            Assert.NotEqual(h1, h2);
+
+            // Control: once the file is aged > 2 seconds before the cache open time and re-saved,
+            // a subsequent load trusts the stamp without rehashing.
+            nextCompile.SaveIfDirty();
+            var settled = FileHashCache.Load(cacheDir);
+            Assert.Equal(h2, settled.GetHash(src));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
 }

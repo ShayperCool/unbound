@@ -8186,6 +8186,54 @@ mod tests {
             vec![1, 2]
         );
 
+        // Exercise the <=31 and <=64 radix fast paths (> RADIX_SMALL_THRESHOLD) with same
+        // shader/material, tight quantized bucket, and distinct exact distances + mesh handles.
+        for &(mesh_step, label) in &[(1u64, "radix32"), (1u64 << 20, "radix64")] {
+            let n = RADIX_SMALL_THRESHOLD + 24;
+            let base: Vec<NativeSortKey> = (0..n)
+                .map(|i| NativeSortKey {
+                    queue: 2000,
+                    // Decreasing distance within one quantized bucket while mesh increases.
+                    distance: 160.27 + ((n - 1 - i) as f32) * 0.001,
+                    shader_id: 10,
+                    state_mat: 100,
+                    mesh: 1 + (i as u64) * mesh_step,
+                    sequence: (i + 1) as i64,
+                    index: i as i32,
+                    ..Default::default()
+                })
+                .collect();
+            let mut ftb = base.clone();
+            let mut ftb_exp = base.clone();
+            sort_keys_introsort(&mut ftb_exp, &[], SORT_MODE_BUILTIN_CAMERA);
+            sort_keys_vec_with_scratch(&mut ftb, &[], SORT_MODE_BUILTIN_CAMERA, &mut scratch);
+            assert_eq!(
+                ftb.iter().map(|k| k.index).collect::<Vec<_>>(),
+                ftb_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "{label} FrontToBack mismatch"
+            );
+            assert_eq!(
+                ftb.first().unwrap().index,
+                (n - 1) as i32,
+                "{label} FrontToBack nearest first"
+            );
+
+            let mut nd = base.clone();
+            let mut nd_exp = base;
+            sort_keys_introsort(&mut nd_exp, &[], crit_no_dist);
+            sort_keys_vec_with_scratch(&mut nd, &[], crit_no_dist, &mut scratch);
+            assert_eq!(
+                nd.iter().map(|k| k.index).collect::<Vec<_>>(),
+                nd_exp.iter().map(|k| k.index).collect::<Vec<_>>(),
+                "{label} NoDistanceSort mismatch"
+            );
+            assert_eq!(
+                nd.first().unwrap().index,
+                0,
+                "{label} NoDistanceSort lowest mesh first"
+            );
+        }
+
         // Control: bit 32 (key_mirrored) in state_mat must not change opaque sort order.
         let mut mirrored = vec![
             NativeSortKey {

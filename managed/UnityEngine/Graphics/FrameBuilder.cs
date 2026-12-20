@@ -8973,9 +8973,10 @@ namespace Unbound.Runtime
 
         /// <summary>Unity's order within a camera: opaque before transparent; opaque by queue,
         /// non-grab before GrabPass within the same queue, optional quantized front-to-back
-        /// distance (per <see cref="Camera.opaqueSortMode"/>), shader/material/mesh state, then
-        /// sequence; transparent by sorting layer, order in layer, queue, then back to front.
-        /// Delegates to <c>unbound-world::draw_table</c>'s unified Rust sorter.</summary>
+        /// distance (per <see cref="Camera.opaqueSortMode"/>), shader/material state, optional
+        /// exact front-to-back distance, mesh/submesh, then sequence; transparent by sorting
+        /// layer, order in layer, queue, then back to front. Delegates to
+        /// <c>unbound-world::draw_table</c>'s unified Rust sorter.</summary>
         internal static void SortForCamera(List<DrawItem> items, OpaqueSortMode opaqueSortMode = OpaqueSortMode.Default)
         {
             int n = items.Count;

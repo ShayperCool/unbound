@@ -486,8 +486,11 @@ public class CompilerOptimizationTests
             dir = dir.Parent;
         }
         Assert.NotNull(csprojPath);
-        var xml = File.ReadAllText(csprojPath!);
-        Assert.DoesNotContain("\"System.Runtime.TieredCompilation.QuickJit\"", xml, StringComparison.Ordinal);
-        Assert.Contains("\"System.Runtime.TieredCompilation.QuickJitForLoops\"", xml, StringComparison.Ordinal);
+        var doc = System.Xml.Linq.XDocument.Load(csprojPath!);
+        var opts = doc.Descendants("RuntimeHostConfigurationOption")
+            .Select(e => (Include: (string?)e.Attribute("Include"), Value: (string?)e.Attribute("Value")))
+            .ToList();
+        Assert.DoesNotContain(opts, o => o.Include == "System.Runtime.TieredCompilation.QuickJit");
+        Assert.Contains(opts, o => o.Include == "System.Runtime.TieredCompilation.QuickJitForLoops" && o.Value == "false");
     }
 }

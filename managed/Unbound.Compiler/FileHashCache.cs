@@ -23,7 +23,7 @@ internal sealed class FileHashCache
     internal const string FileName = "file-hashes-v2.bin";
 
     readonly string? _path;
-    readonly long _openedAtTicks = DateTime.UtcNow.Ticks;
+    readonly long _openedAtTicks;
     long _recordedAtTicks;
     readonly ConcurrentDictionary<string, (long Ticks, long Length, string Hash)> _hashes =
         new(StringComparer.Ordinal);
@@ -33,20 +33,21 @@ internal sealed class FileHashCache
 
     internal bool HasPersistedEntries { get; private set; }
 
-    FileHashCache(string? path)
+    FileHashCache(string? path, long? openedAtTicks = null)
     {
         _path = path;
+        _openedAtTicks = openedAtTicks ?? DateTime.UtcNow.Ticks;
     }
 
     bool IsStampSafe(long ticks) =>
         _recordedAtTicks > ticks && (_recordedAtTicks - ticks) >= RacyMtimeMarginTicks;
 
-    internal static FileHashCache Load(string? cacheDir)
+    internal static FileHashCache Load(string? cacheDir, long? openedAtTicks = null)
     {
         if (string.IsNullOrEmpty(cacheDir))
-            return new FileHashCache(null);
+            return new FileHashCache(null, openedAtTicks);
         var path = Path.Combine(cacheDir, FileName);
-        var cache = new FileHashCache(path);
+        var cache = new FileHashCache(path, openedAtTicks);
         if (!File.Exists(path))
             return cache;
         try

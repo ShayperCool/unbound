@@ -199,6 +199,9 @@ namespace UnityEngine.Tests
                 Assert.NotNull(detailB);
                 Assert.True(detailA.GetInstanceID() > 0, $"Expected positive asset ID for {detailA.name}, got {detailA.GetInstanceID()}");
                 Assert.True(detailB.GetInstanceID() > 0, $"Expected positive asset ID for {detailB.name}, got {detailB.GetInstanceID()}");
+                var internalShader = BuiltinShaders.Internal("Hidden/Unbound/AssetIdCheck");
+                Assert.NotNull(internalShader);
+                Assert.True(internalShader.GetInstanceID() > 0, $"Expected positive asset ID for {internalShader.name}, got {internalShader.GetInstanceID()}");
             }
             finally
             {
