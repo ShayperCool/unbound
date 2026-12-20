@@ -26,6 +26,7 @@ namespace Unbound.Runtime
         object m_Waiting;
         FrameTimedWait m_Timed;
         int m_WaitFrame;
+        internal int m_WaitVersion;
 
         internal void PushNested(IEnumerator nested)
         {
@@ -52,6 +53,7 @@ namespace Unbound.Runtime
             Top = null;
             m_Nested?.Clear();
             m_Waiting = null;
+            m_WaitVersion++;
             Root = null;
             Coroutines.Unlink(this);
             Coroutines.OnNativeFinished(this);
@@ -64,6 +66,7 @@ namespace Unbound.Runtime
         internal void Wait(object instruction)
         {
             m_WaitFrame = Time.frameCount;
+            m_WaitVersion++;
             switch (instruction)
             {
                 case WaitForSeconds seconds:
@@ -77,7 +80,7 @@ namespace Unbound.Runtime
                     break;
                 case AsyncOperation operation:
                     m_Waiting = operation;
-                    if (!operation.isDone && (operation.WaiterInternal == null || operation.WaiterInternal.Done))
+                    if (!operation.IsDoneNoPump && (operation.WaiterInternal == null || operation.WaiterInternal.Done))
                         operation.WaiterInternal = this;
                     break;
                 case CoroutineState other:
@@ -109,10 +112,11 @@ namespace Unbound.Runtime
                     return phase == Coroutines.Phase.Update && (Coroutines.Find(otherHandle.m_Ptr)?.Done ?? true);
                 case CustomYieldInstruction custom:
                     if (phase != Coroutines.Phase.Update || Time.frameCount <= m_WaitFrame) return false;
-                    try { return !custom.keepWaiting; }
-                    catch (Exception e) { Debug.LogException(e, Owner); return true; }
+                    int version = m_WaitVersion;
+                    try { return !custom.keepWaiting && !Done && m_WaitVersion == version; }
+                    catch (Exception e) { Debug.LogException(e, Owner); return !Done && m_WaitVersion == version; }
                 case AsyncOperation operation:
-                    return phase == Coroutines.Phase.Update && operation.isDone;
+                    return phase == Coroutines.Phase.Update && operation.IsDoneNoPump;
                 default:
                     // null and anything else: the next frame's Update phase.
                     return phase == Coroutines.Phase.Update && Time.frameCount > m_WaitFrame;
@@ -148,7 +152,7 @@ namespace Unbound.Runtime
         static readonly RunningList s_Running = new RunningList();
         // Reused by Run (the player loop's coroutine points, never nested).
         static readonly List<CoroutineState> s_Scan = new List<CoroutineState>();
-        static readonly List<CoroutineState> s_Due = new List<CoroutineState>();
+        static readonly List<(CoroutineState State, int WaitVersion)> s_Due = new List<(CoroutineState, int)>();
 
         sealed class RunningList : IList
         {
@@ -511,13 +515,16 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_Scan.Count; i++)
                 {
                     var c = s_Scan[i];
-                    if (!c.Done && c.ReadyIn(phase)) due.Add(c);
+                    if (c.Done) continue;
+                    int version = c.m_WaitVersion;
+                    if (c.ReadyIn(phase) && !c.Done && c.m_WaitVersion == version)
+                        due.Add((c, version));
                 }
                 s_Scan.Clear();
                 for (int i = 0; i < due.Count; i++)
                 {
-                    var c = due[i];
-                    if (c.Done) continue;
+                    var (c, version) = due[i];
+                    if (c.Done || c.m_WaitVersion != version) continue;
                     Step(c);
                     // Waiting again: it goes behind the routines already waiting.
                     if (!c.Done) s_Running.MoveToTail(c);

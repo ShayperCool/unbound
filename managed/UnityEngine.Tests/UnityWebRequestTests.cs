@@ -326,5 +326,58 @@ namespace UnityEngine.Tests
                 Assert.True(abReq.isDone);
             }
         }
+
+        sealed class SequentialRequestHost : MonoBehaviour
+        {
+            public readonly List<(UnityWebRequest.Result Result, string Body)> Results = new List<(UnityWebRequest.Result, string)>();
+            public bool Finished;
+
+            public System.Collections.IEnumerator RunSequential(string url, int count)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    using var req = UnityWebRequest.Get(url);
+                    yield return req.SendWebRequest();
+                    Results.Add((req.result, req.result == UnityWebRequest.Result.Success ? req.downloadHandler.text : ""));
+                }
+                Finished = true;
+            }
+        }
+
+        [Fact]
+        public void CoroutineSequentialWebRequestsNeverResumeBeforeCompletion()
+        {
+            // Regression: polling AsyncOperation.isDone inside Coroutines.ReadyIn previously
+            // drained UnityWebRequest main-thread callbacks and re-entrantly resumed the
+            // coroutine onto the next SendWebRequest(), then ReadyIn returned true and
+            // Coroutines.Run stepped the coroutine a second time while the new request was
+            // still InProgress.
+            var go = new GameObject("SequentialRequestHost");
+            try
+            {
+                var host = go.AddComponent<SequentialRequestHost>();
+                host.StartCoroutine(host.RunSequential(m_Base + "hello", 8));
+                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+                while (!host.Finished && DateTime.UtcNow < deadline)
+                {
+                    // Run Update-phase coroutine scan before draining main-thread queue so any
+                    // pending request completion is exposed to ReadyIn first (the failing order).
+                    Unbound.Runtime.Coroutines.Run(Unbound.Runtime.Coroutines.Phase.Update);
+                    Unbound.Runtime.MainThreadContext.Instance.RunPending();
+                    System.Threading.Thread.Sleep(2);
+                }
+                Assert.True(host.Finished, "Sequential UnityWebRequest coroutine timed out");
+                Assert.Equal(8, host.Results.Count);
+                Assert.All(host.Results, r =>
+                {
+                    Assert.Equal(UnityWebRequest.Result.Success, r.Result);
+                    Assert.Equal("hello Ünity", r.Body);
+                });
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
     }
 }

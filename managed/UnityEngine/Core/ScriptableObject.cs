@@ -263,6 +263,11 @@ namespace UnityEngine
             return operation;
         }
 
+        /// <summary>Checks completion without pumping main-thread web request queues; used by
+        /// coroutine wait registration and Update-phase scans so polling cannot re-entrantly
+        /// invoke <see cref="Unbound.Runtime.Coroutines.Resume"/>.</summary>
+        internal bool IsDoneNoPump => RequireState().IsDone;
+
         public bool isDone
         {
             get
