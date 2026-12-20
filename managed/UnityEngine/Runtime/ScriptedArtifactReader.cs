@@ -6,6 +6,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.VFX;
 using Object = UnityEngine.Object;
 
 namespace Unbound.Runtime
@@ -21,7 +22,7 @@ namespace Unbound.Runtime
     {
         internal const uint PayloadMagic = 0x4F434953; // "SICO"
         internal const uint CompressedPayloadMagic = 0x5A434953; // "SICZ"
-        internal const int PayloadVersion = 4;
+        internal const int PayloadVersion = 5;
 
         internal enum ObjectKind : byte
         {
@@ -36,6 +37,7 @@ namespace Unbound.Runtime
             Material = 9,
             TextAsset = 10,
             ScriptableObject = 11,
+            VisualEffectAsset = 12,
         }
 
         internal enum BuiltinRefKind : byte
@@ -225,6 +227,14 @@ namespace Unbound.Runtime
             internal string Yaml;
         }
 
+        sealed class PendingVisualEffect
+        {
+            internal VisualEffectAsset Target;
+            internal long[] ImportedIds;
+            internal VisualEffectSettings Settings;
+            internal byte[] CompiledDataBytes;
+        }
+
         internal static bool TryDeserialize(
             byte[] payload,
             string assetPath,
@@ -273,6 +283,7 @@ namespace Unbound.Runtime
                 var pendingCustomResolvers = new List<Action<Dictionary<long, Object>>>();
                 var pendingMaterials = new List<PendingMaterial>();
                 var pendingScriptableObjects = new List<PendingScriptableObject>();
+                var pendingVisualEffects = new List<PendingVisualEffect>();
                 var objectMeta = new List<(long FileId, HideFlags Flags)>();
 
                 string hierarchyYaml;
@@ -381,6 +392,33 @@ namespace Unbound.Runtime
                                 }
                                 pendingScriptableObjects.Add(new PendingScriptableObject { Target = so, Yaml = yaml });
                                 obj = so;
+                                break;
+                            }
+                            case ObjectKind.VisualEffectAsset:
+                            {
+                                int impCount = ReadCheckedCount(br, 8, 50000);
+                                var impIds = new long[impCount];
+                                for (int k = 0; k < impCount; k++) impIds[k] = br.ReadInt64();
+                                var settings = VisualEffectBinaryCodec.ReadSettings(br);
+                                int dataLen = ReadCheckedCount(br, 1, int.MaxValue);
+                                var dataBytes = br.ReadBytes(dataLen);
+                                if (dataBytes.Length != dataLen) throw new EndOfStreamException();
+                                VisualEffectAsset vfx;
+                                using (ObjectRegistry.AsAssets())
+                                {
+                                    vfx = VisualEffectAsset.Create();
+                                    vfx.m_Name = name;
+                                    vfx.SetHideFlagsQuietly(flags);
+                                    vfx.IsPersistentAsset = true;
+                                }
+                                pendingVisualEffects.Add(new PendingVisualEffect
+                                {
+                                    Target = vfx,
+                                    ImportedIds = impIds,
+                                    Settings = settings,
+                                    CompiledDataBytes = dataBytes,
+                                });
+                                obj = vfx;
                                 break;
                             }
                             default:
@@ -523,6 +561,36 @@ namespace Unbound.Runtime
                             return false;
                         }
                         reader.ReadScriptObject(pso.Target, docs[0].Body);
+                    }
+
+                    // Pass 3f: VisualEffectAssets (after Materials/Shaders/ComputeShaders/ScriptableObjects are populated)
+                    foreach (var pvfx in pendingVisualEffects)
+                    {
+                        var imported = new Object[pvfx.ImportedIds.Length];
+                        for (int k = 0; k < pvfx.ImportedIds.Length; k++)
+                        {
+                            if (!result.Objects.TryGetValue(pvfx.ImportedIds[k], out var impObj) || impObj == null)
+                            {
+                                error = $"VisualEffectAsset imported object fileId {pvfx.ImportedIds[k]} missing";
+                                DestroyAll(createdObjects);
+                                return false;
+                            }
+                            imported[k] = impObj;
+                        }
+                        using var dms = new MemoryStream(pvfx.CompiledDataBytes, writable: false);
+                        using var dbr = new BinaryReader(dms, Encoding.UTF8);
+                        var compiledData = VisualEffectBinaryCodec.ReadCompiledData(dbr, result.Objects, out var sourceIndices, out bool dataOk);
+                        if (!dataOk || compiledData == null || dms.Position != dms.Length)
+                        {
+                            error = $"VisualEffectAsset compiled data corrupt for '{pvfx.Target.m_Name}'";
+                            DestroyAll(createdObjects);
+                            return false;
+                        }
+                        compiledData.Seal();
+                        pvfx.Target.m_Settings = pvfx.Settings;
+                        pvfx.Target.m_Data = compiledData;
+                        pvfx.Target.m_ShaderSourceIndices = sourceIndices;
+                        pvfx.Target.m_Imported = imported;
                     }
                 }
                 finally
@@ -727,11 +795,14 @@ namespace Unbound.Runtime
             {
                 if (!IsSafeFileName(genFileName))
                     throw new InvalidDataException($"Invalid generated shader filename '{genFileName}'");
-                var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
-                Directory.CreateDirectory(genDir);
-                assetFile = Path.Combine(genDir, genFileName);
-                if (!File.Exists(assetFile))
-                    WriteTextAtomically(assetFile, genText);
+                if (EditorHooks.IsEditorLoaded)
+                {
+                    var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
+                    Directory.CreateDirectory(genDir);
+                    assetFile = Path.Combine(genDir, genFileName);
+                    if (!File.Exists(assetFile))
+                        WriteTextAtomically(assetFile, genText);
+                }
             }
 
             Shader shader;
@@ -765,14 +836,24 @@ namespace Unbound.Runtime
             string text = r.ReadString();
             if (!IsSafeFileName(fileName))
                 throw new InvalidDataException($"Invalid generated compute shader filename '{fileName}'");
-            var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
-            Directory.CreateDirectory(genDir);
-            var full = Path.Combine(genDir, fileName);
-            if (!File.Exists(full))
-                WriteTextAtomically(full, text);
+            string fileKey;
+            if (EditorHooks.IsEditorLoaded)
+            {
+                var genDir = ProjectInfo.UnboundPath("GeneratedShaders");
+                Directory.CreateDirectory(genDir);
+                fileKey = Path.Combine(genDir, fileName);
+                if (!File.Exists(fileKey))
+                    WriteTextAtomically(fileKey, text);
+            }
+            else
+            {
+                // Standalone players execute precompiled WGSL compute kernels from `shaders.ushader`
+                // keyed by normalized `generatedshaders/<fileName>`, requiring no disk writes.
+                fileKey = "GeneratedShaders/" + fileName;
+            }
             using (ObjectRegistry.AsAssets())
             {
-                var cs = ComputeShader.FromFile(full, name, text);
+                var cs = ComputeShader.FromFile(fileKey, name, text);
                 cs.SetHideFlagsQuietly(flags);
                 cs.IsPersistentAsset = true;
                 return cs;
@@ -1116,6 +1197,13 @@ namespace Unbound.Runtime
             if ((long)n * Math.Max(1, minBytesPerItem) > remaining)
                 throw new InvalidDataException($"Stream count {n} exceeds remaining {remaining} bytes");
             return n;
+        }
+
+        internal static void WriteBlittableArray<T>(BinaryWriter w, T[] arr) where T : unmanaged
+        {
+            if (arr == null) { w.Write(-1); return; }
+            w.Write(arr.Length);
+            if (arr.Length > 0) w.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
         }
 
         internal static unsafe T[] ReadBlittableArray<T>(BinaryReader r) where T : unmanaged

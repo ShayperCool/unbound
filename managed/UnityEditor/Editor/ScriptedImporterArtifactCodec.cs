@@ -9,6 +9,7 @@ using UnityEditor;
 using UnityEditor.SpeedTree.Importer;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.VFX;
 using Object = UnityEngine.Object;
 using static Unbound.Runtime.ScriptedArtifactReader;
 
@@ -32,6 +33,7 @@ namespace Unbound.Runtime
             readonly Dictionary<Object, long> m_BuiltinIds = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance);
             internal readonly List<(long SyntheticId, BuiltinRefKind Kind, string Key)> Builtins = new List<(long, BuiltinRefKind, string)>();
             internal readonly HashSet<string> ExternalGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            internal string SelfGuid => m_SelfGuid;
             long m_NextSynthetic = -1L;
             internal string Error;
 
@@ -413,10 +415,63 @@ namespace Unbound.Runtime
                     return true;
                 case ScriptableObject so:
                     return TryWriteScriptableObject(w, fileId, so, ids, encoder, out skipReason);
+                case VisualEffectAsset vfx:
+                    return TryWriteVisualEffectAsset(w, fileId, vfx, ids, encoder, out skipReason);
                 default:
                     skipReason = $"unsupported object type {obj.GetType().FullName}";
                     return false;
             }
+        }
+
+        static bool TryWriteVisualEffectAsset(
+            BinaryWriter w,
+            long fileId,
+            VisualEffectAsset vfx,
+            Dictionary<Object, long> ids,
+            RefEncoder encoder,
+            out string skipReason)
+        {
+            skipReason = null;
+            var data = vfx.m_Data;
+            if (data == null || data.CompiledVersion == 0)
+            {
+                skipReason = $"uncompiled VisualEffectAsset '{vfx.m_Name}'";
+                return false;
+            }
+            var imported = vfx.m_Imported ?? Array.Empty<Object>();
+            var importedIds = new long[imported.Length];
+            for (int i = 0; i < imported.Length; i++)
+            {
+                var imp = imported[i];
+                if (imp == null || !ids.TryGetValue(imp, out long impId))
+                {
+                    skipReason = $"VisualEffectAsset '{vfx.m_Name}' has untracked imported sub-asset at index {i}";
+                    return false;
+                }
+                importedIds[i] = impId;
+            }
+
+            byte[] compiledBytes;
+            using (var cms = new MemoryStream(4096))
+            using (var cw = new BinaryWriter(cms, Encoding.UTF8, leaveOpen: true))
+            {
+                if (!VisualEffectBinaryCodec.TryWriteCompiledData(
+                    cw, data, vfx.m_ShaderSourceIndices, ids, encoder.SelfGuid, encoder.ExternalGuids, out skipReason))
+                    return false;
+                cw.Flush();
+                compiledBytes = cms.ToArray();
+            }
+
+            w.Write((byte)ObjectKind.VisualEffectAsset);
+            w.Write(fileId);
+            w.Write(vfx.m_Name ?? "");
+            w.Write((uint)vfx.HideFlagsNoThrow);
+            w.Write(importedIds.Length);
+            foreach (var impId in importedIds) w.Write(impId);
+            VisualEffectBinaryCodec.WriteSettings(w, vfx.m_Settings);
+            w.Write(compiledBytes.Length);
+            w.Write(compiledBytes);
+            return true;
         }
 
         static string EnsureTrailingSeparator(string dir) =>
@@ -1001,12 +1056,8 @@ namespace Unbound.Runtime
         internal static int ReadNullableCheckedCount(BinaryReader r, int minBytesPerItem = 1, int maxCount = 10_000_000) =>
             ScriptedArtifactReader.ReadNullableCheckedCount(r, minBytesPerItem, maxCount);
 
-        internal static void WriteBlittableArray<T>(BinaryWriter w, T[] arr) where T : unmanaged
-        {
-            if (arr == null) { w.Write(-1); return; }
-            w.Write(arr.Length);
-            if (arr.Length > 0) w.Write(MemoryMarshal.AsBytes(arr.AsSpan()));
-        }
+        internal static void WriteBlittableArray<T>(BinaryWriter w, T[] arr) where T : unmanaged =>
+            ScriptedArtifactReader.WriteBlittableArray(w, arr);
 
         internal static T[] ReadBlittableArray<T>(BinaryReader r) where T : unmanaged =>
             ScriptedArtifactReader.ReadBlittableArray<T>(r);

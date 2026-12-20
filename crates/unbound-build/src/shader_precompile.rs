@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 26;
+const PRECOMPILE_CACHE_VERSION: u32 = 27;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
@@ -668,8 +668,9 @@ pub fn precompile_project_shaders(
         shader_sources.push((name.clone(), path, guid, text));
     }
 
-    // 4b. Discover project and package `.compute` shaders and fold them into the bundle cache key.
-    let compute_files = collect_compute_shader_files(project, &target.extra_shader_files);
+    // 4b. Discover project, package, and generated `.compute` shaders and fold them into the bundle cache key.
+    let compute_files =
+        collect_compute_shader_files(project, &generated_dirs, &target.extra_shader_files);
     cache_hasher.update(b"compute\0");
     for (rel_key, path, bytes) in &compute_files {
         cache_hasher.update(rel_key.as_bytes());
@@ -2025,10 +2026,11 @@ fn compile_job_variants(
     out
 }
 
-/// Discovers `.compute` shaders under `Assets/`, non-Editor/Test packages, and explicit extras,
-/// returning deterministic `(unity_relative_path, disk_path, raw_bytes)` triples.
+/// Discovers `.compute` shaders under `Assets/`, non-Editor/Test packages, `GeneratedShaders/`,
+/// and explicit extras, returning deterministic `(unity_relative_path, disk_path, raw_bytes)` triples.
 fn collect_compute_shader_files(
     project: &Project,
+    generated_dirs: &[PathBuf],
     extra_files: &[PathBuf],
 ) -> Vec<(String, PathBuf, Vec<u8>)> {
     let mut by_key: BTreeMap<String, (PathBuf, Vec<u8>)> = BTreeMap::new();
@@ -2096,6 +2098,24 @@ fn collect_compute_shader_files(
                         .entry(alias_key)
                         .or_insert_with(|| (entry.path().to_path_buf(), bytes));
                 }
+            }
+        }
+    }
+
+    for gen_dir in generated_dirs {
+        if !gen_dir.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(gen_dir).into_iter().filter_map(|e| e.ok()) {
+            if !entry.file_type().is_file() || !is_compute(entry.path()) {
+                continue;
+            }
+            if let Ok(rel) = entry.path().strip_prefix(gen_dir)
+                && let Ok(bytes) = fs::read(entry.path())
+            {
+                let rel_norm = rel.to_string_lossy().replace('\\', "/");
+                let key = format!("GeneratedShaders/{rel_norm}");
+                by_key.insert(key, (entry.path().to_path_buf(), bytes));
             }
         }
     }
@@ -4031,5 +4051,49 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             true,
         );
         assert!(!lit_3d.contains(&vec!["USE_SHAPE_LIGHT_TYPE_0".to_string()]));
+    }
+
+    #[test]
+    fn collect_compute_shader_files_includes_generated_shaders_compute() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_precompile_gen_compute_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let gen_dir = dir.join("Library/Unbound/GeneratedShaders");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&gen_dir).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(dir.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt")
+                .parent()
+                .map(|p| {
+                    fs::create_dir_all(p).unwrap();
+                    dir.join("ProjectSettings/ProjectVersion.txt")
+                })
+                .unwrap(),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let comp_path = gen_dir.join("vfx_sim_01.compute");
+        let shader_path = gen_dir.join("vfx_out_01.shader");
+        fs::write(
+            &comp_path,
+            "#pragma kernel CSMain\n[numthreads(64,1,1)] void CSMain() {}\n",
+        )
+        .unwrap();
+        fs::write(&shader_path, "Shader \"Hidden/VFX/Test\" {}\n").unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+
+        let collected = collect_compute_shader_files(&project, &[gen_dir], &[]);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].0, "GeneratedShaders/vfx_sim_01.compute");
+        assert_eq!(collected[0].1, comp_path);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

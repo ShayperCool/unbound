@@ -1605,15 +1605,18 @@ impl PrecompiledShaderIndex {
     }
 }
 
-/// Normalizes a `.compute` file path (whether absolute on-device or project-relative) to its
-/// canonical lowercase Unity asset tail (`assets/...` or `packages/...`) for bundle lookup.
+/// Normalizes a `.compute` file path (whether absolute on-device, generated under
+/// `GeneratedShaders/`, or project-relative) to its canonical lowercase Unity asset tail
+/// (`assets/...`, `packages/...`, or `generatedshaders/...`) for bundle lookup.
 pub fn normalize_compute_file_key(file: &str) -> String {
     let slash = file.replace('\\', "/");
     let lower = slash.to_ascii_lowercase();
-    for marker in ["/assets/", "/packages/"] {
-        if let Some(idx) = lower.rfind(marker) {
-            return lower[idx + 1..].to_string();
-        }
+    if let Some(idx) = ["/generatedshaders/", "/packages/", "/assets/"]
+        .iter()
+        .filter_map(|marker| lower.rfind(marker))
+        .max()
+    {
+        return lower[idx + 1..].to_string();
     }
     lower
         .trim_start_matches("./")
@@ -3513,5 +3516,30 @@ mod tests {
             serde_json::json!([["_", "DOTS_INSTANCING_ON"], ["_", "INSTANCING_ON"]])
         );
         assert_eq!(use_passes[0]["instancing"], serde_json::json!(true));
+    }
+
+    #[test]
+    fn normalize_compute_file_key_handles_generated_and_nested_package_paths() {
+        assert_eq!(
+            normalize_compute_file_key(
+                "/mnt/work/project-data/GeneratedShaders/vfx_update_abc123.compute"
+            ),
+            "generatedshaders/vfx_update_abc123.compute"
+        );
+        assert_eq!(
+            normalize_compute_file_key("GeneratedShaders/vfx_update_abc123.compute"),
+            "generatedshaders/vfx_update_abc123.compute"
+        );
+        // Standalone `<Data>/assets/Packages/...` must normalize to `packages/...`, not `assets/packages/...`.
+        assert_eq!(
+            normalize_compute_file_key(
+                "/opt/game/Game_Data/assets/Packages/com.unity.visualeffectgraph/Shaders/Sort.compute"
+            ),
+            "packages/com.unity.visualeffectgraph/shaders/sort.compute"
+        );
+        assert_eq!(
+            normalize_compute_file_key("/opt/game/Game_Data/assets/Assets/Shaders/Sim.compute"),
+            "assets/shaders/sim.compute"
+        );
     }
 }

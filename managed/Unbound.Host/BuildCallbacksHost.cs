@@ -662,7 +662,8 @@ public static class BuildCallbacksHost
                 {
                     string p = AssetDatabase.GUIDToAssetPath(a.Guid) ?? "";
                     return p.EndsWith(".shadersubgraph", StringComparison.OrdinalIgnoreCase) ? 0
-                        : p.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
+                        : p.EndsWith(".shadergraph", StringComparison.OrdinalIgnoreCase) ? 2
+                        : p.EndsWith(".vfx", StringComparison.OrdinalIgnoreCase) ? 3 : 1;
                 })
                 .ToList();
             foreach (var item in orderedItems)
@@ -679,12 +680,72 @@ public static class BuildCallbacksHost
                             || o is UnityEngine.Sprite
                             || o is UnityEngine.Texture2D
                             || o is UnityEngine.Mesh
-                            || o is UnityEngine.SpeedTreeWindAsset);
+                            || o is UnityEngine.SpeedTreeWindAsset
+                            || o is UnityEngine.VFX.VisualEffectAsset);
 
                     if (needsSico)
                     {
+                        var serializeFile = file;
+                        if (file.MainObject is UnityEngine.VFX.VisualEffectAsset vfxAsset)
+                        {
+                            // Exclude Editor-only VisualEffectResource/VFXGraph source models and
+                            // pack only the compiled VisualEffectAsset, its imported sub-assets
+                            // (Shaders/ComputeShaders/Materials), and any ScriptableObject processors.
+                            var clean = new LoadedFile
+                            {
+                                Guid = file.Guid,
+                                Path = file.Path,
+                                MainObject = vfxAsset,
+                            };
+                            var objToId = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
+                            foreach (var kv in file.Objects)
+                                if (kv.Value != null) objToId[kv.Value] = kv.Key;
+                            long assetFid = objToId.TryGetValue(vfxAsset, out var existingFid)
+                                ? existingFid
+                                : VisualEffectImports.AssetFileId;
+                            clean.Objects[assetFid] = vfxAsset;
+                            var usedIds = new HashSet<long> { assetFid };
+                            var included = new HashSet<UnityEngine.Object>(ReferenceEqualityComparer.Instance) { vfxAsset };
+                            if (vfxAsset.m_Imported != null)
+                            {
+                                foreach (var imp in vfxAsset.m_Imported)
+                                {
+                                    if (imp != null && objToId.TryGetValue(imp, out var impFid))
+                                    {
+                                        clean.Objects[impFid] = imp;
+                                        usedIds.Add(impFid);
+                                        included.Add(imp);
+                                    }
+                                }
+                            }
+                            long nextExtProcId = -500000L;
+                            var processors = vfxAsset.m_Data?.Processors;
+                            if (processors != null)
+                            {
+                                for (int s = 0; s < processors.Length; s++)
+                                {
+                                    var row = processors[s];
+                                    if (row == null) continue;
+                                    for (int t = 0; t < row.Length; t++)
+                                    {
+                                        var proc = row[t];
+                                        if (proc == null || included.Contains(proc)) continue;
+                                        if (proc is UnityEngine.ScriptableObject)
+                                        {
+                                            while (usedIds.Contains(nextExtProcId)) nextExtProcId--;
+                                            long sid = nextExtProcId--;
+                                            usedIds.Add(sid);
+                                            clean.Objects[sid] = proc;
+                                            included.Add(proc);
+                                        }
+                                    }
+                                }
+                            }
+                            serializeFile = clean;
+                        }
+
                         if (ScriptedArtifactObjectCodec.TrySerialize(
-                            file, file.Path, item.Guid, out var payload, out var externalGuids, out var skipReason))
+                            serializeFile, serializeFile.Path, item.Guid, out var payload, out var externalGuids, out var skipReason))
                         {
                             var compressed = ScriptedArtifactReader.CompressPayload(payload);
                             string? sicoParent = Path.GetDirectoryName(item.SicoOutputPath);
@@ -692,11 +753,11 @@ public static class BuildCallbacksHost
                             File.WriteAllBytes(item.SicoOutputPath, compressed);
 
                             long mainFileId = 0;
-                            if (file.MainObject != null)
+                            if (serializeFile.MainObject != null)
                             {
-                                foreach (var kv in file.Objects)
+                                foreach (var kv in serializeFile.Objects)
                                 {
-                                    if (ReferenceEquals(kv.Value, file.MainObject))
+                                    if (ReferenceEquals(kv.Value, serializeFile.MainObject))
                                     {
                                         mainFileId = kv.Key;
                                         break;

@@ -183,7 +183,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void ScriptedArtifactObjectCodecPreservesPluginScriptFileIdAndBuiltinTypeZero()
         {
-            Assert.Equal(4, ScriptedArtifactObjectCodec.PayloadVersion);
+            Assert.Equal(5, ScriptedArtifactObjectCodec.PayloadVersion);
 
             long alphaId = GameDomain.PluginScriptFileId(typeof(PluginSettingsAlpha));
             long holderId = GameDomain.PluginScriptFileId(typeof(PluginScriptHolder));

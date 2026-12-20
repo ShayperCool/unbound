@@ -1689,7 +1689,7 @@ fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPacked
     let lower_path = entry.unity_path.to_ascii_lowercase();
     let is_shadergraph =
         lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
-    if is_shadergraph {
+    if is_shadergraph || entry.kind == "vfx" || lower_path.ends_with(".vfx") {
         return true;
     }
     if !matches!(entry.kind.as_str(), "text" | "unknown" | "texture") {
@@ -1809,18 +1809,82 @@ fn bake_desktop_scripted_importer_assets(
             baked.len()
         );
     }
-    if resp.baked_sico_assets.is_empty() {
-        return Ok(HashMap::new());
+    let has_vfx_assets = pack_result
+        .assets
+        .iter()
+        .any(|a| a.kind == "vfx" || a.unity_path.to_ascii_lowercase().ends_with(".vfx"));
+    if has_vfx_assets {
+        stage_vfx_package_runtime_shaders(project, discovered, data_dir, pack_result)?;
     }
-    crate::desktop_pack_helpers::apply_baked_sico_assets(
-        project,
-        asset_db,
-        discovered,
-        data_dir,
-        &resp.baked_sico_assets,
-        pack_result,
-        extra_shader_files,
-    )
+
+    let hierarchy_overrides = if resp.baked_sico_assets.is_empty() {
+        HashMap::new()
+    } else {
+        crate::desktop_pack_helpers::apply_baked_sico_assets(
+            project,
+            asset_db,
+            discovered,
+            data_dir,
+            &resp.baked_sico_assets,
+            pack_result,
+            extra_shader_files,
+        )?
+    };
+    Ok(hierarchy_overrides)
+}
+
+/// Stages the Visual Effect Graph package's runtime helper compute shaders (indirect argument
+/// filling, buffer copying, strip updates, and particle sorting) into `pack_result` so standalone
+/// players can load them via `AssetDatabaseRuntime.TryInfoByPath` without `UnityEditor`.
+fn stage_vfx_package_runtime_shaders(
+    project: &Project,
+    discovered: &crate::asset_discovery::DiscoveredAssets,
+    data_dir: &Path,
+    pack_result: &mut DesktopPackResult,
+) -> Result<()> {
+    const VFX_HELPER_COMPUTE_SHADERS: &[&str] = &[
+        "Shaders/VFXCopyBuffer.compute",
+        "Shaders/VFXFillIndirectArgs.compute",
+        "Shaders/UpdateStrips.compute",
+        "Shaders/Sort.compute",
+    ];
+    let Some(vfx_pkg) = project
+        .packages
+        .iter()
+        .find(|p| p.matches_name("com.unity.visualeffectgraph"))
+    else {
+        return Ok(());
+    };
+    let mut seen_guids: BTreeSet<String> = pack_result
+        .assets
+        .iter()
+        .map(|a| a.guid.to_ascii_lowercase())
+        .collect();
+    let standalone_lighting = project.settings.lighting_encodings("Standalone");
+    let mut staged = 0usize;
+    for rel in VFX_HELPER_COMPUTE_SHADERS {
+        let disk_path = vfx_pkg.root.join(rel);
+        if !disk_path.is_file() {
+            continue;
+        }
+        if stage_desktop_asset_entry(
+            project,
+            discovered,
+            &disk_path,
+            data_dir,
+            standalone_lighting,
+            &mut seen_guids,
+            pack_result,
+        )? {
+            staged += 1;
+        }
+    }
+    if staged > 0 {
+        pack_result
+            .assets
+            .sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
+    }
+    Ok(())
 }
 
 fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
@@ -6237,6 +6301,51 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         let plain_meta = parse_desktop_texture_meta(&plain_png, lighting).unwrap();
         assert_eq!(plain_meta.sprites.len(), 1);
         assert!(plain_meta.secondary_textures.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_desktop_scripted_importer_entry_includes_vfx_and_excludes_regular_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_desktop_vfx_scripted_check_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let make = |unity_path: &str, kind: &str| DesktopPackedAsset {
+            guid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+            unity_path: unity_path.to_string(),
+            pack_path: format!("assets/{unity_path}"),
+            kind: kind.to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+            audio: None,
+        };
+
+        assert!(is_desktop_scripted_importer_entry(
+            &dir,
+            &make("Assets/VFX/Flame.vfx", "vfx")
+        ));
+        assert!(is_desktop_scripted_importer_entry(
+            &dir,
+            &make("Assets/Shaders/Lit2D.shadergraph", "shader")
+        ));
+        assert!(!is_desktop_scripted_importer_entry(
+            &dir,
+            &make("Assets/Textures/Wall.png", "texture")
+        ));
+        assert!(!is_desktop_scripted_importer_entry(
+            &dir,
+            &make("Assets/Materials/Wall.mat", "yaml")
+        ));
+        assert!(!is_desktop_scripted_importer_entry(
+            &dir,
+            &make("Assets/Prefabs/Prop.prefab", "prefab")
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }

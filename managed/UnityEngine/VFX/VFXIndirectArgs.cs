@@ -22,6 +22,8 @@ namespace Unbound.Runtime
         internal static ComputeShader Load(string path, string without)
         {
             var shader = EditorHooks.Current.LoadAssetAtPath(path, typeof(ComputeShader)) as ComputeShader;
+            if (shader == null && AssetDatabaseRuntime.TryInfoByPath(path, out var info) && !string.IsNullOrEmpty(info.Guid))
+                shader = AssetDatabaseRuntime.Load(info.Guid, ComputeShaderImporter.FileId, typeof(ComputeShader)) as ComputeShader;
             if (shader != null) return UnityEngine.Object.Instantiate(shader);
             if (s_Missing.Add(path + without)) Debug.LogError($"Unbound: the Visual Effect Graph package's {path} was not found; {without}");
             return null;

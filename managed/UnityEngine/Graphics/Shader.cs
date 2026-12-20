@@ -1532,7 +1532,7 @@ namespace Unbound.Runtime
         /// where full built-in shader source trees are not present on disk.</summary>
         internal static Func<string, string> PackedSourceLookup;
 
-        static string Source(string name)
+        internal static string Source(string name)
         {
             if (PackedSourceLookup != null && !string.IsNullOrEmpty(name))
             {

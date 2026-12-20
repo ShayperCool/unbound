@@ -587,8 +587,20 @@ namespace Unbound.Runtime
         {
             if (Compat.AssetPostprocessorParityMeasured)
                 EditorHooks.Current.EnsureAssetPreprocessed(info.Path, "compute", info.Guid);
-            var source = System.IO.File.ReadAllText(info.File);
-            var shader = UnityEngine.ComputeShader.FromFile(info.File, System.IO.Path.GetFileNameWithoutExtension(info.Path), source);
+            string fileKey = info.File;
+            string source;
+            if (!string.IsNullOrEmpty(info.File) && System.IO.File.Exists(info.File))
+            {
+                source = System.IO.File.ReadAllText(info.File);
+            }
+            else
+            {
+                // Standalone players pack stripped `#pragma kernel` headers in `shader_headers`
+                // keyed by Unity asset path while compiled WGSL kernels live in `shaders.ushader`.
+                fileKey = !string.IsNullOrEmpty(info.Path) ? info.Path : info.File;
+                source = BuiltinShaders.Source(info.Path) ?? "";
+            }
+            var shader = UnityEngine.ComputeShader.FromFile(fileKey, System.IO.Path.GetFileNameWithoutExtension(info.Path), source);
             var file = new LoadedFile { MainObject = shader };
             file.Objects[FileId] = shader;
             return file;
