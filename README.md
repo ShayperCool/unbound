@@ -6,8 +6,8 @@ your C# scripts while the game runs. You can open the same files again in the Un
 
 ![Unbound Editor showing a selected hot air balloon above floating islands, with the Hierarchy and Inspector on either side](docs/images/unbound-editor.png)
 
-[Website](https://shaypercool.github.io/unbound-site/) · [Install](#install) ·
-[Open a project](#open-a-project) · [Try the example](#try-the-example) ·
+[Website](https://shaypercool.github.io/unbound-site/) · [Discord](https://discord.gg/PWeDB9STqA) ·
+[Install](#install) · [Open a project](#open-a-project) · [Try the example](#try-the-example) ·
 [CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity)
 
 ## Install
@@ -369,7 +369,8 @@ unbound report --packages-only -p /path/to/your-unity-project
 
 Both commands are read-only and automatically replace your home folder and project root with
 `<HOME>` and `<PROJECT>`. Add `-o report.txt` to save an untruncated report to a file (or `--full`
-for untruncated stdout).
+for untruncated stdout). You can also join the [Unbound Discord](https://discord.gg/PWeDB9STqA)
+for help, showcase, and package discussions.
 
 ## How it works
 

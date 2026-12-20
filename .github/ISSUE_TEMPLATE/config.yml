@@ -6,7 +6,6 @@ contact_links:
   - name: Roadmap
     url: https://github.com/ShayperCool/unbound/blob/main/docs/ROADMAP.md
     about: See what is currently planned and in progress for Unbound.
-  # Uncomment once the Discord invite link is created:
-  # - name: Discord Community
-  #   url: https://discord.gg/YOUR_INVITE_CODE
-  #   about: Ask questions, share projects, and discuss packages in English or Russian.
+  - name: Discord Community
+    url: https://discord.gg/PWeDB9STqA
+    about: Get help, share projects, and discuss packages or features with the Unbound community.
