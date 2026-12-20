@@ -648,12 +648,14 @@ impl eframe::App for Hub {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.page = Page::Projects;
         }
+        // The editor can cover the Hub as soon as its window opens. Launch events
+        // and queued downloads must advance even when eframe skips painting.
+        self.poll(ctx);
         ctx.request_repaint_after(Duration::from_millis(600));
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll(&ctx);
         self.draw(ui);
         self.show_dialog(&ctx);
         if ctx.will_discard() {
@@ -780,4 +782,48 @@ fn hub_tabs_and_input_controls_are_monochrome_in_both_themes() {
             }
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn hidden_hub_processes_launch_results_without_a_paint_pass() {
+    use eframe::App;
+    let ctx = egui::Context::default();
+    let mut hub = Hub::from_settings(
+        &ctx,
+        Options::default(),
+        Settings::default(),
+        ProjectsStore::default(),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("missing-project");
+    hub.opening = Some(Session::start(Request {
+        path: path.clone(),
+        engine: Engine {
+            executable: temp.path().join("missing-engine"),
+            version: "1.0.0".into(),
+            managed: false,
+            protocol: 1,
+        },
+        unity: None,
+        mode: Mode::Unbound,
+        theme: None,
+        approval: None,
+    }));
+    hub.dialog = Some(Dialog::Opening);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut input = egui::RawInput::default();
+    input
+        .viewports
+        .get_mut(&egui::ViewportId::ROOT)
+        .unwrap()
+        .minimized = Some(true);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while hub.opening.is_some() && Instant::now() < deadline {
+        let _ = ctx.run_logic(&input, |ctx| hub.logic(ctx, &mut frame));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(hub.opening.is_none());
+    assert!(hub.failures.contains_key(&path));
+    assert!(matches!(hub.dialog, Some(Dialog::Error { .. })));
 }
