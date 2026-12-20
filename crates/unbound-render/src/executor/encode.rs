@@ -1535,7 +1535,10 @@ impl UnityRenderer {
                                 }
                                 (Some((args, offset, false)), _) => rp.draw_indirect(args, *offset),
                                 (None, Some(md)) => {
-                                    if let Some(mdi_buf) = multi_draw_indirect_buf.as_ref() {
+                                    if let Some(mdi_buf) = multi_draw_indirect_buf.as_ref()
+                                        && (d.first_instance == 0
+                                            || self.gpu.indirect_first_instance)
+                                    {
                                         rp.multi_draw_indexed_indirect(
                                             mdi_buf,
                                             md.indirect_byte_offset,

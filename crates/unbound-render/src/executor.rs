@@ -565,6 +565,7 @@ struct GpuContext {
     /// True when the adapter supports `wgpu::DownlevelFlags::INDIRECT_EXECUTION` (draw/dispatch
     /// indirect buffers; false on downlevel adapters such as Apple2 iOS Simulator Metal).
     indirect_execution: bool,
+    indirect_first_instance: bool,
     /// True when the adapter supports `wgpu::DownlevelFlags::VIEW_FORMATS` (alternate sRGB views).
     view_formats_supported: bool,
     /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than

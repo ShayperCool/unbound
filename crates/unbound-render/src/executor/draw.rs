@@ -183,6 +183,29 @@ pub(super) fn effective_direct_instances(instances: u32, multiplier: u32) -> u32
 }
 
 impl UnityRenderer {
+    /// Attach a coalesced multi-draw indirect batch to a direct draw, patching per-range
+    /// instance count and `first_instance` when non-default.
+    pub(super) fn attach_multi_draw(
+        &mut self,
+        d: &mut PlannedDraw,
+        multi_draw: Option<MultiDrawBatch>,
+    ) {
+        if let Some(md) = multi_draw
+            && d.indirect.is_none()
+            && d.base_vertex == 0
+        {
+            if d.instances != 1 || d.first_instance != 0 {
+                let inst = d.instances.max(1);
+                let base = (md.indirect_byte_offset / 4) as usize;
+                for r in 0..md.range_count as usize {
+                    self.batch.multi_draw_indirect_args[base + r * 5 + 1] = inst;
+                    self.batch.multi_draw_indirect_args[base + r * 5 + 4] = d.first_instance;
+                }
+            }
+            d.multi_draw = Some(md);
+        }
+    }
+
     /// A direct draw where `SV_VertexID` counts from the draw's first vertex
     /// ([`first_vertex_binding`]).
     pub(super) fn draw_from_first_vertex(&self, d: &mut PlannedDraw) {

@@ -321,6 +321,9 @@ impl UnityRenderer {
         let readback_hub = readback::AsyncReadbackHub::new(device.clone());
         let downlevel = adapter.get_downlevel_capabilities().flags;
         let indirect_execution = downlevel.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION);
+        let indirect_first_instance = device
+            .features()
+            .contains(wgpu::Features::INDIRECT_FIRST_INSTANCE);
         let view_formats_supported = downlevel.contains(wgpu::DownlevelFlags::VIEW_FORMATS);
         #[cfg(target_os = "linux")]
         let vulkan_plugins = (unbound_graphics::current_device()
@@ -350,6 +353,7 @@ impl UnityRenderer {
                 warn_stored_depth_fallback: resources::warns_stored_depth_fallback(&adapter_info),
                 is_gles: adapter_info.backend == wgpu::Backend::Gl,
                 indirect_execution,
+                indirect_first_instance,
                 view_formats_supported,
                 vulkan_strict_shadow_compare: rendering_measured
                     && unbound_graphics::current_device() == unbound_compat::GraphicsDevice::Vulkan,
@@ -1956,22 +1960,40 @@ impl UnityRenderer {
                 .as_ref()
                 .is_some_and(|buffer| buffer.size() >= (mesh.index_bytes().len() as u64).max(16));
         self.invalidate_mesh_buffers(handle, keep_gpu_indices);
-        let (index, index_pattern_tag, uploaded_index_count) = if keep_unchanged_indices {
-            (reuse_index.unwrap(), old_idx_tag, old_idx_count)
-        } else if keep_gpu_indices {
-            (reuse_index.unwrap(), 0, 0)
-        } else {
-            (
-                self.write_mesh_buffer(
-                    reuse_index,
-                    mesh.index_bytes(),
-                    MESH_INDEX_USAGE,
-                    "unbound indices",
-                ),
-                mesh.index_pattern_tag,
-                mesh.index_count,
-            )
-        };
+        let (index, index_pattern_tag, uploaded_index_count, submesh_count) =
+            if keep_unchanged_indices {
+                (
+                    reuse_index.unwrap(),
+                    old_idx_tag,
+                    old_idx_count,
+                    mesh.index_count,
+                )
+            } else if keep_gpu_indices {
+                (reuse_index.unwrap(), 0, 0, mesh.index_count)
+            } else if mesh.indices_unchanged {
+                debug_assert!(
+                    !mesh.indices_unchanged,
+                    "indices_unchanged upload missed cached GPU index buffer for mesh {handle}"
+                );
+                (
+                    self.write_mesh_buffer(reuse_index, &[], MESH_INDEX_USAGE, "unbound indices"),
+                    0,
+                    0,
+                    0,
+                )
+            } else {
+                (
+                    self.write_mesh_buffer(
+                        reuse_index,
+                        mesh.index_bytes(),
+                        MESH_INDEX_USAGE,
+                        "unbound indices",
+                    ),
+                    mesh.index_pattern_tag,
+                    mesh.index_count,
+                    mesh.index_count,
+                )
+            };
         let index_format = if mesh.index_is_u16 && !keep_gpu_indices {
             wgpu::IndexFormat::Uint16
         } else {
@@ -1979,7 +2001,7 @@ impl UnityRenderer {
         };
         let submeshes = vec![resources::SubMesh {
             start: 0,
-            count: mesh.index_count,
+            count: submesh_count,
             quad_start: 0,
             quad_count: 0,
             base_vertex: 0,

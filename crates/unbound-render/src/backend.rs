@@ -1462,6 +1462,17 @@ impl RenderBackend for GpuBackend {
 
     fn upload_meshes_prepacked_batch(&self, meshes: Vec<(u64, owned::PrepackedMesh)>) {
         if !meshes.is_empty() {
+            if self
+                .0
+                .has_particle_gpu_index_cache
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                for (handle, mesh) in &meshes {
+                    if !mesh.indices_unchanged && mesh.index_pattern_tag == 0 {
+                        self.0.invalidate_particle_index_cache(*handle);
+                    }
+                }
+            }
             self.0.upload(Upload::UploadMeshPrepackedBatch(meshes));
         }
     }
