@@ -368,7 +368,8 @@ unbound report --packages-only -p /path/to/your-unity-project
 ```
 
 Both commands are read-only and automatically replace your home folder and project root with
-`<HOME>` and `<PROJECT>`. Add `-o report.txt` to save the output to a file.
+`<HOME>` and `<PROJECT>`. Add `-o report.txt` to save an untruncated report to a file (or `--full`
+for untruncated stdout).
 
 ## How it works
 

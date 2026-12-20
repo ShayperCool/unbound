@@ -20,7 +20,7 @@ body:
 
         > **Tips:**
         > - `unbound report` is **read-only** (it does not modify `Assets/`, `Packages/`, or `ProjectSettings/`) and **automatically redacts** your home folder and project root to `<HOME>` and `<PROJECT>`.
-        > - To save directly to a file instead of copying from the terminal, add `-o report.txt`. On macOS you can also pipe straight to the clipboard with `| pbcopy`.
+        > - To save a complete, untruncated report to a file (useful for large projects), add `-o report.txt` (or pass `--full` for stdout). On macOS you can also pipe straight to the clipboard with `| pbcopy`.
         > - To target a specific scene or build target, add `--scene Assets/Scenes/Main.unity` or `--target Android`. If the smoke test hangs on your machine, add `--no-run`.
 
         The command prints a block like this:

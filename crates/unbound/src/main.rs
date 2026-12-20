@@ -525,7 +525,11 @@ enum Command {
         /// Keep full local paths instead of redacting the home directory and project root.
         #[arg(long)]
         no_redact: bool,
-        /// Write the report to this file instead of printing it to stdout.
+        /// Do not truncate grouped compile errors, API gaps, doctor lists, packages, or smoke
+        /// test output (also enabled automatically when writing to a file with `-o`).
+        #[arg(long)]
+        full: bool,
+        /// Write the full, untruncated report to this file instead of printing it to stdout.
         #[arg(long, short = 'o', value_name = "FILE")]
         output: Option<PathBuf>,
         /// Emit the structured report as JSON instead of the pasteable text block.
@@ -1334,6 +1338,7 @@ fn main() -> anyhow::Result<()> {
             no_doctor,
             no_run,
             no_redact,
+            full,
             output,
             json,
         } => report::report(report::ReportArgs {
@@ -1347,6 +1352,7 @@ fn main() -> anyhow::Result<()> {
             no_doctor,
             no_run,
             no_redact,
+            full,
             output,
             json,
         }),
@@ -2782,6 +2788,7 @@ mod cli_tests {
                 timeout,
                 no_run,
                 no_redact,
+                full,
                 json,
                 ..
             }) => {
@@ -2791,6 +2798,7 @@ mod cli_tests {
                 assert_eq!(timeout, 45);
                 assert!(!no_run);
                 assert!(!no_redact);
+                assert!(!full);
                 assert!(!json);
             }
             _ => panic!("expected Command::Report"),
@@ -2803,6 +2811,7 @@ mod cli_tests {
             "--package-provider=hybrid",
             "report",
             "--packages-only",
+            "--full",
             "-p",
             "/proj",
             "-o",
@@ -2814,10 +2823,12 @@ mod cli_tests {
         match pkg_cli.command {
             Some(Command::Report {
                 packages_only,
+                full,
                 output,
                 ..
             }) => {
                 assert!(packages_only);
+                assert!(full);
                 assert_eq!(output, Some(PathBuf::from("/tmp/out.txt")));
             }
             _ => panic!("expected Command::Report --packages-only"),

@@ -9,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::Serialize;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command as ProcessCommand, Stdio},
@@ -25,13 +25,14 @@ const END_LAUNCH_MARKER: &str = "===== END UNBOUND DIAGNOSTIC REPORT =====";
 const BEGIN_PACKAGE_MARKER: &str = "===== BEGIN UNBOUND PACKAGE REPORT =====";
 const END_PACKAGE_MARKER: &str = "===== END UNBOUND PACKAGE REPORT =====";
 
-const MAX_COMPILE_ERRORS: usize = 40;
+const MAX_COMPILE_ERROR_GROUPS: usize = 40;
 const MAX_API_GAP_TYPES: usize = 15;
 const MAX_API_GAP_MEMBERS: usize = 20;
 const MAX_DOCTOR_ITEMS: usize = 20;
 const MAX_UNSUPPORTED_MESSAGES: usize = 15;
 const MAX_PACKAGES_LISTED: usize = 60;
 const MAX_ASSET_PROBLEMS: usize = 10;
+const MAX_SHADER_SUBS_SHOWN: usize = 10;
 const MAX_SMOKE_TAIL_LINES: usize = 60;
 const MAX_SMOKE_TAIL_BYTES: usize = 12 * 1024;
 const POLL_INTERVAL_MS: u64 = 50;
@@ -47,6 +48,7 @@ pub struct ReportArgs {
     pub no_doctor: bool,
     pub no_run: bool,
     pub no_redact: bool,
+    pub full: bool,
     pub output: Option<PathBuf>,
     pub json: bool,
 }
@@ -56,6 +58,7 @@ pub struct ReportArgs {
 struct DiagnosticReport {
     kind: &'static str,
     redacted: bool,
+    full: bool,
     environment: EnvironmentInfo,
     project: ProjectSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -121,6 +124,36 @@ struct ManifestPackageEntry {
     category: &'static str,
 }
 
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct CompileErrorGroup {
+    assembly: String,
+    id: String,
+    message: String,
+    count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_location: Option<String>,
+}
+
+impl CompileErrorGroup {
+    fn format_line(&self) -> String {
+        let code_prefix = if self.id.is_empty() {
+            String::new()
+        } else {
+            format!("{}: ", self.id)
+        };
+        match (self.count, self.first_location.as_deref()) {
+            (1, Some(loc)) => format!("[{}] {loc}: {code_prefix}{}", self.assembly, self.message),
+            (1, None) => format!("[{}] {code_prefix}{}", self.assembly, self.message),
+            (n, Some(loc)) => format!(
+                "[{}] (x{n}, first at {loc}) {code_prefix}{}",
+                self.assembly, self.message
+            ),
+            (n, None) => format!("[{}] (x{n}) {code_prefix}{}", self.assembly, self.message),
+        }
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CompileSummary {
@@ -130,8 +163,10 @@ struct CompileSummary {
     cached: usize,
     failed: usize,
     skipped: usize,
+    failed_assemblies: Vec<String>,
     total_errors: usize,
-    errors: Vec<String>,
+    unique_errors: usize,
+    error_groups: Vec<CompileErrorGroup>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }
@@ -477,6 +512,7 @@ fn run_launch_smoke_test(
     args: &ReportArgs,
     target: &str,
     redactor: &Redactor,
+    full_output: bool,
 ) -> LaunchSmokeSummary {
     let start = Instant::now();
     let exe = match std::env::current_exe() {
@@ -575,8 +611,11 @@ fn run_launch_smoke_test(
     let mut combined = stdout_thread.join().unwrap_or_default();
     combined.extend(stderr_thread.join().unwrap_or_default());
     let redacted_lines: Vec<String> = combined.iter().map(|l| redactor.redact(l)).collect();
-    let (tail_lines, output_truncated) =
-        tail_lines_bounded(&redacted_lines, MAX_SMOKE_TAIL_LINES, MAX_SMOKE_TAIL_BYTES);
+    let (tail_lines, output_truncated) = if full_output {
+        (redacted_lines.clone(), false)
+    } else {
+        tail_lines_bounded(&redacted_lines, MAX_SMOKE_TAIL_LINES, MAX_SMOKE_TAIL_BYTES)
+    };
 
     let exit_code = exit_status.and_then(|s| s.code());
     let status = if timed_out {
@@ -630,6 +669,7 @@ pub fn report(args: ReportArgs) -> Result<()> {
 
     let home = unbound_project::install::home();
     let redactor = Redactor::new(!args.no_redact, project_path, Some(&home));
+    let full_output = args.full || args.output.is_some();
     let target = args.project.resolved_target();
     let compile_mode = commands::mode(&args.project);
 
@@ -772,10 +812,15 @@ pub fn report(args: ReportArgs) -> Result<()> {
             let db = project.asset_db();
             asset_count = Some(db.len());
             asset_problem_count = Some(db.problems.len());
+            let problem_limit = if full_output {
+                usize::MAX
+            } else {
+                MAX_ASSET_PROBLEMS
+            };
             asset_problems_sample = db
                 .problems
                 .iter()
-                .take(MAX_ASSET_PROBLEMS)
+                .take(problem_limit)
                 .map(|p| redactor.redact(&p.to_string()))
                 .collect();
 
@@ -794,6 +839,7 @@ pub fn report(args: ReportArgs) -> Result<()> {
                     &target,
                     runtime_res.as_ref().expect("runtime initialized"),
                     &redactor,
+                    full_output,
                 );
                 compile_succeeded = c_sum.failed == 0 && c_sum.error.is_none();
                 compile_summary = Some(c_sum);
@@ -802,7 +848,12 @@ pub fn report(args: ReportArgs) -> Result<()> {
                     && let Some((runtime, compiled, request)) = compiled_pair
                 {
                     api_gaps_summary = Some(run_api_gaps_section(
-                        project, runtime, &compiled, &request, &redactor,
+                        project,
+                        runtime,
+                        &compiled,
+                        &request,
+                        &redactor,
+                        full_output,
                     ));
                 }
             }
@@ -851,7 +902,12 @@ pub fn report(args: ReportArgs) -> Result<()> {
                         tail_lines: Vec::new(),
                     });
                 } else {
-                    launch_smoke = Some(run_launch_smoke_test(&args, &target, &redactor));
+                    launch_smoke = Some(run_launch_smoke_test(
+                        &args,
+                        &target,
+                        &redactor,
+                        full_output,
+                    ));
                 }
             }
         }
@@ -881,6 +937,7 @@ pub fn report(args: ReportArgs) -> Result<()> {
     let report = DiagnosticReport {
         kind: if args.packages { "packages" } else { "launch" },
         redacted: !args.no_redact,
+        full: full_output,
         environment,
         project: project_summary,
         package_readiness,
@@ -926,12 +983,78 @@ type CompiledBundle<'a> = (
     unbound_project::compile::CompileRequest,
 );
 
+fn group_compile_errors(
+    assemblies: &[unbound_project::compile::AssemblyResult],
+    redactor: &Redactor,
+    limit: Option<usize>,
+) -> (Vec<String>, usize, usize, usize, Vec<CompileErrorGroup>) {
+    let mut failed_assemblies = Vec::new();
+    let mut total_errors = 0usize;
+    let mut skipped = 0usize;
+    // Key: (assembly_name, diagnostic_id, redacted_message) -> (first_order, CompileErrorGroup)
+    let mut grouped: BTreeMap<(String, String, String), (usize, CompileErrorGroup)> =
+        BTreeMap::new();
+    let mut next_order = 0usize;
+
+    for assembly in assemblies {
+        if assembly.status == "failed" {
+            failed_assemblies.push(assembly.name.clone());
+            for err in &assembly.errors {
+                total_errors += 1;
+                let msg = redactor.redact(&err.message);
+                let key = (assembly.name.clone(), err.id.clone(), msg.clone());
+                let entry = grouped.entry(key).or_insert_with(|| {
+                    let order = next_order;
+                    next_order += 1;
+                    let first_location = err.file.as_deref().map(|f| {
+                        let f = redactor.redact(f);
+                        if err.line > 0 {
+                            format!("{f}({},{})", err.line, err.column)
+                        } else {
+                            f
+                        }
+                    });
+                    (
+                        order,
+                        CompileErrorGroup {
+                            assembly: assembly.name.clone(),
+                            id: err.id.clone(),
+                            message: msg,
+                            count: 0,
+                            first_location,
+                        },
+                    )
+                });
+                entry.1.count += 1;
+            }
+        } else if assembly.status == "skipped" {
+            skipped += 1;
+        }
+    }
+
+    let mut ordered: Vec<(usize, CompileErrorGroup)> = grouped.into_values().collect();
+    ordered.sort_by(|a, b| b.1.count.cmp(&a.1.count).then_with(|| a.0.cmp(&b.0)));
+    let unique_errors = ordered.len();
+    let groups = match limit {
+        Some(max) => ordered.into_iter().take(max).map(|(_, g)| g).collect(),
+        None => ordered.into_iter().map(|(_, g)| g).collect(),
+    };
+    (
+        failed_assemblies,
+        skipped,
+        total_errors,
+        unique_errors,
+        groups,
+    )
+}
+
 fn run_compile_section<'a>(
     project: &Project,
     compile_mode: CompileMode,
     target: &str,
     runtime_res: &'a Result<unbound_host::ManagedRuntime>,
     redactor: &Redactor,
+    full_output: bool,
 ) -> (CompileSummary, Option<CompiledBundle<'a>>) {
     let runtime = match runtime_res {
         Ok(rt) => rt,
@@ -944,8 +1067,10 @@ fn run_compile_section<'a>(
                     cached: 0,
                     failed: 0,
                     skipped: 0,
+                    failed_assemblies: Vec::new(),
                     total_errors: 0,
-                    errors: Vec::new(),
+                    unique_errors: 0,
+                    error_groups: Vec::new(),
                     error: Some(redactor.redact(&format!("managed runtime start failed: {err:#}"))),
                 },
                 None,
@@ -964,8 +1089,10 @@ fn run_compile_section<'a>(
                     cached: 0,
                     failed: 0,
                     skipped: 0,
+                    failed_assemblies: Vec::new(),
                     total_errors: 0,
-                    errors: Vec::new(),
+                    unique_errors: 0,
+                    error_groups: Vec::new(),
                     error: Some(redactor.redact(&format!("script graph failed: {err:#}"))),
                 },
                 None,
@@ -991,8 +1118,10 @@ fn run_compile_section<'a>(
                         cached: 0,
                         failed: 0,
                         skipped: 0,
+                        failed_assemblies: Vec::new(),
                         total_errors: 0,
-                        errors: Vec::new(),
+                        unique_errors: 0,
+                        error_groups: Vec::new(),
                         error: Some(redactor.redact(&format!("compile call failed: {err:#}"))),
                     },
                     None,
@@ -1000,25 +1129,9 @@ fn run_compile_section<'a>(
             }
         };
 
-    let mut errors = Vec::new();
-    let mut total_errors = 0usize;
-    let mut skipped = 0usize;
-    for assembly in &response.assemblies {
-        if assembly.status == "failed" {
-            for err in &assembly.errors {
-                total_errors += 1;
-                if errors.len() < MAX_COMPILE_ERRORS {
-                    errors.push(format!(
-                        "[{}] {}",
-                        assembly.name,
-                        redactor.redact(&err.to_string())
-                    ));
-                }
-            }
-        } else if assembly.status == "skipped" {
-            skipped += 1;
-        }
-    }
+    let limit = (!full_output).then_some(MAX_COMPILE_ERROR_GROUPS);
+    let (failed_assemblies, skipped, total_errors, unique_errors, error_groups) =
+        group_compile_errors(&response.assemblies, redactor, limit);
 
     let status = if response.failed == 0 {
         "ok".to_string()
@@ -1033,8 +1146,10 @@ fn run_compile_section<'a>(
         cached: response.cached as usize,
         failed: response.failed as usize,
         skipped,
+        failed_assemblies,
         total_errors,
-        errors,
+        unique_errors,
+        error_groups,
         error: None,
     };
     let any_dll = response.assemblies.iter().any(|a| a.dll.is_some());
@@ -1048,6 +1163,7 @@ fn run_api_gaps_section(
     compiled: &unbound_project::compile::CompileResponse,
     request: &unbound_project::compile::CompileRequest,
     redactor: &Redactor,
+    full_output: bool,
 ) -> ApiGapsSummary {
     let raw = match commands::query_api_gaps_raw(project, runtime, compiled, request) {
         Ok(b) => b,
@@ -1084,10 +1200,21 @@ fn run_api_gaps_section(
         }
     };
 
+    let type_limit = if full_output {
+        usize::MAX
+    } else {
+        MAX_API_GAP_TYPES
+    };
+    let member_limit = if full_output {
+        usize::MAX
+    } else {
+        MAX_API_GAP_MEMBERS
+    };
+
     let top_missing_types = report
         .missing_types
         .iter()
-        .take(MAX_API_GAP_TYPES)
+        .take(type_limit)
         .map(|t| {
             format!(
                 "{:>5}x  {} [{}] ({}){}",
@@ -1109,7 +1236,7 @@ fn run_api_gaps_section(
     let missing_members_total = members.len();
     let top_missing_members = members
         .into_iter()
-        .take(MAX_API_GAP_MEMBERS)
+        .take(member_limit)
         .map(|(type_name, m)| {
             let mut kind = if m.kind == "method" {
                 String::new()
@@ -1187,6 +1314,12 @@ fn format_package_report(report: &DiagnosticReport) -> String {
     let _ = writeln!(out, "{BEGIN_PACKAGE_MARKER}");
     push_env_header(&mut out, report);
 
+    let pkg_limit = if report.full {
+        usize::MAX
+    } else {
+        MAX_PACKAGES_LISTED
+    };
+
     if let Some(readiness) = &report.package_readiness {
         let _ = writeln!(
             out,
@@ -1235,19 +1368,14 @@ fn format_package_report(report: &DiagnosticReport) -> String {
             report.project.manifest_packages.len(),
             report.project.manifest_module_count
         );
-        for pkg in report
-            .project
-            .manifest_packages
-            .iter()
-            .take(MAX_PACKAGES_LISTED)
-        {
+        for pkg in report.project.manifest_packages.iter().take(pkg_limit) {
             let _ = writeln!(out, "  - {}@{} [{}]", pkg.name, pkg.spec, pkg.category);
         }
-        if report.project.manifest_packages.len() > MAX_PACKAGES_LISTED {
+        if report.project.manifest_packages.len() > pkg_limit {
             let _ = writeln!(
                 out,
-                "  ... (+{} more packages)",
-                report.project.manifest_packages.len() - MAX_PACKAGES_LISTED
+                "  ... (+{} more packages; re-run with --full or -o report.txt for all)",
+                report.project.manifest_packages.len() - pkg_limit
             );
         }
     }
@@ -1263,14 +1391,14 @@ fn format_package_report(report: &DiagnosticReport) -> String {
             out,
             "\nThird-party / Git / local packages in manifest.json:"
         );
-        for pkg in other_pkgs.iter().take(MAX_PACKAGES_LISTED) {
+        for pkg in other_pkgs.iter().take(pkg_limit) {
             let _ = writeln!(out, "  - {}@{} [{}]", pkg.name, pkg.spec, pkg.category);
         }
-        if other_pkgs.len() > MAX_PACKAGES_LISTED {
+        if other_pkgs.len() > pkg_limit {
             let _ = writeln!(
                 out,
-                "  ... (+{} more)",
-                other_pkgs.len() - MAX_PACKAGES_LISTED
+                "  ... (+{} more; re-run with --full or -o report.txt for all)",
+                other_pkgs.len() - pkg_limit
             );
         }
     }
@@ -1339,6 +1467,27 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
         let _ = writeln!(out, "  asset problem: {p}");
     }
 
+    let pkg_limit = if report.full {
+        usize::MAX
+    } else {
+        MAX_PACKAGES_LISTED
+    };
+    let doctor_limit = if report.full {
+        usize::MAX
+    } else {
+        MAX_DOCTOR_ITEMS
+    };
+    let msg_limit = if report.full {
+        usize::MAX
+    } else {
+        MAX_UNSUPPORTED_MESSAGES
+    };
+    let shader_sub_limit = if report.full {
+        usize::MAX
+    } else {
+        MAX_SHADER_SUBS_SHOWN
+    };
+
     // Manifest packages (compact)
     if !proj.manifest_packages.is_empty() {
         let _ = writeln!(
@@ -1346,23 +1495,31 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
             "\n[Packages ({} non-module)]",
             proj.manifest_packages.len()
         );
-        for pkg in proj.manifest_packages.iter().take(MAX_PACKAGES_LISTED) {
+        for pkg in proj.manifest_packages.iter().take(pkg_limit) {
             let _ = writeln!(out, "  {}@{} [{}]", pkg.name, pkg.spec, pkg.category);
         }
-        if proj.manifest_packages.len() > MAX_PACKAGES_LISTED {
+        if proj.manifest_packages.len() > pkg_limit {
             let _ = writeln!(
                 out,
-                "  ... (+{} more packages)",
-                proj.manifest_packages.len() - MAX_PACKAGES_LISTED
+                "  ... (+{} more packages; re-run with --full or -o report.txt for all)",
+                proj.manifest_packages.len() - pkg_limit
             );
         }
     }
 
     // Compile section
     if let Some(compile) = &report.compile {
+        let error_counts = if compile.total_errors > 0 {
+            format!(
+                "; {} errors, {} unique",
+                compile.total_errors, compile.unique_errors
+            )
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "\n[Compile] {} ({} total: {} compiled, {} cached, {} failed, {} skipped)",
+            "\n[Compile] {} ({} total: {} compiled, {} cached, {} failed, {} skipped{error_counts})",
             compile.status,
             compile.total_assemblies,
             compile.compiled,
@@ -1370,17 +1527,24 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
             compile.failed,
             compile.skipped
         );
+        if !compile.failed_assemblies.is_empty() {
+            let _ = writeln!(
+                out,
+                "  failed assemblies: {}",
+                compile.failed_assemblies.join(", ")
+            );
+        }
         if let Some(err) = &compile.error {
             let _ = writeln!(out, "  error: {err}");
         }
-        for line in &compile.errors {
-            let _ = writeln!(out, "  {line}");
+        for group in &compile.error_groups {
+            let _ = writeln!(out, "  {}", group.format_line());
         }
-        if compile.total_errors > compile.errors.len() {
+        if compile.unique_errors > compile.error_groups.len() {
             let _ = writeln!(
                 out,
-                "  ... (+{} more compile errors)",
-                compile.total_errors - compile.errors.len()
+                "  ... (+{} more unique compile errors; re-run with --full or -o report.txt for all)",
+                compile.unique_errors - compile.error_groups.len()
             );
         }
     }
@@ -1444,7 +1608,7 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
             ] {
                 if !list.is_empty() {
                     let _ = writeln!(out, "  {label}:");
-                    for item in list.iter().take(MAX_DOCTOR_ITEMS) {
+                    for item in list.iter().take(doctor_limit) {
                         let _ = writeln!(
                             out,
                             "    - {} (class {}, {} objs in {} files): {}",
@@ -1455,8 +1619,12 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
                             item.detail
                         );
                     }
-                    if list.len() > MAX_DOCTOR_ITEMS {
-                        let _ = writeln!(out, "    ... (+{} more)", list.len() - MAX_DOCTOR_ITEMS);
+                    if list.len() > doctor_limit {
+                        let _ = writeln!(
+                            out,
+                            "    ... (+{} more; re-run with --full or -o report.txt for all)",
+                            list.len() - doctor_limit
+                        );
                     }
                 }
             }
@@ -1490,14 +1658,14 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
                     "  unsupported script messages ({}):",
                     s.unsupported_messages.len()
                 );
-                for msg in s.unsupported_messages.iter().take(MAX_UNSUPPORTED_MESSAGES) {
+                for msg in s.unsupported_messages.iter().take(msg_limit) {
                     let _ = writeln!(out, "    - {msg}");
                 }
-                if s.unsupported_messages.len() > MAX_UNSUPPORTED_MESSAGES {
+                if s.unsupported_messages.len() > msg_limit {
                     let _ = writeln!(
                         out,
-                        "    ... (+{} more)",
-                        s.unsupported_messages.len() - MAX_UNSUPPORTED_MESSAGES
+                        "    ... (+{} more; re-run with --full or -o report.txt for all)",
+                        s.unsupported_messages.len() - msg_limit
                     );
                 }
             }
@@ -1516,8 +1684,19 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
                     s.shader_substitutions_total,
                     s.shader_substitutions_unmeasured.len()
                 );
-                for sub in s.shader_substitutions_unmeasured.iter().take(10) {
+                for sub in s
+                    .shader_substitutions_unmeasured
+                    .iter()
+                    .take(shader_sub_limit)
+                {
                     let _ = writeln!(out, "    - [unmeasured] {sub}");
+                }
+                if s.shader_substitutions_unmeasured.len() > shader_sub_limit {
+                    let _ = writeln!(
+                        out,
+                        "    ... (+{} more unmeasured; re-run with --full or -o report.txt for all)",
+                        s.shader_substitutions_unmeasured.len() - shader_sub_limit
+                    );
                 }
             }
             if let Some(atlases) = &s.play_mode_sprite_atlases {
@@ -1556,7 +1735,6 @@ fn format_launch_report(report: &DiagnosticReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     #[test]
     fn redactor_replaces_project_before_home_and_strips_ansi() {
@@ -1696,10 +1874,97 @@ mod tests {
     }
 
     #[test]
+    fn group_compile_errors_deduplicates_sorts_by_count_and_honors_limit() {
+        use unbound_project::compile::{AssemblyResult, DiagnosticInfo};
+
+        let project = Path::new("/Users/alice/MyGame");
+        let redactor = Redactor::new(true, project, Some(Path::new("/Users/alice")));
+
+        let mut asm_a_errors = Vec::new();
+        for i in 1..=50u32 {
+            asm_a_errors.push(DiagnosticInfo {
+                id: "CS0246".to_string(),
+                message: "The type or namespace name 'MissingType' could not be found".to_string(),
+                file: Some(format!("/Users/alice/MyGame/Assets/File{i}.cs")),
+                line: i,
+                column: 10,
+            });
+        }
+        asm_a_errors.push(DiagnosticInfo {
+            id: "CS0103".to_string(),
+            message: "The name 'Foo' does not exist".to_string(),
+            file: Some("/Users/alice/MyGame/Assets/Other.cs".to_string()),
+            line: 7,
+            column: 4,
+        });
+
+        let assemblies = vec![
+            AssemblyResult {
+                name: "Assembly-A".to_string(),
+                status: "failed".to_string(),
+                errors: asm_a_errors,
+                ..Default::default()
+            },
+            AssemblyResult {
+                name: "Assembly-B".to_string(),
+                status: "failed".to_string(),
+                errors: vec![
+                    DiagnosticInfo {
+                        id: "CS0234".to_string(),
+                        message: "Namespace 'Bar' does not exist".to_string(),
+                        file: Some("/Users/alice/MyGame/Assets/B1.cs".to_string()),
+                        line: 2,
+                        column: 1,
+                    },
+                    DiagnosticInfo {
+                        id: "CS0234".to_string(),
+                        message: "Namespace 'Bar' does not exist".to_string(),
+                        file: Some("/Users/alice/MyGame/Assets/B2.cs".to_string()),
+                        line: 3,
+                        column: 1,
+                    },
+                ],
+                ..Default::default()
+            },
+            AssemblyResult {
+                name: "Assembly-C".to_string(),
+                status: "skipped".to_string(),
+                ..Default::default()
+            },
+        ];
+
+        // With limit = Some(2), both Assembly-A (x50) and Assembly-B (x2) appear before the x1 error.
+        let (failed_asms, skipped, total, unique, limited) =
+            group_compile_errors(&assemblies, &redactor, Some(2));
+        assert_eq!(failed_asms, vec!["Assembly-A", "Assembly-B"]);
+        assert_eq!(skipped, 1);
+        assert_eq!(total, 53);
+        assert_eq!(unique, 3);
+        assert_eq!(limited.len(), 2);
+        assert_eq!(limited[0].assembly, "Assembly-A");
+        assert_eq!(limited[0].count, 50);
+        assert_eq!(
+            limited[0].format_line(),
+            "[Assembly-A] (x50, first at <PROJECT>/Assets/File1.cs(1,10)) CS0246: The type or namespace name 'MissingType' could not be found"
+        );
+        assert_eq!(limited[1].assembly, "Assembly-B");
+        assert_eq!(limited[1].count, 2);
+
+        // With limit = None (--full or -o), all 3 unique groups are kept.
+        let (_, _, _, _, unlimited) = group_compile_errors(&assemblies, &redactor, None);
+        assert_eq!(unlimited.len(), 3);
+        assert_eq!(
+            unlimited[2].format_line(),
+            "[Assembly-A] <PROJECT>/Assets/Other.cs(7,4): CS0103: The name 'Foo' does not exist"
+        );
+    }
+
+    #[test]
     fn formatted_reports_emit_copy_paste_markers() {
         let sample = DiagnosticReport {
             kind: "packages",
             redacted: true,
+            full: false,
             environment: EnvironmentInfo {
                 unbound_version: "6.0.3".to_string(),
                 os: "macos".to_string(),
