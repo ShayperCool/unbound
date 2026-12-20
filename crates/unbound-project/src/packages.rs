@@ -918,33 +918,113 @@ impl UnboundPackageIndex {
             })
     }
 
-    /// Resolves a direct `com.unbound.*` dependency by package name and requested version.
-    fn select_direct(
-        &self,
-        unbound_name: &str,
-        requested_version: &str,
-    ) -> Option<&IndexedUnboundPackage> {
-        let candidates = self.by_name.get(unbound_name)?;
-        if let Some(exact) = candidates.iter().find(|c| c.version == requested_version) {
-            return Some(exact);
-        }
-        // Bare versions allow a newer release on the same major line. An explicit range
-        // in a replacement's dependencies must constrain the selection as written.
-        let req_ver = semver::Version::parse(requested_version);
-        candidates
+    /// A saved compatible choice wins even if the exact version has since been published.
+    fn select_direct(&self, name: &str, requirements: &[&str]) -> Option<&IndexedUnboundPackage> {
+        self.by_name
+            .get(name)?
             .iter()
-            .filter(|c| match (&req_ver, &c.pkg_ver) {
-                (Some(r), Some(v)) => v.major() == r.major() && v >= r,
-                (None, Some(_)) => semver::matches_range(requested_version, &c.version),
-                _ => false,
+            .filter(|candidate| {
+                requirements
+                    .iter()
+                    .all(|req| direct_match(req, &candidate.version))
             })
-            .max_by(|a, b| {
-                (a.pinned, a.pkg_ver.as_ref(), Reverse(a.dir_idx)).cmp(&(
-                    b.pinned,
-                    b.pkg_ver.as_ref(),
-                    Reverse(b.dir_idx),
-                ))
+            .max_by_key(|candidate| {
+                (
+                    candidate.pinned,
+                    requirements.contains(&candidate.version.as_str()),
+                    candidate.pkg_ver.as_ref(),
+                    Reverse(candidate.dir_idx),
+                )
             })
+    }
+
+    /// Unity's lock does not describe the dependencies of Unbound replacements. Check the
+    /// final graph, including requests that were deduplicated while visiting the same package.
+    /// Replay from the roots when an intersection requires changing a provisional version,
+    /// since its dependencies may be entirely different.
+    fn check_direct(
+        &self,
+        resolution: &Resolution,
+        roots: &[PackageRequest],
+        builtin: &Path,
+        planning: Option<&hub::Planning<'_>>,
+        agreed: &mut BTreeMap<String, PathBuf>,
+    ) -> Result<bool> {
+        let mut needs = BTreeMap::<String, Vec<(String, String)>>::new();
+        let mut selected = HashMap::new();
+        for (name, (version, source, _), _) in roots {
+            if name.starts_with("com.unbound.") && source == "registry" {
+                needs
+                    .entry(name.clone())
+                    .or_default()
+                    .push(("Project".into(), version.clone()));
+            }
+        }
+        for package in &resolution.packages {
+            if package.name.starts_with("com.unbound.") {
+                selected.insert(package.name.as_str(), package);
+            }
+            if package.source != PackageSource::Unbound {
+                continue;
+            }
+            for (name, (required, _, _), _) in dependency_requests(&package.root, builtin, planning)
+            {
+                if name.starts_with("com.unbound.") {
+                    needs
+                        .entry(name)
+                        .or_default()
+                        .push((format!("{}@{}", package.name, package.version), required));
+                }
+            }
+        }
+        let mut changed = false;
+        for (name, requests) in needs {
+            let Some(package) = selected.get(name.as_str()) else {
+                // Missing packages are reported separately so Hub can check the catalog.
+                continue;
+            };
+            let requirements: Vec<_> = requests.iter().map(|(_, req)| req.as_str()).collect();
+            if requirements
+                .iter()
+                .all(|req| direct_match(req, &package.version))
+            {
+                continue;
+            }
+            if package.source == PackageSource::Unbound
+                && package.replaces.is_none()
+                && let Some(candidate) = self.select_direct(&name, &requirements)
+                && agreed.get(&name) != Some(&candidate.root)
+            {
+                agreed.insert(name, candidate.root.clone());
+                changed = true;
+                continue;
+            }
+            let details = requests
+                .iter()
+                .map(|(owner, req)| format!("{owner} requires {req}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "Conflicting requirements for {name} (selected {}). {details}",
+                package.version
+            );
+        }
+        Ok(changed)
+    }
+}
+
+/// Bare versions are minimums on their own major line. Ranges constrain every candidate.
+fn direct_match(requirement: &str, version: &str) -> bool {
+    if requirement == version {
+        return true;
+    }
+    match (
+        semver::Version::parse(requirement),
+        semver::Version::parse(version),
+    ) {
+        (Some(r), Some(v)) => v.major() == r.major() && v >= r,
+        (None, Some(_)) => semver::matches_range(requirement, version),
+        _ => false,
     }
 }
 
@@ -1102,9 +1182,10 @@ fn resolve_inner(
         (String, String, String, Option<String>),
         (PathBuf, PackageSource, String),
     > = BTreeMap::new();
-    let mut resolve_requests = |mut queue: Vec<PackageRequest>,
-                                expand: bool,
-                                floors: &BTreeMap<String, String>|
+    let mut resolve_once = |mut queue: Vec<PackageRequest>,
+                            expand: bool,
+                            floors: &BTreeMap<String, String>,
+                            agreed: &BTreeMap<String, PathBuf>|
      -> Result<Resolution> {
         let mut resolution = Resolution::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
@@ -1142,7 +1223,11 @@ fn resolve_inner(
             }
             // Without a lock, a package asked for again at a higher version replaces the first.
             if let Some(previous) = seen.get(&name) {
-                if !has_lock && source == "registry" && newer(&version, previous) {
+                if !has_lock
+                    && source == "registry"
+                    && !name.starts_with("com.unbound.")
+                    && newer(&version, previous)
+                {
                     resolution
                         .packages
                         .retain(|p| p.name != name && p.replaces.as_deref() != Some(name.as_str()));
@@ -1281,9 +1366,13 @@ fn resolve_inner(
             // package's own `package.json`).
             if name.starts_with("com.unbound.")
                 && source == "registry"
-                && let Some(chosen) = unbound_index
-                    .as_ref()
-                    .and_then(|idx| idx.select_direct(&name, &version))
+                && let Some(chosen) =
+                    unbound_index
+                        .as_ref()
+                        .and_then(|idx| match agreed.get(&name) {
+                            Some(root) => idx.by_name.get(&name)?.iter().find(|p| &p.root == root),
+                            None => idx.select_direct(&name, &[&version]),
+                        })
             {
                 let resolved_root = chosen.root.clone();
                 let resolved_version = chosen.version.clone();
@@ -1569,8 +1658,33 @@ fn resolve_inner(
             .sort_by(|a, b| a.name.cmp(&b.name));
         Ok(resolution)
     };
+    let mut resolve_requests = |queue: &[PackageRequest],
+                                expand,
+                                floors: &BTreeMap<String, String>|
+     -> Result<Resolution> {
+        let mut agreed = BTreeMap::new();
+        let mut previous = BTreeSet::new();
+        let notices = planning.map(|p| (p, p.notices.borrow().clone()));
+        loop {
+            let resolution = resolve_once(queue.to_vec(), expand, floors, &agreed)?;
+            if let Some(index) = &unbound_index
+                && index.check_direct(&resolution, &roots, &builtin, planning, &mut agreed)?
+            {
+                anyhow::ensure!(
+                    previous.insert(agreed.clone()),
+                    "Unbound package requirements do not converge"
+                );
+                // Discard requests reached only through a superseded replacement.
+                if let Some((plan, before)) = &notices {
+                    plan.notices.borrow_mut().clone_from(before);
+                }
+                continue;
+            }
+            return Ok(resolution);
+        }
+    };
     let mut floors: BTreeMap<String, String> = BTreeMap::new();
-    let mut resolution = resolve_requests(roots.clone(), !has_lock, &floors)?;
+    let mut resolution = resolve_requests(&roots, !has_lock, &floors)?;
     if reconcile {
         // A provisional choice can leave requirements behind even for packages still used
         // elsewhere. Replay only the requirements of the currently selected, reachable packages.
@@ -1645,12 +1759,12 @@ fn resolve_inner(
                 floors.insert(name.to_owned(), best.to_owned());
                 history.clear();
                 previous = requests.clone();
-                resolution = resolve_requests(requests, false, &floors)?;
+                resolution = resolve_requests(&requests, false, &floors)?;
                 history.push((previous.clone(), registry_versions(&resolution)));
                 continue;
             }
             previous = requests.clone();
-            resolution = resolve_requests(requests, false, &floors)?;
+            resolution = resolve_requests(&requests, false, &floors)?;
             history.push((previous.clone(), registry_versions(&resolution)));
         }
     }

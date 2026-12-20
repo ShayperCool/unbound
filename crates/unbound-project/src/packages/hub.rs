@@ -196,7 +196,7 @@ pub(super) struct Planning<'a> {
     candidates: &'a [Candidate],
     check: &'a dyn Fn(&str) -> Result<()>,
     metadata: RefCell<HashMap<PathBuf, BTreeMap<String, String>>>,
-    notices: RefCell<BTreeMap<String, Notice>>,
+    pub(super) notices: RefCell<BTreeMap<String, Notice>>,
 }
 
 impl Planning<'_> {
@@ -652,5 +652,116 @@ mod tests {
         );
         let after = s.plan(PackageProvider::Unity, &[]).unwrap();
         assert_ne!(before.fingerprint, after.fingerprint);
+    }
+    fn candidate(s: &Sandbox, name: &str, version: &str, requires: Option<&str>) -> Candidate {
+        let dependencies = requires
+            .into_iter()
+            .map(|version| ("com.unbound.shared".to_owned(), version.to_owned()))
+            .collect();
+        Candidate {
+            pinned: false,
+            name: format!("com.unbound.{name}"),
+            version: version.to_owned(),
+            root: s.root.join(format!("{name}-{version}")),
+            compat: serde_json::from_value(serde_json::json!({
+                "schemaVersion":1,"replaces":format!("com.unity.{name}"),
+                "compatVersion":version,"supportedVersions":"*"
+            }))
+            .unwrap(),
+            dependencies,
+        }
+    }
+
+    fn graph(s: &Sandbox, locked: bool) {
+        s.write(
+            "Packages/manifest.json",
+            r#"{"dependencies":{"com.unity.a":"1.0.0","com.unity.b":"1.0.0"}}"#,
+        );
+        if locked {
+            s.write(
+                "Packages/packages-lock.json",
+                r#"{"dependencies":{
+                "com.unity.a":{"version":"1.0.0","source":"registry"},
+                "com.unity.b":{"version":"1.0.0","source":"registry"}
+            }}"#,
+            );
+        }
+    }
+
+    #[test]
+    fn conflicting_replacement_ranges_report_both_requesters_with_and_without_a_lock() {
+        for locked in [true, false] {
+            let s = Sandbox::new("conflicting");
+            graph(&s, locked);
+            let catalog = [
+                candidate(&s, "a", "1.0.0", Some(">=1.0.0 <2.0.0")),
+                candidate(&s, "b", "1.0.0", Some(">=2.0.0 <3.0.0")),
+                candidate(&s, "shared", "1.1.0", None),
+                candidate(&s, "shared", "2.0.0", None),
+            ];
+            let error = s
+                .plan(PackageProvider::Unbound, &catalog)
+                .unwrap_err()
+                .to_string();
+            for expected in [
+                "com.unbound.a@1.0.0",
+                "com.unbound.b@1.0.0",
+                "com.unbound.shared",
+                ">=1.0.0 <2.0.0",
+                ">=2.0.0 <3.0.0",
+            ] {
+                assert!(error.contains(expected), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_replacement_ranges_choose_the_common_version_with_and_without_a_lock() {
+        for locked in [true, false] {
+            let s = Sandbox::new("overlap");
+            graph(&s, locked);
+            let mut catalog = [
+                candidate(&s, "a", "1.0.0", Some(">=1.0.0 <2.0.0")),
+                candidate(&s, "b", "1.0.0", Some(">=1.1.0 <3.0.0")),
+                candidate(&s, "shared", "1.1.0", None),
+                candidate(&s, "shared", "2.0.0", None),
+            ];
+            catalog[3]
+                .dependencies
+                .insert("com.unity.old".into(), "1.0.0".into());
+            s.write(
+                "Library/PackageCache/com.unity.old@1.0.0/package.json",
+                r#"{"name":"com.unity.old","version":"1.0.0"}"#,
+            );
+            let plan = s.plan(PackageProvider::Hybrid, &catalog).unwrap();
+            assert!(
+                plan.unity.is_empty(),
+                "A superseded version cannot require consent"
+            );
+            assert!(plan.selected.contains(&catalog[2].root));
+            assert!(!plan.selected.contains(&catalog[3].root));
+            assert!(plan.unavailable.is_empty());
+        }
+    }
+
+    #[test]
+    fn compatible_transitive_pin_precedes_an_exact_version_released_later() {
+        let s = Sandbox::new("pin");
+        s.write(
+            "Packages/manifest.json",
+            r#"{"dependencies":{"com.unity.a":"1.0.0"}}"#,
+        );
+        let mut catalog = [
+            candidate(&s, "a", "1.0.0", Some("1.0.0")),
+            candidate(&s, "shared", "1.1.0", None),
+            candidate(&s, "shared", "1.0.0", None),
+        ];
+        let initial = s.plan(PackageProvider::Unbound, &catalog[..2]).unwrap();
+        assert!(initial.selected.contains(&catalog[1].root));
+        let fresh = s.plan(PackageProvider::Unbound, &catalog).unwrap();
+        assert!(fresh.selected.contains(&catalog[2].root));
+        catalog[1].pinned = true;
+        let pinned = s.plan(PackageProvider::Unbound, &catalog).unwrap();
+        assert_eq!(initial.selected, pinned.selected);
     }
 }
