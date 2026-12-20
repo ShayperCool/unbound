@@ -1,0 +1,28 @@
+[package]
+name = "unbound-hub"
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+default-run = "unbound-hub"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+blake3.workspace = true
+unbound-project.workspace = true
+unbound-compat.workspace = true
+sha2 = "0.10"
+base64 = "0.22"
+semver = "1"
+ring = "0.17"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+tar = { version = "0.4", default-features = false }
+flate2 = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+tempfile = "3"
+
+[build-dependencies]
+resvg = { version = "0.51", default-features = false }
