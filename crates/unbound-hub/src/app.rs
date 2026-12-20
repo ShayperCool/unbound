@@ -1,6 +1,6 @@
 use crate::{
     Options,
-    launch::{Decision, Event, Request, Session},
+    launch::{Decision, Event, PackageReview, Request, Session},
     settings::Settings,
     task::{Progress, Task},
     widgets::{self, Icon, Kind, Style, bold, bytes, choice, click, panel, text, title},
@@ -16,7 +16,7 @@ use std::{
 };
 use unbound_hub::{
     distribution::{self, Catalog, Engine, Release},
-    packages::{self, Plan},
+    packages,
 };
 use unbound_project::{
     PackageProvider as Mode,
@@ -162,9 +162,8 @@ fn providers(ui: &mut Ui, mode: Mode) -> Option<Mode> {
 
 impl Hub {
     fn new(ctx: &egui::Context, options: Options, warning: Option<String>) -> Self {
-        let assets = widgets::Assets::new(ctx);
         let mut errors = VecDeque::new();
-        let mut prefs = Settings::load(&Settings::path()).unwrap_or_else(|e| {
+        let prefs = Settings::load(&Settings::path()).unwrap_or_else(|e| {
             errors.push_back(Dialog::Error {
                 title: "Unable to read settings".into(),
                 message: format!("{e:#}"),
@@ -172,18 +171,38 @@ impl Hub {
             });
             Settings::default()
         });
+        let mut hub = Self::from_settings(ctx, options, prefs, ProjectsStore::load_default());
+        hub.errors = errors;
+        hub.catalog = distribution::catalog(false).unwrap_or_default();
+        hub.staged = distribution::staged_version();
+        if let Some(message) = warning {
+            hub.error("Hub update rolled back", message);
+        }
+        hub.refresh_paths();
+        hub.scan();
+        hub.refresh();
+        hub
+    }
+
+    fn from_settings(
+        ctx: &egui::Context,
+        options: Options,
+        mut prefs: Settings,
+        mut store: ProjectsStore,
+    ) -> Self {
+        let assets = widgets::Assets::new(ctx);
         if let Some(theme) = &options.theme {
             prefs.light = theme.eq_ignore_ascii_case("light");
         }
         let style = Style::new(ctx, &assets, prefs.light);
-        let mut store = ProjectsStore::load_default();
+
         if prefs.alphabetical {
             store.sort_by_name();
         } else {
             store.sort_by_recent();
         }
         let selected = store.projects.first().map(|p| p.path.clone());
-        let mut hub = Self {
+        Self {
             assets,
             style,
             store,
@@ -192,17 +211,17 @@ impl Hub {
             search: String::new(),
             page: Page::Projects,
             dialog: None,
-            errors,
+            errors: VecDeque::new(),
             picker: None,
             query: None,
             engines: vec![],
-            catalog: distribution::catalog(false).unwrap_or_default(),
+            catalog: Catalog::default(),
             check: None,
             package_check: None,
             checked: Instant::now(),
             catalog_error: None,
             package_error: None,
-            staged: distribution::staged_version(),
+            staged: None,
             queue: VecDeque::new(),
             active: None,
             history: VecDeque::new(),
@@ -217,14 +236,7 @@ impl Hub {
             scanned: false,
             missing: BTreeMap::new(),
             refreshed: Instant::now(),
-        };
-        if let Some(message) = warning {
-            hub.error("Hub update rolled back", message);
         }
-        hub.refresh_paths();
-        hub.scan();
-        hub.refresh();
-        hub
     }
 
     fn refresh_paths(&mut self) {

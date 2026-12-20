@@ -14,7 +14,7 @@ use std::{
 use unbound_compat::UnityVersion;
 use unbound_hub::{
     distribution::{self, Engine},
-    packages::{self, Plan},
+    packages::{self, Notice},
 };
 use unbound_project::{
     PackageProvider as Mode, UnityInstall,
@@ -32,13 +32,19 @@ pub struct Request {
     pub theme: Option<String>,
 }
 
+pub struct PackageReview {
+    pub mode: Mode,
+    pub unity: Vec<Notice>,
+    pub fingerprint: String,
+}
+
 pub enum Event {
     Runtime(String),
     References {
         release: UnityVersion,
         plan: Result<DownloadPlan>,
     },
-    Packages(Plan),
+    Packages(PackageReview),
     Remember(Mode, String),
     Forget,
     Located(PathBuf),
@@ -249,7 +255,11 @@ fn prepare(
             approval = None;
         }
         if !plan.unity.is_empty() && (mode == Mode::Unbound || approval.is_none()) {
-            match bridge.ask(Event::Packages(plan.clone()))? {
+            match bridge.ask(Event::Packages(PackageReview {
+                mode: plan.mode,
+                unity: plan.unity.clone(),
+                fingerprint: plan.fingerprint.clone(),
+            }))? {
                 Decision::Choose(next @ (Mode::Hybrid | Mode::Unity)) => {
                     mode = next;
                     approval = None;

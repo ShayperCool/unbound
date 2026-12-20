@@ -1,5 +1,24 @@
 use super::*;
 
+fn failure_summary(message: &str, project: &Path) -> String {
+    let details = message.split_once("\n\n").map_or(message, |(_, rest)| rest);
+    let diagnostic = details
+        .lines()
+        .find(|line| line.contains(": CS") || line.contains("error CS"))
+        .or_else(|| {
+            details.lines().find(|line| {
+                line.starts_with("Error:")
+                    || line.contains("panicked at")
+                    || line.contains(" ERROR ")
+            })
+        })
+        .unwrap_or_else(|| details.lines().next().unwrap_or("Editor failed to start."));
+    diagnostic.trim().replace(
+        &format!("{}{}", project.display(), std::path::MAIN_SEPARATOR),
+        "",
+    )
+}
+
 fn footer(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     ui.add_space(6.);
     ui.separator();
@@ -76,7 +95,7 @@ impl Hub {
     fn project_form(&mut self, ui: &mut Ui, f: &mut Form) -> bool {
         let t = self.style;
         let mut close = false;
-        let available = ui.ctx().content_rect().height() - 182.;
+        let available = ui.ctx().content_rect().height() - 214.;
         ScrollArea::vertical()
             .auto_shrink([false, true])
             .max_height(available)
@@ -214,11 +233,18 @@ impl Hub {
         close
     }
 
-    fn package_prompt(&mut self, ui: &mut Ui, plan: &Plan) -> bool {
+    fn package_prompt(&mut self, ui: &mut Ui, plan: &PackageReview) -> bool {
         let t = self.style;
         let mode = plan.mode;
         let missing = mode == Mode::Unbound;
-        ui.label(RichText::new(if missing{"No compatible replacements were found for the packages below. Choose how to continue."}else{"Review the original Unity packages required for this launch."}).color(t.soft));
+        if ui.ctx().content_rect().height() >= 610. {
+            let hint = if missing {
+                "Choose which packages to use for this launch."
+            } else {
+                "Review the original Unity packages required for this launch."
+            };
+            ui.label(RichText::new(hint).color(t.soft));
+        }
         let mut decided = false;
         ui.horizontal(|ui| {
             for m in [Mode::Hybrid, Mode::Unity] {
@@ -251,7 +277,15 @@ impl Hub {
         );
         ScrollArea::vertical()
             .id_salt("package-list")
-            .max_height((ui.ctx().content_rect().height() - 415.).clamp(72., 244.))
+            .max_height(
+                (ui.ctx().content_rect().height()
+                    - (if ui.ctx().content_rect().height() < 610. {
+                        375.
+                    } else {
+                        455.
+                    }))
+                .clamp(72., 244.),
+            )
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 for notice in &plan.unity {
@@ -285,7 +319,7 @@ impl Hub {
             ui.horizontal(|ui| {
                 ui.hyperlink_to(
                     "Review licenses",
-                    "https://docs.unity3d.com/Manual/pack-licensing.html",
+                    "https://docs.unity.com/en-us/engine/6000.0/manual/packages-list/upm-ui-window/upm-ui-details",
                 );
                 ui.hyperlink_to(
                     "Unity Terms of Service",
@@ -325,10 +359,8 @@ impl Hub {
         }
     }
 
-    pub(super) fn show_dialog(&mut self, ctx: &egui::Context) {
-        let Some(mut dialog) = self.dialog.take() else {
-            return;
-        };
+    pub(super) fn show_dialog(&mut self, ctx: &egui::Context) -> Option<Rect> {
+        let mut dialog = self.dialog.take()?;
         let t = self.style;
         let mut close = false;
         let mut cancel = false;
@@ -360,6 +392,7 @@ impl Hub {
         }
         .to_string();
         let id = Id::unique(("Hub dialog", &label));
+        let compact = ctx.content_rect().height() < 610.;
         let modal = egui::Modal::new(id)
             .area(egui::Modal::default_area(id).fade_in(false))
             .backdrop_color(Color32::from_black_alpha(160))
@@ -368,9 +401,12 @@ impl Hub {
                     .fill(t.base)
                     .stroke(Stroke::new(1., t.edge))
                     .corner_radius(14.)
-                    .inner_margin(24.),
+                    .inner_margin(if compact { 16. } else { 24. }),
             )
             .show(ctx, |ui| {
+                if compact {
+                    ui.spacing_mut().item_spacing.y = 5.;
+                }
                 let width: f32 = if matches!(
                     dialog,
                     Dialog::Gate(Event::Packages(_)) | Dialog::Error { .. }
@@ -418,6 +454,7 @@ impl Hub {
         if !close {
             self.dialog = Some(dialog);
         }
+        Some(modal.response.rect)
     }
 
     fn dialog_content(&mut self, ui: &mut Ui, dialog: &mut Dialog) -> (bool, bool) {
@@ -542,11 +579,26 @@ impl Hub {
                 message, project, ..
             } => {
                 scroll(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(message.as_str()).color(t.soft))
-                            .wrap()
-                            .selectable(true),
-                    );
+                    if let Some(path) = project.as_ref() {
+                        let mut lines = message.lines();
+                        ui.label(title(lines.next().unwrap_or_default(), 17.));
+                        ui.label(RichText::new(lines.next().unwrap_or_default()).color(t.dim));
+                        let summary = failure_summary(message, path);
+                        ui.add(
+                            egui::Label::new(RichText::new(summary).color(t.error))
+                                .wrap()
+                                .selectable(true),
+                        );
+                        ui.collapsing("Launch log", |ui| {
+                            ui.monospace(message.as_str());
+                        });
+                    } else {
+                        ui.add(
+                            egui::Label::new(RichText::new(message.as_str()).color(t.soft))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
                 });
                 footer(ui, |ui| {
                     if let Some(path) = project {
@@ -614,5 +666,123 @@ impl Hub {
             }
         }
         (close, cancel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn actionable_csharp_error_precedes_driver_noise() {
+        let path = Path::new("Project");
+        let file = path.join("Assets").join("Bad.cs");
+        let log = format!(
+            "Project\nCompile\n\nExited with status 1\nGPU warning\nError: Did not compile\n {}(2,1): CS1519: Unexpected token",
+            file.display()
+        );
+        assert_eq!(
+            failure_summary(&log, path),
+            format!(
+                "{}(2,1): CS1519: Unexpected token",
+                Path::new("Assets").join("Bad.cs").display()
+            )
+        );
+    }
+
+    fn measure(hub: &mut Hub, ctx: &egui::Context, size: Vec2) -> Rect {
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+        let mut rect = Rect::NOTHING;
+        for _ in 0..4 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    hub.draw(ui);
+                    rect = hub.show_dialog(ctx).unwrap();
+                },
+            );
+            output.textures_delta.clear();
+        }
+        rect
+    }
+
+    #[test]
+    fn dialogs_keep_actions_inside_the_minimum_window() {
+        let ctx = egui::Context::default();
+        let mut hub = Hub::from_settings(
+            &ctx,
+            Options::default(),
+            Settings::default(),
+            ProjectsStore::default(),
+        );
+        for size in [vec2(700., 480.), vec2(1160., 760.)] {
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
+            for mode in [Mode::Unbound, Mode::Hybrid, Mode::Unity] {
+                let root = tempfile::tempdir().unwrap();
+                std::fs::create_dir(root.path().join("Packages")).unwrap();
+                std::fs::write(
+                    root.path().join("Packages/manifest.json"),
+                    r#"{"dependencies":{"com.unity.example":"1.0.0"}}"#,
+                )
+                .unwrap();
+                let version = unbound_compat::DEFAULT_RELEASE.parse().unwrap();
+                let mut notice = unbound_project::packages::hub::preview(
+                    root.path(),
+                    &unbound_project::UnityInstall {
+                        data: root.path().join("Data"),
+                        version,
+                    },
+                    unbound_compat::PackageResolutionRules::for_version(version),
+                    &unbound_project::PackagePolicy {
+                        provider: Mode::Unbound,
+                        ..Default::default()
+                    },
+                    &[],
+                    &|_| Ok(()),
+                )
+                .unwrap()
+                .unity
+                .pop()
+                .unwrap();
+                notice.license = "See package license".into();
+                notice.license_url = "https://unity.com/legal".into();
+                hub.dialog = Some(Dialog::Gate(Event::Packages(PackageReview {
+                    mode,
+                    unity: vec![notice; 12],
+                    fingerprint: "preview".into(),
+                })));
+                let rect = measure(&mut hub, &ctx, size);
+                assert!(
+                    screen.shrink(12.).contains_rect(rect),
+                    "{mode} at {size:?} clips {rect:?}"
+                );
+                assert!(!hub.remember);
+            }
+            for create in [false, true] {
+                hub.form(create);
+                let rect = measure(&mut hub, &ctx, size);
+                assert!(
+                    screen.shrink(12.).contains_rect(rect),
+                    "project form at {size:?} clips {rect:?}"
+                );
+            }
+            for event in [
+                Event::Runtime("Missing .NET\n".repeat(50)),
+                Event::References {
+                    release: unbound_compat::DEFAULT_RELEASE.parse().unwrap(),
+                    plan: Err(anyhow::anyhow!("Missing reference files")),
+                },
+            ] {
+                hub.dialog = Some(Dialog::Gate(event));
+                let rect = measure(&mut hub, &ctx, size);
+                assert!(
+                    screen.shrink(12.).contains_rect(rect),
+                    "setup at {size:?} clips {rect:?}"
+                );
+            }
+        }
     }
 }
