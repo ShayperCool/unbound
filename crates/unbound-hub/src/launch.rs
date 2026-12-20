@@ -467,9 +467,39 @@ mod tests {
         supervise(&mut cmd, tmp.path(), &bridge).unwrap();
         assert!(matches!(events.try_recv(), Ok(Event::Ready)));
     }
+}
+
+#[cfg(test)]
+mod dotnet_tests {
+    use super::*;
+
+    fn failing_command(dir: &Path) -> PathBuf {
+        #[cfg(unix)]
+        {
+            for candidate in ["/usr/bin/false", "/bin/false"] {
+                let path = Path::new(candidate);
+                if path.is_file() {
+                    return path.to_path_buf();
+                }
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let script = dir.join("fail.sh");
+            fs::write(&script, "#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+            script
+        }
+        #[cfg(windows)]
+        {
+            let script = dir.join("fail.cmd");
+            fs::write(&script, "@echo off\r\nexit /b 1\r\n").unwrap();
+            script
+        }
+    }
 
     #[test]
     fn missing_runtime_waits_for_user_and_a_closed_prompt_cancels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let command = failing_command(tmp.path());
         let (send, events) = mpsc::channel();
         let (tx, receive) = mpsc::channel();
         drop(tx);
@@ -479,7 +509,15 @@ mod tests {
             receive,
             status: &status,
         };
-        assert!(check_dotnet(Path::new("/bin/false"), &bridge).is_err());
-        assert!(matches!(events.recv().unwrap(), Event::Runtime(_)));
+        let err = check_dotnet(&command, &bridge).unwrap_err();
+        assert!(
+            err.to_string().contains("Cancelled"),
+            "expected prompt cancellation after non-zero exit, got: {err:#}"
+        );
+        drop(bridge);
+        let event = events
+            .recv_timeout(Duration::from_secs(5))
+            .expect("expected Event::Runtime before timeout");
+        assert!(matches!(event, Event::Runtime(_)));
     }
 }
