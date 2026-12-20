@@ -463,4 +463,30 @@ public class CompilerOptimizationTests
             Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void HostProjectUsesQuickJitForLoopsInsteadOfDisablingQuickJitGlobally()
+    {
+        // Regression: disabling System.Runtime.TieredCompilation.QuickJit globally in
+        // Unbound.Host.csproj causes CoreCLR to JIT cold game-script lambdas and short helper
+        // methods at Tier-1 on first call, inlining stack frames that Unity's stack-trace
+        // extraction expects (tests/projects/apierrors). QuickJitForLoops keeps Tier-1 for hot
+        // loops without inlining cold frames.
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        string? csprojPath = null;
+        while (dir != null)
+        {
+            var candidate = Path.Combine(dir.FullName, "managed", "Unbound.Host", "Unbound.Host.csproj");
+            if (File.Exists(candidate))
+            {
+                csprojPath = candidate;
+                break;
+            }
+            dir = dir.Parent;
+        }
+        Assert.NotNull(csprojPath);
+        var xml = File.ReadAllText(csprojPath!);
+        Assert.DoesNotContain("\"System.Runtime.TieredCompilation.QuickJit\"", xml, StringComparison.Ordinal);
+        Assert.Contains("\"System.Runtime.TieredCompilation.QuickJitForLoops\"", xml, StringComparison.Ordinal);
+    }
 }
