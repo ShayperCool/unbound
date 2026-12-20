@@ -52,7 +52,9 @@ impl Index {
         let mut names = BTreeSet::new();
         let mut hashes = BTreeSet::new();
         for entry in &self.packages {
-            entry.artifact.validate()?;
+            entry
+                .artifact
+                .validate_package(&entry.name, &entry.version)?;
             ensure!(
                 entry.name.starts_with("com.unbound.")
                     && is_replaceable_unity_package(&entry.replaces)
@@ -323,7 +325,7 @@ impl Entry {
                 && compat.replaces == self.replaces
                 && compat.compat_version == self.compat_version
                 && compat.supported_versions == self.supported_versions,
-            "The package manifests differ from the signed catalog"
+            "The package manifests differ from the package catalog"
         );
         Ok(())
     }

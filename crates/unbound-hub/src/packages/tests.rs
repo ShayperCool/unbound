@@ -1,5 +1,5 @@
 use super::*;
-use crate::distribution::tests::{signed_index, tar_file};
+use crate::distribution::tests::{tar_file, write_index};
 use serde_json::{Value, json};
 use std::cell::Cell;
 
@@ -8,7 +8,7 @@ fn entry(root: &Path, name: &str, version: &str, dependencies: Value) -> Value {
         "compatVersion":"1.0.0","supportedVersions":">=1.0.0 <2.0.0"});
     let pkg =
         json!({"name":format!("com.unbound.{name}"),"version":version,"dependencies":dependencies});
-    let filename = format!("{name}-{version}.tgz");
+    let filename = format!("com.unbound.{name}-{version}.tar.gz");
     let artifact = tar_file(
         root,
         &filename,
@@ -20,14 +20,14 @@ fn entry(root: &Path, name: &str, version: &str, dependencies: Value) -> Value {
     );
     json!({"name":pkg["name"], "version":version, "dependencies":dependencies,
         "replaces":compat["replaces"], "compatVersion":compat["compatVersion"],
-        "supportedVersions":compat["supportedVersions"], "license":"MIT", "engine":">=6.0.6",
-        "size":artifact.size, "sha256":artifact.sha256, "url":artifact.url})
+        "supportedVersions":compat["supportedVersions"], "license":"MIT", "engine":">=6.0.7",
+        "size":artifact.size, "sha256":artifact.sha256, "url":format!("https://github.com/ShayperCool/unbound-packages/releases/download/com.unbound.{name}@{version}/{filename}")})
 }
 
-/// Use the actual signed catalog and archive transport under a private cache. Never mutate
+/// Use the actual package catalog and archive transport under a private cache. Never mutate
 /// process-wide environment variables on a parallel Rust test harness.
 #[test]
-fn signed_packages_and_offline_launch() {
+fn package_downloads_and_offline_launch() {
     if let Some(root) = env::var_os("HUB_PACKAGE_TEST_CHILD") {
         exercise(Path::new(&root));
         return;
@@ -36,7 +36,7 @@ fn signed_packages_and_offline_launch() {
     let output = Command::new(env::current_exe().unwrap())
         .args([
             "--exact",
-            "packages::tests::signed_packages_and_offline_launch",
+            "packages::tests::package_downloads_and_offline_launch",
             "--nocapture",
         ])
         .env("HUB_PACKAGE_TEST_CHILD", temp.path())
@@ -76,10 +76,10 @@ fn exercise(root: &Path) {
     };
     let cancelled = AtomicBool::new(false);
     let inspect = |engine, mode| plan(&project, engine, &install, mode, &|_, _, _| {}, &cancelled);
-    let strict = || inspect("6.0.6", PackageProvider::Unbound);
+    let strict = || inspect("6.0.7", PackageProvider::Unbound);
     // Failure to reach the catalog is not a package choice.
     assert!(strict().unwrap_err().to_string().contains("catalog"));
-    signed_index(&dir, json!({"schema":1, "packages":[]}));
+    write_index(&dir, json!({"schema":1, "packages":[]}));
     let missing = strict().unwrap();
     assert_eq!(missing.unity[0].name, "com.unity.first");
     let mut cmd = Command::new("editor");
@@ -98,11 +98,11 @@ fn exercise(root: &Path) {
     );
     let other = entry(root, "referenced", "1.0.0", json!({}));
     let unused = entry(root, "unused", "1.0.0", json!({}));
-    fs::remove_file(root.join("unused-1.0.0.tgz")).unwrap();
-    signed_index(&dir, json!({"schema":1,"packages":[first,other,unused]}));
+    fs::remove_file(root.join("com.unbound.unused-1.0.0.tar.gz")).unwrap();
+    write_index(&dir, json!({"schema":1,"packages":[first,other,unused]}));
     refresh_index().unwrap();
     assert_eq!(
-        inspect("6.0.5", PackageProvider::Unbound)
+        inspect("6.0.6", PackageProvider::Unbound)
             .unwrap()
             .unity
             .len(),
@@ -142,13 +142,13 @@ fn exercise(root: &Path) {
     );
 
     let updated = entry(root, "first", "1.1.0", json!({}));
-    let document = signed_index(&dir, json!({"schema":1,"packages":[updated,first,other]}));
+    let document = write_index(&dir, json!({"schema":1,"packages":[updated,first,other]}));
     refresh_index().unwrap();
     // An update should not change an existing project. Offline repair can restore the exact
     // previously verified files from the archive cache even when the remote has gone away.
     fs::remove_file(document).unwrap();
-    fs::remove_file(root.join("first-1.0.0.tgz")).unwrap();
-    fs::remove_file(root.join("referenced-1.0.0.tgz")).unwrap();
+    fs::remove_file(root.join("com.unbound.first-1.0.0.tar.gz")).unwrap();
+    fs::remove_file(root.join("com.unbound.referenced-1.0.0.tar.gz")).unwrap();
     let path = initial.packages[0].0.join("test.txt");
     fs::write(&path, "changed").unwrap();
     let again = strict().unwrap();
@@ -174,6 +174,12 @@ fn catalog_rejects_bad_hash_paths_and_duplicate_identities() {
             .validate()
     };
     assert!(validate(json!([one, one])).is_err());
+    let mut module = one.clone();
+    module["replaces"] = json!("com.unity.modules.audio");
+    assert!(validate(json!([module])).is_err());
+    let mut invalid_license = one.clone();
+    invalid_license["license"] = json!(" ");
+    assert!(validate(json!([invalid_license])).is_err());
     one["sha256"] = json!("../outside");
     assert!(validate(json!([one])).is_err());
 }

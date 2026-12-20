@@ -1,5 +1,5 @@
 //! Hub planning uses the engine's regular resolver. During preview, package manifests can come
-//! from the signed catalog or registry metadata instead of an unpacked package. During launch,
+//! from the package catalog or registry metadata instead of an unpacked package. During launch,
 //! each original Unity dependency is checked *before* consulting the package store or network.
 use super::*;
 use std::{cell::RefCell, process::Command, sync::OnceLock};
@@ -7,7 +7,7 @@ use std::{cell::RefCell, process::Command, sync::OnceLock};
 const GRANTS: &str = "UNBOUND_HUB_PACKAGE_GRANTS";
 const TERMS: &str = "Unity package licenses and terms / 1";
 
-/// A signed catalog entry, after the Hub has checked its engine requirement.
+/// A catalog entry, after the Hub has checked its engine requirement.
 #[derive(Debug, Clone)]
 pub struct Candidate {
     pub pinned: bool,
