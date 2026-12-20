@@ -309,20 +309,36 @@ namespace UnityEditor
                 if (Undo.postprocessModifications != null) Undo.QueueModifications(Modifications(changes));
             }
             if (changedPaths == null && Unbound.Runtime.MissingReferences.AnyRecorded)
-                changedPaths = ChangedPaths();
+            {
+                bool anyNeedsClear = false;
+                bool checkManaged = Unbound.Runtime.MissingReferences.AnyManagedRefRecorded;
+                for (int i = 0; i < m_Targets.Length; i++)
+                {
+                    var t = m_Targets[i];
+                    if (t == null) continue;
+                    if (Unbound.Runtime.MissingReferences.HasAny(t) || (checkManaged && TypeTreeTargets.Of(t) == null))
+                    {
+                        anyNeedsClear = true;
+                        break;
+                    }
+                }
+                if (anyNeedsClear) changedPaths = ChangedPaths();
+            }
             using (EditorUtility.SuppressSetterDirtyScope.Begin())
             {
+                bool checkManaged = Unbound.Runtime.MissingReferences.AnyManagedRefRecorded;
                 for (int i = 0; i < m_Targets.Length; i++)
                 {
                     var target = m_Targets[i];
                     if (target == null) continue;
-                    if (changedPaths != null && Unbound.Runtime.MissingReferences.AnyRecorded)
+                    var tree = TypeTreeTargets.Of(target);
+                    if (changedPaths != null
+                        && (Unbound.Runtime.MissingReferences.HasAny(target) || (checkManaged && tree == null)))
                     {
                         for (int p = 0; p < changedPaths.Count; p++)
                             if (TryResolveMissingOwner(target, changedPaths[p], out var missingOwner, out var relPath))
                                 Unbound.Runtime.MissingReferences.Clear(missingOwner, relPath);
                     }
-                    var tree = TypeTreeTargets.Of(target);
                     if (tree == null) SerializedTree.Apply(m_UnboundRoot, target, primary: i == 0);
                     else if (i == 0) TypeTreeSerialized.Apply(m_UnboundRoot, tree);
                     else

@@ -2590,8 +2590,10 @@ namespace Unbound.Runtime
             return sb.ToString();
         }
         static volatile bool s_AnyRecorded;
+        static volatile bool s_AnyManagedRefRecorded;
 
         internal static bool AnyRecorded => s_AnyRecorded;
+        internal static bool AnyManagedRefRecorded => s_AnyManagedRefRecorded;
 
         internal static void Record(object owner, string fieldName, ObjectRef reference)
         {
@@ -2599,6 +2601,7 @@ namespace Unbound.Runtime
                 return;
             var map = s_Unresolved.GetOrCreateValue(owner);
             lock (map) map[fieldName] = reference;
+            if (owner is not Object) s_AnyManagedRefRecorded = true;
             s_AnyRecorded = true;
         }
 
@@ -2682,6 +2685,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < snapshot.Length; i++)
                     dstMap[snapshot[i].Key] = snapshot[i].Value;
             }
+            if (dest is not Object) s_AnyManagedRefRecorded = true;
             s_AnyRecorded = true;
         }
     }
