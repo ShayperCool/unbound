@@ -6263,13 +6263,11 @@ name = "unbound-hub"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
  "blake3",
  "eframe",
  "flate2",
  "image",
  "resvg",
- "ring",
  "semver",
  "serde",
  "serde_json",

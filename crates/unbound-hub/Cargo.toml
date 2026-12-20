@@ -13,9 +13,7 @@ blake3.workspace = true
 unbound-project.workspace = true
 unbound-compat.workspace = true
 sha2 = "0.10"
-base64 = "0.22"
 semver = "1"
-ring = "0.17"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tar = { version = "0.4", default-features = false }
 flate2 = "1"
