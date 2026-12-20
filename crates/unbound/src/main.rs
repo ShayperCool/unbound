@@ -598,7 +598,7 @@ enum Command {
         /// Override minimum macOS deployment version (`LSMinimumSystemVersion`, default `13.0`).
         #[arg(long)]
         min_macos_version: Option<String>,
-        /// Explicit PlaybackEngine template directory for cross-OS desktop builds (`<dir>` or `<dir>/<platform>`).
+        /// Explicit PlaybackEngine template directory (`<dir>` or `<dir>/<platform>`).
         #[arg(long = "playback-engine", value_name = "PATH")]
         playback_engine: Option<PathBuf>,
         /// Override build scenes (`Assets/.../*.unity`, repeatable; defaults to enabled `EditorBuildSettings.scenes`).
@@ -623,6 +623,58 @@ enum Command {
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
         #[arg(last = true)]
         unity_args: Vec<String>,
+    },
+    /// Manage optional PlaybackEngine modules (`linux`, `windows`, `macos`, `android`, `ios`) and
+    /// external mobile build toolchains (`jdk`, `android-sdk`, `android-tools`, `android-ndk`).
+    Modules {
+        #[command(subcommand)]
+        subcommand: ModulesCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ModulesCommand {
+    /// List installed PlaybackEngine modules and detected external build toolchains.
+    List {
+        /// Output structured JSON (for Unbound Hub and automation).
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download and install PlaybackEngine modules or external Android build toolchains.
+    Install {
+        /// Target(s) to install: `linux`, `windows`, `macos`, `android`, `ios`, `android-tools`, `android-sdk`, `android-ndk`, `jdk`.
+        #[arg(required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Also install external Android tools (`jdk` + `android-sdk`) when installing `android`.
+        #[arg(long)]
+        with_tools: bool,
+        /// Accept the Google Android SDK License non-interactively (required for `android-tools`, `android-sdk`, `android-ndk` without a TTY).
+        #[arg(long)]
+        accept_android_license: bool,
+        /// Custom destination directory for PlaybackEngine modules (defaults to `<cache>/unbound/playback-engines/v1/<version>/<module>`).
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Engine release version to install (defaults to this binary's version).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Emit line-buffered NDJSON progress events to stdout (for Unbound Hub).
+        #[arg(long)]
+        json_progress: bool,
+    },
+    /// Remove installed PlaybackEngine modules or managed external toolchains.
+    Remove {
+        /// Target(s) to remove: `linux`, `windows`, `macos`, `android`, `ios`, `android-tools`, `android-sdk`, `android-ndk`, `jdk`.
+        #[arg(required = true, value_name = "TARGET")]
+        targets: Vec<String>,
+        /// Custom module directory matching `--dir` used during install.
+        #[arg(long, value_name = "PATH")]
+        dir: Option<PathBuf>,
+        /// Engine release version to remove (defaults to this binary's version).
+        #[arg(long, value_name = "VERSION")]
+        version: Option<String>,
+        /// Emit line-buffered NDJSON progress events to stdout.
+        #[arg(long)]
+        json_progress: bool,
     },
 }
 
@@ -760,6 +812,9 @@ enum BuildCommand {
         /// Skip invoking registered `BuildPlayerWindow` custom build handlers.
         #[arg(long)]
         no_build_player_handler: bool,
+        /// Explicit Android PlaybackEngine template directory (`<dir>` or `<dir>/android`).
+        #[arg(long = "playback-engine", value_name = "PATH")]
+        playback_engine: Option<PathBuf>,
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
         #[arg(last = true)]
         unity_args: Vec<String>,
@@ -831,6 +886,9 @@ enum BuildCommand {
         /// Skip invoking registered `BuildPlayerWindow` custom build handlers.
         #[arg(long)]
         no_build_player_handler: bool,
+        /// Explicit iOS PlaybackEngine template directory (`<dir>` or `<dir>/ios`).
+        #[arg(long = "playback-engine", value_name = "PATH")]
+        playback_engine: Option<PathBuf>,
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
         #[arg(last = true)]
         unity_args: Vec<String>,
@@ -1662,6 +1720,7 @@ fn main() -> anyhow::Result<()> {
                         key_pass,
                         execute_method,
                         no_build_player_handler,
+                        playback_engine,
                         unity_args,
                     } => {
                         let is_release = if debug { false } else { release || !debug };
@@ -1677,6 +1736,7 @@ fn main() -> anyhow::Result<()> {
                                             default_out: out,
                                             release: Some(is_release),
                                             bundle_id: package_name,
+                                            playback_engine_dir: playback_engine,
                                             skip_scripts,
                                             no_build_callbacks,
                                             run_build_callbacks,
@@ -1732,6 +1792,7 @@ fn main() -> anyhow::Result<()> {
                                 scenes: Vec::new(),
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                playback_engine_dir: playback_engine,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -1759,6 +1820,7 @@ fn main() -> anyhow::Result<()> {
                         no_build_callbacks,
                         execute_method,
                         no_build_player_handler,
+                        playback_engine,
                         unity_args,
                     } => {
                         if let Some(xcode_dir) = build_exported_libs {
@@ -1774,6 +1836,7 @@ fn main() -> anyhow::Result<()> {
                                     } else {
                                         None
                                     },
+                                    playback_engine_dir: playback_engine,
                                 },
                             )?;
                             return Ok(());
@@ -1800,6 +1863,7 @@ fn main() -> anyhow::Result<()> {
                                             default_out: out,
                                             release: Some(is_release),
                                             bundle_id,
+                                            playback_engine_dir: playback_engine,
                                             skip_scripts,
                                             no_build_callbacks,
                                             run_build_callbacks,
@@ -1851,6 +1915,7 @@ fn main() -> anyhow::Result<()> {
                                 scenes: Vec::new(),
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                playback_engine_dir: playback_engine,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -2011,6 +2076,7 @@ fn main() -> anyhow::Result<()> {
                                 scenes,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                playback_engine_dir: playback_engine,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -2045,6 +2111,7 @@ fn main() -> anyhow::Result<()> {
                                 scenes,
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
+                                playback_engine_dir: playback_engine,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -2058,6 +2125,48 @@ fn main() -> anyhow::Result<()> {
                 );
             }
         }
+        Command::Modules { subcommand } => match subcommand {
+            ModulesCommand::List { json } => {
+                let report = unbound_build::modules::inspect_modules_and_toolchains(env!(
+                    "CARGO_PKG_VERSION"
+                ));
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!(
+                        "{}",
+                        unbound_build::modules::format_modules_status_table(&report)
+                    );
+                }
+                Ok(())
+            }
+            ModulesCommand::Install {
+                targets,
+                with_tools,
+                accept_android_license,
+                dir,
+                version,
+                json_progress,
+            } => {
+                let mut opts = unbound_build::modules::ModuleInstallOptions::default();
+                if let Some(v) = version {
+                    opts.version = v;
+                }
+                opts.custom_dir = dir;
+                opts.accept_android_license = accept_android_license;
+                opts.json_progress = json_progress;
+                unbound_build::modules::install_targets(&targets, with_tools, &opts)
+            }
+            ModulesCommand::Remove {
+                targets,
+                dir,
+                version,
+                json_progress,
+            } => {
+                let ver = version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION"));
+                unbound_build::modules::remove_targets(&targets, ver, dir.as_deref(), json_progress)
+            }
+        },
     }
 }
 
@@ -2869,6 +2978,106 @@ mod cli_tests {
                 assert_eq!(output, Some(PathBuf::from("/tmp/out.txt")));
             }
             _ => panic!("expected Command::Report --packages-only"),
+        }
+    }
+
+    #[test]
+    fn modules_cli_and_mobile_playback_engine_flags_parse() {
+        let list_cli = Cli::try_parse_from(["unbound", "modules", "list", "--json"]).unwrap();
+        assert!(matches!(
+            list_cli.command,
+            Some(Command::Modules {
+                subcommand: ModulesCommand::List { json: true }
+            })
+        ));
+
+        let install_cli = Cli::try_parse_from([
+            "unbound",
+            "modules",
+            "install",
+            "android",
+            "ios",
+            "--with-tools",
+            "--accept-android-license",
+            "--json-progress",
+            "--dir",
+            "/tmp/mods",
+        ])
+        .unwrap();
+        match install_cli.command {
+            Some(Command::Modules {
+                subcommand:
+                    ModulesCommand::Install {
+                        targets,
+                        with_tools,
+                        accept_android_license,
+                        dir,
+                        json_progress,
+                        ..
+                    },
+            }) => {
+                assert_eq!(targets, vec!["android", "ios"]);
+                assert!(with_tools);
+                assert!(accept_android_license);
+                assert!(json_progress);
+                assert_eq!(dir, Some(PathBuf::from("/tmp/mods")));
+            }
+            _ => panic!("expected ModulesCommand::Install"),
+        }
+
+        let remove_cli =
+            Cli::try_parse_from(["unbound", "modules", "remove", "android", "jdk"]).unwrap();
+        match remove_cli.command {
+            Some(Command::Modules {
+                subcommand: ModulesCommand::Remove { targets, .. },
+            }) => assert_eq!(targets, vec!["android", "jdk"]),
+            _ => panic!("expected ModulesCommand::Remove"),
+        }
+
+        let android_cli = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "android",
+            "-p",
+            "/proj",
+            "-o",
+            "/out.apk",
+            "--playback-engine",
+            "/opt/android-tpl",
+        ])
+        .unwrap();
+        match android_cli.command {
+            Some(Command::Build {
+                subcommand:
+                    Some(BuildCommand::Android {
+                        playback_engine, ..
+                    }),
+                ..
+            }) => assert_eq!(playback_engine, Some(PathBuf::from("/opt/android-tpl"))),
+            _ => panic!("expected BuildCommand::Android"),
+        }
+
+        let ios_cli = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "ios",
+            "-p",
+            "/proj",
+            "-o",
+            "/out",
+            "--playback-engine",
+            "/opt/ios-tpl",
+        ])
+        .unwrap();
+        match ios_cli.command {
+            Some(Command::Build {
+                subcommand:
+                    Some(BuildCommand::Ios {
+                        playback_engine, ..
+                    }),
+                ..
+            }) => assert_eq!(playback_engine, Some(PathBuf::from("/opt/ios-tpl"))),
+            _ => panic!("expected BuildCommand::Ios"),
         }
     }
 }
