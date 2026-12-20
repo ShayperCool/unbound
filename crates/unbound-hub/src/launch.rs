@@ -119,6 +119,7 @@ fn editor_command(executable: &Path) -> Command {
     command
         .stdin(Stdio::null())
         .env_remove("UNBOUND_HUB_STATUS")
+        .env_remove("UNBOUND_HUB_READY")
         .env_remove("UNBOUND_HUB_ENGINE_LEASE")
         .env_remove("UNBOUND_ACCEPT_UNITY_DOWNLOAD");
     #[cfg(windows)]

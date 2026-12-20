@@ -6,12 +6,12 @@ use std::{
 };
 
 fn raster(path: &Path, size: u32) -> tiny_skia::Pixmap {
-    let tree = usvg::Tree::from_data(
-        &fs::read(path).unwrap(),
-        &Default::default(),
-        &Default::default(),
-    )
-    .unwrap();
+    // Keep the brand transparent over both Hub themes.
+    let svg = fs::read_to_string(path)
+        .unwrap()
+        .replace(r##"<rect width="1024" height="1024" fill="#000"/>"##, "");
+    let tree =
+        usvg::Tree::from_data(svg.as_bytes(), &Default::default(), &Default::default()).unwrap();
     let mut pixels = tiny_skia::Pixmap::new(size, size).unwrap();
     let scale = size as f32 / tree.size().width();
     resvg::render(

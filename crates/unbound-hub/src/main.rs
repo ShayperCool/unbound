@@ -47,7 +47,40 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Option
     Ok(Some(options))
 }
 
-fn main() -> Result<()> {
-    let _ = parse(std::env::args_os().skip(1))?;
-    Ok(())
+mod app;
+mod launch;
+mod settings;
+mod task;
+mod widgets;
+
+fn start() -> Result<()> {
+    let Some(options) = parse(std::env::args_os().skip(1))? else {
+        return Ok(());
+    };
+    let warning = match unbound_hub::distribution::bootstrap() {
+        Ok(true) => return Ok(()),
+        Ok(false) => None,
+        Err(e) => Some(format!("{e:#}")),
+    };
+    app::run(options, warning)
+}
+
+fn main() {
+    let message = match std::panic::catch_unwind(start) {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|e| e.to_string()))
+            .unwrap_or_else(|| "Unexpected application failure.".into()),
+    };
+    let message = format!("Unbound Hub could not start.\n\n{message}");
+    eprintln!("{message}");
+    if std::env::var_os("UNBOUND_HUB_READY").is_none()
+        && !std::env::args_os().any(|a| a == "--frames" || a == "--screenshot")
+    {
+        unbound_project::launcher::show_startup_error(&message);
+    }
+    std::process::exit(1);
 }

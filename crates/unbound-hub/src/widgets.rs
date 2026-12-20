@@ -1,0 +1,392 @@
+use eframe::egui::{self, *};
+
+include!(concat!(env!("OUT_DIR"), "/icons.rs"));
+
+pub fn brand() -> IconData {
+    IconData {
+        rgba: include_bytes!(concat!(env!("OUT_DIR"), "/brand.rgba")).to_vec(),
+        width: 128,
+        height: 128,
+    }
+}
+
+pub struct Assets {
+    icons: TextureHandle,
+    logo: TextureHandle,
+}
+
+impl Assets {
+    pub fn new(ctx: &Context) -> Self {
+        let mut fonts = FontDefinitions::default();
+        let mut headings = fonts.families[&FontFamily::Proportional].clone();
+        headings.insert(0, "semibold".into());
+        fonts.families.insert(heading(), headings);
+        fonts
+            .families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .insert(0, "plex".into());
+        fonts.font_data.insert(
+            "plex".into(),
+            FontData::from_static(include_bytes!("../../unbound-editor-ui/fonts/PlexSans.ttf"))
+                .into(),
+        );
+        fonts.font_data.insert(
+            "semibold".into(),
+            FontData::from_static(include_bytes!(
+                "../../unbound-editor-ui/fonts/PlexSans-SemiBold.ttf"
+            ))
+            .into(),
+        );
+        ctx.set_fonts(fonts);
+        let data = include_bytes!(concat!(env!("OUT_DIR"), "/atlas.rgba"));
+        Self {
+            icons: ctx.load_texture(
+                "icons",
+                ColorImage::from_rgba_premultiplied([48, 48 * COUNT], data),
+                TextureOptions::LINEAR,
+            ),
+            logo: ctx.load_texture(
+                "logo",
+                ColorImage::from_rgba_unmultiplied([128, 128], &brand().rgba),
+                TextureOptions::LINEAR,
+            ),
+        }
+    }
+}
+
+fn heading() -> FontFamily {
+    FontFamily::Name("Plex Semibold".into())
+}
+pub fn bold(size: f32) -> FontId {
+    FontId::new(size, heading())
+}
+pub fn title(text: impl Into<String>, size: f32) -> RichText {
+    RichText::new(text).font(bold(size))
+}
+
+#[derive(Clone, Copy)]
+pub struct Style {
+    icons: TextureId,
+    logo: TextureId,
+    pub base: Color32,
+    pub panel: Color32,
+    pub field: Color32,
+    pub hover: Color32,
+    pub line: Color32,
+    pub edge: Color32,
+    pub text: Color32,
+    pub soft: Color32,
+    pub dim: Color32,
+    pub accent: Color32,
+    pub on_accent: Color32,
+    pub selected: Color32,
+    pub success: Color32,
+    pub error: Color32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    Plain,
+    Secondary,
+    Primary,
+    Danger,
+    Selected,
+    Quiet,
+}
+
+impl Style {
+    pub fn new(ctx: &Context, assets: &Assets, light: bool) -> Self {
+        let color = |dark: u32, day: u32| {
+            let [_, r, g, b] = if light { day } else { dark }.to_be_bytes();
+            Color32::from_rgb(r, g, b)
+        };
+        let t = Self {
+            icons: assets.icons.id(),
+            logo: assets.logo.id(),
+            base: color(0x191a1d, 0xffffff),
+            panel: color(0x141518, 0xf5f5f6),
+            field: color(0x202226, 0xf5f5f6),
+            hover: color(0x2b2d32, 0xe7e7ea),
+            line: color(0x303237, 0xdadade),
+            edge: color(0x41444b, 0xc4c4ca),
+            text: color(0xf2f2f3, 0x16171b),
+            soft: color(0xb6b7bf, 0x47484d),
+            dim: color(0x9da2af, 0x61636c),
+            accent: color(0xffb475, 0x9b4212),
+            on_accent: color(0x24180c, 0xffffff),
+            selected: color(0x362c26, 0xffebde),
+            success: color(0x87cda4, 0x20764b),
+            error: color(0xff9184, 0xb03626),
+        };
+        ctx.set_theme(if light { Theme::Light } else { Theme::Dark });
+        ctx.global_style_mut(|s| {
+            s.spacing.item_spacing = vec2(10., 10.);
+            s.spacing.button_padding = vec2(12., 8.);
+            s.spacing.interact_size.y = 32.;
+            s.text_styles
+                .insert(TextStyle::Body, FontId::proportional(15.));
+            s.text_styles
+                .insert(TextStyle::Button, FontId::proportional(15.));
+            s.text_styles
+                .insert(TextStyle::Small, FontId::proportional(13.));
+            let v = &mut s.visuals;
+            v.override_text_color = Some(t.text);
+            v.hyperlink_color = t.accent;
+            v.window_fill = t.base;
+            v.panel_fill = t.base;
+            v.extreme_bg_color = t.field;
+            v.window_stroke = Stroke::new(1., t.edge);
+            v.window_corner_radius = CornerRadius::same(10);
+            v.selection.bg_fill = t.selected;
+            v.selection.stroke = Stroke::new(1., t.accent);
+            v.widgets.inactive.weak_bg_fill = t.field;
+            v.widgets.hovered.weak_bg_fill = t.hover;
+            v.widgets.active.weak_bg_fill = t.selected;
+            v.widgets.open.weak_bg_fill = t.hover;
+            v.widgets.inactive.bg_stroke = Stroke::new(1., t.edge);
+            v.widgets.hovered.bg_stroke = Stroke::new(1., t.dim);
+            v.widgets.active.bg_stroke = Stroke::new(1., t.accent);
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1., t.line);
+            v.widgets.noninteractive.fg_stroke.color = t.soft;
+        });
+        t
+    }
+
+    pub fn icon(self, ui: &Ui, at: Pos2, icon: Icon, size: f32, color: Color32) {
+        let n = icon as usize as f32;
+        let uv = Rect::from_min_max(
+            pos2(0., n / COUNT as f32),
+            pos2(1., (n + 1.) / COUNT as f32),
+        );
+        ui.painter().image(
+            self.icons,
+            Rect::from_center_size(at, Vec2::splat(size)),
+            uv,
+            color,
+        );
+    }
+
+    pub fn logo(self, ui: &Ui, at: Pos2) {
+        ui.painter().image(
+            self.logo,
+            Rect::from_center_size(at, Vec2::splat(34.)),
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+            Color32::WHITE,
+        );
+    }
+
+    pub fn card(self, ui: &Ui, r: Rect) {
+        ui.painter().rect(
+            r,
+            10.,
+            self.field,
+            Stroke::new(1., self.line),
+            StrokeKind::Inside,
+        );
+    }
+
+    pub fn field(self, ui: &mut Ui, text: &mut String, hint: &'static str, width: f32) -> Response {
+        ui.add(
+            TextEdit::singleline(text)
+                .hint_text(RichText::new(hint).color(self.dim))
+                .frame(
+                    Frame::new()
+                        .fill(self.field)
+                        .inner_margin(Margin::symmetric(12, 9))
+                        .corner_radius(8.)
+                        .stroke(Stroke::new(1., self.edge)),
+                )
+                .desired_width((width - 26.).max(40.)),
+        )
+    }
+
+    pub fn button(
+        self,
+        ui: &mut Ui,
+        r: Rect,
+        label: &str,
+        icon: Option<Icon>,
+        kind: Kind,
+    ) -> Response {
+        let response = click(ui, r, label);
+        self.paint_button(ui, &response, label, icon, kind);
+        response
+    }
+
+    pub fn icon_button(
+        self,
+        ui: &mut Ui,
+        r: Rect,
+        label: &str,
+        icon: Icon,
+        kind: Kind,
+    ) -> Response {
+        let response = click(ui, r, label);
+        self.paint_button(ui, &response, "", Some(icon), kind);
+        response.on_hover_text(if label == "Choose folder" {
+            "Browse…"
+        } else {
+            label
+        })
+    }
+
+    pub fn action(self, ui: &mut Ui, label: &str, icon: Option<Icon>, kind: Kind) -> bool {
+        let size = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), bold(15.), self.text)
+            .size();
+        let (_, r) = ui.allocate_space(vec2(size.x + if icon.is_some() { 52. } else { 30. }, 38.));
+        self.button(ui, r, label, icon, kind).clicked()
+    }
+
+    fn paint_button(self, ui: &Ui, res: &Response, label: &str, icon: Option<Icon>, kind: Kind) {
+        let r = res.rect;
+        let hot = res.hovered() || res.has_focus();
+        let (mut bg, mut stroke, mut ink) = match kind {
+            Kind::Primary => (self.accent, Color32::TRANSPARENT, self.on_accent),
+            Kind::Plain => (Color32::TRANSPARENT, Color32::TRANSPARENT, self.soft),
+            Kind::Quiet => (Color32::TRANSPARENT, self.line, self.text),
+            Kind::Selected => (self.selected, self.accent.gamma_multiply(0.45), self.accent),
+            Kind::Secondary => (self.field, self.edge, self.text),
+            Kind::Danger => (self.field, self.edge, self.error),
+        };
+        if hot {
+            if kind == Kind::Primary {
+                bg = bg.lerp_to_gamma(Color32::WHITE, 0.12);
+            } else {
+                bg = self.hover;
+            }
+        }
+        if res.has_focus() && !res.hovered() {
+            stroke = self.accent;
+        }
+        if !res.enabled() {
+            ink = ink.gamma_multiply(0.55);
+            bg = bg.gamma_multiply(0.55);
+        }
+        ui.painter()
+            .rect(r, 8., bg, Stroke::new(1., stroke), StrokeKind::Inside);
+        let pad = if icon.is_some() && !label.is_empty() {
+            25.
+        } else {
+            0.
+        };
+        let font = bold(15.);
+        let w = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), ink)
+            .size()
+            .x;
+        if let Some(icon) = icon {
+            let center = if label.is_empty() {
+                r.center()
+            } else {
+                pos2(r.center().x - (w + pad) * 0.5 + 8., r.center().y)
+            };
+            self.icon(
+                ui,
+                center,
+                icon,
+                if label.is_empty() { 18. } else { 16. },
+                ink,
+            );
+        }
+        if !label.is_empty() {
+            ui.painter().text(
+                r.center() + vec2(pad * 0.5, 0.),
+                Align2::CENTER_CENTER,
+                label,
+                font,
+                ink,
+            );
+        }
+    }
+
+    pub fn dropdown(
+        self,
+        ui: &mut Ui,
+        r: Rect,
+        key: &str,
+        value: &str,
+        items: impl FnOnce(&mut Ui),
+    ) {
+        let response = click(ui, r, &format!("{key}, {value}"));
+        let highlight = response.hovered() || response.has_focus();
+        ui.painter().rect(
+            r,
+            8.,
+            if highlight { self.hover } else { self.field },
+            Stroke::new(1., if highlight { self.dim } else { self.edge }),
+            StrokeKind::Inside,
+        );
+        text(
+            ui,
+            r.left_center() + vec2(13., 0.),
+            r.width() - 42.,
+            value,
+            bold(15.),
+            self.text,
+        );
+        self.icon(
+            ui,
+            r.right_center() - vec2(17., 0.),
+            Icon::ChevronDown,
+            14.,
+            self.dim,
+        );
+        Popup::from_toggle_button_response(&response)
+            .width(r.width().max(180.))
+            .show(items);
+    }
+}
+
+pub fn click(ui: &mut Ui, r: Rect, label: &str) -> Response {
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let res = ui
+        .interact(r, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    res.widget_info(|| WidgetInfo::labeled(egui::Role::Button, res.enabled(), label));
+    res
+}
+
+pub fn text(ui: &Ui, at: Pos2, width: f32, label: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(at - vec2(0., galley.size().y * 0.5), galley, color);
+}
+
+pub fn choice(ui: &mut Ui, selected: bool, label: &str) -> bool {
+    if ui.selectable_label(selected, label).clicked() {
+        ui.close();
+        true
+    } else {
+        false
+    }
+}
+
+pub fn panel<R>(ui: &mut Ui, rect: Rect, id: &str, body: impl FnOnce(&mut Ui) -> R) -> R {
+    let mut child = ui.new_child(
+        UiBuilder::new()
+            .id_salt(id)
+            .max_rect(rect)
+            .layout(Layout::top_down(Align::Min)),
+    );
+    child.shrink_clip_rect(rect);
+    body(&mut child)
+}
+
+pub fn bytes(value: u64) -> String {
+    if value >= 1 << 30 {
+        format!("{:.2} GB", value as f64 / (1u64 << 30) as f64)
+    } else if value >= 1 << 20 {
+        format!("{:.1} MB", value as f64 / (1u64 << 20) as f64)
+    } else if value >= 1024 {
+        format!("{:.1} KB", value as f64 / 1024.)
+    } else {
+        format!("{value} B")
+    }
+}

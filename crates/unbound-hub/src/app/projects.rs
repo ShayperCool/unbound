@@ -1,0 +1,698 @@
+use super::*;
+
+fn relative(timestamp: u64) -> String {
+    if timestamp == 0 {
+        return "Not opened yet".into();
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        .saturating_sub(timestamp);
+    for (divisor, unit) in [(86400, "day"), (3600, "hour"), (60, "minute")] {
+        let count = secs / divisor;
+        if count > 0 {
+            return format!("{count} {unit}{} ago", if count == 1 { "" } else { "s" });
+        }
+    }
+    "Just now".into()
+}
+
+fn short(path: &Path) -> String {
+    if let Some(home) = std::env::home_dir()
+        && let Ok(suffix) = path.strip_prefix(home)
+    {
+        return format!("~/{}", suffix.display());
+    }
+    path.display().to_string()
+}
+
+impl Hub {
+    pub(super) fn draw(&mut self, ui: &mut Ui) {
+        let t = self.style;
+        let r = ui.max_rect();
+        ui.painter().rect_filled(r, 0., t.base);
+        let h = if r.width() < 880. { 58. } else { 66. };
+        let header = Rect::from_min_size(r.min, vec2(r.width(), h));
+        ui.painter().rect_filled(header, 0., t.panel);
+        ui.painter().hline(
+            header.x_range(),
+            header.bottom() - 0.5,
+            Stroke::new(1., t.line),
+        );
+        t.logo(ui, pos2(37., h / 2.));
+        let compact = r.width() < 880.;
+        if !compact {
+            text(
+                ui,
+                pos2(62., h / 2.),
+                164.,
+                "Unbound Hub",
+                bold(19.),
+                t.text,
+            );
+        }
+        let mut x = if compact {
+            82.
+        } else {
+            (r.width() * 0.21).clamp(215., 266.)
+        };
+        for (page, icon, name, w) in [
+            (Page::Projects, Icon::FolderClosed, "Projects", 86.),
+            (Page::Engines, Icon::Box, "Engines", 84.),
+            (Page::Downloads, Icon::Download, "Downloads", 107.),
+        ] {
+            let rect = Rect::from_min_size(pos2(x, 0.), vec2(w, h));
+            let response = click(ui, rect, name);
+            if response.clicked() {
+                self.page = page;
+            }
+            let selected = self.page == page;
+            let ink = if selected || response.hovered() || response.has_focus() {
+                t.text
+            } else {
+                t.soft
+            };
+            t.icon(
+                ui,
+                pos2(x + 9., h / 2.),
+                icon,
+                18.,
+                if selected { t.accent } else { ink },
+            );
+            text(ui, pos2(x + 27., h / 2.), w - 23., name, bold(15.), ink);
+            if selected || response.has_focus() {
+                ui.painter()
+                    .hline(rect.x_range(), h - 1., Stroke::new(2., t.accent));
+            }
+            if page == Page::Downloads && (self.active.is_some() || self.opening.is_some()) {
+                ui.painter()
+                    .circle_filled(rect.right_center() + vec2(6., -6.), 3., t.accent);
+            }
+            x += w + if compact { 23. } else { 36. };
+        }
+        let gear = Rect::from_center_size(pos2(r.right() - 41., h / 2.), Vec2::splat(36.));
+        if t.icon_button(
+            ui,
+            gear,
+            "Settings",
+            Icon::Settings,
+            if self.page == Page::Settings {
+                Kind::Selected
+            } else {
+                Kind::Plain
+            },
+        )
+        .clicked()
+        {
+            self.page = Page::Settings;
+        }
+        if let Some(release) = self.catalog.hub.clone() {
+            let staged = self.staged.as_ref() == Some(&release.version);
+            let label = if staged { "Update ready" } else { "Update Hub" };
+            let rect = Rect::from_center_size(gear.center() - vec2(101., 0.), vec2(135., 36.));
+            if t.button(ui, rect, label, Some(Icon::CircleArrowUp), Kind::Plain)
+                .clicked()
+            {
+                if staged {
+                    self.page = Page::Settings;
+                } else {
+                    self.enqueue(Job::Hub(release));
+                    self.page = Page::Downloads;
+                }
+            }
+        }
+        let body = Rect::from_min_max(header.left_bottom(), r.max);
+        if self.page == Page::Projects {
+            self.projects(ui, body);
+        } else {
+            self.tab(ui, body);
+        }
+    }
+
+    fn projects(&mut self, ui: &mut Ui, body: Rect) {
+        let t = self.style;
+        let w = (body.width() * 0.31).clamp(260., 390.).round();
+        let side = Rect::from_min_size(body.min, vec2(w, body.height()));
+        ui.painter().rect_filled(side, 0., t.panel);
+        ui.painter()
+            .vline(w - 0.5, side.y_range(), Stroke::new(1., t.line));
+        let search = Rect::from_min_size(side.min + vec2(20., 21.), vec2(w - 81., 39.));
+        ui.painter().rect(
+            search,
+            8.,
+            t.field,
+            Stroke::new(1., t.line),
+            StrokeKind::Inside,
+        );
+        t.icon(
+            ui,
+            search.left_center() + vec2(21., 0.),
+            Icon::Search,
+            18.,
+            t.dim,
+        );
+        let focus = self.dialog.is_none()
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash));
+        let field = ui.put(
+            Rect::from_min_max(search.min + vec2(40., 3.), search.max - vec2(31., 3.)),
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text(RichText::new("Search projects").color(t.dim))
+                .frame(Frame::NONE)
+                .desired_width(search.width() - 71.),
+        );
+        if focus {
+            field.request_focus();
+        }
+        if field.has_focus() {
+            ui.painter()
+                .rect_stroke(search, 8., Stroke::new(1., t.accent), StrokeKind::Inside);
+        }
+        if self.search.is_empty() {
+            ui.painter().text(
+                search.right_center() - vec2(19., 0.),
+                Align2::CENTER_CENTER,
+                "/",
+                FontId::proportional(14.),
+                t.dim,
+            );
+        } else if t
+            .icon_button(
+                ui,
+                Rect::from_center_size(search.right_center() - vec2(17., 0.), Vec2::splat(28.)),
+                "Clear search",
+                Icon::X,
+                Kind::Plain,
+            )
+            .clicked()
+        {
+            self.search.clear();
+        }
+        let button = t.icon_button(
+            ui,
+            Rect::from_center_size(search.right_center() + vec2(23., 0.), Vec2::splat(34.)),
+            "Sort projects",
+            Icon::ListFilter,
+            Kind::Plain,
+        );
+        Popup::from_toggle_button_response(&button).show(|ui| {
+            for (alpha, name) in [(false, "Last opened"), (true, "Project name")] {
+                if choice(ui, self.prefs.alphabetical == alpha, name) {
+                    self.prefs.alphabetical = alpha;
+                    self.save();
+                    self.save_store();
+                }
+            }
+        });
+        let y = side.bottom() - 73.;
+        let list = Rect::from_min_max(pos2(12., search.bottom() + 13.), pos2(w - 13., y - 8.));
+        let q = self.search.trim().to_lowercase();
+        let visible: Vec<_> = self
+            .store
+            .projects
+            .iter()
+            .filter(|p| {
+                q.is_empty()
+                    || p.name.to_lowercase().contains(&q)
+                    || p.path.to_string_lossy().to_lowercase().contains(&q)
+                    || self
+                        .prefs
+                        .preferences(&p.path)
+                        .version
+                        .is_some_and(|s| s.contains(&q))
+            })
+            .collect();
+        let mut launch = None;
+        panel(ui, list, "project-list", |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if visible.is_empty() {
+                        ui.add_space(10.);
+                        ui.label(
+                            RichText::new(if q.is_empty() {
+                                "No recent projects"
+                            } else {
+                                "No projects match your search."
+                            })
+                            .color(t.dim),
+                        );
+                    }
+                    ui.spacing_mut().item_spacing.y = 2.;
+                    let mut section = None;
+                    for p in visible {
+                        if section != Some(p.pinned) {
+                            if section.is_some() {
+                                ui.add_space(10.);
+                            }
+                            let (_, r) = ui.allocate_space(vec2(ui.available_width(), 35.));
+                            text(
+                                ui,
+                                r.left_center() + vec2(12., 0.),
+                                r.width() - 20.,
+                                if p.pinned { "Favorites" } else { "Recent" },
+                                FontId::proportional(14.),
+                                t.dim,
+                            );
+                            section = Some(p.pinned);
+                        }
+                        let (_, r) = ui.allocate_space(vec2(ui.available_width(), 64.));
+                        let selected = Some(&p.path) == self.selected.as_ref();
+                        let res = click(ui, r, &p.name).on_hover_text(p.path.display().to_string());
+                        if selected || res.hovered() || res.has_focus() {
+                            let edge = if selected || res.has_focus() {
+                                t.accent.gamma_multiply(0.38)
+                            } else {
+                                t.line
+                            };
+                            ui.painter().rect(
+                                r,
+                                9.,
+                                if selected { t.selected } else { t.field },
+                                Stroke::new(1., edge),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        if res.clicked() {
+                            self.selected = Some(p.path.clone());
+                        }
+                        if res.double_clicked() {
+                            launch = Some(p.path.clone());
+                        }
+                        let at = r.left_center() + vec2(12., -10.);
+                        text(
+                            ui,
+                            at,
+                            r.width() - 48.,
+                            &p.name,
+                            bold(16.),
+                            if selected { t.accent } else { t.text },
+                        );
+                        if p.pinned {
+                            t.icon(
+                                ui,
+                                r.right_center() - vec2(23., 0.),
+                                Icon::Favorite,
+                                14.,
+                                t.accent,
+                            );
+                        }
+                        let v = self.prefs.preferences(&p.path).version;
+                        let (label, color) = if self.missing.get(&p.path) == Some(&true) {
+                            ("Folder missing".into(), t.error)
+                        } else if let Some(reason) = self.failures.get(&p.path) {
+                            (format!("Failed · {reason}"), t.error)
+                        } else if self.editors.iter().any(|e| e.request.path == p.path) {
+                            ("Editor running".into(), t.success)
+                        } else if let Some(version) = v
+                            && self.scanned
+                            && !self
+                                .engines
+                                .iter()
+                                .any(|e| e.version == version && e.protocol == 1)
+                        {
+                            (format!("Missing {version}"), t.accent)
+                        } else {
+                            (short(&p.path), t.dim)
+                        };
+                        text(
+                            ui,
+                            at + vec2(0., 21.),
+                            r.width() - 36.,
+                            &label,
+                            FontId::proportional(13.),
+                            color,
+                        );
+                    }
+                });
+        });
+        if let Some(path) = launch {
+            self.open(&path);
+        }
+        ui.painter()
+            .hline(side.x_range(), y, Stroke::new(1., t.line));
+        let margin = if w < 300. { 12. } else { 21. };
+        let add_width = (w - 2. * margin - 10.) * 0.4;
+        let add = Rect::from_min_size(pos2(margin, y + 17.), vec2(add_width, 38.));
+        if t.button(ui, add, "Add", Some(Icon::FolderPlus), Kind::Quiet)
+            .clicked()
+        {
+            self.form(false);
+        }
+        let new = Rect::from_min_max(
+            add.right_top() + vec2(10., 0.),
+            pos2(w - margin, add.bottom()),
+        );
+        if t.button(
+            ui,
+            new,
+            "New project",
+            if new.width() > 135. {
+                Some(Icon::Plus)
+            } else {
+                None
+            },
+            Kind::Secondary,
+        )
+        .clicked()
+        {
+            self.form(true);
+        }
+        let content = Rect::from_min_max(side.right_top(), body.max);
+        if let Some(p) = self
+            .store
+            .projects
+            .iter()
+            .find(|p| Some(&p.path) == self.selected.as_ref())
+            .cloned()
+        {
+            self.details(ui, content, &p);
+        } else {
+            let center = content.center() - vec2(0., 30.);
+            t.icon(ui, center - vec2(0., 60.), Icon::FolderOpen, 40., t.accent);
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                "Your projects",
+                bold(27.),
+                t.text,
+            );
+            ui.painter().text(
+                center + vec2(0., 35.),
+                Align2::CENTER_CENTER,
+                "Choose an existing folder or start a new project.",
+                FontId::proportional(15.),
+                t.soft,
+            );
+            if t.button(
+                ui,
+                Rect::from_center_size(center + vec2(0., 96.), vec2(166., 44.)),
+                "Add project",
+                Some(Icon::FolderPlus),
+                Kind::Primary,
+            )
+            .clicked()
+            {
+                self.form(false);
+            }
+        }
+    }
+
+    fn details(&mut self, ui: &mut Ui, body: Rect, p: &ProjectEntry) {
+        let t = self.style;
+        let path = &p.path;
+        let margin = if body.width() > 650. { 34. } else { 21. };
+        let r = body.shrink2(vec2(margin, 0.));
+        let prefs = self.prefs.preferences(path);
+        let y = body.bottom() - 90.;
+        let viewport = Rect::from_min_max(r.min, pos2(r.right(), y - 8.));
+        panel(ui, viewport, "details", |ui| {
+            ScrollArea::vertical()
+                .id_salt(path)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let compact = body.height() < 600.;
+                    let dy = if compact { 48. } else { 58. };
+                    let (_, bounds) = ui.allocate_space(vec2(
+                        ui.available_width(),
+                        if compact { 432. } else { 525. },
+                    ));
+                    let x = bounds.left();
+                    let top = bounds.top();
+                    let right = bounds.right();
+                    let center = pos2(x, top + if compact { 31. } else { 44. });
+                    text(
+                        ui,
+                        center,
+                        bounds.width() - 90.,
+                        &p.name,
+                        bold(if compact { 25. } else { 30. }),
+                        t.text,
+                    );
+                    let menu =
+                        Rect::from_center_size(pos2(right - 17., center.y), Vec2::splat(34.));
+                    if t.icon_button(
+                        ui,
+                        menu.translate(vec2(-42., 0.)),
+                        if p.pinned {
+                            "Remove favorite"
+                        } else {
+                            "Add to favorites"
+                        },
+                        if p.pinned { Icon::Favorite } else { Icon::Star },
+                        if p.pinned {
+                            Kind::Selected
+                        } else {
+                            Kind::Plain
+                        },
+                    )
+                    .clicked()
+                    {
+                        self.store.toggle_pin(path);
+                        self.save_store();
+                    }
+                    let more =
+                        t.icon_button(ui, menu, "Project actions", Icon::Ellipsis, Kind::Plain);
+                    Popup::from_toggle_button_response(&more).show(|ui| {
+                        if choice(ui, false, "Show in folder") {
+                            self.reveal(path);
+                        }
+                        if prefs.approval.is_some() && choice(ui, false, "Forget package approval")
+                        {
+                            self.prefs.project(path).set_provider(Some(Mode::Unbound));
+                            self.save();
+                        }
+                        if choice(ui, false, "Remove from list") {
+                            self.dialog = Some(Dialog::RemoveProject(p.clone()));
+                        }
+                    });
+                    let at = center + vec2(0., 35.);
+                    t.icon(ui, at + vec2(7., 0.), Icon::Folder, 15., t.dim);
+                    let label = short(path);
+                    let font = FontId::proportional(14.);
+                    let w = ui
+                        .painter()
+                        .layout_no_wrap(label.clone(), font.clone(), t.dim)
+                        .size()
+                        .x
+                        .min(bounds.width() - 65.);
+                    text(ui, at + vec2(23., 0.), w + 2., &label, font, t.dim);
+                    if t.icon_button(
+                        ui,
+                        Rect::from_center_size(at + vec2(w + 42., 0.), Vec2::splat(30.)),
+                        "Copy project path",
+                        Icon::Copy,
+                        Kind::Plain,
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(path.display().to_string());
+                    }
+                    let mut by = top + if compact { 104. } else { 133. };
+                    for (head, rows) in [("Launch settings", 2), ("Project details", 3)] {
+                        text(ui, pos2(x, by), bounds.width(), head, bold(17.), t.text);
+                        let card = Rect::from_min_size(
+                            pos2(x, by + 22.),
+                            vec2(bounds.width(), dy * rows as f32),
+                        );
+                        t.card(ui, card);
+                        for i in 0..rows {
+                            let index = if rows == 2 { i } else { 2 + i };
+                            let (icon, key) = [
+                                (Icon::Box, "Engine"),
+                                (Icon::Package, "Packages"),
+                                (Icon::Layers2, "Unity version"),
+                                (Icon::Scan, "Render pipeline"),
+                                (Icon::Clock3, "Last opened"),
+                            ][index];
+                            let cy = card.top() + (i as f32 + 0.5) * dy;
+                            if i > 0 {
+                                ui.painter().hline(
+                                    x + 18.0..=right - 18.,
+                                    cy - dy * 0.5,
+                                    Stroke::new(1., t.line),
+                                );
+                            }
+                            t.icon(ui, pos2(x + 27., cy), icon, 17., t.dim);
+                            text(
+                                ui,
+                                pos2(x + 48., cy),
+                                138.,
+                                key,
+                                FontId::proportional(15.),
+                                t.soft,
+                            );
+                            let select =
+                                Rect::from_center_size(pos2(right - 102., cy), vec2(168., 35.));
+                            if index == 0 {
+                                let label = prefs
+                                    .version
+                                    .as_ref()
+                                    .map(|v| format!("Unbound {v}"))
+                                    .unwrap_or_else(|| "Select engine".into());
+                                t.dropdown(ui, select, key, &label, |ui| {
+                                    for engine in self.engines.iter().filter(|e| e.protocol == 1) {
+                                        if choice(
+                                            ui,
+                                            prefs.version.as_ref() == Some(&engine.version),
+                                            &format!("Unbound {}", engine.version),
+                                        ) {
+                                            self.prefs
+                                                .project(path)
+                                                .set_engine(engine.version.clone());
+                                            self.failures.remove(path);
+                                        }
+                                    }
+                                    if choice(ui, false, "Manage engines…") {
+                                        self.page = Page::Engines;
+                                    }
+                                });
+                                if self.prefs.preferences(path).version != prefs.version {
+                                    self.save();
+                                }
+                            } else if index == 1 {
+                                let mode = prefs.provider.unwrap_or(self.prefs.provider);
+                                t.dropdown(ui, select, key, name(mode), |ui| {
+                                    if let Some(next) = providers(ui, mode) {
+                                        self.prefs.project(path).set_provider(Some(next));
+                                        self.save();
+                                        self.failures.remove(path);
+                                    }
+                                    if choice(ui, prefs.provider.is_none(), "Use default") {
+                                        self.prefs.project(path).set_provider(None);
+                                        self.save();
+                                    }
+                                });
+                            } else {
+                                let value = match index {
+                                    2 => p.unity_version.clone(),
+                                    3 => p.render_pipeline.clone(),
+                                    _ => relative(p.last_opened_unix),
+                                };
+                                let font = bold(15.);
+                                let width = ui
+                                    .painter()
+                                    .layout_no_wrap(value.clone(), font.clone(), t.text)
+                                    .size()
+                                    .x
+                                    .min(bounds.width() - 190.);
+                                text(
+                                    ui,
+                                    pos2(right - width - 19., cy),
+                                    width + 2.,
+                                    &value,
+                                    font,
+                                    t.text,
+                                );
+                            }
+                        }
+                        by = card.bottom() + if compact { 29. } else { 40. };
+                    }
+                });
+        });
+        ui.painter().hline(r.x_range(), y, Stroke::new(1., t.line));
+        let button = Rect::from_min_size(pos2(r.right() - 166., y + 18.), vec2(166., 45.));
+        let missing = self.missing.get(path) == Some(&true);
+        let running = self.editors.iter().any(|e| e.request.path == *path);
+        let installed = self
+            .engines
+            .iter()
+            .any(|e| e.protocol == 1 && Some(&e.version) == prefs.version.as_ref());
+        let release = self
+            .catalog
+            .engines
+            .iter()
+            .find(|r| Some(&r.version) == prefs.version.as_ref())
+            .cloned();
+        let (status, color, action, icon) = if missing {
+            (
+                "Folder missing",
+                t.error,
+                "Locate project",
+                Icon::FolderOpen,
+            )
+        } else if running {
+            ("Editor running", t.success, "Running", Icon::Play)
+        } else if !self.scanned {
+            ("Checking engines", t.dim, "Open project", Icon::Play)
+        } else if !installed {
+            (
+                "Engine required",
+                t.accent,
+                if release.is_some() {
+                    "Install engine"
+                } else {
+                    "Select engine"
+                },
+                Icon::Download,
+            )
+        } else if self.failures.contains_key(path) {
+            ("Last launch failed", t.error, "Retry", Icon::RefreshCw)
+        } else {
+            ("Ready to open", t.success, "Open project", Icon::Play)
+        };
+        t.icon(
+            ui,
+            pos2(r.left() + 9., button.center().y),
+            if color == t.success {
+                Icon::CircleCheck
+            } else {
+                Icon::CircleAlert
+            },
+            17.,
+            color,
+        );
+        text(
+            ui,
+            pos2(r.left() + 27., button.center().y),
+            r.width() - 202.,
+            status,
+            FontId::proportional(14.),
+            t.soft,
+        );
+        if t.button(
+            ui,
+            button,
+            action,
+            Some(icon),
+            if running || !self.scanned {
+                Kind::Secondary
+            } else {
+                Kind::Primary
+            },
+        )
+        .clicked()
+            && self.scanned
+            && !running
+        {
+            if missing {
+                self.form(false);
+            } else if installed {
+                self.open(path);
+            } else if let Some(release) = release {
+                self.enqueue(Job::Engine(release));
+                self.page = Page::Downloads;
+            } else {
+                self.page = Page::Engines;
+            }
+        }
+    }
+
+    pub(super) fn reveal(&mut self, path: &Path) {
+        let program = if cfg!(windows) {
+            "explorer.exe"
+        } else if cfg!(target_os = "macos") {
+            "open"
+        } else {
+            "xdg-open"
+        };
+        match std::process::Command::new(program).arg(path).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(e) => self.error("Could not show folder", e.to_string()),
+        }
+    }
+}

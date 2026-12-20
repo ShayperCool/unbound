@@ -1,0 +1,618 @@
+use super::*;
+
+fn footer(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    ui.add_space(6.);
+    ui.separator();
+    ui.add_space(2.);
+    ui.with_layout(Layout::right_to_left(Align::Center), body);
+}
+
+fn select(ui: &mut Ui, t: Style, key: &str, value: &str, items: impl FnOnce(&mut Ui)) {
+    ui.label(title(key, 15.));
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), 39.));
+    t.dropdown(ui, r, key, value, items);
+}
+
+fn scroll(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical()
+        .auto_shrink([false, true])
+        .max_height((ui.ctx().content_rect().height() - 240.).clamp(120., 390.))
+        .show(ui, body);
+}
+
+impl Hub {
+    pub(super) fn form(&mut self, create: bool) {
+        self.dialog = Some(Dialog::Form(Form {
+            create,
+            name: String::new(),
+            folder: String::new(),
+            version: self.default_version(),
+            template: ProjectTemplate::default(),
+            unity: unbound_compat::DEFAULT_RELEASE.into(),
+            error: None,
+            focus: true,
+        }));
+    }
+
+    fn add(&mut self, f: &Form, open: bool) -> anyhow::Result<()> {
+        let mut path = launcher::sanitize_user_path(&f.folder);
+        anyhow::ensure!(!path.as_os_str().is_empty(), "Choose a folder first.");
+        if f.create {
+            let _: unbound_compat::UnityVersion = f.unity.trim().parse().map_err(|_| {
+                anyhow::anyhow!(
+                    "Enter a Unity version such as {}.",
+                    unbound_compat::DEFAULT_RELEASE
+                )
+            })?;
+            path = launcher::scaffold_project(&path, &f.name, f.unity.trim(), f.template)?;
+        }
+        let path = launcher::canonical_clean(&path);
+        let mut project = launcher::inspect_unity_project(&path).map_err(anyhow::Error::msg)?;
+        let mut next = self.store.clone();
+        if let Some(existing) = next.projects.iter_mut().find(|p| p.path == path) {
+            project.last_opened_unix = existing.last_opened_unix;
+            project.pinned = existing.pinned;
+            *existing = project;
+        } else {
+            project.last_opened_unix = 0;
+            next.projects.push(project);
+            if let Some(v) = f.version.clone().or_else(|| self.default_version()) {
+                self.prefs.project(&path).set_engine(v);
+            }
+        }
+        next.save_default()?;
+        self.store = next;
+        self.save();
+        self.refresh_paths();
+        self.selected = Some(path.clone());
+        self.search.clear();
+        self.page = Page::Projects;
+        if open {
+            self.open(&path);
+        }
+        Ok(())
+    }
+
+    fn project_form(&mut self, ui: &mut Ui, f: &mut Form) -> bool {
+        let t = self.style;
+        let mut close = false;
+        let available = ui.ctx().content_rect().height() - 182.;
+        ScrollArea::vertical()
+            .auto_shrink([false, true])
+            .max_height(available)
+            .show(ui, |ui| {
+                if f.create {
+                    ui.label(title("Project name", 15.));
+                    let res = t.field(ui, &mut f.name, "Project name", ui.available_width());
+                    if f.focus {
+                        res.request_focus();
+                        f.focus = false;
+                    }
+                    select(ui, t, "Template", f.template.title(), |ui| {
+                        for template in ProjectTemplate::ALL {
+                            if choice(ui, f.template == template, template.title()) {
+                                f.template = template;
+                            }
+                        }
+                    });
+                    ui.label(
+                        RichText::new(f.template.description())
+                            .size(14.)
+                            .color(t.dim),
+                    );
+                    ui.label(title("Unity version", 15.));
+                    t.field(
+                        ui,
+                        &mut f.unity,
+                        unbound_compat::DEFAULT_RELEASE,
+                        ui.available_width(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Choose the project folder containing Assets and ProjectSettings.",
+                        )
+                        .color(t.soft),
+                    );
+                    ui.add_space(3.);
+                }
+                ui.label(title(
+                    if f.create {
+                        "Location"
+                    } else {
+                        "Project folder"
+                    },
+                    15.,
+                ));
+                ui.horizontal(|ui| {
+                    let w = ui.available_width();
+                    let res = t.field(
+                        ui,
+                        &mut f.folder,
+                        "Select a folder or paste a path",
+                        w - 51.,
+                    );
+                    if f.focus {
+                        res.request_focus();
+                        f.focus = false;
+                    }
+                    if res.changed() {
+                        f.error = None;
+                    }
+                    let (_, rect) = ui.allocate_space(Vec2::splat(40.));
+                    if t.icon_button(ui, rect, "Choose folder", Icon::FolderOpen, Kind::Secondary)
+                        .clicked()
+                    {
+                        self.pick(Picker::Project);
+                    }
+                });
+                if f.version.is_none() {
+                    f.version = self.default_version();
+                }
+                if self.engines.iter().any(|e| e.protocol == 1) {
+                    let label = f
+                        .version
+                        .as_ref()
+                        .map(|v| format!("Unbound {v}"))
+                        .unwrap_or_else(|| "Select version".into());
+                    select(ui, t, "Engine", &label, |ui| {
+                        for engine in self.engines.iter().filter(|e| e.protocol == 1) {
+                            if choice(
+                                ui,
+                                f.version.as_ref() == Some(&engine.version),
+                                &format!("Unbound {}", engine.version),
+                            ) {
+                                f.version = Some(engine.version.clone());
+                            }
+                        }
+                    });
+                } else {
+                    ui.label(
+                        RichText::new("You can choose an engine after adding the project.")
+                            .color(t.dim),
+                    );
+                }
+                if let Some(error) = &f.error {
+                    ui.label(RichText::new(error).color(t.error));
+                }
+            });
+        let valid = !f.folder.trim().is_empty()
+            && (!f.create || !f.name.trim().is_empty())
+            && self.picker.is_none();
+        let mut submit = None;
+        footer(ui, |ui| {
+            ui.add_enabled_ui(valid, |ui| {
+                if !f.create
+                    && f.version.is_some()
+                    && t.action(ui, "Add & open", Some(Icon::Play), Kind::Primary)
+                {
+                    submit = Some(true);
+                }
+                if t.action(
+                    ui,
+                    if f.create { "Create project" } else { "Add" },
+                    Some(Icon::Plus),
+                    if f.create || f.version.is_none() {
+                        Kind::Primary
+                    } else {
+                        Kind::Secondary
+                    },
+                ) {
+                    submit = Some(false);
+                }
+            });
+            if t.action(ui, "Cancel", None, Kind::Quiet) {
+                close = true;
+            }
+        });
+        if let Some(open) = submit {
+            match self.add(f, open) {
+                Ok(()) => close = true,
+                Err(e) => f.error = Some(format!("{e:#}")),
+            }
+        }
+        close
+    }
+
+    fn package_prompt(&mut self, ui: &mut Ui, plan: &Plan) -> bool {
+        let t = self.style;
+        let mode = plan.mode;
+        let missing = mode == Mode::Unbound;
+        ui.label(RichText::new(if missing{"No compatible replacements were found for the packages below. Choose how to continue."}else{"Review the original Unity packages required for this launch."}).color(t.soft));
+        let mut decided = false;
+        ui.horizontal(|ui| {
+            for m in [Mode::Hybrid, Mode::Unity] {
+                if t.action(
+                    ui,
+                    name(m),
+                    if mode == m { Some(Icon::Check) } else { None },
+                    if mode == m {
+                        Kind::Selected
+                    } else {
+                        Kind::Secondary
+                    },
+                ) && mode != m
+                {
+                    self.answer(Decision::Choose(m));
+                    decided = true;
+                }
+            }
+        });
+        ui.label(
+            RichText::new(match mode {
+                Mode::Unbound => {
+                    "Hybrid fills only the gaps. Unity uses originals for all replaceable packages."
+                }
+                Mode::Hybrid => "Keep compatible Unbound packages and use Unity for the rest.",
+                Mode::Unity => "Use original Unity packages for all replaceable dependencies.",
+            })
+            .size(14.)
+            .color(t.dim),
+        );
+        ScrollArea::vertical()
+            .id_salt("package-list")
+            .max_height((ui.ctx().content_rect().height() - 415.).clamp(72., 244.))
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                for notice in &plan.unity {
+                    Frame::new()
+                        .fill(t.field)
+                        .corner_radius(8.)
+                        .inner_margin(12.)
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.label(title(format!("{}  {}", notice.name, notice.version), 15.));
+                            ui.label(RichText::new(&notice.reason).color(t.soft).size(14.));
+                            if !notice.source.is_empty() {
+                                let size = notice
+                                    .size
+                                    .map(|size| format!(" · {}", bytes(size)))
+                                    .unwrap_or_default();
+                                ui.label(
+                                    RichText::new(format!("{}{size}", notice.source))
+                                        .color(t.dim)
+                                        .size(13.),
+                                );
+                            }
+                            if !notice.license_url.is_empty() {
+                                ui.hyperlink_to(&notice.license, &notice.license_url);
+                            }
+                        });
+                }
+            });
+        if !missing {
+            ui.label("The listed Unity packages are subject to their own licenses and applicable Unity terms.");
+            ui.horizontal(|ui| {
+                ui.hyperlink_to(
+                    "Review licenses",
+                    "https://docs.unity3d.com/Manual/pack-licensing.html",
+                );
+                ui.hyperlink_to(
+                    "Unity Terms of Service",
+                    "https://unity.com/legal/terms-of-service",
+                );
+            });
+            ui.checkbox(&mut self.remember, "Remember for this project");
+        }
+        let mut cancel = false;
+        footer(ui, |ui| {
+            ui.add_enabled_ui(!missing, |ui| {
+                let label = if missing {
+                    "Continue".into()
+                } else {
+                    format!("Continue with {}", name(mode))
+                };
+                if t.action(ui, &label, None, Kind::Primary) && !missing && !decided {
+                    self.answer(Decision::Approve {
+                        fingerprint: plan.fingerprint.clone(),
+                        remember: self.remember,
+                    });
+                    decided = true;
+                }
+            });
+            cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+        });
+        if cancel {
+            self.cancel_open();
+        }
+        cancel || decided
+    }
+
+    fn cancel_open(&mut self) {
+        if let Some(session) = &self.opening {
+            session.task.cancel();
+            self.dialog = Some(Dialog::Opening);
+        }
+    }
+
+    pub(super) fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let t = self.style;
+        let mut close = false;
+        let mut cancel = false;
+        let progress = matches!(dialog, Dialog::Opening);
+        let label = match &dialog {
+            Dialog::Opening => "Opening project",
+            Dialog::Gate(Event::Runtime(_)) => ".NET 10 Runtime required",
+            Dialog::Gate(Event::References { .. }) => "Unity reference files required",
+            Dialog::Gate(Event::Packages(p)) if p.mode == Mode::Unbound => {
+                "Some Unbound replacements are unavailable"
+            }
+            Dialog::Gate(_) => "Review Unity packages",
+            Dialog::Error { title, .. } => title,
+            Dialog::RemoveProject(_) => "Remove from projects?",
+            Dialog::RemoveEngine(e) => {
+                if e.managed {
+                    "Uninstall engine?"
+                } else {
+                    "Forget engine location?"
+                }
+            }
+            Dialog::Form(f) => {
+                if f.create {
+                    "New project"
+                } else {
+                    "Add project"
+                }
+            }
+        }
+        .to_string();
+        let id = Id::unique(("Hub dialog", &label));
+        let modal = egui::Modal::new(id)
+            .area(egui::Modal::default_area(id).fade_in(false))
+            .backdrop_color(Color32::from_black_alpha(160))
+            .frame(
+                Frame::new()
+                    .fill(t.base)
+                    .stroke(Stroke::new(1., t.edge))
+                    .corner_radius(14.)
+                    .inner_margin(24.),
+            )
+            .show(ctx, |ui| {
+                let width: f32 = if matches!(
+                    dialog,
+                    Dialog::Gate(Event::Packages(_)) | Dialog::Error { .. }
+                ) {
+                    568.
+                } else {
+                    508.
+                };
+                ui.set_width(width.min(ctx.content_rect().width() - 82.));
+                let (_, r) = ui.allocate_space(vec2(ui.available_width(), 31.));
+                text(
+                    ui,
+                    r.left_center(),
+                    r.width() - 37.,
+                    &label,
+                    bold(21.),
+                    t.text,
+                );
+                if !progress
+                    && t.icon_button(
+                        ui,
+                        Rect::from_center_size(r.right_center() - vec2(12., 0.), Vec2::splat(30.)),
+                        "Close",
+                        Icon::X,
+                        Kind::Plain,
+                    )
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                ui.add_space(5.);
+                let (dismiss, stop) = self.dialog_content(ui, &mut dialog);
+                close = dismiss;
+                cancel |= stop;
+            });
+        if !close
+            && self.picker.is_none()
+            && (cancel
+                || (!progress && modal.should_close())
+                || (progress && ctx.input(|i| i.key_pressed(egui::Key::Escape))))
+        {
+            self.cancel_open();
+            close = true;
+        }
+        if !close {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    fn dialog_content(&mut self, ui: &mut Ui, dialog: &mut Dialog) -> (bool, bool) {
+        let ctx = ui.ctx().clone();
+        let t = self.style;
+        let mut cancel = false;
+        let mut close = false;
+        match dialog {
+            Dialog::Form(f) => close = self.project_form(ui, f),
+            Dialog::Opening => {
+                if let Some(session) = &self.opening {
+                    let req = &session.request;
+                    ui.label(title(file_name(&req.path), 18.));
+                    ui.label(
+                        RichText::new(format!(
+                            "Unbound {} · {}",
+                            req.engine.version,
+                            if session.task.cancelling() {
+                                "Cancelling…"
+                            } else {
+                                "Preparing editor"
+                            }
+                        ))
+                        .color(t.dim),
+                    );
+                    let p = session.task.reporter.snapshot();
+                    tabs::progress(ui, t, &p);
+                    if ui.selectable_label(self.log, "Launch log").clicked() {
+                        self.log = !self.log;
+                    }
+                    if self.log {
+                        ScrollArea::vertical()
+                            .max_height((ctx.content_rect().height() - 380.).clamp(54., 220.))
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                ui.monospace(p.history.join("\n"));
+                            });
+                    }
+                    footer(ui, |ui| {
+                        if !session.task.cancelling() {
+                            cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                        }
+                    });
+                } else {
+                    close = true;
+                }
+            }
+            Dialog::Gate(Event::Runtime(details)) => {
+                ui.label(
+                    "Install the .NET 10 Runtime to run the selected engine. Then choose Retry.",
+                );
+                scroll(ui, |ui| {
+                    ui.label(RichText::new(details.as_str()).color(t.soft));
+                });
+                ui.hyperlink_to(
+                    "Download .NET 10 from Microsoft",
+                    launcher::DOTNET_DOWNLOAD_URL,
+                );
+                footer(ui, |ui| {
+                    if t.action(ui, "Retry", Some(Icon::RefreshCw), Kind::Primary) {
+                        self.answer(Decision::Retry);
+                        close = true;
+                    }
+                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                });
+            }
+            Dialog::Gate(Event::References { release, plan }) => {
+                ui.label(format!("Unbound needs assemblies and resources from Unity {release}. These are separate from your project's packages."));
+                ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 339.).clamp(80., 240.))
+                    .show(ui, |ui| match plan {
+                        Ok(plan) => {
+                            for part in &plan.parts {
+                                ui.label(title(
+                                    format!(
+                                        "{}   {}",
+                                        part.label,
+                                        part.size_bytes.map(bytes).unwrap_or_default()
+                                    ),
+                                    15.,
+                                ));
+                            }
+                            ui.label(
+                                RichText::new(plan.target_dir.display().to_string())
+                                    .size(13.)
+                                    .color(t.dim),
+                            );
+                        }
+                        Err(err) => {
+                            ui.label(RichText::new(format!("{err:#}")).color(t.error));
+                        }
+                    });
+                ui.hyperlink_to(
+                    "Unity Terms of Service",
+                    "https://unity.com/legal/terms-of-service",
+                );
+                footer(ui, |ui| {
+                    if let Ok(plan) = plan {
+                        let label = format!(
+                            "Download{}",
+                            plan.total_bytes
+                                .map(|n| format!(" {}", bytes(n)))
+                                .unwrap_or_default()
+                        );
+                        if t.action(ui, &label, Some(Icon::Download), Kind::Primary) {
+                            self.answer(Decision::Download);
+                            close = true;
+                        }
+                    } else if t.action(ui, "Retry", None, Kind::Primary) {
+                        self.answer(Decision::Retry);
+                        close = true;
+                    }
+                    if t.action(ui, "Locate Unity", Some(Icon::FolderOpen), Kind::Secondary) {
+                        self.pick(Picker::References);
+                    }
+                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                });
+            }
+            Dialog::Gate(Event::Packages(p)) => close = self.package_prompt(ui, p),
+            Dialog::Gate(_) => unreachable!(),
+            Dialog::Error {
+                message, project, ..
+            } => {
+                scroll(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(message.as_str()).color(t.soft))
+                            .wrap()
+                            .selectable(true),
+                    );
+                });
+                footer(ui, |ui| {
+                    if let Some(path) = project {
+                        if t.action(ui, "Retry", Some(Icon::RefreshCw), Kind::Primary) {
+                            self.open(path);
+                            close = true;
+                        }
+                        if t.action(ui, "Change engine", Some(Icon::Box), Kind::Secondary) {
+                            self.selected = Some(path.clone());
+                            self.page = Page::Projects;
+                            close = true;
+                        }
+                    } else if t.action(ui, "Close", None, Kind::Secondary) {
+                        close = true;
+                    }
+                    if t.action(ui, "Copy details", Some(Icon::Copy), Kind::Quiet) {
+                        ui.ctx().copy_text(message.clone());
+                    }
+                });
+            }
+            Dialog::RemoveProject(p) => {
+                ui.label(format!(
+                    "Remove {} from this list? Your project files will stay on disk.",
+                    p.name
+                ));
+                footer(ui, |ui| {
+                    if t.action(ui, "Remove", None, Kind::Danger) {
+                        self.store.remove_path(&p.path);
+                        self.prefs.projects.remove(&p.path);
+                        self.selected = self.store.projects.first().map(|p| p.path.clone());
+                        self.save_store();
+                        self.save();
+                        close = true;
+                    }
+                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                });
+            }
+            Dialog::RemoveEngine(engine) => {
+                ui.label(format!(
+                    "Projects pinned to Unbound {} will keep their version. {}",
+                    engine.version,
+                    if engine.managed {
+                        "The installed engine will be removed from disk."
+                    } else {
+                        "The original files will stay on disk."
+                    }
+                ));
+                footer(ui, |ui| {
+                    if t.action(
+                        ui,
+                        if engine.managed {
+                            "Uninstall"
+                        } else {
+                            "Forget"
+                        },
+                        None,
+                        Kind::Danger,
+                    ) {
+                        self.enqueue(Job::Remove(engine.clone()));
+                        self.page = Page::Downloads;
+                        close = true;
+                    }
+                    cancel = t.action(ui, "Cancel", None, Kind::Quiet);
+                });
+            }
+        }
+        (close, cancel)
+    }
+}
