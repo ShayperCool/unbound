@@ -7667,7 +7667,7 @@ fi
 echo "error: Missing required Unbound iOS static libraries in $LIBS_DIR ($REQUIRED_LIBS)." >&2
 echo "note: This Xcode project was exported without macOS-compiled iOS static libraries." >&2
 echo "note: On macOS, either:" >&2
-echo "note:   1) Install Unbound + the iOS PlaybackEngine module (`unbound modules install ios`), ensure 'unbound' is on PATH (or set UNBOUND_BIN=/path/to/unbound), and rebuild, OR" >&2
+echo "note:   1) Install Unbound + the iOS PlaybackEngine module ('unbound modules install ios'), ensure 'unbound' is on PATH (or set UNBOUND_BIN=/path/to/unbound), and rebuild, OR" >&2
 echo "note:   2) Run: unbound build ios --build-exported-libs \"$XCODE_DIR\" $SDK_FLAG $CONFIG_FLAG" >&2
 echo "note:   3) Place prebuilt static libraries ($REQUIRED_LIBS) into \"$LIBS_DIR\" (or set UNBOUND_IOS_LIBS_DIR)." >&2
 exit 1
@@ -7697,6 +7697,50 @@ fn resolve_ios_host_csproj(
     Ok((repo_root, host_csproj))
 }
 
+fn absolutize_host_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading current working directory")?
+            .join(path)
+    };
+    Ok(fs::canonicalize(&abs).unwrap_or(abs))
+}
+
+/// Ensures every path passed to `dotnet publish` for `Unbound.IosHost` is absolute so setting
+/// `cmd.current_dir` to a read-only PlaybackEngine template cache never redirects relative
+/// `-o` outputs into the template directory.
+fn resolve_ios_host_publish_paths(
+    props_path: &Path,
+    libs_dir: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let abs_props = absolutize_host_path(props_path)?;
+    let abs_libs_raw = if libs_dir.is_absolute() {
+        libs_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("reading current working directory")?
+            .join(libs_dir)
+    };
+    fs::create_dir_all(&abs_libs_raw)?;
+    let abs_libs = fs::canonicalize(&abs_libs_raw).unwrap_or(abs_libs_raw);
+
+    // Keep intermediate obj/bin inside a writable build directory next to props_path so
+    // precompiled iOS PlaybackEngine template directories remain completely read-only.
+    let host_build_dir = abs_props
+        .parent()
+        .unwrap_or(&abs_libs)
+        .join("ios-host-build");
+    let obj_dir = host_build_dir.join("obj");
+    let bin_dir = host_build_dir.join("bin");
+    fs::create_dir_all(&obj_dir)?;
+    fs::create_dir_all(&bin_dir)?;
+    let abs_obj = fs::canonicalize(&obj_dir).unwrap_or(obj_dir);
+    let abs_bin = fs::canonicalize(&bin_dir).unwrap_or(bin_dir);
+    Ok((abs_props, abs_libs, abs_obj, abs_bin))
+}
+
 fn publish_unbound_ios_host_from_props(
     toolchain: &IosToolchain,
     sdk: IosSdk,
@@ -7710,21 +7754,11 @@ fn publish_unbound_ios_host_from_props(
         .as_ref()
         .context("dotnet SDK 10 is required to build the iOS NativeAOT managed runtime")?;
     let (work_cwd, host_csproj) = resolve_ios_host_csproj(ios_template)?;
+    let (abs_props, abs_libs, abs_obj, abs_bin) =
+        resolve_ios_host_publish_paths(props_path, libs_dir)?;
 
-    fs::create_dir_all(libs_dir)?;
     let config = if release { "Release" } else { "Debug" };
     let rid = sdk.dotnet_rid();
-
-    // Keep intermediate obj/bin inside a writable build directory next to props_path so
-    // precompiled iOS PlaybackEngine template directories remain completely read-only.
-    let host_build_dir = props_path
-        .parent()
-        .unwrap_or(libs_dir)
-        .join("ios-host-build");
-    let obj_dir = host_build_dir.join("obj");
-    let bin_dir = host_build_dir.join("bin");
-    fs::create_dir_all(&obj_dir)?;
-    fs::create_dir_all(&bin_dir)?;
 
     let run_publish = |disable_scanner: bool| -> Result<std::process::Output> {
         let mut cmd = Command::new(dotnet);
@@ -7732,14 +7766,14 @@ fn publish_unbound_ios_host_from_props(
             .arg("publish")
             .arg(&host_csproj)
             .args(["-r", rid, "-c", config, "-v", "minimal"])
-            .arg(format!("-p:UnboundIosPropsFile={}", props_path.display()))
-            .arg(format!("-p:UnboundIosLibsOutputDir={}", libs_dir.display()));
+            .arg(format!("-p:UnboundIosPropsFile={}", abs_props.display()))
+            .arg(format!("-p:UnboundIosLibsOutputDir={}", abs_libs.display()));
         if ios_template.is_some() {
             cmd.arg(format!(
                 "-p:UnboundIosIntermediateDir={}",
-                obj_dir.display()
+                abs_obj.display()
             ))
-            .arg(format!("-p:UnboundIosOutputDir={}", bin_dir.display()));
+            .arg(format!("-p:UnboundIosOutputDir={}", abs_bin.display()));
         }
         clear_xcode_phase_env(&mut cmd);
         if disable_scanner {
@@ -7774,12 +7808,12 @@ fn publish_unbound_ios_host_from_props(
         );
     }
 
-    let managed_lib = libs_dir.join("libunbound_managed.a");
-    let bootstrap_lib = libs_dir.join("libunbound_managed_bootstrap.a");
+    let managed_lib = abs_libs.join("libunbound_managed.a");
+    let bootstrap_lib = abs_libs.join("libunbound_managed_bootstrap.a");
     if !managed_lib.is_file() || !bootstrap_lib.is_file() {
         bail!(
             "Unbound.IosHost publish succeeded, but static archives were not found in {}",
-            libs_dir.display()
+            abs_libs.display()
         );
     }
 
@@ -7813,9 +7847,11 @@ fn build_managed_ios_aot(
     compiled: &IosCompiledManaged,
     ios_template: Option<&crate::modules::IosPlaybackTemplate>,
 ) -> Result<IosManagedAotArtifacts> {
-    let aot_work_dir = out_dir.join("ManagedAot");
-    fs::create_dir_all(&aot_work_dir)?;
+    let aot_work_dir_raw = out_dir.join("ManagedAot");
+    fs::create_dir_all(&aot_work_dir_raw)?;
     fs::create_dir_all(libs_dir)?;
+    let aot_work_dir = absolutize_host_path(&aot_work_dir_raw)?;
+    let abs_libs_dir = absolutize_host_path(libs_dir)?;
 
     let mut ref_paths: Vec<String> = Vec::new();
     let mut seen_refs: BTreeSet<String> = BTreeSet::new();
@@ -7828,7 +7864,8 @@ fn build_managed_ios_aot(
         if key.is_empty() || !seen_refs.insert(key) {
             continue;
         }
-        ref_paths.push(dll.to_string_lossy().into_owned());
+        let abs_dll = absolutize_host_path(dll)?;
+        ref_paths.push(abs_dll.to_string_lossy().into_owned());
     }
 
     if let Some(facade_dir) = &compiled.facade_dir {
@@ -7837,7 +7874,8 @@ fn build_managed_ios_aot(
                 continue;
             };
             if seen_refs.insert(fname.to_ascii_lowercase()) {
-                ref_paths.push(dll.to_string_lossy().into_owned());
+                let abs_dll = absolutize_host_path(&dll)?;
+                ref_paths.push(abs_dll.to_string_lossy().into_owned());
             }
         }
     }
@@ -7875,7 +7913,7 @@ fn build_managed_ios_aot(
 
     let libs_prop = format!(
         "<UnboundIosLibsOutputDir>{}</UnboundIosLibsOutputDir>",
-        xml_escape(&libs_dir.to_string_lossy())
+        xml_escape(&abs_libs_dir.to_string_lossy())
     );
     let props = render_ios_game_props(
         &libs_prop,
@@ -7902,7 +7940,7 @@ fn build_managed_ios_aot(
         sdk,
         release,
         &props_path,
-        libs_dir,
+        &abs_libs_dir,
         ios_template,
     )
 }
@@ -15425,5 +15463,96 @@ public class Bootstrap
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_build_libs_script_has_no_unescaped_backticks_in_double_quoted_echo() {
+        for (idx, line) in EXPORT_BUILD_LIBS_SCRIPT.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("echo \"") {
+                let mut prev_backslash = false;
+                for ch in trimmed.chars() {
+                    if ch == '`' && !prev_backslash {
+                        panic!(
+                            "EXPORT_BUILD_LIBS_SCRIPT line {} contains unescaped backtick in double-quoted echo: {trimmed}",
+                            idx + 1
+                        );
+                    }
+                    prev_backslash = ch == '\\' && !prev_backslash;
+                }
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::process::Stdio;
+            let mut child = Command::new("sh")
+                .arg("-n")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn sh -n");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(EXPORT_BUILD_LIBS_SCRIPT.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "sh -n failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn ios_host_publish_paths_are_absolutized_for_relative_output_dirs() {
+        let cwd = fs::canonicalize(std::env::current_dir().unwrap()).unwrap();
+        let abs_root =
+            std::env::temp_dir().join(format!("unbound-ios-rel-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&abs_root);
+        fs::create_dir_all(abs_root.join("ManagedAot")).unwrap();
+        let abs_root = fs::canonicalize(&abs_root).unwrap();
+        fs::write(abs_root.join("ManagedAot/ios_game.props"), b"<Project />").unwrap();
+
+        // Build a relative path from `cwd` to `abs_root` (staying strictly outside the checkout).
+        let mut rel_root = PathBuf::new();
+        let cwd_comps: Vec<_> = cwd.components().collect();
+        let dst_comps: Vec<_> = abs_root.components().collect();
+        let common = cwd_comps
+            .iter()
+            .zip(dst_comps.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        for _ in common..cwd_comps.len() {
+            rel_root.push("..");
+        }
+        for comp in &dst_comps[common..] {
+            rel_root.push(comp.as_os_str());
+        }
+        // Only run relative-path assertion when cwd and temp_dir share a root/drive.
+        if !rel_root.is_absolute() {
+            let rel_props = rel_root.join("ManagedAot/ios_game.props");
+            let rel_libs = rel_root.join("Libraries");
+            assert!(!rel_props.is_absolute());
+            assert!(!rel_libs.is_absolute());
+
+            let (abs_props, abs_libs, abs_obj, abs_bin) =
+                resolve_ios_host_publish_paths(&rel_props, &rel_libs).unwrap();
+
+            assert!(abs_props.is_absolute(), "props path must be absolute");
+            assert!(abs_libs.is_absolute(), "libs dir must be absolute");
+            assert!(abs_obj.is_absolute(), "obj dir must be absolute");
+            assert!(abs_bin.is_absolute(), "bin dir must be absolute");
+            assert!(abs_props.starts_with(&abs_root));
+            assert!(abs_libs.starts_with(&abs_root));
+            assert!(abs_obj.starts_with(&abs_root));
+            assert!(abs_bin.starts_with(&abs_root));
+        }
+
+        let _ = fs::remove_dir_all(&abs_root);
     }
 }

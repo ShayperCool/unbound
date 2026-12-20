@@ -732,6 +732,9 @@ pub(crate) fn extract_tar_gz_with_prefixes(
 }
 
 fn validate_relative_symlink_target(rel: &Path, target: &Path, raw_path: &str) -> Result<()> {
+    if target.as_os_str().is_empty() {
+        bail!("archive symlink '{raw_path}' has an empty target");
+    }
     if target.is_absolute() {
         bail!("archive symlink '{raw_path}' points to absolute path");
     }
@@ -739,11 +742,21 @@ fn validate_relative_symlink_target(rel: &Path, target: &Path, raw_path: &str) -
         .parent()
         .map(|p| p.components().count() as isize)
         .unwrap_or(0);
+    let mut seen_normal = false;
     for comp in target.components() {
         match comp {
             Component::CurDir => {}
-            Component::Normal(_) => depth += 1,
+            Component::Normal(_) => {
+                seen_normal = true;
+                depth += 1;
+            }
             Component::ParentDir => {
+                if seen_normal {
+                    bail!(
+                        "archive symlink '{raw_path}' target '{}' contains '..' after a path segment (chained symlink traversal forbidden)",
+                        target.display()
+                    );
+                }
                 depth -= 1;
                 if depth < 0 {
                     bail!(
@@ -2151,5 +2164,47 @@ pub(crate) mod tests {
         assert_eq!(tpl.managed_dir, root.join("managed"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_tar_gz_rejects_chained_symlink_escape() {
+        let dest = test_temp_dir("chained-symlink-escape");
+        fs::create_dir_all(&dest).unwrap();
+
+        // Craft a tar.gz with `a/b/link1 -> ../..` (depth 2 -> 0) followed by
+        // `a/b/link2 -> link1/..` which would resolve to `<dest>/..` if allowed.
+        let mut raw = Vec::new();
+        append_raw_tar_block(&mut raw, "a/b/link1", b"", b'2', "../..");
+        append_raw_tar_block(&mut raw, "a/b/link2", b"", b'2', "link1/..");
+        raw.extend_from_slice(&[0u8; 1024]);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&raw).unwrap();
+        let archive = gz.finish().unwrap();
+
+        let err = extract_tar_gz_with_prefixes(&archive, &dest, &[], 1024 * 1024, 100, true)
+            .expect_err("chained relative symlink traversal must be rejected");
+        assert!(
+            err.to_string().contains("chained symlink traversal"),
+            "unexpected error: {err:#}"
+        );
+
+        // Legitimate relative symlinks with leading `..` stay allowed.
+        let valid_dest = test_temp_dir("valid-rel-symlink");
+        fs::create_dir_all(&valid_dest).unwrap();
+        let mut valid_raw = Vec::new();
+        append_raw_tar_block(&mut valid_raw, "a/lib/foo.txt", b"hello", b'0', "");
+        append_raw_tar_block(&mut valid_raw, "a/bin/foo", b"", b'2', "../lib/foo.txt");
+        valid_raw.extend_from_slice(&[0u8; 1024]);
+        let mut valid_gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        valid_gz.write_all(&valid_raw).unwrap();
+        let valid_archive = valid_gz.finish().unwrap();
+
+        let count =
+            extract_tar_gz_with_prefixes(&valid_archive, &valid_dest, &[], 1024 * 1024, 100, true)
+                .expect("valid relative symlink inside archive root should succeed");
+        assert_eq!(count, 1);
+
+        let _ = fs::remove_dir_all(&dest);
+        let _ = fs::remove_dir_all(&valid_dest);
     }
 }

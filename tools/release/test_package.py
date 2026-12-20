@@ -64,6 +64,15 @@ class PackageHelperTests(unittest.TestCase):
             self.assertEqual(package.native_library_glob('windows-x86_64'), 'unbound_physx.dll')
             self.assertEqual(package.archive_filename('windows-x86_64'), 'unbound-windows-x86_64.zip')
 
+        with mock.patch.object(package.host, 'system', return_value='Windows'):
+            self.assertFalse(package.is_windows_platform('android'))
+            self.assertFalse(package.is_windows_platform('ios'))
+            self.assertFalse(package.is_windows_platform('linux-x86_64'))
+            self.assertFalse(package.is_windows_platform('macos-arm64'))
+            self.assertEqual(package.playback_archive_filename('android'), 'unbound-player-android.tar.gz')
+            self.assertEqual(package.playback_archive_filename('ios'), 'unbound-player-ios.tar.gz')
+            self.assertEqual(package.playback_archive_filename('windows-x86_64'), 'unbound-player-windows-x86_64.zip')
+
     def test_write_zip_archive_uses_posix_paths_under_unbound_root(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

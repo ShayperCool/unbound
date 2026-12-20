@@ -234,7 +234,7 @@ impl AndroidToolchain {
         // NDK is optional when building pure-C# Android games with a precompiled Android
         // PlaybackEngine template; local Rust/C++ builds call `require_ndk()` / `clang_for()`.
         let ndk_root =
-            find_android_ndk_with_env(&sdk_root, cache_root, env_ndk, include_system_paths);
+            find_android_ndk_with_env(Some(&sdk_root), cache_root, env_ndk, include_system_paths);
         let ndk_llvm_bin = ndk_root.as_deref().and_then(find_ndk_llvm_bin);
         let build_tools = find_latest_build_tools(&sdk_root).ok_or_else(|| {
             anyhow!(
@@ -412,12 +412,27 @@ fn find_android_sdk_with_env(
             candidates.push(player.join("SDK"));
         }
     }
+    // Prefer a complete SDK (with build-tools and a platform >= API 24) so an empty
+    // directory such as a stale ~/Android/Sdk does not shadow a usable managed SDK.
+    if let Some(usable) = candidates
+        .iter()
+        .find(|p| probe_android_sdk_api(p, 24).is_some())
+    {
+        return Some(usable.clone());
+    }
     candidates
         .into_iter()
         .find(|p| p.join("platforms").is_dir() && p.join("build-tools").is_dir())
 }
 
-pub(crate) fn find_android_ndk_in(sdk_root: &Path, cache_root: &Path) -> Option<PathBuf> {
+pub(crate) fn probe_android_sdk_api(sdk_root: &Path, min_sdk: u32) -> Option<u32> {
+    find_latest_build_tools(sdk_root)?;
+    find_android_platform(sdk_root, None, min_sdk)
+        .ok()
+        .map(|(api, _)| api)
+}
+
+pub(crate) fn find_android_ndk_in(sdk_root: Option<&Path>, cache_root: &Path) -> Option<PathBuf> {
     let env_ndk = ["ANDROID_NDK_HOME", "ANDROID_NDK_ROOT", "NDK_HOME"]
         .into_iter()
         .find_map(|v| {
@@ -429,7 +444,7 @@ pub(crate) fn find_android_ndk_in(sdk_root: &Path, cache_root: &Path) -> Option<
 }
 
 fn find_android_ndk_with_env(
-    sdk_root: &Path,
+    sdk_root: Option<&Path>,
     cache_root: &Path,
     env_ndk: Option<&Path>,
     include_system_paths: bool,
@@ -449,11 +464,13 @@ fn find_android_ndk_with_env(
         versions.sort_by(|a, b| compare_version_dir_names(a, b));
         versions.pop()
     };
-    if let Some(latest) = find_in_sdk(sdk_root) {
+    if let Some(sdk_root) = sdk_root
+        && let Some(latest) = find_in_sdk(sdk_root)
+    {
         return Some(latest);
     }
     let managed_sdk = crate::modules::managed_android_sdk_dir(cache_root);
-    if managed_sdk != sdk_root
+    if sdk_root != Some(managed_sdk.as_path())
         && let Some(latest) = find_in_sdk(&managed_sdk)
     {
         return Some(latest);
@@ -1061,8 +1078,17 @@ pub(crate) fn build_android_with_runtime(
                 managed_runtime_dlls = dlls;
                 runtime_jars = jars;
             }
-            if !had_physx && let Ok(workspace_root) = find_workspace_root() {
-                stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
+            if !had_physx {
+                if let Ok(workspace_root) = find_workspace_root() {
+                    stage_android_physx(&workspace_root, &toolchain, abi, min_sdk, &abi_dir)?;
+                } else {
+                    eprintln!(
+                        "warning: precompiled Android PlaybackEngine template for {} does not \
+                         include libunbound_physx.so and no local Unbound source checkout is \
+                         available; 3D physics will be unavailable in this build",
+                        abi.android_name()
+                    );
+                }
             }
         }
     } else {

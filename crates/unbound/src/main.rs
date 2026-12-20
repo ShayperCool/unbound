@@ -970,6 +970,7 @@ where
         "api-defaults",
         "gen-stubs",
         "build",
+        "modules",
         "help",
     ];
 
@@ -2983,7 +2984,9 @@ mod cli_tests {
 
     #[test]
     fn modules_cli_and_mobile_playback_engine_flags_parse() {
-        let list_cli = Cli::try_parse_from(["unbound", "modules", "list", "--json"]).unwrap();
+        let list_cli =
+            Cli::try_parse_from(normalize_cli_args(["unbound", "modules", "list", "--json"]))
+                .unwrap();
         assert!(matches!(
             list_cli.command,
             Some(Command::Modules {
@@ -2991,7 +2994,19 @@ mod cli_tests {
             })
         ));
 
-        let install_cli = Cli::try_parse_from([
+        let global_first_cli = Cli::try_parse_from(normalize_cli_args([
+            "unbound", "--unity", "/opt/u", "modules", "list", "--json",
+        ]))
+        .unwrap();
+        assert_eq!(global_first_cli.unity, Some(PathBuf::from("/opt/u")));
+        assert!(matches!(
+            global_first_cli.command,
+            Some(Command::Modules {
+                subcommand: ModulesCommand::List { json: true }
+            })
+        ));
+
+        let install_cli = Cli::try_parse_from(normalize_cli_args([
             "unbound",
             "modules",
             "install",
@@ -3002,7 +3017,7 @@ mod cli_tests {
             "--json-progress",
             "--dir",
             "/tmp/mods",
-        ])
+        ]))
         .unwrap();
         match install_cli.command {
             Some(Command::Modules {

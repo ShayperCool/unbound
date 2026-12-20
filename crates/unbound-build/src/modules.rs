@@ -13,7 +13,7 @@
 //! so Hub Engine Repair (which atomically replaces `<engine-dir>`) never wipes installed modules.
 //! Adjacent `<engine-dir>/playback-engines/<module>/` remains supported as a read-only lookup path.
 
-use crate::build_android::{AndroidAbi, AndroidToolchain};
+use crate::build_android::AndroidAbi;
 use crate::build_android_gradle::{
     extract_xml_attr, extract_xml_elements, inner_xml_text, opening_tag_slice, strip_xml_comments,
 };
@@ -218,6 +218,33 @@ impl fmt::Display for InstallTarget {
     }
 }
 
+/// Validates and normalizes a release version string used in cache paths and GitHub Release URLs.
+///
+/// Strips a single optional leading `v`/`V` when followed by an ASCII digit (e.g. `v6.0.7` -> `6.0.7`),
+/// and rejects empty strings, path separators, `..`, leading dots, NUL bytes, or whitespace so
+/// `--version` can never escape `<cache>/playback-engines/v1/` or produce malformed URLs.
+pub fn normalize_and_validate_version(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    let normalized = match trimmed.as_bytes() {
+        [b'v' | b'V', next, ..] if next.is_ascii_digit() => &trimmed[1..],
+        _ => trimmed,
+    };
+    if normalized.is_empty()
+        || normalized.starts_with('.')
+        || normalized.contains("..")
+        || normalized.contains('/')
+        || normalized.contains('\\')
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        bail!(
+            "invalid Unbound version '{raw}': expected a single version identifier such as '6.0.7'"
+        );
+    }
+    Ok(normalized.to_string())
+}
+
 /// Returns the versioned global cache directory for any PlaybackEngine module:
 /// `<cache_root>/playback-engines/v1/<version>/<module>`.
 pub fn cache_module_dir(cache_root: &Path, version: &str, module: BuildModule) -> PathBuf {
@@ -256,6 +283,42 @@ fn has_valid_jdk_home(dir: &Path) -> bool {
     bin.join(exe_name("java")).is_file()
         && bin.join(exe_name("javac")).is_file()
         && bin.join(exe_name("keytool")).is_file()
+}
+
+fn is_system_shim_root(dir: &Path) -> bool {
+    matches!(dir.to_str(), Some("/") | Some("/usr") | Some("/usr/local"))
+}
+
+/// Derives a real `JAVA_HOME` from a `javac` executable path on `PATH` by canonicalizing symlinks
+/// and rejecting system shim roots such as `/usr` (macOS `/usr/bin/javac` stub or Debian symlink).
+pub(crate) fn resolve_jdk_home_from_javac(javac: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(javac).ok()?;
+    let home = canonical.parent()?.parent()?;
+    if is_system_shim_root(home) || !has_valid_jdk_home(home) {
+        return None;
+    }
+    Some(home.to_path_buf())
+}
+
+fn probe_macos_java_home() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("/usr/libexec/java_home")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if raw.is_empty() {
+            return None;
+        }
+        let home = PathBuf::from(raw);
+        if has_valid_jdk_home(&home) {
+            return Some(home);
+        }
+    }
+    None
 }
 
 /// Resolves the actual `JAVA_HOME` inside a managed JDK root (supporting direct layout,
@@ -880,19 +943,25 @@ fn decide_module_download(
 
 /// Downloads, SHA-256 verifies, safely extracts, validates, and atomically publishes a
 /// PlaybackEngine module into `dest_dir` (writing `.complete`).
+///
+/// When `force_reinstall` is `false` (on-demand resolution), re-checks `.complete` after
+/// acquiring `.lock-<module>` so concurrent builds on a cold cache reuse the peer's download
+/// instead of deleting `dest_dir` while it is in use.
 pub fn download_and_install_module_into<F>(
     module: BuildModule,
     version: &str,
     release_base_url: &str,
     dest_dir: &Path,
+    force_reinstall: bool,
     fetch_bytes: &mut dyn FnMut(&str, u64) -> Result<Vec<u8>>,
     mut on_progress: F,
 ) -> Result<PathBuf>
 where
     F: FnMut(&ModuleProgressEvent),
 {
-    let archive_url = module.release_archive_url(release_base_url, version);
-    let sha256_url = module.release_sha256_url(release_base_url, version);
+    let version = normalize_and_validate_version(version)?;
+    let archive_url = module.release_archive_url(release_base_url, &version);
+    let sha256_url = module.release_sha256_url(release_base_url, &version);
 
     let parent = dest_dir
         .parent()
@@ -909,6 +978,19 @@ where
         .with_context(|| format!("opening lock {}", lock_path.display()))?;
     lock.lock()
         .with_context(|| format!("locking {}", lock_path.display()))?;
+
+    if !force_reinstall
+        && dest_dir.join(".complete").is_file()
+        && validate_module_dir(
+            module,
+            dest_dir,
+            Some(&version),
+            TemplateSource::GlobalCache,
+        )
+        .is_ok()
+    {
+        return Ok(dest_dir.to_path_buf());
+    }
 
     on_progress(&ModuleProgressEvent::stage(
         "progress",
@@ -971,7 +1053,7 @@ where
     let unpack_result = (|| -> Result<()> {
         extract_module_archive_safe(&archive_bytes, &temp, module)
             .with_context(|| format!("extracting {archive_url}"))?;
-        validate_module_dir(module, &temp, Some(version), TemplateSource::Downloaded)
+        validate_module_dir(module, &temp, Some(&version), TemplateSource::Downloaded)
             .with_context(|| format!("validating extracted archive from {archive_url}"))?;
         fs::write(temp.join(".complete"), b"")?;
         Ok(())
@@ -1006,7 +1088,10 @@ pub fn resolve_android_playback_engine(
     required_abis: &[AndroidAbi],
 ) -> Result<Option<AndroidPlaybackTemplate>> {
     let has_checkout = has_local_source_checkout("unbound-android");
-    if has_checkout && env_flag_enabled(FORCE_LOCAL_ANDROID_BUILD_ENV) {
+    if options.override_dir.is_none()
+        && has_checkout
+        && env_flag_enabled(FORCE_LOCAL_ANDROID_BUILD_ENV)
+    {
         return Ok(None);
     }
     let env_override_dir = std::env::var_os(PLAYBACK_ENGINES_ENV)
@@ -1041,7 +1126,8 @@ pub fn resolve_android_playback_engine_with(
     required_abis: &[AndroidAbi],
     env: &mut ModuleResolveEnv<'_>,
 ) -> Result<Option<AndroidPlaybackTemplate>> {
-    let version = options.version.as_str();
+    let version = normalize_and_validate_version(&options.version)?;
+    let version = version.as_str();
 
     // 1. Explicit override: `--playback-engine <dir>` takes precedence over `UNBOUND_PLAYBACK_ENGINES`.
     if let Some(override_dir) = options
@@ -1100,11 +1186,20 @@ pub fn resolve_android_playback_engine_with(
             TemplateSource::GlobalCache,
         )
         .with_context(|| {
-            format!(
-                "cached Android playback engine at {} is invalid or missing requested ABI(s); \
-                 run `unbound modules remove android && unbound modules install android` to reinstall",
-                cached_root.display()
-            )
+            if env.has_local_source_checkout {
+                format!(
+                    "cached Android playback engine at {} is invalid or missing requested ABI(s); \
+                     run `unbound modules remove android && unbound modules install android` to reinstall, \
+                     or set {FORCE_LOCAL_ANDROID_BUILD_ENV}=1 to compile locally",
+                    cached_root.display()
+                )
+            } else {
+                format!(
+                    "cached Android playback engine at {} is invalid or missing requested ABI(s); \
+                     run `unbound modules remove android && unbound modules install android` to reinstall",
+                    cached_root.display()
+                )
+            }
         })?;
         return Ok(Some(tpl));
     }
@@ -1140,6 +1235,7 @@ pub fn resolve_android_playback_engine_with(
         version,
         &options.release_base_url,
         &cached_root,
+        false,
         env.fetch_bytes,
         |_| {},
     )?;
@@ -1162,7 +1258,8 @@ pub fn resolve_ios_playback_engine(
     required_sdk: IosSdk,
 ) -> Result<Option<IosPlaybackTemplate>> {
     let has_checkout = has_local_source_checkout("unbound-ios");
-    if has_checkout && env_flag_enabled(FORCE_LOCAL_IOS_BUILD_ENV) {
+    if options.override_dir.is_none() && has_checkout && env_flag_enabled(FORCE_LOCAL_IOS_BUILD_ENV)
+    {
         return Ok(None);
     }
     let env_override_dir = std::env::var_os(PLAYBACK_ENGINES_ENV)
@@ -1197,7 +1294,8 @@ pub fn resolve_ios_playback_engine_with(
     required_sdk: IosSdk,
     env: &mut ModuleResolveEnv<'_>,
 ) -> Result<Option<IosPlaybackTemplate>> {
-    let version = options.version.as_str();
+    let version = normalize_and_validate_version(&options.version)?;
+    let version = version.as_str();
 
     // 1. Explicit override.
     if let Some(override_dir) = options
@@ -1296,6 +1394,7 @@ pub fn resolve_ios_playback_engine_with(
         version,
         &options.release_base_url,
         &cached_root,
+        false,
         env.fetch_bytes,
         |_| {},
     )?;
@@ -1503,15 +1602,14 @@ fn probe_external_toolchains(cache_root: &Path) -> Vec<ToolchainStatus> {
 
     // 1. JDK
     let jdk_info = crate::build_android::discover_jdk_in(cache_root).ok();
-    let jdk_status = match jdk_info {
-        Some((home, _java, javac, _keytool)) => {
-            let path = home.clone().unwrap_or_else(|| {
-                javac
-                    .parent()
-                    .and_then(Path::parent)
-                    .unwrap_or(javac.as_path())
-                    .to_path_buf()
-            });
+    let jdk_resolved = jdk_info.and_then(|(home, _java, javac, _keytool)| {
+        let path = home
+            .or_else(|| resolve_jdk_home_from_javac(&javac))
+            .or_else(probe_macos_java_home)?;
+        Some((path, javac))
+    });
+    let jdk_status = match jdk_resolved {
+        Some((path, javac)) => {
             let managed = path.starts_with(&managed_jdk_root);
             let ver = probe_command_first_line(&javac, &["-version"]);
             ToolchainStatus {
@@ -1539,19 +1637,20 @@ fn probe_external_toolchains(cache_root: &Path) -> Vec<ToolchainStatus> {
 
     // 2. Android SDK & 3. Android NDK
     let android_sdk = crate::build_android::find_android_sdk_in(cache_root);
-    let sdk_status = match &android_sdk {
-        Some(sdk_root) => {
+    let usable_android_sdk = android_sdk.as_deref().and_then(|sdk_root| {
+        crate::build_android::probe_android_sdk_api(sdk_root, 24)
+            .map(|api| (sdk_root.to_path_buf(), api))
+    });
+    let sdk_status = match &usable_android_sdk {
+        Some((sdk_root, api)) => {
             let managed = sdk_root.starts_with(&managed_sdk_root);
-            let ver = AndroidToolchain::discover_in(cache_root, None, 24)
-                .ok()
-                .map(|tc| format!("android-{}", tc.target_sdk));
             ToolchainStatus {
                 id: "android-sdk".to_string(),
                 display_name: "Android SDK".to_string(),
                 installed: true,
                 managed,
                 path: Some(sdk_root.clone()),
-                version: ver,
+                version: Some(format!("android-{api}")),
                 license_required: true,
                 install_hint: "unbound modules install android-tools --accept-android-license"
                     .to_string(),
@@ -1570,9 +1669,7 @@ fn probe_external_toolchains(cache_root: &Path) -> Vec<ToolchainStatus> {
         },
     };
 
-    let android_ndk = android_sdk
-        .as_deref()
-        .and_then(|sdk| crate::build_android::find_android_ndk_in(sdk, cache_root));
+    let android_ndk = crate::build_android::find_android_ndk_in(android_sdk.as_deref(), cache_root);
     let ndk_status = match android_ndk {
         Some(ndk_root) => {
             let managed = ndk_root.starts_with(&managed_sdk_root);
@@ -2132,6 +2229,21 @@ where
     F: FnMut(&ModuleProgressEvent),
 {
     let jdk_dest = managed_jdk_dir(cache_root);
+    let parent = jdk_dest
+        .parent()
+        .context("managed jdk path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let lock_path = parent.join(".lock-jdk");
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening lock {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+
     if let Some(existing) = resolve_managed_jdk_home(&jdk_dest) {
         on_progress(&ModuleProgressEvent::done(
             "jdk",
@@ -2184,10 +2296,6 @@ where
     ));
     verify_sha256(&archive_bytes, &asset.sha256, &asset.download_url)?;
 
-    let parent = jdk_dest
-        .parent()
-        .context("managed jdk path has no parent")?;
-    fs::create_dir_all(parent)?;
     static JDK_SEQ: AtomicU64 = AtomicU64::new(0);
     let temp = parent.join(format!(
         ".unpacking-jdk-{}-{}",
@@ -2304,7 +2412,22 @@ where
     decide_android_license_consent(accept_license, interactive, |q| prompt(q))?;
 
     let sdk_root = managed_android_sdk_dir(cache_root);
-    let sdkmanager_name = if cfg!(windows) || host_os == "windows" {
+    let toolchains_parent = sdk_root
+        .parent()
+        .context("managed android-sdk path has no parent")?;
+    fs::create_dir_all(toolchains_parent)?;
+    let lock_path = toolchains_parent.join(".lock-android-sdk");
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("opening lock {}", lock_path.display()))?;
+    lock.lock()
+        .with_context(|| format!("locking {}", lock_path.display()))?;
+
+    let sdkmanager_name = if host_os == "windows" {
         "sdkmanager.bat"
     } else {
         "sdkmanager"
@@ -2505,6 +2628,30 @@ fn run_live_sdkmanager(
     Ok(())
 }
 
+/// Checks whether any requested install target requires Google Android SDK EULA consent and,
+/// if so, enforces consent up front before downloading PlaybackEngines or OpenJDK 17.
+fn preflight_android_license_if_needed<F>(
+    targets: &[InstallTarget],
+    usable_android_sdk_present: bool,
+    accept_android_license: bool,
+    interactive: bool,
+    prompt: F,
+) -> Result<bool>
+where
+    F: FnMut(&str) -> io::Result<String>,
+{
+    let needs_android_sdk_install = targets.iter().any(|t| {
+        matches!(t, InstallTarget::AndroidNdk)
+            || (matches!(t, InstallTarget::AndroidSdk | InstallTarget::AndroidTools)
+                && !usable_android_sdk_present)
+    });
+    if needs_android_sdk_install {
+        decide_android_license_consent(accept_android_license, interactive, prompt)?;
+        return Ok(true);
+    }
+    Ok(accept_android_license)
+}
+
 /// Executes `unbound modules install <targets>...`.
 pub fn install_targets(
     raw_targets: &[String],
@@ -2514,6 +2661,8 @@ pub fn install_targets(
     if raw_targets.is_empty() {
         bail!("specify at least one target to install (e.g. `unbound modules install android`)");
     }
+
+    let version = normalize_and_validate_version(&options.version)?;
 
     let mut targets: Vec<InstallTarget> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
@@ -2540,12 +2689,23 @@ pub fn install_targets(
     let mut fetch_bytes = live_fetch_bytes;
     let mut report = |ev: &ModuleProgressEvent| emit_progress(ev, options.json_progress);
 
+    let usable_android_sdk_present = crate::build_android::find_android_sdk_in(&cache_root)
+        .is_some_and(|sdk| crate::build_android::probe_android_sdk_api(&sdk, 24).is_some());
+    // Fail fast on Google Android SDK EULA consent BEFORE downloading PlaybackEngines or JDK 17.
+    let android_license_consented = preflight_android_license_if_needed(
+        &targets,
+        usable_android_sdk_present,
+        accept_android_license,
+        interactive,
+        &mut prompt,
+    )?;
+
     for target in targets {
         match target {
             InstallTarget::Playback(module) => {
                 let dest = match &options.custom_dir {
                     Some(custom) => custom.join(module.as_str()),
-                    None => cache_module_dir(&cache_root, &options.version, module),
+                    None => cache_module_dir(&cache_root, &version, module),
                 };
                 if offline {
                     bail!(
@@ -2559,15 +2719,16 @@ pub fn install_targets(
                     format!(
                         "Installing {} ({}) into {}",
                         module.display_name(),
-                        options.version,
+                        version,
                         dest.display()
                     ),
                 ));
                 let installed_path = download_and_install_module_into(
                     module,
-                    &options.version,
+                    &version,
                     &options.release_base_url,
                     &dest,
+                    true,
                     &mut fetch_bytes,
                     &mut report,
                 )?;
@@ -2583,9 +2744,13 @@ pub fn install_targets(
                 ));
             }
             InstallTarget::Jdk => {
-                if let Ok((Some(existing), _, _, _)) =
-                    crate::build_android::discover_jdk_in(&cache_root)
-                {
+                let existing_jdk = crate::build_android::discover_jdk_in(&cache_root)
+                    .ok()
+                    .and_then(|(home, _, javac, _)| {
+                        home.or_else(|| resolve_jdk_home_from_javac(&javac))
+                            .or_else(probe_macos_java_home)
+                    });
+                if let Some(existing) = existing_jdk {
                     report(&ModuleProgressEvent::done(
                         "jdk",
                         "install",
@@ -2607,14 +2772,15 @@ pub fn install_targets(
             InstallTarget::AndroidSdk | InstallTarget::AndroidTools | InstallTarget::AndroidNdk => {
                 let install_ndk = matches!(target, InstallTarget::AndroidNdk);
                 // Ensure JDK is available first (checking system/env JDK, else installing managed Temurin 17).
-                let jdk_home = match crate::build_android::discover_jdk_in(&cache_root) {
-                    Ok((Some(home), _, _, _)) => home,
-                    Ok((None, _, javac, _)) => javac
-                        .parent()
-                        .and_then(Path::parent)
-                        .map(Path::to_path_buf)
-                        .unwrap_or_else(|| managed_jdk_dir(&cache_root)),
-                    Err(_) => install_jdk_with(
+                let resolved_jdk = crate::build_android::discover_jdk_in(&cache_root)
+                    .ok()
+                    .and_then(|(home, _, javac, _)| {
+                        home.or_else(|| resolve_jdk_home_from_javac(&javac))
+                            .or_else(probe_macos_java_home)
+                    });
+                let jdk_home = match resolved_jdk {
+                    Some(home) => home,
+                    None => install_jdk_with(
                         &cache_root,
                         &options.adoptium_base_url,
                         std::env::consts::OS,
@@ -2626,7 +2792,9 @@ pub fn install_targets(
                 };
                 if !install_ndk
                     && let Some(existing_sdk) =
-                        crate::build_android::find_android_sdk_in(&cache_root)
+                        crate::build_android::find_android_sdk_in(&cache_root).filter(|sdk| {
+                            crate::build_android::probe_android_sdk_api(sdk, 24).is_some()
+                        })
                 {
                     report(&ModuleProgressEvent::done(
                         target.as_str(),
@@ -2647,7 +2815,7 @@ pub fn install_targets(
                     &jdk_home,
                     install_ndk,
                     offline,
-                    accept_android_license,
+                    android_license_consented,
                     interactive,
                     &mut prompt,
                     &mut fetch_bytes,
@@ -2688,13 +2856,15 @@ where
         bail!("specify at least one target to remove (e.g. `unbound modules remove android`)");
     }
 
+    let version = normalize_and_validate_version(version)?;
+
     for raw in raw_targets {
         let target = InstallTarget::parse(raw)?;
         match target {
             InstallTarget::Playback(module) => {
                 let dir = match custom_dir {
                     Some(custom) => custom.join(module.as_str()),
-                    None => cache_module_dir(cache_root, version, module),
+                    None => cache_module_dir(cache_root, &version, module),
                 };
                 if dir.exists() {
                     fs::remove_dir_all(&dir)
@@ -2771,6 +2941,13 @@ where
                             "remove",
                             dir.clone(),
                             format!("Removed managed {id} from {}", dir.display()),
+                        ));
+                    } else {
+                        on_progress(&ModuleProgressEvent::stage(
+                            "done",
+                            id,
+                            "remove",
+                            format!("Managed {id} is not installed at {}", dir.display()),
                         ));
                     }
                 }
@@ -3652,6 +3829,264 @@ mod tests {
         let parsed: ModulesStatusReport = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, report);
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn version_validation_strips_v_prefix_and_rejects_traversal() {
+        assert_eq!(normalize_and_validate_version("6.0.7").unwrap(), "6.0.7");
+        assert_eq!(normalize_and_validate_version("v6.0.7").unwrap(), "6.0.7");
+        assert_eq!(
+            normalize_and_validate_version("V6.0.7-rc.1+abc").unwrap(),
+            "6.0.7-rc.1+abc"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "..",
+            ".hidden",
+            "../../escape",
+            "6.0.7/foo",
+            "6.0.7\\foo",
+            "6.0.7..1",
+            "6.0.7 foo",
+            "6.0.7\0",
+        ] {
+            assert!(
+                normalize_and_validate_version(bad).is_err(),
+                "expected version '{bad:?}' to be rejected"
+            );
+        }
+
+        // Verify remove_targets_in refuses path traversal before touching the filesystem.
+        let root = test_temp_dir("remove-traversal");
+        let cache_root = root.join("cache");
+        let victim = root.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        let err = remove_targets_in(
+            &["android".to_string()],
+            "../../../victim",
+            None,
+            &cache_root,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("invalid Unbound version"));
+        assert!(victim.is_dir(), "victim directory must never be removed");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn download_and_install_module_reuses_complete_cache_when_not_forced() {
+        let root = test_temp_dir("module-lock-reuse");
+        let dest = root.join("android");
+        let version = "6.0.7";
+        write_valid_android_template(&dest, version, &["arm64-v8a"]);
+        fs::write(dest.join(".complete"), b"").unwrap();
+        fs::write(dest.join("sentinel.txt"), b"keep").unwrap();
+
+        let mut no_fetch = |url: &str, _: u64| -> Result<Vec<u8>> {
+            panic!("must not fetch {url} when .complete already exists and force_reinstall=false")
+        };
+        let returned = download_and_install_module_into(
+            BuildModule::Android,
+            version,
+            DEFAULT_RELEASE_BASE_URL,
+            &dest,
+            false,
+            &mut no_fetch,
+            |_| {},
+        )
+        .unwrap();
+        assert_eq!(returned, dest);
+        assert_eq!(fs::read(dest.join("sentinel.txt")).unwrap(), b"keep");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_jdk_home_from_javac_canonicalizes_symlinks_and_rejects_usr_shim() {
+        let root = test_temp_dir("jdk-symlink");
+        let real_jdk = root.join("temurin-17");
+        let bin_dir = real_jdk.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        for tool in ["java", "javac", "keytool"] {
+            fs::write(bin_dir.join(exe_name(tool)), b"BIN").unwrap();
+        }
+
+        assert_eq!(
+            resolve_jdk_home_from_javac(&bin_dir.join(exe_name("javac"))),
+            Some(fs::canonicalize(&real_jdk).unwrap())
+        );
+
+        #[cfg(unix)]
+        {
+            let link_dir = root.join("usr-bin-sim");
+            fs::create_dir_all(&link_dir).unwrap();
+            let symlink_javac = link_dir.join("javac");
+            std::os::unix::fs::symlink(bin_dir.join("javac"), &symlink_javac).unwrap();
+            assert_eq!(
+                resolve_jdk_home_from_javac(&symlink_javac),
+                Some(fs::canonicalize(&real_jdk).unwrap())
+            );
+            // System shim root `/usr` must be rejected even if `/usr/bin/javac` exists.
+            assert!(is_system_shim_root(Path::new("/usr")));
+            assert!(is_system_shim_root(Path::new("/usr/local")));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn empty_android_sdk_is_not_usable_and_preflight_eula_runs_upfront() {
+        let root = test_temp_dir("empty-sdk-preflight");
+        let empty_sdk = root.join("empty-sdk");
+        fs::create_dir_all(empty_sdk.join("platforms")).unwrap();
+        fs::create_dir_all(empty_sdk.join("build-tools")).unwrap();
+
+        // Empty platforms/ and build-tools/ directories must NOT count as a usable Android SDK.
+        assert_eq!(
+            crate::build_android::probe_android_sdk_api(&empty_sdk, 24),
+            None
+        );
+
+        // Preflight EULA must fail up front (before downloading PlaybackEngines or JDK) when SDK is missing.
+        let mut no_prompt = |_: &str| -> io::Result<String> { panic!("must not prompt") };
+        let err = preflight_android_license_if_needed(
+            &[
+                InstallTarget::Playback(BuildModule::Android),
+                InstallTarget::AndroidTools,
+            ],
+            false,
+            false,
+            false,
+            &mut no_prompt,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("--accept-android-license"));
+
+        // When a usable SDK is already installed, AndroidTools does not require EULA consent again...
+        assert!(
+            !preflight_android_license_if_needed(
+                &[InstallTarget::AndroidTools],
+                true,
+                false,
+                false,
+                &mut no_prompt,
+            )
+            .unwrap()
+        );
+        // ...but AndroidNdk still requires EULA consent up front.
+        assert!(
+            preflight_android_license_if_needed(
+                &[InstallTarget::AndroidNdk],
+                true,
+                false,
+                false,
+                &mut no_prompt,
+            )
+            .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_sdk_installer_uses_sdkmanager_bat_for_windows_host_os() {
+        let root = test_temp_dir("android-sdk-win");
+        let cache_root = root.join("cache");
+        let fake_jdk = root.join("jdk");
+        fs::create_dir_all(&fake_jdk).unwrap();
+
+        let cmdline_zip =
+            build_zip_from_entries(&[("cmdline-tools/bin/sdkmanager.bat", b"@echo off\r\n")]);
+        let sha1 = sha1_hex(&cmdline_zip);
+        let xml = format!(
+            r#"<sdk:sdk-repository>
+  <remotePackage path="cmdline-tools;latest">
+    <archives>
+      <archive>
+        <complete>
+          <size>{}</size>
+          <checksum type="sha-1">{sha1}</checksum>
+          <url>commandlinetools-win-11076708_latest.zip</url>
+        </complete>
+        <host-os>windows</host-os>
+      </archive>
+    </archives>
+  </remotePackage>
+</sdk:sdk-repository>"#,
+            cmdline_zip.len()
+        );
+
+        let zip_url =
+            format!("{GOOGLE_ANDROID_REPO_BASE_URL}/commandlinetools-win-11076708_latest.zip");
+        let mut no_prompt = |_: &str| -> io::Result<String> { panic!("must not prompt") };
+        let mut fetch = |url: &str, _: u64| -> Result<Vec<u8>> {
+            if url == GOOGLE_ANDROID_REPO_XML_URL {
+                Ok(xml.clone().into_bytes())
+            } else if url == zip_url {
+                Ok(cmdline_zip.clone())
+            } else {
+                bail!("unexpected url {url}")
+            }
+        };
+
+        let mut invoked_bin = PathBuf::new();
+        install_android_sdk_with(
+            &cache_root,
+            GOOGLE_ANDROID_REPO_XML_URL,
+            GOOGLE_ANDROID_REPO_BASE_URL,
+            "windows",
+            &fake_jdk,
+            false,
+            false,
+            true,
+            false,
+            &mut no_prompt,
+            &mut fetch,
+            |bin, _, _, _| {
+                invoked_bin = bin.to_path_buf();
+                Ok(())
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(
+            invoked_bin.file_name().and_then(|n| n.to_str()),
+            Some("sdkmanager.bat")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_targets_android_tools_emits_done_events_when_absent() {
+        let root = test_temp_dir("remove-android-tools-absent");
+        let cache_root = root.join("cache");
+        let mut events = Vec::new();
+        remove_targets_in(
+            &["android-tools".to_string()],
+            "6.0.7",
+            None,
+            &cache_root,
+            |ev| events.push((ev.event.clone(), ev.target.clone(), ev.stage.clone())),
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ("done".to_string(), "jdk".to_string(), "remove".to_string()),
+                (
+                    "done".to_string(),
+                    "android-sdk".to_string(),
+                    "remove".to_string()
+                ),
+            ]
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

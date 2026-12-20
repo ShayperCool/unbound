@@ -92,7 +92,7 @@ IOS_TEMPLATE_DIRECTORY_BUILD_PROPS = """<Project>
 
 
 def is_windows_platform(platform_name):
-    return platform_name.startswith('windows-') or host.system() == 'Windows'
+    return platform_name.startswith('windows-')
 
 
 def binary_filename(platform_name):
