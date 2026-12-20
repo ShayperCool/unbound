@@ -2943,6 +2943,67 @@ SubShader {
         "staging-budget fallback must still upload and render the updated mesh"
     );
 
+    // 4. Monotonic index reuse: upload with a non-zero pattern tag once, then update vertices
+    //    only with `indices_unchanged = true` (empty index payload). Must keep the existing GPU
+    //    index buffer untouched (not staged in `pre_stage_direct_targets`) and render the new color.
+    let make_tri_tagged = |rgba: [u8; 4], indices_unchanged: bool| {
+        let positions = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+        let colors = [rgba; 3];
+        let indices = [0i32, 1, 2];
+        owned::pack_particle_mesh_soa_tagged(
+            &positions,
+            &[],
+            &[],
+            &colors,
+            [&[]; 8],
+            &indices,
+            3,
+            0xCAFE_BABE_0000_0001,
+            indices_unchanged,
+        )
+    };
+    renderer.apply(Upload::UploadMeshPrepackedBatch(vec![(
+        mesh_h,
+        make_tri_tagged([255, 0, 255, 255], false),
+    )]));
+    assert_eq!(draw_and_read(&mut renderer), [255, 0, 255, 255]);
+
+    let unchanged_payload = make_tri_tagged([255, 255, 0, 255], true);
+    assert!(
+        unchanged_payload.indices.is_empty() && unchanged_payload.indices_u16.is_empty(),
+        "indices_unchanged payload must not pack index bytes"
+    );
+    renderer.apply(Upload::UploadMeshPrepackedBatch(vec![(
+        mesh_h,
+        unchanged_payload,
+    )]));
+    {
+        let m = renderer.resources.meshes.get(&mesh_h).expect("mesh exists");
+        assert_eq!(
+            m.index, i_buf_initial,
+            "indices_unchanged must reuse GPU index buffer"
+        );
+        assert!(
+            renderer
+                .batch
+                .pre_stage_direct_targets
+                .contains(&v_buf_initial),
+            "vertex stream must still be staged"
+        );
+        assert!(
+            !renderer
+                .batch
+                .pre_stage_direct_targets
+                .contains(&i_buf_initial),
+            "indices_unchanged must skip staging GPU index buffer copy"
+        );
+    }
+    assert_eq!(
+        draw_and_read(&mut renderer),
+        [255, 255, 0, 255],
+        "indices_unchanged batch update must render updated vertex color with cached GPU indices"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
@@ -3388,6 +3449,8 @@ SubShader {
             index_is_u16: false,
             index_count: mesh.indices.len() as u32,
             all_positions_zero: false,
+            index_pattern_tag: 0,
+            indices_unchanged: false,
         }
     };
     let rect_pos = |x0: f32, y0: f32, x1: f32, y1: f32| {

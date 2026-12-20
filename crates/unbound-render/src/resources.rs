@@ -208,6 +208,11 @@ pub struct GpuMesh {
     /// `CommandBuffer.DrawProcedural` / URP `Blitter`, which generate clip positions from
     /// `SV_VertexID`).
     pub all_positions_zero: bool,
+    /// Non-zero tag identifying a monotonic prefix-invariant index pattern (e.g. canonical quads
+    /// or single-source particle meshes) currently stored in `index[0..uploaded_index_count]`.
+    pub index_pattern_tag: u64,
+    /// Number of valid indices uploaded into `index` under `index_pattern_tag`.
+    pub uploaded_index_count: u32,
 }
 
 /// Packs a mesh's vertices into 4 contiguous SoA attribute sections inside `out_bytes`

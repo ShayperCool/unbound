@@ -2594,6 +2594,7 @@ unsafe fn emit_quad_particle(
     particle_index: usize,
     draw_index: usize,
     outputs: &NativeParticleMeshOutputs,
+    skip_indices_below: usize,
 ) -> ([f32; 3], [f32; 3]) {
     let cfg = ctx.cfg;
     let flags = cfg.flags;
@@ -3097,16 +3098,19 @@ unsafe fn emit_quad_particle(
         }
     }
 
-    // Quad indices: (v0, v0+1, v0+2, v0, v0+2, v0+3).
-    unsafe {
-        let idx_out = outputs.indices.add(i0);
-        let s = v0 as i32;
-        *idx_out = s;
-        *idx_out.add(1) = s + 1;
-        *idx_out.add(2) = s + 2;
-        *idx_out.add(3) = s;
-        *idx_out.add(4) = s + 2;
-        *idx_out.add(5) = s + 3;
+    // Quad indices: (v0, v0+1, v0+2, v0, v0+2, v0+3). Skip writing when the retained buffer
+    // already holds the canonical quad prefix up through `i0 + 6`.
+    if i0 >= skip_indices_below {
+        unsafe {
+            let idx_out = outputs.indices.add(i0);
+            let s = v0 as i32;
+            *idx_out = s;
+            *idx_out.add(1) = s + 1;
+            *idx_out.add(2) = s + 2;
+            *idx_out.add(3) = s;
+            *idx_out.add(4) = s + 2;
+            *idx_out.add(5) = s + 3;
+        }
     }
 
     if !fast_uv {
@@ -3460,6 +3464,7 @@ unsafe fn emit_mesh_particle(
     v0: usize,
     i0: usize,
     outputs: &NativeParticleMeshOutputs,
+    skip_indices_below: usize,
 ) -> ([f32; 3], [f32; 3]) {
     let cfg = ctx.cfg;
     let flags = cfg.flags;
@@ -3712,9 +3717,10 @@ unsafe fn emit_mesh_particle(
             }
         }
 
-        // Write indices for this particle's mesh instance.
+        // Write indices for this particle's mesh instance unless the retained buffer already
+        // holds the exact single-source-mesh monotonic prefix up through `i0 + idx_count`.
         let idx_count = sm.index_count as usize;
-        if idx_count > 0 && !sm.indices.is_null() {
+        if idx_count > 0 && !sm.indices.is_null() && i0 >= skip_indices_below {
             let dst_idx = unsafe { outputs.indices.add(i0) };
             let v0_i32 = v0 as i32;
             for k in 0..idx_count {
@@ -4626,6 +4632,7 @@ extern "C" fn ffi_build_quads(
         outputs,
         out_result,
         true,
+        0,
     )
 }
 
@@ -4654,6 +4661,7 @@ fn build_quads_raw(
     outputs: *const NativeParticleMeshOutputs,
     out_result: *mut NativeParticleMeshResult,
     allow_inner_parallel: bool,
+    skip_indices_below: usize,
 ) -> u32 {
     if out_result.is_null() {
         return 0;
@@ -4787,7 +4795,15 @@ fn build_quads_raw(
                 for draw_idx in start..end {
                     let pi = order_slice[draw_idx] as usize;
                     let (pmin, pmax) = unsafe {
-                        emit_quad_particle(&ctx, &pre, &p_slice[pi], pi, draw_idx, sync_out.get())
+                        emit_quad_particle(
+                            &ctx,
+                            &pre,
+                            &p_slice[pi],
+                            pi,
+                            draw_idx,
+                            sync_out.get(),
+                            skip_indices_below,
+                        )
                     };
                     cmin = vec3_min(cmin, pmin);
                     cmax = vec3_max(cmax, pmax);
@@ -4806,8 +4822,17 @@ fn build_quads_raw(
             let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
             for (draw_idx, &pi_i32) in order.iter().enumerate() {
                 let pi = pi_i32 as usize;
-                let (pmin, pmax) =
-                    unsafe { emit_quad_particle(&ctx, &pre, &p_slice[pi], pi, draw_idx, out) };
+                let (pmin, pmax) = unsafe {
+                    emit_quad_particle(
+                        &ctx,
+                        &pre,
+                        &p_slice[pi],
+                        pi,
+                        draw_idx,
+                        out,
+                        skip_indices_below,
+                    )
+                };
                 cmin = vec3_min(cmin, pmin);
                 cmax = vec3_max(cmax, pmax);
             }
@@ -4884,6 +4909,7 @@ extern "C" fn ffi_build_meshes(
         outputs,
         out_result,
         true,
+        0,
     )
 }
 
@@ -4914,6 +4940,7 @@ fn build_meshes_raw(
     outputs: *const NativeParticleMeshOutputs,
     out_result: *mut NativeParticleMeshResult,
     allow_inner_parallel: bool,
+    skip_indices_below: usize,
 ) -> u32 {
     if out_result.is_null() {
         return 0;
@@ -5110,6 +5137,7 @@ fn build_meshes_raw(
                             vo_slice[draw_idx] as usize,
                             io_slice[draw_idx] as usize,
                             sync_out.get(),
+                            skip_indices_below,
                         )
                     };
                     cmin = vec3_min(cmin, pmin);
@@ -5140,6 +5168,7 @@ fn build_meshes_raw(
                         mesh_vert_offsets[draw_idx] as usize,
                         mesh_idx_offsets[draw_idx] as usize,
                         out,
+                        skip_indices_below,
                     )
                 };
                 cmin = vec3_min(cmin, pmin);
@@ -5319,6 +5348,29 @@ fn build_trails_raw(
 // Retained Native Particle Mesh Staging Store (zero C# output array round-trip)
 // ---------------------------------------------------------------------------
 
+/// Canonical monotonic index pattern tag for quad/billboard particle meshes
+/// (`[4q, 4q+1, 4q+2, 4q, 4q+2, 4q+3]`).
+pub const INDEX_PATTERN_QUADS: u64 = 1;
+
+/// Computes a non-zero monotonic index pattern tag for a single-source-mesh particle job whose
+/// repeated instances emit `sm.indices[k] + p * sm.vertex_count` without winding flips.
+fn single_source_mesh_index_pattern_tag(sm: &NativeSourceMesh) -> u64 {
+    if sm.vertex_count == 0 || sm.index_count == 0 || sm.indices.is_null() {
+        return 0;
+    }
+    let idx = unsafe { std::slice::from_raw_parts(sm.indices, sm.index_count as usize) };
+    let mut h: u64 = 0xcbf29ce484222325;
+    h ^= u64::from(sm.vertex_count);
+    h = h.wrapping_mul(0x100000001b3);
+    h ^= u64::from(sm.index_count);
+    h = h.wrapping_mul(0x100000001b3);
+    for &i in idx {
+        h ^= i as u32 as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h | (1u64 << 63)
+}
+
 /// Borrowed view over a retained native particle/trail mesh staging buffer for direct
 /// `unbound-runtime` upload into the render backend.
 pub struct NativeParticleMeshSnapshot<'a> {
@@ -5330,6 +5382,13 @@ pub struct NativeParticleMeshSnapshot<'a> {
     pub indices: &'a [i32],
     pub vertex_count: usize,
     pub index_count: usize,
+    /// Non-zero tag identifying a monotonic prefix-invariant index pattern (`INDEX_PATTERN_QUADS`
+    /// or hashed single-source mesh), or `0` for dynamic/multi-mesh/trail indices.
+    pub index_pattern_tag: u64,
+    /// True when the render backend's GPU index buffer for this mesh handle already contains the
+    /// exact prefix `0..index_count` for `index_pattern_tag` and the active index format (`u16`
+    /// vs `u32`), so index conversion and GPU index upload can be skipped.
+    pub indices_unchanged: bool,
 }
 
 struct NativeParticleMeshBuffer {
@@ -5345,6 +5404,8 @@ struct NativeParticleMeshBuffer {
     has_tangents: bool,
     has_colors: bool,
     uv_mask: u8,
+    index_pattern_tag: u64,
+    indices_filled: usize,
 }
 
 impl NativeParticleMeshBuffer {
@@ -5362,7 +5423,14 @@ impl NativeParticleMeshBuffer {
             has_tangents: false,
             has_colors: false,
             uv_mask: 0,
+            index_pattern_tag: 0,
+            indices_filled: 0,
         }
+    }
+
+    fn reset_index_cache(&mut self) {
+        self.index_pattern_tag = 0;
+        self.indices_filled = 0;
     }
 
     fn prepare(
@@ -5446,7 +5514,11 @@ impl NativeParticleMeshBuffer {
         }
     }
 
-    fn snapshot(&self) -> NativeParticleMeshSnapshot<'_> {
+    fn snapshot_tagged(
+        &self,
+        index_pattern_tag: u64,
+        indices_unchanged: bool,
+    ) -> NativeParticleMeshSnapshot<'_> {
         let vc = self.vertex_count.min(self.positions.len());
         let ic = self.index_count.min(self.indices.len());
         NativeParticleMeshSnapshot {
@@ -5476,7 +5548,13 @@ impl NativeParticleMeshBuffer {
             indices: &self.indices[..ic],
             vertex_count: vc,
             index_count: ic,
+            index_pattern_tag,
+            indices_unchanged,
         }
+    }
+
+    fn snapshot(&self) -> NativeParticleMeshSnapshot<'_> {
+        self.snapshot_tagged(0, false)
     }
 }
 
@@ -5612,6 +5690,7 @@ extern "C" fn ffi_build_quads_native(
         if ok != 0 {
             buf.vertex_count = res.vertex_count as usize;
             buf.index_count = res.index_count as usize;
+            buf.reset_index_cache();
             unsafe { *out_result = res };
         }
         ok
@@ -5697,6 +5776,7 @@ extern "C" fn ffi_build_meshes_native(
         if ok != 0 {
             buf.vertex_count = res.vertex_count as usize;
             buf.index_count = res.index_count as usize;
+            buf.reset_index_cache();
             unsafe { *out_result = res };
         }
         ok
@@ -5772,6 +5852,7 @@ extern "C" fn ffi_build_trails_native(
         if ok != 0 {
             buf.vertex_count = res.vertex_count as usize;
             buf.index_count = res.index_count as usize;
+            buf.reset_index_cache();
             unsafe { *out_result = res };
         }
         ok
@@ -5889,6 +5970,40 @@ pub unsafe fn build_batch_parallel<T: Send>(
     unsafe { build_batch_parallel_filtered(req, |_| false, pack_job) }
 }
 
+/// Tracks monotonic index-buffer patterns already uploaded to the GPU per `mesh_handle`,
+/// allowing steady-state particle batches (`index_count <= uploaded_index_count`, same pattern
+/// tag and index width) to skip packing and re-uploading unchanged index data.
+///
+/// Owned per render backend so independent backends never alias GPU state and non-batch mesh
+/// uploads / releases invalidate individual handles immediately.
+#[derive(Default, Debug)]
+pub struct ParticleGpuIndexCache {
+    entries: HashMap<u64, GpuIndexCacheEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct GpuIndexCacheEntry {
+    tag: u64,
+    use_u16: bool,
+    uploaded_index_count: usize,
+}
+
+impl ParticleGpuIndexCache {
+    pub fn invalidate(&mut self, mesh_handle: u64) {
+        if mesh_handle != 0 {
+            self.entries.remove(&mesh_handle);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Like [`build_batch_parallel`], with a per-material predicate (`skip_nt_for_material`) that
 /// omits computing and uploading `NormalTangent` streams when the renderer has confirmed the
 /// material's compiled shader passes never declare normal or tangent vertex inputs.
@@ -5899,6 +6014,22 @@ pub unsafe fn build_batch_parallel<T: Send>(
 pub unsafe fn build_batch_parallel_filtered<T: Send>(
     req: &NativeParticleMeshBatchRequest,
     skip_nt_for_material: impl Fn(u64) -> bool + Sync,
+    pack_job: impl Fn(usize, u64, &NativeParticleMeshSnapshot<'_>) -> Option<T> + Sync,
+) -> Option<Vec<(u64, T)>> {
+    unsafe { build_batch_parallel_cached(req, skip_nt_for_material, None, pack_job) }
+}
+
+/// Like [`build_batch_parallel_filtered`], additionally consulting and updating `gpu_index_cache`
+/// so steady-state quad and single-source mesh particle batches mark `indices_unchanged = true`
+/// when the GPU already holds a valid monotonic index prefix for the mesh handle.
+///
+/// # Safety
+/// All non-null pointers in `req` and its `jobs` must remain valid and immutable (outputs disjoint
+/// and writable) for the duration of this synchronous call.
+pub unsafe fn build_batch_parallel_cached<T: Send>(
+    req: &NativeParticleMeshBatchRequest,
+    skip_nt_for_material: impl Fn(u64) -> bool + Sync,
+    mut gpu_index_cache: Option<&mut ParticleGpuIndexCache>,
     pack_job: impl Fn(usize, u64, &NativeParticleMeshSnapshot<'_>) -> Option<T> + Sync,
 ) -> Option<Vec<(u64, T)>> {
     if req.struct_size as usize != std::mem::size_of::<NativeParticleMeshBatchRequest>()
@@ -5925,7 +6056,14 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
     unsafe impl Send for SyncReq {}
     unsafe impl Sync for SyncReq {}
 
-    struct SyncSlots<U>(*mut Option<(u64, U)>);
+    #[derive(Clone, Copy)]
+    enum GpuIndexUpdate {
+        Unchanged,
+        Clear,
+        Set(GpuIndexCacheEntry),
+    }
+
+    struct SyncSlots<U>(*mut Option<(u64, U, GpuIndexUpdate)>);
     impl<U> Clone for SyncSlots<U> {
         #[inline(always)]
         fn clone(&self) -> Self {
@@ -5935,7 +6073,7 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
     impl<U> Copy for SyncSlots<U> {}
     impl<U> SyncSlots<U> {
         #[inline(always)]
-        fn get(self) -> *mut Option<(u64, U)> {
+        fn get(self) -> *mut Option<(u64, U, GpuIndexUpdate)> {
             self.0
         }
     }
@@ -5943,7 +6081,24 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
     unsafe impl<U: Send> Sync for SyncSlots<U> {}
 
     let jobs = unsafe { std::slice::from_raw_parts(req.jobs, job_count) };
-    let mut slots: Vec<Option<(u64, T)>> = Vec::with_capacity(job_count);
+    // Guard against duplicate mesh handles within the same batch: invalidate any duplicate
+    // before parallel dispatch so no job assumes stale GPU index state from an earlier job.
+    if let Some(cache) = gpu_index_cache.as_deref_mut()
+        && job_count > 1
+        && !cache.entries.is_empty()
+    {
+        for i in 0..job_count {
+            let h = jobs[i].mesh_handle;
+            if h == 0 || !cache.entries.contains_key(&h) {
+                continue;
+            }
+            if jobs[i + 1..].iter().any(|other| other.mesh_handle == h) {
+                cache.entries.remove(&h);
+            }
+        }
+    }
+    let gpu_cache_read: Option<&ParticleGpuIndexCache> = gpu_index_cache.as_deref();
+    let mut slots: Vec<Option<(u64, T, GpuIndexUpdate)>> = Vec::with_capacity(job_count);
     slots.resize_with(job_count, || None);
 
     let sync_req = SyncReq(req as *const NativeParticleMeshBatchRequest);
@@ -6019,6 +6174,24 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
                 unsafe { req.streams.add(job.stream_offset as usize) }
             };
 
+            let pattern_tag = match job.kind {
+                BATCH_JOB_QUADS => INDEX_PATTERN_QUADS,
+                BATCH_JOB_MESHES
+                    if job.source_mesh_count == 1
+                        && !req.source_meshes.is_null()
+                        && (job.source_mesh_offset as usize) < (req.source_mesh_count as usize) =>
+                {
+                    let sm = unsafe { &*req.source_meshes.add(job.source_mesh_offset as usize) };
+                    single_source_mesh_index_pattern_tag(sm)
+                }
+                _ => 0,
+            };
+            let skip_indices_below = if pattern_tag != 0 && buf.index_pattern_tag == pattern_tag {
+                buf.indices_filled
+            } else {
+                0
+            };
+
             ok = match job.kind {
                 BATCH_JOB_QUADS => {
                     if req.curves.is_null()
@@ -6071,6 +6244,7 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
                             &outputs,
                             &mut res,
                             allow_inner_parallel,
+                            skip_indices_below,
                         )
                     }
                 }
@@ -6134,6 +6308,7 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
                             &outputs,
                             &mut res,
                             allow_inner_parallel,
+                            skip_indices_below,
                         )
                     }
                 }
@@ -6181,9 +6356,40 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
             }
             buf.vertex_count = res.vertex_count as usize;
             buf.index_count = res.index_count as usize;
+            if pattern_tag != 0 {
+                if buf.index_pattern_tag == pattern_tag {
+                    buf.indices_filled = buf.indices_filled.max(buf.index_count);
+                } else {
+                    buf.index_pattern_tag = pattern_tag;
+                    buf.indices_filled = buf.index_count;
+                }
+            } else {
+                buf.index_pattern_tag = 0;
+                buf.indices_filled = 0;
+            }
             if res.vertex_count > 0 && job.mesh_handle != 0 {
-                let snap = buf.snapshot();
-                pack_ref(job_idx, job.mesh_handle, &snap).map(|v| (job.mesh_handle, v))
+                let use_u16 = (res.vertex_count as usize) <= u16::MAX as usize;
+                let indices_unchanged = pattern_tag != 0
+                    && gpu_cache_read
+                        .and_then(|c| c.entries.get(&job.mesh_handle))
+                        .is_some_and(|e| {
+                            e.tag == pattern_tag
+                                && e.use_u16 == use_u16
+                                && buf.index_count <= e.uploaded_index_count
+                        });
+                let snap = buf.snapshot_tagged(pattern_tag, indices_unchanged);
+                let update = if pattern_tag == 0 {
+                    GpuIndexUpdate::Clear
+                } else if indices_unchanged {
+                    GpuIndexUpdate::Unchanged
+                } else {
+                    GpuIndexUpdate::Set(GpuIndexCacheEntry {
+                        tag: pattern_tag,
+                        use_u16,
+                        uploaded_index_count: buf.index_count,
+                    })
+                };
+                pack_ref(job_idx, job.mesh_handle, &snap).map(|v| (job.mesh_handle, v, update))
             } else {
                 None
             }
@@ -6227,8 +6433,19 @@ pub unsafe fn build_batch_parallel_filtered<T: Send>(
 
     let mut uploads = Vec::with_capacity(job_count);
     for slot in slots {
-        if let Some(item) = slot {
-            uploads.push(item);
+        if let Some((handle, item, update)) = slot {
+            if let Some(cache) = gpu_index_cache.as_deref_mut() {
+                match update {
+                    GpuIndexUpdate::Unchanged => {}
+                    GpuIndexUpdate::Clear => {
+                        cache.entries.remove(&handle);
+                    }
+                    GpuIndexUpdate::Set(entry) => {
+                        cache.entries.insert(handle, entry);
+                    }
+                }
+            }
+            uploads.push((handle, item));
         }
     }
     Some(uploads)
@@ -6554,8 +6771,9 @@ mod tests {
         let mut cmax = [-f32::MAX; 3];
         for (draw_idx, &pi_i32) in order.iter().enumerate() {
             let pi = pi_i32 as usize;
-            let (mn, mx) =
-                unsafe { emit_quad_particle(&ctx, &pre, &particles[pi], pi, draw_idx, &seq_out) };
+            let (mn, mx) = unsafe {
+                emit_quad_particle(&ctx, &pre, &particles[pi], pi, draw_idx, &seq_out, 0)
+            };
             cmin = vec3_min(cmin, mn);
             cmax = vec3_max(cmax, mx);
         }
@@ -8728,5 +8946,227 @@ mod tests {
             "unfiltered lit control job must preserve tangents"
         );
         assert_eq!(lit.3, 4);
+    }
+
+    #[test]
+    fn batch_monotonic_index_cache_skips_steady_and_reuploads_on_grow_or_mesh_change() {
+        let mut p0 = sample_particle(1);
+        let mut p1 = sample_particle(2);
+        let mut p2 = sample_particle(3);
+        p0.position = [0.0, 0.0, 0.0];
+        p1.position = [1.0, 0.0, 0.0];
+        p2.position = [2.0, 0.0, 0.0];
+        let particles = [p0, p1, p2];
+        let quad_cfg = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED | BUILD_FLAG_STREAM_COLORS | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_BILLBOARD,
+            alignment: ALIGN_VIEW,
+            stream_count: 3,
+            uv_channel_count: 1,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale: [1.0, 1.0, 1.0],
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            min_particle_size: 0.0,
+            max_particle_size: 0.5,
+            normal_direction: 1.0,
+            view: default_view(),
+            ..Default::default()
+        };
+        let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+        let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+        let streams = [STREAM_POSITION, STREAM_COLOR, STREAM_UV];
+
+        let sm_verts = [[0.0_f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let sm_idx_a = [0i32, 1, 2];
+        let sm_idx_b = [0i32, 2, 1];
+        let sm_a = NativeSourceMesh {
+            vertices: sm_verts.as_ptr(),
+            normals: std::ptr::null(),
+            tangents: std::ptr::null(),
+            colors: std::ptr::null(),
+            uvs: [std::ptr::null(); 4],
+            uv_lens: [0; 4],
+            indices: sm_idx_a.as_ptr(),
+            vertex_count: 3,
+            normal_count: 0,
+            tangent_count: 0,
+            color_count: 0,
+            index_count: 3,
+            bounds_size: [1.0; 3],
+        };
+        let sm_b = NativeSourceMesh {
+            indices: sm_idx_b.as_ptr(),
+            ..sm_a
+        };
+
+        let mut gpu_cache = ParticleGpuIndexCache::default();
+        let run_step = |q_cnt: u32,
+                        m_cnt: u32,
+                        sm: &NativeSourceMesh,
+                        q_handle: u64,
+                        cache: &mut ParticleGpuIndexCache| {
+            let jobs = [
+                NativeParticleMeshBatchJob {
+                    mesh_handle: q_handle,
+                    material_handle: 10,
+                    particles: particles.as_ptr(),
+                    custom1: std::ptr::null(),
+                    custom2: std::ptr::null(),
+                    particle_count: q_cnt,
+                    custom1_len: 0,
+                    custom2_len: 0,
+                    needed_verts: q_cnt * 4,
+                    needed_indices: q_cnt * 6,
+                    cfg_index: 0,
+                    curve_offset: 0,
+                    curve_count: MESH_CURVE_SLOTS as u32,
+                    gradient_offset: 0,
+                    gradient_count: MESH_GRADIENT_SLOTS as u32,
+                    sprite_rect_offset: 0,
+                    sprite_rect_count: 0,
+                    stream_offset: 0,
+                    source_mesh_offset: 0,
+                    source_mesh_count: 0,
+                    trail_input_offset: 0,
+                    trail_input_count: 0,
+                    kind: BATCH_JOB_QUADS,
+                    uv_channel_mask: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                NativeParticleMeshBatchJob {
+                    mesh_handle: 502,
+                    material_handle: 11,
+                    particles: particles.as_ptr(),
+                    custom1: std::ptr::null(),
+                    custom2: std::ptr::null(),
+                    particle_count: m_cnt,
+                    custom1_len: 0,
+                    custom2_len: 0,
+                    needed_verts: m_cnt * 3,
+                    needed_indices: m_cnt * 3,
+                    cfg_index: 0,
+                    curve_offset: 0,
+                    curve_count: MESH_CURVE_SLOTS as u32,
+                    gradient_offset: 0,
+                    gradient_count: MESH_GRADIENT_SLOTS as u32,
+                    sprite_rect_offset: 0,
+                    sprite_rect_count: 0,
+                    stream_offset: 0,
+                    source_mesh_offset: 0,
+                    source_mesh_count: 1,
+                    trail_input_offset: 0,
+                    trail_input_count: 0,
+                    kind: BATCH_JOB_MESHES,
+                    uv_channel_mask: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            ];
+            let mut out_results = [NativeParticleMeshResult::default(); 2];
+            let mut out_status = [0u8; 2];
+            let req = NativeParticleMeshBatchRequest {
+                struct_size: size_of::<NativeParticleMeshBatchRequest>() as u32,
+                job_size: size_of::<NativeParticleMeshBatchJob>() as u32,
+                jobs: jobs.as_ptr(),
+                job_count: 2,
+                quad_cfg_count: 1,
+                quad_cfgs: &quad_cfg,
+                trail_cfgs: std::ptr::null(),
+                trail_cfg_count: 0,
+                curve_count: curves.len() as u32,
+                curves: curves.as_ptr(),
+                keys: std::ptr::null(),
+                key_count: 0,
+                gradient_count: gradients.len() as u32,
+                gradients: gradients.as_ptr(),
+                color_keys: std::ptr::null(),
+                color_key_count: 0,
+                alpha_key_count: 0,
+                alpha_keys: std::ptr::null(),
+                sprite_rects: std::ptr::null(),
+                sprite_rect_count: 0,
+                stream_count: streams.len() as u32,
+                streams: streams.as_ptr(),
+                source_meshes: sm,
+                source_mesh_count: 1,
+                trail_input_count: 0,
+                trail_inputs: std::ptr::null(),
+                trail_points: std::ptr::null(),
+                trail_point_count: 0,
+                trail_time_count: 0,
+                trail_times: std::ptr::null(),
+                ribbon_widths: std::ptr::null(),
+                ribbon_colors: std::ptr::null(),
+                ribbon_elem_count: 0,
+                _pad: 0,
+                out_results: out_results.as_mut_ptr(),
+                out_status: out_status.as_mut_ptr(),
+            };
+            let res = unsafe {
+                build_batch_parallel_cached(
+                    &req,
+                    |_| false,
+                    Some(cache),
+                    |_, _, snap| {
+                        Some((
+                            snap.index_pattern_tag,
+                            snap.indices_unchanged,
+                            snap.indices.to_vec(),
+                        ))
+                    },
+                )
+            }
+            .unwrap();
+            assert_eq!(out_status, [1, 1]);
+            res
+        };
+
+        // 1. Initial upload (2 quads, 2 meshes): must upload indices.
+        let r1 = run_step(2, 2, &sm_a, 501, &mut gpu_cache);
+        let q1 = &r1.iter().find(|x| x.0 == 501).unwrap().1;
+        let m1 = &r1.iter().find(|x| x.0 == 502).unwrap().1;
+        assert_eq!(q1.0, INDEX_PATTERN_QUADS);
+        assert!(!q1.1);
+        assert_eq!(q1.2, vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]);
+        assert_ne!(m1.0, 0);
+        assert!(!m1.1);
+        assert_eq!(m1.2, vec![0, 1, 2, 3, 4, 5]);
+
+        // 2. Shrink (1 quad, 1 mesh): indices_unchanged MUST be true and prefix intact.
+        let r2 = run_step(1, 1, &sm_a, 501, &mut gpu_cache);
+        let q2 = &r2.iter().find(|x| x.0 == 501).unwrap().1;
+        let m2 = &r2.iter().find(|x| x.0 == 502).unwrap().1;
+        assert!(q2.1, "shrunk quad mesh must reuse GPU index buffer");
+        assert_eq!(q2.2, vec![0, 1, 2, 0, 2, 3]);
+        assert!(
+            m2.1,
+            "shrunk single-source mesh must reuse GPU index buffer"
+        );
+        assert_eq!(m2.2, vec![0, 1, 2]);
+
+        // 3. Grow past high-water mark (3 quads, 3 meshes): must re-upload and fill suffix accurately.
+        let r3 = run_step(3, 3, &sm_a, 501, &mut gpu_cache);
+        let q3 = &r3.iter().find(|x| x.0 == 501).unwrap().1;
+        let m3 = &r3.iter().find(|x| x.0 == 502).unwrap().1;
+        assert!(!q3.1, "grown quad mesh must upload new suffix");
+        assert_eq!(
+            q3.2,
+            vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7, 8, 9, 10, 8, 10, 11]
+        );
+        assert!(!m3.1, "grown single-source mesh must upload new suffix");
+        assert_eq!(m3.2, vec![0, 1, 2, 3, 4, 5, 6, 7, 8]);
+
+        // 4. Control: invalidating a handle, changing handle, or changing source mesh winding MUST re-upload.
+        gpu_cache.invalidate(501);
+        let r4 = run_step(2, 2, &sm_b, 501, &mut gpu_cache);
+        let q4 = &r4.iter().find(|x| x.0 == 501).unwrap().1;
+        let m4 = &r4.iter().find(|x| x.0 == 502).unwrap().1;
+        assert!(!q4.1, "invalidated mesh handle must re-upload indices");
+        assert!(!m4.1, "changed source mesh indices must re-upload");
+        assert_ne!(m4.0, m1.0);
+        assert_eq!(m4.2, vec![0, 2, 1, 3, 5, 4]);
     }
 }

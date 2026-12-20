@@ -785,6 +785,13 @@ pub mod owned {
         pub index_is_u16: bool,
         pub index_count: u32,
         pub all_positions_zero: bool,
+        /// Non-zero tag identifying a monotonic prefix-invariant index pattern (`1` for canonical
+        /// quad strips, hashed source-mesh tag for single-source mesh particles, `0` for dynamic).
+        pub index_pattern_tag: u64,
+        /// When true, `indices` and `indices_u16` are empty because the GPU mesh's existing index
+        /// buffer already holds the exact prefix `0..index_count` for `index_pattern_tag` and
+        /// `index_is_u16`.
+        pub indices_unchanged: bool,
     }
 
     impl PrepackedMesh {
@@ -990,6 +997,8 @@ pub mod owned {
             index_is_u16: false,
             index_count,
             all_positions_zero: true,
+            index_pattern_tag: 0,
+            indices_unchanged: false,
         }
     }
 
@@ -997,6 +1006,7 @@ pub mod owned {
     /// vertex layout (`Position`, optional `Uv0`, optional `NormalTangent`, `Unorm8x4` `Color`,
     /// optional `Uv1..3`), aliasing absent UV1..3 channels to the nearest lower channel with zero
     /// duplicated bytes and packing `u16` indices whenever `positions.len() <= u16::MAX`.
+    #[allow(clippy::too_many_arguments)]
     pub fn pack_particle_mesh_soa(
         positions: &[[f32; 3]],
         normals: &[[f32; 3]],
@@ -1005,6 +1015,34 @@ pub mod owned {
         uvs: [&[[f32; 4]]; 8],
         indices: &[i32],
         index_count: usize,
+    ) -> PrepackedMesh {
+        pack_particle_mesh_soa_tagged(
+            positions,
+            normals,
+            tangents,
+            colors_rgba8,
+            uvs,
+            indices,
+            index_count,
+            0,
+            false,
+        )
+    }
+
+    /// Like [`pack_particle_mesh_soa`], with optional monotonic `index_pattern_tag` and
+    /// `indices_unchanged` flag so steady-state particle meshes skip index conversion and GPU
+    /// index upload when the GPU index buffer already holds the matching prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_particle_mesh_soa_tagged(
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        tangents: &[[f32; 4]],
+        colors_rgba8: &[[u8; 4]],
+        uvs: [&[[f32; 4]]; 8],
+        indices: &[i32],
+        index_count: usize,
+        index_pattern_tag: u64,
+        indices_unchanged: bool,
     ) -> PrepackedMesh {
         use bytemuck::Zeroable;
 
@@ -1124,9 +1162,16 @@ pub mod owned {
             Some(extra)
         };
 
-        let ic = index_count.min(indices.len());
+        let ic = if indices_unchanged && index_pattern_tag != 0 {
+            index_count
+        } else {
+            index_count.min(indices.len())
+        };
         let use_u16 = n <= u16::MAX as usize;
-        let (out_indices, out_indices_u16) = if use_u16 {
+        let skip_indices = indices_unchanged && index_pattern_tag != 0;
+        let (out_indices, out_indices_u16) = if skip_indices {
+            (Vec::new(), Vec::new())
+        } else if use_u16 {
             let mut idx16 = take_prepacked_index16_buf(ic);
             idx16.extend(indices[..ic].iter().map(|&idx| idx as u16));
             (Vec::new(), idx16)
@@ -1145,6 +1190,8 @@ pub mod owned {
             index_is_u16: use_u16,
             index_count: ic as u32,
             all_positions_zero,
+            index_pattern_tag,
+            indices_unchanged: skip_indices,
         }
     }
 
@@ -1509,6 +1556,13 @@ pub trait RenderBackend: Send + Sync {
     /// and confirms the material does not read `VERTEX_STREAM_NT`.
     fn material_needs_normal_tangent(&self, _material_handle: u64) -> bool {
         true
+    }
+    /// Optional per-backend monotonic particle GPU index cache so steady-state particle batches
+    /// can skip re-packing and re-uploading unchanged index prefixes.
+    fn particle_gpu_index_cache(
+        &self,
+    ) -> Option<&std::sync::Mutex<unbound_world::particle_mesh::ParticleGpuIndexCache>> {
+        None
     }
     /// Uploads an already-SoA-packed mesh (e.g. from native particle builders) directly to the GPU.
     fn upload_mesh_prepacked(&self, _handle: u64, _mesh: owned::PrepackedMesh) {}
@@ -2024,12 +2078,16 @@ pub unsafe fn build_and_upload_particle_meshes_batch<B: RenderBackend + ?Sized>(
         return u32::from(ok.is_some());
     }
     if backend.supports_prepacked_mesh() {
+        let mut cache_guard = backend
+            .particle_gpu_index_cache()
+            .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let uploads = unsafe {
-            unbound_world::particle_mesh::build_batch_parallel_filtered(
+            unbound_world::particle_mesh::build_batch_parallel_cached(
                 req,
                 |mat_handle| !backend.material_needs_normal_tangent(mat_handle),
+                cache_guard.as_deref_mut(),
                 |_, _, snap| {
-                    Some(owned::pack_particle_mesh_soa(
+                    Some(owned::pack_particle_mesh_soa_tagged(
                         snap.positions,
                         snap.normals,
                         snap.tangents,
@@ -2037,10 +2095,13 @@ pub unsafe fn build_and_upload_particle_meshes_batch<B: RenderBackend + ?Sized>(
                         snap.uvs,
                         snap.indices,
                         snap.index_count,
+                        snap.index_pattern_tag,
+                        snap.indices_unchanged,
                     ))
                 },
             )
         };
+        drop(cache_guard);
         let Some(uploads) = uploads else {
             return 0;
         };
@@ -2230,6 +2291,26 @@ mod tests {
         );
         assert_eq!(second.vertex_bytes, expected_bytes);
         assert_eq!(second.indices_u16, expected_indices);
+
+        let unchanged = owned::pack_particle_mesh_soa_tagged(
+            &pos,
+            &nrm,
+            &[],
+            &col,
+            [
+                &uv0, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv, empty_uv,
+            ],
+            &idx,
+            3,
+            1,
+            true,
+        );
+        assert!(unchanged.indices_unchanged);
+        assert_eq!(unchanged.index_pattern_tag, 1);
+        assert_eq!(unchanged.index_count, 3);
+        assert!(unchanged.index_is_u16);
+        assert!(unchanged.index_bytes().is_empty());
+        assert_eq!(unchanged.vertex_bytes, expected_bytes);
         assert!(!second.all_positions_zero);
         owned::recycle_prepacked_mesh(second);
 

@@ -1452,6 +1452,11 @@ impl UnityRenderer {
                 0
             };
             let v_size = (v_aligned as u64).max(16);
+            let desired_fmt = if mesh.index_is_u16 {
+                wgpu::IndexFormat::Uint16
+            } else {
+                wgpu::IndexFormat::Uint32
+            };
             let i_len = mesh.index_bytes().len();
             let i_aligned = i_len.next_multiple_of(4);
             let i_slot = if i_len > 0 {
@@ -1459,7 +1464,11 @@ impl UnityRenderer {
             } else {
                 0
             };
-            let i_size = (i_aligned as u64).max(16);
+            let i_size = if mesh.indices_unchanged {
+                0
+            } else {
+                (i_aligned as u64).max(16)
+            };
 
             let detached = self.batch.pending_mesh_handles.contains(&handle);
             let fits_budget = v_slot <= MAX_COALESCED_UPLOAD_BYTES
@@ -1473,10 +1482,15 @@ impl UnityRenderer {
                 && !self.mesh_has_gpu_indices(handle)
                 && let Some((vertex_buf, index_buf)) =
                     self.resources.meshes.get(&handle).and_then(|m| {
-                        if m.extra.is_none()
-                            && m.vertex.size() >= v_size
-                            && m.index.size() >= i_size
-                        {
+                        let idx_ok = if mesh.indices_unchanged {
+                            mesh.index_pattern_tag != 0
+                                && m.index_pattern_tag == mesh.index_pattern_tag
+                                && m.index_format == desired_fmt
+                                && m.uploaded_index_count >= mesh.index_count
+                        } else {
+                            m.index.size() >= i_size
+                        };
+                        if m.extra.is_none() && m.vertex.size() >= v_size && idx_ok {
                             Some((m.vertex.clone(), m.index.clone()))
                         } else {
                             None
@@ -1695,6 +1709,10 @@ impl UnityRenderer {
                             wgpu::IndexFormat::Uint32
                         };
                         existing.all_positions_zero = item.mesh.all_positions_zero;
+                        if !item.mesh.indices_unchanged {
+                            existing.index_pattern_tag = item.mesh.index_pattern_tag;
+                            existing.uploaded_index_count = item.mesh.index_count;
+                        }
                         let sub = resources::SubMesh {
                             start: 0,
                             count: item.mesh.index_count,
@@ -1747,11 +1765,20 @@ impl UnityRenderer {
         let v_aligned = v_len.next_multiple_of(4);
         let v_slot = v_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
         let v_size = (v_aligned as u64).max(16);
+        let desired_fmt = if mesh.index_is_u16 {
+            wgpu::IndexFormat::Uint16
+        } else {
+            wgpu::IndexFormat::Uint32
+        };
         let idx_bytes: &[u8] = mesh.index_bytes();
         let i_len = idx_bytes.len();
         let i_aligned = i_len.next_multiple_of(4);
         let i_slot = i_aligned.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
-        let i_size = (i_aligned as u64).max(16);
+        let i_size = if mesh.indices_unchanged {
+            0
+        } else {
+            (i_aligned as u64).max(16)
+        };
         let staged_bytes = self.batch.pre_stage_uploads.len()
             + self.batch.pre_stage_direct_bytes
             + self.batch.staging_uploads.len();
@@ -1765,7 +1792,15 @@ impl UnityRenderer {
             && !self.mesh_has_gpu_indices(handle)
             && let Some((vertex_buf, index_buf)) =
                 self.resources.meshes.get(&handle).and_then(|m| {
-                    if m.extra.is_none() && m.vertex.size() >= v_size && m.index.size() >= i_size {
+                    let idx_ok = if mesh.indices_unchanged {
+                        mesh.index_pattern_tag != 0
+                            && m.index_pattern_tag == mesh.index_pattern_tag
+                            && m.index_format == desired_fmt
+                            && m.uploaded_index_count >= mesh.index_count
+                    } else {
+                        m.index.size() >= i_size
+                    };
+                    if m.extra.is_none() && m.vertex.size() >= v_size && idx_ok {
                         Some((m.vertex.clone(), m.index.clone()))
                     } else {
                         None
@@ -1811,6 +1846,10 @@ impl UnityRenderer {
                         wgpu::IndexFormat::Uint32
                     };
                     existing.all_positions_zero = mesh.all_positions_zero;
+                    if !mesh.indices_unchanged {
+                        existing.index_pattern_tag = mesh.index_pattern_tag;
+                        existing.uploaded_index_count = mesh.index_count;
+                    }
                     let sub = resources::SubMesh {
                         start: 0,
                         count: mesh.index_count,
@@ -1842,10 +1881,24 @@ impl UnityRenderer {
         }
 
         let old = self.resources.meshes.remove(&handle);
-        let (old_vertex, old_extra, old_index) = match old {
-            Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
-            None => (None, None, None),
+        let (old_vertex, old_extra, old_index, old_idx_tag, old_idx_count, old_idx_fmt) = match old
+        {
+            Some(m) => (
+                Some(m.vertex),
+                m.extra,
+                Some(m.index),
+                m.index_pattern_tag,
+                m.uploaded_index_count,
+                Some(m.index_format),
+            ),
+            None => (None, None, None, 0, 0, None),
         };
+        let keep_unchanged_indices = mesh.indices_unchanged
+            && mesh.index_pattern_tag != 0
+            && old_index.is_some()
+            && old_idx_tag == mesh.index_pattern_tag
+            && old_idx_fmt == Some(desired_fmt)
+            && old_idx_count >= mesh.index_count;
         let (reuse_vertex, reuse_extra, reuse_index) = if detached {
             if let Some(b) = old_vertex {
                 self.retire_mesh_buffer(MESH_VERTEX_USAGE, b);
@@ -1853,9 +1906,16 @@ impl UnityRenderer {
             if let Some(b) = old_extra {
                 self.retire_mesh_buffer(MESH_EXTRA_USAGE, b);
             }
-            if let Some(b) = old_index {
-                self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
-            }
+            let reused_idx = if keep_unchanged_indices {
+                // `old_index` is immutable when `indices_unchanged` is true, so sharing it
+                // across the detached prior draw and the new mesh avoids reallocation and upload.
+                old_index
+            } else {
+                if let Some(b) = old_index {
+                    self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
+                }
+                self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, i_size.max(16))
+            };
             let extra_need = mesh.extra_vertices.as_ref().map(|e| {
                 (std::mem::size_of_val(e.as_slice()) as u64)
                     .max(16)
@@ -1864,7 +1924,7 @@ impl UnityRenderer {
             (
                 self.take_pooled_mesh_buffer(MESH_VERTEX_USAGE, v_size),
                 extra_need.and_then(|sz| self.take_pooled_mesh_buffer(MESH_EXTRA_USAGE, sz)),
-                self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, i_size),
+                reused_idx,
             )
         } else {
             (old_vertex, old_extra, old_index)
@@ -1883,20 +1943,27 @@ impl UnityRenderer {
             MESH_VERTEX_USAGE,
             "unbound vertices",
         );
-        let keep_gpu_indices = !detached
+        let keep_gpu_indices = !keep_unchanged_indices
+            && !detached
             && self.mesh_has_gpu_indices(handle)
             && reuse_index
                 .as_ref()
                 .is_some_and(|buffer| buffer.size() >= (mesh.index_bytes().len() as u64).max(16));
         self.invalidate_mesh_buffers(handle, keep_gpu_indices);
-        let index = if keep_gpu_indices {
-            reuse_index.unwrap()
+        let (index, index_pattern_tag, uploaded_index_count) = if keep_unchanged_indices {
+            (reuse_index.unwrap(), old_idx_tag, old_idx_count)
+        } else if keep_gpu_indices {
+            (reuse_index.unwrap(), 0, 0)
         } else {
-            self.write_mesh_buffer(
-                reuse_index,
-                mesh.index_bytes(),
-                MESH_INDEX_USAGE,
-                "unbound indices",
+            (
+                self.write_mesh_buffer(
+                    reuse_index,
+                    mesh.index_bytes(),
+                    MESH_INDEX_USAGE,
+                    "unbound indices",
+                ),
+                mesh.index_pattern_tag,
+                mesh.index_count,
             )
         };
         let index_format = if mesh.index_is_u16 && !keep_gpu_indices {
@@ -1925,6 +1992,8 @@ impl UnityRenderer {
                 index_format,
                 submeshes,
                 all_positions_zero,
+                index_pattern_tag,
+                uploaded_index_count,
             },
         );
     }
@@ -2289,6 +2358,8 @@ impl UnityRenderer {
                         index_format: wgpu::IndexFormat::Uint32,
                         submeshes,
                         all_positions_zero,
+                        index_pattern_tag: 0,
+                        uploaded_index_count: 0,
                     },
                 );
             }

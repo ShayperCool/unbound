@@ -1920,15 +1920,35 @@ namespace UnityEngine
             deathSubs = false;
             savePreStep = false;
             marks = null;
-            if (m_SubEmitterParent != null || m_Count <= 0 || m_ProceduralPrewarm || m_IsPaused)
+            if (m_Count <= 0 || m_ProceduralPrewarm || m_IsPaused)
                 return false;
             if (!m_IsPlaying && m_Count == 0 && !HasAliveTrails)
                 return false;
             if (WaitsForSubEmitterParent())
                 return false;
             var mode = m_Main.cullingMode;
-            if (Culling(mode) == CullingState.Culled)
+            var parent = m_SubEmitterParent;
+            if (parent != null)
+            {
+                // Non-Birth sub-emitter children whose playback is already running can safely
+                // step their existing particles in the parallel native batch before Pass 2
+                // (Death/Collision/Trigger emissions are deferred until FlushEventEmissions).
+                // Skip if not yet playing so StartWithParent() still executes in Pass 2 order.
+                if (!m_IsPlaying)
+                    return false;
+                bool linked = !parent.m_Destroyed && parent.m_GameObject != null && parent != this;
+                bool parentSimulates = linked && parent.SimulatesThisFrame(1);
+                var subCulling = linked
+                    ? (parentSimulates || CullingRenderer is ParticleSystemRenderer own && own.enabled && own.isVisible
+                        ? CullingState.Simulated : CullingState.Culled)
+                    : Culling(mode);
+                if (subCulling == CullingState.Culled)
+                    return false;
+            }
+            else if (Culling(mode) == CullingState.Culled)
+            {
                 return false;
+            }
             float catchUp = mode == ParticleSystemCullingMode.PauseAndCatchup && m_TotalTime == m_CullingMissedFrom ? m_CullingMissed : 0f;
             if (catchUp != 0f)
                 return false;
@@ -2133,8 +2153,11 @@ namespace Unbound.Runtime
             s_BatchCount = 0;
             if (n <= 1 || !ParticleNative.HasStepBatch) return;
 
-            // Skip any system that another system's sub-emitter module targets so Birth sub-emitter
-            // emissions during Pass 2 never observe pre-stepped child state out of order.
+            // Only Birth sub-emitter targets emit synchronously during Pass 2 (Death, Collision,
+            // and Trigger sub-emitters defer into s_DeferredEvents until FlushEventEmissions()
+            // after Pass 2 finishes, and Manual only fires from script calls). Exclude Birth
+            // targets so Pass 2 emissions never observe pre-stepped child state out of order,
+            // while letting Death/Collision/Trigger children run in the parallel native batch.
             s_BatchSubTargets.Clear();
             for (int i = 0; i < n; i++)
             {
@@ -2143,8 +2166,9 @@ namespace Unbound.Runtime
                 var emitters = ps.m_SubEmitters.emitters;
                 for (int e = 0; e < emitters.Count; e++)
                 {
-                    var child = emitters[e].system;
-                    if (child != null) s_BatchSubTargets.Add(child);
+                    var entry = emitters[e];
+                    if (entry.type == ParticleSystemSubEmitterType.Birth && entry.system != null)
+                        s_BatchSubTargets.Add(entry.system);
                 }
             }
 

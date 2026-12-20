@@ -732,6 +732,26 @@ struct Backend<R: Rendering> {
     /// queued readbacks and waits for mapped staging copies so frame-to-frame readback timing is
     /// deterministic. Interactive windowed runs leave this false for non-blocking polling.
     deterministic_readback_poll: std::sync::atomic::AtomicBool,
+    /// Per-mesh monotonic particle index cache so steady-state particle batches skip
+    /// re-packing and re-uploading unchanged index buffers.
+    particle_gpu_index_cache: Mutex<unbound_world::particle_mesh::ParticleGpuIndexCache>,
+    has_particle_gpu_index_cache: std::sync::atomic::AtomicBool,
+}
+
+impl<R: Rendering> Backend<R> {
+    #[inline]
+    fn invalidate_particle_index_cache(&self, handle: u64) {
+        if handle != 0
+            && self
+                .has_particle_gpu_index_cache
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.particle_gpu_index_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .invalidate(handle);
+        }
+    }
 }
 
 impl<R: Rendering> Default for Backend<R> {
@@ -752,6 +772,10 @@ impl<R: Rendering> Default for Backend<R> {
             readback_hub: std::sync::OnceLock::new(),
             material_stream_masks: std::sync::OnceLock::new(),
             deterministic_readback_poll: std::sync::atomic::AtomicBool::new(false),
+            particle_gpu_index_cache: Mutex::new(
+                unbound_world::particle_mesh::ParticleGpuIndexCache::default(),
+            ),
+            has_particle_gpu_index_cache: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -1398,11 +1422,21 @@ impl<R: Rendering> Backend<R> {
 
 impl RenderBackend for GpuBackend {
     fn upload_mesh(&self, handle: u64, mesh: owned::Mesh) {
+        self.0.invalidate_particle_index_cache(handle);
         self.0.upload(Upload::UploadMesh(handle, mesh));
     }
 
     fn supports_prepacked_mesh(&self) -> bool {
         true
+    }
+
+    fn particle_gpu_index_cache(
+        &self,
+    ) -> Option<&std::sync::Mutex<unbound_world::particle_mesh::ParticleGpuIndexCache>> {
+        self.0
+            .has_particle_gpu_index_cache
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(&self.0.particle_gpu_index_cache)
     }
 
     fn material_needs_normal_tangent(&self, handle: u64) -> bool {
@@ -1420,6 +1454,9 @@ impl RenderBackend for GpuBackend {
     }
 
     fn upload_mesh_prepacked(&self, handle: u64, mesh: owned::PrepackedMesh) {
+        if !mesh.indices_unchanged {
+            self.0.invalidate_particle_index_cache(handle);
+        }
         self.0.upload(Upload::UploadMeshPrepacked(handle, mesh));
     }
 
@@ -1450,6 +1487,7 @@ impl RenderBackend for GpuBackend {
     }
 
     fn release_mesh(&self, handle: u64) {
+        self.0.invalidate_particle_index_cache(handle);
         self.0.upload(Upload::ReleaseMesh(handle));
     }
 

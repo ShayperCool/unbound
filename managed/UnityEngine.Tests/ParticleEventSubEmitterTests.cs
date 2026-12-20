@@ -272,5 +272,45 @@ namespace UnityEngine.Tests
             Assert.Equal(1f - Dt, particles[0].remainingLifetime, 5);
             Assert.True(child.isPlaying);
         }
+
+        [Fact]
+        public void DeathSubEmitterChildPreparesNativeBatchWhileStoppedAndBirthStayGuarded()
+        {
+            var parent = OneShot(ParticleSystemSubEmitterType.Death, 1f, out var child);
+            parent.Play();
+            // Emit directly into the playing Death child so it has active particles.
+            child.Play();
+            child.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = Vector3.right, startLifetime = 2f }, 2);
+            var cMain = child.main;
+            cMain.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+
+            bool prevForceManaged = ParticleNative.ForceManagedFallback;
+            ParticleNative.ForceManagedFallback = false;
+            try
+            {
+                // Playing Death sub-emitter child is eligible for parallel native batch stepping.
+                bool prepared = child.TryPrepareBatchStep(out float dt, out _, out _, out _);
+                child.ClearBatchStepState();
+                Assert.True(prepared);
+                Assert.Equal(Dt, dt, 5);
+
+                // Control: a stopped Death child must NOT prepare early so StartWithParent runs in Pass 2.
+                child.Stop(false, ParticleSystemStopBehavior.StopEmitting);
+                Assert.False(child.TryPrepareBatchStep(out _, out _, out _, out _));
+
+                // Re-play and step a full frame to verify Death sub-emitter behavior matches.
+                child.Play();
+                Frames(1);
+                var arr = new ParticleSystem.Particle[2];
+                int got = child.GetParticles(arr);
+                Assert.Equal(2, got);
+                Assert.Equal(2f - Dt, arr[0].remainingLifetime, 4);
+                Assert.Equal(Dt, arr[0].position.x, 4);
+            }
+            finally
+            {
+                ParticleNative.ForceManagedFallback = prevForceManaged;
+            }
+        }
     }
 }
