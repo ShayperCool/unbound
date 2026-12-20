@@ -1847,11 +1847,12 @@ namespace UnityEngine
 
         /// <summary>One axis of a Sliced or Tiled sprite, as Unity builds it (measured:
         /// tests/projects/resources tiled_*, sliced_*): borders keep their size unless the size is
-        /// smaller than both together, then both shrink in proportion (Sliced squeezes their texels,
-        /// Tiled cuts them, keeping the texels' size: a low border loses its inner end, a high one its
-        /// outer end). The centre stretches (Sliced) or repeats from the low end, the last tile cut
-        /// (Tiled Continuous); Adaptive stretches a whole number of tiles over it, adding one once the
-        /// fraction of a tile left over reaches the threshold times the tile's size in units.</summary>
+        /// smaller than both together, then both shrink in proportion (Sliced and Tiled Adaptive
+        /// squeeze their texels across the shrunken border, while Tiled Continuous cuts them to keep
+        /// texel size: a low border loses its inner end, a high one its outer end). The centre
+        /// stretches (Sliced) or repeats from the low end, the last tile cut (Tiled Continuous);
+        /// Adaptive stretches a whole number of tiles over it, adding one once the fraction of a
+        /// tile left over reaches the threshold times the tile's size in units.</summary>
         static void AxisSegments(List<Segment> into, float size, float pivot01, float rectMin, float rectSize, float lo, float hi,
             float ppu, float textureSize, bool tiled, bool adaptive, float threshold)
         {
@@ -1865,7 +1866,7 @@ namespace UnityEngine
                 hiU *= k;
             }
             float center = size - loU - hiU;
-            if (loU > 0f) into.Add(new Segment(start, start + loU, rectMin / textureSize, (rectMin + (tiled ? loU * ppu : lo)) / textureSize));
+            if (loU > 0f) into.Add(new Segment(start, start + loU, rectMin / textureSize, (rectMin + (tiled && !adaptive ? loU * ppu : lo)) / textureSize));
             float c0 = rectMin + lo, c1 = rectMin + rectSize - hi;
             if (center > 0f)
             {
@@ -1895,13 +1896,13 @@ namespace UnityEngine
             if (hiU > 0f)
             {
                 float u = rectMin + rectSize - hi;
-                into.Add(new Segment(start + size - hiU, start + size, u / textureSize, (u + (tiled ? hiU * ppu : hi)) / textureSize));
+                into.Add(new Segment(start + size - hiU, start + size, u / textureSize, (u + (tiled && !adaptive ? hiU * ppu : hi)) / textureSize));
             }
         }
 
         /// <summary>The Sliced or Tiled geometry: a quad per pair of segments of the two axes. A
         /// tight sprite mesh is drawn as its full rect (Unity warns about it, as here).</summary>
-        Mesh SlicedMesh()
+        internal Mesh SlicedMesh()
         {
             var key = (m_Sprite, m_Size, m_DrawMode, m_TileMode, m_AdaptiveModeThreshold);
             if (m_SlicedMesh != null && m_SlicedKey.Equals(key)) return m_SlicedMesh;
