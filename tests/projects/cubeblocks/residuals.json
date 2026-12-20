@@ -18,26 +18,12 @@
  "AndroidLinear": {
   "Ldr[AHLNOS]*.face*": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
   "Hdr[HNS]*.face*": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrOpaque.*.read": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.HdrNormal.*.read": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.HdrNormal.applymips.last": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrUncompressed.view.apply.mip1": "an uncompressed cube's mips rebuilt by Apply(true) (the earlier write controls): one 8-bit step, the rounding of Unbound's box filter (it rebuilt them so before cubes were compressed)",
-  "write.HdrNormal.view.apply.other": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.HdrNormal.view.apply.mip1": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrOpaque.view.apply.other": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrOpaque.view.apply.mip1": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)"
+  "write.LdrUncompressed.view.apply.mip1": "an uncompressed cube's mips rebuilt by Apply(true) (the earlier write controls): one 8-bit step, the rounding of Unbound's box filter (it rebuilt them so before cubes were compressed)"
  },
  "AndroidETC2": {
   "Ldr[AHLNOS]*.face*": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
   "Hdr[HNS]*.face*": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrOpaque.*.read": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.HdrNormal.*.read": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.HdrNormal.applymips.last": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrUncompressed.view.apply.mip1": "an uncompressed cube's mips rebuilt by Apply(true) (the earlier write controls): one 8-bit step, the rounding of Unbound's box filter (it rebuilt them so before cubes were compressed)",
-  "write.HdrNormal.view.apply.other": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.HdrNormal.view.apply.mip1": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrOpaque.view.apply.other": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)",
-  "write.LdrOpaque.view.apply.mip1": "ETC blocks of Unbound's own encoder (an HDR cube's encoded bytes too): format and sizes are the Editor's, exact blocks are not guaranteed (texels within 0.035 here)"
+  "write.LdrUncompressed.view.apply.mip1": "an uncompressed cube's mips rebuilt by Apply(true) (the earlier write controls): one 8-bit step, the rounding of Unbound's box filter (it rebuilt them so before cubes were compressed)"
  },
  "AndroidASTC": {
   "write.LdrUncompressed.view.apply.mip1": "an uncompressed cube's mips rebuilt by Apply(true) (the earlier write controls): one 8-bit step, the rounding of Unbound's box filter (it rebuilt them so before cubes were compressed)"
