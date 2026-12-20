@@ -4199,7 +4199,7 @@ namespace Unbound.Runtime
                             mat.GetTagListDrawInfo(passTags, out int q, out int firstPass, out int pc, out ulong vk, out int sid, out bool hd, out bool hp);
                             bool enInst = mat.enableInstancing;
                             uint taggedIdx = 0u;
-                            if (tagged != null)
+                            if (tagged != null && hp && !hd)
                             {
                                 int bi = tagged.IndexFor(mat, firstPass);
                                 if (tagged.Block(bi).HasValue) taggedIdx = (uint)(bi + 1);
@@ -4599,7 +4599,7 @@ namespace Unbound.Runtime
             int lastSrpPassIndex = -1;
             bool lastHasDisabledTagPass = false;
             var emitItems = CollectionsMarshal.AsSpan(listItems);
-            bool attachedPendingHandles = false;
+            long attachedFlushCount = -1;
             bool canDirectSubmit = GfxStream.CanDirectSubmitNative;
             int taggedBlock = -1;
 
@@ -4619,7 +4619,7 @@ namespace Unbound.Runtime
                         if (GfxStream.CurrentStreamEpoch != mixStreamEpoch)
                         {
                             mixStreamEpoch = GfxStream.CurrentStreamEpoch;
-                            attachedPendingHandles = false;
+                            attachedFlushCount = -1;
                             SyncNativeDrawStringIds(perObjectData, isBuiltinForward: false);
                             mixRlmStrId = GfxStream.InternPropertyIdForNative(s_RenderingLayerId);
                             mixEp.RenderingLayerStrId = mixRlmStrId;
@@ -4635,20 +4635,22 @@ namespace Unbound.Runtime
                                 GfxStream.RecordDirectNativeDraws((int)seg.DrawCommands);
                             else
                             {
+                                bool attachHandles = attachedFlushCount != GfxStream.FlushCount;
                                 GfxStream.AppendNativeDrawBytes(
                                     mixRes.StreamBytesPtr + seg.ByteOffset, (int)seg.ByteLen, (int)seg.DrawCommands,
-                                    attachedPendingHandles ? null : mixRes.UsedMaterialsPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMaterialsCount,
-                                    attachedPendingHandles ? null : mixRes.UsedMeshesPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMeshesCount);
-                                attachedPendingHandles = true;
+                                    attachHandles ? mixRes.UsedMaterialsPtr : null, attachHandles ? (int)mixRes.UsedMaterialsCount : 0,
+                                    attachHandles ? mixRes.UsedMeshesPtr : null, attachHandles ? (int)mixRes.UsedMeshesCount : 0);
+                                attachedFlushCount = GfxStream.FlushCount;
                             }
                         }
                         else
                         {
+                            bool attachHandles = attachedFlushCount != GfxStream.FlushCount;
                             GfxStream.AppendNativeDrawBytes(
                                 mixRes.StreamBytesPtr + seg.ByteOffset, (int)seg.ByteLen, (int)seg.DrawCommands,
-                                attachedPendingHandles ? null : mixRes.UsedMaterialsPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMaterialsCount,
-                                attachedPendingHandles ? null : mixRes.UsedMeshesPtr, attachedPendingHandles ? 0 : (int)mixRes.UsedMeshesCount);
-                            attachedPendingHandles = true;
+                                attachHandles ? mixRes.UsedMaterialsPtr : null, attachHandles ? (int)mixRes.UsedMaterialsCount : 0,
+                                attachHandles ? mixRes.UsedMeshesPtr : null, attachHandles ? (int)mixRes.UsedMeshesCount : 0);
+                            attachedFlushCount = GfxStream.FlushCount;
                         }
                         Unbound.Runtime.Profiling.RenderStats.ApplyNativeSegment(
                             seg.Draws, seg.InternalSetPasses, seg.Triangles, seg.Vertices,

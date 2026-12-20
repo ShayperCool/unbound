@@ -5529,3 +5529,229 @@ fn state_override_hash_separates_distinct_overrides_in_srp_cache() {
         "distinct StateOverrides must produce distinct SrpCacheKey hashes"
     );
 }
+
+#[test]
+fn detached_shared_index_buffer_does_not_corrupt_earlier_draw_on_subsequent_index_write() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound-shared-idx-detach-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(
+        tmp_dir.join("SharedIdxVertexColor.shader"),
+        r#"Shader "Tests/SharedIdxVertexColor" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+        struct v2f { float4 pos : SV_POSITION; float4 color : COLOR; };
+        v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.color = v.color; return o; }
+        float4 frag(v2f i) : SV_Target { return i.color; }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    let shader_settings = unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let rt_h = 8801u64;
+    let mat_h = 8802u64;
+    let mesh_h = 8803u64;
+    renderer.apply(Upload::UploadTexture(
+        rt_h,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            render_target: true,
+            samples: 1,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/SharedIdxVertexColor".into(),
+            ..Default::default()
+        },
+    ));
+
+    // Left half quad [-1..0] in red (verts 0..4), right half quad [0..1] in green (verts 4..8).
+    let positions: [[f32; 3]; 8] = [
+        [-1.0, -1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [-1.0, 1.0, 0.0],
+        [0.0, -1.0, 0.0],
+        [1.0, -1.0, 0.0],
+        [1.0, 1.0, 0.0],
+        [0.0, 1.0, 0.0],
+    ];
+    let colors: [[u8; 4]; 8] = [
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+        [255, 0, 0, 255],
+        [0, 255, 0, 255],
+        [0, 255, 0, 255],
+        [0, 255, 0, 255],
+        [0, 255, 0, 255],
+    ];
+    let make_prepacked = |indices: &[i32], tag: u64, unchanged: bool| {
+        let mut p =
+            owned::pack_particle_mesh_soa(&positions, &[], &[], &colors, [&[]; 8], indices, 6);
+        p.index_pattern_tag = tag;
+        p.indices_unchanged = unchanged;
+        p
+    };
+
+    // 1. Initial upload with red left-quad indices [0,1,2,0,2,3] and pattern tag 1.
+    renderer.apply(Upload::UploadMeshPrepacked(
+        mesh_h,
+        make_prepacked(&[0, 1, 2, 0, 2, 3], 1, false),
+    ));
+
+    // 2. Queue Draw #1 (red left half) WITHOUT flushing so `mesh_h` is pending.
+    let mut b1 = commands::CommandBatch::default();
+    b1.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b1.push(Command::Clear {
+        flags: 1,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b1.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b1.push(Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_h,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    renderer.execute(b1);
+
+    // 3. Detached upload with `indices_unchanged = true`: detaches vertex buffer, keeps
+    //    `old_index` shared with pending Draw #1, and records `mesh_h` in `shared_index_handles`.
+    renderer.apply(Upload::UploadMeshPrepacked(
+        mesh_h,
+        make_prepacked(&[], 1, true),
+    ));
+    assert!(renderer.batch.shared_index_handles.contains(&mesh_h));
+
+    // 4. Second upload BEFORE submit writes new green right-quad indices [4,5,6,4,6,7]. Must NOT
+    //    overwrite `old_index` in place (which would corrupt pending Draw #1).
+    renderer.apply(Upload::UploadMeshPrepacked(
+        mesh_h,
+        make_prepacked(&[4, 5, 6, 4, 6, 7], 0, false),
+    ));
+    assert!(!renderer.batch.shared_index_handles.contains(&mesh_h));
+
+    // 5. Queue Draw #2 (green right half) and submit both draws together.
+    let mut b2 = commands::CommandBatch::default();
+    b2.push(Command::SetTarget {
+        color: rt_h,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b2.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b2.push(Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_h,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    renderer.execute(b2);
+    renderer.flush_deferred();
+
+    let left = renderer.read_pixels(rt_h, [2, 4, 1, 1], false).unwrap();
+    let right = renderer.read_pixels(rt_h, [6, 4, 1, 1], false).unwrap();
+    assert_eq!(
+        left,
+        vec![255, 0, 0, 255],
+        "earlier pending draw must keep its original red left-quad indices"
+    );
+    assert_eq!(
+        right,
+        vec![0, 255, 0, 255],
+        "subsequent draw must use the newly uploaded green right-quad indices"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

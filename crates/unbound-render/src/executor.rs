@@ -844,6 +844,10 @@ struct DrawBatchAndStagingState {
     pending_gles_upload_bytes: usize,
     /// Mesh handles referenced by unsubmitted ops in `deferred_passes`.
     pending_mesh_handles: rustc_hash::FxHashSet<u64>,
+    /// Mesh handles whose current GPU index buffer is still shared with an earlier unsubmitted
+    /// draw (after detaching vertex buffers via `indices_unchanged` or deformed uploads) and
+    /// must not be overwritten in place before the next submit.
+    shared_index_handles: rustc_hash::FxHashSet<u64>,
     last_pending_mesh: u64,
     /// Texture handles referenced by unsubmitted ops in `deferred_passes`.
     pending_texture_handles: rustc_hash::FxHashSet<u64>,

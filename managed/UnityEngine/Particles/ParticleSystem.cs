@@ -1924,8 +1924,6 @@ namespace UnityEngine
                 return false;
             if (!m_IsPlaying && m_Count == 0 && !HasAliveTrails)
                 return false;
-            if (WaitsForSubEmitterParent())
-                return false;
             var mode = m_Main.cullingMode;
             var parent = m_SubEmitterParent;
             if (parent != null)
@@ -1933,7 +1931,8 @@ namespace UnityEngine
                 // Non-Birth sub-emitter children whose playback is already running can safely
                 // step their existing particles in the parallel native batch before Pass 2
                 // (Death/Collision/Trigger emissions are deferred until FlushEventEmissions).
-                // Skip if not yet playing so StartWithParent() still executes in Pass 2 order.
+                // Skip if not yet playing without calling WaitsForSubEmitterParent() so
+                // m_IsPlaying/m_StopEmitting are not mutated ahead of Pass 2 / StartWithParent().
                 if (!m_IsPlaying)
                     return false;
                 bool linked = !parent.m_Destroyed && parent.m_GameObject != null && parent != this;
@@ -2148,11 +2147,8 @@ namespace Unbound.Runtime
         static uint[] s_BatchResults = new uint[64];
         static int s_BatchCount;
 
-        static unsafe void PrepareSimBatchNative(ParticleSystem[] snapshot, int n)
+        internal static void CollectBatchSubTargets(ParticleSystem[] snapshot, int n)
         {
-            s_BatchCount = 0;
-            if (n <= 1 || !ParticleNative.HasStepBatch) return;
-
             // Only Birth sub-emitter targets emit synchronously during Pass 2 (Death, Collision,
             // and Trigger sub-emitters defer into s_DeferredEvents until FlushEventEmissions()
             // after Pass 2 finishes, and Manual only fires from script calls). Exclude Birth
@@ -2171,6 +2167,16 @@ namespace Unbound.Runtime
                         s_BatchSubTargets.Add(entry.system);
                 }
             }
+        }
+
+        internal static bool IsBatchSubTargetExcluded(ParticleSystem ps) => s_BatchSubTargets.Contains(ps);
+
+        static unsafe void PrepareSimBatchNative(ParticleSystem[] snapshot, int n)
+        {
+            s_BatchCount = 0;
+            if (n <= 1 || !ParticleNative.HasStepBatch) return;
+
+            CollectBatchSubTargets(snapshot, n);
 
             var keys = ParticleNative.EnsureKeys(0);
             int keyCount = 0;

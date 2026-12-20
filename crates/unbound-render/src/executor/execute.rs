@@ -604,7 +604,10 @@ impl UnityRenderer {
                         size,
                         first,
                         count,
-                    } => self.state.draw_indices = Some((buffer, size, first, count)),
+                    } => {
+                        self.state.draw_indices = Some((buffer, size, first, count));
+                        self.state.draw_index_ranges.clear();
+                    }
                     &Command::DrawShape {
                         topology,
                         base_vertex,
@@ -1795,6 +1798,7 @@ impl UnityRenderer {
                             }
                         }
                         if let Some((handle, size, first, count)) = indices {
+                            multi_draw = None;
                             self.batch.pending_buffer_handles.insert(handle);
                             let Some(index) = self.external_indices(
                                 (handle, size, first, count),
@@ -1843,7 +1847,6 @@ impl UnityRenderer {
                                             .first_instance
                                             .wrapping_mul(self.state.instance_multiplier);
                                     }
-                                    self.attach_multi_draw(&mut d, multi_draw);
                                     if let Some(limits) = mesh_batch_limits
                                         && limits[0] > 0.0
                                     {
@@ -1877,6 +1880,7 @@ impl UnityRenderer {
                                         }
                                         d.first_instance %= capacity;
                                     }
+                                    self.attach_multi_draw(&mut d, multi_draw);
                                     if !open {
                                         let pass = self.new_pass(target.clone());
                                         passes.push(Op::Pass(pass));

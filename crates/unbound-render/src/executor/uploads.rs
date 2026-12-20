@@ -496,6 +496,7 @@ impl UnityRenderer {
                 pending_gles_uploads: Vec::new(),
                 pending_gles_upload_bytes: 0,
                 pending_mesh_handles: Default::default(),
+                shared_index_handles: Default::default(),
                 last_pending_mesh: 0,
                 pending_texture_handles: Default::default(),
                 pending_texture_storage: Default::default(),
@@ -887,6 +888,7 @@ impl UnityRenderer {
         self.batch.pre_stage_direct_bytes = 0;
         self.batch.pre_stage_buffer_handles.clear();
         self.batch.pending_mesh_handles.clear();
+        self.batch.shared_index_handles.clear();
         self.batch.last_pending_mesh = 0;
         self.batch.pending_texture_handles.clear();
         self.batch.pending_texture_storage.clear();
@@ -1481,12 +1483,15 @@ impl UnityRenderer {
             };
 
             let detached = self.batch.pending_mesh_handles.contains(&handle);
+            let index_shared_write =
+                !mesh.indices_unchanged && self.batch.shared_index_handles.contains(&handle);
             let fits_budget = v_slot <= MAX_COALESCED_UPLOAD_BYTES
                 && i_slot <= MAX_COALESCED_UPLOAD_BYTES
                 && running_staged.saturating_add(v_slot).saturating_add(i_slot)
                     <= MAX_STAGING_BATCH_BYTES;
 
             if !detached
+                && !index_shared_write
                 && fits_budget
                 && mesh.extra_vertices.is_none()
                 && !self.mesh_has_gpu_indices(handle)
@@ -1796,7 +1801,10 @@ impl UnityRenderer {
             && i_slot <= MAX_COALESCED_UPLOAD_BYTES
             && staged_bytes.saturating_add(v_slot).saturating_add(i_slot)
                 <= MAX_STAGING_BATCH_BYTES;
+        let index_shared_write =
+            !mesh.indices_unchanged && self.batch.shared_index_handles.contains(&handle);
         if !detached
+            && !index_shared_write
             && both_fit_staging
             && mesh.extra_vertices.is_none()
             && !self.mesh_has_gpu_indices(handle)
@@ -1909,6 +1917,7 @@ impl UnityRenderer {
             && old_idx_tag == mesh.index_pattern_tag
             && old_idx_fmt == Some(desired_fmt)
             && old_idx_count >= mesh.index_count;
+        let index_detached = detached || self.batch.shared_index_handles.contains(&handle);
         let (reuse_vertex, reuse_extra, reuse_index) = if detached {
             if let Some(b) = old_vertex {
                 self.retire_mesh_buffer(MESH_VERTEX_USAGE, b);
@@ -1919,8 +1928,12 @@ impl UnityRenderer {
             let reused_idx = if keep_unchanged_indices {
                 // `old_index` is immutable when `indices_unchanged` is true, so sharing it
                 // across the detached prior draw and the new mesh avoids reallocation and upload.
+                // Mark `handle` in `shared_index_handles` so any subsequent index-writing upload
+                // before submit retires `old_index` instead of mutating it in place.
+                self.batch.shared_index_handles.insert(handle);
                 old_index
             } else {
+                self.batch.shared_index_handles.remove(&handle);
                 if let Some(b) = old_index {
                     self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
                 }
@@ -1935,6 +1948,16 @@ impl UnityRenderer {
                 self.take_pooled_mesh_buffer(MESH_VERTEX_USAGE, v_size),
                 extra_need.and_then(|sz| self.take_pooled_mesh_buffer(MESH_EXTRA_USAGE, sz)),
                 reused_idx,
+            )
+        } else if !keep_unchanged_indices && index_detached {
+            self.batch.shared_index_handles.remove(&handle);
+            if let Some(b) = old_index {
+                self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
+            }
+            (
+                old_vertex,
+                old_extra,
+                self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, i_size.max(16)),
             )
         } else {
             (old_vertex, old_extra, old_index)
@@ -1954,7 +1977,7 @@ impl UnityRenderer {
             "unbound vertices",
         );
         let keep_gpu_indices = !keep_unchanged_indices
-            && !detached
+            && !index_detached
             && self.mesh_has_gpu_indices(handle)
             && reuse_index
                 .as_ref()
@@ -2118,6 +2141,9 @@ impl UnityRenderer {
                 // Only remove from `pending_mesh_handles` when actually detaching and writing the
                 // deformed slices; skipped/empty deforms leave the existing in-flight buffer bound.
                 let detached = self.batch.pending_mesh_handles.remove(&handle);
+                if detached {
+                    self.batch.shared_index_handles.insert(handle);
+                }
                 if detached && self.batch.last_pending_mesh == handle {
                     self.batch.last_pending_mesh = 0;
                 }
@@ -2259,6 +2285,7 @@ impl UnityRenderer {
                 }
                 let _mesh_scope = crate::stage_profile::scope_mesh();
                 let detached = self.batch.pending_mesh_handles.remove(&handle);
+                let index_detached = detached || self.batch.shared_index_handles.remove(&handle);
                 if detached && self.batch.last_pending_mesh == handle {
                     self.batch.last_pending_mesh = 0;
                 }
@@ -2292,6 +2319,15 @@ impl UnityRenderer {
                         self.take_pooled_mesh_buffer(MESH_VERTEX_USAGE, vertex_size),
                         extra_need
                             .and_then(|sz| self.take_pooled_mesh_buffer(MESH_EXTRA_USAGE, sz)),
+                        self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, index_size),
+                    )
+                } else if index_detached {
+                    if let Some(b) = old_index {
+                        self.retire_mesh_buffer(MESH_INDEX_USAGE, b);
+                    }
+                    (
+                        old_vertex,
+                        old_extra,
                         self.take_pooled_mesh_buffer(MESH_INDEX_USAGE, index_size),
                     )
                 } else {
@@ -2398,6 +2434,7 @@ impl UnityRenderer {
                 self.apply_prepacked_mesh_batch(meshes);
             }
             Upload::ReleaseMesh(handle) => {
+                self.batch.shared_index_handles.remove(&handle);
                 self.resources.meshes.remove(&handle);
                 for slot in 0..4 {
                     self.resources.mesh_buffers.remove(&(handle, slot));

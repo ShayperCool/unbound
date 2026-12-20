@@ -294,12 +294,34 @@ namespace UnityEngine.Tests
                 Assert.True(prepared);
                 Assert.Equal(Dt, dt, 5);
 
-                // Control: a stopped Death child must NOT prepare early so StartWithParent runs in Pass 2.
-                child.Stop(false, ParticleSystemStopBehavior.StopEmitting);
+                // Control 1: a stopped sub-emitter child with particles (emitted via TriggerSubEmitter
+                // while parent is playing) must NOT prepare early and must NOT have isPlaying mutated
+                // by WaitsForSubEmitterParent().
+                child.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                var triggerP = ParticleEventSubEmitterTests.Particle(5f, Vector3.up);
+                parent.TriggerSubEmitter(0, ref triggerP);
+                Assert.False(child.isPlaying);
+                Assert.Equal(2, child.particleCount);
                 Assert.False(child.TryPrepareBatchStep(out _, out _, out _, out _));
+                Assert.False(child.isPlaying);
 
-                // Re-play and step a full frame to verify Death sub-emitter behavior matches.
+                // Control 2: a Birth sub-emitter target is excluded from the native batch by
+                // ParticleSystemManager even when playing with active particles, while a Death
+                // sub-emitter target is not excluded.
+                var birthParent = OneShot(ParticleSystemSubEmitterType.Birth, 1f, out var birthChild);
+                birthParent.Play();
+                birthChild.Play();
+                birthChild.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = Vector3.up, startLifetime = 2f }, 2);
+                var bMain = birthChild.main;
+                bMain.cullingMode = ParticleSystemCullingMode.AlwaysSimulate;
+                ParticleSystemManager.CollectBatchSubTargets(new[] { parent, child, birthParent, birthChild }, 4);
+                Assert.True(ParticleSystemManager.IsBatchSubTargetExcluded(birthChild));
+                Assert.False(ParticleSystemManager.IsBatchSubTargetExcluded(child));
+
+                // Re-seed Death child, play it, and step a full frame to verify Death stepping.
+                child.Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
                 child.Play();
+                child.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, velocity = Vector3.right, startLifetime = 2f }, 2);
                 Frames(1);
                 var arr = new ParticleSystem.Particle[2];
                 int got = child.GetParticles(arr);

@@ -503,6 +503,8 @@ namespace UnityEngine
             {
                 if (epoch <= 0 || m_LastNativeRenderEpoch != epoch || m_LastNativeMeshHandle == 0)
                     return false;
+                if (Unbound.Runtime.Jobs.JobSystem.TransformJobsPending)
+                    return false;
                 if (!RenderWorldNative.HasTransformEpoch || m_LastNativeTransformEpoch != RenderWorldNative.CurrentTransformEpoch)
                     return false;
                 if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Custom)
@@ -932,6 +934,8 @@ namespace UnityEngine
                 long epoch)
             {
                 if (epoch <= 0 || m_LastNativeRenderEpoch != epoch || m_LastNativeMeshHandle == 0)
+                    return false;
+                if (Unbound.Runtime.Jobs.JobSystem.TransformJobsPending)
                     return false;
                 if (!RenderWorldNative.HasTransformEpoch || m_LastNativeTransformEpoch != RenderWorldNative.CurrentTransformEpoch)
                     return false;
