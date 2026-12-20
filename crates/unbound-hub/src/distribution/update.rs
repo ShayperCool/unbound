@@ -2,7 +2,7 @@
 //! live beside it in user data. Only a child that rendered a frame can become active.
 use super::*;
 use anyhow::bail;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::time::Instant;
 
 const READY: &str = "UNBOUND_HUB_READY";
@@ -14,6 +14,18 @@ struct State {
     pending: Option<Build>,
     active: Option<Build>,
     failed: Option<String>,
+}
+
+impl State {
+    fn check_candidate(&self, version: &Version) -> Result<()> {
+        for build in self.active.iter().chain(&self.pending) {
+            ensure!(
+                version >= &Version::parse(&build.version)?,
+                "A more recent Hub is already installed"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -108,6 +120,9 @@ impl Store {
             version > Version::parse(env!("CARGO_PKG_VERSION"))?,
             "This Hub update is not compatible"
         );
+        // Reject stale requests before downloading, then check again while
+        // holding the lock in case another instance installed a newer build.
+        self.updates()?.check_candidate(&version)?;
         let parent = self.root.join("updates");
         let staging = self.unpack(&release.artifact, "unbound-hub", &parent, report, cancelled)?;
         report("Checking Hub update", 0, 0);
@@ -123,12 +138,7 @@ impl Store {
         let digest = archive::digest(&mut File::open(&exe)?, cancelled)?;
         let _guard = lock(&parent.join("update.lock"))?;
         let mut state = self.updates()?;
-        for build in state.active.iter().chain(&state.pending) {
-            ensure!(
-                version >= Version::parse(&build.version)?,
-                "A more recent Hub is already installed"
-            );
-        }
+        state.check_candidate(&version)?;
         let directory = tempfile::Builder::new()
             .prefix("build-")
             .tempdir_in(&parent)?;
@@ -161,6 +171,7 @@ impl Store {
         let _guard = lock(&parent.join("update.lock"))?;
         let mut state = self.updates()?;
         let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
+        let wait = env::args_os().any(|arg| arg == "--screenshot" || arg == "--frames");
         let mut warning = None;
         if let Some(build) = state.pending.take() {
             let version = Version::parse(&build.version)?;
@@ -170,7 +181,7 @@ impl Store {
                 state.failed = Some(version.to_string());
                 self.save_updates(&state)?;
                 match build.start(&parent, timeout, None) {
-                    Ok(()) => {
+                    Ok(child) => {
                         state.failed = None;
                         let previous = state.active.replace(build);
                         // The child is already visible. Even a delayed disk failure
@@ -180,7 +191,7 @@ impl Store {
                         } else if let Some(previous) = previous {
                             previous.cleanup(&parent);
                         }
-                        return Ok(true);
+                        return finish_handoff(child, wait);
                     }
                     Err(error) => {
                         build.cleanup(&parent);
@@ -197,22 +208,37 @@ impl Store {
         if let Some(build) = state.active.take()
             && Version::parse(&build.version)? > installed
         {
-            if let Err(error) = build.start(&parent, timeout, warning.as_deref()) {
-                state.failed = Some(build.version.clone());
-                self.save_updates(&state)?;
-                build.cleanup(&parent);
-                bail!(
-                    "Hub {} could not start. Using the original Hub.\n{error:#}",
-                    build.version
-                );
+            match build.start(&parent, timeout, warning.as_deref()) {
+                Ok(child) => return finish_handoff(child, wait),
+                Err(error) => {
+                    state.failed = Some(build.version.clone());
+                    self.save_updates(&state)?;
+                    build.cleanup(&parent);
+                    bail!(
+                        "Hub {} could not start. Using the original Hub.\n{error:#}",
+                        build.version
+                    );
+                }
             }
-            return Ok(true);
         }
         if let Some(error) = warning {
             bail!("{error}");
         }
         Ok(false)
     }
+}
+
+/// The CLI promises a completed capture when a frame-limited run returns.
+/// Keep the activation decision independent from later screenshot I/O errors.
+fn finish_handoff(mut child: Child, wait: bool) -> Result<bool> {
+    if wait {
+        let status = child.wait()?;
+        ensure!(
+            status.success(),
+            "Updated Hub exited with {status} while capturing a frame"
+        );
+    }
+    Ok(true)
 }
 
 impl Build {
@@ -235,7 +261,7 @@ impl Build {
         }
     }
 
-    fn start(&self, parent: &Path, timeout: Duration, warning: Option<&str>) -> Result<()> {
+    fn start(&self, parent: &Path, timeout: Duration, warning: Option<&str>) -> Result<Child> {
         let executable = self
             .directory(parent)?
             .join("app/bin")
@@ -267,7 +293,7 @@ impl Build {
         loop {
             let exited = child.try_wait()?;
             if marker.is_file() {
-                return Ok(());
+                return Ok(child);
             }
             if let Some(status) = exited {
                 bail!("Exited before the first window appeared ({status}).");
@@ -280,4 +306,20 @@ impl Build {
             std::thread::sleep(Duration::from_millis(40));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn automated_handoff_waits_for_the_file_after_the_first_frame() {
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().join("capture");
+    let child = Command::new("sh")
+        .args(["-c", r#"sleep 0.05; echo complete > "$1""#, "sh"])
+        .arg(&output)
+        .spawn()
+        .unwrap();
+    assert!(finish_handoff(child, true).unwrap());
+    assert_eq!(fs::read_to_string(&output).unwrap(), "complete\n");
+    let failed = Command::new("sh").args(["-c", "exit 2"]).spawn().unwrap();
+    assert!(finish_handoff(failed, true).is_err());
 }
