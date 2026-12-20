@@ -1139,11 +1139,11 @@ pub(crate) fn compare_for_list(
 }
 
 /// Built-in opaque comparator matching Unity's `Camera.opaqueSortMode` (`FrontToBack` uses
-/// quantized distance buckets followed by shader/material/mesh state; `NoDistanceSort` skips
-/// distance sorting). Within the same render queue, draws whose shader declares a `GrabPass`
-/// render after non-grab draws of that queue so `_GrabTexture` captures all opaque geometry
-/// at that queue (measured on Unity 6000.0.71f1 Metal under both `FrontToBack` and
-/// `NoDistanceSort`).
+/// quantized distance buckets followed by shader/material state, exact distance, then mesh/submesh;
+/// `NoDistanceSort` skips distance sorting). Within the same render queue, draws whose shader
+/// declares a `GrabPass` render after non-grab draws of that queue so `_GrabTexture` captures
+/// all opaque geometry at that queue (measured on Unity 6000.0.71f1 Metal under both `FrontToBack`
+/// and `NoDistanceSort`).
 #[inline]
 fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: bool) -> Ordering {
     let c = a.queue.cmp(&b.queue);
@@ -1168,9 +1168,7 @@ fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: 
     let c = a
         .shader_id
         .cmp(&b.shader_id)
-        .then_with(|| (a.state_mat as u32).cmp(&(b.state_mat as u32)))
-        .then_with(|| a.mesh.cmp(&b.mesh))
-        .then_with(|| a.submesh_or_index_start.cmp(&b.submesh_or_index_start));
+        .then_with(|| (a.state_mat as u32).cmp(&(b.state_mat as u32)));
     if c != Ordering::Equal {
         return c;
     }
@@ -1180,13 +1178,17 @@ fn compare_builtin_camera_opaque(a: &NativeSortKey, b: &NativeSortKey, no_dist: 
             return c;
         }
     }
-    a.sequence.cmp(&b.sequence)
+    a.mesh
+        .cmp(&b.mesh)
+        .then_with(|| a.submesh_or_index_start.cmp(&b.submesh_or_index_start))
+        .then_with(|| a.sequence.cmp(&b.sequence))
 }
 
 /// Built-in camera comparator matching `FrameBuilder.SortForCamera`:
 /// opaque (`queue <= 2500`) before transparent (`queue > 2500`);
 /// opaque by `queue asc -> grab-pass asc -> [quantized distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
-/// shader/material/mesh state asc -> [exact distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] -> sequence asc`;
+/// shader/material state asc -> [exact distance asc unless SORT_MODE_BUILTIN_NO_DISTANCE_SORT] ->
+/// mesh/submesh asc -> sequence asc`;
 /// transparent by `compare_transparent`.
 #[inline]
 pub(crate) fn compare_builtin_camera(
@@ -3063,9 +3065,9 @@ fn sort_builtin_camera_opaque_subset_append(
             acc = (acc << b_qd) | (qd - min_qd);
             acc = (acc << b_sh) | (k.shader_id - min_sh);
             acc = (acc << b_mat) | (k.state_mat as u32 - min_mat);
+            acc = (acc << b_ed) | (ed - min_ed);
             acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u32);
             acc = (acc << b_sub) | (k.submesh_or_index_start - min_sub);
-            acc = (acc << b_ed) | (ed - min_ed);
             acc
         });
         append_key32_to_out(keys, scratch, n, in_b);
@@ -3091,9 +3093,9 @@ fn sort_builtin_camera_opaque_subset_append(
             acc = (acc << b_qd) | ((qd - min_qd) as u64);
             acc = (acc << b_sh) | ((k.shader_id - min_sh) as u64);
             acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u64);
+            acc = (acc << b_ed) | ((ed - min_ed) as u64);
             acc = acc.checked_shl(b_mesh).unwrap_or(0) | (k.mesh - min_mesh);
             acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u64);
-            acc = (acc << b_ed) | ((ed - min_ed) as u64);
             acc
         });
         append_key64_to_out(keys, scratch, n, in_b);
@@ -3119,9 +3121,9 @@ fn sort_builtin_camera_opaque_subset_append(
             acc = (acc << b_qd) | ((qd - min_qd) as u128);
             acc = (acc << b_sh) | ((k.shader_id - min_sh) as u128);
             acc = (acc << b_mat) | ((k.state_mat as u32 - min_mat) as u128);
+            acc = (acc << b_ed) | ((ed - min_ed) as u128);
             acc = (acc << b_mesh) | ((k.mesh - min_mesh) as u128);
             acc = (acc << b_sub) | ((k.submesh_or_index_start - min_sub) as u128);
-            acc = (acc << b_ed) | ((ed - min_ed) as u128);
             (acc as u64, (acc >> 64) as u64)
         });
         append_key128_to_out(keys, scratch, n, in_b);
@@ -8140,6 +8142,49 @@ mod tests {
                 );
             }
         }
+
+        // Control: same shader and material inside one quantized distance bucket must sort
+        // front-to-back by exact distance before mesh handle under FrontToBack, while
+        // NoDistanceSort ignores distance and groups by mesh handle.
+        let same_mat_diff_mesh = vec![
+            NativeSortKey {
+                queue: 2000,
+                distance: 167.96,
+                shader_id: 10,
+                state_mat: 100,
+                mesh: 1,
+                sequence: 1,
+                index: 1,
+                ..Default::default()
+            },
+            NativeSortKey {
+                queue: 2000,
+                distance: 160.27,
+                shader_id: 10,
+                state_mat: 100,
+                mesh: 99,
+                sequence: 2,
+                index: 2,
+                ..Default::default()
+            },
+        ];
+        let mut same_mat_ftb = same_mat_diff_mesh.clone();
+        sort_keys_vec_with_scratch(
+            &mut same_mat_ftb,
+            &[],
+            SORT_MODE_BUILTIN_CAMERA,
+            &mut scratch,
+        );
+        assert_eq!(
+            same_mat_ftb.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
+        let mut same_mat_no_dist = same_mat_diff_mesh;
+        sort_keys_vec_with_scratch(&mut same_mat_no_dist, &[], crit_no_dist, &mut scratch);
+        assert_eq!(
+            same_mat_no_dist.iter().map(|k| k.index).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
 
         // Control: bit 32 (key_mirrored) in state_mat must not change opaque sort order.
         let mut mirrored = vec![

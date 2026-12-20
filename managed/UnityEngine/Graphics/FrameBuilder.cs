@@ -9009,17 +9009,17 @@ namespace Unbound.Runtime
                         int bMat = b.Material != null ? b.Material.GetInstanceID() : 0;
                         c = aMat.CompareTo(bMat);
                         if (c != 0) return c;
+                        if (!noDist)
+                        {
+                            c = a.Distance.CompareTo(b.Distance);
+                            if (c != 0) return c;
+                        }
                         c = a.Mesh.CompareTo(b.Mesh);
                         if (c != 0) return c;
                         uint aSub = a.StaticBatchIndexCount > 0 ? a.StaticBatchIndexStart : (uint)a.Submesh;
                         uint bSub = b.StaticBatchIndexCount > 0 ? b.StaticBatchIndexStart : (uint)b.Submesh;
                         c = aSub.CompareTo(bSub);
                         if (c != 0) return c;
-                        if (!noDist)
-                        {
-                            c = a.Distance.CompareTo(b.Distance);
-                            if (c != 0) return c;
-                        }
                         return a.Sequence.CompareTo(b.Sequence);
                     }
                     return CompareTransparent(a, b);

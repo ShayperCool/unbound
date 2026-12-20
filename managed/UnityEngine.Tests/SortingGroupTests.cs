@@ -163,6 +163,27 @@ namespace UnityEngine.Tests
                 Assert.Equal('E', (char)diffBucketNoDist[0].Color.r);
                 Assert.Equal('L', (char)diffBucketNoDist[1].Color.r);
 
+                // Control: same shader and material within one quantized distance bucket still
+                // sorts front-to-back before mesh handle under FrontToBack, while NoDistanceSort
+                // skips distance and groups by mesh handle.
+                var sameMatFtb = new List<FrameBuilder.DrawItem>
+                {
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 167.96f, Material = earlyMat, Mesh = 1, Sequence = 1, Color = new Color('F', 0, 0, 0) },
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 160.27f, Material = earlyMat, Mesh = 99, Sequence = 2, Color = new Color('N', 0, 0, 0) },
+                };
+                FrameBuilder.SortForCamera(sameMatFtb, UnityEngine.Rendering.OpaqueSortMode.FrontToBack);
+                Assert.Equal('N', (char)sameMatFtb[0].Color.r);
+                Assert.Equal('F', (char)sameMatFtb[1].Color.r);
+
+                var sameMatNoDist = new List<FrameBuilder.DrawItem>
+                {
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 167.96f, Material = earlyMat, Mesh = 1, Sequence = 1, Color = new Color('F', 0, 0, 0) },
+                    new FrameBuilder.DrawItem { Queue = 2000, Distance = 160.27f, Material = earlyMat, Mesh = 99, Sequence = 2, Color = new Color('N', 0, 0, 0) },
+                };
+                FrameBuilder.SortForCamera(sameMatNoDist, UnityEngine.Rendering.OpaqueSortMode.NoDistanceSort);
+                Assert.Equal('F', (char)sameMatNoDist[0].Color.r);
+                Assert.Equal('N', (char)sameMatNoDist[1].Color.r);
+
                 Assert.Equal(RenderWorldNative.SortModeBuiltinCamera, FrameBuilder.BuiltinCameraSortCriteria(UnityEngine.Rendering.OpaqueSortMode.Default));
                 Assert.Equal(RenderWorldNative.SortModeBuiltinCamera, FrameBuilder.BuiltinCameraSortCriteria(UnityEngine.Rendering.OpaqueSortMode.FrontToBack));
                 Assert.Equal(
