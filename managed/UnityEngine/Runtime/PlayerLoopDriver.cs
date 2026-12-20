@@ -73,6 +73,13 @@ namespace Unbound.Runtime
         /// <summary>Bit 2: When <see cref="EditorFlagVSyncOverride"/> is set, 1 enables display-refresh
         /// pacing and 0 runs uncapped (Game View VSync OFF).</summary>
         internal const uint EditorFlagVSyncEnabled = 1u << 2;
+        /// <summary>Bit 3: Skips per-frame camera/SRP/overlay GPU rendering on this tick while
+        /// preserving full simulation semantics (FixedUpdate, Update, LateUpdate, Animator, Canvas
+        /// layout, Camera matrices, WaitForEndOfFrame).</summary>
+        internal const uint EditorFlagSkipRender = 1u << 3;
+        /// <summary>Bit 4: Executes one full Play simulation tick even while
+        /// <see cref="UnityEditor.EditorApplication.isPaused"/> is true (tight batch stepping).</summary>
+        internal const uint EditorFlagForceStep = 1u << 4;
         internal uint EditorFlags;
     }
 
@@ -129,7 +136,16 @@ namespace Unbound.Runtime
         static bool s_DeferFirstEndOfFrame;
         static bool s_EndOfFrameAfterLoop;
         static bool s_AdvanceAfterLoop;
+        static bool s_SkipRenderThisFrame;
+        static bool s_LastFrameSkippedRender;
         static readonly List<Action> s_FrameCleanup = new List<Action>();
+
+        /// <summary>True while the active frame is executing in fast-sim / no-render mode
+        /// (<see cref="FrameInput.EditorFlagSkipRender"/>).</summary>
+        internal static bool SkipRenderThisFrame => s_SkipRenderThisFrame;
+
+        /// <summary>True when the most recently completed frame skipped per-frame GPU rendering.</summary>
+        internal static bool LastFrameSkippedRender => s_LastFrameSkippedRender;
         static Action s_FrameRendering;
         static unsafe FrameInput* s_Input;
         static readonly Dictionary<Type, List<Action>> s_Engine = new Dictionary<Type, List<Action>>();
@@ -254,6 +270,8 @@ namespace Unbound.Runtime
             s_PlanSubSystems = null;
             s_ReportedVSyncCount = int.MinValue;
             s_ReportedTargetFrameRate = int.MinValue;
+            s_SkipRenderThisFrame = false;
+            s_LastFrameSkippedRender = false;
             MainThreadContext.Instance.RemoveDomainItems(oldContext);
         }
 
@@ -391,7 +409,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static void AfterLoop()
+        static void AfterLoop(bool skipRender)
         {
             bool endOfFrame = s_EndOfFrameAfterLoop;
             bool advance = s_AdvanceAfterLoop;
@@ -400,14 +418,21 @@ namespace Unbound.Runtime
             // Explicit Camera.Render calls remain synchronous at their caller's current point.
             if (Compat.RenderingAfterPublicLoop)
             {
-                bool timed = Profiling.ProfilerCore.DetailedTimingActive;
-                long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                FrameTimings.BeginRendering();
-                try { s_FrameRendering?.Invoke(); }
-                catch (Exception e) { Debug.LogException(e); }
-                FrameTimings.EndRendering();
-                if (timed)
-                    Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+                if (skipRender)
+                {
+                    FrameBuilder.SkipRenderFrame();
+                }
+                else
+                {
+                    bool timed = Profiling.ProfilerCore.DetailedTimingActive;
+                    long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                    FrameTimings.BeginRendering();
+                    try { s_FrameRendering?.Invoke(); }
+                    catch (Exception e) { Debug.LogException(e); }
+                    FrameTimings.EndRendering();
+                    if (timed)
+                        Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, System.Diagnostics.Stopwatch.GetTimestamp() - t0);
+                }
             }
             // In the measured Editor, these coroutine resumes follow every public loop leaf.
             // They still see the previous rendered-frame count (destroyphases, coreapis).
@@ -554,7 +579,7 @@ namespace Unbound.Runtime
                     Jobs.JobSystem.Flush();
                 }
             }
-            AfterLoop();
+            AfterLoop(skipRender: false);
             if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
                 EditModeView.RenderSceneViewOnly();
             if (!s_EnteredPlayMode)
@@ -884,11 +909,14 @@ namespace Unbound.Runtime
             }
             if ((input->Focused != 0) != Application.isFocused) FocusChanged(input->Focused != 0);
             if (PauseShortcut(input)) EditorHooks.Current.IsPaused = !EditorHooks.Current.IsPaused;
-            if (EditorHooks.Current.IsPaused && !EditorHooks.Current.TakeStep())
+            bool forceStep = (input->EditorFlags & FrameInput.EditorFlagForceStep) != 0;
+            if (EditorHooks.Current.IsPaused && !EditorHooks.Current.TakeStep() && !forceStep)
             {
                 PausedFrame(input);
                 return;
             }
+            bool skipRender = (input->EditorFlags & FrameInput.EditorFlagSkipRender) != 0;
+            s_SkipRenderThisFrame = skipRender;
             if (EditorSession.InteractiveEditMode)
             {
                 if (IsSceneViewInputOwned(input))
@@ -917,9 +945,11 @@ namespace Unbound.Runtime
                     Jobs.JobSystem.Flush();
                 }
             }
-            AfterLoop();
-            if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
+            AfterLoop(skipRender);
+            if (!skipRender && EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
                 EditModeView.RenderSceneViewOnly();
+            s_LastFrameSkippedRender = skipRender;
+            s_SkipRenderThisFrame = false;
             if (!s_EnteredPlayMode)
             {
                 AnimationSystem.EndPlayModeEntry();
@@ -964,12 +994,14 @@ namespace Unbound.Runtime
             if (Application.isEditor) NativeInput.EditorUpdate();
             MainThreadContext.Instance.RunPending();
             EditorHooks.Current.RunEditorCallbacksNow();
-            if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
+            bool skipRender = (input->EditorFlags & FrameInput.EditorFlagSkipRender) != 0;
+            if (!skipRender && EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
             {
                 var prevScreen = Screen.PushTemporarySize(input->ScreenWidth, input->ScreenHeight);
                 try { EditModeView.RenderSceneViewOnly(); }
                 finally { Screen.PopTemporarySize(prevScreen); }
             }
+            s_SkipRenderThisFrame = false;
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();
@@ -1007,6 +1039,8 @@ namespace Unbound.Runtime
         /// <summary>An Edit mode frame: the Editor's own updates and editor callbacks; no scene plays.</summary>
         static unsafe void EditModeFrame(FrameInput* input)
         {
+            bool skipRender = (input->EditorFlags & FrameInput.EditorFlagSkipRender) != 0;
+            s_SkipRenderThisFrame = skipRender;
             EditorSession.BeginEditModeFrame();
             Time.HostFrameOutsidePlay(input->FixedStep);
             UpdateInput();
@@ -1026,13 +1060,20 @@ namespace Unbound.Runtime
                     t0 = t1;
                 }
                 if (EditorSession.InteractiveEditMode)
-                    EditModeView.RenderFrame();
+                {
+                    if (skipRender)
+                        Screen.BeginRendering();
+                    else
+                        EditModeView.RenderFrame();
+                }
                 if (timed)
                 {
                     long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
                     Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, t2 - t0);
                 }
             }
+            s_LastFrameSkippedRender = skipRender;
+            s_SkipRenderThisFrame = false;
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();

@@ -765,8 +765,17 @@ namespace UnityEngine
         /// <summary>PostLateUpdate.UpdateCustomRenderTextures: newly seen textures load (and run
         /// their OnLoad initialization and update), then each texture, after those its materials
         /// read, initializes and updates as its modes and requests say.</summary>
-        internal static void UpdateAll()
+        internal static void FlushPendingForOnDemand()
         {
+            if (s_Textures.Count == 0) return;
+            UpdateAllCore(ignoreSkipRender: true);
+        }
+
+        internal static void UpdateAll() => UpdateAllCore(ignoreSkipRender: false);
+
+        static void UpdateAllCore(bool ignoreSkipRender)
+        {
+            if (!ignoreSkipRender && PlayerLoopDriver.SkipRenderThisFrame) return;
             if (Compat.CustomRenderTextureLifecycleMeasured)
             {
                 if (PlayerLoopDriver.IsPlayModeEntryFrame || !OnDemandRendering.RendersThisFrame) return;

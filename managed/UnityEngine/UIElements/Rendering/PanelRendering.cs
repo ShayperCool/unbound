@@ -98,7 +98,8 @@ namespace Unbound.UIElements
             PlayerLoopDriver.Register(typeof(UnityEngine.PlayerLoop.PostLateUpdate.PlayerEmitCanvasGeometry), () =>
             {
                 UIElementsRuntimeUtility.RepaintPanels(false);
-                UIElementsRuntimeUtility.RenderOffscreenPanels();
+                if (!PlayerLoopDriver.SkipRenderThisFrame)
+                    UIElementsRuntimeUtility.RenderOffscreenPanels();
             });
         }
 
@@ -695,6 +696,8 @@ namespace Unbound.UIElements
             public void Begin() => m_Next = 0;
 
             public void SyncScreenLayout() => SyncScreenPanelsLayout();
+
+            public void RenderOffscreenPanels() => UIElementsRuntimeUtility.RenderOffscreenPanels();
 
             public void RenderBefore(float maxPriority, bool intoCurrentTarget)
             {

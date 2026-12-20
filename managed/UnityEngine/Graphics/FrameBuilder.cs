@@ -600,7 +600,21 @@ namespace Unbound.Runtime
 
         static void RenderLegacyFrame()
         {
-            if (!Compat.RenderingAfterPublicLoop) Render();
+            if (Compat.RenderingAfterPublicLoop) return;
+            if (PlayerLoopDriver.SkipRenderThisFrame) SkipRenderFrame();
+            else Render();
+        }
+
+        /// <summary>Zero-render fast-sim frame book-keeping: applies pending screen resolution
+        /// updates and clears per-frame transient queues/temporaries without opening a GPU frame
+        /// stream, compiling shaders, or submitting camera/SRP/overlay draws.</summary>
+        internal static void SkipRenderFrame()
+        {
+            Screen.BeginRendering();
+            Immediate.Queued.Clear();
+            Culling.EndFrame();
+            RenderTexture.CollectTemporaries();
+            GpuHandleLease.DrainPendingReleases();
         }
 
         internal static long NextSequence() => s_Sequence++;
@@ -1471,6 +1485,36 @@ namespace Unbound.Runtime
                     GfxStream.GlobalVector("_SinTime", Vector4.zero);
                     GfxStream.GlobalVector("_CosTime", Vector4.one);
                 }
+                if (drawOverlayCanvases && PlayerLoopDriver.LastFrameSkippedRender)
+                {
+                    // Flush offscreen render passes (custom render textures, realtime reflection
+                    // probes, offscreen UI Toolkit panels, and offscreen RT cameras) that were
+                    // deferred during fast-sim ticks so the on-demand capture matches RenderMode.Always.
+                    CustomRenderTextureManager.FlushPendingForOnDemand();
+                    ReflectionProbe.UpdateRealtime();
+                    OverlayPanels?.RenderOffscreenPanels();
+                    var allActive = Camera.CollectActive();
+                    List<Camera> offscreenCams = null;
+                    for (int i = 0; i < allActive.Count; i++)
+                    {
+                        var c = allActive[i];
+                        if (c != null && c.RendersOffscreen)
+                        {
+                            offscreenCams ??= new List<Camera>();
+                            offscreenCams.Add(c);
+                        }
+                    }
+                    if (offscreenCams != null && offscreenCams.Count > 0)
+                    {
+                        offscreenCams.Sort((a, b) => a.depth.CompareTo(b.depth));
+                        bool srpOff = RenderPipelineCameras(offscreenCams);
+                        if (!srpOff)
+                        {
+                            for (int i = 0; i < offscreenCams.Count; i++)
+                                RenderCamera(offscreenCams[i], automatic: true);
+                        }
+                    }
+                }
 
                 var savedTargets = new RenderTexture[cameras.Count];
                 for (int i = 0; i < cameras.Count; i++)
@@ -1887,6 +1931,9 @@ namespace Unbound.Runtime
             /// panels so their scale and root rect match the current <see cref="Screen.width"/>
             /// and <see cref="Screen.height"/>.</summary>
             void SyncScreenLayout();
+            /// <summary>Renders runtime panels targeting offscreen RenderTextures (used during
+            /// lazy on-demand capture after zero-render simulation ticks).</summary>
+            void RenderOffscreenPanels();
         }
 
         internal static IOverlayPanels OverlayPanels;

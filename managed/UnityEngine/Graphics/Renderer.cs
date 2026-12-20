@@ -1051,6 +1051,7 @@ namespace UnityEngine
         /// OnBecameInvisible early in the frame after the first one that did not draw them).</summary>
         internal static void NotifyInvisible()
         {
+            if (PlayerLoopDriver.LastFrameSkippedRender) return;
             int last = Time.frameCount - 1;
             if (RenderRegistry.Renderers.EnsureNativeSynced())
             {
