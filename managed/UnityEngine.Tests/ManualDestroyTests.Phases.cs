@@ -335,6 +335,50 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void StandaloneBootDoesNotDeferFirstFrameEndOfFrameWaiters()
+        {
+            using var scope = new Scope(measured: true);
+            const string scene = "Assets/Scenes/Main.unity";
+            Assert.False(PlayerLoopDriver.ShouldDeferFirstEndOfFrame(isStandalonePlayer: true, scene));
+            // Control: Editor Direct Play with a startup scene continues to defer frame zero.
+            Assert.True(PlayerLoopDriver.ShouldDeferFirstEndOfFrame(isStandalonePlayer: false, scene));
+            Assert.False(PlayerLoopDriver.ShouldDeferFirstEndOfFrame(isStandalonePlayer: false, ""));
+
+            int counter = Time.s_RenderedFrameCount;
+            int originalCounter = counter;
+            int interval = UnityEngine.Rendering.OnDemandRendering.s_FrameInterval;
+            var entered = typeof(PlayerLoopDriver).GetField("s_EnteredPlayMode", PrivateStatic);
+            var defer = typeof(PlayerLoopDriver).GetField("s_DeferFirstEndOfFrame", PrivateStatic);
+            var previousEntered = entered.GetValue(null);
+            var previousDefer = defer.GetValue(null);
+            bool resumed = false;
+            System.Collections.IEnumerator Routine()
+            {
+                yield return new WaitForEndOfFrame();
+                resumed = true;
+            }
+            try
+            {
+                UnityEngine.Rendering.OnDemandRendering.s_FrameInterval = 1;
+                entered.SetValue(null, false);
+                defer.SetValue(null, PlayerLoopDriver.ShouldDeferFirstEndOfFrame(isStandalonePlayer: true, scene));
+                scope.Subject("standalone-owner").StartCoroutine(Routine());
+                RunNode(typeof(PL.PostLateUpdate.TriggerEndOfFrameCallbacks));
+                RunNode(typeof(PL.PostLateUpdate.GUIClearEvents));
+                typeof(PlayerLoopDriver).GetMethod("AfterLoop", PrivateStatic).Invoke(null, null);
+                Assert.True(resumed, "Standalone player must resume WaitForEndOfFrame on frame zero");
+                Assert.Equal(counter + 1, Time.s_RenderedFrameCount);
+            }
+            finally
+            {
+                entered.SetValue(null, previousEntered);
+                defer.SetValue(null, previousDefer);
+                Time.s_RenderedFrameCount = originalCounter;
+                UnityEngine.Rendering.OnDemandRendering.s_FrameInterval = interval;
+            }
+        }
+
+        [Fact]
         public void PendingQueueDoesNotAllocateWhenItsCapacityIsWarm()
         {
             using var scope = new Scope(measured: true);

@@ -697,11 +697,16 @@ namespace Unbound.Runtime
             return string.IsNullOrEmpty(firstScene) ? null : SceneManagerInternal.PreparePlayModeScene(firstScene);
         }
 
+        /// <summary>Editor Direct Play opens its startup scene and enters Play mode in the same
+        /// update, deferring the first EndOfFrame resume (tests/projects/eofstartup). Standalone
+        /// players have no Editor play-mode transition and resume WaitForEndOfFrame on frame zero.</summary>
+        internal static bool ShouldDeferFirstEndOfFrame(bool isStandalonePlayer, string firstScene) =>
+            !isStandalonePlayer && !string.IsNullOrEmpty(firstScene);
+
         static void Boot(string firstScene, bool unused)
         {
             var swBoot = ProjectInfo.IsAndroidPlayer ? System.Diagnostics.Stopwatch.StartNew() : null;
-            // Direct Play opens its startup scene and starts it in the same setup.
-            s_DeferFirstEndOfFrame = !string.IsNullOrEmpty(firstScene);
+            s_DeferFirstEndOfFrame = ShouldDeferFirstEndOfFrame(ProjectInfo.IsStandalonePlayer, firstScene);
             AnimationSystem.BeginPlayMode();
             CustomRenderTextureManager.BeginPlayMode();
             var initialScene = PrepareStartupScene(firstScene);
