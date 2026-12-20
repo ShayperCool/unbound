@@ -12,7 +12,7 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 5;
+const IOS_UTEX_CACHE_VERSION: u32 = 6;
 const IOS_UMESH_CACHE_VERSION: u32 = 3;
 
 static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -120,6 +120,12 @@ pub struct PackedIosMaterialMeta {
     pub alpha_blend: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedIosSecondaryTexture {
+    pub name: String,
+    pub guid: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PackedIosSpriteMeta {
     pub name: String,
@@ -135,6 +141,8 @@ pub struct PackedIosSpriteMeta {
     pub mesh_type: i32,
     #[serde(default)]
     pub polygon: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_textures: Vec<PackedIosSecondaryTexture>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1955,6 +1963,7 @@ fn pack_single_texture(
                     border: scale_border(imported.settings.sprite.border),
                     mesh_type: imported.settings.sprite.mesh_type as i32,
                     polygon: is_polygon,
+                    secondary_textures: Vec::new(),
                 },
             ));
         } else {
@@ -1991,6 +2000,14 @@ fn pack_single_texture(
                         border: scale_border(sp.border),
                         mesh_type: sp.mesh_type as i32,
                         polygon: is_polygon,
+                        secondary_textures: sp
+                            .secondary_textures
+                            .iter()
+                            .map(|t| PackedIosSecondaryTexture {
+                                name: t.name.clone(),
+                                guid: t.guid.clone(),
+                            })
+                            .collect(),
                     },
                 ));
             }
@@ -2796,6 +2813,7 @@ mod tests {
             border: [12.0, 10.0, 12.0, 10.0],
             mesh_type: 1,
             polygon: false,
+            secondary_textures: Vec::new(),
         };
         let sp_json = serde_json::to_string(&sp).unwrap();
         let sp_dec: PackedIosSpriteMeta = serde_json::from_str(&sp_json).unwrap();

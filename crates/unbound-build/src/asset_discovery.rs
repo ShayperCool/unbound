@@ -259,8 +259,7 @@ pub fn discover_mobile_assets_with_scenes(
             continue;
         }
         let unity_path = asset.path.replace('\\', "/");
-        if has_editor_segment(&unity_path)
-            || has_test_segment(&unity_path, opts.exclude_samples)
+        if has_test_segment(&unity_path, opts.exclude_samples)
             || has_native_bundle_segment(&unity_path)
         {
             continue;
@@ -272,6 +271,31 @@ pub fn discover_mobile_assets_with_scenes(
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
+
+        if has_editor_segment(&unity_path) {
+            // Editor-only shaders/compute/raytracing assets (e.g. baking shaders referenced by
+            // render-pipeline global settings) and scripts stay out of player builds, and
+            // unreferenced `Editor/` / `Editor/Resources/` files are never auto-seeded. Non-shader
+            // data assets under `Editor/` (such as built-in 2D default sprites under
+            // `Packages/com.unity.2d.sprite/Editor/ObjectMenuCreation/DefaultAssets/`) are still
+            // indexed by GUID so explicit scene/prefab references include them in the build.
+            if matches!(
+                ext.as_str(),
+                "shader" | "shadergraph" | "shadersubgraph" | "compute" | "urtshader" | "raytrace"
+            ) || is_excluded_runtime_asset(&asset.file)
+                || (opts.exclude_builtin_packages
+                    && builtin_pkg_prefixes
+                        .iter()
+                        .any(|prefix| unity_path.starts_with(prefix)))
+            {
+                continue;
+            }
+            out.guid_to_path.insert(asset.guid, asset.file.clone());
+            out.path_to_guid.insert(asset.file.clone(), asset.guid);
+            out.path_to_unity
+                .insert(asset.file.clone(), unity_path.clone());
+            continue;
+        }
 
         if ext == "shader" || ext == "shadergraph" {
             shader_set.insert(asset.file.clone());
@@ -1010,6 +1034,128 @@ mod tests {
         assert_eq!(
             discovered.path_to_alias_guids.get(&mat_file),
             Some(&vec![unity_guid_parsed])
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discover_includes_referenced_editor_data_assets_but_excludes_unreferenced_and_editor_shaders()
+     {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_editor_ref_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        fs::create_dir_all(assets.join("Scenes")).unwrap();
+        fs::create_dir_all(assets.join("Editor/DefaultAssets")).unwrap();
+        fs::create_dir_all(assets.join("Editor/Baking")).unwrap();
+        fs::create_dir_all(assets.join("Editor/Resources")).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+
+        let guid_scene = "a0000000000000000000000000000001";
+        let guid_editor_sprite = "a0000000000000000000000000000002";
+        let guid_editor_shader = "a0000000000000000000000000000003";
+        let guid_editor_unreferenced = "a0000000000000000000000000000004";
+
+        let write_asset = |path: &Path, body: &str, guid: &str| {
+            fs::write(path, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", path.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        let scene_path = assets.join("Scenes/Main.unity");
+        let editor_sprite_path = assets.join("Editor/DefaultAssets/Square.png");
+        let editor_shader_path = assets.join("Editor/Baking/Voxelize.shader");
+        let editor_unreferenced_path = assets.join("Editor/Resources/UnreferencedIcon.png");
+
+        write_asset(
+            &scene_path,
+            &format!(
+                "%YAML 1.1\n--- !u!212 &1\nSpriteRenderer:\n  m_Sprite: {{fileID: 1, guid: {guid_editor_sprite}, type: 3}}\n  m_Shader: {{fileID: 4800000, guid: {guid_editor_shader}, type: 3}}\n"
+            ),
+            guid_scene,
+        );
+        write_asset(&editor_sprite_path, "png-bytes", guid_editor_sprite);
+        write_asset(
+            &editor_shader_path,
+            "Shader \"Hidden/Editor/Voxelize\" {}",
+            guid_editor_shader,
+        );
+        write_asset(
+            &editor_unreferenced_path,
+            "icon-bytes",
+            guid_editor_unreferenced,
+        );
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {guid_scene}\n"
+            ),
+        )
+        .unwrap();
+
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let project = Project {
+            root: dir.clone(),
+            assets,
+            packages_root: dir.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: dir.join("UnityEditor/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages: Vec::new(),
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: false,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+        );
+        assert!(
+            discovered.all_reachable_files.contains(&editor_sprite_path),
+            "scene-referenced non-shader asset under Editor/ (e.g. default 2D Square sprite) must be reachable"
+        );
+        assert!(
+            !discovered.all_reachable_files.contains(&editor_shader_path),
+            "Editor/ shader assets must not be pulled into player builds"
+        );
+        assert!(
+            !discovered.shader_files.contains(&editor_shader_path),
+            "Editor/ shaders must not be auto-seeded for precompilation"
+        );
+        assert!(
+            !discovered
+                .all_reachable_files
+                .contains(&editor_unreferenced_path),
+            "unreferenced Editor/Resources/ assets must never be auto-seeded"
         );
 
         let _ = fs::remove_dir_all(&dir);

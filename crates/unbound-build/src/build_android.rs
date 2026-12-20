@@ -596,6 +596,12 @@ struct PackedAssetEntry {
 }
 
 #[derive(Debug, Clone, Serialize)]
+struct PackedSecondaryTexture {
+    name: String,
+    guid: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 struct PackedTextureMeta {
     srgb: bool,
     filter_mode: i32,
@@ -613,6 +619,8 @@ struct PackedTextureMeta {
     ignore_mipmap_limit: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sprites: Vec<PackedSpriteMeta>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    secondary_textures: Vec<PackedSecondaryTexture>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4490,6 +4498,7 @@ fn parse_packed_texture_meta(
     let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
     let settings = unbound_assets::texture::TextureSettings::read(&meta, "Android");
     let mut sprites = Vec::new();
+    let mut secondary_textures = Vec::new();
     if let Some(imp) = meta.get("TextureImporter") {
         let is_sprite = settings.texture_type == unbound_assets::texture::TextureType::Sprite;
         if is_sprite {
@@ -4504,6 +4513,16 @@ fn parse_packed_texture_meta(
             let defs =
                 unbound_assets::sprite::read_sprites(imp, &settings.sprite, tex_name, dims, dims);
             let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
+            if let Some(first) = defs.first() {
+                secondary_textures = first
+                    .secondary_textures
+                    .iter()
+                    .map(|t| PackedSecondaryTexture {
+                        name: t.name.clone(),
+                        guid: t.guid.clone(),
+                    })
+                    .collect();
+            }
             sprites.reserve(defs.len());
             for d in defs {
                 sprites.push(PackedSpriteMeta {
@@ -4560,6 +4579,7 @@ fn parse_packed_texture_meta(
         usage_mode,
         ignore_mipmap_limit: settings.ignore_mipmap_limit,
         sprites,
+        secondary_textures,
     })
 }
 
@@ -5854,6 +5874,7 @@ mod tests {
                     usage_mode: 0,
                     ignore_mipmap_limit: false,
                     sprites: Vec::new(),
+                    secondary_textures: Vec::new(),
                 }),
             },
             PackedAssetEntry {
@@ -5877,6 +5898,7 @@ mod tests {
                     usage_mode: 0,
                     ignore_mipmap_limit: false,
                     sprites: Vec::new(),
+                    secondary_textures: Vec::new(),
                 }),
             },
         ];

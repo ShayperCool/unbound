@@ -457,6 +457,26 @@ namespace Unbound.Runtime
                     null,
                     null,
                     null);
+                if (s.TryGetProperty("spriteId", out var sid))
+                {
+                    var sidStr = sid.GetString();
+                    if (!string.IsNullOrEmpty(sidStr)) sprite.m_SpriteID = new AssetGuid(sidStr);
+                }
+                if (s.TryGetProperty("polygon", out var poly) && poly.ValueKind == JsonValueKind.True)
+                    sprite.m_IsPolygon = true;
+                if (s.TryGetProperty("secondaryTextures", out var sec) && sec.ValueKind == JsonValueKind.Array && sec.GetArrayLength() > 0)
+                {
+                    var list = new List<(string, string)>(sec.GetArrayLength());
+                    foreach (var item in sec.EnumerateArray())
+                    {
+                        var secName = item.TryGetProperty("name", out var sn) ? sn.GetString() : null;
+                        var secGuid = item.TryGetProperty("guid", out var sg) ? sg.GetString() : null;
+                        if (!string.IsNullOrEmpty(secName) && !string.IsNullOrEmpty(secGuid))
+                            list.Add((secName, secGuid));
+                    }
+                    if (list.Count > 0)
+                        sprite.SetImportedSecondaryTextures(list.ToArray());
+                }
                 result.Add((fileId, sprite));
             }
             return result;

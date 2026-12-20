@@ -1568,7 +1568,7 @@ pub unsafe extern "C" fn unbound_android_call(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let (tex_name, dims, sprites) = extracted_assets()
+            let (tex_name, dims, sprites, secondary) = extracted_assets()
                 .lock()
                 .ok()
                 .and_then(|t| {
@@ -1588,9 +1588,18 @@ pub unsafe extern "C" fn unbound_android_call(
                         .as_ref()
                         .map(|m| m.sprites.clone())
                         .unwrap_or_default();
-                    Some((name, dims, list))
+                    let secondary = a
+                        .texture
+                        .as_ref()
+                        .map(|m| m.secondary_textures.clone())
+                        .unwrap_or_default();
+                    Some((name, dims, list, secondary))
                 })
                 .unwrap_or_default();
+            let secondary_json: Vec<serde_json::Value> = secondary
+                .iter()
+                .map(|t| serde_json::json!({ "name": t.name, "guid": t.guid }))
+                .collect();
             let json_sprites: Vec<serde_json::Value> = sprites
                 .iter()
                 .map(|s| {
@@ -1603,7 +1612,7 @@ pub unsafe extern "C" fn unbound_android_call(
                     {
                         rect = [0.0, 0.0, dw, dh];
                     }
-                    serde_json::json!({
+                    let mut entry = serde_json::json!({
                         "fileId": s.file_id,
                         "name": s.name,
                         "spriteId": s.sprite_id,
@@ -1613,7 +1622,16 @@ pub unsafe extern "C" fn unbound_android_call(
                         "pixelsPerUnit": s.pixels_per_unit,
                         "meshType": s.mesh_type,
                         "polygon": s.polygon,
-                    })
+                    });
+                    if !secondary_json.is_empty()
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(
+                            "secondaryTextures".to_string(),
+                            serde_json::Value::Array(secondary_json.clone()),
+                        );
+                    }
+                    entry
                 })
                 .collect();
             let reply = serde_json::json!({

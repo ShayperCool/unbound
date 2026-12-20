@@ -52,8 +52,9 @@ use unbound_project::{
 };
 use unbound_runtime::standalone_pack::{
     DesktopAssemblyEntry, DesktopAudioSettings, DesktopBootConfig, DesktopPackIndex,
-    DesktopPackedAsset, DesktopPackedAudioMeta, DesktopPackedScene, DesktopPackedSpriteMeta,
-    DesktopPackedTextureMeta, DesktopPluginScriptEntry, DesktopScriptEntry,
+    DesktopPackedAsset, DesktopPackedAudioMeta, DesktopPackedScene, DesktopPackedSecondaryTexture,
+    DesktopPackedSpriteMeta, DesktopPackedTextureMeta, DesktopPluginScriptEntry,
+    DesktopScriptEntry,
 };
 use unbound_yaml::Guid;
 use walkdir::WalkDir;
@@ -1552,7 +1553,14 @@ pub(crate) fn stage_desktop_asset_entry(
     } else {
         return Ok(false);
     };
-    if has_editor_segment(&unity_path)
+    if (has_editor_segment(&unity_path)
+        && (is_desktop_shader_source(asset_path)
+            || asset_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| {
+                    e.eq_ignore_ascii_case("urtshader") || e.eq_ignore_ascii_case("raytrace")
+                })))
         || has_test_segment(&unity_path, false)
         || has_native_bundle_segment(&unity_path)
         || unity_path.starts_with("Assets/StreamingAssets/")
@@ -1970,6 +1978,7 @@ fn parse_desktop_texture_meta(
     let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
     let settings = unbound_assets::texture::TextureSettings::read(&meta, "Standalone");
     let mut sprites = Vec::new();
+    let mut secondary_textures = Vec::new();
     if let Some(imp) = meta.get("TextureImporter")
         && settings.texture_type == unbound_assets::texture::TextureType::Sprite
     {
@@ -1991,6 +2000,16 @@ fn parse_desktop_texture_meta(
             imported_dims,
         );
         let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
+        if let Some(first) = defs.first() {
+            secondary_textures = first
+                .secondary_textures
+                .iter()
+                .map(|t| DesktopPackedSecondaryTexture {
+                    name: t.name.clone(),
+                    guid: t.guid.clone(),
+                })
+                .collect();
+        }
         sprites.reserve(defs.len());
         for d in defs {
             sprites.push(DesktopPackedSpriteMeta {
@@ -2051,6 +2070,7 @@ fn parse_desktop_texture_meta(
         usage_mode,
         ignore_mipmap_limit: settings.ignore_mipmap_limit,
         sprites,
+        secondary_textures,
     })
 }
 
@@ -6163,5 +6183,61 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         assert!(!base.join("runtimes/win").exists());
         assert!(base.join("runtimes/linux-x64/native/libfoo.so").is_file());
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_desktop_texture_meta_preserves_sprite_secondary_textures() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_desktop_sprite_secondary_meta_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let lit_png = dir.join("Lit.png");
+        let plain_png = dir.join("Plain.png");
+        // Valid 1x1 PNG bytes so guid_only_image_size reads dimensions cleanly.
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 255, 255, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+        }
+        fs::write(&lit_png, &png_bytes).unwrap();
+        fs::write(&plain_png, &png_bytes).unwrap();
+
+        let norm_guid = "bd51d1c95d93f4c4ea80ec06b313d738";
+        let mask_guid = "b43702050f984184a89e05e555594533";
+        fs::write(
+            format!("{}.meta", lit_png.display()),
+            format!(
+                "fileFormatVersion: 2\nguid: 766d1de694d1c5d4689a03f8ff725194\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 128\n  spriteSheet:\n    sprites: []\n    secondaryTextures:\n    - texture: {{fileID: 2800000, guid: {norm_guid}, type: 3}}\n      name: _NormalMap\n    - texture: {{fileID: 2800000, guid: {mask_guid}, type: 3}}\n      name: _MaskTex\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            format!("{}.meta", plain_png.display()),
+            "fileFormatVersion: 2\nguid: 1234567890abcdef1234567890abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  spriteSheet:\n    sprites: []\n    secondaryTextures: []\n",
+        )
+        .unwrap();
+
+        let lighting = unbound_compat::LightingEncodings::default();
+        let lit_meta = parse_desktop_texture_meta(&lit_png, lighting).unwrap();
+        assert_eq!(lit_meta.sprites.len(), 1);
+        assert_eq!(lit_meta.secondary_textures.len(), 2);
+        assert_eq!(lit_meta.secondary_textures[0].name, "_NormalMap");
+        assert_eq!(lit_meta.secondary_textures[0].guid, norm_guid);
+        assert_eq!(lit_meta.secondary_textures[1].name, "_MaskTex");
+        assert_eq!(lit_meta.secondary_textures[1].guid, mask_guid);
+
+        let plain_meta = parse_desktop_texture_meta(&plain_png, lighting).unwrap();
+        assert_eq!(plain_meta.sprites.len(), 1);
+        assert!(plain_meta.secondary_textures.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

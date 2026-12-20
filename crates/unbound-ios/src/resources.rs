@@ -53,6 +53,12 @@ pub struct PackedTextureMeta {
 }
 
 #[derive(Debug, Clone)]
+struct PackedSecondaryTexture {
+    name: String,
+    guid: String,
+}
+
+#[derive(Debug, Clone)]
 struct PackedSpriteMeta {
     file_id: i64,
     name: String,
@@ -63,6 +69,7 @@ struct PackedSpriteMeta {
     border: [f32; 4],
     mesh_type: i32,
     polygon: bool,
+    secondary_textures: Vec<PackedSecondaryTexture>,
 }
 
 #[derive(Default)]
@@ -392,6 +399,24 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                     .unwrap_or(100.0) as f32;
                 let mesh_type = v.get("mesh_type").and_then(Value::as_i64).unwrap_or(0) as i32;
                 let polygon = v.get("polygon").and_then(Value::as_bool).unwrap_or(false);
+                let secondary_textures = v
+                    .get("secondary_textures")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| {
+                                let name = item.get("name").and_then(Value::as_str)?;
+                                let guid = item.get("guid").and_then(Value::as_str)?;
+                                (!name.is_empty() && !guid.is_empty()).then(|| {
+                                    PackedSecondaryTexture {
+                                        name: name.to_string(),
+                                        guid: guid.to_string(),
+                                    }
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 next.packed_sprites_by_tex
                     .entry(tex_guid)
                     .or_default()
@@ -405,6 +430,7 @@ pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
                         border,
                         mesh_type,
                         polygon,
+                        secondary_textures,
                     });
             }
         }
@@ -615,7 +641,7 @@ fn handle_texture_sprites(request: &str) -> Result<String> {
         .map(|list| {
             list.iter()
                 .map(|s| {
-                    json!({
+                    let mut entry = json!({
                         "fileId": s.file_id,
                         "name": s.name,
                         "spriteId": s.sprite_id,
@@ -625,7 +651,21 @@ fn handle_texture_sprites(request: &str) -> Result<String> {
                         "pixelsPerUnit": s.pixels_per_unit,
                         "meshType": s.mesh_type,
                         "polygon": s.polygon,
-                    })
+                    });
+                    if !s.secondary_textures.is_empty()
+                        && let Some(obj) = entry.as_object_mut()
+                    {
+                        obj.insert(
+                            "secondaryTextures".to_string(),
+                            Value::Array(
+                                s.secondary_textures
+                                    .iter()
+                                    .map(|t| json!({ "name": t.name, "guid": t.guid }))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    entry
                 })
                 .collect::<Vec<_>>()
         })

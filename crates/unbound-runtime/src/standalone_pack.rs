@@ -765,6 +765,15 @@ pub struct DesktopPackedSpriteMeta {
     pub polygon: bool,
 }
 
+/// Compact sprite secondary texture binding (`_NormalMap`, `_MaskTex`, ...) stored in
+/// `<Data>/pack_index.json` alongside the sprite texture metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DesktopPackedSecondaryTexture {
+    pub name: String,
+    pub guid: String,
+}
+
 /// Compact `TextureImporter` metadata stored in `<Data>/pack_index.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -786,6 +795,8 @@ pub struct DesktopPackedTextureMeta {
     pub ignore_mipmap_limit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sprites: Vec<DesktopPackedSpriteMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_textures: Vec<DesktopPackedSecondaryTexture>,
 }
 
 fn default_audio_preload() -> i32 {
@@ -965,6 +976,7 @@ pub struct StandalonePack {
     prefetched_textures: Mutex<HashMap<String, PrefetchedTexture>>,
     prefetch_bytes: AtomicUsize,
     prefetch_cancel: AtomicBool,
+    traced_texels: Mutex<Option<(String, u32, u32, Option<Vec<u8>>)>>,
 }
 
 impl StandalonePack {
@@ -1024,6 +1036,7 @@ impl StandalonePack {
             prefetched_textures: Mutex::new(HashMap::new()),
             prefetch_bytes: AtomicUsize::new(0),
             prefetch_cancel: AtomicBool::new(false),
+            traced_texels: Mutex::new(None),
         })
     }
 
@@ -1751,6 +1764,7 @@ impl StandalonePack {
             "model-mesh" => Some(self.rpc_model_mesh(request)),
             "upload-model-mesh" => Some(self.rpc_upload_model_mesh(request)),
             "texture-sprites" => Some(self.rpc_texture_sprites(request)),
+            "sprite-geometry" => self.rpc_sprite_geometry(request),
             "texture-pixels" => Some(self.rpc_texture_pixels(request)),
             "texture-raw" => Some(self.rpc_texture_raw(request)),
             "texture-source" => Some(self.rpc_texture_source(request)),
@@ -2019,10 +2033,16 @@ impl StandalonePack {
                     .map(str::to_string)
             })
             .unwrap_or_default();
-        let sprites = asset
-            .and_then(|a| a.texture.as_ref())
-            .map(|m| m.sprites.as_slice())
-            .unwrap_or(&[]);
+        let tex_meta = asset.and_then(|a| a.texture.as_ref());
+        let sprites = tex_meta.map(|m| m.sprites.as_slice()).unwrap_or(&[]);
+        let secondary_json: Vec<serde_json::Value> = tex_meta
+            .map(|m| {
+                m.secondary_textures
+                    .iter()
+                    .map(|t| json!({ "name": t.name, "guid": t.guid }))
+                    .collect()
+            })
+            .unwrap_or_default();
         let json_sprites: Vec<serde_json::Value> = sprites
             .iter()
             .map(|s| {
@@ -2035,7 +2055,7 @@ impl StandalonePack {
                 {
                     rect = [0.0, 0.0, dw, dh];
                 }
-                json!({
+                let mut entry = json!({
                     "fileId": s.file_id,
                     "name": s.name,
                     "spriteId": s.sprite_id,
@@ -2045,10 +2065,110 @@ impl StandalonePack {
                     "pixelsPerUnit": s.pixels_per_unit,
                     "meshType": s.mesh_type,
                     "polygon": s.polygon,
-                })
+                });
+                if !secondary_json.is_empty()
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert(
+                        "secondaryTextures".to_string(),
+                        serde_json::Value::Array(secondary_json.clone()),
+                    );
+                }
+                entry
             })
             .collect();
         Ok(json!({ "name": name, "sprites": json_sprites }).to_string())
+    }
+
+    /// Traces Tight sprite meshes and fallback physics shapes directly from packed `.utex` (or
+    /// raw image) textures when the request names a packed texture GUID; inline RGBA requests
+    /// (`Sprite.Create`) return `None` so they continue to the shared runtime handler.
+    fn rpc_sprite_geometry(&self, request: &str) -> Option<Result<String>> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request {
+            guid: Option<String>,
+            rect: [f32; 4],
+            pivot: [f32; 2],
+            pixels_per_unit: f32,
+            extrude: u32,
+            tight: bool,
+            physics: bool,
+        }
+        let r: Request = match serde_json::from_str(request) {
+            Ok(r) => r,
+            Err(e) => return Some(Err(e.into())),
+        };
+        let guid = r.guid?.to_ascii_lowercase();
+        let asset = self.asset_by_guid(&guid)?;
+
+        let run = || -> Result<String> {
+            let cached = {
+                let guard = self.traced_texels.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .as_ref()
+                    .filter(|(k, _, _, _)| *k == guid)
+                    .map(|(_, w, h, rgba)| (*w, *h, rgba.clone()))
+            };
+            let (width, height, rgba) = if let Some(hit) = cached {
+                hit
+            } else {
+                let file = self.data_dir.join(&asset.pack_path);
+                let bytes = fs::read(&file)?;
+                let decoded = if unbound_bundle::utex::is_utex(&bytes) {
+                    let utex = unbound_bundle::utex::decode(&bytes)?;
+                    let sub = utex
+                        .subresource(0, 0)
+                        .context("sprite-geometry: missing mip 0")?;
+                    if utex.format.is_hdr() {
+                        (sub.width, sub.height, None)
+                    } else {
+                        let data = unbound_bundle::utex::decode_to_rgba8(
+                            utex.format,
+                            sub.width,
+                            sub.height,
+                            &sub.data,
+                        )?;
+                        (sub.width, sub.height, Some(data))
+                    }
+                } else {
+                    let mut img = unbound_assets::image_io::decode_for_path(&file, &bytes)?;
+                    flip_rows_rgba8(&mut img.rgba, img.width as usize, img.height as usize);
+                    (img.width, img.height, Some(img.rgba))
+                };
+                if let Ok(mut guard) = self.traced_texels.lock() {
+                    *guard = Some((guid.clone(), decoded.0, decoded.1, decoded.2.clone()));
+                }
+                decoded
+            };
+            let texture = unbound_assets::sprite_mesh::Texture::whole(
+                width as i32,
+                height as i32,
+                rgba.as_deref(),
+            );
+            let geometry = unbound_assets::sprite_mesh::sprite_geometry(
+                &texture,
+                &unbound_assets::sprite_mesh::SpriteSource {
+                    rect: r.rect,
+                    pivot: r.pivot,
+                    pixels_per_unit: r.pixels_per_unit,
+                    extrude: r.extrude,
+                    tight: r.tight,
+                    detail: -1.0,
+                    outline: &[],
+                    physics_shape: &[],
+                    generate_physics_shape: r.physics,
+                },
+                false,
+            );
+            Ok(json!({
+                "mesh": geometry.mesh,
+                "textureRect": geometry.texture_rect,
+                "physics": geometry.physics,
+            })
+            .to_string())
+        };
+        Some(run())
     }
 
     fn rpc_texture_pixels(&self, request: &str) -> Result<String> {
@@ -3129,6 +3249,247 @@ mod tests {
             .import_texture(2, "22222222222222222222222222222222", &backend)
             .expect("import texture after clear");
         assert_eq!((info_b.width, info_b.height), (2, 2));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn texture_sprites_emits_secondary_textures_and_utex_sprite_geometry_traces_alpha() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_standalone_sprite_sec_geom_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("assets/Assets/Sprites")).unwrap();
+
+        let guid_lit = "11111111111111111111111111111111";
+        let guid_plain = "22222222222222222222222222222222";
+        let guid_norm = "33333333333333333333333333333333";
+        let guid_mask = "44444444444444444444444444444444";
+
+        // 64x64 RGBA8 utex with a 32x32 L-shaped opaque region (x in 16..48, y in 16..48 minus a
+        // 16x16 corner cutout) so Tight sprite tracing produces a non-quad mesh and exact rect.
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 16..48 {
+            for x in 16..48 {
+                if x >= 32 && y >= 32 {
+                    continue;
+                }
+                let off = ((y * w + x) * 4) as usize;
+                rgba[off..off + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        let utex_bytes = unbound_bundle::utex::encode(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            w,
+            h,
+            &rgba,
+        )
+        .unwrap();
+        fs::write(dir.join("assets/Assets/Sprites/Lit.png.utex"), &utex_bytes).unwrap();
+        fs::write(
+            dir.join("assets/Assets/Sprites/Plain.png.utex"),
+            &utex_bytes,
+        )
+        .unwrap();
+
+        let index = DesktopPackIndex {
+            format_version: 2,
+            unity_version: "6000.0.71f1".to_string(),
+            scenes: Vec::new(),
+            assets: vec![
+                DesktopPackedAsset {
+                    guid: guid_lit.to_string(),
+                    unity_path: "Assets/Sprites/Lit.png".to_string(),
+                    pack_path: "assets/Assets/Sprites/Lit.png.utex".to_string(),
+                    kind: "texture".to_string(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(DesktopPackedTextureMeta {
+                        srgb: true,
+                        filter_mode: 1,
+                        wrap_u: 1,
+                        wrap_v: 1,
+                        wrap_w: 1,
+                        aniso_level: 1,
+                        readable: false,
+                        alpha_is_transparency: true,
+                        is_cubemap: false,
+                        usage_mode: 0,
+                        ignore_mipmap_limit: false,
+                        sprites: vec![DesktopPackedSpriteMeta {
+                            file_id: 21300000,
+                            name: "Lit".to_string(),
+                            sprite_id: String::new(),
+                            rect: [0.0, 0.0, 4.0, 4.0],
+                            pivot: [0.5, 0.5],
+                            border: [0.0; 4],
+                            pixels_per_unit: 100.0,
+                            mesh_type: 1,
+                            polygon: false,
+                        }],
+                        secondary_textures: vec![
+                            DesktopPackedSecondaryTexture {
+                                name: "_NormalMap".to_string(),
+                                guid: guid_norm.to_string(),
+                            },
+                            DesktopPackedSecondaryTexture {
+                                name: "_MaskTex".to_string(),
+                                guid: guid_mask.to_string(),
+                            },
+                        ],
+                    }),
+                    audio: None,
+                },
+                DesktopPackedAsset {
+                    guid: guid_plain.to_string(),
+                    unity_path: "Assets/Sprites/Plain.png".to_string(),
+                    pack_path: "assets/Assets/Sprites/Plain.png.utex".to_string(),
+                    kind: "texture".to_string(),
+                    main_file_id: 2800000,
+                    main_name: None,
+                    shader_name: None,
+                    texture: Some(DesktopPackedTextureMeta {
+                        srgb: true,
+                        filter_mode: 1,
+                        wrap_u: 1,
+                        wrap_v: 1,
+                        wrap_w: 1,
+                        aniso_level: 1,
+                        readable: false,
+                        alpha_is_transparency: true,
+                        is_cubemap: false,
+                        usage_mode: 0,
+                        ignore_mipmap_limit: false,
+                        sprites: vec![DesktopPackedSpriteMeta {
+                            file_id: 21300000,
+                            name: "Plain".to_string(),
+                            sprite_id: String::new(),
+                            rect: [0.0, 0.0, 4.0, 4.0],
+                            pivot: [0.5, 0.5],
+                            border: [0.0; 4],
+                            pixels_per_unit: 100.0,
+                            mesh_type: 1,
+                            polygon: false,
+                        }],
+                        secondary_textures: Vec::new(),
+                    }),
+                    audio: None,
+                },
+            ],
+            project_settings_docs: BTreeMap::new(),
+            audio_settings: Default::default(),
+            shader_headers: BTreeMap::new(),
+        };
+        fs::write(
+            dir.join("pack_index.json"),
+            serde_json::to_string_pretty(&index).unwrap(),
+        )
+        .unwrap();
+
+        let pack = StandalonePack::open(&dir, None).unwrap();
+
+        // 1. Lit sprite includes its secondary textures (_NormalMap, _MaskTex) in order.
+        let lit_resp: serde_json::Value = serde_json::from_str(
+            &pack
+                .rpc_texture_sprites(&json!({ "guid": guid_lit }).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        let sec = lit_resp["sprites"][0]["secondaryTextures"]
+            .as_array()
+            .expect("secondaryTextures must be emitted for lit sprites");
+        assert_eq!(sec.len(), 2);
+        assert_eq!(sec[0]["name"], "_NormalMap");
+        assert_eq!(sec[0]["guid"], guid_norm);
+        assert_eq!(sec[1]["name"], "_MaskTex");
+        assert_eq!(sec[1]["guid"], guid_mask);
+
+        // 2. Control: plain sprite without secondary textures omits secondaryTextures.
+        let plain_resp: serde_json::Value = serde_json::from_str(
+            &pack
+                .rpc_texture_sprites(&json!({ "guid": guid_plain }).to_string())
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(plain_resp["sprites"][0].get("secondaryTextures").is_none());
+
+        // 3. sprite-geometry traces the packed .utex alpha channel without image-format error.
+        let geom_req = json!({
+            "guid": guid_lit,
+            "rect": [0.0, 0.0, 64.0, 64.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 0,
+            "tight": true,
+            "physics": true,
+        })
+        .to_string();
+        let geom_resp: serde_json::Value = serde_json::from_str(
+            &pack
+                .rpc_sprite_geometry(&geom_req)
+                .expect("packed guid request must be handled")
+                .expect("utex sprite geometry must decode cleanly"),
+        )
+        .unwrap();
+        let expected = unbound_assets::sprite_mesh::sprite_geometry(
+            &unbound_assets::sprite_mesh::Texture::whole(w as i32, h as i32, Some(&rgba)),
+            &unbound_assets::sprite_mesh::SpriteSource {
+                rect: [0.0, 0.0, 64.0, 64.0],
+                pivot: [0.5, 0.5],
+                pixels_per_unit: 100.0,
+                extrude: 0,
+                tight: true,
+                detail: -1.0,
+                outline: &[],
+                physics_shape: &[],
+                generate_physics_shape: true,
+            },
+            false,
+        );
+        let verts = geom_resp["mesh"]["vertices"].as_array().unwrap();
+        assert!(
+            verts.len() >= 5,
+            "L-shaped tight sprite mesh must have more than a 4-vertex quad, got {}",
+            verts.len()
+        );
+        assert_eq!(
+            verts.len(),
+            expected.mesh.as_ref().unwrap().vertices.len(),
+            "utex-traced vertex count must match raw RGBA tracing"
+        );
+        let rect = geom_resp["textureRect"].as_array().unwrap();
+        for i in 0..4 {
+            assert!(
+                (rect[i].as_f64().unwrap() - expected.texture_rect[i] as f64).abs() < 1e-4,
+                "textureRect[{i}] mismatch: got {}, expected {}",
+                rect[i],
+                expected.texture_rect[i]
+            );
+        }
+        assert_eq!(
+            geom_resp["physics"].as_array().unwrap().len(),
+            expected.physics.len(),
+            "utex-traced physics shape count must match raw RGBA tracing"
+        );
+
+        // 4. Control: inline RGBA Sprite.Create request returns None so shared runtime handles it.
+        let inline_req = json!({
+            "rgba": "AAAA",
+            "width": 1,
+            "height": 1,
+            "rect": [0.0, 0.0, 1.0, 1.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 0,
+            "tight": true,
+            "physics": false,
+        })
+        .to_string();
+        assert!(pack.rpc_sprite_geometry(&inline_req).is_none());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

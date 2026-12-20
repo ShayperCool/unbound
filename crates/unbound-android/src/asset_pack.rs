@@ -137,6 +137,12 @@ pub struct PackedAssetEntry {
 
 /// Compact `TextureImporter` settings packed into `manifest.json` so Android does not need to
 /// extract `.meta` files at runtime to load textures and sliced sprites.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PackedSecondaryTexture {
+    pub name: String,
+    pub guid: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PackedTextureMeta {
     pub srgb: bool,
@@ -156,6 +162,8 @@ pub struct PackedTextureMeta {
     pub ignore_mipmap_limit: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sprites: Vec<PackedSpriteMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secondary_textures: Vec<PackedSecondaryTexture>,
 }
 
 /// Compact sprite slice metadata matching `AssetImporters.SpriteJson`.
