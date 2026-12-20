@@ -137,7 +137,7 @@ impl Hub {
         ui.painter().rect_filled(side, 0., t.panel);
         ui.painter()
             .vline(w - 0.5, side.y_range(), Stroke::new(1., t.line));
-        let search = Rect::from_min_size(side.min + vec2(20., 21.), vec2(w - 81., 39.));
+        let search = Rect::from_min_size(side.min + vec2(20., 21.), vec2(w - 81., 40.));
         ui.painter().rect(
             search,
             8.,
@@ -154,12 +154,15 @@ impl Hub {
         );
         let focus = self.dialog.is_none()
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Slash));
+        // Give the editor the full line, with room below the Plex baseline for descenders.
+        let edit = Rect::from_min_max(search.min + vec2(40., 0.), search.max - vec2(31., 2.));
         let field = ui.put(
-            Rect::from_min_max(search.min + vec2(40., 3.), search.max - vec2(31., 3.)),
+            edit,
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text(RichText::new("Search projects").color(t.dim))
                 .frame(Frame::NONE)
-                .desired_width(search.width() - 71.),
+                .min_size(edit.size())
+                .align(Align2::LEFT_CENTER),
         );
         if focus {
             field.request_focus();
@@ -170,10 +173,10 @@ impl Hub {
         }
         if self.search.is_empty() {
             ui.painter().text(
-                search.right_center() - vec2(19., 0.),
+                pos2(search.right() - 19., edit.center().y),
                 Align2::CENTER_CENTER,
                 "/",
-                FontId::proportional(14.),
+                FontId::proportional(15.),
                 t.dim,
             );
         } else if t
@@ -693,6 +696,74 @@ impl Hub {
                 });
             }
             Err(e) => self.error("Could not show folder", e.to_string()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_search_centers_hint_shortcut_and_query_at_each_scale() {
+        let ctx = egui::Context::default();
+        let mut hub = Hub::from_settings(
+            &ctx,
+            Options::default(),
+            Settings::default(),
+            ProjectsStore::default(),
+        );
+        for scale in [1., 1.25, 2.] {
+            for size in [vec2(1160., 760.), vec2(700., 480.)] {
+                for query in ["", "Testing"] {
+                    hub.search = query.to_owned();
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(scale);
+                    let mut output = ctx.run_ui(input, |ui| hub.draw(ui));
+                    output.textures_delta.clear();
+                    let shapes = &output.shapes;
+                    let field = shapes
+                        .iter()
+                        .find_map(|s| match &s.shape {
+                            egui::Shape::Rect(r)
+                                if r.fill == hub.style.field && r.rect.left() == 20. =>
+                            {
+                                Some(r.rect)
+                            }
+                            _ => None,
+                        })
+                        .expect("search field");
+                    let check = |needle: &str| {
+                        let text = shapes
+                            .iter()
+                            .find_map(|s| match &s.shape {
+                                egui::Shape::Text(t) if t.galley.text() == needle => {
+                                    Some(t.visual_bounding_rect())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("missing {needle}"));
+                        let offset = text.center().y - field.center().y;
+                        assert!(
+                            offset.abs() <= 1.5,
+                            "{needle} off center by {offset} at {scale}x in {size:?}"
+                        );
+                    };
+                    if query.is_empty() {
+                        check("Search projects");
+                        check("/");
+                    } else {
+                        check(query);
+                    }
+                }
+            }
         }
     }
 }
