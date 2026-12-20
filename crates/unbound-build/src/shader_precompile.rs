@@ -187,15 +187,17 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 28;
+const PRECOMPILE_CACHE_VERSION: u32 = 29;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
-/// Forward+, Adaptive Probe Volumes, soft-shadow quality tiers, reflection probe blending, SSAO)
-/// without unnecessary variant explosion on projects that do not enable them.
+/// Forward+, Adaptive Probe Volumes, soft-shadow quality tiers, reflection probe blending, SSAO,
+/// additional lights & additional light shadows) without unnecessary variant explosion on projects
+/// that do not enable them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct UrpPrecompileProfile {
     gpu_resident_drawer: bool,
+    deferred: bool,
     forward_plus: bool,
     probe_volumes_l1: bool,
     probe_volumes_l2: bool,
@@ -205,12 +207,15 @@ struct UrpPrecompileProfile {
     soft_shadows_medium: bool,
     soft_shadows_high: bool,
     ssao: bool,
+    additional_lights: bool,
+    additional_light_shadows: bool,
 }
 
 impl UrpPrecompileProfile {
     fn fold_into(&self, hasher: &mut blake3::Hasher) {
         hasher.update(&[
             u8::from(self.gpu_resident_drawer),
+            u8::from(self.deferred),
             u8::from(self.forward_plus),
             u8::from(self.probe_volumes_l1),
             u8::from(self.probe_volumes_l2),
@@ -220,6 +225,8 @@ impl UrpPrecompileProfile {
             u8::from(self.soft_shadows_medium),
             u8::from(self.soft_shadows_high),
             u8::from(self.ssao),
+            u8::from(self.additional_lights),
+            u8::from(self.additional_light_shadows),
         ]);
     }
 
@@ -235,8 +242,10 @@ impl UrpPrecompileProfile {
                     self.gpu_resident_drawer = true;
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_RenderingMode:") {
-                if val.trim() == "2" {
-                    self.forward_plus = true;
+                match val.trim() {
+                    "1" => self.deferred = true,
+                    "2" => self.forward_plus = true,
+                    _ => {}
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_LightProbeSystem:") {
                 if val.trim() == "1" {
@@ -258,7 +267,19 @@ impl UrpPrecompileProfile {
                 }
             } else if let Some(val) = trimmed.strip_prefix("m_SoftShadowQuality:") {
                 soft_shadow_quality = val.trim().parse::<i32>().ok();
-            } else if trimmed == "m_Name: ScreenSpaceAmbientOcclusion" {
+            } else if let Some(val) = trimmed.strip_prefix("m_AdditionalLightsRenderingMode:") {
+                if val.trim() == "1" {
+                    self.additional_lights = true;
+                }
+            } else if let Some(val) = trimmed.strip_prefix("m_AdditionalLightShadowsSupported:") {
+                if val.trim() == "1" {
+                    self.additional_light_shadows = true;
+                }
+            } else if (trimmed.starts_with("m_Name:")
+                && trimmed.contains("ScreenSpaceAmbientOcclusion"))
+                || trimmed.contains("f62c9c65cf3354c93be831c8bc075510")
+                || trimmed.starts_with("AOMethod:")
+            {
                 self.ssao = true;
             }
         }
@@ -1677,7 +1698,9 @@ fn build_candidate_keyword_sets_with_profile(
             || !soft_tiers.is_empty()
             || urp_profile.ssao
             || urp_profile.reflection_probe_blending
-            || urp_profile.reflection_probe_box_projection;
+            || urp_profile.reflection_probe_box_projection
+            || urp_profile.additional_lights
+            || urp_profile.additional_light_shadows;
         if has_modern_profile {
             if soft_tiers.is_empty() {
                 soft_tiers.push("_SHADOWS_SOFT");
@@ -1692,7 +1715,9 @@ fn build_candidate_keyword_sets_with_profile(
             if probe_opts.is_empty() {
                 probe_opts.push(None);
             }
-            let ssao_opts: &[bool] = if urp_profile.ssao {
+            // GBuffer passes do not sample SSAO (SSAO is applied in StencilDeferred and
+            // UniversalForward), so skip `_SCREEN_SPACE_OCCLUSION` cross-products on GBuffer.
+            let ssao_opts: &[bool] = if urp_profile.ssao && mode_lower != "universalgbuffer" {
                 &[false, true]
             } else {
                 &[false]
@@ -1710,6 +1735,11 @@ fn build_candidate_keyword_sets_with_profile(
                     shadow_pairs.push((Some("_MAIN_LIGHT_SHADOWS_CASCADE"), Some(soft)));
                 }
             }
+            // Forward & Deferred-transparent (`UniversalForward` / `UniversalForwardOnly`)
+            // per-pixel punctual light combinations are tracked separately so Deferred projects
+            // apply them only to transparent materials (or shaders without a GBuffer pass),
+            // avoiding opaque `UniversalForward` variant bloat.
+            let mut forward_add_light_extras: Vec<Vec<&str>> = Vec::new();
             for &(sh, soft) in &shadow_pairs {
                 for &probe in &probe_opts {
                     for &with_ssao in ssao_opts {
@@ -1765,9 +1795,36 @@ fn build_candidate_keyword_sets_with_profile(
                             active_profile_extras.push(with_fog);
                         }
                         if probe.is_none() && sh == Some("_MAIN_LIGHT_SHADOWS_CASCADE") {
-                            let mut with_lm = kws;
+                            let mut with_lm = kws.clone();
                             with_lm.push("LIGHTMAP_ON");
                             active_profile_extras.push(with_lm);
+                        }
+                        // Forward & Deferred-transparent (`UniversalForward` / `UniversalForwardOnly`)
+                        // passes evaluate per-pixel punctual lights and their shadows directly when
+                        // Forward+ is not active. Precompile those combinations (including directional
+                        // lightmaps) for the primary `_SHADOWS_SOFT` pairs so `pick_best_variant`
+                        // never drops `_ADDITIONAL_LIGHTS` or `LIGHTMAP_ON` on transparent/forward
+                        // surfaces while keeping variant counts compact.
+                        if (mode_lower == "universalforward"
+                            || mode_lower == "universalforwardonly")
+                            && urp_profile.additional_lights
+                            && !urp_profile.forward_plus
+                            && sh.is_some()
+                            && soft == Some("_SHADOWS_SOFT")
+                            && (!urp_profile.ssao || with_ssao)
+                        {
+                            let mut with_add = kws;
+                            with_add.push("_ADDITIONAL_LIGHTS");
+                            if urp_profile.additional_light_shadows {
+                                with_add.push("_ADDITIONAL_LIGHT_SHADOWS");
+                            }
+                            forward_add_light_extras.push(with_add.clone());
+                            if probe.is_none() {
+                                let mut with_add_lm = with_add;
+                                with_add_lm.push("LIGHTMAP_ON");
+                                with_add_lm.push("DIRLIGHTMAP_COMBINED");
+                                forward_add_light_extras.push(with_add_lm);
+                            }
                         }
                     }
                 }
@@ -1780,11 +1837,37 @@ fn build_candidate_keyword_sets_with_profile(
                     active_profile_extras.push(terrain);
                 }
             }
+            let deferred_gbuffer_shader = urp_profile.deferred
+                && mode_lower == "universalforward"
+                && matches!(
+                    shader_name,
+                    "Universal Render Pipeline/Lit"
+                        | "Universal Render Pipeline/Complex Lit"
+                        | "Universal Render Pipeline/Simple Lit"
+                        | "Universal Render Pipeline/Baked Lit"
+                        | "Universal Render Pipeline/Terrain/Lit"
+                );
             for base in &base_sets {
+                let is_transparent_base = base.iter().any(|k| k == "_SURFACE_TYPE_TRANSPARENT");
                 for extra in &active_profile_extras {
+                    if deferred_gbuffer_shader
+                        && !is_transparent_base
+                        && extra.contains(&"_SCREEN_SPACE_OCCLUSION")
+                    {
+                        continue;
+                    }
                     let mut combined = base.clone();
                     combined.extend(extra.iter().map(|s| (*s).to_string()));
                     push(combined);
+                }
+                if !forward_add_light_extras.is_empty()
+                    && (!deferred_gbuffer_shader || is_transparent_base)
+                {
+                    for extra in &forward_add_light_extras {
+                        let mut combined = base.clone();
+                        combined.extend(extra.iter().map(|s| (*s).to_string()));
+                        push(combined);
+                    }
                 }
             }
         }
@@ -4379,5 +4462,176 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert!(closed.contains("Hidden/Test/TerrainAdd"));
         assert!(closed.contains("Hidden/Test/TerrainBase"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urp_forward_transparent_precompiles_additional_lights_lightmaps_and_renamed_ssao() {
+        // Detect per-pixel additional lights, additional light shadows, and renamed SSAO features
+        // (both by feature name substring and by URP's SSAO script GUID / AOMethod settings).
+        let mut profile = UrpPrecompileProfile::default();
+        profile.scan_yaml_text(
+            "m_AdditionalLightsRenderingMode: 1\n\
+             m_AdditionalLightShadowsSupported: 1\n\
+             m_ReflectionProbeBlending: 1\n\
+             m_SoftShadowsSupported: 1\n\
+             m_SoftShadowQuality: 3\n\
+             m_RenderingMode: 1\n\
+             m_Name: NewScreenSpaceAmbientOcclusion\n",
+        );
+        assert!(profile.additional_lights);
+        assert!(profile.additional_light_shadows);
+        assert!(profile.deferred);
+        assert!(profile.reflection_probe_blending);
+        assert!(profile.soft_shadows_high);
+        assert!(profile.ssao);
+        assert!(!profile.forward_plus);
+
+        // Control: renamed feature without "ScreenSpaceAmbientOcclusion" in m_Name is still
+        // detected via URP's ScreenSpaceAmbientOcclusion script GUID.
+        let mut guid_profile = UrpPrecompileProfile::default();
+        guid_profile.scan_yaml_text(
+            "m_Script: {fileID: 11500000, guid: f62c9c65cf3354c93be831c8bc075510, type: 3}\n\
+             m_Name: CustomAmbientOcclusion\n",
+        );
+        assert!(guid_profile.ssao);
+
+        // Negative control: disabled additional lights & unrelated renderer feature stay false.
+        let mut disabled_profile = UrpPrecompileProfile::default();
+        disabled_profile.scan_yaml_text(
+            "m_AdditionalLightsRenderingMode: 0\n\
+             m_AdditionalLightShadowsSupported: 0\n\
+             m_Name: RenderObjectsFeature\n",
+        );
+        assert!(!disabled_profile.additional_lights);
+        assert!(!disabled_profile.additional_light_shadows);
+        assert!(!disabled_profile.ssao);
+
+        // Transparent URP/Lit rendered in UniversalForward on a Deferred + SSAO + ReflectionProbe
+        // pipeline must precompile the exact combination including LIGHTMAP_ON,
+        // DIRLIGHTMAP_COMBINED, _ADDITIONAL_LIGHTS, _ADDITIONAL_LIGHT_SHADOWS, and
+        // _SCREEN_SPACE_OCCLUSION so punctual lights & emissive/lit transparent halos are never
+        // dropped by variant fallback.
+        let transparent_glass = vec![
+            "_ALPHAPREMULTIPLY_ON".to_string(),
+            "_METALLICSPECGLOSSMAP".to_string(),
+            "_NORMALMAP".to_string(),
+            "_OCCLUSIONMAP".to_string(),
+            "_SURFACE_TYPE_TRANSPARENT".to_string(),
+        ];
+        let candidates = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            std::slice::from_ref(&transparent_glass),
+            true,
+            profile,
+            false,
+        );
+        let mut expected = vec![
+            "DIRLIGHTMAP_COMBINED".to_string(),
+            "LIGHTMAP_ON".to_string(),
+            "_ADDITIONAL_LIGHTS".to_string(),
+            "_ADDITIONAL_LIGHT_SHADOWS".to_string(),
+            "_ALPHAPREMULTIPLY_ON".to_string(),
+            "_MAIN_LIGHT_SHADOWS".to_string(),
+            "_METALLICSPECGLOSSMAP".to_string(),
+            "_NORMALMAP".to_string(),
+            "_OCCLUSIONMAP".to_string(),
+            "_REFLECTION_PROBE_BLENDING".to_string(),
+            "_SCREEN_SPACE_OCCLUSION".to_string(),
+            "_SHADOWS_SOFT".to_string(),
+            "_SURFACE_TYPE_TRANSPARENT".to_string(),
+        ];
+        expected.sort();
+        assert!(
+            candidates.contains(&expected),
+            "expected exact UniversalForward transparent additional-light + lightmap + SSAO variant"
+        );
+
+        // Control: Opaque URP/Lit in a Deferred profile renders via UniversalGBuffer rather than
+        // UniversalForward, so opaque UniversalForward does not get the profile-driven
+        // directional-lightmap + SSAO + additional-light-shadow cross-product.
+        let opaque_lit = vec!["_NORMALMAP".to_string()];
+        let opaque_candidates = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            std::slice::from_ref(&opaque_lit),
+            true,
+            profile,
+            false,
+        );
+        assert!(
+            !opaque_candidates.iter().any(|set| {
+                set.iter().any(|k| k == "DIRLIGHTMAP_COMBINED")
+                    && set.iter().any(|k| k == "_ADDITIONAL_LIGHT_SHADOWS")
+                    && set.iter().any(|k| k == "_SCREEN_SPACE_OCCLUSION")
+            }),
+            "Deferred opaque UniversalForward must not emit DIRLIGHTMAP_COMBINED + SSAO + _ADDITIONAL_LIGHT_SHADOWS bloat"
+        );
+
+        // Control: Forward+ pipelines evaluate punctual lights via `_FORWARD_PLUS` rather than
+        // `_ADDITIONAL_LIGHTS`, so active_profile_extras must not emit `_FORWARD_PLUS` +
+        // `_ADDITIONAL_LIGHT_SHADOWS` bloat.
+        let mut fplus_profile = profile;
+        fplus_profile.forward_plus = true;
+        let fplus_candidates = build_candidate_keyword_sets_with_profile(
+            "Universal Render Pipeline/Lit",
+            Some("UniversalForward"),
+            std::slice::from_ref(&transparent_glass),
+            true,
+            fplus_profile,
+            false,
+        );
+        assert!(
+            !fplus_candidates.iter().any(|set| {
+                set.iter().any(|k| k == "_FORWARD_PLUS")
+                    && set.iter().any(|k| k == "_ADDITIONAL_LIGHT_SHADOWS")
+            }),
+            "Forward+ profile must not cross-product _FORWARD_PLUS with _ADDITIONAL_LIGHT_SHADOWS"
+        );
+    }
+
+    #[test]
+    fn player_release_profile_optimizes_runtime_shader_translation_crates() {
+        // Standalone `unbound-player` translates precompiled WGSL and VFX compute kernels to
+        // native GPU shaders at runtime via wgpu + naga. Leaving those crates on global
+        // `opt-level = "z"` causes 15x-50x shader creation stalls across consecutive frames,
+        // stalling time-bounded startup fades and transitions.
+        let manifest_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("Cargo.toml");
+        let text = fs::read_to_string(&manifest_path).expect("read workspace Cargo.toml");
+
+        let mut sections: HashMap<String, String> = HashMap::new();
+        let mut current: Option<String> = None;
+        for raw_line in text.lines() {
+            let line = raw_line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                current = Some(line[1..line.len() - 1].trim().to_string());
+            } else if let Some(sec) = &current
+                && let Some((k, v)) = line.split_once('=')
+                && k.trim() == "opt-level"
+            {
+                sections.insert(sec.clone(), v.trim().trim_matches('"').to_string());
+            }
+        }
+
+        for pkg in [
+            "naga",
+            "naga-types",
+            "wgpu",
+            "wgpu-core",
+            "wgpu-hal",
+            "wgpu-naga-bridge",
+            "unbound-shaders",
+        ] {
+            let section = format!("profile.player-release.package.{pkg}");
+            let opt = sections.get(&section).map(String::as_str);
+            assert!(
+                matches!(opt, Some("2" | "3")),
+                "[{section}] must set opt-level = 2 or 3 (got {opt:?}) so standalone runtime shader/compute compilation does not stall frame loops"
+            );
+        }
     }
 }

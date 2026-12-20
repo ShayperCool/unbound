@@ -95,14 +95,26 @@ opt-level = 3
 [profile.player-release.package.unbound-app]
 opt-level = 2
 
+[profile.player-release.package.unbound-shaders]
+opt-level = 3
+
 [profile.player-release.package.wgpu]
-opt-level = 2
+opt-level = 3
 
 [profile.player-release.package.wgpu-core]
-opt-level = 2
+opt-level = 3
 
 [profile.player-release.package.wgpu-hal]
-opt-level = 2
+opt-level = 3
+
+[profile.player-release.package.wgpu-naga-bridge]
+opt-level = 3
+
+[profile.player-release.package.naga]
+opt-level = 3
+
+[profile.player-release.package.naga-types]
+opt-level = 3
 
 # Size-optimized mobile release profile for Android `libunbound.so`.
 # Hot-path frame-loop crates override to `opt-level = 3` so LLVM keeps SIMD auto-vectorization,
