@@ -783,8 +783,9 @@ namespace UnityEngine.Tests
 
                 var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [go] = 1, [mb] = 2 };
 
-                // Unmodified nested class, struct, and list elements preserve their unresolved GUIDs,
-                // while an unresolved ref inside [SerializeReference] does not alias the root m_Icon field.
+                // Unmodified nested class, struct, list elements, and [SerializeReference] payloads
+                // preserve their unresolved GUIDs, while an unresolved ref inside [SerializeReference]
+                // does not alias the root m_Icon field.
                 var preserved = SceneFiles.Body(w => w.ScriptBody(mb), ids, null);
                 Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(preserved.Get("m_Icon")));
                 Assert.Equal(
@@ -796,6 +797,9 @@ namespace UnityEngine.Tests
                 Assert.Equal(
                     "{fileID: 2800000, guid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb, type: 3}",
                     UnityYamlText.FlowText(preserved.Get("m_Textures").Items[0]));
+                Assert.Equal(
+                    "{fileID: 2800000, guid: cccccccccccccccccccccccccccccccc, type: 3}",
+                    UnityYamlText.FlowText(preserved.Get("references").Get("RefIds").Items[0].Get("data").Get("m_Icon")));
 
                 // Control 1: explicitly clearing via SerializedProperty clears only the nested path.
                 var so = new UnityEditor.SerializedObject(mb);
@@ -808,6 +812,9 @@ namespace UnityEngine.Tests
                 Assert.Equal(
                     "{fileID: 2800000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}",
                     UnityYamlText.FlowText(cleared.Get("m_StructData").Get("m_Icon")));
+                Assert.Equal(
+                    "{fileID: 2800000, guid: cccccccccccccccccccccccccccccccc, type: 3}",
+                    UnityYamlText.FlowText(cleared.Get("references").Get("RefIds").Items[0].Get("data").Get("m_Icon")));
 
                 // Control 2: assigning a live object replaces the missing reference in a list element.
                 var liveTex = new Texture2D(1, 1);
@@ -821,6 +828,166 @@ namespace UnityEngine.Tests
                 finally { Object.DestroyImmediate(liveTex); }
             }
             finally { Object.DestroyImmediate(go); }
+        }
+
+        [Serializable]
+        sealed class ManagedShadingPayload
+        {
+            public ScriptableObject shaderGraph;
+            public NestedMissingStructHolder m_Nested;
+            public List<Texture2D> m_Textures = new List<Texture2D>();
+            [SerializeReference] public ManagedRefMissingIconPayload m_Inner;
+        }
+
+        sealed class ManagedRefMissingHost : ScriptableObject
+        {
+            public ScriptableObject shaderGraph;
+            [SerializeReference] public object m_Shading;
+            [SerializeReference] public List<object> m_Extra = new List<object>();
+        }
+
+        [Fact]
+        public void SceneSave_PreservesMissingObjectReferencesInsideSerializeReference_AcrossSaveCloneAndSerializedObject()
+        {
+            const string sgGuid = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6";
+            const string nestedGuid = "11111111111111111111111111111111";
+            const string listTexGuid = "22222222222222222222222222222222";
+            const string innerGuid = "33333333333333333333333333333333";
+            const string extraGuid = "44444444444444444444444444444444";
+
+            var asm = typeof(ManagedShadingPayload).Assembly.GetName().Name;
+            var outerClass = typeof(ManagedShadingPayload).FullName.Replace('+', '/');
+            var outerNs = typeof(ManagedShadingPayload).Namespace ?? "";
+            if (!string.IsNullOrEmpty(outerNs)) outerClass = outerClass.Substring(outerNs.Length + 1);
+            var innerClass = typeof(ManagedRefMissingIconPayload).FullName.Replace('+', '/');
+            var innerNs = typeof(ManagedRefMissingIconPayload).Namespace ?? "";
+            if (!string.IsNullOrEmpty(innerNs)) innerClass = innerClass.Substring(innerNs.Length + 1);
+
+            var host = ScriptableObject.CreateInstance<ManagedRefMissingHost>();
+            try
+            {
+                var doc = UnityYamlText.Parse(
+                    "--- !u!114 &1\nMonoBehaviour:\n" +
+                    "  shaderGraph: {fileID: 0}\n" +
+                    "  m_Shading:\n" +
+                    "    rid: 1001\n" +
+                    "  m_Extra:\n" +
+                    "  - rid: 1003\n" +
+                    "  references:\n" +
+                    "    version: 2\n" +
+                    "    RefIds:\n" +
+                    "    - rid: 1001\n" +
+                    $"      type: {{class: {outerClass}, ns: {outerNs}, asm: {asm}}}\n" +
+                    "      data:\n" +
+                    $"        shaderGraph: {{fileID: 4333940904281232215, guid: {sgGuid}, type: 3}}\n" +
+                    "        m_Nested:\n" +
+                    $"          m_Icon: {{fileID: 2800000, guid: {nestedGuid}, type: 3}}\n" +
+                    "        m_Textures:\n" +
+                    $"        - {{fileID: 2800000, guid: {listTexGuid}, type: 3}}\n" +
+                    "        m_Inner:\n" +
+                    "          rid: 1002\n" +
+                    "    - rid: 1002\n" +
+                    $"      type: {{class: {innerClass}, ns: {innerNs}, asm: {asm}}}\n" +
+                    "      data:\n" +
+                    $"        m_Icon: {{fileID: 2800000, guid: {innerGuid}, type: 3}}\n" +
+                    "    - rid: 1003\n" +
+                    $"      type: {{class: {innerClass}, ns: {innerNs}, asm: {asm}}}\n" +
+                    "      data:\n" +
+                    $"        m_Icon: {{fileID: 2800000, guid: {extraGuid}, type: 3}}\n")[0];
+
+                var reader = new Unbound.Runtime.YamlReader(new NullRefResolver());
+                reader.ReadScriptObject(host, doc.Body.ToNode());
+
+                var shading = Assert.IsType<ManagedShadingPayload>(host.m_Shading);
+                Assert.True(shading.shaderGraph == null);
+                Assert.True(host.shaderGraph == null);
+                Assert.NotNull(shading.m_Inner);
+                Assert.Single(host.m_Extra);
+
+                var ids = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [host] = 1 };
+                static YText RefData(YText body, long rid)
+                {
+                    foreach (var item in body.Get("references").Get("RefIds").Items)
+                        if (item.Get("rid")?.Raw == rid.ToString(System.Globalization.CultureInfo.InvariantCulture))
+                            return item.Get("data");
+                    return null;
+                }
+
+                // 1. Round-trip YAML preserves all unresolved external refs inside [SerializeReference]
+                //    (direct, nested struct, list element, nested [SerializeReference], and [SerializeReference] list)
+                //    without aliasing the outer ScriptableObject's same-named shaderGraph field.
+                var preserved = SceneFiles.Body(w => w.ScriptBody(host), ids, null);
+                Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(preserved.Get("shaderGraph")));
+                Assert.Equal(
+                    $"{{fileID: 4333940904281232215, guid: {sgGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(preserved, 1001).Get("shaderGraph")));
+                Assert.Equal(
+                    $"{{fileID: 2800000, guid: {nestedGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(preserved, 1001).Get("m_Nested").Get("m_Icon")));
+                Assert.Equal(
+                    $"{{fileID: 2800000, guid: {listTexGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(preserved, 1001).Get("m_Textures").Items[0]));
+                Assert.Equal(
+                    $"{{fileID: 2800000, guid: {innerGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(preserved, 1002).Get("m_Icon")));
+                Assert.Equal(
+                    $"{{fileID: 2800000, guid: {extraGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(preserved, 1003).Get("m_Icon")));
+
+                // 2. SerializedProperty reports missing-reference instance ID (matching Unity 6000.0.71f1)
+                //    while outer null field reports 0.
+                var so = new UnityEditor.SerializedObject(host);
+                var outerSgProp = so.FindProperty("shaderGraph");
+                var shadingSgProp = so.FindProperty("m_Shading.shaderGraph");
+                var extraIconProp = so.FindProperty("m_Extra.Array.data[0].m_Icon");
+                Assert.NotNull(outerSgProp);
+                Assert.NotNull(shadingSgProp);
+                Assert.NotNull(extraIconProp);
+                Assert.Equal(0, outerSgProp.objectReferenceInstanceIDValue);
+                Assert.Null(shadingSgProp.objectReferenceValue);
+                Assert.NotEqual(0, shadingSgProp.objectReferenceInstanceIDValue);
+                Assert.True(UnityEditor.UIElements.ObjectField.IsMissingObjectReference(shadingSgProp));
+                Assert.NotEqual(0, extraIconProp.objectReferenceInstanceIDValue);
+
+                // 3. Cloning via SerializedCopier preserves missing references on the cloned [SerializeReference] objects.
+                var cloned = ScriptableObject.CreateInstance<ManagedRefMissingHost>();
+                try
+                {
+                    new SerializedCopier(host, cloned).CopyScriptObject(host, cloned);
+                    var clonedIds = new Dictionary<Object, long>(ReferenceEqualityComparer.Instance) { [cloned] = 1 };
+                    var clonedBody = SceneFiles.Body(w => w.ScriptBody(cloned), clonedIds, null);
+                    var clonedRefs = clonedBody.Get("references").Get("RefIds").Items;
+                    Assert.Contains(clonedRefs, item =>
+                        UnityYamlText.FlowText(item.Get("data")?.Get("shaderGraph")) == $"{{fileID: 4333940904281232215, guid: {sgGuid}, type: 3}}");
+                }
+                finally { Object.DestroyImmediate(cloned); }
+
+                // 4. Control: explicitly clearing m_Shading.shaderGraph via SerializedProperty clears only that field
+                //    and leaves sibling/nested [SerializeReference] missing refs intact.
+                shadingSgProp.objectReferenceValue = null;
+                Assert.Equal(0, shadingSgProp.objectReferenceInstanceIDValue);
+                Assert.True(so.ApplyModifiedPropertiesWithoutUndo());
+                var cleared = SceneFiles.Body(w => w.ScriptBody(host), ids, null);
+                Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(RefData(cleared, 1001).Get("shaderGraph")));
+                Assert.Equal(
+                    $"{{fileID: 2800000, guid: {nestedGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(cleared, 1001).Get("m_Nested").Get("m_Icon")));
+                Assert.Equal(
+                    $"{{fileID: 2800000, guid: {innerGuid}, type: 3}}",
+                    UnityYamlText.FlowText(RefData(cleared, 1002).Get("m_Icon")));
+
+                // 5. Control: assigning a live object inside a [SerializeReference] list element replaces its missing ref.
+                var liveTex = new Texture2D(1, 1);
+                try
+                {
+                    ids[liveTex] = 88;
+                    ((ManagedRefMissingIconPayload)host.m_Extra[0]).m_Icon = liveTex;
+                    var assigned = SceneFiles.Body(w => w.ScriptBody(host), ids, null);
+                    Assert.Equal("{fileID: 88}", UnityYamlText.FlowText(RefData(assigned, 1003).Get("m_Icon")));
+                }
+                finally { Object.DestroyImmediate(liveTex); }
+            }
+            finally { Object.DestroyImmediate(host); }
         }
 
         [Fact]

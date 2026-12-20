@@ -159,13 +159,106 @@ namespace UnityEditor
             return Apply(recordUndo: false, dirty: false);
         }
 
-        internal bool HasMissingReference(string path)
+        internal bool HasMissingReference(string path) => TryGetMissingReference(path, out _);
+
+        internal bool TryGetMissingReference(string path, out Unbound.Runtime.ObjectRef reference)
         {
-            if (string.IsNullOrEmpty(path) || m_Targets == null) return false;
+            reference = default;
+            if (!Unbound.Runtime.MissingReferences.AnyRecorded || string.IsNullOrEmpty(path) || m_Targets == null)
+                return false;
             for (int i = 0; i < m_Targets.Length; i++)
-                if (m_Targets[i] != null && Unbound.Runtime.MissingReferences.Has(m_Targets[i], path))
+            {
+                if (m_Targets[i] != null
+                    && TryResolveMissingOwner(m_Targets[i], path, out var owner, out var relPath)
+                    && Unbound.Runtime.MissingReferences.TryGet(owner, relPath, out reference))
                     return true;
+            }
             return false;
+        }
+
+        internal int MissingReferenceInstanceId(SerializedNode node)
+        {
+            if (node == null || node.Dirty || !TryGetMissingReference(node.Path, out var reference))
+                return 0;
+            return Unbound.Runtime.ObjectRegistry.MissingId(reference);
+        }
+
+        static bool TryResolveMissingOwner(Object target, string path, out object owner, out string relativePath)
+        {
+            owner = target;
+            relativePath = path;
+            if (target is null || string.IsNullOrEmpty(path)) return false;
+            if (path.IndexOf('.') < 0) return true;
+
+            object current = target;
+            int ownerDot = -1;
+            var prevElementShape = Unbound.Runtime.Shape.Unsupported;
+            int start = 0;
+            int len = path.Length;
+            while (start < len && current != null)
+            {
+                int dot = path.IndexOf('.', start);
+                int end = dot < 0 ? len : dot;
+                var seg = path.AsSpan(start, end - start);
+                if (seg.SequenceEqual("Array".AsSpan()))
+                {
+                    if (dot < 0) break;
+                    start = dot + 1;
+                    continue;
+                }
+                if (seg.StartsWith("data[".AsSpan()) && seg.Length > 6 && seg[seg.Length - 1] == ']')
+                {
+                    if (!int.TryParse(seg.Slice(5, seg.Length - 6), System.Globalization.NumberStyles.Integer,
+                        System.Globalization.CultureInfo.InvariantCulture, out int idx)
+                        || current is not System.Collections.IList list
+                        || idx < 0 || idx >= list.Count)
+                        break;
+                    current = list[idx];
+                    if (prevElementShape == Unbound.Runtime.Shape.ManagedReference)
+                    {
+                        if (current is null || dot < 0) return false;
+                        owner = current;
+                        ownerDot = dot;
+                    }
+                    prevElementShape = Unbound.Runtime.Shape.Unsupported;
+                    if (dot < 0) break;
+                    start = dot + 1;
+                    continue;
+                }
+                var members = Unbound.Runtime.SerializationRules.Members(current.GetType());
+                Unbound.Runtime.SerializedMember member = null;
+                for (int i = 0; i < members.Length; i++)
+                {
+                    if (seg.SequenceEqual(members[i].Name.AsSpan()))
+                    {
+                        member = members[i];
+                        break;
+                    }
+                }
+                if (member == null) break;
+                current = member.Field.GetValue(current);
+                if (member.Shape == Unbound.Runtime.Shape.ManagedReference)
+                {
+                    if (current is null || dot < 0) return false;
+                    owner = current;
+                    ownerDot = dot;
+                    prevElementShape = Unbound.Runtime.Shape.Unsupported;
+                }
+                else
+                {
+                    prevElementShape = member.Shape == Unbound.Runtime.Shape.Array || member.Shape == Unbound.Runtime.Shape.List
+                        ? member.ElementShape
+                        : Unbound.Runtime.Shape.Unsupported;
+                }
+                if (dot < 0) break;
+                start = dot + 1;
+            }
+            if (ownerDot >= 0)
+            {
+                if (ownerDot + 1 >= len) return false;
+                relativePath = path.Substring(ownerDot + 1);
+            }
+            return owner is not null;
         }
 
         bool Apply(bool recordUndo = false, bool dirty = true)
@@ -193,10 +286,11 @@ namespace UnityEditor
                 {
                     var target = m_Targets[i];
                     if (target == null) continue;
-                    if (Unbound.Runtime.MissingReferences.HasAny(target))
+                    if (Unbound.Runtime.MissingReferences.AnyRecorded)
                     {
                         foreach (var path in ChangedPaths())
-                            Unbound.Runtime.MissingReferences.Clear(target, path);
+                            if (TryResolveMissingOwner(target, path, out var missingOwner, out var relPath))
+                                Unbound.Runtime.MissingReferences.Clear(missingOwner, relPath);
                     }
                     var tree = TypeTreeTargets.Of(target);
                     if (tree == null) SerializedTree.Apply(m_UnboundRoot, target, primary: i == 0);
@@ -1528,9 +1622,9 @@ namespace UnityEditor
                     Unsupported("pptr");
                     return 0;
                 }
-                return SerializedTree.GetValue(n) is Object raw && !(raw.m_InstanceID == 0 && raw.m_Destroyed)
-                    ? raw.GetInstanceID()
-                    : 0;
+                if (SerializedTree.GetValue(n) is Object raw && !(raw.m_InstanceID == 0 && raw.m_Destroyed))
+                    return raw.GetInstanceID();
+                return m_SerializedObject.MissingReferenceInstanceId(n);
             }
             set => objectReferenceValue = value == 0 ? null : AssetDatabaseRuntime.FindOrReloadById(value);
         }

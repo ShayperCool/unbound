@@ -743,7 +743,7 @@ namespace Unbound.Runtime
         /// (tests/projects/objecterrors `unassigned.style_*`).</summary>
         string m_Script, m_Field;
         bool m_Nested, m_EngineOwned;
-        Object m_MissingOwner;
+        object m_MissingOwner;
         List<MissingPathSegment> m_MissingPath;
         int m_MissingPathStart;
 
@@ -754,7 +754,7 @@ namespace Unbound.Runtime
         void TrackMissingReference(string leafName, YNode node, Object resolved)
         {
             var owner = m_MissingOwner;
-            if (owner == null) return;
+            if (owner is null) return;
             var reference = node.AsRef();
             if (!reference.IsNull && (object)resolved == null && !string.IsNullOrEmpty(reference.Guid))
                 MissingReferences.Record(owner, MissingReferences.FormatPath(m_MissingPath, m_MissingPathStart, leafName), reference);
@@ -769,7 +769,7 @@ namespace Unbound.Runtime
             // rather than null reference fields).
             if (map == null || (map.Kind != YKind.Map && map.Kind != YKind.Null)) return;
             bool wasNested = m_Nested, wasEngineOwned = m_EngineOwned;
-            Object prevOwner = m_MissingOwner;
+            object prevOwner = m_MissingOwner;
             int prevPathStart = m_MissingPathStart;
             int prevPathCount = m_MissingPath?.Count ?? 0;
             if (depth == 0)
@@ -1286,12 +1286,14 @@ namespace Unbound.Runtime
             m_ManagedReferences[rid] = instance;
             ManagedReferenceIds.Remember(instance, rid);
             // ManagedReference payloads are serialized under `references.RefIds`, not as inline
-            // fields on the outer UnityEngine.Object; suspend outer missing-ref tracking so an
-            // unresolved asset ref inside a [SerializeReference] object cannot alias a root field.
-            Object prevOwner = m_MissingOwner;
+            // fields on the outer UnityEngine.Object; track unresolved asset refs against the
+            // managed-reference instance itself so round-trip saves preserve them (matching the
+            // Unity 6000.0.71f1 Editor) without aliasing any root field on the outer object.
+            object prevOwner = m_MissingOwner;
             int prevStart = m_MissingPathStart;
             int prevCount = m_MissingPath?.Count ?? 0;
-            m_MissingOwner = null;
+            m_MissingOwner = instance;
+            m_MissingPathStart = prevCount;
             try
             {
                 ReadFields(instance, type, found.Get("data"), 1);
@@ -1392,6 +1394,7 @@ namespace Unbound.Runtime
                 catch (Exception e) { Debug.LogException(e); }
             }
             PlanFor(source.GetType())(source, target, this);
+            MissingReferences.CopyAll(source, target);
             if (target is ISerializationCallbackReceiver after)
             {
                 try { after.OnAfterDeserialize(); }
@@ -1901,6 +1904,7 @@ namespace Unbound.Runtime
             var copy = SerializationRules.Create(runtimeType);
             m_ManagedCopies[value] = copy;
             PlanFor(runtimeType)(value, copy, this);
+            MissingReferences.CopyAll(value, copy);
             return copy;
         }
 
@@ -2550,14 +2554,15 @@ namespace Unbound.Runtime
 
     /// <summary>Remembers unresolved external asset <see cref="ObjectRef"/>s read onto
     /// <see cref="UnityEngine.Object"/> fields (including nested serializable classes, structs,
-    /// and collections) so saving an unmodified scene or asset preserves the original
-    /// missing-asset GUID/fileID reference (matching Unity) instead of overwriting it with
-    /// <c>{fileID: 0}</c>. Uses <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey, TValue}"/>
-    /// so entries never retain domain objects or collectible load contexts.</summary>
+    /// collections, and <see cref="SerializeReference"/> payloads) so saving an unmodified scene
+    /// or asset preserves the original missing-asset GUID/fileID reference (matching Unity) instead
+    /// of overwriting it with <c>{fileID: 0}</c>. Uses
+    /// <see cref="System.Runtime.CompilerServices.ConditionalWeakTable{TKey, TValue}"/> so entries
+    /// never retain domain objects or collectible load contexts.</summary>
     internal static class MissingReferences
     {
-        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>> s_Unresolved =
-            new System.Runtime.CompilerServices.ConditionalWeakTable<Object, Dictionary<string, ObjectRef>>();
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, Dictionary<string, ObjectRef>> s_Unresolved =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, Dictionary<string, ObjectRef>>();
 
         internal static string FormatPath(List<MissingPathSegment> prefix, int startIndex, string leafName)
         {
@@ -2586,7 +2591,9 @@ namespace Unbound.Runtime
         }
         static volatile bool s_AnyRecorded;
 
-        internal static void Record(Object owner, string fieldName, ObjectRef reference)
+        internal static bool AnyRecorded => s_AnyRecorded;
+
+        internal static void Record(object owner, string fieldName, ObjectRef reference)
         {
             if (owner is null || string.IsNullOrEmpty(fieldName) || reference.IsNull || string.IsNullOrEmpty(reference.Guid))
                 return;
@@ -2595,7 +2602,7 @@ namespace Unbound.Runtime
             s_AnyRecorded = true;
         }
 
-        internal static bool TryGet(Object owner, string fieldName, out ObjectRef reference)
+        internal static bool TryGet(object owner, string fieldName, out ObjectRef reference)
         {
             if (s_AnyRecorded && !(owner is null) && !string.IsNullOrEmpty(fieldName) && s_Unresolved.TryGetValue(owner, out var map))
             {
@@ -2605,22 +2612,22 @@ namespace Unbound.Runtime
             return false;
         }
 
-        internal static bool HasAny(Object owner)
+        internal static bool HasAny(object owner)
         {
             if (!s_AnyRecorded || owner is null || !s_Unresolved.TryGetValue(owner, out var map)) return false;
             lock (map) return map.Count > 0;
         }
 
-        internal static bool Has(Object owner, string fieldName) => TryGet(owner, fieldName, out _);
+        internal static bool Has(object owner, string fieldName) => TryGet(owner, fieldName, out _);
 
-        internal static void Clear(Object owner, string fieldName)
+        internal static void Clear(object owner, string fieldName)
         {
             if (!s_AnyRecorded || owner is null || string.IsNullOrEmpty(fieldName) || !s_Unresolved.TryGetValue(owner, out var map))
                 return;
             lock (map) map.Remove(fieldName);
         }
 
-        internal static void RecordOrClear(Object owner, string fieldName, ObjectRef reference, Object resolved)
+        internal static void RecordOrClear(object owner, string fieldName, ObjectRef reference, Object resolved)
         {
             if (resolved == null && !reference.IsNull && !string.IsNullOrEmpty(reference.Guid))
                 Record(owner, fieldName, reference);
@@ -2628,7 +2635,7 @@ namespace Unbound.Runtime
                 Clear(owner, fieldName);
         }
 
-        internal static void ClearPrefix(Object owner, string prefix)
+        internal static void ClearPrefix(object owner, string prefix)
         {
             if (!s_AnyRecorded || owner is null || string.IsNullOrEmpty(prefix) || !s_Unresolved.TryGetValue(owner, out var map))
                 return;
@@ -2645,7 +2652,7 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static void CopyAll(Object source, Object dest)
+        internal static void CopyAll(object source, object dest)
         {
             if (!s_AnyRecorded || source is null || dest is null || ReferenceEquals(source, dest))
                 return;

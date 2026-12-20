@@ -396,16 +396,36 @@ namespace Unbound.Runtime
                 if (!m_HasManagedReferences) return;
                 var data = new Dictionary<object, string>(ReferenceEqualityComparer.Instance);
                 var outer = m_Out;
-                for (int i = 0; i < m_Referenced.Count; i++)
+                object prevOwner = m_MissingOwner;
+                bool prevTrack = m_TrackMissing;
+                int prevPathStart = m_MissingPathStart;
+                int prevPathCount = m_MissingPath?.Count ?? 0;
+                try
                 {
-                    var o = m_Referenced[i];
-                    var sb = new StringBuilder();
-                    m_Out = sb;
-                    BeforeSerialize(o);
-                    Fields(o, o.GetType(), level + 3);
-                    data[o] = sb.ToString();
+                    for (int i = 0; i < m_Referenced.Count; i++)
+                    {
+                        var o = m_Referenced[i];
+                        var sb = new StringBuilder();
+                        m_Out = sb;
+                        m_MissingOwner = o;
+                        m_TrackMissing = MissingReferences.HasAny(o);
+                        m_MissingPathStart = prevPathCount;
+                        BeforeSerialize(o);
+                        Fields(o, o.GetType(), level + 3);
+                        if (m_MissingPath != null && m_MissingPath.Count > prevPathCount)
+                            m_MissingPath.RemoveRange(prevPathCount, m_MissingPath.Count - prevPathCount);
+                        data[o] = sb.ToString();
+                    }
                 }
-                m_Out = outer;
+                finally
+                {
+                    m_Out = outer;
+                    if (m_MissingPath != null && m_MissingPath.Count > prevPathCount)
+                        m_MissingPath.RemoveRange(prevPathCount, m_MissingPath.Count - prevPathCount);
+                    m_MissingPathStart = prevPathStart;
+                    m_MissingOwner = prevOwner;
+                    m_TrackMissing = prevTrack;
+                }
                 Key("references", level);
                 Line(level + 1, "version", "2");
                 if (!m_NullReference && m_Referenced.Count == 0)
@@ -441,7 +461,7 @@ namespace Unbound.Runtime
             /// <c>.Array.size</c>/<c>.Array.data[i]</c> flatten and apply cleanly).</summary>
             internal bool ExpandHexArrays;
 
-            Object m_MissingOwner;
+            object m_MissingOwner;
             bool m_TrackMissing;
             List<MissingPathSegment> m_MissingPath;
             int m_MissingPathStart;
@@ -449,13 +469,13 @@ namespace Unbound.Runtime
             internal void Fields(object obj, Type type, int level, bool guiStatePayload = false)
             {
                 bool isRoot = obj is Object;
-                Object prevOwner = m_MissingOwner;
+                object prevOwner = m_MissingOwner;
                 bool prevTrack = m_TrackMissing;
                 int prevPathStart = m_MissingPathStart;
                 int prevPathCount = m_MissingPath?.Count ?? 0;
                 if (isRoot)
                 {
-                    m_MissingOwner = (Object)obj;
+                    m_MissingOwner = obj;
                     m_TrackMissing = MissingReferences.HasAny(m_MissingOwner);
                     m_MissingPathStart = prevPathCount;
                 }
