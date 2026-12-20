@@ -460,35 +460,40 @@ impl Hub {
         let t = self.style;
         let mut close = false;
         let mut cancel = false;
-        let progress = matches!(dialog, Dialog::Opening);
+        let progress = matches!(dialog, Dialog::Opening)
+            || matches!(&dialog, Dialog::Modules(m) if m.operation.is_some());
         let label = match &dialog {
-            Dialog::Opening => "Opening project",
-            Dialog::Gate(Event::Runtime(_)) => ".NET 10 Runtime required",
-            Dialog::Gate(Event::References { .. }) => "Unity reference files required",
+            Dialog::Opening => "Opening project".into(),
+            Dialog::Modules(m) => {
+                if m.consent.is_some() {
+                    "Google Android SDK License".into()
+                } else {
+                    format!("Modules · Unbound {}", m.engine.version)
+                }
+            }
+            Dialog::Gate(Event::Runtime(_)) => ".NET 10 Runtime required".into(),
+            Dialog::Gate(Event::References { .. }) => "Unity reference files required".into(),
             Dialog::Gate(Event::Packages(p)) if p.mode == Mode::Unbound => {
-                "Some Unbound replacements are unavailable"
+                "Some Unbound replacements are unavailable".into()
             }
-            Dialog::Gate(_) => "Review Unity packages",
-            Dialog::Error { title, .. } => title,
-            Dialog::RemoveProject(_) => "Remove from projects?",
-            Dialog::RemoveEngine(e) => {
-                if e.managed {
-                    "Uninstall engine?"
-                } else {
-                    "Forget engine location?"
-                }
+            Dialog::Gate(_) => "Review Unity packages".into(),
+            Dialog::Error { title, .. } => title.clone(),
+            Dialog::RemoveProject(_) => "Remove from projects?".into(),
+            Dialog::RemoveEngine(e) => if e.managed {
+                "Uninstall engine?"
+            } else {
+                "Forget engine location?"
             }
-            Dialog::Form(f) => {
-                if f.relocate.is_some() {
-                    "Locate project"
-                } else if f.create {
-                    "New project"
-                } else {
-                    "Add project"
-                }
+            .into(),
+            Dialog::Form(f) => if f.relocate.is_some() {
+                "Locate project"
+            } else if f.create {
+                "New project"
+            } else {
+                "Add project"
             }
-        }
-        .to_string();
+            .into(),
+        };
         let id = Id::unique(("Hub dialog", &label));
         let compact = ctx.content_rect().height() < 610.;
         let modal = egui::Modal::new(id)
@@ -505,15 +510,20 @@ impl Hub {
                 if compact {
                     ui.spacing_mut().item_spacing.y = 5.;
                 }
-                let width: f32 = if matches!(
-                    dialog,
-                    Dialog::Gate(Event::Packages(_)) | Dialog::Error { .. }
-                ) {
-                    3. * WIDE_ACTION + 2. * GAP
-                } else {
-                    3. * ACTION + 2. * GAP
+                let width: f32 = match &dialog {
+                    Dialog::Modules(m) if m.consent.is_none() => {
+                        if ctx.content_rect().width() >= 960. {
+                            960.
+                        } else {
+                            640.
+                        }
+                    }
+                    Dialog::Gate(Event::Packages(_)) | Dialog::Error { .. } => {
+                        3. * WIDE_ACTION + 2. * GAP
+                    }
+                    _ => 3. * ACTION + 2. * GAP,
                 };
-                ui.set_width(width.min(ctx.content_rect().width() - 82.));
+                ui.set_width(width.min(ctx.content_rect().width() - 64.));
                 let (_, r) = ui.allocate_space(vec2(ui.available_width(), 31.));
                 let mut heading = r;
                 if matches!(dialog, Dialog::Error { .. }) {
@@ -557,8 +567,18 @@ impl Hub {
                 || (!progress && modal.should_close())
                 || (progress && ctx.input(|i| i.key_pressed(egui::Key::Escape))))
         {
-            self.cancel_open();
-            close = true;
+            if let Dialog::Modules(m) = &mut dialog {
+                if m.consent.is_some() {
+                    m.consent = None;
+                } else if let Some((_, op)) = &m.operation {
+                    op.cancel();
+                } else {
+                    close = true;
+                }
+            } else {
+                self.cancel_open();
+                close = true;
+            }
         }
         if !close {
             self.dialog = Some(dialog);
@@ -779,8 +799,564 @@ impl Hub {
                     cancel = t.action(ui, width, "Cancel", None, Kind::Quiet);
                 });
             }
+            Dialog::Modules(m) => {
+                let (d_close, d_cancel) = self.modules_dialog(ui, m);
+                close = d_close;
+                cancel = d_cancel;
+            }
         }
         (close, cancel)
+    }
+
+    fn modules_dialog(&self, ui: &mut Ui, m: &mut ModulesDialog) -> (bool, bool) {
+        let t = self.style;
+        let ctx = ui.ctx().clone();
+        let mut close = false;
+        let mut cancel = false;
+
+        if let Some(consent) = &mut m.consent {
+            ui.label(
+                RichText::new(format!(
+                    "Installing {} downloads Google's Android SDK command-line tools and platform packages directly from Google.",
+                    consent.display_name
+                ))
+                .color(t.text),
+            );
+            ui.label(
+                RichText::new(
+                    "Unbound does not redistribute Google SDK binaries. Review the agreement before continuing.",
+                )
+                .color(t.soft)
+                .size(14.),
+            );
+            ui.add_space(4.);
+            Frame::new()
+                .fill(t.field)
+                .stroke(Stroke::new(1., t.line))
+                .corner_radius(8.)
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.hyperlink_to(
+                        RichText::new("Read Google Android SDK Terms and Conditions")
+                            .underline()
+                            .font(bold(14.)),
+                        modules::ANDROID_SDK_LICENSE_URL,
+                    );
+                    ui.label(
+                        RichText::new(modules::ANDROID_SDK_LICENSE_URL)
+                            .color(t.dim)
+                            .size(13.),
+                    );
+                });
+            ui.add_space(4.);
+            ui.checkbox(
+                &mut consent.accepted,
+                "I accept the Google Android SDK Terms and Conditions",
+            );
+            let mut confirmed = false;
+            footer(ui, |ui, width| {
+                ui.add_enabled_ui(consent.accepted, |ui| {
+                    if t.action(
+                        ui,
+                        width,
+                        "Accept & install",
+                        Some(Icon::Download),
+                        Kind::Primary,
+                    ) {
+                        confirmed = true;
+                    }
+                });
+                if t.action(ui, width, "Cancel", None, Kind::Quiet) {
+                    cancel = true;
+                }
+            });
+            if confirmed {
+                let consent = m.consent.take().unwrap();
+                m.start_install(consent.target, consent.display_name, true);
+            } else if cancel {
+                m.consent = None;
+                cancel = false;
+            }
+            return (false, cancel);
+        }
+
+        let busy = m.operation.is_some();
+        let compact = ctx.content_rect().height() < 610.;
+        let two_columns = ctx.content_rect().width() >= 960.;
+        if !compact {
+            ui.label(
+                RichText::new(
+                    "Install target playback engines and manage external build toolchains for this version.",
+                )
+                .color(t.soft)
+                .size(14.),
+            );
+        }
+
+        if let Some((_, task)) = &m.operation {
+            tabs::progress(ui, t, &task.reporter.snapshot());
+        }
+
+        if let Some(err) = m.error.clone() {
+            Frame::new()
+                .fill(t.field)
+                .stroke(Stroke::new(1., t.edge))
+                .corner_radius(8.)
+                .inner_margin(12.)
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal_top(|ui| {
+                        let (_, icon_r) = ui.allocate_space(Vec2::splat(18.));
+                        t.icon(ui, icon_r.center(), Icon::CircleAlert, 16., t.error);
+                        ui.vertical(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&err).color(t.text).size(14.))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Copy details").clicked() {
+                                    ctx.copy_text(err.clone());
+                                }
+                                if ui.small_button("Dismiss").clicked() {
+                                    m.error = None;
+                                }
+                            });
+                        });
+                    });
+                });
+        }
+
+        enum PendingAction {
+            Install {
+                target: String,
+                display_name: String,
+                license_required: bool,
+            },
+            Remove {
+                target: String,
+                display_name: String,
+            },
+        }
+        let mut pending: Option<PendingAction> = None;
+
+        let reserved = if compact { 184. } else { 228. }
+            + if m.operation.is_some() { 94. } else { 0. }
+            + if m.error.is_some() { 84. } else { 0. };
+        let max_scroll = (ctx.content_rect().height() - reserved).clamp(110., 500.);
+
+        ScrollArea::vertical()
+            .id_salt(("modules-modal", &m.engine.version))
+            .auto_shrink([false, true])
+            .max_height(max_scroll)
+            .show(ui, |ui| {
+                if let Some(report) = &m.report {
+                    let can_act = !busy && m.loading.is_none();
+                    let render_modules = |ui: &mut Ui, pending: &mut Option<PendingAction>| {
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(30.);
+                            ui.label(title("Playback engines", 16.));
+                            let installed_count =
+                                report.modules.iter().filter(|item| item.installed).count();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{installed_count} of {} installed",
+                                        report.modules.len()
+                                    ))
+                                    .color(t.dim)
+                                    .size(13.),
+                                );
+                            });
+                        });
+                        ui.spacing_mut().item_spacing.y = 8.;
+                        for item in &report.modules {
+                            let status_line = if item.installed {
+                                let src = match item.source.as_deref() {
+                                    Some("adjacent") => "Bundled",
+                                    Some("override") => "Override",
+                                    Some("cache") => "Installed",
+                                    _ => "Installed",
+                                };
+                                let size = item
+                                    .archive_size
+                                    .map(|s| format!(" · {}", bytes(s)))
+                                    .unwrap_or_default();
+                                format!("{src}{size}")
+                            } else if let Some(size) = item.archive_size {
+                                format!("Not installed · {}", bytes(size))
+                            } else {
+                                "Not installed".to_string()
+                            };
+                            let detail = if let Some(path) = &item.path {
+                                super::projects::short(path)
+                            } else {
+                                item.archive_filename.clone()
+                            };
+                            let full_detail = item
+                                .path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| item.archive_url.clone());
+
+                            let action_clicked = module_row_card(
+                                ui,
+                                t,
+                                &item.display_name,
+                                &status_line,
+                                &detail,
+                                &full_detail,
+                                item.installed,
+                                if !item.installed {
+                                    RowAction::Button {
+                                        label: "Install",
+                                        icon: Some(Icon::Download),
+                                        kind: Kind::Secondary,
+                                        enabled: can_act,
+                                    }
+                                } else if modules::can_remove_module(item) {
+                                    RowAction::Button {
+                                        label: "Remove",
+                                        icon: None,
+                                        kind: Kind::Quiet,
+                                        enabled: can_act,
+                                    }
+                                } else {
+                                    RowAction::Badge(match item.source.as_deref() {
+                                        Some("adjacent") => "Bundled",
+                                        Some("override") => "Override",
+                                        _ => "Installed",
+                                    })
+                                },
+                            );
+                            if action_clicked {
+                                if !item.installed {
+                                    *pending = Some(PendingAction::Install {
+                                        target: item.id.clone(),
+                                        display_name: item.display_name.clone(),
+                                        license_required: false,
+                                    });
+                                } else if modules::can_remove_module(item) {
+                                    *pending = Some(PendingAction::Remove {
+                                        target: item.id.clone(),
+                                        display_name: item.display_name.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    };
+
+                    let render_toolchains = |ui: &mut Ui, pending: &mut Option<PendingAction>| {
+                        let missing_android_tools = report.toolchains.iter().any(|tc| {
+                            matches!(tc.id.as_str(), "jdk" | "android-sdk") && !tc.installed
+                        });
+                        ui.horizontal(|ui| {
+                            ui.set_min_height(30.);
+                            ui.label(title("External toolchains", 16.));
+                            if missing_android_tools {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_enabled_ui(can_act, |ui| {
+                                        let (_, r) = ui.allocate_space(vec2(196., 30.));
+                                        if t.button(
+                                            ui,
+                                            r,
+                                            "Install Android tools",
+                                            Some(Icon::Download),
+                                            Kind::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            *pending = Some(PendingAction::Install {
+                                                target: "android-tools".into(),
+                                                display_name:
+                                                    "Android tools (OpenJDK + Android SDK)".into(),
+                                                license_required: true,
+                                            });
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                        ui.spacing_mut().item_spacing.y = 8.;
+                        for tc in &report.toolchains {
+                            let status_line = if tc.installed {
+                                let origin = if tc.managed { "Managed" } else { "Detected" };
+                                match &tc.version {
+                                    Some(ver) if !ver.trim().is_empty() => {
+                                        format!("{origin} · {}", ver.trim())
+                                    }
+                                    _ => origin.to_string(),
+                                }
+                            } else {
+                                "Not installed".to_string()
+                            };
+                            let detail = if let Some(path) = &tc.path {
+                                super::projects::short(path)
+                            } else {
+                                tc.install_hint.clone()
+                            };
+                            let full_detail = tc
+                                .path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| tc.install_hint.clone());
+
+                            let row_action = if modules::is_managed_toolchain_target(&tc.id) {
+                                if !tc.installed {
+                                    RowAction::Button {
+                                        label: "Install",
+                                        icon: Some(Icon::Download),
+                                        kind: Kind::Secondary,
+                                        enabled: can_act,
+                                    }
+                                } else if modules::can_remove_toolchain(tc) {
+                                    RowAction::Button {
+                                        label: "Remove",
+                                        icon: None,
+                                        kind: Kind::Quiet,
+                                        enabled: can_act,
+                                    }
+                                } else {
+                                    RowAction::Badge("System")
+                                }
+                            } else if tc.id == "dotnet" && !tc.installed {
+                                RowAction::Link {
+                                    label: "Download",
+                                    url: launcher::DOTNET_DOWNLOAD_URL,
+                                }
+                            } else if tc.installed {
+                                RowAction::Badge("System")
+                            } else {
+                                RowAction::Badge("External")
+                            };
+
+                            let clicked = module_row_card(
+                                ui,
+                                t,
+                                &tc.display_name,
+                                &status_line,
+                                &detail,
+                                &full_detail,
+                                tc.installed,
+                                row_action,
+                            );
+                            if clicked {
+                                if !tc.installed {
+                                    *pending = Some(PendingAction::Install {
+                                        target: tc.id.clone(),
+                                        display_name: tc.display_name.clone(),
+                                        license_required: tc.license_required
+                                            || modules::requires_android_license(&tc.id),
+                                    });
+                                } else if modules::can_remove_toolchain(tc) {
+                                    *pending = Some(PendingAction::Remove {
+                                        target: tc.id.clone(),
+                                        display_name: tc.display_name.clone(),
+                                    });
+                                }
+                            }
+                        }
+                    };
+
+                    if two_columns {
+                        let col_gap = 18.;
+                        let col_w = ((ui.available_width() - col_gap) * 0.5).floor();
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = col_gap;
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                render_modules(ui, &mut pending);
+                            });
+                            ui.vertical(|ui| {
+                                ui.set_width(col_w);
+                                render_toolchains(ui, &mut pending);
+                            });
+                        });
+                    } else {
+                        render_modules(ui, &mut pending);
+                        ui.add_space(10.);
+                        render_toolchains(ui, &mut pending);
+                    }
+                } else if m.loading.is_some() {
+                    ui.add_space(28.);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(RichText::new("Checking installed modules…").color(t.soft));
+                    });
+                    ui.add_space(28.);
+                } else {
+                    ui.add_space(16.);
+                    ui.label(
+                        RichText::new("Could not load module status for this engine.")
+                            .color(t.soft),
+                    );
+                }
+            });
+
+        if let Some(action) = pending {
+            match action {
+                PendingAction::Install {
+                    target,
+                    display_name,
+                    license_required,
+                } => {
+                    if license_required || modules::requires_android_license(&target) {
+                        m.consent = Some(AndroidLicenseConsent {
+                            target,
+                            display_name,
+                            accepted: false,
+                        });
+                    } else {
+                        m.start_install(target, display_name, false);
+                    }
+                }
+                PendingAction::Remove {
+                    target,
+                    display_name,
+                } => {
+                    m.start_remove(target, display_name);
+                }
+            }
+        }
+
+        footer(ui, |ui, width| {
+            if let Some((_, op)) = &m.operation {
+                let label = if op.cancelling() {
+                    "Cancelling…"
+                } else {
+                    "Cancel"
+                };
+                if !op.cancelling() && t.action(ui, width, label, None, Kind::Secondary) {
+                    op.cancel();
+                }
+            } else {
+                if t.action(ui, width, "Close", None, Kind::Secondary) {
+                    close = true;
+                }
+                ui.add_enabled_ui(m.loading.is_none(), |ui| {
+                    if t.action(ui, width, "Refresh", Some(Icon::RefreshCw), Kind::Quiet) {
+                        m.refresh();
+                    }
+                });
+            }
+        });
+
+        (close, cancel)
+    }
+}
+
+enum RowAction<'a> {
+    Button {
+        label: &'a str,
+        icon: Option<Icon>,
+        kind: Kind,
+        enabled: bool,
+    },
+    Badge(&'a str),
+    Link {
+        label: &'a str,
+        url: &'a str,
+    },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn module_row_card(
+    ui: &mut Ui,
+    t: Style,
+    name: &str,
+    status_line: &str,
+    detail: &str,
+    full_detail: &str,
+    installed: bool,
+    action: RowAction<'_>,
+) -> bool {
+    const CARD_H: f32 = 56.;
+    const BTN_W: f32 = 96.;
+    const BTN_H: f32 = 32.;
+    const PAD_X: f32 = 12.;
+
+    let (_, r) = ui.allocate_space(vec2(ui.available_width(), CARD_H));
+    ui.painter()
+        .rect(r, 8., t.field, Stroke::new(1., t.line), StrokeKind::Inside);
+    let icon_center = r.left_center() + vec2(PAD_X + 10., 0.);
+    t.icon(
+        ui,
+        icon_center,
+        if installed {
+            Icon::CircleCheck
+        } else {
+            Icon::Circle
+        },
+        16.,
+        if installed { t.accent } else { t.dim },
+    );
+
+    let text_left = r.left() + PAD_X + 30.;
+    let text_w = (r.right() - text_left - PAD_X - BTN_W - GAP).max(80.);
+    let title_pos = pos2(text_left, r.center().y - 10.);
+    text(ui, title_pos, text_w, name, bold(15.), t.text);
+
+    let sub_pos = pos2(text_left, r.center().y + 11.);
+    let sub_text = if detail.is_empty() {
+        status_line.to_owned()
+    } else {
+        format!("{status_line} · {detail}")
+    };
+    text(
+        ui,
+        sub_pos,
+        text_w,
+        &sub_text,
+        FontId::proportional(13.),
+        if installed { t.soft } else { t.dim },
+    );
+    if !full_detail.is_empty() {
+        let hover_rect = Rect::from_min_max(
+            pos2(text_left, r.top()),
+            pos2(text_left + text_w, r.bottom()),
+        );
+        let _ = ui
+            .interact(hover_rect, ui.next_auto_id(), egui::Sense::hover())
+            .on_hover_text(full_detail);
+        ui.skip_ahead_auto_ids(1);
+    }
+
+    let action_rect = Rect::from_center_size(
+        pos2(r.right() - PAD_X - BTN_W * 0.5, r.center().y),
+        vec2(BTN_W, BTN_H),
+    );
+    match action {
+        RowAction::Button {
+            label,
+            icon,
+            kind,
+            enabled,
+        } => ui
+            .add_enabled_ui(enabled, |ui| t.button(ui, action_rect, label, icon, kind))
+            .inner
+            .clicked(),
+        RowAction::Badge(label) => {
+            ui.painter().text(
+                pos2(r.right() - PAD_X, r.center().y),
+                Align2::RIGHT_CENTER,
+                label,
+                FontId::proportional(13.),
+                t.dim,
+            );
+            false
+        }
+        RowAction::Link { label, url } => {
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(action_rect)
+                    .layout(Layout::right_to_left(Align::Center)),
+                |ui| {
+                    ui.hyperlink_to(label, url);
+                },
+            );
+            false
+        }
     }
 }
 

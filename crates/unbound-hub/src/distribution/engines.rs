@@ -14,6 +14,8 @@ pub struct Engine {
     pub managed: bool,
     /// Zero identifies an installation that predates the safe package handshake.
     pub protocol: u32,
+    /// Whether this installation supports `unbound modules list --json`.
+    pub supports_modules: bool,
 }
 
 impl Engine {
@@ -177,6 +179,8 @@ impl Store {
                 }
                 let executable = dir.join("bin").join(binary("unbound"));
                 let protocol = if executable.is_file() { PROTOCOL } else { 0 };
+                let supports_modules =
+                    executable.is_file() && crate::modules::probe_support(&executable);
                 versions.insert(
                     key,
                     Engine {
@@ -184,6 +188,7 @@ impl Store {
                         executable,
                         managed: true,
                         protocol,
+                        supports_modules,
                     },
                 );
             }
@@ -227,12 +232,14 @@ impl Store {
             executable: staging.path().join(&executable),
             managed: true,
             protocol: PROTOCOL,
+            supports_modules: false,
         };
         ensure!(
             staging.path().join("managed/Unbound.Host.dll").is_file(),
             "Missing engine runtime in archive"
         );
         verify(&engine)?;
+        engine.supports_modules = crate::modules::probe_support(&engine.executable);
         fs::write(
             staging.path().join(".hub-install"),
             &release.artifact.sha256,
@@ -317,17 +324,19 @@ fn probe(executable: &Path) -> Result<Engine> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
+    let supports_modules = crate::modules::probe_support(executable);
     Ok(Engine {
         version: version.to_owned(),
         executable: executable.to_owned(),
         managed: false,
         protocol,
+        supports_modules,
     })
 }
 
 // Linux can briefly refuse exec while another starting process still has an
 // inherited write descriptor from extraction. Only retry that transient error.
-pub(super) fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
+pub(crate) fn spawn(command: &mut Command) -> std::io::Result<std::process::Child> {
     for _ in 0..10 {
         match command.spawn() {
             Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy => {

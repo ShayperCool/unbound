@@ -13,6 +13,7 @@ fn fixture() -> (Hub, egui::Context) {
         executable: "engine".into(),
         managed: false,
         protocol: 1,
+        supports_modules: true,
     });
     hub.scanned = true;
     (hub, ctx)
@@ -350,4 +351,212 @@ fn newly_selected_project_is_visible_below_the_fold() {
     let screen = Screen::draw(&ctx, vec2(700., 480.), &mut hub);
     assert!(screen.0.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t)
         if t.galley.text() == "Project 11" && t.pos.x < 260. && s.clip_rect.contains_rect(t.visual_bounding_rect()))));
+}
+
+fn sample_modules_report() -> modules::ModulesStatusReport {
+    modules::ModulesStatusReport {
+        version: "6.0.6".into(),
+        modules: vec![
+            modules::ModuleStatus {
+                id: "linux".into(),
+                display_name: "Linux Playback Engine".into(),
+                version: "6.0.6".into(),
+                installed: true,
+                source: Some("adjacent".into()),
+                path: Some(PathBuf::from("/opt/unbound/playback-engines/linux")),
+                archive_filename: "unbound-player-linux-x86_64.tar.gz".into(),
+                archive_url: "https://example.com/linux.tar.gz".into(),
+                archive_size: Some(48 * 1024 * 1024),
+            },
+            modules::ModuleStatus {
+                id: "windows".into(),
+                display_name: "Windows Playback Engine".into(),
+                version: "6.0.6".into(),
+                installed: true,
+                source: Some("cache".into()),
+                path: Some(PathBuf::from("/cache/playback-engines/windows")),
+                archive_filename: "unbound-player-windows-x86_64.zip".into(),
+                archive_url: "https://example.com/windows.zip".into(),
+                archive_size: Some(54 * 1024 * 1024),
+            },
+            modules::ModuleStatus {
+                id: "macos".into(),
+                display_name: "macOS Playback Engine".into(),
+                version: "6.0.6".into(),
+                installed: false,
+                source: None,
+                path: None,
+                archive_filename: "unbound-player-macos-arm64.tar.gz".into(),
+                archive_url: "https://example.com/macos.tar.gz".into(),
+                archive_size: None,
+            },
+            modules::ModuleStatus {
+                id: "android".into(),
+                display_name: "Android Playback Engine".into(),
+                version: "6.0.6".into(),
+                installed: false,
+                source: None,
+                path: None,
+                archive_filename: "unbound-player-android.tar.gz".into(),
+                archive_url: "https://example.com/android.tar.gz".into(),
+                archive_size: None,
+            },
+            modules::ModuleStatus {
+                id: "ios".into(),
+                display_name: "iOS Playback Engine".into(),
+                version: "6.0.6".into(),
+                installed: false,
+                source: None,
+                path: None,
+                archive_filename: "unbound-player-ios.tar.gz".into(),
+                archive_url: "https://example.com/ios.tar.gz".into(),
+                archive_size: None,
+            },
+        ],
+        toolchains: vec![
+            modules::ToolchainStatus {
+                id: "jdk".into(),
+                display_name: "OpenJDK (17+)".into(),
+                installed: true,
+                managed: true,
+                path: Some(PathBuf::from("/cache/toolchains/jdk")),
+                version: Some("javac 17.0.13".into()),
+                license_required: false,
+                install_hint: "unbound modules install jdk".into(),
+            },
+            modules::ToolchainStatus {
+                id: "android-sdk".into(),
+                display_name: "Android SDK".into(),
+                installed: false,
+                managed: false,
+                path: None,
+                version: None,
+                license_required: true,
+                install_hint: "unbound modules install android-tools --accept-android-license"
+                    .into(),
+            },
+            modules::ToolchainStatus {
+                id: "android-ndk".into(),
+                display_name: "Android NDK (optional, for native C/C++ plugins)".into(),
+                installed: false,
+                managed: false,
+                path: None,
+                version: None,
+                license_required: true,
+                install_hint: "unbound modules install android-ndk --accept-android-license".into(),
+            },
+            modules::ToolchainStatus {
+                id: "xcode".into(),
+                display_name: "Xcode (iOS SDK, macOS only)".into(),
+                installed: false,
+                managed: false,
+                path: None,
+                version: None,
+                license_required: false,
+                install_hint: "Requires macOS with Xcode".into(),
+            },
+            modules::ToolchainStatus {
+                id: "dotnet".into(),
+                display_name: ".NET 10 Runtime".into(),
+                installed: true,
+                managed: false,
+                path: Some(PathBuf::from("/home/user/.dotnet")),
+                version: Some("10".into()),
+                license_required: false,
+                install_hint: "Install .NET 10 Runtime".into(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn modules_button_is_shown_only_when_engine_supports_modules() {
+    let (mut hub, ctx) = fixture();
+    hub.page = Page::Engines;
+    hub.engines[0].supports_modules = false;
+    let screen = Screen::draw(&ctx, vec2(1160., 760.), &mut hub);
+    assert!(
+        !screen
+            .0
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Modules")),
+        "older engines without modules support must not display a Modules button"
+    );
+
+    hub.engines[0].supports_modules = true;
+    let screen = Screen::draw(&ctx, vec2(1160., 760.), &mut hub);
+    screen.control("Modules");
+}
+
+#[test]
+fn modules_and_android_eula_dialogs_fit_minimum_window_and_stay_monochrome() {
+    for light in [false, true] {
+        let ctx = egui::Context::default();
+        let mut hub = Hub::from_settings(
+            &ctx,
+            Options::default(),
+            Settings {
+                light,
+                ..Default::default()
+            },
+            ProjectsStore::default(),
+        );
+        let engine = Engine {
+            version: "6.0.6".into(),
+            executable: "engine".into(),
+            managed: true,
+            protocol: 1,
+            supports_modules: true,
+        };
+        hub.engines.push(engine.clone());
+        hub.page = Page::Engines;
+        hub.scanned = true;
+
+        for show_consent in [false, true] {
+            hub.dialog = Some(Dialog::Modules(ModulesDialog {
+                engine: engine.clone(),
+                report: Some(sample_modules_report()),
+                loading: None,
+                operation: None,
+                error: None,
+                consent: show_consent.then(|| AndroidLicenseConsent {
+                    target: "android-sdk".into(),
+                    display_name: "Android SDK".into(),
+                    accepted: false,
+                }),
+            }));
+            for size in [vec2(1160., 760.), vec2(700., 480.)] {
+                let screen_rect = Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut modal_rect = Rect::NOTHING;
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen_rect),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            hub.draw(ui);
+                            modal_rect = hub.show_dialog(&ctx).unwrap();
+                        },
+                    );
+                    out.textures_delta.clear();
+                    for item in ctx.tessellate(out.shapes, out.pixels_per_point) {
+                        if let egui::epaint::Primitive::Mesh(mesh) = item.primitive {
+                            for v in mesh.vertices {
+                                let c = v.color;
+                                assert!(
+                                    c.r() == c.g() && c.g() == c.b(),
+                                    "non-monochrome color {c:?} in modules dialog (light={light}, consent={show_consent})"
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    screen_rect.shrink(10.).contains_rect(modal_rect),
+                    "modules dialog (consent={show_consent}) clips at {size:?}: {modal_rect:?}"
+                );
+            }
+        }
+    }
 }

@@ -179,6 +179,16 @@ impl Hub {
                 )
             };
             let can_set_default = !current && engine.protocol == 1;
+            let show_modules = engine.supports_modules;
+            let inline_set_default =
+                can_set_default && (!show_modules || ui.available_width() >= 580.);
+            let actions_width = CONTROL
+                + if show_modules { GAP + ROW_ACTION } else { 0. }
+                + if inline_set_default {
+                    GAP + ROW_ACTION
+                } else {
+                    0.
+                };
             let row = row(
                 ui,
                 t,
@@ -186,17 +196,27 @@ impl Hub {
                 &format!("Unbound {version}"),
                 &subtitle,
                 current,
-                CONTROL
-                    + if can_set_default {
-                        GAP + ROW_ACTION
-                    } else {
-                        0.
-                    },
+                actions_width,
             );
-            if can_set_default
+            let mut inset = ROW_INSET + CONTROL + GAP;
+            if show_modules {
+                if t.button(
+                    ui,
+                    right_action(row, inset, ROW_ACTION),
+                    "Modules",
+                    Some(Icon::Package),
+                    Kind::Secondary,
+                )
+                .clicked()
+                {
+                    self.open_modules(engine.clone());
+                }
+                inset += ROW_ACTION + GAP;
+            }
+            if inline_set_default
                 && t.button(
                     ui,
-                    right_action(row, ROW_INSET + GAP + CONTROL, ROW_ACTION),
+                    right_action(row, inset, ROW_ACTION),
                     "Set default",
                     None,
                     Kind::Quiet,
@@ -214,6 +234,10 @@ impl Hub {
                 Kind::Plain,
             );
             Popup::from_toggle_button_response(&more).show(|ui| {
+                if can_set_default && !inline_set_default && choice(ui, false, "Set default") {
+                    self.prefs.default_engine = Some(version.clone());
+                    self.save();
+                }
                 if choice(ui, false, "Show in folder")
                     && let Some(folder) = engine.executable.parent()
                 {

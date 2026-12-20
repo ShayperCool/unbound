@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 mod archive;
 mod engines;
 mod update;
+pub(crate) use engines::spawn as spawn_command;
 pub use engines::{Engine, engines, import, install, lease, remove, verify};
 pub use update::{bootstrap, failed_version, ready, stage_hub, staged_version};
 

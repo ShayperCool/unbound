@@ -19,7 +19,7 @@ use std::{
 };
 use unbound_hub::{
     distribution::{self, Catalog, Engine, Release},
-    packages,
+    modules, packages,
 };
 use unbound_project::{
     PackageProvider as Mode,
@@ -94,10 +94,121 @@ struct Form {
     focus: bool,
 }
 
+struct AndroidLicenseConsent {
+    target: String,
+    display_name: String,
+    accepted: bool,
+}
+
+struct ModulesDialog {
+    engine: Engine,
+    report: Option<modules::ModulesStatusReport>,
+    loading: Option<Task<modules::ModulesStatusReport>>,
+    operation: Option<(String, Task<()>)>,
+    error: Option<String>,
+    consent: Option<AndroidLicenseConsent>,
+}
+
+impl ModulesDialog {
+    fn open(engine: Engine) -> Self {
+        let mut dialog = Self {
+            engine,
+            report: None,
+            loading: None,
+            operation: None,
+            error: None,
+            consent: None,
+        };
+        dialog.refresh();
+        dialog
+    }
+
+    fn refresh(&mut self) {
+        if self.loading.is_some() || self.operation.is_some() {
+            return;
+        }
+        let engine = self.engine.clone();
+        self.loading = Some(Task::start("Checking modules", move |_| {
+            modules::list(&engine)
+        }));
+    }
+
+    fn start_install(
+        &mut self,
+        target: String,
+        display_name: String,
+        accept_android_license: bool,
+    ) {
+        if self.operation.is_some() {
+            return;
+        }
+        self.error = None;
+        let engine = self.engine.clone();
+        let label = format!("Install {display_name}");
+        let target_arg = target.clone();
+        self.operation = Some((
+            label,
+            Task::start(&format!("Installing {display_name}"), move |status| {
+                modules::install(
+                    &engine,
+                    &target_arg,
+                    accept_android_license,
+                    &mut |ev| {
+                        let stage = if ev.message.trim().is_empty() {
+                            format!("{} · {}", ev.target, ev.stage)
+                        } else {
+                            ev.message.clone()
+                        };
+                        status.report(
+                            &stage,
+                            ev.bytes_downloaded.unwrap_or(0),
+                            ev.total_bytes.unwrap_or(0),
+                        );
+                    },
+                    &status.cancelled,
+                )
+            }),
+        ));
+    }
+
+    fn start_remove(&mut self, target: String, display_name: String) {
+        if self.operation.is_some() {
+            return;
+        }
+        self.error = None;
+        let engine = self.engine.clone();
+        let label = format!("Remove {display_name}");
+        let target_arg = target.clone();
+        self.operation = Some((
+            label,
+            Task::start(&format!("Removing {display_name}"), move |status| {
+                modules::remove(
+                    &engine,
+                    &target_arg,
+                    &mut |ev| {
+                        let stage = if ev.message.trim().is_empty() {
+                            format!("{} · {}", ev.target, ev.stage)
+                        } else {
+                            ev.message.clone()
+                        };
+                        status.report(
+                            &stage,
+                            ev.bytes_downloaded.unwrap_or(0),
+                            ev.total_bytes.unwrap_or(0),
+                        );
+                    },
+                    &status.cancelled,
+                )
+            }),
+        ));
+    }
+}
+
 enum Dialog {
     Form(Form),
     RemoveProject(ProjectEntry),
     RemoveEngine(Engine),
+    Modules(ModulesDialog),
     Opening,
     Gate(Event),
     Error {
@@ -527,9 +638,66 @@ impl Hub {
         });
     }
 
+    fn open_modules(&mut self, engine: Engine) {
+        self.dialog = Some(Dialog::Modules(ModulesDialog::open(engine)));
+    }
+
+    fn poll_modules(&mut self) {
+        let Some(Dialog::Modules(m)) = &mut self.dialog else {
+            return;
+        };
+        if let Some(result) = m.loading.as_ref().and_then(Task::poll) {
+            m.loading = None;
+            match result {
+                Ok(report) => {
+                    m.report = Some(report);
+                    m.error = None;
+                }
+                Err(e) => {
+                    m.error = Some(format!("{e:#}"));
+                }
+            }
+        }
+        if let Some(result) = m.operation.as_ref().and_then(|(_, t)| t.poll()) {
+            let (label, task) = m.operation.take().unwrap();
+            let engine_version = m.engine.version.clone();
+            match result {
+                Ok(()) => {
+                    m.error = None;
+                    m.refresh();
+                    self.history.push_front(History {
+                        label: format!("Unbound {engine_version} · {label}"),
+                        result: "Complete".into(),
+                        retry: None,
+                        failed: false,
+                    });
+                }
+                Err(_) if task.cancelling() => {
+                    self.history.push_front(History {
+                        label: format!("Unbound {engine_version} · {label}"),
+                        result: "Cancelled".into(),
+                        retry: None,
+                        failed: false,
+                    });
+                }
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    m.error = Some(message.clone());
+                    self.history.push_front(History {
+                        label: format!("Unbound {engine_version} · {label}"),
+                        result: message,
+                        retry: None,
+                        failed: true,
+                    });
+                }
+            }
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         self.poll_picker();
         self.poll_launch();
+        self.poll_modules();
         if self.checked.elapsed() >= Duration::from_secs(12 * 3600) {
             self.refresh();
         }
@@ -619,12 +787,17 @@ impl Hub {
         if self.dialog.is_none() {
             self.dialog = self.errors.pop_front();
         }
+        let modules_busy = matches!(
+            &self.dialog,
+            Some(Dialog::Modules(m)) if m.loading.is_some() || m.operation.is_some()
+        );
         let busy = self.query.is_some()
             || self.check.is_some()
             || self.package_check.is_some()
             || self.picker.is_some()
             || self.opening.is_some()
-            || self.active.is_some();
+            || self.active.is_some()
+            || modules_busy;
         ctx.request_repaint_after(Duration::from_millis(if busy {
             70
         } else if self.editors.is_empty() {
@@ -676,7 +849,45 @@ impl eframe::App for Hub {
             self.error("Could not activate Hub update", format!("{e:#}"));
         }
         if self.options.frames.is_some() || self.options.screenshot.is_some() {
-            if self.frames >= self.options.frames.unwrap_or(4).max(2) && self.scanned {
+            if self.options.screenshot.is_some()
+                && self.scanned
+                && let Ok(view) = std::env::var("UNBOUND_HUB_SCREENSHOT_VIEW")
+            {
+                match view.as_str() {
+                    "engines" => {
+                        self.page = Page::Engines;
+                    }
+                    "modules" | "android-eula" => {
+                        self.page = Page::Engines;
+                        if self.dialog.is_none()
+                            && let Some(engine) =
+                                self.engines.iter().find(|e| e.supports_modules).cloned()
+                        {
+                            self.open_modules(engine);
+                        }
+                        if view == "android-eula"
+                            && let Some(Dialog::Modules(m)) = &mut self.dialog
+                            && m.report.is_some()
+                            && m.consent.is_none()
+                        {
+                            m.consent = Some(AndroidLicenseConsent {
+                                target: "android-sdk".into(),
+                                display_name: "Android SDK".into(),
+                                accepted: false,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let modules_ready = !matches!(
+                &self.dialog,
+                Some(Dialog::Modules(m)) if m.loading.is_some()
+            );
+            if self.frames >= self.options.frames.unwrap_or(4).max(2)
+                && self.scanned
+                && modules_ready
+            {
                 if let Some(path) = self.options.screenshot.take() {
                     self.waiting_capture = true;
                     let ctx = ctx.clone();
@@ -809,6 +1020,7 @@ fn hidden_hub_processes_launch_results_without_a_paint_pass() {
             version: "1.0.0".into(),
             managed: false,
             protocol: 1,
+            supports_modules: false,
         },
         unity: None,
         mode: Mode::Unbound,
