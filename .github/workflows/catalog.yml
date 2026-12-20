@@ -46,9 +46,5 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - run: python3 -m pip install cryptography==46.0.5
-      - name: Verify the signed receipt and public archives before updating the catalog
-        env:
-          UNBOUND_CATALOG_PUBLIC_KEY: ${{ vars.UNBOUND_CATALOG_PUBLIC_KEY }}
-          CATALOG_SIGNING_KEY: ${{ secrets.CATALOG_SIGNING_KEY }}
+      - name: Verify the receipt and public archives before updating the catalog
         run: python3 -B tools/release/catalog.py promote --tag "$TAG"

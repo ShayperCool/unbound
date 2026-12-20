@@ -397,8 +397,8 @@ cargo build --release --locked -p unbound -p unbound-hub
 Contributor tooling (shared build cache, probe runners, the landing gate) is described in
 [AGENTS.md](AGENTS.md) and [tools/validation/README.md](tools/validation/README.md). Release
 archives share [one workflow](.github/workflows/release.yml). Engine tags use `vX.Y.Z` and
-Hub tags use `hub-vX.Y.Z`. See [release and signing instructions](tools/release/README.md)
-for trusted catalogs, build configuration and verification.
+Hub tags use `hub-vX.Y.Z`. See [release instructions](tools/release/README.md)
+for catalog updates, build configuration and verification.
 
 ## License
 

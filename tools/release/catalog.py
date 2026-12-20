@@ -1,4 +1,4 @@
-"""Create a signed release receipt and promote only publicly verified archives."""
+"""Create a release receipt and promote only publicly verified archives."""
 
 import argparse
 from pathlib import Path
@@ -6,7 +6,7 @@ import re
 import urllib.request
 
 import package
-import signed_index as signed
+import release_index as registry
 
 RELEASES = 'https://github.com/ShayperCool/unbound/releases'
 VERSION = r'(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)'
@@ -46,7 +46,7 @@ def receipt(tag, dist):
         for platform in package.PLATFORM_DOTNET_RIDS:
             name = archive_name(product, version, platform)
             with (dist / name).open('rb') as source:
-                artifact = signed.check_artifact(source)
+                artifact = registry.check_artifact(source)
             if (dist / f'{name}.sha256').read_text().split() != [artifact['sha256'], name]:
                 raise ValueError(f'Checksum mismatch for {name}')
             artifact['url'] = f'{RELEASES}/download/{tag}/{name}'
@@ -55,18 +55,26 @@ def receipt(tag, dist):
     return result
 
 
-def reuse_hub(platform, dist, key):
-    _, index = signed.previous_index(key)
-    if index is None:
+def reuse_hub(platform, dist):
+    _, index = registry.previous_index()
+    if index is None or not index['hub']:
         return False  # The first engine release can bootstrap its own Hub.
     available = [r for r in index['hub'] if r['platform'] == platform and r['protocol'] == 1]
+    if not available:
+        raise ValueError(f'No compatible Hub archive for {platform}')
     current = max(available, key=lambda x: tuple(map(int, x['version'].split('.'))))
     name = archive_name('hub', current['version'], platform)
     info = current['artifact']
+    prefix = f'{RELEASES}/download/'
+    tag = stable_tag(info['url'].removeprefix(prefix).split('/')[0])
+    allowed = {'hub-v' + current['version']}
+    allowed.update('v' + r['version'] for r in index['engines'] if r['platform'] == platform)
+    if info['url'] != f'{prefix}{tag}/{name}' or tag not in allowed:
+        raise ValueError('Invalid Hub release URL')
     path = dist / name
     dist.mkdir(parents=True, exist_ok=True)
     with path.open('wb') as target:
-        actual = signed.fetch(info['url'], target)
+        actual = registry.fetch(info['url'], target)
     if dict(actual, url=info['url']) != info:
         raise ValueError(f'Invalid Hub download for {platform}')
     (dist / f'{name}.sha256').write_text(f"{info['sha256']}  {name}\n")
@@ -74,19 +82,24 @@ def reuse_hub(platform, dist, key):
 
 
 def promote(tag, release, previous):
-    """Verify availability and bytes before adding any records to the signed index."""
+    """Verify availability and bytes before adding any records to the index."""
     expected = set(package.PLATFORM_DOTNET_RIDS)
     for product in ['hub', 'engines']:
         entries = release[product]
         platforms = set() if product == 'engines' and tag.startswith('hub-') else expected
-        if {r['platform'] for r in entries} != platforms or len(entries) != len(platforms):
+        if (len({r['version'] for r in entries}) > 1 or
+                {r['platform'] for r in entries} != platforms or len(entries) != len(platforms)):
             raise ValueError(f'Incomplete {product} release')
         for entry in entries:
             version, platform = entry['version'], entry['platform']
+            if (not re.fullmatch(VERSION, version) or entry['protocol'] != 1
+                    or (product == 'engines' and tag != 'v' + version)
+                    or (tag.startswith('hub-') and tag != 'hub-v' + version)):
+                raise ValueError('Release version or protocol does not match the requested tag')
             name = archive_name(product, version, platform)
             url = f'{RELEASES}/download/{tag}/{name}'
-            if entry['artifact'] != dict(signed.fetch(url), url=url):
-                raise ValueError(f'Published archive does not match signed receipt for {name}')
+            if entry['artifact'] != dict(registry.fetch(url), url=url):
+                raise ValueError(f'Published archive does not match receipt for {name}')
             saved = next((r for r in previous[product] if
                           r['version'] == version and r['platform'] == platform), None)
             if saved is None:
@@ -103,23 +116,21 @@ def main():
     parser.add_argument('--platform', choices=list(package.PLATFORM_DOTNET_RIDS))
     parser.add_argument('--dist', type=Path, default=Path('dist'))
     args = parser.parse_args()
-    key = signed.public_key('UNBOUND_CATALOG_PUBLIC_KEY')
     if args.command == 'reuse-hub':
-        signed.public_key('UNBOUND_PACKAGES_PUBLIC_KEY')
         if not args.platform:
             parser.error('reuse-hub requires --platform')
         if args.tag.startswith('v'):
-            reuse_hub(args.platform, args.dist, key)
+            reuse_hub(args.platform, args.dist)
     elif args.command == 'receipt':
         release = receipt(args.tag, args.dist)
-        (args.dist / RECEIPT).write_bytes(signed.sign(release, key))
+        (args.dist / RECEIPT).write_bytes(registry.encode(release))
     else:
         url = f'{RELEASES}/download/{args.tag}/{RECEIPT}'
         with urllib.request.urlopen(url, timeout=30) as source:
-            release = signed.verify(source.read(1 << 20), key)
-        parent, previous = signed.previous_index(key)
+            release = registry.decode(source.read(1 << 20))
+        parent, previous = registry.previous_index()
         index = promote(args.tag, release, previous or empty())
-        signed.publish(signed.sign(index, key), parent, args.tag)
+        registry.publish(index, parent, args.tag)
 
 
 if __name__ == '__main__':

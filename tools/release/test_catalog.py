@@ -1,6 +1,5 @@
-"""Exercise promotion from signed GitHub release receipts with local artifacts and Git."""
+"""Exercise promotion from GitHub release receipts with local artifacts and Git."""
 
-import base64
 import hashlib
 import os
 from pathlib import Path
@@ -10,12 +9,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog
-import signed_index as signed
+import release_index as registry
 
 
 class CatalogTests(unittest.TestCase):
@@ -25,18 +21,13 @@ class CatalogTests(unittest.TestCase):
         root = Path(temp.name)
         self.dist = root / 'dist'
         self.dist.mkdir()
-        self.seed = os.urandom(32)
-        self.key = Ed25519PrivateKey.from_private_bytes(self.seed).public_key()
-        env = patch.dict(os.environ, CATALOG_SIGNING_KEY=base64.b64encode(self.seed).decode())
-        env.start()
-        self.addCleanup(env.stop)
         # Exercise the real branch creation and update without touching the user's remote.
         previous = Path.cwd()
         self.addCleanup(os.chdir, previous)
         os.chdir(root)
-        signed.git('init', '-q', '-b', 'main')
-        signed.git('init', '-q', '--bare', '-b', 'catalog', 'remote')
-        signed.git('remote', 'add', 'origin', str(root / 'remote'))
+        registry.git('init', '-q', '-b', 'main')
+        registry.git('init', '-q', '--bare', '-b', 'catalog', 'remote')
+        registry.git('remote', 'add', 'origin', str(root / 'remote'))
 
     def archive(self, version, product):
         for platform in catalog.package.PLATFORM_DOTNET_RIDS:
@@ -48,15 +39,15 @@ class CatalogTests(unittest.TestCase):
 
     def read_asset(self, url, destination=None):
         with (self.dist / url.split('/')[-1]).open('rb') as stream:
-            return signed.check_artifact(stream, destination)
+            return registry.check_artifact(stream, destination)
 
     def promote(self, tag):
-        parent, previous = signed.previous_index(self.key)
-        doc = signed.sign(catalog.receipt(tag, self.dist), self.key)
-        with patch.object(signed, 'fetch', self.read_asset):
-            result = catalog.promote(tag, signed.verify(doc, self.key), previous or catalog.empty())
-        signed.publish(signed.sign(result, self.key), parent, tag)
-        return signed.previous_index(self.key)
+        parent, previous = registry.previous_index()
+        doc = registry.encode(catalog.receipt(tag, self.dist))
+        with patch.object(registry, 'fetch', self.read_asset):
+            result = catalog.promote(tag, registry.decode(doc), previous or catalog.empty())
+        registry.publish(result, parent, tag)
+        return registry.previous_index()
 
     def test_publish_and_reuse(self):
         self.archive('1.0.0', 'hub')
@@ -75,21 +66,37 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(new['engines'], next_index['engines'])
         self.assertEqual(len(new['hub']), 6)
         target = self.dist / 'download'
-        with patch.object(signed, 'fetch', self.read_asset):
-            self.assertTrue(catalog.reuse_hub('linux-x86_64', target, self.key))
+        with patch.object(registry, 'fetch', self.read_asset):
+            self.assertTrue(catalog.reuse_hub('linux-x86_64', target))
         file = 'unbound-hub-1.0.1-linux-x86_64.tar.gz'
         self.assertEqual((self.dist / file).read_bytes(), (target / file).read_bytes())
         with self.assertRaises(subprocess.CalledProcessError):
-            signed.publish(signed.sign(old, self.key), first, 'v6.0.6')
-        self.assertEqual(signed.previous_index(self.key)[1], new)
+            registry.publish(old, first, 'v6.0.6')
+        self.assertEqual(registry.previous_index()[1], new)
+
+    def test_reuse_only_from_the_tagged_repository(self):
+        index = catalog.empty()
+        with patch.object(registry, 'previous_index', return_value=('head', index)), \
+                patch.object(registry, 'fetch') as fetch:
+            self.assertFalse(catalog.reuse_hub('linux-x86_64', self.dist))
+            self.archive('1.0.0', 'hub')
+            index.update(catalog.receipt('hub-v1.0.0', self.dist))
+            info = index['hub'][0]['artifact']
+            url = info['url']
+            for bad in ['file:///tmp/bad', url.replace('ShayperCool', 'other'),
+                        url.replace('hub-v1.0.0', 'v1.0.0')]:
+                info['url'] = bad
+                with self.assertRaises(ValueError):
+                    catalog.reuse_hub('linux-x86_64', self.dist)
+            fetch.assert_not_called()
 
     def test_reject_tampering_incomplete_or_stale_releases(self):
         self.archive('1.0.0', 'hub')
         _, index = self.promote('hub-v1.0.0')
-        with self.assertRaises(InvalidSignature):
-            signed.previous_index(Ed25519PrivateKey.generate().public_key())
-        with self.assertRaises(InvalidSignature):
-            signed.sign(index, Ed25519PrivateKey.generate().public_key())
+        with self.assertRaisesRegex(ValueError, 'Unsupported'):
+            registry.decode(b'{"schema":99}')
+        with self.assertRaisesRegex(ValueError, 'version'):
+            catalog.promote('hub-v2.0.0', index, catalog.empty())
         with self.assertRaisesRegex(ValueError, 'Incomplete'):
             catalog.promote('hub-v1.0.0', catalog.empty(), index)
         with self.assertRaisesRegex(ValueError, 'version'):
@@ -99,14 +106,14 @@ class CatalogTests(unittest.TestCase):
         file.write_bytes(b'changed archive')
         with self.assertRaisesRegex(ValueError, 'Checksum'):
             catalog.receipt('hub-v1.0.0', self.dist)
-        with patch.object(signed, 'fetch', self.read_asset):
-            with self.assertRaisesRegex(ValueError, 'signed receipt'):
+        with patch.object(registry, 'fetch', self.read_asset):
+            with self.assertRaisesRegex(ValueError, 'receipt'):
                 catalog.promote('hub-v1.0.0', release, index)
         (file.parent / f'{file.name}.sha256').write_text(
             f'{hashlib.sha256(file.read_bytes()).hexdigest()}  {file.name}\n')
         with self.assertRaisesRegex(ValueError, 'Cannot replace'):
             self.promote('hub-v1.0.0')
-        self.assertEqual(signed.previous_index(self.key)[1], index)
+        self.assertEqual(registry.previous_index()[1], index)
 
 
 if __name__ == '__main__':
