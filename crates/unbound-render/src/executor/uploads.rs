@@ -2392,7 +2392,7 @@ impl UnityRenderer {
                         buffer
                     }
                 };
-                let keep_gpu_indices = !detached
+                let keep_gpu_indices = !index_detached
                     && self.mesh_has_gpu_indices(handle)
                     && reuse_index
                         .as_ref()
