@@ -1,0 +1,100 @@
+name: Project is not launching
+description: Report a Unity project that fails to open, compile, or launch in Unbound.
+title: "[Launch]: "
+labels: ["bug", "launch"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a launch issue!
+
+        Before filling out the form, run **one command** from a terminal in your Unity project folder (or pass the path after `-p`):
+
+        ```sh
+        # Linux / macOS
+        unbound report -p /path/to/your-unity-project
+
+        # Windows (PowerShell)
+        unbound.exe report -p C:\path\to\your-unity-project
+        ```
+
+        > **Tips:**
+        > - `unbound report` is **read-only** (it does not modify `Assets/`, `Packages/`, or `ProjectSettings/`) and **automatically redacts** your home folder and project root to `<HOME>` and `<PROJECT>`.
+        > - To save directly to a file instead of copying from the terminal, add `-o report.txt`. On macOS you can also pipe straight to the clipboard with `| pbcopy`.
+        > - To target a specific scene or build target, add `--scene Assets/Scenes/Main.unity` or `--target Android`. If the smoke test hangs on your machine, add `--no-run`.
+
+        The command prints a block like this:
+
+        ```text
+        ===== BEGIN UNBOUND DIAGNOSTIC REPORT =====
+        Unbound:         6.0.6
+        OS:              macos/aarch64 (macOS 15.x)
+        .NET:            SDK 10.0.x
+        Target / Mode:   Standalone / EditorPlayMode
+        Graphics Device: Metal
+        Unity Version:   6000.0.71f1 (profile 6000.0)
+        Render Pipeline: URP (17.0.3)
+        ...
+        [Compile] ...
+        [API Gaps] ...
+        [Doctor] ...
+        [Launch Smoke Test] ...
+        ===== END UNBOUND DIAGNOSTIC REPORT =====
+        ```
+
+        Copy **everything between `BEGIN` and `END`** (inclusive) and paste it into the diagnostic report field below.
+
+  - type: dropdown
+    id: launch_method
+    attributes:
+      label: How did you try to launch the project?
+      options:
+        - Unbound Hub (`unbound`)
+        - Interactive Editor (`unbound edit`)
+        - Direct play (`unbound run`)
+        - Standalone build (`unbound build`)
+        - Test runner (`unbound test`)
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: works_in_unity
+    attributes:
+      label: Does this project open and run cleanly in the Unity Editor?
+      options:
+        - Yes, in Unity 6 (6000.0.x)
+        - Yes, in another Unity version
+        - No / Not tested
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostic_report
+    attributes:
+      label: Diagnostic report (`unbound report -p .`)
+      description: Paste everything from `===== BEGIN UNBOUND DIAGNOSTIC REPORT =====` through `===== END UNBOUND DIAGNOSTIC REPORT =====`. If `unbound report` itself crashed before printing a report, paste the full terminal output and `unbound --version` instead.
+      placeholder: |
+        ===== BEGIN UNBOUND DIAGNOSTIC REPORT =====
+        ...
+        ===== END UNBOUND DIAGNOSTIC REPORT =====
+      render: text
+    validations:
+      required: true
+
+  - type: textarea
+    id: what_happened
+    attributes:
+      label: What happened?
+      description: Briefly describe what went wrong (black screen, crash on startup, compile failure, missing window, etc.) and any extra context, logs, or screenshots.
+      placeholder: When I click Open in Unbound Hub (or run `unbound run -p .`), the window closes immediately with...
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro_notes
+    attributes:
+      label: Additional context / reproduction notes (optional)
+      description: Does this happen only in a specific scene, with `--player`, with a particular graphics backend (`--force-vulkan` / `--force-glcore`), or in a small repro project you can share?
+    validations:
+      required: false

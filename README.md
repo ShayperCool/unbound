@@ -100,6 +100,8 @@ scene in Build Settings and reloads scripts and assets as you save them.
 | Run Unity Test Framework tests and get NUnit XML | `unbound test -p .` |
 | Check for unsupported content | `unbound doctor -p .` |
 | Find missing or stubbed Unity APIs in your code | `unbound api-gaps -p .` |
+| Generate a redacted diagnostic report for a bug report | `unbound report -p .` |
+| Generate a package-readiness report for a package request | `unbound report --packages-only -p .` |
 
 By default, `unbound run` defines `UNITY_EDITOR` like Play mode. Add `--player` to
 compile as a player. Run `unbound run --help` for options including screenshots and
@@ -350,6 +352,23 @@ Windows builds have less test coverage.
   - [ ] 🚧 Interactive Editor windows and unmeasured built-in menus
 
 </details>
+
+## Reporting issues & requesting packages
+
+If your project does not launch, fails to compile, or needs a clean-room `com.unbound.*`
+replacement for a `com.unity.*` package, generate a privacy-redacted report and paste it into the
+matching [GitHub issue template](https://github.com/ShayperCool/unbound/issues/new/choose):
+
+```sh
+# Project is not launching / compile or runtime failure
+unbound report -p /path/to/your-unity-project
+
+# Request a clean-room com.unbound.* replacement for a com.unity.* package
+unbound report --packages-only -p /path/to/your-unity-project
+```
+
+Both commands are read-only and automatically replace your home folder and project root with
+`<HOME>` and `<PROJECT>`. Add `-o report.txt` to save the output to a file.
 
 ## How it works
 

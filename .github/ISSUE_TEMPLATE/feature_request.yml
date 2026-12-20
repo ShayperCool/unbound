@@ -1,0 +1,66 @@
+name: Feature request
+description: Suggest a new engine or editor feature, Unity API parity item, or workflow improvement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Have an idea that would make Unbound better for your project or workflow?
+        Check [docs/COMPATIBILITY_GAPS.md](https://github.com/ShayperCool/unbound/blob/main/docs/COMPATIBILITY_GAPS.md) and [docs/ROADMAP.md](https://github.com/ShayperCool/unbound/blob/main/docs/ROADMAP.md) first to see if it is already tracked.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Editor UI & Workflow
+        - Rendering & Shaders
+        - Scripting & Unity C# API
+        - Build & Export (Desktop / Mobile / Web)
+        - Physics / Animation / Audio / UI
+        - MCP & AI Integration
+        - CLI & Diagnostics
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to build or accomplish, and what is missing or painful today?
+      placeholder: Describe the workflow or game feature you want to support...
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposed_solution
+    attributes:
+      label: Proposed behavior / Unity parity reference
+      description: Describe how you expect this to work. If this corresponds to a Unity API, component, or editor feature, please include links to the official Unity 6 Manual or Scripting API docs.
+      placeholder: |
+        Expected behavior:
+        ...
+
+        Unity 6 reference (if applicable):
+        https://docs.unity3d.com/6000.0/Documentation/...
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Optional project diagnostics (`unbound info -p .` or `unbound api-gaps -p .`)
+      description: If you are requesting missing Unity APIs or project-specific support, pasting `unbound api-gaps -p .` or `unbound report --no-run -p .` helps us see exact usage counts.
+      render: text
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / extra notes (optional)
+      description: Any workarounds you've tried, or whether you'd be able to help test a PR or provide a minimal sample project.
+    validations:
+      required: false
