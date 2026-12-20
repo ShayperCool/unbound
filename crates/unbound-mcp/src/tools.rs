@@ -12,9 +12,11 @@ pub const DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS: u64 = 180_000;
 /// spuriously while the operation is still progressing.
 pub fn default_timeout_ms_for_tool(name: &str) -> u64 {
     match name {
-        "play_enter" | "play_stop" | "tests_run" | "scripts_compile" | "scene_open"
-        | "scene_save" | "scene_save_as" | "scene_save_all" | "asset_refresh"
-        | "asset_reimport" | "navmesh_bake" => DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS,
+        "play_enter" | "play_stop" | "play_step" | "playmode" | "screenshot" | "tests_run"
+        | "scripts_compile" | "scene_open" | "scene_save" | "scene_save_as" | "scene_save_all"
+        | "asset_refresh" | "asset_reimport" | "navmesh_bake" => {
+            DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS
+        }
         _ => DEFAULT_COMMAND_TIMEOUT_MS,
     }
 }
@@ -761,10 +763,20 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "play_enter",
-            "Snapshots all open scenes (including unsaved edits and isDirty flags) into private storage and enters Play mode.",
+            "Snapshots all open scenes (including unsaved edits and isDirty flags) and enters Play mode (or updates render_mode/fixed_fps if already playing).",
             json!({
                 "disableDomainReload": { "type": "boolean", "description": "Override Enter Play Mode Options to skip domain reload." },
-                "disableSceneReload": { "type": "boolean", "description": "Override Enter Play Mode Options to skip scene reload." }
+                "disableSceneReload": { "type": "boolean", "description": "Override Enter Play Mode Options to skip scene reload." },
+                "render_mode": {
+                    "type": "string",
+                    "enum": ["always", "on_demand", "none"],
+                    "description": "Optional rendering mode ('always', 'on_demand', or 'none')."
+                },
+                "fixed_fps": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Optional deterministic simulation step rate in FPS (defaults to 60 in on_demand/none)."
+                }
             }),
             &[],
         ),
@@ -783,9 +795,10 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "play_step",
-            "Advances Play mode by one or more frames while paused.",
+            "Advances Play mode by N frames or T simulated seconds in a tight deterministic loop (returning wall_ms, effective_fps, render_mode, and new errors).",
             json!({
-                "frames": { "type": "integer", "minimum": 1, "default": 1, "description": "Number of Play frames to step." }
+                "frames": { "type": "integer", "minimum": 1, "maximum": 100000, "description": "Number of Play frames to step (1..=100000)." },
+                "seconds": { "type": "number", "exclusiveMinimum": 0, "description": "Simulated seconds to advance (converted using active fixed_fps, default 60)." }
             }),
             &[],
         ),
@@ -1424,7 +1437,7 @@ fn build_all_tools() -> Vec<ToolDefinition> {
         ),
         main_tool(
             "screenshot",
-            "Captures a PNG screenshot from editor_camera, game_view, or a specific scene camera and returns MCP image content + metadata.",
+            "Captures a PNG screenshot from editor_camera, game_view, or a specific scene camera (lazily initializing the offscreen renderer in on_demand mode) and returns MCP image content + metadata.",
             json!({
                 "source": {
                     "type": "string",
@@ -1435,7 +1448,8 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                 "cameraPath": { "type": "string", "description": "Hierarchy path or name of a Camera GameObject (implies source='camera')." },
                 "width": { "type": "integer", "minimum": 16, "maximum": 4096 },
                 "height": { "type": "integer", "minimum": 16, "maximum": 4096 },
-                "savePath": { "type": "string", "description": "Optional file path to also write the PNG bytes to disk." }
+                "savePath": { "type": "string", "description": "Optional file path to also write the PNG bytes to disk." },
+                "force_render": { "type": "boolean", "default": false, "description": "When true, forces a one-shot lazy render even if render_mode is 'none'." }
             }),
             &[],
         ),

@@ -79,10 +79,22 @@ struct DomainInfo {
 const DOMAINS: &[DomainInfo] = &[
     DomainInfo {
         id: "session",
-        summary: "Session lifecycle, status, Play mode enter/stop/pause/resume/step, and runtime stats.",
-        domain_tool: None,
+        summary: "Session lifecycle, status, Play mode enter/stop/pause/resume/step, render_mode switching, and runtime stats.",
+        domain_tool: Some("playmode"),
         keywords: &[
-            "play", "pause", "resume", "step", "status", "close", "fps", "stats",
+            "play",
+            "playmode",
+            "pause",
+            "resume",
+            "step",
+            "render_mode",
+            "on_demand",
+            "no_render",
+            "fixed_fps",
+            "status",
+            "close",
+            "fps",
+            "stats",
         ],
     },
     DomainInfo {
@@ -300,6 +312,16 @@ const SETTINGS_DOMAINS: &[&str] = &[
 
 const SETTINGS_ACTIONS: &[&str] = &["get", "set"];
 const BUILD_ACTIONS: &[&str] = &["list_targets", "run"];
+const PLAYMODE_ACTIONS: &[&str] = &[
+    "enter",
+    "stop",
+    "pause",
+    "resume",
+    "step",
+    "set_render_mode",
+    "status",
+];
+const RENDER_MODES: &[&str] = &["always", "on_demand", "none"];
 const BUILD_TARGETS: &[&str] = &[
     "macos",
     "linux",
@@ -695,7 +717,7 @@ fn build_meta_tools() -> Vec<ToolDefinition> {
 }
 
 fn build_domain_tools() -> Vec<ToolDefinition> {
-    let mut out = Vec::with_capacity(2 + ACTION_FACADES.len());
+    let mut out = Vec::with_capacity(3 + ACTION_FACADES.len());
     out.push(ToolDefinition {
         name: "settings".to_string(),
         description: "Unified Unity settings facade across project, tags_layers, build, quality, player, physics, render, and navmesh settings (action: 'get' | 'set').".to_string(),
@@ -784,6 +806,68 @@ fn build_domain_tools() -> Vec<ToolDefinition> {
                     "type": "integer",
                     "minimum": 100,
                     "maximum": 1800000,
+                    "description": "Maximum milliseconds to wait for command completion."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    });
+
+    out.push(ToolDefinition {
+        name: "playmode".to_string(),
+        description: "Play mode, fast simulation stepping, and live render_mode control facade. Actions: enter, stop, pause, resume, step, set_render_mode, status.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": PLAYMODE_ACTIONS,
+                    "description": "Play mode / simulation control action to perform."
+                },
+                "render_mode": {
+                    "type": "string",
+                    "enum": RENDER_MODES,
+                    "description": "Rendering mode for 'enter' or 'set_render_mode' ('always', 'on_demand', 'none')."
+                },
+                "fixed_fps": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Deterministic simulation FPS for 'enter' or 'set_render_mode' (defaults to 60 in on_demand/none)."
+                },
+                "frames": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100000,
+                    "description": "Number of Play frames to advance in a tight loop for action 'step'."
+                },
+                "seconds": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Simulated seconds to advance in a tight loop for action 'step'."
+                },
+                "disableDomainReload": {
+                    "type": "boolean",
+                    "description": "Override Enter Play Mode Options to skip domain reload for action 'enter'."
+                },
+                "disableSceneReload": {
+                    "type": "boolean",
+                    "description": "Override Enter Play Mode Options to skip scene reload for action 'enter'."
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Optional nested object holding action-specific fields."
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Wait for compilation or domain reload to finish before executing."
+                },
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 600000,
+                    "default": DEFAULT_COMMAND_TIMEOUT_MS,
                     "description": "Maximum milliseconds to wait for command completion."
                 }
             },
@@ -913,7 +997,8 @@ pub fn is_meta_tool(name: &str) -> bool {
 }
 
 pub fn is_domain_tool(name: &str) -> bool {
-    matches!(name, "settings" | "build") || ACTION_FACADES.iter().any(|spec| spec.name == name)
+    matches!(name, "settings" | "build" | "playmode")
+        || ACTION_FACADES.iter().any(|spec| spec.name == name)
 }
 
 pub fn is_registered_tool(name: &str) -> bool {
@@ -927,6 +1012,9 @@ pub fn tool_domain(name: &str) -> &'static str {
     }
     if name == "build" {
         return "build";
+    }
+    if name == "playmode" {
+        return "session";
     }
     if let Some(spec) = ACTION_FACADES.iter().find(|s| s.name == name) {
         return spec.domain;
@@ -1398,6 +1486,127 @@ fn resolve_build_domain_call(obj: &Map<String, Value>) -> Result<(&'static str, 
     Ok(("build", Value::Object(merged)))
 }
 
+fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static str, Value), String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "action",
+        "render_mode",
+        "renderMode",
+        "fixed_fps",
+        "fixedFps",
+        "frames",
+        "seconds",
+        "disableDomainReload",
+        "disableSceneReload",
+        "params",
+        "wait",
+        "timeoutMs",
+    ];
+    const PARAM_KEYS: &[&str] = &[
+        "render_mode",
+        "renderMode",
+        "fixed_fps",
+        "fixedFps",
+        "frames",
+        "seconds",
+        "disableDomainReload",
+        "disableSceneReload",
+        "wait",
+        "timeoutMs",
+    ];
+
+    for key in obj.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "Unexpected top-level parameter '{key}' for domain tool 'playmode'."
+            ));
+        }
+    }
+
+    let action = obj.get("action").and_then(Value::as_str).ok_or_else(|| {
+        format!(
+            "Domain tool 'playmode' requires string 'action'. Allowed actions: {}",
+            PLAYMODE_ACTIONS.join(", ")
+        )
+    })?;
+    if !PLAYMODE_ACTIONS.contains(&action) {
+        return Err(format!(
+            "Invalid action '{action}' for domain tool 'playmode'. Allowed actions: {}",
+            PLAYMODE_ACTIONS.join(", ")
+        ));
+    }
+
+    let mut merged = Map::new();
+    if let Some(params_val) = obj.get("params") {
+        if let Some(map) = params_val.as_object() {
+            for (k, v) in map {
+                if !PARAM_KEYS.contains(&k.as_str()) {
+                    return Err(format!(
+                        "Unexpected parameter '{k}' inside 'params' for domain tool 'playmode'."
+                    ));
+                }
+                if !v.is_null() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        } else if !params_val.is_null() {
+            return Err(
+                "Parameter 'params' for domain tool 'playmode' must be a JSON object.".into(),
+            );
+        }
+    }
+    for key in PARAM_KEYS {
+        if let Some(val) = obj.get(*key) {
+            if val.is_null() {
+                merged.remove(*key);
+            } else {
+                merged.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+
+    if let Some(mode_val) = merged
+        .get("render_mode")
+        .or_else(|| merged.get("renderMode"))
+    {
+        let mode_str = mode_val.as_str().ok_or_else(|| {
+            "Parameter 'render_mode' for 'playmode' must be a string ('always', 'on_demand', or 'none')."
+                .to_string()
+        })?;
+        crate::state::RenderMode::parse(mode_str)?;
+    }
+
+    if let Some(fps_val) = merged.get("fixed_fps").or_else(|| merged.get("fixedFps")) {
+        let fps = fps_val.as_f64().ok_or_else(|| {
+            "Parameter 'fixed_fps' for 'playmode' must be a positive number.".to_string()
+        })?;
+        if !(fps.is_finite() && fps > 0.0) {
+            return Err(format!(
+                "Invalid fixed_fps '{fps}': expected a positive finite number."
+            ));
+        }
+    }
+
+    match action {
+        "enter" => Ok(("play_enter", Value::Object(merged))),
+        "stop" => Ok(("play_stop", Value::Object(merged))),
+        "pause" => Ok(("play_pause", Value::Object(merged))),
+        "resume" => Ok(("play_resume", Value::Object(merged))),
+        "step" => Ok(("play_step", Value::Object(merged))),
+        "status" => Ok(("session_status", Value::Object(merged))),
+        "set_render_mode" => {
+            if merged.get("render_mode").is_none() && merged.get("renderMode").is_none() {
+                return Err(
+                    "playmode action 'set_render_mode' requires 'render_mode' ('always', 'on_demand', or 'none')."
+                        .into(),
+                );
+            }
+            merged.insert("action".to_string(), Value::String(action.to_string()));
+            Ok(("playmode", Value::Object(merged)))
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Translates a domain-consolidated action tool invocation into its exact underlying
 /// `EditSession` tool name and forwarded JSON arguments object.
 pub fn resolve_domain_call(name: &str, arguments: Value) -> Result<(&'static str, Value), String> {
@@ -1435,6 +1644,10 @@ pub fn resolve_domain_call(name: &str, arguments: Value) -> Result<(&'static str
 
     if name == "build" {
         return resolve_build_domain_call(&obj);
+    }
+
+    if name == "playmode" {
+        return resolve_playmode_domain_call(&obj);
     }
 
     let spec = ACTION_FACADES
@@ -1513,7 +1726,7 @@ pub fn translate_batch_execute_arguments(
             });
         }
 
-        if is_meta_tool(&op_tool) || op_tool == "build" {
+        if is_meta_tool(&op_tool) || op_tool == "build" || op_tool == "playmode" {
             return Err(BatchTranslateError {
                 code: "disallowed_in_batch",
                 message: format!(
@@ -1852,8 +2065,8 @@ mod tests {
             !compact.iter().any(|t| t.name == "build"),
             "build must live under Progressive Discovery, not eager compact tools/list"
         );
-        assert!(full.len() >= 148 + 12 + 2);
-        assert_eq!(full.len(), 162);
+        assert!(full.len() >= 148 + 13 + 2);
+        assert_eq!(full.len(), 163);
 
         let compact_json = serde_json::to_string(&json!({ "tools": compact })).unwrap();
         let full_json = serde_json::to_string(&json!({ "tools": full })).unwrap();
@@ -2038,7 +2251,7 @@ mod tests {
         let dir = search_tools(&json!({})).unwrap();
         assert_eq!(dir["mode"], "directory");
         assert_eq!(dir["totalUnderlyingTools"], 148);
-        assert_eq!(dir["totalDomainTools"], 12);
+        assert_eq!(dir["totalDomainTools"], 13);
         let domains = dir["domains"].as_array().unwrap();
         assert_eq!(domains.len(), DOMAINS.len());
         let sum_underlying: u64 = domains

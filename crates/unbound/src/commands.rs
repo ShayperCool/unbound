@@ -258,7 +258,20 @@ fn choose_graphics_device(
         );
     }
     let device = unbound_compat::select_device(&request, os, |d| {
-        let starts = !windowed || unbound_app::start_device_with_forced(d, forced == Some(d));
+        if !windowed {
+            // Without initializing a GPU yet, match Linux's headless OpenGL/X11 and software-GPU
+            // rules so deferred Vulkan/Lavapipe initialization uses matching device conventions.
+            if os == unbound_compat::HostOs::Linux
+                && d == unbound_compat::GraphicsDevice::OpenGLCore
+                && forced != Some(d)
+                && (unbound_app::software_gpu()
+                    || std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()))
+            {
+                return false;
+            }
+            return true;
+        }
+        let starts = unbound_app::start_device_with_forced(d, forced == Some(d));
         if !starts {
             tracing::warn!("the {d} graphics device did not start; trying the next one");
         }
@@ -1563,6 +1576,12 @@ pub struct RunArgs {
     pub forced_device: Option<unbound_compat::GraphicsDevice>,
     /// `--force-gfx-mt`: multithreaded rendering, as the Editor's `-force-gfx-mt` asks for it.
     pub force_gfx_mt: bool,
+    /// Rendering mode (`always`, `on_demand`, `none`).
+    pub render_mode: unbound_runtime::RenderMode,
+    /// Whether `--render-mode`, `--no-render`, or `--render-on-demand` was explicitly supplied.
+    pub render_mode_explicit: bool,
+    /// Force wgpu CPU software adapter fallback (`--software-gpu`).
+    pub software_gpu: bool,
     /// `--virtual-player`: Multiplayer Play Mode virtual players to activate at startup (1-based
     /// index or player name).
     pub virtual_players: Vec<String>,
@@ -2014,11 +2033,23 @@ pub fn import_player_scripted_assets(
 }
 
 fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
+    if run.software_gpu {
+        unbound_app::set_software_gpu(true);
+    }
     if let Some(fps) = run.fixed_fps
         && !(fps.is_finite() && fps > 0.0)
     {
         anyhow::bail!("--fixed-fps {fps}: expected a positive number of frames per second");
     }
+    let effective_fixed_fps = run
+        .fixed_fps
+        .or_else(|| (run.render_mode != unbound_runtime::RenderMode::Always).then_some(60.0));
+    let headless_offscreen_always = run.render_mode == unbound_runtime::RenderMode::Always
+        && run.render_mode_explicit
+        && run.headless.is_some()
+        && (run.screenshot.is_some() || !run.snapshots.is_empty());
+    let fast_sim_headless = run.render_mode != unbound_runtime::RenderMode::Always;
+    let is_headless_run = run.headless.is_some() || fast_sim_headless;
     if !run.virtual_players.is_empty() && args.player {
         anyhow::bail!("--virtual-player requires Editor Play mode (cannot be used with --player)");
     }
@@ -2056,7 +2087,7 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         None => project.settings.default_screen_for(&target),
     };
     // A window the host would shrink starts at its shrunk size (headless runs have no window).
-    let (width, height) = if run.headless.is_none() {
+    let (width, height) = if !is_headless_run {
         unbound_app::fitted_window_size(width, height)
     } else {
         (width, height)
@@ -2093,19 +2124,169 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     choose_graphics_device(
         &project,
         run.forced_device,
-        run.headless.is_none(),
+        !is_headless_run,
         run.force_gfx_mt,
     )?;
-    let interactive_desktop_play = run.headless.is_none()
+    let interactive_desktop_play = !is_headless_run
         && run.frames.is_none()
         && run.screenshot.is_none()
         && run.snapshots.is_empty();
     unbound_app::configure_desktop_mobile_texture_bypass(interactive_desktop_play);
     unbound_app::initialize_display();
-    if run.headless.is_none()
+    if !is_headless_run
         && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
     {
         unbound_app::initialize_keyboard();
+    }
+    if fast_sim_headless || headless_offscreen_always {
+        let total_frames = run
+            .headless
+            .or(run.frames)
+            .or_else(|| run.screenshot.as_ref().map(|_| 5))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--render-mode {} requires --frames N or --headless N",
+                    run.render_mode
+                )
+            })?;
+        if ime_supported_for(project.version) {
+            unbound_runtime::ime::attach_silent_unavailable();
+        }
+        if run.render_mode == unbound_runtime::RenderMode::None {
+            let mut game = unbound_runtime::Game::start(&project, &options)?;
+            if unbound_runtime::restart_requested() {
+                return Ok(());
+            }
+            if run.watch {
+                game.watch()?;
+            }
+            game.script_taps(parse_taps(&run.taps)?);
+            game.script_typing(parse_typing(&run.typing)?);
+            game.script_input(script.clone());
+            if let Some(fps) = effective_fixed_fps {
+                game.fix_frame_rate(fps);
+            }
+            game.run_headless_with_flags(
+                total_frames,
+                width,
+                height,
+                unbound_runtime::FrameInput::EDITOR_FLAG_SKIP_RENDER,
+            );
+            return Ok(());
+        }
+
+        // RenderMode::OnDemand (lazy GPU init on capture frames) or explicit headless RenderMode::Always.
+        let snapshots = parse_snapshots(&run.snapshots)?;
+        let screenshot = run
+            .screenshot
+            .as_deref()
+            .map(from_current_dir)
+            .transpose()?;
+        let (shader_compiler, mut shader_roots, builtin_roots) = shader_setup(&project, &target);
+        shader_roots.extend(builtin_roots);
+        let backend = std::sync::Arc::new(
+            unbound_app::backend::GpuBackend::with_shader_roots_and_rules(
+                shader_roots.clone(),
+                unbound_compat::ShaderKeywordRules::for_release(project.version),
+            ),
+        );
+        let metal_packed_measured =
+            project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0);
+        let forced_device = run.forced_device.is_some();
+        let mut headless_renderer = if headless_offscreen_always {
+            Some(unbound_app::init_headless_renderer_lazy(
+                &backend,
+                &shader_roots,
+                Some(shader_compiler.clone()),
+                metal_packed_measured,
+                forced_device,
+            )?)
+        } else {
+            None
+        };
+        let mut game =
+            unbound_runtime::Game::start_with_backend(&project, &options, Some(backend.clone()))?;
+        if unbound_runtime::restart_requested() {
+            return Ok(());
+        }
+        if run.watch {
+            game.watch()?;
+        }
+        game.script_taps(parse_taps(&run.taps)?);
+        game.script_typing(parse_typing(&run.typing)?);
+        game.script_input(script.clone());
+        if let Some(fps) = effective_fixed_fps {
+            game.fix_frame_rate(fps);
+        }
+
+        let started = Instant::now();
+        let mut last_rendered = 0u32;
+        for frame_idx in 0..total_frames {
+            let frame_num = frame_idx + 1;
+            let has_snapshot = snapshots.iter().any(|(at, _)| *at == frame_num);
+            let is_final_screenshot = screenshot.is_some() && frame_num == total_frames;
+            let needs_render = headless_offscreen_always || has_snapshot || is_final_screenshot;
+            if needs_render && headless_renderer.is_none() {
+                let renderer = unbound_app::init_headless_renderer_lazy(
+                    &backend,
+                    &shader_roots,
+                    Some(shader_compiler.clone()),
+                    metal_packed_measured,
+                    forced_device,
+                )?;
+                tracing::info!(
+                    "lazily initialized offscreen renderer ({}: {}) at frame {frame_num}",
+                    renderer.backend_kind(),
+                    renderer.adapter_name()
+                );
+                headless_renderer = Some(renderer);
+            }
+            let flags = if needs_render {
+                0
+            } else {
+                unbound_runtime::FrameInput::EDITOR_FLAG_SKIP_RENDER
+            };
+            game.apply_changes();
+            if unbound_runtime::restart_requested()
+                || !game.step_headless_frame_with_flags(width, height, flags)
+            {
+                break;
+            }
+            last_rendered = frame_num;
+            if (has_snapshot || is_final_screenshot)
+                && let Some(renderer) = headless_renderer.as_ref()
+            {
+                backend.flush();
+                for (at, path) in &snapshots {
+                    if *at == frame_num {
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        renderer.capture_png(width.max(1) as u32, height.max(1) as u32, path)?;
+                    }
+                }
+                if is_final_screenshot && let Some(path) = screenshot.as_deref() {
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    renderer.capture_png(width.max(1) as u32, height.max(1) as u32, path)?;
+                }
+            }
+        }
+        let elapsed = started.elapsed();
+        let gpu_frames = game.gpu_submitted_frames();
+        tracing::info!(
+            "ran {} frames in {:.2?} (render_mode={}, gpu_frames={})",
+            last_rendered,
+            elapsed,
+            run.render_mode,
+            gpu_frames
+        );
+        game.shutdown();
+        if let Some(renderer) = headless_renderer.as_mut() {
+            renderer.flush_caches();
+        }
+        return Ok(());
     }
     if let Some(frames) = run.headless {
         if !run.snapshots.is_empty() {
@@ -2251,6 +2432,8 @@ pub struct EditArgs {
     pub frames: Option<u32>,
     pub play_mode_ram_cache: bool,
     pub no_prewarm: bool,
+    pub render_mode: unbound_runtime::RenderMode,
+    pub software_gpu: bool,
 }
 
 pub struct PrewarmArgs {
@@ -2563,16 +2746,34 @@ fn spawn_gui_prewarm(
 }
 
 pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
+    if edit.software_gpu {
+        unbound_app::set_software_gpu(true);
+    }
+    if let Some(fps) = edit.fixed_fps
+        && !(fps.is_finite() && fps > 0.0)
+    {
+        anyhow::bail!("--fixed-fps {fps}: expected a positive number of frames per second");
+    }
     let screenshot = edit
         .screenshot
         .as_deref()
         .map(from_current_dir)
         .transpose()?;
+    if edit.render_mode == unbound_runtime::RenderMode::None && screenshot.is_some() {
+        anyhow::bail!(
+            "--screenshot cannot be used with --render-mode none (use --render-mode on-demand or always)"
+        );
+    }
     let frames = crate::edit_session::resolve_edit_frame_limit(edit.frames, screenshot.as_deref());
+    let effective_headless =
+        edit.headless || edit.render_mode != unbound_runtime::RenderMode::Always;
+    let effective_fixed_fps = edit
+        .fixed_fps
+        .or_else(|| (edit.render_mode != unbound_runtime::RenderMode::Always).then_some(60.0));
 
     // Open Unbound Hub when explicitly requested or when invoked without a project in a non-Unity folder.
     let should_open_hub = edit.hub
-        || (!edit.headless
+        || (!effective_headless
             && !edit.mcp_stdio
             && edit.mcp_http.is_none()
             && args.project == std::path::Path::new(".")
@@ -2609,15 +2810,20 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
 
     let (width, height) = match &edit.size {
         Some(size) => parse_size(size)?,
-        None if edit.headless => project.settings.default_screen_for(&target),
+        None if effective_headless => project.settings.default_screen_for(&target),
         None => (2560, 1500),
     };
-    let (width, height) = if edit.headless {
+    let (width, height) = if effective_headless {
         (width.max(64), height.max(64))
     } else {
         unbound_app::fitted_window_size(width, height)
     };
 
+    let initial_mcp_render_mode = match edit.render_mode {
+        unbound_runtime::RenderMode::Always => unbound_mcp::RenderMode::Always,
+        unbound_runtime::RenderMode::OnDemand => unbound_mcp::RenderMode::OnDemand,
+        unbound_runtime::RenderMode::None => unbound_mcp::RenderMode::None,
+    };
     let initial_snapshot = unbound_mcp::StatusSnapshot {
         phase: unbound_mcp::SessionPhase::Starting,
         mode: "Starting".into(),
@@ -2628,7 +2834,12 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         unity_version: project.version.to_string(),
         viewport_width: width.max(1) as u32,
         viewport_height: height.max(1) as u32,
-        headless: edit.headless,
+        headless: effective_headless,
+        render_mode: initial_mcp_render_mode,
+        fixed_fps: effective_fixed_fps,
+        renderer_initialized: false,
+        renderer_backend: None,
+        gpu_frames_rendered: 0,
         ..Default::default()
     };
 
@@ -2648,7 +2859,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
                 .join("mcp-http.json")
         }),
         initial_snapshot,
-        shutdown_on_stdio_eof: Some(edit.mcp_stdio && http_addr.is_none() && edit.headless),
+        shutdown_on_stdio_eof: Some(edit.mcp_stdio && http_addr.is_none() && effective_headless),
         tools_mode: mcp_tools_mode,
     };
     let mcp = unbound_mcp::McpServer::start_with_stdio_file(mcp_config, stdio_out)?;
@@ -2668,7 +2879,9 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     ];
 
     let play_mode_ram_cache = edit.play_mode_ram_cache || env_flag("UNBOUND_PLAY_MODE_RAM_CACHE");
-    let skip_prewarm = edit.no_prewarm || env_flag("UNBOUND_NO_PREWARM");
+    let skip_prewarm = edit.no_prewarm
+        || env_flag("UNBOUND_NO_PREWARM")
+        || edit.render_mode != unbound_runtime::RenderMode::Always;
 
     let options = unbound_runtime::GameOptions {
         target: target.clone(),
@@ -2694,11 +2907,20 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         virtual_players: Vec::new(),
     };
 
-    unbound_project::launcher::report_status("Initialize graphics device");
-    let gpu_started = choose_graphics_device(&project, edit.forced_device, true, edit.force_gfx_mt);
+    let start_gpu_upfront =
+        !effective_headless || edit.render_mode == unbound_runtime::RenderMode::Always;
+    if start_gpu_upfront {
+        unbound_project::launcher::report_status("Initialize graphics device");
+    }
+    let gpu_started = choose_graphics_device(
+        &project,
+        edit.forced_device,
+        start_gpu_upfront,
+        edit.force_gfx_mt,
+    );
     configure_editor_mobile_texture_bypass();
     if let Err(e) = &gpu_started {
-        if !edit.headless {
+        if !effective_headless {
             return Err(anyhow::anyhow!("{e:#}"));
         }
         if screenshot.is_some() {
@@ -2711,7 +2933,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         );
     }
     unbound_app::initialize_display();
-    if !edit.headless
+    if !effective_headless
         && project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0)
     {
         unbound_app::initialize_keyboard();
@@ -2725,18 +2947,19 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             unbound_compat::ShaderKeywordRules::for_release(project.version),
         ),
     );
+    let metal_packed_measured =
+        project.version.measured_family() == Some(unbound_compat::MeasuredFamily::Unity6000_0);
     let ime_supported = ime_supported_for(project.version);
-    if edit.headless {
+    if effective_headless {
         if ime_supported {
             unbound_runtime::ime::attach_silent_unavailable();
         }
-        let headless_renderer = if gpu_started.is_ok() {
+        let headless_renderer = if start_gpu_upfront && gpu_started.is_ok() {
             Some(unbound_app::init_headless_renderer(
                 &backend,
                 &shader_roots,
-                Some(shader_compiler),
-                project.version.measured_family()
-                    == Some(unbound_compat::MeasuredFamily::Unity6000_0),
+                Some(shader_compiler.clone()),
+                metal_packed_measured,
             )?)
         } else {
             None
@@ -2755,19 +2978,21 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
                 tracing::warn!("upfront prewarm failed ({err:#}); continuing startup");
             }
         }
-        let mut game = unbound_runtime::Game::start_with_backend(
-            &project,
-            &options,
-            if headless_renderer.is_some() {
-                Some(backend.clone())
-            } else {
-                None
-            },
-        )?;
+        // Attach the lazy GpuBackend in OnDemand/None too so Shader.Find works with zero GPU init
+        // and any non-readable uploads queue cleanly for a later on-demand render or mode switch.
+        let game_backend = if headless_renderer.is_some()
+            || edit.render_mode != unbound_runtime::RenderMode::Always
+        {
+            Some(backend.clone()
+                as std::sync::Arc<dyn unbound_runtime::render_protocol::RenderBackend>)
+        } else {
+            None
+        };
+        let mut game = unbound_runtime::Game::start_with_backend(&project, &options, game_backend)?;
         if edit.watch {
             let _ = game.watch();
         }
-        if let Some(fps) = edit.fixed_fps {
+        if let Some(fps) = effective_fixed_fps {
             game.fix_frame_rate(fps);
         }
         let (headless_bridge, headless_overlay): (
@@ -2794,7 +3019,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         } else {
             (None, None)
         };
-        let session = crate::edit_session::EditSession::new(
+        let mut session = crate::edit_session::EditSession::new(
             game,
             mcp,
             project.root.clone(),
@@ -2805,7 +3030,17 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             height,
             headless_renderer,
             headless_bridge,
-        );
+        )
+        .with_render_mode(edit.render_mode);
+        if !start_gpu_upfront {
+            session = session.with_lazy_renderer(crate::edit_session::LazyRendererConfig {
+                backend: backend.clone(),
+                shader_roots,
+                shader_compiler: Some(shader_compiler),
+                metal_packed_measured,
+                forced_device: edit.forced_device.is_some(),
+            });
+        }
         return session.run_headless_loop(frames, screenshot, headless_overlay);
     }
 

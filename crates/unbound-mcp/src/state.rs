@@ -60,6 +60,52 @@ impl fmt::Display for SessionPhase {
     }
 }
 
+/// Controls whether per-frame GPU rendering executes on every simulation tick, lazily on explicit
+/// render/screenshot requests, or never (pure CPU simulation).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderMode {
+    #[default]
+    Always,
+    OnDemand,
+    None,
+}
+
+impl RenderMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "always" => Ok(Self::Always),
+            "on-demand" | "on_demand" | "ondemand" => Ok(Self::OnDemand),
+            "none" | "no-render" | "no_render" => Ok(Self::None),
+            other => Err(format!(
+                "invalid render_mode '{other}': expected 'always', 'on_demand', or 'none'"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::OnDemand => "on_demand",
+            Self::None => "none",
+        }
+    }
+}
+
+impl FromStr for RenderMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s)
+    }
+}
+
+impl fmt::Display for RenderMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleLevel {
@@ -422,6 +468,16 @@ pub struct StatusSnapshot {
     pub viewport_width: u32,
     pub viewport_height: u32,
     pub headless: bool,
+    #[serde(default)]
+    pub render_mode: RenderMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_fps: Option<f64>,
+    #[serde(default)]
+    pub renderer_initialized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renderer_backend: Option<String>,
+    #[serde(default)]
+    pub gpu_frames_rendered: u64,
     pub compile: CompileState,
     pub console: ConsoleCounts,
     pub open_scenes: serde_json::Value,
@@ -462,6 +518,11 @@ impl Default for StatusSnapshot {
             viewport_width: 0,
             viewport_height: 0,
             headless: false,
+            render_mode: RenderMode::Always,
+            fixed_fps: None,
+            renderer_initialized: false,
+            renderer_backend: None,
+            gpu_frames_rendered: 0,
             compile: CompileState::default(),
             console: ConsoleCounts::default(),
             open_scenes: serde_json::Value::Array(Vec::new()),
@@ -625,6 +686,22 @@ impl SharedState {
     ) -> Result<Option<ConsoleEntry>, String> {
         let buf = self.console.lock().unwrap_or_else(|e| e.into_inner());
         buf.matches_since(after_seq, levels, pattern, use_regex)
+    }
+
+    /// Returns all console entries with `seq > after_seq` matching `levels` (up to `limit`).
+    pub fn entries_since(
+        &self,
+        after_seq: u64,
+        levels: &[ConsoleLevel],
+        limit: usize,
+    ) -> Vec<ConsoleEntry> {
+        let buf = self.console.lock().unwrap_or_else(|e| e.into_inner());
+        buf.entries
+            .iter()
+            .filter(|e| e.seq > after_seq && (levels.is_empty() || levels.contains(&e.level)))
+            .take(limit)
+            .cloned()
+            .collect()
     }
 
     /// Waits until [`SharedState::phase`] is no longer busy or `timeout` elapses.

@@ -313,6 +313,24 @@ enum Command {
         /// thread); refused where it is not measured.
         #[arg(long)]
         force_gfx_mt: bool,
+        /// Rendering mode: `always` (default), `on-demand` (zero GPU init/draws during ticks;
+        /// lazily render on explicit screenshot/snapshot), or `none` (pure CPU simulation).
+        #[arg(
+            long,
+            value_name = "MODE",
+            conflicts_with_all = ["no_render", "render_on_demand"]
+        )]
+        render_mode: Option<String>,
+        /// Shorthand for `--render-mode none` (pure CPU simulation, zero GPU initialization).
+        #[arg(long, conflicts_with = "render_on_demand")]
+        no_render: bool,
+        /// Shorthand for `--render-mode on-demand` (lazy offscreen rendering on explicit capture).
+        #[arg(long)]
+        render_on_demand: bool,
+        /// Force wgpu CPU software adapter fallback (e.g. Mesa Lavapipe / Windows WARP) when
+        /// rendering. Same as `UNBOUND_SOFTWARE_GPU=1`.
+        #[arg(long)]
+        software_gpu: bool,
         /// Activate a Multiplayer Play Mode virtual player at startup (stands for clicking its
         /// Activate toggle in the Multiplayer Play Mode window): a 1-based player index (`2`..`4`)
         /// or player name (`Player 2`), repeatable. Calls the package's own `UnityPlayer.Activate`
@@ -394,6 +412,24 @@ enum Command {
         /// Same as `UNBOUND_NO_PREWARM=1`.
         #[arg(long)]
         no_prewarm: bool,
+        /// Rendering mode: `always` (default), `on-demand` (zero GPU init/draws during ticks;
+        /// lazily render on explicit screenshot/mode switch), or `none` (pure CPU simulation).
+        #[arg(
+            long,
+            value_name = "MODE",
+            conflicts_with_all = ["no_render", "render_on_demand"]
+        )]
+        render_mode: Option<String>,
+        /// Shorthand for `--render-mode none` (pure CPU simulation, zero GPU initialization).
+        #[arg(long, conflicts_with = "render_on_demand")]
+        no_render: bool,
+        /// Shorthand for `--render-mode on-demand` (lazy offscreen rendering on explicit capture).
+        #[arg(long)]
+        render_on_demand: bool,
+        /// Force wgpu CPU software adapter fallback (e.g. Mesa Lavapipe / Windows WARP) when
+        /// rendering. Same as `UNBOUND_SOFTWARE_GPU=1`.
+        #[arg(long)]
+        software_gpu: bool,
     },
     /// Pre-warm the project's import and YAML document caches in parallel before interactive editing.
     Prewarm {
@@ -914,19 +950,63 @@ enum BuildCommand {
     },
 }
 
+fn resolve_render_mode_arg(
+    explicit: Option<&str>,
+    no_render: bool,
+    render_on_demand: bool,
+) -> anyhow::Result<Option<unbound_runtime::RenderMode>> {
+    if no_render {
+        return Ok(Some(unbound_runtime::RenderMode::None));
+    }
+    if render_on_demand {
+        return Ok(Some(unbound_runtime::RenderMode::OnDemand));
+    }
+    match explicit {
+        Some(raw) => unbound_runtime::RenderMode::parse(raw)
+            .map(Some)
+            .map_err(|msg| anyhow::anyhow!("--render-mode {raw}: {msg}")),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
 fn validate_run_flags(
     headless: Option<u32>,
     screenshot: Option<&std::path::Path>,
     snapshots: &[String],
 ) -> anyhow::Result<()> {
-    if headless.is_some() {
+    validate_run_flags_with_render_mode(headless, screenshot, snapshots, None)
+}
+
+fn validate_run_flags_with_render_mode(
+    headless: Option<u32>,
+    screenshot: Option<&std::path::Path>,
+    snapshots: &[String],
+    render_mode: Option<unbound_runtime::RenderMode>,
+) -> anyhow::Result<()> {
+    if render_mode == Some(unbound_runtime::RenderMode::None) {
         if screenshot.is_some() {
             anyhow::bail!(
-                "--screenshot needs a window; it cannot be used with --headless (use --frames N --screenshot PATH instead)"
+                "--screenshot cannot be used with --render-mode none (use --render-mode on-demand or always)"
             );
         }
         if !snapshots.is_empty() {
-            anyhow::bail!("--snapshot needs a window; it cannot be used with --headless");
+            anyhow::bail!(
+                "--snapshot cannot be used with --render-mode none (use --render-mode on-demand or always)"
+            );
+        }
+        return Ok(());
+    }
+    if headless.is_some() && render_mode.is_none() {
+        if screenshot.is_some() {
+            anyhow::bail!(
+                "--screenshot needs a window; it cannot be used with --headless (use --frames N --screenshot PATH or --render-mode on-demand instead)"
+            );
+        }
+        if !snapshots.is_empty() {
+            anyhow::bail!(
+                "--snapshot needs a window; it cannot be used with --headless (use --render-mode on-demand or always instead)"
+            );
         }
     }
     Ok(())
@@ -1313,10 +1393,23 @@ fn main() -> anyhow::Result<()> {
             force_vulkan,
             force_glcore,
             force_gfx_mt,
+            render_mode,
+            no_render,
+            render_on_demand,
+            software_gpu,
             virtual_players,
             editor_args,
         } => {
-            validate_run_flags(headless, screenshot.as_deref(), &snapshots)?;
+            let parsed_render_mode =
+                resolve_render_mode_arg(render_mode.as_deref(), no_render, render_on_demand)?;
+            validate_run_flags_with_render_mode(
+                headless,
+                screenshot.as_deref(),
+                &snapshots,
+                parsed_render_mode,
+            )?;
+            let effective_render_mode =
+                parsed_render_mode.unwrap_or(unbound_runtime::RenderMode::Always);
             exit_after(commands::run(
                 &project,
                 commands::RunArgs {
@@ -1333,7 +1426,9 @@ fn main() -> anyhow::Result<()> {
                     watch: if no_watch {
                         false
                     } else {
-                        watch || headless.is_none()
+                        watch
+                            || (headless.is_none()
+                                && effective_render_mode == unbound_runtime::RenderMode::Always)
                     },
                     taps,
                     typing,
@@ -1354,6 +1449,9 @@ fn main() -> anyhow::Result<()> {
                         None
                     },
                     force_gfx_mt,
+                    render_mode: effective_render_mode,
+                    render_mode_explicit: parsed_render_mode.is_some(),
+                    software_gpu,
                     virtual_players,
                     editor_args,
                 },
@@ -1382,36 +1480,48 @@ fn main() -> anyhow::Result<()> {
             frames,
             play_mode_ram_cache,
             no_prewarm,
-        } => exit_after(commands::edit(
-            &project,
-            commands::EditArgs {
-                scene,
-                size,
-                headless,
-                mcp_stdio,
-                mcp_http,
-                mcp_auth_token,
-                mcp_tools,
-                watch: !no_watch,
-                fixed_fps,
-                player_prefs,
-                persistent_data_path,
-                forced_device: if force_vulkan {
-                    Some(unbound_compat::GraphicsDevice::Vulkan)
-                } else if force_glcore {
-                    Some(unbound_compat::GraphicsDevice::OpenGLCore)
-                } else {
-                    None
+            render_mode,
+            no_render,
+            render_on_demand,
+            software_gpu,
+        } => {
+            let parsed_render_mode =
+                resolve_render_mode_arg(render_mode.as_deref(), no_render, render_on_demand)?;
+            let effective_render_mode =
+                parsed_render_mode.unwrap_or(unbound_runtime::RenderMode::Always);
+            exit_after(commands::edit(
+                &project,
+                commands::EditArgs {
+                    scene,
+                    size,
+                    headless,
+                    mcp_stdio,
+                    mcp_http,
+                    mcp_auth_token,
+                    mcp_tools,
+                    watch: !no_watch,
+                    fixed_fps,
+                    player_prefs,
+                    persistent_data_path,
+                    forced_device: if force_vulkan {
+                        Some(unbound_compat::GraphicsDevice::Vulkan)
+                    } else if force_glcore {
+                        Some(unbound_compat::GraphicsDevice::OpenGLCore)
+                    } else {
+                        None
+                    },
+                    force_gfx_mt,
+                    hub,
+                    theme,
+                    screenshot,
+                    frames,
+                    play_mode_ram_cache,
+                    no_prewarm,
+                    render_mode: effective_render_mode,
+                    software_gpu,
                 },
-                force_gfx_mt,
-                hub,
-                theme,
-                screenshot,
-                frames,
-                play_mode_ram_cache,
-                no_prewarm,
-            },
-        )),
+            ))
+        }
         Command::Prewarm {
             project_pos,
             project,

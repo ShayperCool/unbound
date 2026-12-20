@@ -1097,7 +1097,7 @@ def run_e2e(
         full_bytes = len(json.dumps(tools_list, separators=(",", ":")).encode("utf-8"))
         client.tool_schemas = {t["name"]: t["inputSchema"] for t in tools_list["tools"]}
         tool_names = set(client.tool_schemas.keys())
-        assert len(tool_names) == 162, f"Expected 162 tools in --mcp-tools=full mode (148 + 12 domain + 2 meta), got {len(tool_names)}"
+        assert len(tool_names) == 163, f"Expected 163 tools in --mcp-tools=full mode (148 + 13 domain + 2 meta), got {len(tool_names)}"
         if compact_bytes is not None:
             ratio = full_bytes / compact_bytes
             assert ratio >= 8.0, f"Expected >8x compact savings, got compact={compact_bytes}B full={full_bytes}B ({ratio:.2f}x)"
