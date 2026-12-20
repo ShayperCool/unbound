@@ -377,6 +377,63 @@ namespace Unbound.Runtime
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeStateOverride
+    {
+        internal uint Mask;
+        internal int OffsetUnits;
+        internal float OffsetFactor;
+        internal fixed byte Blend[7];
+        internal byte Cull;
+        internal byte Conservative;
+        internal byte ZWrite;
+        internal byte ZTest;
+        internal byte StencilEnabled;
+        internal byte StencilRef;
+        internal byte StencilReadMask;
+        internal byte StencilWriteMask;
+        internal byte _Pad0;
+        internal fixed byte Stencil[8];
+
+        internal static NativeStateOverride From(in UnityEngine.Rendering.RenderStateBlock b)
+        {
+            if (b.mask == UnityEngine.Rendering.RenderStateMask.Nothing)
+                return default;
+            var o = new NativeStateOverride
+            {
+                Mask = (uint)b.mask,
+                OffsetUnits = b.rasterState.offsetUnits,
+                OffsetFactor = b.rasterState.offsetFactor,
+                Cull = (byte)b.rasterState.cullingMode,
+                Conservative = b.rasterState.conservative ? (byte)1 : (byte)0,
+                ZWrite = b.depthState.writeEnabled ? (byte)1 : (byte)0,
+                ZTest = (byte)b.depthState.compareFunction,
+                StencilEnabled = b.stencilState.enabled ? (byte)1 : (byte)0,
+                StencilRef = (byte)b.stencilReference,
+                StencilReadMask = b.stencilState.readMask,
+                StencilWriteMask = b.stencilState.writeMask,
+            };
+            var t = b.blendState.blendState0;
+            o.Blend[0] = (byte)t.writeMask;
+            o.Blend[1] = (byte)t.sourceColorBlendMode;
+            o.Blend[2] = (byte)t.destinationColorBlendMode;
+            o.Blend[3] = (byte)t.sourceAlphaBlendMode;
+            o.Blend[4] = (byte)t.destinationAlphaBlendMode;
+            o.Blend[5] = (byte)t.colorBlendOperation;
+            o.Blend[6] = (byte)t.alphaBlendOperation;
+            var s = b.stencilState;
+            o.Stencil[0] = (byte)s.compareFunctionFront;
+            o.Stencil[1] = (byte)s.passOperationFront;
+            o.Stencil[2] = (byte)s.failOperationFront;
+            o.Stencil[3] = (byte)s.zFailOperationFront;
+            o.Stencil[4] = (byte)s.compareFunctionBack;
+            o.Stencil[5] = (byte)s.passOperationBack;
+            o.Stencil[6] = (byte)s.failOperationBack;
+            o.Stencil[7] = (byte)s.zFailOperationBack;
+            return o;
+        }
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct NativeDrawEntry
     {
         internal ulong MeshHandle;
@@ -404,6 +461,8 @@ namespace Unbound.Runtime
         internal int SortingLayer;
         internal int SortingOrder;
         internal int RendererPriority;
+        internal uint TaggedBlockIdx;
+        internal uint _Pad0;
         internal Matrix4x4 Model;
     }
 
@@ -673,7 +732,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 9;
+        internal const uint CurrentVersion = 10;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -721,6 +780,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<uint, int, int, int, void> RendererSetSorting;
         internal delegate* unmanaged[Cdecl]<uint, ulong, void> RendererSetSceneCullingMask;
         internal delegate* unmanaged[Cdecl]<NativeWindProfileRange*, uint, NativeWindProp*, uint, void> DrawTableSetWindProfiles;
+        internal delegate* unmanaged[Cdecl]<uint, NativeStateOverride*, uint, void> DrawTableSetTaggedBlocks;
     }
 
     /// <summary>
@@ -1859,6 +1919,14 @@ namespace Unbound.Runtime
             var api = s_Api;
             if (api != null && api->DrawTableReset != null)
                 api->DrawTableReset(tableId, stamp);
+        }
+
+        internal static void DrawTableSetTaggedBlocks(uint tableId, ReadOnlySpan<NativeStateOverride> blocks)
+        {
+            var api = s_Api;
+            if (api == null || api->DrawTableSetTaggedBlocks == null) return;
+            fixed (NativeStateOverride* ptr = blocks)
+                api->DrawTableSetTaggedBlocks(tableId, ptr, (uint)blocks.Length);
         }
 
         internal static void DrawTableUpdateMaterialHandle(uint tableId, uint materialSlot, ulong newHandle)

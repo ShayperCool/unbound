@@ -103,6 +103,7 @@ pub const KW_BIT_VERTEXLIGHT_ON: u32 = 1 << 8;
 
 const GFX_OP_KEYWORD: u8 = 8;
 const GFX_OP_DRAW: u8 = 9;
+const GFX_OP_STATE_OVERRIDE: u8 = 18;
 const GFX_OP_INSTANCED_BATCH: u8 = 45;
 const GFX_OP_DRAW_INDEX_RANGE: u8 = 46;
 const GFX_OP_DRAW_INDEX_RANGES: u8 = 52;
@@ -749,6 +750,27 @@ impl Default for DrawSlotMeta {
 }
 
 /// One resolved submesh draw descriptor stored in `DrawTable::entries`.
+/// Wire-compatible per-tag `RenderStateBlock` override stored per `DrawTable` and emitted as
+/// `Command::StateOverride` when consecutive native draws switch tagged state blocks.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativeStateOverride {
+    pub mask: u32,
+    pub offset_units: i32,
+    pub offset_factor: f32,
+    pub blend: [u8; 7],
+    pub cull: u8,
+    pub conservative: u8,
+    pub zwrite: u8,
+    pub ztest: u8,
+    pub stencil_enabled: u8,
+    pub stencil_ref: u8,
+    pub stencil_read_mask: u8,
+    pub stencil_write_mask: u8,
+    pub _pad0: u8,
+    pub stencil: [u8; 8],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NativeDrawEntry {
@@ -777,6 +799,9 @@ pub struct NativeDrawEntry {
     pub sorting_layer: i32,
     pub sorting_order: i32,
     pub renderer_priority: i32,
+    /// 1-based index into `DrawTable::tagged_blocks` (`0` = no tagged state override).
+    pub tagged_block_idx: u32,
+    pub _pad0: u32,
     pub model: [f32; 16],
 }
 
@@ -3571,6 +3596,8 @@ pub struct DrawTable {
     instanced_lm_st_scratch: Vec<[f32; 4]>,
     /// Scratch buffer for coalescing contiguous & non-contiguous static-batched index ranges.
     sb_ranges_scratch: Vec<(u32, u32)>,
+    /// Optional per-tag `RenderStateBlock` overrides for tagged renderer lists (`tagged_block_idx - 1`).
+    pub tagged_blocks: Vec<NativeStateOverride>,
 }
 
 // SAFETY: `DrawTable` lives inside `RenderWorld` behind its global `Mutex` and is only accessed
@@ -3583,9 +3610,16 @@ impl DrawTable {
         self.stamp = stamp;
         self.entries.clear();
         self.slot_lighting.clear();
+        self.tagged_blocks.clear();
         if stamp == 0 {
             self.slots.clear();
         }
+    }
+
+    /// Replaces the table's per-tag `RenderStateBlock` override table.
+    pub fn set_tagged_blocks(&mut self, blocks: &[NativeStateOverride]) {
+        self.tagged_blocks.clear();
+        self.tagged_blocks.extend_from_slice(blocks);
     }
 
     /// Invalidates a single renderer slot (called on `RendererTable::remove`).
@@ -3626,6 +3660,7 @@ impl DrawTable {
         self.used_materials.clear();
         self.used_meshes.clear();
         self.used_mat_slots.clear();
+        self.tagged_blocks.clear();
     }
 
     /// Updates the GPU material handle across all cached entries referencing `material_slot`
@@ -3941,6 +3976,7 @@ fn emit_sorted_segments(
 
     let global_kw_bits = params.global_keyword_bits;
     let mut current_kw_bits = global_kw_bits;
+    let mut current_tagged_block: u32 = 0;
     let mut last_used_mat = 0u64;
     let mut last_used_mesh = 0u64;
     let mut seg_open = false;
@@ -3959,13 +3995,18 @@ fn emit_sorted_segments(
         let key = rw.draw_tables[table_id].sort_keys[i];
         if key.index < 0 {
             if seg_open {
-                // Restore global keywords before handing control to a fallback draw.
+                // Restore global keywords and clear any active tagged state override before handing
+                // control to a fallback draw.
                 emit_keyword_diff(
                     &mut rw.draw_tables[table_id].stream_bytes,
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     global_kw_bits,
                 );
+                if current_tagged_block != 0 {
+                    encode_state_override(&mut rw.draw_tables[table_id].stream_bytes, None);
+                    current_tagged_block = 0;
+                }
                 seg.byte_len =
                     (rw.draw_tables[table_id].stream_bytes.len() as u32) - seg.byte_offset;
                 rw.draw_tables[table_id].segments.push(seg);
@@ -3983,6 +4024,7 @@ fn emit_sorted_segments(
         if !seg_open {
             seg_open = true;
             current_kw_bits = global_kw_bits;
+            current_tagged_block = 0;
             seg_prev_props = None;
             seg = NativeEmitSegment {
                 byte_offset: rw.draw_tables[table_id].stream_bytes.len() as u32,
@@ -4097,6 +4139,13 @@ fn emit_sorted_segments(
                 &string_ids.kw_ids,
                 &mut current_kw_bits,
                 target_kw_bits,
+            );
+            emit_tagged_state_diff(
+                &mut dt.stream_bytes,
+                &dt.tagged_blocks,
+                &mut current_tagged_block,
+                head.tagged_block_idx,
+                &mut seg_prev_srp,
             );
             let model = if (head.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
                 &head.model
@@ -4253,6 +4302,7 @@ fn emit_sorted_segments(
                     || next.sb_index_count == 0
                     || next.rendering_layer_mask != head_rlm
                     || next.static_batch_root_id != head.static_batch_root_id
+                    || next.tagged_block_idx != head.tagged_block_idx
                     || next_has_model != head_has_model
                     || next_mirrored != head_mirrored
                     || (head_has_model && next.model != head.model)
@@ -4309,6 +4359,13 @@ fn emit_sorted_segments(
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     target_kw_bits,
+                );
+                emit_tagged_state_diff(
+                    &mut dt.stream_bytes,
+                    &dt.tagged_blocks,
+                    &mut current_tagged_block,
+                    head.tagged_block_idx,
+                    &mut seg_prev_srp,
                 );
                 encode_draw_index_ranges(&mut dt.stream_bytes, &dt.sb_ranges_scratch);
                 let model = if (head.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
@@ -4376,6 +4433,7 @@ fn emit_sorted_segments(
                     || next.sb_index_count != 0
                     || (((nk.state_mat >> 32) & 1) != 0) != head_mirrored
                     || next.rendering_layer_mask != head_rlm
+                    || next.tagged_block_idx != head.tagged_block_idx
                     || (is_explicit_pass && next.explicit_pass != head.explicit_pass)
                 {
                     break;
@@ -4429,6 +4487,13 @@ fn emit_sorted_segments(
                     &string_ids.kw_ids,
                     &mut current_kw_bits,
                     target_kw_bits,
+                );
+                emit_tagged_state_diff(
+                    &mut dt.stream_bytes,
+                    &dt.tagged_blocks,
+                    &mut current_tagged_block,
+                    head.tagged_block_idx,
+                    &mut seg_prev_srp,
                 );
                 let lm_sts = if head_lightmapped && head_lm_idx >= 0 {
                     dt.instanced_lm_st_scratch.as_slice()
@@ -4486,6 +4551,13 @@ fn emit_sorted_segments(
                 &string_ids.kw_ids,
                 &mut current_kw_bits,
                 target_kw_bits,
+            );
+            emit_tagged_state_diff(
+                &mut dt.stream_bytes,
+                &dt.tagged_blocks,
+                &mut current_tagged_block,
+                head.tagged_block_idx,
+                &mut seg_prev_srp,
             );
             let model = if (head.flags & ENTRY_FLAG_HAS_MODEL) != 0 {
                 &head.model
@@ -4563,6 +4635,9 @@ fn emit_sorted_segments(
             &mut current_kw_bits,
             global_kw_bits,
         );
+        if current_tagged_block != 0 {
+            encode_state_override(&mut dt.stream_bytes, None);
+        }
         seg.byte_len = (dt.stream_bytes.len() as u32) - seg.byte_offset;
         dt.segments.push(seg);
     }
@@ -5346,6 +5421,59 @@ fn emit_keyword_diff(buf: &mut Vec<u8>, kw_ids: &[u32; 9], current: &mut u32, ta
 }
 
 #[inline]
+fn encode_state_override(buf: &mut Vec<u8>, block: Option<&NativeStateOverride>) {
+    let Some(b) = block.filter(|b| b.mask != 0) else {
+        buf.extend_from_slice(&[GFX_OP_STATE_OVERRIDE, 0]);
+        return;
+    };
+    buf.reserve(37);
+    buf.push(GFX_OP_STATE_OVERRIDE);
+    buf.push(1);
+    buf.extend_from_slice(&b.mask.to_le_bytes());
+    buf.extend_from_slice(&b.blend);
+    buf.push(b.cull);
+    buf.extend_from_slice(&b.offset_units.to_le_bytes());
+    buf.extend_from_slice(&b.offset_factor.to_le_bytes());
+    buf.push(b.conservative);
+    buf.push(b.zwrite);
+    buf.push(b.ztest);
+    buf.push(b.stencil_enabled);
+    buf.push(b.stencil_ref);
+    buf.push(b.stencil_read_mask);
+    buf.push(b.stencil_write_mask);
+    buf.extend_from_slice(&b.stencil);
+}
+
+#[inline]
+fn emit_tagged_state_diff(
+    buf: &mut Vec<u8>,
+    tagged_blocks: &[NativeStateOverride],
+    current: &mut u32,
+    target: u32,
+    seg_prev_srp: &mut u64,
+) {
+    let norm = if target > 0 {
+        tagged_blocks
+            .get((target as usize) - 1)
+            .filter(|b| b.mask != 0)
+            .map_or(0, |_| target)
+    } else {
+        0
+    };
+    if *current == norm {
+        return;
+    }
+    *current = norm;
+    let block = if norm > 0 {
+        Some(&tagged_blocks[(norm as usize) - 1])
+    } else {
+        None
+    };
+    encode_state_override(buf, block);
+    *seg_prev_srp = 0;
+}
+
+#[inline]
 fn encode_draw_index_range(
     buf: &mut Vec<u8>,
     first_index: u32,
@@ -5854,6 +5982,8 @@ mod tests {
             sorting_layer: 0,
             sorting_order: 0,
             renderer_priority: 0,
+            tagged_block_idx: 0,
+            _pad0: 0,
             model: IDENTITY_MATRIX,
         }
     }
@@ -6895,12 +7025,19 @@ mod tests {
     #[test]
     fn draw_table_ffi_struct_layouts() {
         use std::mem::{offset_of, size_of};
-        assert_eq!(size_of::<NativeDrawEntry>(), 192);
+        assert_eq!(size_of::<NativeDrawEntry>(), 200);
         assert_eq!(offset_of!(NativeDrawEntry, state_mat), 32);
         assert_eq!(offset_of!(NativeDrawEntry, triangles), 40);
         assert_eq!(offset_of!(NativeDrawEntry, queue_key), 56);
         assert_eq!(offset_of!(NativeDrawEntry, renderer_slot), 104);
-        assert_eq!(offset_of!(NativeDrawEntry, model), 128);
+        assert_eq!(offset_of!(NativeDrawEntry, tagged_block_idx), 128);
+        assert_eq!(offset_of!(NativeDrawEntry, model), 136);
+
+        assert_eq!(size_of::<NativeStateOverride>(), 36);
+        assert_eq!(offset_of!(NativeStateOverride, offset_units), 4);
+        assert_eq!(offset_of!(NativeStateOverride, offset_factor), 8);
+        assert_eq!(offset_of!(NativeStateOverride, blend), 12);
+        assert_eq!(offset_of!(NativeStateOverride, stencil), 28);
 
         assert_eq!(size_of::<NativeSortKey>(), 88);
         assert_eq!(offset_of!(NativeSortKey, queue_dist), 8);
@@ -8481,5 +8618,150 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn tagged_state_overrides_emit_switch_coalesce_and_reset() {
+        let mut rw = RenderWorld::default();
+        let table_id = 1u32;
+        rw.draw_table_mut(table_id).reset(1);
+
+        let block1 = NativeStateOverride {
+            mask: 8, // Stencil
+            stencil_enabled: 1,
+            stencil_ref: 0x04,
+            stencil_read_mask: 0xFF,
+            stencil_write_mask: 0x0F,
+            stencil: [8, 2, 0, 0, 8, 2, 0, 0],
+            ..Default::default()
+        };
+        let block2 = NativeStateOverride {
+            mask: 4, // Depth
+            zwrite: 0,
+            ztest: 6,
+            ..Default::default()
+        };
+        rw.draw_table_mut(table_id)
+            .set_tagged_blocks(&[block1, block2]);
+
+        let make_entry = |slot: u32, start: u32, count: u32, tagged_idx: u32| NativeDrawEntry {
+            mesh_handle: 100,
+            material_handle: 200,
+            material_slot: 0,
+            renderer_slot: slot,
+            queue: 2000,
+            queue_key: 2000u32 ^ 0x8000_0000,
+            pass_count: 1,
+            triangles: 2,
+            vertices: 4,
+            sb_index_start: start,
+            sb_index_count: count,
+            submesh_or_index_start: start,
+            flags: ENTRY_FLAG_IS_STATIC_BATCHED | ENTRY_FLAG_ROOTLESS_STATIC,
+            rendering_layer_mask: 1,
+            tagged_block_idx: tagged_idx,
+            model: IDENTITY_MATRIX,
+            ..Default::default()
+        };
+
+        let mut seq = 1i64;
+        // Draws 0 & 1 share tagged_block_idx=1 and same mesh/material -> coalesce into 1 DrawIndexRanges.
+        // Draw 2 has tagged_block_idx=2 -> must NOT coalesce with 0 & 1 and must switch override.
+        // Draw 3 has tagged_block_idx=0 -> must emit StateOverride(None) when switching from block 2.
+        let entries = [
+            make_entry(0, 0, 6, 1),
+            make_entry(1, 12, 6, 1),
+            make_entry(2, 24, 6, 2),
+            make_entry(3, 36, 6, 0),
+        ];
+        for (idx, e) in entries.iter().enumerate() {
+            rw.draw_table_mut(table_id).set_slot(
+                idx as u32,
+                1,
+                DRAW_SLOT_NATIVE,
+                ptr::null_mut(),
+                0,
+                0,
+                std::slice::from_ref(e),
+                None,
+                true,
+                0,
+                5000,
+                true,
+                0x8000_0000,
+                0.0,
+                0,
+                0,
+                &mut seq,
+            );
+        }
+
+        let params = NativeShadowEmitParams {
+            sequence_start: seq,
+            stamp: 1,
+            range_low: 0,
+            range_high: 5000,
+            sorting_criteria: SORT_CRITERIA_NONE,
+            default_rendering_layer_mask: 1,
+            pass_mode: PASS_MODE_SRP_TAGGED,
+            srp_batcher_set_pass: 1,
+            can_direct_emit: 1,
+            ..Default::default()
+        };
+
+        // Insert a fallback key between draw 2 (index 2) and draw 3 (index 3) to test segment reset.
+        let fb_key = NativeSortKey {
+            sequence: rw.draw_table_mut(table_id).sort_keys[2].sequence + 1,
+            index: !0,
+            ..Default::default()
+        };
+        rw.draw_table_mut(table_id).sort_keys[3].sequence += 2;
+        rw.draw_table_mut(table_id).sort_keys.insert(3, fb_key);
+
+        let mut out = NativeShadowEmitResult::default();
+        emit_sorted_segments(&mut rw, table_id as usize, &params, seq + 10, &mut out);
+
+        let dt = &rw.draw_tables[table_id as usize];
+        assert_eq!(dt.segments.len(), 3, "expected native + fallback + native");
+        assert_eq!(
+            dt.segments[0].draw_commands, 2,
+            "draws 0+1 coalesce (1) + draw 2 (1)"
+        );
+        assert_eq!(dt.segments[1].fallback_index, 0);
+        assert_eq!(dt.segments[2].draw_commands, 1, "draw 3 alone");
+
+        // Verify Segment 0 starts with StateOverride(Some(block1)), switches to block2, and ends with StateOverride(None).
+        let seg0 = &dt.stream_bytes[dt.segments[0].byte_offset as usize
+            ..(dt.segments[0].byte_offset + dt.segments[0].byte_len) as usize];
+        assert_eq!(seg0[0], GFX_OP_STATE_OVERRIDE);
+        assert_eq!(seg0[1], 1);
+        assert_eq!(u32::from_le_bytes(seg0[2..6].try_into().unwrap()), 8);
+        assert_eq!(seg0[26], 0x04, "stencil_ref must match block1");
+        assert_eq!(
+            &seg0[seg0.len() - 2..],
+            &[GFX_OP_STATE_OVERRIDE, 0],
+            "segment closing before fallback must emit StateOverride(None)"
+        );
+
+        // Verify block2 appears inside seg0 before draw 2.
+        let mut found_block2 = false;
+        for w in seg0.windows(6) {
+            if w[0] == GFX_OP_STATE_OVERRIDE
+                && w[1] == 1
+                && u32::from_le_bytes(w[2..6].try_into().unwrap()) == 4
+            {
+                found_block2 = true;
+                break;
+            }
+        }
+        assert!(
+            found_block2,
+            "expected StateOverride(Some(block2)) before draw 2"
+        );
+
+        // Verify Segment 2 (tagged_block_idx == 0) emits NO StateOverride at all.
+        let seg2 = &dt.stream_bytes[dt.segments[2].byte_offset as usize
+            ..(dt.segments[2].byte_offset + dt.segments[2].byte_len) as usize];
+        assert_ne!(seg2[0], GFX_OP_STATE_OVERRIDE);
     }
 }

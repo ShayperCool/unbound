@@ -7,8 +7,8 @@ use crate::culling::{
 };
 use crate::draw_table::{
     self, NativeBuiltinLight, NativeDrawEntry, NativeDrawStringIds, NativeShadowEmitParams,
-    NativeShadowEmitResult, NativeSlotLighting, NativeSortKey, NativeVisibleEmitParams,
-    NativeWindProfileRange, NativeWindProp,
+    NativeShadowEmitResult, NativeSlotLighting, NativeSortKey, NativeStateOverride,
+    NativeVisibleEmitParams, NativeWindProfileRange, NativeWindProp,
 };
 use crate::hierarchy::{self, TransformHierarchyHeader};
 use crate::light_indexing::{
@@ -29,7 +29,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 9;
+pub const RENDER_WORLD_API_VERSION: u32 = 10;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -314,6 +314,8 @@ pub struct RenderWorldApi {
     // Version 9: Shared per-frame SpeedTree wind profiles for native `DrawTable` emission.
     pub draw_table_set_wind_profiles:
         extern "C" fn(*const NativeWindProfileRange, u32, *const NativeWindProp, u32),
+    // Version 10: Per-tag `RenderStateBlock` overrides for native `DrawTable` emission.
+    pub draw_table_set_tagged_blocks: extern "C" fn(u32, *const NativeStateOverride, u32),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -363,6 +365,7 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     renderer_set_sorting: rw_renderer_set_sorting,
     renderer_set_scene_culling_mask: rw_renderer_set_scene_culling_mask,
     draw_table_set_wind_profiles: rw_draw_table_set_wind_profiles,
+    draw_table_set_tagged_blocks: rw_draw_table_set_tagged_blocks,
 };
 
 static API: WorldApi = WorldApi {
@@ -1648,6 +1651,23 @@ extern "C" fn rw_draw_table_set_wind_profiles(
         };
         render_world::with_render_world(|rw| {
             rw.wind_profiles.set(range_slice, prop_slice);
+        });
+    })
+}
+
+extern "C" fn rw_draw_table_set_tagged_blocks(
+    table_id: u32,
+    blocks: *const NativeStateOverride,
+    count: u32,
+) {
+    ffi_guard!("rw_draw_table_set_tagged_blocks", (), {
+        let slice = if blocks.is_null() || count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(blocks, count as usize) }
+        };
+        render_world::with_render_world(|rw| {
+            rw.draw_table_mut(table_id).set_tagged_blocks(slice);
         });
     })
 }

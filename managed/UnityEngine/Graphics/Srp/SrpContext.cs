@@ -2684,6 +2684,10 @@ namespace Unbound.Runtime
             RenderStateBlock[] m_Blocks = Array.Empty<RenderStateBlock>();
             int m_Count;
             internal bool PassTag;
+            internal string TagName => m_Tag;
+            internal int Count => m_Count;
+            internal string ValueAt(int index) => m_Values[index];
+            internal RenderStateBlock BlockAt(int index) => m_Blocks[index];
 
             internal TaggedStates() { }
 

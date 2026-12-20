@@ -2475,7 +2475,7 @@ namespace Unbound.Runtime
                 bool isVisibleFastCandidate = !shadows.HasValue && data.UsedNativeCull && data.VisibleSlotCount > 0
                     && data.VisibleSlotsLayoutEpoch == RenderRegistry.Renderers.SlotLayoutEpoch
                     && RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasActiveScissorOrPendingDrawState
-                    && drawing.overrideMaterial == null && drawing.overrideShader == null && tagged == null
+                    && drawing.overrideMaterial == null && drawing.overrideShader == null
                     && includeDefaultBatchLayer
                     && (drawing.perObjectData & UnsupportedNativePerObject) == 0
                     && !Trace.RenderDetailOn
@@ -2484,7 +2484,7 @@ namespace Unbound.Runtime
                     && s_ShadowmaskLight == null
                     && SrpCameraPlanes == null;
                 if (isVisibleFastCandidate
-                    && TryDrawVisibleListNative(data, in drawing, in filtering, passTags, context, scratch))
+                    && TryDrawVisibleListNative(data, in drawing, in filtering, passTags, context, scratch, tagged))
                     return;
 
                 s_CollectingList = range;
@@ -3559,6 +3559,7 @@ namespace Unbound.Runtime
             internal bool HasGrabPass;
             internal bool EnableInstancing;
             internal bool SupportsInstancing;
+            internal uint TaggedBlockIdx;
         }
 
         const int MaxNativeDrawTables = 12;
@@ -3923,9 +3924,61 @@ namespace Unbound.Runtime
             internal float ScaleH = -1f;
             internal int SkinPass = -1;
             internal readonly List<int> SkinnedSlots = new List<int>(16);
+            internal bool HasTagged;
+            internal bool TaggedPassTag;
+            internal string TaggedTagName;
+            internal string[] TaggedValues = Array.Empty<string>();
+            internal RenderStateBlock[] TaggedBlocks = Array.Empty<RenderStateBlock>();
+            internal int TaggedCount;
             internal long LastUseTick;
 
             internal NativeDrawTableState(uint tableId) { TableId = tableId; }
+
+            internal bool SameTagged(RendererLists.TaggedStates tagged)
+            {
+                if (tagged == null) return !HasTagged;
+                if (!HasTagged || TaggedPassTag != tagged.PassTag || !SameString(TaggedTagName, tagged.TagName) || TaggedCount != tagged.Count)
+                    return false;
+                for (int i = 0; i < TaggedCount; i++)
+                {
+                    if (!SameString(TaggedValues[i], tagged.ValueAt(i)) || !TaggedBlocks[i].Equals(tagged.BlockAt(i)))
+                        return false;
+                }
+                return true;
+            }
+
+            internal void CopyTaggedFrom(RendererLists.TaggedStates tagged)
+            {
+                if (tagged == null)
+                {
+                    HasTagged = false;
+                    TaggedPassTag = false;
+                    TaggedTagName = null;
+                    TaggedCount = 0;
+                    RenderWorldNative.DrawTableSetTaggedBlocks(TableId, ReadOnlySpan<NativeStateOverride>.Empty);
+                    return;
+                }
+                HasTagged = true;
+                TaggedPassTag = tagged.PassTag;
+                TaggedTagName = tagged.TagName;
+                int count = tagged.Count;
+                TaggedCount = count;
+                if (TaggedValues.Length < count)
+                {
+                    TaggedValues = new string[count];
+                    TaggedBlocks = new RenderStateBlock[count];
+                }
+                NativeStateOverride[] heapBuf = count > 16 ? new NativeStateOverride[count] : null;
+                Span<NativeStateOverride> nativeBlocks = heapBuf != null ? heapBuf.AsSpan() : stackalloc NativeStateOverride[count];
+                for (int i = 0; i < count; i++)
+                {
+                    TaggedValues[i] = tagged.ValueAt(i);
+                    var b = tagged.BlockAt(i);
+                    TaggedBlocks[i] = b;
+                    nativeBlocks[i] = NativeStateOverride.From(in b);
+                }
+                RenderWorldNative.DrawTableSetTaggedBlocks(TableId, nativeBlocks);
+            }
 
             internal void Clear()
             {
@@ -3953,6 +4006,10 @@ namespace Unbound.Runtime
                 LightingProfileMask = 0;
                 SkinPass = -1;
                 SkinnedSlots.Clear();
+                HasTagged = false;
+                TaggedPassTag = false;
+                TaggedTagName = null;
+                TaggedCount = 0;
                 Tags = null;
                 RenderWorldNative.DrawTableReset(TableId, 0);
             }
@@ -3974,7 +4031,7 @@ namespace Unbound.Runtime
             return tables;
         }
 
-        static NativeDrawTableState AcquireNativeDrawTable(bool isShadows, byte passMode, bool useSortLayer, uint lightingProfileMask, List<string> passTags)
+        static NativeDrawTableState AcquireNativeDrawTable(bool isShadows, byte passMode, bool useSortLayer, uint lightingProfileMask, List<string> passTags, RendererLists.TaggedStates tagged = null)
         {
             long tick = ++s_NativeDrawTableUseTick;
             if (isShadows)
@@ -3990,7 +4047,8 @@ namespace Unbound.Runtime
             {
                 var t = s_NativeDrawTables[i];
                 if (t.Tags != null && !t.IsShadows && t.PassMode == passMode && t.UseSortLayer == useSortLayer
-                    && t.LightingProfileMask == lightingProfileMask && SameTags(t.Tags, passTags))
+                    && t.LightingProfileMask == lightingProfileMask && SameTags(t.Tags, passTags)
+                    && t.SameTagged(tagged))
                 {
                     t.LastUseTick = tick;
                     return t;
@@ -4058,7 +4116,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static unsafe uint BeginNativeDrawTablePass(NativeDrawTableState table, bool isShadows, byte passMode, bool useSortLayer, uint lightingProfileMask, bool anyTextMesh, List<string> passTags)
+        static unsafe uint BeginNativeDrawTablePass(NativeDrawTableState table, bool isShadows, byte passMode, bool useSortLayer, uint lightingProfileMask, bool anyTextMesh, List<string> passTags, RendererLists.TaggedStates tagged = null)
         {
             int lodEpoch = Shader.s_LodEpoch;
             int passGen = ShaderPassInfo.s_Generation;
@@ -4087,6 +4145,7 @@ namespace Unbound.Runtime
                 && (lightingProfileMask == 0 || (lmVersion == table.LightmapVersion && probeVersion == table.ProbeSetVersion && reflVersion == table.ReflectionVersion && outsideHull == table.OutsideHullStrategy && lppvCount == table.LppvCount))
                 && SameString(pipeline, table.Pipeline)
                 && SameTags(table.Tags, passTags)
+                && table.SameTagged(tagged)
                 && useSortLayer == table.UseSortLayer
                 && anyTextMesh == table.AnyTextMesh
                 && scaleW == table.ScaleW
@@ -4137,10 +4196,17 @@ namespace Unbound.Runtime
                         }
                         else
                         {
-                            mat.GetTagListDrawInfo(passTags, out int q, out _, out int pc, out ulong vk, out int sid, out bool hd, out bool hp);
+                            mat.GetTagListDrawInfo(passTags, out int q, out int firstPass, out int pc, out ulong vk, out int sid, out bool hd, out bool hp);
                             bool enInst = mat.enableInstancing;
+                            uint taggedIdx = 0u;
+                            if (tagged != null)
+                            {
+                                int bi = tagged.IndexFor(mat, firstPass);
+                                if (tagged.Block(bi).HasValue) taggedIdx = (uint)(bi + 1);
+                            }
                             if (hp != cm.HasPass || hd != cm.HasDisabled || q != cm.Queue || pc != cm.PassCount
-                                || vk != cm.VariantKey || sid != cm.ShaderId || enInst != cm.EnableInstancing)
+                                || vk != cm.VariantKey || sid != cm.ShaderId || enInst != cm.EnableInstancing
+                                || taggedIdx != cm.TaggedBlockIdx)
                             {
                                 reusable = false;
                                 break;
@@ -4203,6 +4269,7 @@ namespace Unbound.Runtime
                 table.ScaleH = scaleH;
                 table.SkinPass = SkinnedMeshRenderer.SkinPass;
                 table.SkinnedSlots.Clear();
+                table.CopyTaggedFrom(tagged);
                 table.LastAnyMatVersion = anyMatVersion;
                 table.LastTexSync = texSync;
             }
@@ -4221,7 +4288,7 @@ namespace Unbound.Runtime
             return table.Stamp;
         }
 
-        static uint GetOrRegisterDrawTableMaterial(NativeDrawTableState table, Material mat, byte passMode, List<string> passTags)
+        static uint GetOrRegisterDrawTableMaterial(NativeDrawTableState table, Material mat, byte passMode, List<string> passTags, RendererLists.TaggedStates tagged = null)
         {
             if (table.MaterialMap.TryGetValue(mat, out uint matSlot))
                 return matSlot;
@@ -4237,6 +4304,7 @@ namespace Unbound.Runtime
             int addPass = -1;
             bool isVertexLit = false;
             bool hasGrabPass = false;
+            uint taggedBlockIdx = 0u;
             if (passMode == RenderWorldNative.PassModeBuiltinForward)
             {
                 queue = mat.QueueForDraw();
@@ -4252,8 +4320,14 @@ namespace Unbound.Runtime
             }
             else
             {
-                mat.GetTagListDrawInfo(passTags, out queue, out _, out passCount, out variantKey, out shaderId, out hasDisabled, out hasPass);
+                mat.GetTagListDrawInfo(passTags, out queue, out int firstPass, out passCount, out variantKey, out shaderId, out hasDisabled, out hasPass);
                 supportsInst = enableInst && mat.shader != null && mat.shader.SupportsInstancingFast();
+                if (tagged != null && hasPass && !hasDisabled)
+                {
+                    if (tagged.PassTag && passCount > 1) WarnSharedPassTagOnce();
+                    int bi = tagged.IndexFor(mat, firstPass);
+                    if (tagged.Block(bi).HasValue) taggedBlockIdx = (uint)(bi + 1);
+                }
             }
             ulong handle = hasPass && !hasDisabled ? mat.SyncFast() : 0UL;
             int idx = table.MaterialCount++;
@@ -4275,6 +4349,7 @@ namespace Unbound.Runtime
                 HasGrabPass = hasGrabPass,
                 EnableInstancing = enableInst,
                 SupportsInstancing = supportsInst,
+                TaggedBlockIdx = taggedBlockIdx,
             };
             matSlot = (uint)idx;
             table.MaterialMap[mat] = matSlot;
@@ -4344,7 +4419,8 @@ namespace Unbound.Runtime
             bool allowAutoInstancing,
             bool srpBatcherSetPass,
             PerObjectData perObjectData,
-            uint globalKeywordBits)
+            uint globalKeywordBits,
+            RendererLists.TaggedStates tagged = null)
         {
             int fbKeyCount = 0;
             int fbLevelCount = 0;
@@ -4517,6 +4593,7 @@ namespace Unbound.Runtime
             var emitItems = CollectionsMarshal.AsSpan(listItems);
             bool attachedPendingHandles = false;
             bool canDirectSubmit = GfxStream.CanDirectSubmitNative;
+            int taggedBlock = -1;
 
             try
             {
@@ -4526,6 +4603,11 @@ namespace Unbound.Runtime
                     ref readonly var seg = ref mixRes.SegmentsPtr[si];
                     if (seg.FallbackIndex < 0)
                     {
+                        if (taggedBlock >= 0)
+                        {
+                            GfxStream.StateOverride(null);
+                            taggedBlock = -1;
+                        }
                         if (GfxStream.CurrentStreamEpoch != mixStreamEpoch)
                         {
                             mixStreamEpoch = GfxStream.CurrentStreamEpoch;
@@ -4596,10 +4678,18 @@ namespace Unbound.Runtime
                         if (hasDisabledTagPass && ShaderPassInfo.Of(item.Material.shader) is ShaderPassInfo info)
                         {
                             foreach (var p in TaggedPasses(item.Material, info, passTags, includeDisabled: false))
+                            {
+                                if (tagged != null) SelectTaggedState(tagged, item.Material, p, ref taggedBlock);
                                 EmitRendererListDraw(in item, item.Material, matHandle, p, lightmaps: lightmaps, probes: probes, proxyVolumes: proxyVolumes,
                                     checkReflectionProbes: pinProbes, checkWindTrees: checkWindTrees, measureDotsCrossFade: measureDotsCrossFade,
                                     passes: 1, profileDraw: true, srpBatcherSetPass: srpBatcherSetPass, srpPassIndex: p, ref keywords, mixedDispatch);
+                            }
                             continue;
+                        }
+                        if (tagged != null)
+                        {
+                            if (tagged.PassTag && drawnPasses > 1) WarnSharedPassTagOnce();
+                            SelectTaggedState(tagged, item.Material, srpPassIndex, ref taggedBlock);
                         }
                         // Coalesce consecutive fallback instanced Terrain patches (matches DrawRendererList Path 2).
                         if (item.Setup.HasValue && si + 1 < segCount
@@ -4722,12 +4812,13 @@ namespace Unbound.Runtime
             finally
             {
                 if (anyFallback) keywords.RestoreGlobals();
+                if (taggedBlock >= 0) GfxStream.StateOverride(null);
                 if (anyFallback && pinProbes) probeSnapshot.Dispose();
             }
         }
 
         static unsafe bool TryDrawVisibleListNative(CullingData data, in DrawingSettings drawing, in FilteringSettings filtering,
-            List<string> passTags, CameraContext context, CameraContext.RendererListScratch scratch)
+            List<string> passTags, CameraContext context, CameraContext.RendererListScratch scratch, RendererLists.TaggedStates tagged = null)
         {
             if ((ComputeSrpDispatchContext(isShadows: false, isMotion: false, passTags, filtering.renderQueueRange) != RenderDispatchContext.NoSpriteMasking
                     && SpriteMasking.HasActiveMasks)
@@ -4777,7 +4868,7 @@ namespace Unbound.Runtime
                 }
             }
             bool canDirectEmit = data.QueuedVisible.Count == 0 && !BatchCulling.HasOutputsFor(data, false, -1) && !hasActiveSources;
-            var table = AcquireNativeDrawTable(isShadows: false, RenderWorldNative.PassModeSrpTagged, useSortLayer, lightingProfileMask, passTags);
+            var table = AcquireNativeDrawTable(isShadows: false, RenderWorldNative.PassModeSrpTagged, useSortLayer, lightingProfileMask, passTags, tagged);
 
             var prevCollecting = s_CollectingList;
             var prevShadows = s_CollectingShadows;
@@ -4794,7 +4885,7 @@ namespace Unbound.Runtime
                 if (needPerObjLights)
                     SyncNativePerObjectLights(data, drawing.mainLightIndex, lightmaps);
 
-                uint stamp = BeginNativeDrawTablePass(table, isShadows: false, RenderWorldNative.PassModeSrpTagged, useSortLayer, lightingProfileMask, anyTextMesh, passTags);
+                uint stamp = BeginNativeDrawTablePass(table, isShadows: false, RenderWorldNative.PassModeSrpTagged, useSortLayer, lightingProfileMask, anyTextMesh, passTags, tagged);
                 int frameCount = Time.frameCount;
                 uint rlmStrId = GfxStream.TryGetInternedPropertyId(s_RenderingLayerId);
                 byte axisMode = context.Metric == DistanceMetric.Perspective ? (byte)0 : (byte)1;
@@ -4913,7 +5004,7 @@ namespace Unbound.Runtime
                     }
                     PopulateNativeDrawTableSlot(table, slot, r, stamp, frameCount, isShadows: false, RenderWorldNative.PassModeSrpTagged,
                         passTags, rangeLow, rangeHigh, useSortLayer, useQueue, useFrontToBack, backToFront, lightmaps, probes, proxyVolumes, reflections,
-                        anyTextMesh, hasWindTrees, context, listItems);
+                        anyTextMesh, hasWindTrees, context, listItems, tagged);
                 }
 
                 if (fallbackCount > 0)
@@ -4975,7 +5066,7 @@ namespace Unbound.Runtime
 
             ReplayNativeMixedList(table, data, in drawing, range, passTags, listItems, scratch,
                 isShadows: false, criteria, useSortLayer, useQueue, useFrontToBack, optimizeState, allowAutoInstancing, srpBatcherSetPass,
-                perObj, globalKwBits);
+                perObj, globalKwBits, tagged);
             return true;
         }
 
@@ -5826,7 +5917,7 @@ namespace Unbound.Runtime
         static unsafe void PopulateNativeDrawTableSlot(NativeDrawTableState table, int slot, Renderer r, uint stamp, int frameCount,
             bool isShadows, byte passMode, List<string> passTags, int rangeLow, int rangeHigh, bool useSortLayer, bool useQueue,
             bool useFrontToBack, bool backToFront, bool lightmaps, bool probes, bool proxyVolumes, bool reflections,
-            bool anyTextMesh, bool hasWindTrees, CameraContext context, List<DrawItem> listItems)
+            bool anyTextMesh, bool hasWindTrees, CameraContext context, List<DrawItem> listItems, RendererLists.TaggedStates tagged = null)
         {
             if (isShadows) r.m_RenderedFrame = frameCount;
             uint windProfileId = 0u;
@@ -5957,7 +6048,7 @@ namespace Unbound.Runtime
                             for (int mi = 0; mi < matCount; mi++)
                             {
                                 var mat = materials[mi];
-                                uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, passMode, passTags);
+                                uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, passMode, passTags, tagged);
                                 ref readonly var cm = ref table.Materials[matSlot];
                                 if (!cm.HasPass || cm.HasDisabled) continue;
                                 if (cm.Queue >= rangeLow && cm.Queue <= rangeHigh) anyInRange = true;
@@ -6018,6 +6109,7 @@ namespace Unbound.Runtime
                                     SortingLayer = sortLayerVal,
                                     SortingOrder = sortOrder,
                                     RendererPriority = priority,
+                                    TaggedBlockIdx = cm.TaggedBlockIdx,
                                     Model = hasModel ? model : default,
                                 };
                             }
@@ -6050,7 +6142,7 @@ namespace Unbound.Runtime
 
             if (r is SkinnedMeshRenderer skinned
                 && TryPopulateSkinnedNativeDrawTableSlot(table, slot, skinned, stamp, isShadows, passMode, passTags, rangeLow, rangeHigh,
-                    useSortLayer, useQueue, useFrontToBack, backToFront, lightmaps, probes, proxyVolumes, reflections, context))
+                    useSortLayer, useQueue, useFrontToBack, backToFront, lightmaps, probes, proxyVolumes, reflections, context, tagged))
                 return;
 
             RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
@@ -6062,7 +6154,8 @@ namespace Unbound.Runtime
 
         static unsafe bool TryPopulateSkinnedNativeDrawTableSlot(NativeDrawTableState table, int slot, SkinnedMeshRenderer smr, uint stamp,
             bool isShadows, byte passMode, List<string> passTags, int rangeLow, int rangeHigh, bool useSortLayer, bool useQueue,
-            bool useFrontToBack, bool backToFront, bool lightmaps, bool probes, bool proxyVolumes, bool reflections, CameraContext context)
+            bool useFrontToBack, bool backToFront, bool lightmaps, bool probes, bool proxyVolumes, bool reflections, CameraContext context,
+            RendererLists.TaggedStates tagged = null)
         {
             if (!smr.TryGetCurrentWorldSkinnedMesh(out var mesh))
                 return false;
@@ -6107,7 +6200,7 @@ namespace Unbound.Runtime
             for (int mi = 0; mi < matCount; mi++)
             {
                 var mat = materials[mi];
-                uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, passMode, passTags);
+                uint matSlot = GetOrRegisterDrawTableMaterial(table, mat, passMode, passTags, tagged);
                 ref readonly var cm = ref table.Materials[matSlot];
                 if (!cm.HasPass || cm.HasDisabled) continue;
                 if (!meshPrepared)
@@ -6147,6 +6240,7 @@ namespace Unbound.Runtime
                     SortingLayer = sortLayerVal,
                     SortingOrder = sortOrder,
                     RendererPriority = priority,
+                    TaggedBlockIdx = cm.TaggedBlockIdx,
                     Model = default,
                 };
             }

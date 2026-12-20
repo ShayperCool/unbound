@@ -183,13 +183,20 @@ namespace UnityEngine.Tests
         [Fact]
         public void DrawTableFfiStructLayoutsMatchNativeAbi()
         {
-            Assert.Equal(192, Marshal.SizeOf<NativeDrawEntry>());
+            Assert.Equal(200, Marshal.SizeOf<NativeDrawEntry>());
             Assert.Equal(32, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.StateMat)));
             Assert.Equal(40, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Triangles)));
             Assert.Equal(56, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.QueueKey)));
             Assert.Equal(60, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.ShaderIdKey)));
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.SubmeshOrIndexStart)));
-            Assert.Equal(128, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Model)));
+            Assert.Equal(128, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.TaggedBlockIdx)));
+            Assert.Equal(136, (int)Marshal.OffsetOf<NativeDrawEntry>(nameof(NativeDrawEntry.Model)));
+
+            Assert.Equal(36, Marshal.SizeOf<NativeStateOverride>());
+            Assert.Equal(4, (int)Marshal.OffsetOf<NativeStateOverride>(nameof(NativeStateOverride.OffsetUnits)));
+            Assert.Equal(8, (int)Marshal.OffsetOf<NativeStateOverride>(nameof(NativeStateOverride.OffsetFactor)));
+            Assert.Equal(12, (int)Marshal.OffsetOf<NativeStateOverride>(nameof(NativeStateOverride.Blend)));
+            Assert.Equal(28, (int)Marshal.OffsetOf<NativeStateOverride>(nameof(NativeStateOverride.Stencil)));
 
             Assert.Equal(88, Marshal.SizeOf<NativeSortKey>());
             Assert.Equal(8, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.QueueDist)));
