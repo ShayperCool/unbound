@@ -3,6 +3,7 @@ mod commands;
 mod doctor;
 mod edit_session;
 mod editor_launch;
+mod hub;
 
 use clap::{Parser, Subcommand};
 use std::path::{Path, PathBuf};
@@ -1096,7 +1097,7 @@ fn main() -> anyhow::Result<()> {
         editor_launch::player_output(&project.project);
     }
     let Some(command) = cli.command else {
-        return commands::launch_hub(None, None, None);
+        return hub::launch(None, None, None);
     };
     match command {
         Command::CrunchBlocks { input, output } => {

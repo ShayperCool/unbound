@@ -9,6 +9,7 @@ pub mod denoiser;
 pub mod editor_archive;
 pub mod git_packages;
 pub mod install;
+pub mod launcher;
 pub mod md4;
 pub mod modules;
 pub mod net;

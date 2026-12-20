@@ -4,7 +4,6 @@ pub mod app;
 pub mod bridge;
 mod build_job;
 pub mod imgui_stream;
-pub mod launcher;
 pub mod layout;
 pub mod panels;
 pub mod shortcuts;
@@ -18,5 +17,4 @@ pub use bridge::{
     CustomWindowMeta, EditorBridge, NativeGuiCommand, NativeGuiRequest, NativeGuiResponse,
     QueuedGuiCommand, RefreshFlags, parse_instance_id_from_handle,
 };
-pub use launcher::{LauncherOptions, LauncherOutcome, ProjectsStore, run_launcher};
 pub use theme::{Theme, ThemePreset, ThemeSpec};

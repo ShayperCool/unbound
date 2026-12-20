@@ -2497,52 +2497,6 @@ fn spawn_gui_prewarm(
     })
 }
 
-/// Launches the standalone Unbound Hub (project launcher) GUI. If the user selects or creates
-/// a project, spawns the full Editor on that project cleanly.
-pub fn launch_hub(
-    theme: Option<String>,
-    screenshot: Option<PathBuf>,
-    frames: Option<u32>,
-) -> Result<()> {
-    let initial_theme = theme
-        .as_deref()
-        .and_then(unbound_editor_ui::ThemePreset::from_name)
-        .unwrap_or(unbound_editor_ui::ThemePreset::Noir);
-    let outcome = unbound_editor_ui::run_launcher(unbound_editor_ui::LauncherOptions {
-        initial_theme,
-        screenshot,
-        frames,
-        dotnet_checker: Some(std::sync::Arc::new(|| {
-            unbound_host::dotnet_root().map_err(|e| format!("{e:#}"))
-        })),
-    })?;
-    if let Some(unbound_editor_ui::LauncherOutcome::OpenProject {
-        path,
-        unity_override,
-    }) = outcome
-    {
-        let project_path = unbound_editor_ui::launcher::strip_windows_verbatim(&path);
-        let exe = std::env::current_exe().context("locate unbound executable")?;
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("edit").arg("-p").arg(&project_path);
-        if let Some(unity) = unity_override {
-            let unity = unbound_editor_ui::launcher::strip_windows_verbatim(&unity);
-            cmd.arg("--unity").arg(unity);
-        }
-        if let Some(t) = theme {
-            cmd.arg("--theme").arg(t);
-        }
-        let status = cmd
-            .status()
-            .context("launching Unbound Editor for selected project")?;
-        if !status.success() {
-            let code = status.code().unwrap_or(1);
-            anyhow::bail!("Unbound Editor exited with status {code}");
-        }
-    }
-    Ok(())
-}
-
 pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     let screenshot = edit
         .screenshot
@@ -2557,9 +2511,9 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             && !edit.mcp_stdio
             && edit.mcp_http.is_none()
             && args.project == std::path::Path::new(".")
-            && !unbound_editor_ui::launcher::is_valid_unity_project(&args.project));
+            && !unbound_project::launcher::is_valid_unity_project(&args.project));
     if should_open_hub {
-        return launch_hub(edit.theme, screenshot, frames);
+        return crate::hub::launch(edit.theme, screenshot, frames);
     }
 
     // Redirect OS fd 1 -> stderr BEFORE any project/GPU/CoreCLR startup so `--mcp-stdio`
@@ -2785,7 +2739,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     }
 
     // Record opened project in Unbound Hub's recent projects store.
-    unbound_editor_ui::launcher::record_recent_project(&project.root);
+    unbound_project::launcher::record_recent_project(&project.root);
 
     if ime_supported {
         unbound_app::initialize_ime();
@@ -2874,13 +2828,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
     )?;
     drop(bg_prewarm);
     if reopen_hub_flag.load(std::sync::atomic::Ordering::SeqCst) {
-        let exe = std::env::current_exe().context("locate unbound executable")?;
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("edit").arg("--hub");
-        if let Some(t) = edit.theme {
-            cmd.arg("--theme").arg(t);
-        }
-        let _ = cmd.status();
+        return crate::hub::launch(edit.theme, None, None);
     }
     Ok(())
 }
