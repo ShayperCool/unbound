@@ -2311,3 +2311,462 @@ fn canonical_variant_fallback_does_not_leak_dangling_ptr_key_into_ids() {
     assert_eq!(shaders.programs.len(), 2);
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn try_push_dots_indirect_fast_matches_packed_visibility_and_invalidates_controls() {
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::default(),
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, _queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("dots-indirect-fast-test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+    else {
+        return;
+    };
+    let main_texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("test-main-tex"),
+        entries: &[],
+    });
+
+    let minimal_wgsl_vs = "@vertex fn vs_main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }";
+    let minimal_wgsl_fs = "@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 1.0, 1.0, 1.0); }";
+
+    let vis_uniform = |offset: u32| Uniform {
+        name: "unity_DOTSVisibleInstances".into(),
+        offset,
+        scalar: Scalar::Uint,
+        rows: 1,
+        columns: 4,
+        count: 16,
+        stride: 16,
+        unread: false,
+    };
+    let make_dots_compiled = |with_window: bool| {
+        let mut uniforms = vec![
+            vis_uniform(0),
+            uniform("unity_MatrixVP", 256, 4, 4),
+            uniform("_MatVal", 320, 1, 1),
+        ];
+        if with_window {
+            uniforms.push(Uniform {
+                name: "unity_DOTSInstanceData".into(),
+                offset: 336,
+                scalar: Scalar::Float,
+                rows: 1,
+                columns: 4,
+                count: 4,
+                stride: 16,
+                unread: false,
+            });
+        }
+        let mut blocks = vec![unbound_shaders::BlockRange {
+            name: "UnityInstancingDOTS_InstanceVisibility".into(),
+            offset: 0,
+            size: 256,
+        }];
+        if with_window {
+            blocks.push(unbound_shaders::BlockRange {
+                name: "unity_DOTSInstanceData".into(),
+                offset: 336,
+                size: 64,
+            });
+        }
+        Compiled {
+            vertex: minimal_wgsl_vs.to_string(),
+            fragment: minimal_wgsl_fs.to_string(),
+            vertex_entry: "vs_main".to_string(),
+            fragment_entry: "fs_main".to_string(),
+            uniforms,
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: if with_window { 400 } else { 336 },
+            uniform_bindings: vec![
+                unbound_shaders::UniformBinding {
+                    offset: 0,
+                    size: 256,
+                },
+                unbound_shaders::UniformBinding {
+                    offset: 256,
+                    size: if with_window { 144 } else { 80 },
+                },
+            ],
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            main_texture: false,
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            keywords: Vec::new(),
+            blocks,
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
+        }
+    };
+
+    let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+        device: "test-gpu".into(),
+        unity_version: "6000.0.71f1".into(),
+        shaders: vec![
+            unbound_shaders::bundle::PackedShaderEntry {
+                name: "Test/DotsFast".into(),
+                guid: None,
+                virtual_path: "precompiled/DotsFast.shader".into(),
+                stripped_shaderlab: "Shader \"Test/DotsFast\" { SubShader { Pass {} } }".into(),
+            },
+            unbound_shaders::bundle::PackedShaderEntry {
+                name: "Test/DotsWindow".into(),
+                guid: None,
+                virtual_path: "precompiled/DotsWindow.shader".into(),
+                stripped_shaderlab: "Shader \"Test/DotsWindow\" { SubShader { Pass {} } }".into(),
+            },
+        ],
+        variants: vec![
+            unbound_shaders::bundle::PrecompiledVariant {
+                shader_name: "Test/DotsFast".into(),
+                program_key: "pk_dots_fast".into(),
+                keywords: Vec::new(),
+                linear: false,
+                uav_formats: Vec::new(),
+                compiled: make_dots_compiled(false),
+            },
+            unbound_shaders::bundle::PrecompiledVariant {
+                shader_name: "Test/DotsWindow".into(),
+                program_key: "pk_dots_window".into(),
+                keywords: Vec::new(),
+                linear: false,
+                uav_formats: Vec::new(),
+                compiled: make_dots_compiled(true),
+            },
+        ],
+        compute_kernels: Vec::new(),
+    };
+    let precompiled = unbound_shaders::bundle::PrecompiledShaderIndex::from_bundle(bundle);
+    let mut shaders = CompiledPrograms::new(None).with_precompiled(Arc::new(precompiled));
+
+    let prog_fast = unbound_shaders::Program {
+        cg: false,
+        source: "// __UNBOUND_PRECOMPILED__:pk_dots_fast\n".into(),
+        file: std::path::PathBuf::from("precompiled/DotsFast.shader"),
+        light_mode: None,
+    };
+    let prog_win = unbound_shaders::Program {
+        cg: false,
+        source: "// __UNBOUND_PRECOMPILED__:pk_dots_window\n".into(),
+        file: std::path::PathBuf::from("precompiled/DotsWindow.shader"),
+        light_mode: None,
+    };
+    let id_fast = shaders
+        .variant(
+            &device,
+            "Test/DotsFast",
+            &prog_fast,
+            &[],
+            false,
+            &main_texture_layout,
+        )
+        .expect("DotsFast variant");
+    let id_win = shaders
+        .variant(
+            &device,
+            "Test/DotsWindow",
+            &prog_win,
+            &[],
+            false,
+            &main_texture_layout,
+        )
+        .expect("DotsWindow variant");
+    assert!(!shaders.programs[id_fast as usize].dots.has_window());
+    assert!(shaders.programs[id_win as usize].dots.has_window());
+
+    let mut material = Material::default();
+    material
+        .properties
+        .push(("_MatVal".into(), PropertyValue::Float(3.5)));
+    let lab = ShaderLab::default();
+    let block = shaders.material_block(id_fast, &material, &lab, false);
+    let win_block = shaders.material_block(id_win, &material, &lab, false);
+
+    let globals = Vec::new();
+    let globals_index = crate::protocol::owned::NameIndex::default();
+    let size_fn = |_: PropName| None;
+    let cb_fn = |_: PropName| None;
+    let ident = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let values = DrawValues {
+        gizmo_draw: false,
+        default_rendering_layer: 1,
+        color: [1.0; 4],
+        sprite_color: [1.0; 4],
+        model: ident,
+        view: ident,
+        proj: ident,
+        gpu_proj: ident,
+        flipped: false,
+        reversed_z: true,
+        camera_view: ident,
+        camera_proj: ident,
+        camera_clip_planes: None,
+        screen: [640.0, 480.0],
+        time: 1.0,
+        linear: false,
+        material: &material,
+        overrides: &[],
+        hidden: None,
+        lab: &lab,
+        globals: &globals,
+        globals_index: &globals_index,
+        globals_revision: 10,
+        textures_generation: 20,
+        main_texture_handle: 0,
+        texture_size: &size_fn,
+        constant_buffer: &cb_fn,
+        instance: None,
+        instance_empty: false,
+        element: None,
+    };
+    let header_a: [u32; crate::commands::DOTS_HEADER_WORDS] = [1, 2, 3, 4, 5, 6, 7, 8];
+    let header_b: [u32; crate::commands::DOTS_HEADER_WORDS] = [11, 22, 33, 44, 55, 66, 77, 88];
+    let hint = DotsPushHint {
+        vis_elements: 4,
+        props_range: Some((100, 2)),
+        indirect_vis: Some((7, header_a)),
+        global_buffers_revision: 30,
+        shadow_buffers_revision: 40,
+    };
+
+    // Prime `dots_fast_draws` via `push_with_hints` on the first draw.
+    let (first_offsets, _, first_vis_prewritten) = shaders.push_with_hints(
+        id_fast,
+        &values,
+        Some(&block),
+        5,
+        false,
+        true,
+        Some(hint),
+        Some((100, 2)),
+    );
+    assert!(first_vis_prewritten);
+    assert_eq!(first_offsets.count, 2);
+
+    // Positive: `try_push_dots_indirect_fast` hits the cache, reuses binding 1, and writes exact
+    // `pack_indirect_visibility(9, &header_b)` bytes to binding 0.
+    let fast_offsets = shaders
+        .try_push_dots_indirect_fast(
+            id_fast,
+            &block,
+            5,
+            10,
+            30,
+            40,
+            20,
+            0,
+            (100, 2),
+            false,
+            false,
+            9,
+            &header_b,
+        )
+        .expect("expected dots_fast_draws hit");
+    assert_eq!(fast_offsets.count, 2);
+    assert_eq!(
+        fast_offsets.offsets[1], first_offsets.offsets[1],
+        "non-visibility binding must be reused"
+    );
+    assert_ne!(
+        fast_offsets.offsets[0], first_offsets.offsets[0],
+        "visibility binding must allocate a fresh slot"
+    );
+    let vis_at = fast_offsets.offsets[0] as usize;
+    assert_eq!(
+        &shaders.caches.data[vis_at..vis_at + 64],
+        &crate::dots::pack_indirect_visibility(9, &header_b)
+    );
+
+    // Control 1: camera_revision == 0 or mismatched returns None.
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_fast,
+                &block,
+                0,
+                10,
+                30,
+                40,
+                20,
+                0,
+                (100, 2),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_fast,
+                &block,
+                6,
+                10,
+                30,
+                40,
+                20,
+                0,
+                (100, 2),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+
+    // Control 2: bumping shadow_buffers_revision or global_buffers_revision misses.
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_fast,
+                &block,
+                5,
+                10,
+                30,
+                41,
+                20,
+                0,
+                (100, 2),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_fast,
+                &block,
+                5,
+                10,
+                31,
+                40,
+                20,
+                0,
+                (100, 2),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+
+    // Control 3: distinct props_range misses.
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_fast,
+                &block,
+                5,
+                10,
+                30,
+                40,
+                20,
+                0,
+                (200, 2),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+
+    // Control 4: program with `has_window() == true` is rejected.
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_win,
+                &win_block,
+                5,
+                10,
+                30,
+                40,
+                20,
+                0,
+                (100, 2),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+
+    // Control 5: cached entry with `vis_size < 64` is rejected.
+    let small_key = DotsFastDrawKey {
+        program_id: id_fast,
+        block_id: block.id,
+        camera_id: shaders.camera_cache.as_ref().unwrap().id,
+        globals_revision: 10,
+        global_buffers_revision: 30,
+        shadow_buffers_revision: 40,
+        textures_generation: 20,
+        main_texture_handle: 0,
+        props_start: 300,
+        props_len: 1,
+        flags: 0,
+    };
+    shaders.caches.dots_fast_draws.insert(
+        small_key,
+        DotsFastDrawEntry {
+            offsets: first_offsets.offsets,
+            vis_k: 0,
+            binding_count: 2,
+            vis_size: 48,
+        },
+    );
+    assert!(
+        shaders
+            .try_push_dots_indirect_fast(
+                id_fast,
+                &block,
+                5,
+                10,
+                30,
+                40,
+                20,
+                0,
+                (300, 1),
+                false,
+                false,
+                9,
+                &header_b,
+            )
+            .is_none()
+    );
+}

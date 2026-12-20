@@ -1353,8 +1353,10 @@ impl PrecompiledShaderIndex {
         {
             for sub in &parsed.subshaders {
                 for target_p in &sub.passes {
-                    if target_p.name.eq_ignore_ascii_case(target_pass) {
-                        return self.pass_bundled_keywords(target_p, depth + 1);
+                    if target_p.name.eq_ignore_ascii_case(target_pass)
+                        && let Some(kws) = self.pass_bundled_keywords(target_p, depth + 1)
+                    {
+                        return Some(kws);
                     }
                 }
             }

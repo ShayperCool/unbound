@@ -1098,6 +1098,14 @@ fn main() {
     pub(super) fn release_buffer(&mut self, handle: u64) {
         self.evict_buffer_groups(handle);
         self.batch.indirect_args.cache.retain(|k, _| k.0 != handle);
+        if self
+            .batch
+            .last_indirect_args
+            .as_ref()
+            .is_some_and(|(h, _, _)| *h == handle)
+        {
+            self.batch.last_indirect_args = None;
+        }
         if let Some(buffer) = self.resources.buffers.remove(&handle) {
             if buffer.shadow.is_some() {
                 self.shader_state.shadow_buffer_count =

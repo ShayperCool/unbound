@@ -855,6 +855,9 @@ namespace UnityEngine.Tests
                 GfxStream.Scissor(null);
                 GfxStream.Flush();
             }
+
+            // Control: flushing/resetting the stream clears property-set reuse state before matching.
+            Assert.False(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
         }
     }
 }

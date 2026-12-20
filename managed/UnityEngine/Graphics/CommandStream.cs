@@ -1667,6 +1667,7 @@ namespace Unbound.Runtime
             if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None
                 || properties == null || properties.Count == 0)
                 return false;
+            EnsureStreamSync();
             bool reuseProps = ReferenceEquals(properties, s_LastDrawProps) && properties.Count == s_LastDrawPropsCount;
             bool reusePropSet = false;
             uint reusePropSetId = 0;
@@ -1679,7 +1680,6 @@ namespace Unbound.Runtime
                 s_LastDrawProps = properties;
                 s_LastDrawPropsCount = properties.Count;
             }
-            EnsureStreamSync();
             if (OnScreen) ScreenWrites++;
             Unbound.Runtime.Profiling.RenderStats.Draw(material, pass);
             if (mesh != s_LastPendingMesh)

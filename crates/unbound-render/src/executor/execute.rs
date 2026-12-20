@@ -1866,14 +1866,6 @@ impl UnityRenderer {
                         size,
                         usage,
                     } => {
-                        if self
-                            .batch
-                            .last_indirect_args
-                            .as_ref()
-                            .is_some_and(|(h, _, _)| *h == handle)
-                        {
-                            self.batch.last_indirect_args = None;
-                        }
                         // Allocates a fresh `wgpu::Buffer`; unsubmitted ops keep their cloned
                         // references to any earlier buffer of this handle.
                         self.create_buffer(handle, size, usage);
@@ -1892,14 +1884,6 @@ impl UnityRenderer {
                         );
                     }
                     &Command::ReleaseBuffer(handle) => {
-                        if self
-                            .batch
-                            .last_indirect_args
-                            .as_ref()
-                            .is_some_and(|(h, _, _)| *h == handle)
-                        {
-                            self.batch.last_indirect_args = None;
-                        }
                         // Unsubmitted ops hold cloned `wgpu::Buffer` references until `encode()`.
                         self.release_buffer(handle);
                     }
@@ -1957,11 +1941,16 @@ impl UnityRenderer {
                                         .get_mut(&destination)
                                         .and_then(|b| b.shadow.as_mut())
                                     {
-                                        if !copy_into_shadow_checked(
+                                        if copy_into_shadow_checked(
                                             shadow,
                                             destination_offset,
                                             &bytes,
                                         ) {
+                                            self.shader_state.shadow_buffers_revision = self
+                                                .shader_state
+                                                .shadow_buffers_revision
+                                                .wrapping_add(1);
+                                        } else {
                                             tracing::warn!(
                                                 "CopyBuffer shadow synchronization out of bounds for buffer {destination}: offset={destination_offset}, bytes={}, shadow_len={}; skipped",
                                                 bytes.len(),

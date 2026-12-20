@@ -2971,6 +2971,8 @@ namespace Unbound.Runtime
                             }
                             Unbound.Runtime.BatchCulling.Draw(in item, dots, materialHandles[i], pass, item.Properties, drawnPasses,
                                 manageCrossFadeKeyword: false, srpSetPassKey: dotsSrpKey);
+                            if (profileDraw && drawnPasses > 0 && item.Material != null && item.Material.m_Handle == materialHandles[i])
+                                item.Material.MarkProfilerDrawEmitted();
                             continue;
                         }
                         if (notDots && allowCoalescing && item.StaticBatchIndexCount > 0 && i + 1 < count

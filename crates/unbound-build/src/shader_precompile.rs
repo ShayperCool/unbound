@@ -1578,7 +1578,7 @@ fn build_candidate_keyword_sets_with_profile(
                 "FOG_LINEAR",
             ]);
             if mode_lower == "universal2d" {
-                // URP 2D Light2D blend-style channel combinations (4 blend styles, bitmask 1..15).
+                // URP 2D Light2D blend-style channel combinations (style 0 with optional styles 1..3).
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_1"]);
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0", "USE_SHAPE_LIGHT_TYPE_2"]);
@@ -3802,5 +3802,159 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                     || k == "PROBE_VOLUMES_L1"
                     || k == "INSTANCING_ON"))
         );
+    }
+
+    #[test]
+    fn active_urp_pipeline_guid_and_profile_scope_to_active_quality_tier() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_precompile_urp_quality_tier_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Settings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(
+            dir.join("Packages/manifest.json"),
+            "{\"dependencies\":{}}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: TierTest\n",
+        )
+        .unwrap();
+
+        let pipe_mobile_guid = "11111111111111111111111111111111";
+        let pipe_desktop_guid = "22222222222222222222222222222222";
+        let pipe_fallback_guid = "33333333333333333333333333333333";
+        let renderer_desktop_guid = "44444444444444444444444444444444";
+        let renderer_mobile_guid = "55555555555555555555555555555555";
+
+        // Tier 0 (Android default): GRD + APV L2 + soft shadows low, Forward renderer.
+        fs::write(
+            dir.join("Assets/Settings/URP_Mobile.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_GPUResidentDrawerMode: 1\n  m_LightProbeSystem: 1\n  m_ProbeVolumeSHBands: 2\n  m_SoftShadowsSupported: 1\n  m_SoftShadowQuality: 1\n  m_RendererDataList:\n  - {{fileID: 11400000, guid: {renderer_mobile_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/URP_Mobile.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {pipe_mobile_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/Renderer_Mobile.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_RenderingMode: 0\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/Renderer_Mobile.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {renderer_mobile_guid}\n"),
+        )
+        .unwrap();
+
+        // Tier 1 (Standalone default): NO GRD, NO APV, Forward+ + SSAO renderer.
+        fs::write(
+            dir.join("Assets/Settings/URP_Desktop.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_GPUResidentDrawerMode: 0\n  m_ReflectionProbeBlending: 1\n  m_SoftShadowsSupported: 1\n  m_SoftShadowQuality: 3\n  m_RendererDataList:\n  - {{fileID: 11400000, guid: {renderer_desktop_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/URP_Desktop.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {pipe_desktop_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/Renderer_Desktop.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_RenderingMode: 2\n--- !u!114 &2\nMonoBehaviour:\n  m_Name: ScreenSpaceAmbientOcclusion\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/Renderer_Desktop.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {renderer_desktop_guid}\n"),
+        )
+        .unwrap();
+
+        // Fallback pipeline referenced only by GraphicsSettings.asset.
+        fs::write(
+            dir.join("Assets/Settings/URP_Fallback.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_ReflectionProbeBoxProjection: 1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/URP_Fallback.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {pipe_fallback_guid}\n"),
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("ProjectSettings/GraphicsSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!30 &1\nGraphicsSettings:\n  m_CustomRenderPipeline: {{fileID: 11400000, guid: {pipe_fallback_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/QualitySettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!47 &1\nQualitySettings:\n  m_CurrentQuality: 1\n  m_QualitySettings:\n  - serializedVersion: 4\n    name: Mobile\n    customRenderPipeline: {{fileID: 11400000, guid: {pipe_mobile_guid}, type: 2}}\n  - serializedVersion: 4\n    name: Desktop\n    customRenderPipeline: {{fileID: 11400000, guid: {pipe_desktop_guid}, type: 2}}\n  - serializedVersion: 4\n    name: FallbackTier\n    customRenderPipeline: {{fileID: 0}}\n  m_PerPlatformDefaultQuality:\n    Android: 0\n    Standalone: 1\n    WebGL: 2\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+
+        // Active Standalone tier picks Desktop pipeline + renderer and excludes inactive Mobile GRD/APV.
+        assert_eq!(
+            active_urp_pipeline_guid(&dir, "desktop").as_deref(),
+            Some(pipe_desktop_guid)
+        );
+        let desktop_profile = detect_urp_precompile_profile(&project, "desktop", true);
+        assert!(desktop_profile.forward_plus);
+        assert!(desktop_profile.ssao);
+        assert!(desktop_profile.reflection_probe_blending);
+        assert!(desktop_profile.soft_shadows_high);
+        assert!(
+            !desktop_profile.gpu_resident_drawer,
+            "inactive quality tier GRD must not leak into active Standalone profile"
+        );
+        assert!(
+            !desktop_profile.probe_volumes_l2,
+            "inactive quality tier APV L2 must not leak into active Standalone profile"
+        );
+        assert!(!desktop_profile.reflection_probe_box_projection);
+
+        // Control 1: Android target selects tier 0 (GRD + APV L2 + low soft shadows, no Forward+/SSAO).
+        assert_eq!(
+            active_urp_pipeline_guid(&dir, "android").as_deref(),
+            Some(pipe_mobile_guid)
+        );
+        let android_profile = detect_urp_precompile_profile(&project, "android", true);
+        assert!(android_profile.gpu_resident_drawer);
+        assert!(android_profile.probe_volumes_l2);
+        assert!(android_profile.soft_shadows_low);
+        assert!(!android_profile.forward_plus);
+        assert!(!android_profile.ssao);
+
+        // Control 2: Tier with `{fileID: 0}` falls back to GraphicsSettings `m_CustomRenderPipeline`.
+        assert_eq!(
+            active_urp_pipeline_guid(&dir, "webgl").as_deref(),
+            Some(pipe_fallback_guid)
+        );
+        let webgl_profile = detect_urp_precompile_profile(&project, "webgl", true);
+        assert!(webgl_profile.reflection_probe_box_projection);
+        assert!(!webgl_profile.gpu_resident_drawer);
+        assert!(!webgl_profile.forward_plus);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

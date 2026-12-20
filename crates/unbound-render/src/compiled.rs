@@ -1134,13 +1134,21 @@ impl CompiledPrograms {
         if entry.vis_size < 64 {
             return None;
         }
+        let full_alloc = binding_alloc_size(entry.vis_size);
+        let compact_alloc = binding_alloc_size(64).min(full_alloc);
+        debug_assert_eq!(compact_alloc, DRAW_SLOT as usize);
+        if self
+            .caches
+            .mapped_active
+            .as_ref()
+            .is_some_and(|a| a.remaining() < compact_alloc)
+        {
+            return None;
+        }
         if !self.used_mask[idx] {
             self.used_mask[idx] = true;
             self.used_list.push(id);
         }
-        let full_alloc = binding_alloc_size(entry.vis_size);
-        let compact_alloc = binding_alloc_size(64).min(full_alloc);
-        debug_assert_eq!(compact_alloc, DRAW_SLOT as usize);
         let mut slot = [0u8; DRAW_SLOT as usize];
         slot[..64].copy_from_slice(&crate::dots::pack_indirect_visibility(indirect, header));
         let vis_offset = if let Some(active) = self.caches.mapped_active.as_mut() {
