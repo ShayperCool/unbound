@@ -92,8 +92,14 @@ opt-level = 3
 [profile.player-release.package.lz4_flex]
 opt-level = 3
 
+[profile.player-release.package.unbound-runtime]
+opt-level = 3
+
 [profile.player-release.package.unbound-app]
-opt-level = 2
+opt-level = 3
+
+[profile.player-release.package.unbound-graphics]
+opt-level = 3
 
 [profile.player-release.package.unbound-shaders]
 opt-level = 3
@@ -114,6 +120,30 @@ opt-level = 3
 opt-level = 3
 
 [profile.player-release.package.naga-types]
+opt-level = 3
+
+[profile.player-release.package.ash]
+opt-level = 3
+
+[profile.player-release.package.hashbrown]
+opt-level = 3
+
+[profile.player-release.package.rustc-hash]
+opt-level = 3
+
+[profile.player-release.package.smallvec]
+opt-level = 3
+
+[profile.player-release.package.parking_lot]
+opt-level = 3
+
+[profile.player-release.package.rayon]
+opt-level = 3
+
+[profile.player-release.package.rayon-core]
+opt-level = 3
+
+[profile.player-release.package.crossbeam-deque]
 opt-level = 3
 
 # Size-optimized mobile release profile for Android `libunbound.so`.
