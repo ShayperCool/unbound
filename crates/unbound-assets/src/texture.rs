@@ -2473,7 +2473,9 @@ impl Importer for TextureImporter {
     //     so rounding a narrow odd axis at maxTextureSize does not skew sprite world dimensions.
     // 74: linear_to_gamma_channel sanitizes NaN HDR channels to 0.0 during Gamma-space HDR texture
     //     and reflection cubemap encoding.
-    const VERSION: u32 = 74;
+    // 75: downscaled sprite texture_rect scales in float32 while clamping to imported bounds,
+    //     matching Unity 6000.0.71f1 precision (tests/projects/spritemeta).
+    const VERSION: u32 = 75;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

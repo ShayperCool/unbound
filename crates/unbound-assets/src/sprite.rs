@@ -314,11 +314,10 @@ pub fn read_sprites(
     original: (u32, u32),
     imported: (u32, u32),
 ) -> Vec<SpriteDef> {
-    let scale_f64 = [
-        f64::from(imported.0) / f64::from(original.0.max(1)),
-        f64::from(imported.1) / f64::from(original.1.max(1)),
+    let scale = [
+        imported.0 as f32 / original.0.max(1) as f32,
+        imported.1 as f32 / original.1.max(1) as f32,
     ];
-    let scale = [scale_f64[0] as f32, scale_f64[1] as f32];
     let max_w = imported.0 as f32;
     let max_h = imported.1 as f32;
     let sheet = imp.get("spriteSheet");
@@ -332,12 +331,13 @@ pub fn read_sprites(
                 border,
                 entry: Option<&Value>| {
         let field = |key: &str| entry.or(sheet).and_then(|e| e.get(key));
-        // Compute downscaled texture_rect in f64 and clamp to imported bounds so IEEE-754
-        // float32 rounding (e.g. 990 * (512f / 990f) = 512.00003) never overshoots texture size.
-        let tx = ((f64::from(rect.x) * scale_f64[0]) as f32).clamp(0.0, max_w);
-        let ty = ((f64::from(rect.y) * scale_f64[1]) as f32).clamp(0.0, max_h);
-        let tw = ((f64::from(rect.width) * scale_f64[0]) as f32).clamp(0.0, (max_w - tx).max(0.0));
-        let th = ((f64::from(rect.height) * scale_f64[1]) as f32).clamp(0.0, (max_h - ty).max(0.0));
+        // Scale downscaled texture_rect in f32 (matching Unity 6000.0.71f1, tests/projects/spritemeta)
+        // while clamping to imported bounds so float32 rounding (e.g. 990 * (512f / 990f) = 512.00003)
+        // never overshoots texture size.
+        let tx = (rect.x * scale[0]).clamp(0.0, max_w);
+        let ty = (rect.y * scale[1]).clamp(0.0, max_h);
+        let tw = (rect.width * scale[0]).clamp(0.0, (max_w - tx).max(0.0));
+        let th = (rect.height * scale[1]).clamp(0.0, (max_h - ty).max(0.0));
         SpriteDef {
             file_id,
             file_id_source,
@@ -717,6 +717,23 @@ TextureImporter:
         );
         assert_eq!(tr.width, 512.0);
         assert_eq!(tr.height, 416.0);
+    }
+
+    #[test]
+    fn downscaled_sprite_texture_rect_matches_float32_scaling_precision() {
+        // 2560x40 -> 2048x32 (scale = 0.8f32): Unity computes texture_rect in float32, yielding
+        // 99 * 0.8f32 = 79.2000046f32 and 2299 * 0.8f32 = 1839.20007f32 (tests/projects/spritemeta).
+        let meta = "TextureImporter:\n  spriteMode: 2\n  textureType: 8\n  spriteSheet:\n    sprites:\n    - name: S0\n      rect:\n        x: 99\n        y: 0\n        width: 200\n        height: 40\n      alignment: 0\n      pivot: {x: 0.5, y: 0.5}\n      border: {x: 0, y: 0, z: 0, w: 0}\n    - name: S1\n      rect:\n        x: 2299\n        y: 0\n        width: 200\n        height: 40\n      alignment: 0\n      pivot: {x: 0.5, y: 0.5}\n      border: {x: 0, y: 0, z: 0, w: 0}\n";
+        let sprites = sprites_of(meta, (2560, 40), (2048, 32));
+        assert_eq!(sprites.len(), 2);
+        assert_eq!(
+            sprites[0].texture_rect.x.to_bits(),
+            (99.0f32 * 0.8f32).to_bits()
+        );
+        assert_eq!(
+            sprites[1].texture_rect.x.to_bits(),
+            (2299.0f32 * 0.8f32).to_bits()
+        );
     }
 
     #[test]
