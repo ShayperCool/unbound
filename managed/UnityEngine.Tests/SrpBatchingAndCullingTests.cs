@@ -1008,5 +1008,85 @@ namespace UnityEngine.Tests
             Assert.True(RenderWorldNative.TryGetRendererWorldBounds(existingMr, out _));
             Assert.True(existingMr.m_NativeRenderSlot >= 0);
         }
+
+        [Fact]
+        public void RendererList_UnwrapsWildcardAndUniformTaggedStatesToPassWideStateBlock()
+        {
+            var blockA = new RenderStateBlock(RenderStateMask.Depth) { depthState = new DepthState(false, CompareFunction.LessEqual) };
+            var blockB = new RenderStateBlock(RenderStateMask.Depth) { depthState = new DepthState(true, CompareFunction.Always) };
+            var desc = new RendererListParams(default, default, default)
+            {
+                tagName = new ShaderTagId("RenderType"),
+            };
+
+            // 1. Leading wildcard tagValue (ShaderTagId.none) matches every draw -> unwraps to StateBlock.
+            using var tvWild = new Unity.Collections.NativeArray<ShaderTagId>(new[] { ShaderTagId.none }, Unity.Collections.Allocator.Temp);
+            using var sbWild = new Unity.Collections.NativeArray<RenderStateBlock>(new[] { blockA }, Unity.Collections.Allocator.Temp);
+            var pWild = desc;
+            pWild.tagValues = tvWild;
+            pWild.stateBlocks = sbWild;
+            var rlWild = RendererLists.Create(pWild);
+            Assert.True(RendererLists.TryGetEntry(rlWild, out var eWild));
+            Assert.Null(eWild.Tagged);
+            Assert.Equal(blockA, eWild.StateBlock);
+
+            // 2. Multiple tags all mapping to identical block with trailing wildcard -> unwraps to StateBlock.
+            using var tvUni = new Unity.Collections.NativeArray<ShaderTagId>(new[] { new ShaderTagId("Opaque"), ShaderTagId.none }, Unity.Collections.Allocator.Temp);
+            using var sbUni = new Unity.Collections.NativeArray<RenderStateBlock>(new[] { blockA, blockA }, Unity.Collections.Allocator.Temp);
+            var pUni = desc;
+            pUni.tagValues = tvUni;
+            pUni.stateBlocks = sbUni;
+            var rlUni = RendererLists.Create(pUni);
+            Assert.True(RendererLists.TryGetEntry(rlUni, out var eUni));
+            Assert.Null(eUni.Tagged);
+            Assert.Equal(blockA, eUni.StateBlock);
+
+            // 3. Control: distinct state blocks MUST keep TaggedStates intact.
+            using var tvDiff = new Unity.Collections.NativeArray<ShaderTagId>(new[] { new ShaderTagId("Opaque"), ShaderTagId.none }, Unity.Collections.Allocator.Temp);
+            using var sbDiff = new Unity.Collections.NativeArray<RenderStateBlock>(new[] { blockA, blockB }, Unity.Collections.Allocator.Temp);
+            var pDiff = desc;
+            pDiff.tagValues = tvDiff;
+            pDiff.stateBlocks = sbDiff;
+            var rlDiff = RendererLists.Create(pDiff);
+            Assert.True(RendererLists.TryGetEntry(rlDiff, out var eDiff));
+            Assert.NotNull(eDiff.Tagged);
+            Assert.Null(eDiff.StateBlock);
+
+            // 4. Control: non-wildcard single tag MUST keep TaggedStates intact (unmatched draws have no override).
+            using var tvSpec = new Unity.Collections.NativeArray<ShaderTagId>(new[] { new ShaderTagId("Opaque") }, Unity.Collections.Allocator.Temp);
+            using var sbSpec = new Unity.Collections.NativeArray<RenderStateBlock>(new[] { blockA }, Unity.Collections.Allocator.Temp);
+            var pSpec = desc;
+            pSpec.tagValues = tvSpec;
+            pSpec.stateBlocks = sbSpec;
+            var rlSpec = RendererLists.Create(pSpec);
+            Assert.True(RendererLists.TryGetEntry(rlSpec, out var eSpec));
+            Assert.NotNull(eSpec.Tagged);
+            Assert.Null(eSpec.StateBlock);
+
+            // 5. All-noop tagged blocks (RenderStateMask.Nothing) collapse to no override even without wildcard.
+            var noop = new RenderStateBlock(RenderStateMask.Nothing);
+            using var tvNoop = new Unity.Collections.NativeArray<ShaderTagId>(new[] { new ShaderTagId("Opaque"), new ShaderTagId("Transparent") }, Unity.Collections.Allocator.Temp);
+            using var sbNoop = new Unity.Collections.NativeArray<RenderStateBlock>(new[] { noop, noop }, Unity.Collections.Allocator.Temp);
+            var pNoop = desc;
+            pNoop.tagValues = tvNoop;
+            pNoop.stateBlocks = sbNoop;
+            var rlNoop = RendererLists.Create(pNoop);
+            Assert.True(RendererLists.TryGetEntry(rlNoop, out var eNoop));
+            Assert.Null(eNoop.Tagged);
+            Assert.Null(eNoop.StateBlock);
+
+            // 6. Control: noop + non-noop with wildcard MUST keep TaggedStates intact.
+            using var tvMix = new Unity.Collections.NativeArray<ShaderTagId>(new[] { new ShaderTagId("Opaque"), ShaderTagId.none }, Unity.Collections.Allocator.Temp);
+            using var sbMix = new Unity.Collections.NativeArray<RenderStateBlock>(new[] { noop, blockB }, Unity.Collections.Allocator.Temp);
+            var pMix = desc;
+            pMix.tagValues = tvMix;
+            pMix.stateBlocks = sbMix;
+            var rlMix = RendererLists.Create(pMix);
+            Assert.True(RendererLists.TryGetEntry(rlMix, out var eMix));
+            Assert.NotNull(eMix.Tagged);
+            Assert.Null(eMix.StateBlock);
+
+            RendererLists.ClearDomainState();
+        }
     }
 }

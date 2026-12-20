@@ -2518,9 +2518,9 @@ namespace Unbound.Runtime
     /// the list (the draws pick passes by LightMode, sorted as the drawing settings say).</summary>
     internal static class RendererLists
     {
-        enum Kind : byte { Renderers, Skybox, UIOverlay, Empty, Shadows }
+        internal enum Kind : byte { Renderers, Skybox, UIOverlay, Empty, Shadows }
 
-        struct Entry
+        internal struct Entry
         {
             internal Kind Kind;
             internal RendererListParams Params;
@@ -2552,6 +2552,17 @@ namespace Unbound.Runtime
         }
 
         internal static bool IsValid(RendererList list) => list.index < s_Lists.Count;
+
+        internal static bool TryGetEntry(RendererList list, out Entry entry)
+        {
+            if (list.index < s_Lists.Count)
+            {
+                entry = s_Lists[(int)list.index];
+                return true;
+            }
+            entry = default;
+            return false;
+        }
 
         /// <summary>The culling split a shadow list draws (-1: none known).</summary>
         internal static int SplitOf(RendererList list) => IsValid(list) ? s_Lists[(int)list.index].Split : -1;
@@ -2588,18 +2599,74 @@ namespace Unbound.Runtime
             return state;
         }
 
+        static bool BlocksEquivalent(in RenderStateBlock a, in RenderStateBlock b)
+        {
+            if (a.mask == RenderStateMask.Nothing && b.mask == RenderStateMask.Nothing) return true;
+            return a.Equals(b);
+        }
+
+        static bool TryCollapseTaggedStates(NativeArray<ShaderTagId> tv, NativeArray<RenderStateBlock> sb, out RenderStateBlock? collapsed)
+        {
+            int n = Math.Min(tv.Length, sb.Length);
+            if (n <= 0)
+            {
+                collapsed = null;
+                return true;
+            }
+            var first = sb[0];
+            bool allSame = true;
+            bool allNoop = first.mask == RenderStateMask.Nothing;
+            for (int i = 0; i < n; i++)
+            {
+                var block = sb[i];
+                if (i > 0)
+                {
+                    if (allSame && !BlocksEquivalent(first, block)) allSame = false;
+                    if (allNoop && block.mask != RenderStateMask.Nothing) allNoop = false;
+                }
+                if (tv[i] == ShaderTagId.none || string.IsNullOrEmpty(tv[i].name))
+                {
+                    if (allSame)
+                    {
+                        collapsed = first.mask != RenderStateMask.Nothing ? first : (RenderStateBlock?)null;
+                        return true;
+                    }
+                    collapsed = null;
+                    return false;
+                }
+            }
+            if (allNoop)
+            {
+                collapsed = null;
+                return true;
+            }
+            collapsed = null;
+            return false;
+        }
+
         internal static RendererList Create(RendererListParams p, RenderStateBlock? stateBlock = null)
         {
             if (p == RendererListParams.Invalid) return RendererList.nullRendererList;
             TaggedStates tagged = null;
             if (!stateBlock.HasValue && p.stateBlocks.HasValue && p.stateBlocks.Value.IsCreated && p.stateBlocks.Value.Length > 0)
             {
-                // Without tag values the first block is every draw's; with them, each draw takes
-                // the block of its tag (the arrays may be disposed once the list is made).
+                // Without tag values (or when the tag table assigns the exact same override or no-op
+                // to every draw), collapse to a pass-wide StateBlock so renderer lists stay on the
+                // native DrawTable fast path.
                 if (p.tagValues.HasValue && p.tagValues.Value.IsCreated && p.tagName != ShaderTagId.none)
-                    tagged = RentTagged(p.tagName, p.isPassTagName, p.tagValues.Value, p.stateBlocks.Value);
+                {
+                    var tv = p.tagValues.Value;
+                    var sb = p.stateBlocks.Value;
+                    if (TryCollapseTaggedStates(tv, sb, out var collapsed))
+                        stateBlock = collapsed;
+                    else
+                        tagged = RentTagged(p.tagName, p.isPassTagName, tv, sb);
+                }
                 else
-                    stateBlock = p.stateBlocks.Value[0];
+                {
+                    var first = p.stateBlocks.Value[0];
+                    if (first.mask != RenderStateMask.Nothing) stateBlock = first;
+                }
             }
             return Add(new Entry { Kind = Kind.Renderers, Params = p, StateBlock = stateBlock, Tagged = tagged });
         }
