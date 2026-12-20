@@ -55,16 +55,16 @@ pub const DEFAULT_RELEASE_BASE_URL: &str =
     "https://github.com/ShayperCool/unbound/releases/download";
 
 /// Hard upper bound on a single downloaded PlaybackEngine archive (1 GiB).
-const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
+pub(crate) const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
 
 /// Hard upper bound on total extracted bytes across an archive (4 GiB, guards against decompression bombs).
-const MAX_EXTRACTED_BYTES: u64 = 4 << 30;
+pub(crate) const MAX_EXTRACTED_BYTES: u64 = 4 << 30;
 
 /// Hard upper bound on total entries in a PlaybackEngine archive (guards against inode-exhaustion bombs).
-const MAX_ARCHIVE_ENTRIES: usize = 65_536;
+pub(crate) const MAX_ARCHIVE_ENTRIES: usize = 65_536;
 
 /// Hard upper bound on a `.sha256` sidecar file (64 KiB).
-const MAX_SHA256_FILE_BYTES: u64 = 64 << 10;
+pub(crate) const MAX_SHA256_FILE_BYTES: u64 = 64 << 10;
 
 /// Minimum required managed runtime files inside a PlaybackEngine template's `managed/` directory.
 ///
@@ -516,10 +516,13 @@ pub fn verify_sha256(bytes: &[u8], expected_hex: &str, label: &str) -> Result<St
     Ok(actual)
 }
 
-/// Validates and normalizes an archive member path, stripping an optional single top-level
-/// wrapper folder (`unbound-player-<platform>/` or `unbound-player/`) and rejecting any path
-/// traversal (`..`), absolute paths, Windows drive/UNC prefixes, or NUL bytes.
-fn sanitize_archive_entry_path(raw: &str, platform: PlaybackPlatform) -> Result<Option<PathBuf>> {
+/// Validates and normalizes an archive member path, stripping an optional top-level wrapper
+/// folder matching any name in `strip_prefixes` and rejecting any path traversal (`..`),
+/// absolute paths, Windows drive/UNC prefixes, or NUL bytes.
+pub(crate) fn sanitize_archive_entry_path_with_prefixes(
+    raw: &str,
+    strip_prefixes: &[&str],
+) -> Result<Option<PathBuf>> {
     if raw.contains('\0') {
         bail!("archive entry contains NUL byte");
     }
@@ -551,9 +554,7 @@ fn sanitize_archive_entry_path(raw: &str, platform: PlaybackPlatform) -> Result<
         return Ok(None);
     }
 
-    // Strip a canonical top-level directory wrapper if present.
-    let expected_top = format!("unbound-player-{}", platform.as_str());
-    let slice = if parts[0] == expected_top || parts[0] == "unbound-player" {
+    let slice = if strip_prefixes.iter().any(|p| *p == parts[0]) {
         &parts[1..]
     } else {
         &parts[..]
@@ -629,12 +630,13 @@ pub fn extract_tar_gz_safe(
     )
 }
 
-fn extract_tar_gz_with_limits(
+pub(crate) fn extract_tar_gz_with_prefixes(
     archive_bytes: &[u8],
     dest_dir: &Path,
-    platform: PlaybackPlatform,
+    strip_prefixes: &[&str],
     max_bytes: u64,
     max_entries: usize,
+    allow_symlinks: bool,
 ) -> Result<usize> {
     fs::create_dir_all(dest_dir)?;
     let gz = flate2::read::GzDecoder::new(Cursor::new(archive_bytes));
@@ -660,13 +662,39 @@ fn extract_tar_gz_with_limits(
             .into_owned();
 
         if entry_type.is_symlink() {
-            bail!("archive entry '{raw_path}': symlinks are forbidden in playback archives");
+            if !allow_symlinks {
+                bail!("archive entry '{raw_path}': symlinks are forbidden in playback archives");
+            }
+            // Validate symlink target stays strictly inside `dest_dir`.
+            let Some(rel) = sanitize_archive_entry_path_with_prefixes(&raw_path, strip_prefixes)?
+            else {
+                continue;
+            };
+            let target = entry
+                .link_name()
+                .context("reading tar.gz symlink target")?
+                .ok_or_else(|| anyhow!("archive symlink '{raw_path}' has no link target"))?
+                .into_owned();
+            validate_relative_symlink_target(&rel, &target, &raw_path)?;
+            ensure_no_symlink_ancestors(dest_dir, &rel)?;
+            let out_path = dest_dir.join(&rel);
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            #[cfg(unix)]
+            {
+                let _ = fs::remove_file(&out_path);
+                std::os::unix::fs::symlink(&target, &out_path)
+                    .with_context(|| format!("creating symlink {}", out_path.display()))?;
+            }
+            continue;
         }
         if entry_type.is_hard_link() {
             bail!("archive entry '{raw_path}': hard links are forbidden in playback archives");
         }
 
-        let Some(rel) = sanitize_archive_entry_path(&raw_path, platform)? else {
+        let Some(rel) = sanitize_archive_entry_path_with_prefixes(&raw_path, strip_prefixes)?
+        else {
             continue;
         };
 
@@ -703,6 +731,53 @@ fn extract_tar_gz_with_limits(
     Ok(file_count)
 }
 
+fn validate_relative_symlink_target(rel: &Path, target: &Path, raw_path: &str) -> Result<()> {
+    if target.is_absolute() {
+        bail!("archive symlink '{raw_path}' points to absolute path");
+    }
+    let mut depth: isize = rel
+        .parent()
+        .map(|p| p.components().count() as isize)
+        .unwrap_or(0);
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    bail!(
+                        "archive symlink '{raw_path}' target '{}' escapes archive root",
+                        target.display()
+                    );
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                bail!("archive symlink '{raw_path}' has forbidden target prefix");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_tar_gz_with_limits(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    platform: PlaybackPlatform,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<usize> {
+    let expected_top = format!("unbound-player-{}", platform.as_str());
+    extract_tar_gz_with_prefixes(
+        archive_bytes,
+        dest_dir,
+        &[expected_top.as_str(), "unbound-player"],
+        max_bytes,
+        max_entries,
+        false,
+    )
+}
+
 /// Safely extracts a `.zip` PlaybackEngine archive into `dest_dir`.
 pub fn extract_zip_safe(
     archive_bytes: &[u8],
@@ -718,10 +793,10 @@ pub fn extract_zip_safe(
     )
 }
 
-fn extract_zip_with_limits(
+pub(crate) fn extract_zip_with_prefixes(
     archive_bytes: &[u8],
     dest_dir: &Path,
-    platform: PlaybackPlatform,
+    strip_prefixes: &[&str],
     max_bytes: u64,
     max_entries: usize,
 ) -> Result<usize> {
@@ -755,7 +830,8 @@ fn extract_zip_with_limits(
             bail!("zip entry '{raw_name}': symlinks are forbidden in playback zip archives");
         }
 
-        let Some(rel) = sanitize_archive_entry_path(&raw_name, platform)? else {
+        let Some(rel) = sanitize_archive_entry_path_with_prefixes(&raw_name, strip_prefixes)?
+        else {
             continue;
         };
 
@@ -786,6 +862,23 @@ fn extract_zip_with_limits(
     }
 
     Ok(file_count)
+}
+
+fn extract_zip_with_limits(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+    platform: PlaybackPlatform,
+    max_bytes: u64,
+    max_entries: usize,
+) -> Result<usize> {
+    let expected_top = format!("unbound-player-{}", platform.as_str());
+    extract_zip_with_prefixes(
+        archive_bytes,
+        dest_dir,
+        &[expected_top.as_str(), "unbound-player"],
+        max_bytes,
+        max_entries,
+    )
 }
 
 /// Extracts a verified archive into `dest_dir` according to `platform.archive_ext()`.
@@ -838,7 +931,7 @@ fn decide_download(
     }
 }
 
-fn prompt_stderr_stdin(question: &str) -> io::Result<String> {
+pub(crate) fn prompt_stderr_stdin(question: &str) -> io::Result<String> {
     let mut stderr = io::stderr();
     write!(stderr, "{question} [y/N] ")?;
     stderr.flush()?;
@@ -1188,7 +1281,7 @@ fn probe_dev_target_dirs(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::collections::HashMap;
     use std::sync::atomic::AtomicUsize;
@@ -2007,7 +2100,12 @@ mod tests {
         }
     }
 
-    fn craft_raw_tar_gz_entry(name: &str, data: &[u8], typeflag: u8, linkname: &str) -> Vec<u8> {
+    pub(crate) fn craft_raw_tar_gz_entry(
+        name: &str,
+        data: &[u8],
+        typeflag: u8,
+        linkname: &str,
+    ) -> Vec<u8> {
         let mut raw = Vec::new();
         append_raw_tar_block(&mut raw, name, data, typeflag, linkname);
         raw.extend_from_slice(&[0u8; 1024]);
