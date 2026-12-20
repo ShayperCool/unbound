@@ -729,3 +729,55 @@ pub(super) fn run(
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }
+
+#[cfg(test)]
+#[test]
+fn hub_tabs_and_input_controls_are_monochrome_in_both_themes() {
+    for light in [false, true] {
+        let ctx = egui::Context::default();
+        let mut hub = Hub::from_settings(
+            &ctx,
+            Options::default(),
+            Settings {
+                light,
+                ..Default::default()
+            },
+            ProjectsStore::default(),
+        );
+        let accent = if light {
+            Color32::BLACK
+        } else {
+            Color32::WHITE
+        };
+        assert_eq!(hub.style.accent, accent);
+        assert_eq!(ctx.global_style().visuals.text_cursor.stroke.color, accent);
+        for page in [
+            Page::Projects,
+            Page::Engines,
+            Page::Downloads,
+            Page::Settings,
+        ] {
+            hub.page = page;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1160., 760.))),
+                    ..Default::default()
+                },
+                |ui| hub.draw(ui),
+            );
+            output.textures_delta.clear();
+            for item in ctx.tessellate(output.shapes, output.pixels_per_point) {
+                if let egui::epaint::Primitive::Mesh(mesh) = item.primitive {
+                    for v in mesh.vertices {
+                        let c = v.color;
+                        assert!(
+                            c.r() == c.g() && c.g() == c.b(),
+                            "unexpected color {c:?} at {:?}",
+                            v.pos
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

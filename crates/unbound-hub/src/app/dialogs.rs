@@ -500,10 +500,21 @@ impl Hub {
                 };
                 ui.set_width(width.min(ctx.content_rect().width() - 82.));
                 let (_, r) = ui.allocate_space(vec2(ui.available_width(), 31.));
+                let mut heading = r;
+                if matches!(dialog, Dialog::Error { .. }) {
+                    t.icon(
+                        ui,
+                        r.left_center() + vec2(11., 0.),
+                        Icon::CircleAlert,
+                        22.,
+                        t.error,
+                    );
+                    heading.min.x += 32.;
+                }
                 text(
                     ui,
-                    r.left_center(),
-                    r.width() - 37.,
+                    heading.left_center(),
+                    heading.width() - 37.,
                     &label,
                     bold(21.),
                     t.text,

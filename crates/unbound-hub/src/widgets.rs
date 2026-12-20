@@ -97,27 +97,24 @@ pub enum Kind {
 
 impl Style {
     pub fn new(ctx: &Context, assets: &Assets, light: bool) -> Self {
-        let color = |dark: u32, day: u32| {
-            let [_, r, g, b] = if light { day } else { dark }.to_be_bytes();
-            Color32::from_rgb(r, g, b)
-        };
+        let gray = |dark, day| Color32::from_gray(if light { day } else { dark });
         let t = Self {
             icons: assets.icons.id(),
             logo: assets.logo.id(),
-            base: color(0x191a1d, 0xffffff),
-            panel: color(0x141518, 0xf5f5f6),
-            field: color(0x202226, 0xf5f5f6),
-            hover: color(0x2b2d32, 0xe7e7ea),
-            line: color(0x303237, 0xdadade),
-            edge: color(0x41444b, 0xc4c4ca),
-            text: color(0xf2f2f3, 0x16171b),
-            soft: color(0xb6b7bf, 0x47484d),
-            dim: color(0x9da2af, 0x61636c),
-            accent: color(0xffb475, 0x9b4212),
-            on_accent: color(0x24180c, 0xffffff),
-            selected: color(0x362c26, 0xffebde),
-            success: color(0x87cda4, 0x20764b),
-            error: color(0xff9184, 0xb03626),
+            base: gray(26, 255),
+            panel: gray(21, 245),
+            field: gray(34, 245),
+            hover: gray(44, 231),
+            line: gray(50, 218),
+            edge: gray(69, 196),
+            text: gray(242, 23),
+            soft: gray(184, 72),
+            dim: gray(160, 98),
+            accent: gray(255, 0),
+            on_accent: gray(16, 255),
+            selected: gray(52, 225),
+            success: gray(216, 48),
+            error: gray(255, 0),
         };
         ctx.set_theme(if light { Theme::Light } else { Theme::Dark });
         ctx.global_style_mut(|s| {
@@ -133,12 +130,17 @@ impl Style {
             let v = &mut s.visuals;
             v.override_text_color = Some(t.text);
             v.hyperlink_color = t.accent;
+            v.text_cursor.stroke.color = t.accent;
+            v.ime_composition.active_underline_stroke.color = t.accent;
+            v.ime_composition.inactive_underline_stroke.color = t.dim;
+            v.warn_fg_color = t.accent;
+            v.error_fg_color = t.error;
             v.window_fill = t.base;
             v.panel_fill = t.base;
             v.extreme_bg_color = t.field;
             v.window_stroke = Stroke::new(1., t.edge);
             v.window_corner_radius = CornerRadius::same(10);
-            v.selection.bg_fill = t.selected;
+            v.selection.bg_fill = gray(85, 195);
             v.selection.stroke = Stroke::new(1., t.accent);
             v.widgets.inactive.weak_bg_fill = t.field;
             v.widgets.hovered.weak_bg_fill = t.hover;
@@ -249,17 +251,26 @@ impl Style {
             Kind::Quiet => (Color32::TRANSPARENT, self.line, self.text),
             Kind::Selected => (self.selected, self.accent.gamma_multiply(0.45), self.accent),
             Kind::Secondary => (self.field, self.edge, self.text),
-            Kind::Danger => (self.field, self.edge, self.error),
+            Kind::Danger => (self.field, self.dim, self.error),
         };
         if hot {
             if kind == Kind::Primary {
-                bg = bg.lerp_to_gamma(Color32::WHITE, 0.12);
+                bg = bg.lerp_to_gamma(self.on_accent, 0.12);
             } else {
                 bg = self.hover;
             }
         }
         if res.has_focus() && !res.hovered() {
-            stroke = self.accent;
+            if kind == Kind::Primary {
+                ui.painter().rect_stroke(
+                    r.expand(3.),
+                    11.,
+                    Stroke::new(1., self.accent),
+                    StrokeKind::Inside,
+                );
+            } else {
+                stroke = self.accent;
+            }
         }
         if !res.enabled() {
             ink = ink.gamma_multiply(0.55);

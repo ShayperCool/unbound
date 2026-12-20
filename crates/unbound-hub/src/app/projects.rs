@@ -607,21 +607,21 @@ impl Hub {
             .iter()
             .find(|r| Some(&r.version) == prefs.version.as_ref())
             .cloned();
-        let (status, color, action, icon) = if missing {
+        let (status, status_icon, action, icon) = if missing {
             (
                 "Folder missing",
-                t.error,
+                Icon::CircleAlert,
                 "Locate project",
                 Icon::FolderOpen,
             )
         } else if running {
-            ("Editor running", t.success, "Running", Icon::Play)
+            ("Editor running", Icon::CircleCheck, "Running", Icon::Play)
         } else if !self.scanned {
-            ("Checking engines", t.dim, "Open project", Icon::Play)
+            ("Checking engines", Icon::Clock3, "Open project", Icon::Play)
         } else if !installed {
             (
                 "Engine required",
-                t.accent,
+                Icon::CircleAlert,
                 if release.is_some() {
                     "Install engine"
                 } else {
@@ -630,20 +630,26 @@ impl Hub {
                 Icon::Download,
             )
         } else if self.failures.contains_key(path) {
-            ("Last launch failed", t.error, "Retry", Icon::RefreshCw)
+            (
+                "Last launch failed",
+                Icon::CircleAlert,
+                "Retry",
+                Icon::RefreshCw,
+            )
         } else {
-            ("Ready to open", t.success, "Open project", Icon::Play)
+            (
+                "Ready to open",
+                Icon::CircleCheck,
+                "Open project",
+                Icon::Play,
+            )
         };
         t.icon(
             ui,
             pos2(r.left() + 9., button.center().y),
-            if color == t.success {
-                Icon::CircleCheck
-            } else {
-                Icon::CircleAlert
-            },
+            status_icon,
             17.,
-            color,
+            t.text,
         );
         text(
             ui,
