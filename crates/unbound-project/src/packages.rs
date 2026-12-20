@@ -8,6 +8,8 @@
 //! packages' own dependencies are followed (the highest version asked for wins, and where the
 //! release's rules say so no version below the Editor's own minimum for the package:
 //! [`PackageResolutionRules`]).
+pub mod hub;
+
 use crate::install::UnityInstall;
 use crate::semver;
 use anyhow::{Context, Result};
@@ -243,6 +245,9 @@ impl PackagePolicy {
     /// Resolves the effective policy for a project from environment variables (including CLI flags
     /// forwarded by `unbound`), `<unbound_dir>/package-provider.toml`, and default store locations.
     pub fn resolve_for_project(unbound_dir: &Path) -> Result<Self> {
+        if let Some(policy) = hub::policy() {
+            return Ok(policy);
+        }
         let project_config = Self::load_project_config(unbound_dir)?;
         let env_provider = std::env::var(ENV_PACKAGE_PROVIDER).ok();
         let env_overrides = std::env::var(ENV_PACKAGE_OVERRIDES).ok();
@@ -712,6 +717,7 @@ pub struct UnboundReplacementPreview {
 
 #[derive(Debug, Clone)]
 pub(crate) struct IndexedUnboundPackage {
+    pinned: bool,
     dir_idx: usize,
     name: String,
     version: String,
@@ -730,16 +736,22 @@ pub struct UnboundPackageIndex {
 
 impl UnboundPackageIndex {
     pub fn scan(dirs: &[PathBuf]) -> Self {
+        Self::scan_roots(dirs, false)
+    }
+
+    fn scan_roots(dirs: &[PathBuf], exact: bool) -> Self {
         let mut by_replaces: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
         for (dir_idx, dir) in dirs.iter().enumerate() {
-            let Ok(entries) = std::fs::read_dir(dir) else {
+            let mut roots = if exact {
+                vec![dir.clone()]
+            } else if let Ok(entries) = std::fs::read_dir(dir) {
+                entries.flatten().map(|entry| entry.path()).collect()
+            } else {
                 continue;
             };
-            let mut entries: Vec<_> = entries.flatten().collect();
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                let root = entry.path();
+            roots.sort();
+            for root in roots {
                 if !root.is_dir() {
                     continue;
                 }
@@ -783,6 +795,7 @@ impl UnboundPackageIndex {
                     .unwrap_or(&pkg_json.version)
                     .to_string();
                 let indexed = IndexedUnboundPackage {
+                    pinned: false,
                     dir_idx,
                     name: pkg_json.name.clone(),
                     version: pkg_json.version.clone(),
@@ -852,11 +865,13 @@ impl UnboundPackageIndex {
                     let prev_exact_mm = prev_compat_ver.major() == req_ver.major()
                         && prev_compat_ver.minor() == req_ver.minor();
                     (
+                        cand.pinned,
                         cand_exact_mm,
                         cand_compat_ver,
                         cand.pkg_ver.as_ref(),
                         Reverse(cand.dir_idx),
                     ) > (
+                        prev.pinned,
                         prev_exact_mm,
                         prev_compat_ver,
                         prev.pkg_ver.as_ref(),
@@ -921,8 +936,11 @@ impl UnboundPackageIndex {
                 _ => true,
             })
             .max_by(|a, b| {
-                (a.pkg_ver.as_ref(), Reverse(a.dir_idx))
-                    .cmp(&(b.pkg_ver.as_ref(), Reverse(b.dir_idx)))
+                (a.pinned, a.pkg_ver.as_ref(), Reverse(a.dir_idx)).cmp(&(
+                    b.pinned,
+                    b.pkg_ver.as_ref(),
+                    Reverse(b.dir_idx),
+                ))
             })
     }
 }
@@ -950,6 +968,17 @@ pub fn resolve_with_policy(
     install: &UnityInstall,
     rules: PackageResolutionRules,
     policy: &PackagePolicy,
+) -> Result<Resolution> {
+    resolve_inner(project, install, rules, policy, None, hub::grants())
+}
+
+fn resolve_inner(
+    project: &Path,
+    install: &UnityInstall,
+    rules: PackageResolutionRules,
+    policy: &PackagePolicy,
+    planning: Option<&hub::Planning<'_>>,
+    grants: Option<&BTreeSet<String>>,
 ) -> Result<Resolution> {
     let packages_dir = project.join("Packages");
     let manifest: Manifest = serde_json::from_slice(
@@ -1008,11 +1037,17 @@ pub fn resolve_with_policy(
     let user_dirs = user_package_dirs().len();
     let project_caches_len = caches.len().saturating_sub(1);
     let mut cache_index = CacheDirIndex::scan(&caches);
-    let unbound_index = if policy.is_active() || !policy.unbound_package_dirs.is_empty() {
-        Some(UnboundPackageIndex::scan(&policy.unbound_package_dirs))
-    } else {
-        None
-    };
+    let unbound_index =
+        if planning.is_some() || policy.is_active() || !policy.unbound_package_dirs.is_empty() {
+            let mut index =
+                UnboundPackageIndex::scan_roots(&policy.unbound_package_dirs, grants.is_some());
+            if let Some(plan) = planning {
+                plan.add_catalog(&mut index);
+            }
+            Some(index)
+        } else {
+            None
+        };
     let builtin = install.builtin_packages_dir();
     let bundled = install.data.join("Resources/PackageManager/Editor");
     let store = crate::cache_root().join("packages");
@@ -1066,7 +1101,8 @@ pub fn resolve_with_policy(
     > = BTreeMap::new();
     let mut resolve_requests = |mut queue: Vec<PackageRequest>,
                                 expand: bool,
-                                floors: &BTreeMap<String, String>| {
+                                floors: &BTreeMap<String, String>|
+     -> Result<Resolution> {
         let mut resolution = Resolution::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
         while let Some((name, (mut version, source, hash), indirect)) = queue.pop() {
@@ -1118,6 +1154,31 @@ pub fn resolve_with_policy(
             }
             seen.insert(name.clone(), version.clone());
 
+            if planning.is_some() || grants.is_some() {
+                anyhow::ensure!(
+                    !name.is_empty()
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                        && name != "."
+                        && name != "..",
+                    "Invalid package name {name:?}"
+                );
+                anyhow::ensure!(
+                    matches!(
+                        source.as_str(),
+                        "embedded" | "local" | "local-tarball" | "builtin" | "git" | "registry"
+                    ),
+                    "Unsupported package source {source:?} for {name}"
+                );
+                if source == "registry" {
+                    anyhow::ensure!(
+                        !version.contains(['/', '\\']),
+                        "Invalid package version for {name}"
+                    );
+                }
+            }
+            let mut missing_reason = None;
             // Transparent `com.unity.*` -> `com.unbound.*` replacement for non-module packages.
             if is_replaceable_unity_package(&name) {
                 let effective = policy.effective_provider(&name);
@@ -1149,7 +1210,7 @@ pub fn resolve_with_policy(
                             let compat = chosen.compat.clone();
                             // Always follow a `com.unbound.*` package's own `dependencies`
                             // (even when the project had a Unity packages-lock.json).
-                            queue.extend(dependency_requests(&resolved_root, &builtin));
+                            queue.extend(dependency_requests(&resolved_root, &builtin, planning));
                             // Avoid duplicates if the replacement package was also requested directly.
                             resolution.packages.retain(|p| p.name != resolved_name);
                             resolution.packages.push(Package {
@@ -1194,7 +1255,7 @@ pub fn resolve_with_policy(
                                 && let Some(root) = inspected_unity_root.as_deref()
                                 && is_feature_package(root)
                             {
-                                queue.extend(dependency_requests(root, &builtin));
+                                queue.extend(dependency_requests(root, &builtin, planning));
                             }
                             resolution.unreplaced_unity.push(UnreplacedUnityPackage {
                                 requested_major_minor: major_minor_of(&match_version),
@@ -1206,9 +1267,7 @@ pub fn resolve_with_policy(
                             });
                             continue;
                         }
-                        Err(_) => {
-                            // Hybrid mode: fall back to Unity's standard resolution below.
-                        }
+                        Err(reason) => missing_reason = Some(reason),
                     }
                 }
             }
@@ -1225,7 +1284,7 @@ pub fn resolve_with_policy(
                 let resolved_version = chosen.version.clone();
                 let compat = chosen.compat.clone();
                 let compat_version = compat.as_ref().map(|_| chosen.compat_version.clone());
-                queue.extend(dependency_requests(&resolved_root, &builtin));
+                queue.extend(dependency_requests(&resolved_root, &builtin, planning));
                 if !resolution.packages.iter().any(|p| p.name == name) {
                     resolution.packages.push(Package {
                         testable: manifest.testables.contains(&name),
@@ -1242,6 +1301,84 @@ pub fn resolve_with_policy(
                 continue;
             }
 
+            // Neither a project override nor an extra dependency discovered during launch
+            // can silently add a Unity package to the set the user reviewed in the Hub.
+            let original = is_replaceable_unity_package(&name);
+            if (planning.is_some() || grants.is_some())
+                && source == "registry"
+                && name.starts_with("com.unbound.")
+            {
+                anyhow::ensure!(
+                    planning.is_some(),
+                    "The approved Unbound package {name}@{version} is missing. Reopen the project in Hub."
+                );
+                resolution.missing.push((name, version, source));
+                continue;
+            }
+            if planning.is_some() || (grants.is_some() && original) {
+                let registry = manifest.registry_for(&name);
+                if original && source == "registry" {
+                    anyhow::ensure!(
+                        registry.trim_end_matches('/') == UNITY_REGISTRY,
+                        "{name} must come directly from {UNITY_REGISTRY}. Check the project's scoped registries."
+                    );
+                }
+                let root = match source.as_str() {
+                    "embedded" => embedded_roots.get(&name).cloned(),
+                    "local" | "local-tarball" => Some(local_path(&packages_dir, &version)),
+                    "builtin" => cache_index
+                        .find_exact(project_caches_len, &name, &version)
+                        .map(|(path, _)| path)
+                        .or_else(|| Some(builtin.join(&name))),
+                    "git" => cache_index
+                        .find_git(project_caches_len, user_dirs, &name, hash.as_deref())
+                        .0
+                        .map(|(path, _)| path),
+                    _ if planning.is_some() => cache_index
+                        .find_exact(caches.len(), &name, &version)
+                        .map(|(path, _)| path)
+                        .or_else(|| {
+                            let archive = bundled.join(format!("{name}-{version}.tgz"));
+                            archive.is_file().then_some(archive)
+                        }),
+                    _ => None,
+                };
+                let request = hub::Request {
+                    project,
+                    name: &name,
+                    version: &version,
+                    source: &source,
+                    registry,
+                    revision: hash.as_deref(),
+                    root: root.as_deref(),
+                };
+                if let Some(plan) = planning {
+                    let (root, kind, actual) = plan
+                        .inspect(&request, expand, missing_reason.as_deref())
+                        .with_context(|| format!("Reading metadata for {name}@{version}"))?;
+                    if expand {
+                        queue.extend(dependency_requests(&root, &builtin, planning));
+                    }
+                    resolution.packages.push(Package {
+                        name,
+                        version: actual,
+                        source: kind,
+                        root,
+                        testable: false,
+                        replaces: None,
+                        replaced_requested_version: None,
+                        compat_version: None,
+                        compat: None,
+                    });
+                    continue;
+                }
+                if let Some(allowed) = grants {
+                    request.authorize(allowed)?;
+                }
+            }
+            if grants.is_some() {
+                crate::launcher::report_status(&format!("Resolving package {name}"));
+            }
             let mut locate = || {
                 let mut inexact = false;
                 let found = match source.as_str() {
@@ -1368,11 +1505,23 @@ pub fn resolve_with_policy(
             } else {
                 locate()
             };
+            if grants.is_some() {
+                anyhow::ensure!(
+                    !inexact,
+                    "The requested package {name}@{version} is unavailable. Check your connection and try again."
+                );
+                let (path, _, _) = found.as_ref().with_context(|| format!("Could not resolve {name}@{version} from {source}. Check the package source and retry."))?;
+                anyhow::ensure!(
+                    package_name(path).as_deref() == Some(&name),
+                    "Unexpected package identity at {}",
+                    path.display()
+                );
+            }
             if inexact {
                 resolution.inexact.push((name.clone(), version.clone()));
             }
             if expand && let Some((root, _, _)) = &found {
-                queue.extend(dependency_requests(root, &builtin));
+                queue.extend(dependency_requests(root, &builtin, planning));
             }
             match found {
                 Some((root, source, version)) => resolution.packages.push(Package {
@@ -1396,10 +1545,10 @@ pub fn resolve_with_policy(
         resolution
             .unreplaced_unity
             .sort_by(|a, b| a.name.cmp(&b.name));
-        resolution
+        Ok(resolution)
     };
     let mut floors: BTreeMap<String, String> = BTreeMap::new();
-    let mut resolution = resolve_requests(roots.clone(), !has_lock, &floors);
+    let mut resolution = resolve_requests(roots.clone(), !has_lock, &floors)?;
     if reconcile {
         // A provisional choice can leave requirements behind even for packages still used
         // elsewhere. Replay only the requirements of the currently selected, reachable packages.
@@ -1418,7 +1567,7 @@ pub fn resolve_with_policy(
                 .collect()
         };
         loop {
-            let requests = feature_graph_requests(&resolution, &roots, &builtin);
+            let requests = feature_graph_requests(&resolution, &roots, &builtin, planning);
             if requests == previous {
                 break;
             }
@@ -1474,12 +1623,12 @@ pub fn resolve_with_policy(
                 floors.insert(name.to_owned(), best.to_owned());
                 history.clear();
                 previous = requests.clone();
-                resolution = resolve_requests(requests, false, &floors);
+                resolution = resolve_requests(requests, false, &floors)?;
                 history.push((previous.clone(), registry_versions(&resolution)));
                 continue;
             }
             previous = requests.clone();
-            resolution = resolve_requests(requests, false, &floors);
+            resolution = resolve_requests(requests, false, &floors)?;
             history.push((previous.clone(), registry_versions(&resolution)));
         }
     }
@@ -1689,11 +1838,17 @@ fn select_feature_version(
 // The package name, requested version/source/commit, and whether a package asked for it.
 type PackageRequest = (String, (String, String, Option<String>), bool);
 
-fn dependency_requests(root: &Path, builtin: &Path) -> impl Iterator<Item = PackageRequest> {
-    read_package_json(root)
+fn dependency_requests<'a>(
+    root: &Path,
+    builtin: &'a Path,
+    planning: Option<&hub::Planning<'_>>,
+) -> impl Iterator<Item = PackageRequest> + 'a {
+    planning
+        .and_then(|plan| plan.dependencies(root))
+        .or_else(|| read_package_json(root).map(|package| package.dependencies))
         .into_iter()
-        .flat_map(|package| package.dependencies)
-        .map(|(dependency, version)| {
+        .flatten()
+        .map(move |(dependency, version)| {
             let source = if dependency.starts_with("com.unity.modules.")
                 || builtin.join(&dependency).join("package.json").exists()
             {
@@ -1709,6 +1864,7 @@ fn feature_graph_requests(
     resolution: &Resolution,
     roots: &[PackageRequest],
     builtin: &Path,
+    planning: Option<&hub::Planning<'_>>,
 ) -> Vec<PackageRequest> {
     let mut by_name: BTreeMap<&str, &Package> = BTreeMap::new();
     for package in &resolution.packages {
@@ -1725,7 +1881,7 @@ fn feature_graph_requests(
         if reachable.insert(name.to_owned())
             && let Some(package) = by_name.get(name)
         {
-            requests.extend(dependency_requests(&package.root, builtin));
+            requests.extend(dependency_requests(&package.root, builtin, planning));
         }
         index += 1;
     }
@@ -2517,7 +2673,7 @@ mod tests {
             direct("com.probe.member", "1.0.0"),
             direct("com.probe.other-root", "1.0.0"),
         ];
-        let requests = feature_graph_requests(&resolution, &roots, &root.join("builtin"));
+        let requests = feature_graph_requests(&resolution, &roots, &root.join("builtin"), None);
         assert_eq!(
             requests
                 .iter()
