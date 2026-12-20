@@ -1,6 +1,6 @@
 use crate::ProjectArgs;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1274,28 +1274,28 @@ pub fn api_defaults(args: &ProjectArgs) -> Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct GapReport {
-    assemblies: Vec<String>,
-    skipped: Vec<String>,
-    types: Coverage,
-    members: Coverage,
-    missing_types: Vec<MissingType>,
-    missing_members: Vec<MissingMemberGroup>,
-    milliseconds: u64,
+pub(crate) struct GapReport {
+    pub(crate) assemblies: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) types: Coverage,
+    pub(crate) members: Coverage,
+    pub(crate) missing_types: Vec<MissingType>,
+    pub(crate) missing_members: Vec<MissingMemberGroup>,
+    pub(crate) milliseconds: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Coverage {
-    referenced: u64,
-    satisfied: u64,
-    uses: u64,
-    satisfied_uses: u64,
+pub(crate) struct Coverage {
+    pub(crate) referenced: u64,
+    pub(crate) satisfied: u64,
+    pub(crate) uses: u64,
+    pub(crate) satisfied_uses: u64,
     /// Missing items that exist as generated stubs.
     #[serde(default)]
-    stubbed: u64,
+    pub(crate) stubbed: u64,
 }
 
 impl std::fmt::Display for Coverage {
@@ -1321,38 +1321,38 @@ impl std::fmt::Display for Coverage {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MissingType {
-    name: String,
-    module: String,
+pub(crate) struct MissingType {
+    pub(crate) name: String,
+    pub(crate) module: String,
     #[serde(default)]
-    stub: bool,
-    uses: u64,
-    assemblies: Vec<String>,
+    pub(crate) stub: bool,
+    pub(crate) uses: u64,
+    pub(crate) assemblies: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MissingMemberGroup {
+pub(crate) struct MissingMemberGroup {
     #[serde(rename = "type")]
-    type_name: String,
-    members: Vec<MissingMember>,
+    pub(crate) type_name: String,
+    pub(crate) members: Vec<MissingMember>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct MissingMember {
-    kind: String,
-    signature: String,
+pub(crate) struct MissingMember {
+    pub(crate) kind: String,
+    pub(crate) signature: String,
     #[serde(default)]
-    stub: bool,
-    uses: u64,
-    assemblies: Vec<String>,
+    pub(crate) stub: bool,
+    pub(crate) uses: u64,
+    pub(crate) assemblies: Vec<String>,
 }
 
 /// `A, B +3`: the first assemblies using an item.
-fn users(assemblies: &[String]) -> String {
+pub(crate) fn users(assemblies: &[String]) -> String {
     let shown = assemblies
         .iter()
         .take(2)
@@ -1364,6 +1364,41 @@ fn users(assemblies: &[String]) -> String {
     } else {
         shown
     }
+}
+
+pub(crate) fn query_api_gaps_raw(
+    project: &Project,
+    runtime: &unbound_host::ManagedRuntime,
+    compiled: &unbound_project::compile::CompileResponse,
+    request: &unbound_project::compile::CompileRequest,
+) -> Result<Vec<u8>> {
+    let mut game: BTreeSet<PathBuf> = compiled
+        .assemblies
+        .iter()
+        .filter_map(|a| a.dll.clone())
+        .collect();
+    // The precompiled plugins those assemblies reference run too, and call the engine as well.
+    for assembly in &request.assemblies {
+        game.extend(assembly.plugins.iter().cloned());
+    }
+    let managed_dir = unbound_host::managed_dir()?;
+    let implementation = managed_dir.join("UnityEngine.CoreModule.dll");
+    let editor_impl = managed_dir.join("UnityEditor.CoreModule.dll");
+    let additional_impls: Vec<PathBuf> = editor_impl
+        .is_file()
+        .then_some(editor_impl)
+        .into_iter()
+        .collect();
+    let (major, minor) = project.version.family();
+    let gaps_request = json!({
+        "gameAssemblies": game,
+        "implAssembly": implementation,
+        "additionalImplAssemblies": additional_impls,
+        "unityManagedEngineDir": project.install.managed_engine_dir(),
+        "platformModules": project.install.platform_modules(),
+        "releaseFamily": format!("{major}.{minor}"),
+    });
+    runtime.call_raw("api-gaps", &serde_json::to_vec(&gaps_request)?)
 }
 
 pub fn api_gaps(args: &ProjectArgs, top: usize, as_json: bool) -> Result<()> {
@@ -1393,33 +1428,7 @@ pub fn api_gaps(args: &ProjectArgs, top: usize, as_json: bool) -> Result<()> {
             );
         }
     }
-    let mut game: BTreeSet<PathBuf> = compiled
-        .assemblies
-        .iter()
-        .filter_map(|a| a.dll.clone())
-        .collect();
-    // The precompiled plugins those assemblies reference run too, and call the engine as well.
-    for assembly in &request.assemblies {
-        game.extend(assembly.plugins.iter().cloned());
-    }
-    let managed_dir = unbound_host::managed_dir()?;
-    let implementation = managed_dir.join("UnityEngine.CoreModule.dll");
-    let editor_impl = managed_dir.join("UnityEditor.CoreModule.dll");
-    let additional_impls: Vec<PathBuf> = editor_impl
-        .is_file()
-        .then_some(editor_impl)
-        .into_iter()
-        .collect();
-    let (major, minor) = project.version.family();
-    let gaps_request = json!({
-        "gameAssemblies": game,
-        "implAssembly": implementation,
-        "additionalImplAssemblies": additional_impls,
-        "unityManagedEngineDir": project.install.managed_engine_dir(),
-        "platformModules": project.install.platform_modules(),
-        "releaseFamily": format!("{major}.{minor}"),
-    });
-    let response = runtime.call_raw("api-gaps", &serde_json::to_vec(&gaps_request)?)?;
+    let response = query_api_gaps_raw(&project, &runtime, &compiled, &request)?;
     if as_json {
         let report: Value = serde_json::from_slice(&response)?;
         println!("{}", serde_json::to_string_pretty(&report)?);
