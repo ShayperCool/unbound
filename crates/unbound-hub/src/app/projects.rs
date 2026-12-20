@@ -20,7 +20,7 @@ fn relative(timestamp: u64) -> String {
     "Just now".into()
 }
 
-fn short(path: &Path) -> String {
+pub(super) fn short(path: &Path) -> String {
     if let Some(home) = std::env::home_dir()
         && let Ok(suffix) = path.strip_prefix(home)
     {

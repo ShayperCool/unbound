@@ -1,5 +1,15 @@
 use super::*;
 
+fn project_folder(raw: &str) -> anyhow::Result<PathBuf> {
+    let input = launcher::sanitize_user_path(raw);
+    let Ok(suffix) = input.strip_prefix("~") else {
+        return Ok(input);
+    };
+    let home = std::env::home_dir()
+        .ok_or_else(|| anyhow::anyhow!("Home folder unavailable. Enter an absolute path."))?;
+    Ok(home.join(suffix))
+}
+
 fn failure_summary(message: &str, project: &Path) -> String {
     let details = message.split_once("\n\n").map_or(message, |(_, rest)| rest);
     let diagnostic = details
@@ -118,7 +128,7 @@ impl Hub {
     }
 
     fn add(&mut self, f: &Form, open: bool) -> anyhow::Result<()> {
-        let mut path = launcher::sanitize_user_path(&f.folder);
+        let mut path = project_folder(&f.folder)?;
         anyhow::ensure!(!path.as_os_str().is_empty(), "Choose a folder first.");
         if f.create {
             path = launcher::scaffold_project(
@@ -237,11 +247,9 @@ impl Hub {
                     }
                 });
                 if !f.chosen && f.relocate.is_none() {
-                    let input = launcher::sanitize_user_path(&f.folder);
-                    f.version = self
-                        .prefs
-                        .preferences(&input)
-                        .version
+                    f.version = project_folder(&f.folder)
+                        .ok()
+                        .and_then(|path| self.prefs.preferences(&path).version)
                         .or_else(|| self.default_version());
                 }
                 if self.engines.iter().any(|e| e.protocol == 1) {
@@ -779,6 +787,22 @@ impl Hub {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pasted_home_paths_match_the_project_library() {
+        let home = std::env::home_dir().unwrap();
+        let expected = home.join("Projects").join("Demo Scene");
+        let short = super::super::projects::short(&expected);
+        assert_eq!(project_folder(&short).unwrap(), expected);
+        assert_eq!(
+            project_folder(r#"  "~/Projects/Demo Scene"  "#).unwrap(),
+            expected
+        );
+        assert_eq!(project_folder("~").unwrap(), home);
+        for literal in ["~studio/Scene", "Demo/~/Example", "./~/Scene", ""] {
+            assert_eq!(project_folder(literal).unwrap(), Path::new(literal));
+        }
+    }
 
     #[test]
     fn actionable_csharp_error_precedes_driver_noise() {
