@@ -140,6 +140,7 @@ namespace UnityEngine.Tests
             Assert.Equal(new[] { CanonicalPrefabGuid }, AssetDatabase.FindAssets("t:Prefab", new[] { CanonicalRootPath }));
             Assert.Equal(new[] { CanonicalPrefabGuid }, AssetDatabase.FindAssets("t:Prefab", new[] { AliasRootPath }));
             Assert.Equal(new[] { CanonicalPrefabGuid }, AssetDatabase.FindAssets("t:Prefab", new[] { AliasFolderPath }));
+            Assert.Equal(new[] { CanonicalPrefabGuid }, AssetDatabase.FindAssets("t:Prefab", new[] { CanonicalRootPath, AliasRootPath }));
         }
 
         const string CanonicalTextGuid = "aaaa0000000000000000000000000005";
@@ -263,6 +264,46 @@ namespace UnityEngine.Tests
                 Assert.Same(rigGo, AssetDatabase.LoadAssetAtPath<GameObject>(AliasPrefabPath));
                 Assert.Same(rigGo, AssetDatabase.LoadAssetByGUID<GameObject>(new GUID(AliasPrefabGuid)));
                 Assert.Same(rigGo, AssetDatabaseRuntime.LoadMain(AliasPrefabGuid, typeof(GameObject)));
+
+                // Runtime lookup helpers resolve canonical loaded state for alias GUIDs.
+                Assert.True(AssetDatabaseRuntime.IsLoaded(AliasTextGuid));
+                Assert.True(AssetDatabaseRuntime.IsFileLoaded(AliasTextGuid));
+                Assert.True(AssetDatabaseRuntime.IsMainLoaded(AliasTextGuid));
+                Assert.Same(fromRuntimeAlias, AssetDatabaseRuntime.LoadedMainObject(AliasTextGuid));
+                Assert.Equal(CanonicalTextPath, AssetDatabaseRuntime.PathOf(AliasTextGuid));
+                Assert.Equal(CanonicalTextGuid, AssetDatabaseRuntime.LoadedOrNull(AliasTextGuid)?.Guid);
+                Assert.Equal(
+                    AssetDatabaseRuntime.GetOrReserveMainInstanceId(CanonicalTextGuid),
+                    AssetDatabaseRuntime.GetOrReserveMainInstanceId(AliasTextGuid));
+
+                // InvalidateInfo(canonicalGuid) clears seeded alias GUID and alias path entries too.
+                AssetDatabaseRuntime.InvalidateInfo(CanonicalTextGuid);
+                Assert.Equal(CanonicalTextGuid, AssetDatabaseRuntime.LoadedOrNull(CanonicalTextGuid)?.Guid);
+                var prevCallOverride = Native.CallOverride;
+                try
+                {
+                    Native.CallOverride = (method, _) => method == "asset-info"
+                        ? throw new InvalidOperationException("native `asset-info` failed: no asset")
+                        : null;
+                    // After InvalidateInfo, seeded cache entries for alias GUID/path must be evicted.
+                    // Re-seed directly and test bidirectional invalidation via alias GUID.
+                    using var reseed = AssetDatabase.ListForTests(listingJson);
+                    Assert.True(AssetDatabaseRuntime.TryInfo(AliasTextGuid, out _));
+                    Assert.True(AssetDatabaseRuntime.TryInfoByPath(AliasTextPath, out _));
+                    AssetDatabaseRuntime.InvalidateInfo(CanonicalTextGuid);
+                    Assert.False(AssetDatabaseRuntime.TryInfo(AliasTextGuid, out _));
+                    Assert.False(AssetDatabaseRuntime.TryInfoByPath(AliasTextPath, out _));
+
+                    using var reseed2 = AssetDatabase.ListForTests(listingJson);
+                    Assert.True(AssetDatabaseRuntime.TryInfo(CanonicalTextGuid, out _));
+                    AssetDatabaseRuntime.InvalidateInfo(AliasTextGuid);
+                    Assert.False(AssetDatabaseRuntime.TryInfo(CanonicalTextGuid, out _));
+                    Assert.False(AssetDatabaseRuntime.TryInfoByPath(AliasTextPath, out _));
+                }
+                finally
+                {
+                    Native.CallOverride = prevCallOverride;
+                }
             }
             finally
             {
@@ -312,6 +353,134 @@ namespace UnityEngine.Tests
             // Non-colliding aliases on the same entry still work.
             Assert.Equal(CanonicalPrefabPath, AssetDatabase.GUIDToAssetPath(AliasPrefabGuid));
             Assert.Equal(CanonicalPrefabGuid, AssetDatabase.AssetPathToGUID(AliasPrefabPath));
+        }
+
+        [Fact]
+        public void DeferredPrefabLoadViaAliasGuidSharesSingleCanonicalLoadedFile()
+        {
+            const long prefabMainFileId = 100100000;
+            bool prevDeferred = AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests;
+            var prevInfoOverride = AssetDatabaseRuntime.InfoOverride;
+            try
+            {
+                AssetDatabaseRuntime.Clear();
+                AssetDatabaseRuntime.ClearInfoCache();
+                AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = true;
+
+                // 1. Cold load via alias GUID (InfoOverride simulates native asset-info returning canonical GUID).
+                var canonicalInfo = new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = CanonicalPrefabGuid,
+                    Path = CanonicalPrefabPath,
+                    Kind = "prefab",
+                    ListedKind = "prefab",
+                    MainFileId = prefabMainFileId,
+                    MainName = "DeferredRig",
+                };
+                AssetDatabaseRuntime.InfoOverride = g =>
+                    string.Equals(g, CanonicalPrefabGuid, StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(g, AliasPrefabGuid, StringComparison.OrdinalIgnoreCase)
+                        ? canonicalInfo
+                        : null;
+
+                var fromAlias = AssetDatabaseRuntime.Load(AliasPrefabGuid, prefabMainFileId, typeof(GameObject)) as GameObject;
+                Assert.NotNull(fromAlias);
+                Assert.Equal("DeferredRig", fromAlias.name);
+                var fromCanonical = AssetDatabaseRuntime.Load(CanonicalPrefabGuid, prefabMainFileId, typeof(GameObject)) as GameObject;
+                Assert.Same(fromAlias, fromCanonical);
+                Assert.Single(AssetDatabaseRuntime.LoadedFiles(), f => f != null && f.Guid == CanonicalPrefabGuid);
+                Assert.DoesNotContain(AssetDatabaseRuntime.LoadedFiles(), f => f != null && f.Guid == AliasPrefabGuid);
+
+                // 2. Reverse order: canonical load first, then alias GUID load must return the exact same stub.
+                AssetDatabaseRuntime.Clear();
+                AssetDatabaseRuntime.ClearInfoCache();
+                var canonicalFirst = AssetDatabaseRuntime.Load(CanonicalPrefabGuid, prefabMainFileId, typeof(GameObject)) as GameObject;
+                var aliasSecond = AssetDatabaseRuntime.Load(AliasPrefabGuid, prefabMainFileId, typeof(GameObject)) as GameObject;
+                Assert.NotNull(canonicalFirst);
+                Assert.Same(canonicalFirst, aliasSecond);
+                Assert.Single(AssetDatabaseRuntime.LoadedFiles(), f => f != null && f.Guid == CanonicalPrefabGuid);
+                Assert.DoesNotContain(AssetDatabaseRuntime.LoadedFiles(), f => f != null && f.Guid == AliasPrefabGuid);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.s_AllowDeferredPrefabsForTests = prevDeferred;
+                AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
+                AssetDatabaseRuntime.Clear();
+                AssetDatabaseRuntime.ClearInfoCache();
+            }
+        }
+
+        [Fact]
+        public void RelistPreservesCanonicalEntryOnAliasCollisionAndKeepsAliasesOnInPlaceReimport()
+        {
+            const string collidingPathGuid = "eeee0000000000000000000000000010";
+            using var _ = AssetDatabase.ListForTests(BuildListingJson());
+
+            // 1. Importing a new real asset at an existing AliasPath must NOT delete the canonical package entry.
+            AssetDatabase.ApplyRefresh(JsonSerializer.Serialize(new
+            {
+                assets = new[]
+                {
+                    new
+                    {
+                        path = AliasPrefabPath,
+                        guid = collidingPathGuid,
+                        kind = "prefab",
+                        importer = "PrefabImporter",
+                        labels = Array.Empty<string>(),
+                        bundle = "",
+                        variant = "",
+                    },
+                },
+            }));
+            Assert.Equal(collidingPathGuid, AssetDatabase.AssetPathToGUID(AliasPrefabPath));
+            Assert.Equal(CanonicalPrefabPath, AssetDatabase.GUIDToAssetPath(CanonicalPrefabGuid));
+            Assert.Equal(CanonicalPrefabGuid, AssetDatabase.AssetPathToGUID(CanonicalPrefabPath));
+            Assert.Contains(CanonicalPrefabPath, AssetDatabase.GetAllAssetPaths());
+
+            // 2. Importing a new real asset whose GUID matches an existing AliasGuid must NOT delete the canonical entry.
+            AssetDatabase.ApplyRefresh(JsonSerializer.Serialize(new
+            {
+                assets = new[]
+                {
+                    new
+                    {
+                        path = "Assets/OverrideAliasGuid.prefab",
+                        guid = AliasPrefabGuid,
+                        kind = "prefab",
+                        importer = "PrefabImporter",
+                        labels = Array.Empty<string>(),
+                        bundle = "",
+                        variant = "",
+                    },
+                },
+            }));
+            Assert.Equal("Assets/OverrideAliasGuid.prefab", AssetDatabase.GUIDToAssetPath(AliasPrefabGuid));
+            Assert.Equal(CanonicalPrefabPath, AssetDatabase.GUIDToAssetPath(CanonicalPrefabGuid));
+            Assert.Equal(CanonicalPrefabGuid, AssetDatabase.AssetPathToGUID(CanonicalPrefabPath));
+            Assert.Contains(CanonicalPrefabPath, AssetDatabase.GetAllAssetPaths());
+
+            // 3. Reimporting an aliased canonical entry in place preserves its non-colliding aliases.
+            using var fresh = AssetDatabase.ListForTests(BuildListingJson());
+            AssetDatabase.ApplyRefresh(JsonSerializer.Serialize(new
+            {
+                assets = new[]
+                {
+                    new
+                    {
+                        path = CanonicalPrefabPath,
+                        guid = CanonicalPrefabGuid,
+                        kind = "prefab",
+                        importer = "PrefabImporter",
+                        labels = new[] { "rig-updated" },
+                        bundle = "",
+                        variant = "",
+                    },
+                },
+            }));
+            Assert.Equal(CanonicalPrefabPath, AssetDatabase.GUIDToAssetPath(AliasPrefabGuid));
+            Assert.Equal(CanonicalPrefabGuid, AssetDatabase.AssetPathToGUID(AliasPrefabPath));
+            Assert.Equal(new[] { "rig-updated" }, AssetDatabase.GetLabels(new GUID(AliasPrefabGuid)));
         }
     }
 }

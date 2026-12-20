@@ -1753,6 +1753,8 @@ namespace Unbound.Runtime
         static readonly Dictionary<string, AssetInfo> s_InfoByPath = new Dictionary<string, AssetInfo>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, string> s_MissingInfoByGuid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         static readonly Dictionary<string, string> s_MissingInfoByPath = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, List<string>> s_AliasGuidsByCanonical = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, List<string>> s_AliasPathsByCanonical = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         static readonly HashSet<string> s_LazyListGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         static bool s_HasCompleteGuidSet;
         static Func<string, string, string> s_InfoCacheOverride;
@@ -1776,6 +1778,8 @@ namespace Unbound.Runtime
             s_InfoByPath.Clear();
             s_MissingInfoByGuid.Clear();
             s_MissingInfoByPath.Clear();
+            s_AliasGuidsByCanonical.Clear();
+            s_AliasPathsByCanonical.Clear();
             s_LazyListGuids.Clear();
             s_HasCompleteGuidSet = false;
             System.Threading.Interlocked.Increment(ref s_InfoCacheGeneration);
@@ -1788,21 +1792,96 @@ namespace Unbound.Runtime
             s_HasCompleteGuidSet = false;
         }
 
+        static string CanonicalizeGuid(string guid) =>
+            !string.IsNullOrEmpty(guid)
+            && s_InfoByGuid.TryGetValue(guid, out var info)
+            && info != null
+            && !string.IsNullOrEmpty(info.Guid)
+                ? info.Guid
+                : guid;
+
+        static void TrackAliasGuid(string canonicalGuid, string aliasGuid)
+        {
+            if (string.IsNullOrEmpty(canonicalGuid) || string.IsNullOrEmpty(aliasGuid)
+                || string.Equals(canonicalGuid, aliasGuid, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (!s_AliasGuidsByCanonical.TryGetValue(canonicalGuid, out var list))
+                s_AliasGuidsByCanonical[canonicalGuid] = list = new List<string>(1);
+            for (int i = 0; i < list.Count; i++)
+                if (string.Equals(list[i], aliasGuid, StringComparison.OrdinalIgnoreCase)) return;
+            list.Add(aliasGuid);
+        }
+
+        static void TrackAliasPath(string canonicalGuid, string aliasPath, string canonicalPath)
+        {
+            if (string.IsNullOrEmpty(canonicalGuid) || string.IsNullOrEmpty(aliasPath)
+                || string.Equals(canonicalPath, aliasPath, StringComparison.OrdinalIgnoreCase))
+                return;
+            if (!s_AliasPathsByCanonical.TryGetValue(canonicalGuid, out var list))
+                s_AliasPathsByCanonical[canonicalGuid] = list = new List<string>(1);
+            for (int i = 0; i < list.Count; i++)
+                if (string.Equals(list[i], aliasPath, StringComparison.OrdinalIgnoreCase)) return;
+            list.Add(aliasPath);
+        }
+
+        static void InvalidateCanonicalAliases(string canonicalGuid)
+        {
+            if (string.IsNullOrEmpty(canonicalGuid)) return;
+            if (s_AliasGuidsByCanonical.Remove(canonicalGuid, out var aliasGuids))
+            {
+                for (int i = 0; i < aliasGuids.Count; i++)
+                {
+                    var ag = aliasGuids[i];
+                    s_InfoByGuid.Remove(ag);
+                    s_MissingInfoByGuid.Remove(ag);
+                    if (s_HasCompleteGuidSet) s_LazyListGuids.Add(ag);
+                }
+            }
+            if (s_AliasPathsByCanonical.Remove(canonicalGuid, out var aliasPaths))
+            {
+                for (int i = 0; i < aliasPaths.Count; i++)
+                {
+                    var ap = aliasPaths[i];
+                    s_InfoByPath.Remove(ap);
+                    s_MissingInfoByPath.Remove(ap);
+                }
+            }
+        }
+
         internal static void InvalidateInfo(string guid, string path = null)
         {
+            string canonicalFromGuid = null;
             if (!string.IsNullOrEmpty(guid))
             {
-                if (s_InfoByGuid.Remove(guid, out var removed) && !string.IsNullOrEmpty(removed?.Path))
-                    s_InfoByPath.Remove(removed.Path);
+                if (s_InfoByGuid.Remove(guid, out var removed))
+                {
+                    if (!string.IsNullOrEmpty(removed?.Path))
+                        s_InfoByPath.Remove(removed.Path);
+                    if (!string.IsNullOrEmpty(removed?.Guid))
+                    {
+                        canonicalFromGuid = removed.Guid;
+                        if (!string.Equals(removed.Guid, guid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            s_InfoByGuid.Remove(removed.Guid);
+                            s_MissingInfoByGuid.Remove(removed.Guid);
+                            if (s_HasCompleteGuidSet) s_LazyListGuids.Add(removed.Guid);
+                        }
+                    }
+                }
                 s_MissingInfoByGuid.Remove(guid);
                 if (s_HasCompleteGuidSet) s_LazyListGuids.Add(guid);
+                InvalidateCanonicalAliases(canonicalFromGuid ?? guid);
             }
             if (!string.IsNullOrEmpty(path))
             {
                 if (s_InfoByPath.Remove(path, out var removed) && !string.IsNullOrEmpty(removed?.Guid))
                 {
                     s_InfoByGuid.Remove(removed.Guid);
+                    s_MissingInfoByGuid.Remove(removed.Guid);
+                    if (!string.IsNullOrEmpty(removed.Path))
+                        s_InfoByPath.Remove(removed.Path);
                     if (s_HasCompleteGuidSet) s_LazyListGuids.Add(removed.Guid);
+                    InvalidateCanonicalAliases(removed.Guid);
                 }
                 s_MissingInfoByPath.Remove(path);
             }
@@ -1820,6 +1899,8 @@ namespace Unbound.Runtime
             s_InfoByPath.Clear();
             s_MissingInfoByGuid.Clear();
             s_MissingInfoByPath.Clear();
+            s_AliasGuidsByCanonical.Clear();
+            s_AliasPathsByCanonical.Clear();
             s_LazyListGuids.Clear();
             s_InfoByGuid.EnsureCapacity(capacity);
             s_InfoByPath.EnsureCapacity(capacity);
@@ -1829,6 +1910,8 @@ namespace Unbound.Runtime
                 if (complete && info != null)
                 {
                     s_InfoByGuid[guid] = info;
+                    if (!string.IsNullOrEmpty(info.Guid))
+                        TrackAliasGuid(info.Guid, guid);
                     if (!string.IsNullOrEmpty(info.Path))
                         s_InfoByPath[info.Path] = info;
                 }
@@ -1843,7 +1926,8 @@ namespace Unbound.Runtime
         internal static void SeedAliasPathInfo(string aliasPath, AssetInfo info)
         {
             if (string.IsNullOrEmpty(aliasPath) || info == null) return;
-            s_InfoByPath.TryAdd(aliasPath, info);
+            if (s_InfoByPath.TryAdd(aliasPath, info) && !string.IsNullOrEmpty(info.Guid))
+                TrackAliasPath(info.Guid, aliasPath, info.Path);
         }
 
         static void CachePositiveInfo(string queryGuid, string queryPath, AssetInfo info)
@@ -1853,6 +1937,7 @@ namespace Unbound.Runtime
             {
                 s_InfoByGuid[queryGuid] = info;
                 s_MissingInfoByGuid.Remove(queryGuid);
+                TrackAliasGuid(info.Guid, queryGuid);
             }
             if (!string.IsNullOrEmpty(info.Guid))
             {
@@ -1863,6 +1948,7 @@ namespace Unbound.Runtime
             {
                 s_InfoByPath[queryPath] = info;
                 s_MissingInfoByPath.Remove(queryPath);
+                TrackAliasPath(info.Guid, queryPath, info.Path);
             }
             if (!string.IsNullOrEmpty(info.Path))
             {
@@ -2029,6 +2115,7 @@ namespace Unbound.Runtime
                 var builtin = BuiltinShaders.Resolve(guid, fileId);
                 if (builtin != null || !EditorHooks.Current.AssetDatabaseLists(guid)) return Builtin(builtin, guid, fileId);
             }
+            guid = CanonicalizeGuid(guid);
             if (s_Objects.TryGetValue((guid, fileId), out var cached) && !cached.m_Destroyed) return Reloaded(cached);
             if (s_Files.TryGetValue(guid, out var existingFile))
             {
@@ -2078,6 +2165,7 @@ namespace Unbound.Runtime
 
         static Object LoadMainObject(string guid, Type expected)
         {
+            guid = CanonicalizeGuid(guid);
             if (!s_Files.ContainsKey(guid)
                 && (expected == null || expected == typeof(GameObject) || expected == typeof(Object))
                 && TryInfoCore(guid, out var info, out _)
@@ -2266,7 +2354,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Whether the asset's file was loaded (imported) already.</summary>
-        internal static bool IsLoaded(string guid) => s_Files.ContainsKey(guid);
+        internal static bool IsLoaded(string guid) => !string.IsNullOrEmpty(guid) && s_Files.ContainsKey(CanonicalizeGuid(guid));
 
         /// <summary>The GUID of a loaded file by its project path (null: none loaded there).</summary>
         internal static string LoadedGuidAt(string path)
@@ -2276,16 +2364,17 @@ namespace Unbound.Runtime
             return null;
         }
 
-        internal static string PathOf(string guid) => s_Files.TryGetValue(guid, out var f) && f != null ? f.Path : null;
+        internal static string PathOf(string guid) => !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(CanonicalizeGuid(guid), out var f) && f != null ? f.Path : null;
 
         /// <summary>The cached main object of a loaded file, without clearing lazy unload state.</summary>
         internal static Object LoadedMainObject(string guid) =>
-            !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(guid, out var f) && f != null && f.MainObject != null ? f.MainObject : null;
+            !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(CanonicalizeGuid(guid), out var f) && f != null && f.MainObject != null ? f.MainObject : null;
 
         /// <summary>Whether the asset's file has been read and its main object is still alive (not
         /// unloaded or destroyed).</summary>
         internal static bool IsMainLoaded(string guid) =>
-            s_Files.TryGetValue(guid, out var f)
+            !string.IsNullOrEmpty(guid)
+            && s_Files.TryGetValue(CanonicalizeGuid(guid), out var f)
             && f != null
             && f.MainObject != null
             && !(Compat.AssetDbHelpersMeasured && f.MainObject is TextAsset { Unloaded: true })
@@ -2322,9 +2411,9 @@ namespace Unbound.Runtime
         internal static List<LoadedFile> LoadedFiles() => new List<LoadedFile>(s_Files.Values);
 
         /// <summary>The loaded file of a GUID, without loading it (null: not loaded).</summary>
-        internal static LoadedFile LoadedOrNull(string guid) => guid != null && s_Files.TryGetValue(guid, out var f) ? f : null;
+        internal static LoadedFile LoadedOrNull(string guid) => !string.IsNullOrEmpty(guid) && s_Files.TryGetValue(CanonicalizeGuid(guid), out var f) ? f : null;
 
-        internal static bool IsFileLoaded(string guid) => !string.IsNullOrEmpty(guid) && s_Files.ContainsKey(guid);
+        internal static bool IsFileLoaded(string guid) => !string.IsNullOrEmpty(guid) && s_Files.ContainsKey(CanonicalizeGuid(guid));
 
         static int s_PrefetchDepth;
 
@@ -2356,6 +2445,13 @@ namespace Unbound.Runtime
                 return false;
             if (!TryInfoCore(guid, out var info, out _) || info == null)
                 return false;
+            if (!string.IsNullOrEmpty(info.Guid)
+                && !string.Equals(guid, info.Guid, StringComparison.OrdinalIgnoreCase))
+            {
+                guid = info.Guid;
+                if (s_Files.ContainsKey(guid) || s_InImportCallbacks.Contains(guid) || s_Loading.Contains(guid))
+                    return false;
+            }
             if (info.Kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
                 info = info.WithKind(info.ListedKind);
             if (info.Kind != "prefab" || info.MainFileId == 0 || fileId != info.MainFileId)
@@ -2499,6 +2595,13 @@ namespace Unbound.Runtime
                 return false;
             if (!TryInfoCore(guid, out var info, out _) || info == null)
                 return false;
+            if (!string.IsNullOrEmpty(info.Guid)
+                && !string.Equals(guid, info.Guid, StringComparison.OrdinalIgnoreCase))
+            {
+                guid = info.Guid;
+                if (s_Files.ContainsKey(guid) || s_InImportCallbacks.Contains(guid) || s_Loading.Contains(guid))
+                    return false;
+            }
             if (info.Kind == "scripted" && !EditorHooks.Current.ImportsScriptedAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride))
                 info = info.WithKind(info.ListedKind);
             if (info.Kind != "model" || !IsStandaloneModelSubAssetRequest(expected, fileId, info.MainFileId))
@@ -2670,15 +2773,8 @@ namespace Unbound.Runtime
         {
             if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
                 EditorHooks.Current.RecordObservedScriptedAsset(guid);
+            guid = CanonicalizeGuid(guid);
             if (s_Files.TryGetValue(guid, out var loaded)) return loaded;
-            if (!string.IsNullOrEmpty(guid)
-                && s_InfoByGuid.TryGetValue(guid, out var cachedInfo)
-                && cachedInfo != null
-                && !string.IsNullOrEmpty(cachedInfo.Guid)
-                && !string.Equals(guid, cachedInfo.Guid, StringComparison.OrdinalIgnoreCase))
-            {
-                return LoadFile(cachedInfo.Guid);
-            }
             // An import's own postprocessors loading the asset: the Editor's first import has no
             // artifact to give yet (ShaderGraph's OnPreprocessAsset asks, expecting null), and the
             // asset is not imported from inside its own callbacks.
@@ -4819,6 +4915,7 @@ namespace Unbound.Runtime
         internal static int GetOrReserveMainInstanceId(string guid)
         {
             if (string.IsNullOrEmpty(guid)) return 0;
+            guid = CanonicalizeGuid(guid);
             if (s_Files.TryGetValue(guid, out var loaded))
             {
                 if (loaded?.MainObject != null && !loaded.MainObject.m_Destroyed)
@@ -4829,6 +4926,19 @@ namespace Unbound.Runtime
                 return 0;
             }
             if (!TryInfo(guid, out var info) || info == null) return 0;
+            if (!string.IsNullOrEmpty(info.Guid) && !string.Equals(guid, info.Guid, StringComparison.OrdinalIgnoreCase))
+            {
+                guid = info.Guid;
+                if (s_Files.TryGetValue(guid, out loaded))
+                {
+                    if (loaded?.MainObject != null && !loaded.MainObject.m_Destroyed)
+                        return loaded.MainObject.GetInstanceID();
+                    if (loaded != null && loaded.MainFileId != 0
+                        && s_AssetIds.TryGetValue((loaded.Guid ?? guid, loaded.MainFileId), out int unloadedMainId))
+                        return unloadedMainId;
+                    return 0;
+                }
+            }
             long mainFileId = UnloadedMainFileId(info);
             if (Compat.PersistentAssetInstanceIdsMeasured && mainFileId != 0)
             {

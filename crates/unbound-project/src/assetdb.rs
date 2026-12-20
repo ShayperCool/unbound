@@ -978,11 +978,17 @@ impl AssetDb {
 
     /// Returns any virtual package alias paths (for example `Packages/com.unity.<x>/...`) pointing
     /// to the canonical asset `path` (`Packages/com.unbound.<x>/...`).
-    /// Allocates nothing when no package path prefix aliases match.
+    /// Normalizes Windows backslashes to `/` and allocates nothing when no package path prefix
+    /// aliases match.
     pub fn alias_paths_for_path(&self, path: &str) -> Vec<String> {
         if self.path_prefix_aliases.is_empty() {
             return Vec::new();
         }
+        let path: std::borrow::Cow<'_, str> = if path.as_bytes().contains(&b'\\') {
+            std::borrow::Cow::Owned(path.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
         let mut out = Vec::new();
         for alias in &self.path_prefix_aliases {
             let to_len = alias.to_lower.len();
@@ -2615,6 +2621,10 @@ mod db_tests {
         );
         assert_eq!(
             db.alias_paths_for_path("Packages/com.unbound.sample/Prefabs/Rig.prefab"),
+            vec!["Packages/com.unity.sample/Prefabs/Rig.prefab".to_string()]
+        );
+        assert_eq!(
+            db.alias_paths_for_path(r"Packages\com.unbound.sample\Prefabs\Rig.prefab"),
             vec!["Packages/com.unity.sample/Prefabs/Rig.prefab".to_string()]
         );
         assert!(

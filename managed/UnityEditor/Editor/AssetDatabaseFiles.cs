@@ -286,9 +286,16 @@ namespace UnityEditor
             InvalidateMainTypeAndScriptForGuid(asset?.Guid);
             if (s_Entries == null) return;  // listed from the engine when first asked
             Entry replaced = null;
-            if (s_ByPath.TryGetValue(path, out var old))
+            string[] preservedAliasGuids = null;
+            string[] preservedAliasPaths = null;
+            if (s_ByPath.TryGetValue(path, out var old) && string.Equals(old.Path, path, StringComparison.OrdinalIgnoreCase))
             {
                 replaced = old;
+                if (asset != null && string.Equals(old.Guid, asset.Guid, StringComparison.OrdinalIgnoreCase))
+                {
+                    preservedAliasGuids = old.AliasGuids;
+                    preservedAliasPaths = old.AliasPaths;
+                }
                 InvalidateDependencyHash(old.Guid, old.Path);
                 InvalidateMainTypeAndScriptForGuid(old.Guid);
                 InvalidateUnicodeIconPath(old.Path);
@@ -299,7 +306,7 @@ namespace UnityEditor
                 BumpPathTableVersion();
             }
             if (asset == null || string.IsNullOrEmpty(asset.Guid)) return;
-            if (s_ByGuid.TryGetValue(asset.Guid, out var moved))
+            if (s_ByGuid.TryGetValue(asset.Guid, out var moved) && string.Equals(moved.Guid, asset.Guid, StringComparison.OrdinalIgnoreCase))
             {
                 InvalidateDependencyHash(moved.Guid, moved.Path);
                 InvalidateUnicodeIconPath(moved.Path);
@@ -311,11 +318,28 @@ namespace UnityEditor
             {
                 Guid = asset.Guid, Path = path, Kind = asset.Kind, Importer = asset.Importer, Labels = asset.Labels ?? Array.Empty<string>(),
                 Bundle = asset.Bundle ?? "", Variant = asset.Variant ?? "",
+                AliasGuids = preservedAliasGuids, AliasPaths = preservedAliasPaths,
             };
             InvalidateUnicodeIconPath(path);
             s_Entries.Add(entry);
             s_ByPath[path] = entry;
             s_ByGuid[asset.Guid] = entry;
+            if (preservedAliasGuids != null)
+            {
+                for (int i = 0; i < preservedAliasGuids.Length; i++)
+                {
+                    var aliasGuid = preservedAliasGuids[i];
+                    if (!string.IsNullOrEmpty(aliasGuid)) s_ByGuid.TryAdd(aliasGuid, entry);
+                }
+            }
+            if (preservedAliasPaths != null)
+            {
+                for (int i = 0; i < preservedAliasPaths.Length; i++)
+                {
+                    var aliasPath = preservedAliasPaths[i];
+                    if (!string.IsNullOrEmpty(aliasPath)) s_ByPath.TryAdd(aliasPath, entry);
+                }
+            }
             BumpPathTableVersion();
             BundleListed(entry, replaced);
         }
