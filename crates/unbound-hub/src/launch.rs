@@ -183,13 +183,22 @@ fn references(req: &Request, bridge: &Bridge<'_>) -> Result<UnityInstall> {
     if let Some(installed) = UnityInstall::find_existing(project, release)? {
         return Ok(installed);
     }
+    choose_references(project, release, bridge, editor_archive::plan_download)
+}
+
+fn choose_references(
+    project: UnityVersion,
+    release: UnityVersion,
+    bridge: &Bridge<'_>,
+    plan_download: impl Fn(UnityVersion) -> Result<DownloadPlan>,
+) -> Result<UnityInstall> {
     let mut issue = None;
     loop {
         bridge.status.stage("Check Unity reference files");
         let plan = if let Some(error) = issue.take() {
             Err(error)
         } else {
-            editor_archive::plan_download(release)
+            plan_download(release)
         };
         let available = plan.is_ok();
         match bridge.ask(Event::References { release, plan })? {
@@ -370,6 +379,60 @@ fn supervise(cmd: &mut Command, logs: &Path, bridge: &Bridge<'_>) -> Result<()> 
             bail!("Cancelled");
         }
         thread::sleep(Duration::from_millis(if ready { 500 } else { 80 }));
+    }
+}
+
+#[cfg(test)]
+mod reference_tests {
+    use super::*;
+
+    #[test]
+    fn bad_folder_keeps_the_reference_prompt_open_until_a_valid_installation_is_located() {
+        let root = tempfile::tempdir().unwrap();
+        let invalid = root.path().join("empty");
+        fs::create_dir(&invalid).unwrap();
+        let good = root.path().join("Unity");
+        for folder in ["Managed", "Resources"] {
+            fs::create_dir_all(good.join("Editor/Data").join(folder)).unwrap();
+        }
+        let version = unbound_compat::DEFAULT_RELEASE.parse().unwrap();
+        let (send, events) = mpsc::channel();
+        let (actions, receive) = mpsc::channel();
+        let status = Reporter::default();
+        let bridge = Bridge {
+            send,
+            receive,
+            status: &status,
+        };
+        actions.send(Decision::Locate(invalid)).unwrap();
+        actions.send(Decision::Locate(good.clone())).unwrap();
+        drop(actions);
+        let install = choose_references(version, version, &bridge, |release| {
+            Ok(DownloadPlan {
+                release,
+                target_dir: root.path().join("cache"),
+                parts: vec![],
+                total_bytes: None,
+            })
+        })
+        .unwrap();
+        let expected = launcher::canonical_clean(&good);
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::References { plan: Ok(_), .. })
+        ));
+        assert!(matches!(
+            events.try_recv(),
+            Ok(Event::References { plan: Err(_), .. })
+        ));
+        assert!(matches!(events.try_recv(),Ok(Event::Located(path)) if path==expected));
+        assert_eq!(install.data, expected.join("Editor/Data"));
+        assert_eq!(
+            launcher::effective_custom_unity(Some(&expected), false),
+            Some(expected.as_path())
+        );
+        assert!(launcher::effective_custom_unity(Some(&expected), true).is_none());
+        assert!(!root.path().join("cache").exists());
     }
 }
 
