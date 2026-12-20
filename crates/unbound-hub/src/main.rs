@@ -48,6 +48,7 @@ fn parse(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Option
 }
 
 mod app;
+mod instance;
 mod launch;
 mod settings;
 mod task;
@@ -57,12 +58,21 @@ fn start() -> Result<()> {
     let Some(options) = parse(std::env::args_os().skip(1))? else {
         return Ok(());
     };
+    let config = settings::Settings::path();
+    // The launcher must release its probe lock before handing off to a staged Hub.
+    if instance::Instance::acquire(&config)?.is_none() {
+        return Ok(());
+    }
     let warning = match unbound_hub::distribution::bootstrap() {
         Ok(true) => return Ok(()),
         Ok(false) => None,
         Err(e) => Some(format!("{e:#}")),
     };
-    app::run(options, warning)
+    let Some(instance) = instance::Instance::acquire(&config)? else {
+        return Ok(());
+    };
+    let (prefs, recovery) = settings::Settings::recover(&config)?;
+    app::run(options, warning, instance, prefs, recovery)
 }
 
 fn main() {

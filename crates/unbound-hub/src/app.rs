@@ -111,6 +111,7 @@ enum Picker {
 }
 
 struct Hub {
+    instance: Option<crate::instance::Instance>,
     assets: widgets::Assets,
     style: Style,
     store: ProjectsStore,
@@ -161,18 +162,19 @@ fn providers(ui: &mut Ui, mode: Mode) -> Option<Mode> {
 }
 
 impl Hub {
-    fn new(ctx: &egui::Context, options: Options, warning: Option<String>) -> Self {
-        let mut errors = VecDeque::new();
-        let prefs = Settings::load(&Settings::path()).unwrap_or_else(|e| {
-            errors.push_back(Dialog::Error {
-                title: "Unable to read settings".into(),
-                message: format!("{e:#}"),
-                project: None,
-            });
-            Settings::default()
-        });
+    fn new(
+        ctx: &egui::Context,
+        options: Options,
+        warning: Option<String>,
+        instance: crate::instance::Instance,
+        prefs: Settings,
+        recovery: Option<String>,
+    ) -> Self {
         let mut hub = Self::from_settings(ctx, options, prefs, ProjectsStore::load_default());
-        hub.errors = errors;
+        hub.instance = Some(instance);
+        if let Some(message) = recovery {
+            hub.error("Recovered Hub settings", message);
+        }
         hub.catalog = distribution::catalog(false).unwrap_or_default();
         hub.staged = distribution::staged_version();
         if let Some(message) = warning {
@@ -203,6 +205,7 @@ impl Hub {
         }
         let selected = store.projects.first().map(|p| p.path.clone());
         Self {
+            instance: None,
             assets,
             style,
             store,
@@ -633,6 +636,19 @@ fn file_name(path: &Path) -> String {
 }
 
 impl eframe::App for Hub {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self
+            .instance
+            .as_ref()
+            .is_some_and(|instance| instance.activation_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.page = Page::Projects;
+        }
+        ctx.request_repaint_after(Duration::from_millis(600));
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
@@ -679,7 +695,13 @@ impl eframe::App for Hub {
     }
 }
 
-pub(super) fn run(options: Options, warning: Option<String>) -> anyhow::Result<()> {
+pub(super) fn run(
+    options: Options,
+    warning: Option<String>,
+    instance: crate::instance::Instance,
+    prefs: Settings,
+    recovery: Option<String>,
+) -> anyhow::Result<()> {
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Unbound Hub")
@@ -692,7 +714,16 @@ pub(super) fn run(options: Options, warning: Option<String>) -> anyhow::Result<(
     eframe::run_native(
         "Unbound Hub",
         native,
-        Box::new(|cc| Ok(Box::new(Hub::new(&cc.egui_ctx, options, warning)))),
+        Box::new(|cc| {
+            Ok(Box::new(Hub::new(
+                &cc.egui_ctx,
+                options,
+                warning,
+                instance,
+                prefs,
+                recovery,
+            )))
+        }),
     )
     .map_err(|e| anyhow::anyhow!("{e}"))
 }

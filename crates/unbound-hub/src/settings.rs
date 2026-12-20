@@ -68,6 +68,34 @@ impl Settings {
         }
     }
 
+    /// Copy malformed configuration out of the way before any automatic pin migration.
+    /// Refuse to overwrite it at all if its contents cannot be preserved.
+    pub fn recover(path: &Path) -> Result<(Self, Option<String>)> {
+        match Self::load(path) {
+            Ok(settings) => Ok((settings, None)),
+            Err(error) => {
+                let mut original = fs::File::open(path)
+                    .with_context(|| format!("Cannot read {}", path.display()))?;
+                let mut backup = tempfile::Builder::new()
+                    .prefix("hub-recovery-")
+                    .suffix(".json")
+                    .tempfile_in(path.parent().context("Missing settings folder")?)?;
+                std::io::copy(&mut original, &mut backup)?;
+                backup.as_file().sync_all()?;
+                let (_file, saved) = backup.keep()?;
+                let settings = Self::default();
+                settings.save(path)?;
+                Ok((
+                    settings,
+                    Some(format!(
+                        "{error:#}\n\nThe original file was saved at {}. Hub is using default preferences.",
+                        saved.display()
+                    )),
+                ))
+            }
+        }
+    }
+
     pub fn save(&self, path: &Path) -> Result<()> {
         let dir = path.parent().context("Missing Hub settings directory")?;
         fs::create_dir_all(dir)?;
@@ -103,6 +131,27 @@ impl Settings {
 mod tests {
     use super::*;
     use unbound_project::launcher::ProjectEntry;
+
+    #[test]
+    fn corrupt_settings_are_preserved_before_migrating_project_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("hub.json");
+        let broken = b"{bad config";
+        fs::write(&path, broken).unwrap();
+        let (mut recovered, warning) = Settings::recover(&path).unwrap();
+        assert!(warning.is_some());
+        assert_eq!(recovered.provider, Mode::Unbound);
+        recovered
+            .project(Path::new("example"))
+            .set_engine("1.0.0".into());
+        recovered.save(&path).unwrap();
+        assert!(
+            fs::read_dir(root.path())
+                .unwrap()
+                .any(|file| fs::read(file.unwrap().path()).unwrap() == broken)
+        );
+        assert!(Settings::recover(&path).unwrap().1.is_none());
+    }
 
     #[test]
     fn imported_projects_stay_on_first_engine_and_never_inherit_consent() {
