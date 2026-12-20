@@ -23,6 +23,9 @@ namespace UnityEngine
     {
         const int PatchCells = TerrainData.PatchHeights.Cells, PatchVertices = PatchCells + 1;
         internal const byte Hidden = 0, Split = 1, Drawn = 2;
+        /// Soft cap on retained non-instanced fallback patch meshes per terrain tile before
+        /// evicting patches not drawn in the current collection pass.
+        internal const int MaxCachedFallbackPatchMeshes = 512;
 
         /// <summary>The quadtree of one heightmap: per level (0 the finest) its nodes row by row,
         /// and, while a camera's levels are worked out, the neighbouring tiles' trees.</summary>
@@ -36,6 +39,9 @@ namespace UnityEngine
             internal int StateVersion;
             /// <summary>A node's mesh per edge mask, made when first drawn so.</summary>
             internal readonly Dictionary<long, Mesh> Meshes = new Dictionary<long, Mesh>();
+            /// <summary>Last collection stamp when each fallback patch mesh was used, for bounded eviction.</summary>
+            internal readonly Dictionary<long, int> MeshUseStamp = new Dictionary<long, int>();
+            internal int MeshUseClock;
             /// <summary>Cached per-patch instancing property dictionary keyed by (level, z, x).</summary>
             internal readonly Dictionary<long, Dictionary<int, object>> InstanceProperties = new Dictionary<long, Dictionary<int, object>>();
             /// <summary>The connected tiles: x - 1, x + 1, z + 1, z - 1.</summary>
@@ -185,6 +191,38 @@ namespace UnityEngine
                 long key = s_StalePatchKeys[i];
                 DestroyImmediate(tree.Meshes[key]);
                 tree.Meshes.Remove(key);
+                tree.MeshUseStamp.Remove(key);
+            }
+            s_StalePatchKeys.Clear();
+        }
+
+        static void TrimUnusedFallbackPatchMeshes(PatchTree tree, int activeStamp)
+        {
+            if (tree.Meshes.Count <= MaxCachedFallbackPatchMeshes) return;
+            s_StalePatchKeys.Clear();
+            foreach (var kv in tree.Meshes)
+            {
+                if (!tree.MeshUseStamp.TryGetValue(kv.Key, out int used) || used != activeStamp)
+                    s_StalePatchKeys.Add(kv.Key);
+            }
+            int excess = tree.Meshes.Count - MaxCachedFallbackPatchMeshes;
+            if (s_StalePatchKeys.Count > excess)
+            {
+                s_StalePatchKeys.Sort((a, b) =>
+                {
+                    int sa = tree.MeshUseStamp.TryGetValue(a, out int va) ? va : int.MinValue;
+                    int sb = tree.MeshUseStamp.TryGetValue(b, out int vb) ? vb : int.MinValue;
+                    return sa.CompareTo(sb);
+                });
+            }
+            int removeCount = Math.Min(excess, s_StalePatchKeys.Count);
+            for (int i = 0; i < removeCount; i++)
+            {
+                long key = s_StalePatchKeys[i];
+                if (tree.Meshes.TryGetValue(key, out var stale) && stale != null)
+                    DestroyImmediate(stale);
+                tree.Meshes.Remove(key);
+                tree.MeshUseStamp.Remove(key);
             }
             s_StalePatchKeys.Clear();
         }
@@ -289,6 +327,7 @@ namespace UnityEngine
                 || m_CachedPatchesBaseInstanced != m_BaseInstanced)
             {
                 m_CachedPatches.Clear();
+                int useStamp = ++tree.MeshUseClock;
                 var patches = new PatchDraw
                 {
                     Tree = tree, Terrain = terrain, Data = data, Origin = origin, Model = Matrix4x4.Translate(origin),
@@ -297,6 +336,7 @@ namespace UnityEngine
                     BaseInstanced = m_BaseInstanced,
                 };
                 CollectNodeToCache(ref patches, tree.Levels, 0, 0, camera);
+                TrimUnusedFallbackPatchMeshes(tree, useStamp);
                 m_CachedPatchesValid = true;
                 m_CachedPatchesTree = tree;
                 m_CachedPatchesStateVersion = tree.StateVersion;
@@ -787,7 +827,11 @@ namespace UnityEngine
         static Mesh PatchMesh(PatchTree tree, Terrain terrain, TerrainData data, int level, int x, int z, int mask)
         {
             long key = (((long)level << 40) | ((long)z << 20) | (uint)x) * 16 + mask;
-            if (tree.Meshes.TryGetValue(key, out var mesh)) return mesh;
+            if (tree.Meshes.TryGetValue(key, out var mesh))
+            {
+                tree.MeshUseStamp[key] = tree.MeshUseClock;
+                return mesh;
+            }
             int step = 1 << level, span = PatchCells << level, resolution = data.heightmapResolution;
             var scale = data.heightmapScale;
             var vertices = new Vector3[PatchVertices * PatchVertices];
@@ -814,6 +858,7 @@ namespace UnityEngine
             mesh.SetTriangles(PatchIndices(mask), 0, true);
             mesh.UpdateBounds();
             tree.Meshes[key] = mesh;
+            tree.MeshUseStamp[key] = tree.MeshUseClock;
             return mesh;
         }
 

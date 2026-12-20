@@ -447,5 +447,99 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void StandaloneBundleShaderDeclarationsEnableInstancedTerrainAndNegativeControlFallsBack()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            Shader.globalRenderPipeline = "UniversalPipeline";
+
+            // Exact JSON shape emitted by ShaderBundle::shader_declarations_json for a URP terrain shader.
+            const string instancedName = "Test/StandaloneTerrainInstanced";
+            m_Shaders[instancedName] =
+                "{\"found\":true,\"supported\":true,\"subshaders_known\":true,\"serialized_subshaders_known\":true,\"serialized_subshader_count\":1,"
+                + "\"subshaders\":[{\"tags\":[[\"RenderPipeline\",\"UniversalPipeline\"],[\"RenderType\",\"Opaque\"]],\"lod\":0,\"runs\":true,"
+                + "\"passes\":[{\"name\":\"ForwardLit\",\"tags\":[[\"LightMode\",\"UniversalForward\"]],\"keyword_sets\":[[\"INSTANCING_ON\"],[\"_NORMALMAP\"]],"
+                + "\"keyword_sets_reason\":\"\",\"keyword_sets_transient\":false,\"instancing\":true,\"procedural_instancing\":false,\"is_grab_pass\":false}]}],"
+                + "\"keywords_known\":true,\"keywords\":[{\"name\":\"INSTANCING_ON\",\"local\":false,\"dynamic\":false}]}";
+
+            var shader = ShaderUtil.CreateShaderAsset(
+                $"Shader \"{instancedName}\" {{ Properties {{ _TerrainHeightmapTexture(\"\", 2D) = \"\" {{}} _TerrainNormalmapTexture(\"\", 2D) = \"\" {{}} _TerrainHeightmapRecipSize(\"\", Vector) = (0,0,0,0) _TerrainHeightmapScale(\"\", Vector) = (0,0,0,0) }} SubShader {{ Tags {{ \"RenderPipeline\"=\"UniversalPipeline\" }} Pass {{ }} }} }}");
+            m_Objects.Add(shader);
+            var material = new Material(shader) { name = "StandaloneTerrainMat" };
+            m_Objects.Add(material);
+            var data = new TerrainData { heightmapResolution = 33, size = new Vector3(32f, 16f, 32f) };
+            m_Objects.Add(data);
+            var go = new GameObject("StandaloneTerrain");
+            m_Objects.Add(go);
+            go.SetActive(false);
+            var terrain = go.AddComponent<Terrain>();
+            terrain.allowAutoConnect = false;
+            terrain.terrainData = data;
+            terrain.materialTemplate = material;
+            terrain.drawInstanced = true;
+            go.SetActive(true);
+
+            var camGo = new GameObject("CamStandalone");
+            m_Objects.Add(camGo);
+            camGo.transform.SetPositionAndRotation(new Vector3(16f, 10f, -10f), Quaternion.Euler(20f, 0f, 0f));
+            var camera = camGo.AddComponent<Camera>();
+
+            var draws = new List<FrameBuilder.DrawItem>();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => Assert.True(d.Setup.HasValue));
+            Assert.Empty(terrain.Renderer.PatchesOf(data).Meshes);
+
+            // Negative control: standalone declarations JSON lacking INSTANCING_ON falls back cleanly.
+            const string noInstName = "Test/StandaloneTerrainNoInstancing";
+            m_Shaders[noInstName] =
+                "{\"found\":true,\"supported\":true,\"subshaders_known\":true,\"serialized_subshaders_known\":true,\"serialized_subshader_count\":1,"
+                + "\"subshaders\":[{\"tags\":[[\"RenderPipeline\",\"UniversalPipeline\"]],\"lod\":0,\"runs\":true,"
+                + "\"passes\":[{\"name\":\"ForwardLit\",\"tags\":[[\"LightMode\",\"UniversalForward\"]],\"keyword_sets\":[],"
+                + "\"keyword_sets_reason\":\"\",\"keyword_sets_transient\":false,\"instancing\":false,\"procedural_instancing\":false,\"is_grab_pass\":false}]}],"
+                + "\"keywords_known\":false,\"keywords\":[]}";
+            var noInstShader = ShaderUtil.CreateShaderAsset(
+                $"Shader \"{noInstName}\" {{ SubShader {{ Tags {{ \"RenderPipeline\"=\"UniversalPipeline\" }} Pass {{ }} }} }}");
+            m_Objects.Add(noInstShader);
+            var noInstMat = new Material(noInstShader) { name = "StandaloneTerrainNoInstMat" };
+            m_Objects.Add(noInstMat);
+            terrain.materialTemplate = noInstMat;
+
+            draws.Clear();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.NotEmpty(draws);
+            Assert.All(draws, d => { Assert.False(d.Setup.HasValue); Assert.Null(d.Properties); });
+            Assert.NotEmpty(terrain.Renderer.PatchesOf(data).Meshes);
+        }
+
+        [Fact]
+        public void NonInstancedFallbackPatchMeshCacheStaysBoundedWhenEvictingUnusedMeshes()
+        {
+            using var release = TestRelease.Pin(TestRelease.Measured);
+            var (terrain, data, camera) = MakeScene("Test/TerrainFallbackCap", supportsInstancing: false, resolution: 33);
+            terrain.drawInstanced = false;
+            var draws = new List<FrameBuilder.DrawItem>();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            var tree = terrain.Renderer.PatchesOf(data);
+            Assert.NotEmpty(tree.Meshes);
+
+            // Inject synthetic stale fallback patch entries above MaxCachedFallbackPatchMeshes.
+            int cap = TerrainRenderer.MaxCachedFallbackPatchMeshes;
+            for (int k = 0; k < cap + 40; k++)
+            {
+                long syntheticKey = 1_000_000L + k;
+                var m = new Mesh { name = "StaleTerrainPatch", hideFlags = HideFlags.HideAndDontSave };
+                tree.Meshes[syntheticKey] = m;
+                tree.MeshUseStamp[syntheticKey] = 0;
+            }
+            Assert.True(tree.Meshes.Count > cap);
+
+            // Move camera slightly to force patch cache rebuild & trim.
+            camera.transform.position += new Vector3(0.5f, 0f, 0f);
+            draws.Clear();
+            terrain.Renderer.CollectDraws(MakeCameraContext(camera), draws);
+            Assert.True(tree.Meshes.Count <= cap, $"Expected fallback patch cache <= {cap}, got {tree.Meshes.Count}");
+        }
     }
 }

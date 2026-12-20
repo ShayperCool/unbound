@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 27;
+const PRECOMPILE_CACHE_VERSION: u32 = 28;
 
 /// URP render-pipeline and renderer-asset features detected in the project's `.asset` files so
 /// standalone precompilation includes the exact runtime keyword combinations (GPU Resident Drawer,
@@ -1908,6 +1908,168 @@ fn build_candidate_keyword_sets_with_profile(
         }
     }
 
+    let is_terrain = shader_name.contains("Terrain") || shader_name.contains("terrain");
+    if is_terrain {
+        // TerrainRenderer dynamically toggles `_NORMALMAP`, `_MASKMAP`, and `_ALPHATEST_ON` (holes)
+        // on cloned terrain materials and generates `AddPass`/`BasePass` materials that have no
+        // direct `.mat` reference in the project, while instanced terrain (`Terrain.drawInstanced`)
+        // requests `INSTANCING_ON` paired with `UNBOUND_GPU_INSTANCING_BATCH` (multi-patch runs)
+        // or `UNBOUND_MESH_INSTANCE_REPLAY` (single-patch draws). Keep this table surgical rather
+        // than crossing synthetic terrain bases with the full non-terrain lightmap/fog matrix so
+        // precompiled shader bundles stay compact.
+        let mut terrain_bases: Vec<Vec<String>> = base_sets.clone();
+        for terrain_base in [
+            &["_NORMALMAP"][..],
+            &["_ALPHATEST_ON"],
+            &["_TERRAIN_INSTANCED_PERPIXEL_NORMAL"],
+            &["_ALPHATEST_ON", "_TERRAIN_INSTANCED_PERPIXEL_NORMAL"],
+            &["_NORMALMAP", "_TERRAIN_INSTANCED_PERPIXEL_NORMAL"],
+            &["_NORMALMAP", "_MASKMAP"],
+            &[
+                "_NORMALMAP",
+                "_MASKMAP",
+                "_TERRAIN_INSTANCED_PERPIXEL_NORMAL",
+            ],
+            &[
+                "_ALPHATEST_ON",
+                "_NORMALMAP",
+                "_TERRAIN_INSTANCED_PERPIXEL_NORMAL",
+            ],
+            &[
+                "_ALPHATEST_ON",
+                "_NORMALMAP",
+                "_MASKMAP",
+                "_TERRAIN_INSTANCED_PERPIXEL_NORMAL",
+            ],
+        ] {
+            let mut norm: Vec<String> = terrain_base.iter().map(|s| (*s).to_string()).collect();
+            norm.sort();
+            norm.dedup();
+            if !terrain_bases.contains(&norm) {
+                terrain_bases.push(norm);
+            }
+        }
+
+        let terrain_lighting: &[&[&str]] = if mode_lower == "universalgbuffer" {
+            &[
+                &[],
+                &["_REFLECTION_PROBE_BLENDING"],
+                &["_RENDER_PASS_ENABLED", "_REFLECTION_PROBE_BLENDING"],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_RENDER_PASS_ENABLED",
+                ],
+            ]
+        } else if mode_lower.is_empty()
+            || mode_lower == "universalforward"
+            || mode_lower == "universalforwardonly"
+            || mode_lower == "forwardbase"
+            || mode_lower == "forwardadd"
+            || mode_lower == "deferred"
+        {
+            &[
+                &[],
+                &["_MAIN_LIGHT_SHADOWS"],
+                &["_MAIN_LIGHT_SHADOWS_CASCADE"],
+                &["_FORWARD_PLUS", "_REFLECTION_PROBE_BLENDING"],
+                &[
+                    "_MAIN_LIGHT_SHADOWS",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                    "_REFLECTION_PROBE_BLENDING",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_SCREEN_SPACE_OCCLUSION",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                    "_REFLECTION_PROBE_BLENDING",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                    "_REFLECTION_PROBE_BLENDING",
+                    "_SCREEN_SPACE_OCCLUSION",
+                ],
+                &[
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_ADDITIONAL_LIGHTS",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ],
+                &[
+                    "FOG_LINEAR",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ],
+                &[
+                    "LIGHTMAP_ON",
+                    "DIRLIGHTMAP_COMBINED",
+                    "_MAIN_LIGHT_SHADOWS_CASCADE",
+                    "_SHADOWS_SOFT",
+                    "_FORWARD_PLUS",
+                ],
+            ]
+        } else {
+            // DepthOnly, DepthNormals, ShadowCaster, Meta, etc.
+            &[&[]]
+        };
+
+        let mut push_terrain = |mut set: Vec<String>| {
+            set.sort();
+            set.dedup();
+            if seen.insert(set.clone()) {
+                out.push(set);
+            }
+        };
+
+        for base in &terrain_bases {
+            for light in terrain_lighting {
+                let mut combined = base.clone();
+                combined.extend(light.iter().map(|s| (*s).to_string()));
+                push_terrain(combined.clone());
+                for mode_kw in [
+                    unbound_shaders::GPU_INSTANCING_BATCH,
+                    unbound_shaders::MESH_INSTANCE_REPLAY,
+                ] {
+                    let mut inst = combined.clone();
+                    inst.push("INSTANCING_ON".to_string());
+                    inst.push(mode_kw.to_string());
+                    push_terrain(inst);
+                }
+            }
+            for extra in &active_profile_extras {
+                if extra.contains(&"USE_LEGACY_LIGHTMAPS")
+                    || extra.contains(&"_TERRAIN_INSTANCED_PERPIXEL_NORMAL")
+                {
+                    continue;
+                }
+                let mut combined = base.clone();
+                combined.extend(extra.iter().map(|s| (*s).to_string()));
+                push_terrain(combined.clone());
+                for mode_kw in [
+                    unbound_shaders::GPU_INSTANCING_BATCH,
+                    unbound_shaders::MESH_INSTANCE_REPLAY,
+                ] {
+                    let mut inst = combined.clone();
+                    inst.push("INSTANCING_ON".to_string());
+                    inst.push(mode_kw.to_string());
+                    push_terrain(inst);
+                }
+            }
+        }
+    }
+
     out
 }
 
@@ -1940,11 +2102,28 @@ fn compile_job_variants(
         return Vec::new();
     }
 
-    // Deduplicate candidate keyword sets through `pragmas.select` BEFORE calling glslang/naga.
+    // Deduplicate candidate keyword sets through `pragmas.select` BEFORE calling glslang/naga,
+    // preserving Unbound's internal instancing-mode keywords whenever the pass offers
+    // `INSTANCING_ON` (matching `ShaderCompiler::compile`).
     let mut unique_selected: Vec<Vec<String>> = Vec::new();
     let mut seen: HashSet<Vec<String>> = HashSet::new();
     for cand in &job.candidate_keyword_sets {
         let mut selected = pragmas.select(cand);
+        let has_instancing = selected.iter().any(|k| k == "INSTANCING_ON");
+        if has_instancing {
+            if cand
+                .iter()
+                .any(|k| k == unbound_shaders::MESH_INSTANCE_REPLAY)
+            {
+                selected.push(unbound_shaders::MESH_INSTANCE_REPLAY.to_string());
+            }
+            if cand
+                .iter()
+                .any(|k| k == unbound_shaders::GPU_INSTANCING_BATCH)
+            {
+                selected.push(unbound_shaders::GPU_INSTANCING_BATCH.to_string());
+            }
+        }
         selected.sort();
         selected.dedup();
         if seen.insert(selected.clone()) {
@@ -2281,6 +2460,11 @@ fn expand_shader_closure(
             && !closed.contains(fb)
         {
             queue.push(fb.clone());
+        }
+        for (_, dep) in &lab.dependencies {
+            if index.path_of(dep).is_some() && !closed.contains(dep) {
+                queue.push(dep.clone());
+            }
         }
         for pipe in [active_pipeline, ""] {
             lab.select(pipe);
@@ -4094,6 +4278,106 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert_eq!(collected[0].0, "GeneratedShaders/vfx_sim_01.compute");
         assert_eq!(collected[0].1, comp_path);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn terrain_shaders_precompile_instanced_variants_and_follow_dependencies() {
+        let terrain_fwd = build_candidate_keyword_sets(
+            "Universal Render Pipeline/Terrain/Lit",
+            Some("UniversalForward"),
+            &[],
+            true,
+        );
+        assert!(terrain_fwd.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+            "_FORWARD_PLUS".to_string(),
+            "_MAIN_LIGHT_SHADOWS".to_string(),
+            "_MASKMAP".to_string(),
+            "_NORMALMAP".to_string(),
+            "_REFLECTION_PROBE_BLENDING".to_string(),
+            "_SHADOWS_SOFT".to_string(),
+            "_TERRAIN_INSTANCED_PERPIXEL_NORMAL".to_string(),
+        ]));
+        assert!(terrain_fwd.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::MESH_INSTANCE_REPLAY.to_string(),
+            "_NORMALMAP".to_string(),
+            "_TERRAIN_INSTANCED_PERPIXEL_NORMAL".to_string(),
+        ]));
+        assert!(terrain_fwd.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+            "_ALPHATEST_ON".to_string(),
+        ]));
+        assert!(terrain_fwd.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+            "_ALPHATEST_ON".to_string(),
+            "_TERRAIN_INSTANCED_PERPIXEL_NORMAL".to_string(),
+        ]));
+        let terrain_shadow = build_candidate_keyword_sets(
+            "Universal Render Pipeline/Terrain/Lit",
+            Some("ShadowCaster"),
+            &[],
+            true,
+        );
+        assert!(terrain_shadow.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+        ]));
+        assert!(terrain_shadow.contains(&vec![
+            "INSTANCING_ON".to_string(),
+            unbound_shaders::MESH_INSTANCE_REPLAY.to_string(),
+        ]));
+
+        // Negative control: non-terrain shaders do not receive terrain feature bases or instanced
+        // terrain keyword cross-products.
+        let unlit = build_candidate_keyword_sets(
+            "Universal Render Pipeline/Unlit",
+            Some("UniversalForward"),
+            &[],
+            true,
+        );
+        assert!(!unlit.iter().any(|s| {
+            s.iter()
+                .any(|k| k == "_TERRAIN_INSTANCED_PERPIXEL_NORMAL" || k == "INSTANCING_ON")
+        }));
+
+        // Dependency closure follows AddPassShader / BaseMapShader / BaseMapGenShader.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_terrain_dep_closure_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("Main.shader"),
+            r#"Shader "Test/TerrainMain" {
+                SubShader { Pass { } }
+                Dependency "AddPassShader" = "Hidden/Test/TerrainAdd"
+                Dependency "BaseMapShader" = "Hidden/Test/TerrainBase"
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Add.shader"),
+            r#"Shader "Hidden/Test/TerrainAdd" { SubShader { Pass { } } }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Base.shader"),
+            r#"Shader "Hidden/Test/TerrainBase" { SubShader { Pass { } } }"#,
+        )
+        .unwrap();
+
+        let mut index = ShaderIndex::scan_for(&[dir.clone()], Some(SelectionRules::Unity6000_0));
+        let seed: BTreeSet<String> = ["Test/TerrainMain".to_string()].into_iter().collect();
+        let closed = expand_shader_closure(&mut index, &seed, "", GraphicsDevice::Vulkan);
+        assert!(closed.contains("Test/TerrainMain"));
+        assert!(closed.contains("Hidden/Test/TerrainAdd"));
+        assert!(closed.contains("Hidden/Test/TerrainBase"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

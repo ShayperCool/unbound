@@ -1670,6 +1670,11 @@ fn is_incompatible_extra_keyword(kw: &str) -> bool {
             | "POINT_COOKIE"
             | "SPOT"
             | "DIRECTIONAL_COOKIE"
+            | "INSTANCING_ON"
+            | "PROCEDURAL_INSTANCING_ON"
+            | "DOTS_INSTANCING_ON"
+            | crate::GPU_INSTANCING_BATCH
+            | crate::MESH_INSTANCE_REPLAY
     )
 }
 
@@ -1679,16 +1684,33 @@ fn is_default_forward_keyword(kw: &str) -> bool {
     matches!(kw, "DIRECTIONAL" | "LIGHTPROBE_SH")
 }
 
-fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32, i32) {
+/// Instancing mode keywords that alter vertex/instance buffer binding layout and must match
+/// between requested draw and chosen precompiled variant whenever a compatible variant exists.
+fn is_instancing_mode_keyword(kw: &str) -> bool {
+    matches!(
+        kw,
+        "INSTANCING_ON"
+            | "PROCEDURAL_INSTANCING_ON"
+            | "DOTS_INSTANCING_ON"
+            | crate::GPU_INSTANCING_BATCH
+            | crate::MESH_INSTANCE_REPLAY
+    )
+}
+
+fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32, i32, i32) {
     let mut matched = 0i32;
     let mut extra = 0i32;
     let mut incompatible_extra = 0i32;
     let mut default_extra = 0i32;
+    let mut instancing_mismatch = false;
     for k in candidate {
         if requested.binary_search(k).is_ok() {
             matched += 1;
         } else {
             extra += 1;
+            if is_instancing_mode_keyword(k) {
+                instancing_mismatch = true;
+            }
             if is_incompatible_extra_keyword(k) {
                 incompatible_extra += 1;
             } else if is_default_forward_keyword(k) {
@@ -1696,16 +1718,27 @@ fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32,
             }
         }
     }
+    if !instancing_mismatch {
+        for k in requested {
+            if is_instancing_mode_keyword(k) && candidate.binary_search(k).is_err() {
+                instancing_mismatch = true;
+                break;
+            }
+        }
+    }
     let is_subset = i32::from(extra == 0);
     let non_default_extra = extra - default_extra;
     // Prefer:
-    // 1. Exact subset of requested keywords (no unrequested extras at all).
-    // 2. Fewest semantically incompatible unrequested extras (never select LIGHTMAP_ON / SHADOWS
+    // 1. Exact instancing-mode match (never fall back an instanced terrain/GPU-batch draw to a
+    //    non-instanced variant when an instanced variant exists, or vice versa).
+    // 2. Exact subset of requested keywords (no unrequested extras at all).
+    // 3. Fewest semantically incompatible unrequested extras (never select LIGHTMAP_ON / SHADOWS
     //    / FOG when not requested).
-    // 3. Most matched requested keywords, penalizing default ForwardBase keywords less than
+    // 4. Most matched requested keywords, penalizing default ForwardBase keywords less than
     //    unrelated material features.
-    // 4. Shortest candidate keyword list.
+    // 5. Shortest candidate keyword list.
     (
+        i32::from(!instancing_mismatch),
         is_subset,
         -incompatible_extra,
         matched * 4 - non_default_extra * 8 - default_extra,
@@ -3469,6 +3502,42 @@ mod tests {
             }
         }"#;
 
+        // Negative control: shader declares `#pragma multi_compile_instancing` in ShaderLab,
+        // but only a non-instanced variant is bundled -> must report `instancing: false` and omit
+        // `INSTANCING_ON` so runtime draws never emit instanced batches without a matching variant.
+        let unbundled_inst_shader = r#"Shader "Test/PragmaOnlyInstancing" {
+            SubShader {
+                Pass {
+                    Name "Forward"
+                    Tags { "LightMode"="UniversalForward" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile_instancing
+                    void vert() {}
+                    void frag() {}
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let unbundled_stripped = strip_shaderlab_for_bundle(unbundled_inst_shader);
+        let unbundled_parsed =
+            shaderlab::ShaderLab::parse(&unbundled_stripped).expect("parse unbundled");
+        let unbundled_prog = unbundled_parsed.subshaders[0].passes[0]
+            .program
+            .as_ref()
+            .expect("unbundled program");
+        let unbundled_key = qualify_program_key(
+            extract_precompiled_key(&unbundled_prog.code).expect("unbundled marker"),
+            Some("UniversalForward"),
+        );
+
+        let plain_v = dummy_compiled("plain", &[]);
+        let gpu_batch_v =
+            dummy_compiled("gpu_batch", &["INSTANCING_ON", crate::GPU_INSTANCING_BATCH]);
+        let replay_v =
+            dummy_compiled("replay", &["INSTANCING_ON", crate::MESH_INSTANCE_REPLAY]);
+
         let bundle = PrecompiledShaderBundle {
             device: "Vulkan".into(),
             unity_version: "6000.0.71f1".into(),
@@ -3484,6 +3553,12 @@ mod tests {
                     guid: None,
                     virtual_path: "precompiled/UseForward.shader".into(),
                     stripped_shaderlab: strip_shaderlab_for_bundle(use_pass_shader),
+                },
+                PackedShaderEntry {
+                    name: "Test/PragmaOnlyInstancing".into(),
+                    guid: None,
+                    virtual_path: "precompiled/PragmaOnlyInstancing.shader".into(),
+                    stripped_shaderlab: unbundled_stripped,
                 },
             ],
             variants: vec![
@@ -3502,6 +3577,38 @@ mod tests {
                     linear: true,
                     uav_formats: Vec::new(),
                     compiled: dummy_compiled("meta", &[]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/PragmaOnlyInstancing".into(),
+                    program_key: unbundled_key,
+                    keywords: vec![],
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: plain_v.clone(),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/TerrainInstanced".into(),
+                    program_key: "pk_terrain".into(),
+                    keywords: Vec::new(),
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: plain_v.clone(),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/TerrainInstanced".into(),
+                    program_key: "pk_terrain".into(),
+                    keywords: vec!["INSTANCING_ON".into(), crate::GPU_INSTANCING_BATCH.into()],
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: gpu_batch_v.clone(),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/TerrainInstanced".into(),
+                    program_key: "pk_terrain".into(),
+                    keywords: vec!["INSTANCING_ON".into(), crate::MESH_INSTANCE_REPLAY.into()],
+                    linear: true,
+                    uav_formats: Vec::new(),
+                    compiled: replay_v.clone(),
                 },
             ],
             compute_kernels: Vec::new(),
@@ -3534,6 +3641,63 @@ mod tests {
             serde_json::json!([["_", "DOTS_INSTANCING_ON"], ["_", "INSTANCING_ON"]])
         );
         assert_eq!(use_passes[0]["instancing"], serde_json::json!(true));
+
+        // Negative control: pragma-only `#pragma multi_compile_instancing` without a bundled
+        // instanced variant reports `instancing: false` and omits `INSTANCING_ON`.
+        let unbundled_decl: serde_json::Value =
+            serde_json::from_str(&index.shader_declarations_json("Test/PragmaOnlyInstancing"))
+                .expect("valid json");
+        let unbundled_pass = &unbundled_decl["subshaders"][0]["passes"][0];
+        assert_eq!(unbundled_pass["instancing"], serde_json::json!(false));
+        assert_eq!(unbundled_pass["keyword_sets"], serde_json::json!([]));
+
+        // Variant fallback matching strictly preserves instancing mode separation.
+        let prog = Program {
+            cg: false,
+            source: "// __UNBOUND_PRECOMPILED__:pk_terrain\n".into(),
+            file: PathBuf::from("precompiled/0.shader"),
+            light_mode: None,
+        };
+        let got_gpu = index
+            .lookup_graphics(
+                "Test/TerrainInstanced",
+                &prog,
+                &[
+                    "INSTANCING_ON".into(),
+                    crate::GPU_INSTANCING_BATCH.into(),
+                    "UNRELATED_GLOBAL".into(),
+                ],
+                true,
+                &[],
+            )
+            .expect("gpu batch variant");
+        assert_eq!(*got_gpu, gpu_batch_v);
+
+        let got_replay = index
+            .lookup_graphics(
+                "Test/TerrainInstanced",
+                &prog,
+                &[
+                    "INSTANCING_ON".into(),
+                    crate::MESH_INSTANCE_REPLAY.into(),
+                    "UNRELATED_GLOBAL".into(),
+                ],
+                true,
+                &[],
+            )
+            .expect("replay variant");
+        assert_eq!(*got_replay, replay_v);
+
+        let got_plain = index
+            .lookup_graphics(
+                "Test/TerrainInstanced",
+                &prog,
+                &["UNRELATED_GLOBAL".into()],
+                true,
+                &[],
+            )
+            .expect("plain variant");
+        assert_eq!(*got_plain, plain_v);
     }
 
     #[test]
