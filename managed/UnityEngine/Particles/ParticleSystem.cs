@@ -2286,6 +2286,7 @@ namespace Unbound.Runtime
         internal static void EnsureRegistered() { }
 
         internal static IReadOnlyList<ParticleSystem> Systems => s_Systems;
+        internal static int SystemCount => s_Systems.Count;
 
         internal static void Add(ParticleSystem ps) => s_Systems.Add(ps);
 

@@ -93,11 +93,12 @@ namespace UnityEngine
 
             internal readonly List<Mesh> TempLiveMeshes = new List<Mesh>(4);
             internal readonly List<ParticleSystem.Trail> TempDrawTrails = new List<ParticleSystem.Trail>(32);
+            internal readonly List<(Mesh Mesh, byte ChannelFlags, BatchSourceMeshRef Desc)> DedupMeshes = new List<(Mesh, byte, BatchSourceMeshRef)>(16);
 
             internal readonly struct ScratchMark
             {
                 public readonly int JobCount, QuadCfgCount, TrailCfgCount, CurveCount, GradientCount;
-                public readonly int SpriteRectCount, StreamCount, SourceMeshCount;
+                public readonly int SpriteRectCount, StreamCount, SourceMeshCount, DedupMeshCount;
                 public readonly int MeshVertCount, MeshNormCount, MeshTanCount, MeshColCount;
                 public readonly int MeshUv0Count, MeshUv1Count, MeshUv2Count, MeshUv3Count, MeshIdxCount;
                 public readonly int TrailInputCount, TrailPointCount, RibbonElemCount;
@@ -112,6 +113,7 @@ namespace UnityEngine
                     SpriteRectCount = s.SpriteRectCount;
                     StreamCount = s.StreamCount;
                     SourceMeshCount = s.SourceMeshCount;
+                    DedupMeshCount = s.DedupMeshes.Count;
                     MeshVertCount = s.MeshVertCount;
                     MeshNormCount = s.MeshNormCount;
                     MeshTanCount = s.MeshTanCount;
@@ -133,6 +135,8 @@ namespace UnityEngine
             {
                 if (JobCount > m.JobCount)
                     Array.Clear(Pending, m.JobCount, Math.Min(JobCount, Pending.Length) - m.JobCount);
+                if (DedupMeshes.Count > m.DedupMeshCount)
+                    DedupMeshes.RemoveRange(m.DedupMeshCount, DedupMeshes.Count - m.DedupMeshCount);
                 JobCount = m.JobCount;
                 QuadCfgCount = m.QuadCfgCount;
                 TrailCfgCount = m.TrailCfgCount;
@@ -159,6 +163,7 @@ namespace UnityEngine
             {
                 if (JobCount > 0)
                     Array.Clear(Pending, 0, Math.Min(JobCount, Pending.Length));
+                DedupMeshes.Clear();
                 JobCount = 0;
                 QuadCfgCount = 0;
                 TrailCfgCount = 0;
@@ -196,7 +201,7 @@ namespace UnityEngine
         /// the subsequent <see cref="CollectDraws"/> pass hits the cache with zero per-system FFI overhead.</summary>
         internal static unsafe void PrepareBatchNative(FrameBuilder.CameraContext context, uint[] visBuf, int visCount)
         {
-            if (visBuf == null || visCount <= 0) return;
+            if (visBuf == null || visCount <= 0 || ParticleSystemManager.SystemCount == 0) return;
             if (!Native.HasBuildAndUploadParticleMeshesBatch || !ParticleMeshNative.Enabled) return;
             long epoch = FrameBuilder.s_CameraRenderEpoch;
             if (epoch <= 0) return;
@@ -219,7 +224,7 @@ namespace UnityEngine
                 for (int i = 0; i < visCount; i++)
                 {
                     var renderer = RenderRegistry.Renderers.SlotAt((int)(visBuf[i] & RenderWorldNative.SlotMask));
-                    if (renderer is not ParticleSystemRenderer psr || !psr) continue;
+                    if (renderer is not ParticleSystemRenderer psr || psr.m_Destroyed) continue;
                     var ps = psr.System;
                     if (ps == null || ps.m_DrawPending) continue;
 
@@ -428,6 +433,8 @@ namespace UnityEngine
             ref GradientAlphaKey[] alphaKeys, ref int alphaKeyCount)
         {
             var geom = r.m_Geometry;
+            if (geom.IsNativeMainCacheHitFast(r, ps, in view, camera, epoch))
+                return;
             ulong meshHandle = r.MeshHandleFor(camera);
             int transformVersion = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.SyncedVersion : 0;
             ulong sourceMeshesStamp = Geometry.SourceMeshesStamp(r);
@@ -464,6 +471,8 @@ namespace UnityEngine
         {
             var geom = r.m_TrailGeometry;
             var streams = r.TrailStreams(ps);
+            if (geom.IsNativeTrailCacheHitFast(r, ps, in view, streams, camera, epoch))
+                return;
             ulong meshHandle = r.TrailMeshHandleFor(camera);
             int transformVersion = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.SyncedVersion : 0;
             long trailTimeBits = BitConverter.DoubleToInt64Bits(ps.m_TrailTime);
@@ -640,25 +649,46 @@ namespace UnityEngine
                     scratch.Curves, curveOffset, ref keys, ref keyCount,
                     scratch.Gradients, gradOffset, ref colorKeys, ref colorKeyCount, ref alphaKeys, ref alphaKeyCount);
 
-                // Pack source meshes into batch arrays for Mesh mode
+                // Pack source meshes into batch arrays for Mesh mode (deduplicated per batch and
+                // skipping normals/tangents when the stream layout does not request them).
                 int smOffset = scratch.SourceMeshCount;
                 int smCount = 0;
                 if (isMesh)
                 {
                     smCount = liveMeshes.Count;
                     CameraBatchScratch.Ensure(ref scratch.SourceMeshRefs, smOffset + smCount);
+                    bool copyNorms = (cfg.Flags & ParticleMeshNative.BuildFlagStreamNormals) != 0;
+                    bool copyTans = (cfg.Flags & ParticleMeshNative.BuildFlagStreamTangents) != 0;
+                    byte chanFlags = (byte)((copyNorms ? 1 : 0) | (copyTans ? 2 : 0));
+                    var dedup = scratch.DedupMeshes;
                     for (int mi = 0; mi < smCount; mi++)
                     {
                         var m = liveMeshes[mi];
+                        int foundIdx = -1;
+                        for (int di = 0; di < dedup.Count; di++)
+                        {
+                            if (ReferenceEquals(dedup[di].Mesh, m) && (dedup[di].ChannelFlags & chanFlags) == chanFlags)
+                            {
+                                foundIdx = di;
+                                break;
+                            }
+                        }
+                        if (foundIdx >= 0)
+                        {
+                            scratch.SourceMeshRefs[smOffset + mi] = dedup[foundIdx].Desc;
+                            continue;
+                        }
+
                         int vl = m.m_Vertices.Length;
-                        int nl = m.m_Normals != null ? m.m_Normals.Length : 0;
-                        int tl = m.m_Tangents != null ? m.m_Tangents.Length : 0;
+                        int nl = copyNorms && m.m_Normals != null ? m.m_Normals.Length : 0;
+                        int tl = copyTans && m.m_Tangents != null ? m.m_Tangents.Length : 0;
                         int cl = m.m_Colors != null ? m.m_Colors.Length : 0;
                         int u0l = m.m_UVs[0] != null ? m.m_UVs[0].Length : 0;
                         int u1l = m.m_UVs[1] != null ? m.m_UVs[1].Length : 0;
                         int u2l = m.m_UVs[2] != null ? m.m_UVs[2].Length : 0;
                         int u3l = m.m_UVs[3] != null ? m.m_UVs[3].Length : 0;
-                        int ilEst = vl > 0 ? ParticleMeshNative.CountTriangleIndices(m, out _) : 0;
+                        int[] flatIdx = vl > 0 ? m.GetFlatTriangleIndices() : Array.Empty<int>();
+                        int il = flatIdx.Length;
 
                         int ov = scratch.MeshVertCount;
                         if (vl > 0) { CameraBatchScratch.Ensure(ref scratch.MeshVerts, ov + vl); Array.Copy(m.m_Vertices, 0, scratch.MeshVerts, ov, vl); scratch.MeshVertCount += vl; }
@@ -677,14 +707,13 @@ namespace UnityEngine
                         int ou3 = scratch.MeshUv3Count;
                         if (u3l > 0) { CameraBatchScratch.Ensure(ref scratch.MeshUv3, ou3 + u3l); Array.Copy(m.m_UVs[3], 0, scratch.MeshUv3, ou3, u3l); scratch.MeshUv3Count += u3l; }
                         int oiStart = scratch.MeshIdxCount;
-                        int oi = oiStart;
-                        if (vl > 0 && ilEst > 0)
+                        if (il > 0)
                         {
-                            CameraBatchScratch.Ensure(ref scratch.MeshIndices, oiStart + ilEst);
-                            ParticleMeshNative.FlattenTriangleIndices(m, scratch.MeshIndices, ref oi);
-                            scratch.MeshIdxCount = oi;
+                            CameraBatchScratch.Ensure(ref scratch.MeshIndices, oiStart + il);
+                            Array.Copy(flatIdx, 0, scratch.MeshIndices, oiStart, il);
+                            scratch.MeshIdxCount = oiStart + il;
                         }
-                        scratch.SourceMeshRefs[smOffset + mi] = new BatchSourceMeshRef
+                        var desc = new BatchSourceMeshRef
                         {
                             VertOffset = ov, VertCount = vl,
                             NormOffset = on, NormCount = nl,
@@ -694,9 +723,11 @@ namespace UnityEngine
                             Uv1Offset = ou1, Uv1Count = u1l,
                             Uv2Offset = ou2, Uv2Count = u2l,
                             Uv3Offset = ou3, Uv3Count = u3l,
-                            IdxOffset = oiStart, IdxCount = oi - oiStart,
+                            IdxOffset = oiStart, IdxCount = il,
                             BoundsSize = m.bounds.size,
                         };
+                        scratch.SourceMeshRefs[smOffset + mi] = desc;
+                        dedup.Add((m, chanFlags, desc));
                     }
                     scratch.SourceMeshCount += smCount;
                 }

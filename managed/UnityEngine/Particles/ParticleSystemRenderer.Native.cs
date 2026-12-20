@@ -462,6 +462,11 @@ namespace UnityEngine
             int m_LastNativeStateVersion;
             int m_LastNativeSettingsVersion;
             int m_LastNativeTransformVersion;
+            ulong m_LastNativeTransformEpoch;
+            ParticleSystemSimulationSpace m_LastNativeSimSpace;
+            ParticleSystemScalingMode m_LastNativeScalingMode;
+            Transform m_LastNativeCustomSimSpace;
+            bool m_LastNativeTrailWorldSpace;
             ulong m_LastNativeSourceMeshesHash;
             int m_LastNativeParticleCount;
             ParticleSystemRenderMode m_LastNativeRenderMode;
@@ -487,6 +492,42 @@ namespace UnityEngine
                     h = (h ^ v) * 1099511628211UL;
                 }
                 return h;
+            }
+
+            internal bool IsNativeMainCacheHitFast(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                Camera camera,
+                long epoch)
+            {
+                if (epoch <= 0 || m_LastNativeRenderEpoch != epoch || m_LastNativeMeshHandle == 0)
+                    return false;
+                if (!RenderWorldNative.HasTransformEpoch || m_LastNativeTransformEpoch != RenderWorldNative.CurrentTransformEpoch)
+                    return false;
+                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Custom)
+                    return false;
+                int tv = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.m_Version : 0;
+                if (m_LastNativeTransformVersion != tv)
+                    return false;
+                bool viewIndependent = r.IsViewIndependentMain;
+                if (!viewIndependent && (!ReferenceEquals(m_LastNativeCamera, camera) || !m_LastNativeView.ExactEquals(in view)))
+                    return false;
+                if (!m_LastNativeBuiltViaBatch && (r.m_NativeMeshBufferId == 0 || m_LastNativeBufferId != r.m_NativeMeshBufferId))
+                    return false;
+                if (m_LastNativeStateVersion != ps.m_ParticleStateVersion
+                    || m_LastNativeSettingsVersion != r.m_SettingsVersion
+                    || m_LastNativeParticleCount != ps.m_Count
+                    || m_LastNativeRenderMode != r.m_RenderMode
+                    || m_LastNativeSortMode != r.m_SortMode
+                    || m_LastNativeStreamsCount != r.m_VertexStreams.Count
+                    || m_LastNativeSimSpace != ps.m_Main.simulationSpace
+                    || m_LastNativeScalingMode != ps.m_Main.scalingMode
+                    || !ReferenceEquals(m_LastNativeCustomSimSpace, ps.m_Main.customSimulationSpace))
+                    return false;
+                if (r.m_RenderMode == ParticleSystemRenderMode.Mesh && m_LastNativeSourceMeshesHash != SourceMeshesStamp(r))
+                    return false;
+                return true;
             }
 
             internal bool IsNativeMainCacheHit(
@@ -547,6 +588,10 @@ namespace UnityEngine
                 m_LastNativeStateVersion = ps.m_ParticleStateVersion;
                 m_LastNativeSettingsVersion = r.m_SettingsVersion;
                 m_LastNativeTransformVersion = transformVersion;
+                m_LastNativeTransformEpoch = RenderWorldNative.CurrentTransformEpoch;
+                m_LastNativeSimSpace = ps.m_Main.simulationSpace;
+                m_LastNativeScalingMode = ps.m_Main.scalingMode;
+                m_LastNativeCustomSimSpace = ps.m_Main.customSimulationSpace;
                 m_LastNativeSourceMeshesHash = sourceMeshesStamp;
                 m_LastNativeParticleCount = ps.m_Count;
                 m_LastNativeRenderMode = r.m_RenderMode;
@@ -565,8 +610,14 @@ namespace UnityEngine
             internal bool BuildAndUploadNative(ParticleSystemRenderer r, ParticleSystem ps, View view, Camera camera, out ulong meshHandle)
             {
                 meshHandle = 0;
-                ulong candidateHandle = r.MeshHandleFor(camera);
                 long epoch = FrameBuilder.s_CameraRenderEpoch;
+                if (IsNativeMainCacheHitFast(r, ps, in view, camera, epoch))
+                {
+                    if (!m_LastNativeBuilt) return false;
+                    meshHandle = m_LastNativeMeshHandle;
+                    return true;
+                }
+                ulong candidateHandle = r.MeshHandleFor(camera);
                 int transformVersion = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.SyncedVersion : 0;
                 ulong sourceMeshesStamp = SourceMeshesStamp(r);
                 var toWorld = ps.SimulationToWorld();
@@ -591,6 +642,10 @@ namespace UnityEngine
                 m_LastNativeStateVersion = ps.m_ParticleStateVersion;
                 m_LastNativeSettingsVersion = r.m_SettingsVersion;
                 m_LastNativeTransformVersion = transformVersion;
+                m_LastNativeTransformEpoch = RenderWorldNative.CurrentTransformEpoch;
+                m_LastNativeSimSpace = ps.m_Main.simulationSpace;
+                m_LastNativeScalingMode = ps.m_Main.scalingMode;
+                m_LastNativeCustomSimSpace = ps.m_Main.customSimulationSpace;
                 m_LastNativeSourceMeshesHash = sourceMeshesStamp;
                 m_LastNativeParticleCount = ps.m_Count;
                 m_LastNativeRenderMode = r.m_RenderMode;
@@ -868,6 +923,39 @@ namespace UnityEngine
                 return true;
             }
 
+            internal bool IsNativeTrailCacheHitFast(
+                ParticleSystemRenderer r,
+                ParticleSystem ps,
+                in View view,
+                List<ParticleSystemVertexStream> streams,
+                Camera camera,
+                long epoch)
+            {
+                if (epoch <= 0 || m_LastNativeRenderEpoch != epoch || m_LastNativeMeshHandle == 0)
+                    return false;
+                if (!RenderWorldNative.HasTransformEpoch || m_LastNativeTransformEpoch != RenderWorldNative.CurrentTransformEpoch)
+                    return false;
+                if (ps.m_Main.simulationSpace == ParticleSystemSimulationSpace.Custom)
+                    return false;
+                int tv = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.m_Version : 0;
+                if (m_LastNativeTransformVersion != tv)
+                    return false;
+                if (!ReferenceEquals(m_LastNativeCamera, camera) || !m_LastNativeView.ExactEquals(in view))
+                    return false;
+                if (!m_LastNativeBuiltViaBatch && (r.m_NativeTrailBufferId == 0 || m_LastNativeBufferId != r.m_NativeTrailBufferId))
+                    return false;
+                return m_LastNativeStateVersion == ps.m_ParticleStateVersion
+                    && m_LastNativeSettingsVersion == r.m_SettingsVersion
+                    && m_LastNativeParticleCount == ps.m_Count
+                    && m_LastNativeTrailCount == ps.m_TrailList.Count
+                    && m_LastNativeTrailTimeBits == BitConverter.DoubleToInt64Bits(ps.m_TrailTime)
+                    && m_LastNativeStreamsCount == (streams != null ? streams.Count : 0)
+                    && m_LastNativeTrailWorldSpace == ps.m_Trails.worldSpace
+                    && m_LastNativeSimSpace == ps.m_Main.simulationSpace
+                    && m_LastNativeScalingMode == ps.m_Main.scalingMode
+                    && ReferenceEquals(m_LastNativeCustomSimSpace, ps.m_Main.customSimulationSpace);
+            }
+
             internal bool IsNativeTrailCacheHit(
                 ParticleSystemRenderer r,
                 ParticleSystem ps,
@@ -924,6 +1012,11 @@ namespace UnityEngine
                 m_LastNativeStateVersion = ps.m_ParticleStateVersion;
                 m_LastNativeSettingsVersion = r.m_SettingsVersion;
                 m_LastNativeTransformVersion = transformVersion;
+                m_LastNativeTransformEpoch = RenderWorldNative.CurrentTransformEpoch;
+                m_LastNativeSimSpace = ps.m_Main.simulationSpace;
+                m_LastNativeScalingMode = ps.m_Main.scalingMode;
+                m_LastNativeCustomSimSpace = ps.m_Main.customSimulationSpace;
+                m_LastNativeTrailWorldSpace = ps.m_Trails.worldSpace;
                 m_LastNativeParticleCount = ps.m_Count;
                 m_LastNativeTrailCount = ps.m_TrailList.Count;
                 m_LastNativeTrailTimeBits = trailTimeBits;
@@ -947,8 +1040,14 @@ namespace UnityEngine
                 out ulong meshHandle)
             {
                 meshHandle = 0;
-                ulong candidateHandle = r.TrailMeshHandleFor(camera);
                 long epoch = FrameBuilder.s_CameraRenderEpoch;
+                if (IsNativeTrailCacheHitFast(r, ps, in view, streams, camera, epoch))
+                {
+                    if (!m_LastNativeBuilt) return false;
+                    meshHandle = m_LastNativeMeshHandle;
+                    return true;
+                }
+                ulong candidateHandle = r.TrailMeshHandleFor(camera);
                 int transformVersion = ps.m_GameObject != null ? ps.m_GameObject.m_Transform.SyncedVersion : 0;
                 long trailTimeBits = BitConverter.DoubleToInt64Bits(ps.m_TrailTime);
                 var toWorld = ps.m_Trails.worldSpace ? Matrix4x4.identity : ps.SimulationToWorld();
@@ -973,6 +1072,11 @@ namespace UnityEngine
                 m_LastNativeStateVersion = ps.m_ParticleStateVersion;
                 m_LastNativeSettingsVersion = r.m_SettingsVersion;
                 m_LastNativeTransformVersion = transformVersion;
+                m_LastNativeTransformEpoch = RenderWorldNative.CurrentTransformEpoch;
+                m_LastNativeSimSpace = ps.m_Main.simulationSpace;
+                m_LastNativeScalingMode = ps.m_Main.scalingMode;
+                m_LastNativeCustomSimSpace = ps.m_Main.customSimulationSpace;
+                m_LastNativeTrailWorldSpace = ps.m_Trails.worldSpace;
                 m_LastNativeParticleCount = ps.m_Count;
                 m_LastNativeTrailCount = ps.m_TrailList.Count;
                 m_LastNativeTrailTimeBits = trailTimeBits;

@@ -1016,5 +1016,67 @@ namespace UnityEngine.Tests
             Assert.True(mNat.m_SubMeshes[0].Indices.Length >= mNat.m_StreamIndexCount);
             AssertStreamingMatchesMesh(mCpu, mNat);
         }
+
+        [Fact]
+        public void FastCacheHitInvalidatesOnSimSpaceScalingOrTransformChange()
+        {
+            Assert.True(RenderWorldNative.HasTransformEpoch);
+            var (ps, r) = CreateSystem("fast_cache_hit_control", 5);
+            var cam = Track(new GameObject("fast_cache_cam")).AddComponent<Camera>();
+            var view = PerspectiveView();
+            long epoch = Math.Max(1L, FrameBuilder.s_CameraRenderEpoch + 1L);
+            int tv = ps.transform.SyncedVersion;
+            var geom = r.m_Geometry;
+            geom.CommitNativeMainBatchResult(
+                r, ps, in view, cam, epoch, meshHandle: 42UL, tv, 0UL,
+                ps.SimulationToWorld(), ps.EmitterScale(),
+                new NativeParticleMeshResult { VertexCount = 20, IndexCount = 30, ParticleCount = 5 },
+                null);
+
+            Assert.True(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+
+            // Control 1: changing simulationSpace invalidates fast hit.
+            var main = ps.main;
+            var origSpace = main.simulationSpace;
+            main.simulationSpace = origSpace == ParticleSystemSimulationSpace.Local
+                ? ParticleSystemSimulationSpace.World
+                : ParticleSystemSimulationSpace.Local;
+            Assert.False(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+
+            // Re-commit at current state, then Control 2: changing scalingMode invalidates fast hit.
+            geom.CommitNativeMainBatchResult(
+                r, ps, in view, cam, epoch, meshHandle: 42UL, ps.transform.SyncedVersion, 0UL,
+                ps.SimulationToWorld(), ps.EmitterScale(),
+                new NativeParticleMeshResult { VertexCount = 20, IndexCount = 30, ParticleCount = 5 },
+                null);
+            Assert.True(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+            var origScale = main.scalingMode;
+            main.scalingMode = origScale == ParticleSystemScalingMode.Hierarchy
+                ? ParticleSystemScalingMode.Shape
+                : ParticleSystemScalingMode.Hierarchy;
+            Assert.False(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+
+            // Re-commit at current state, then Control 3: moving transform bumps TransformEpoch and invalidates fast hit.
+            geom.CommitNativeMainBatchResult(
+                r, ps, in view, cam, epoch, meshHandle: 42UL, ps.transform.SyncedVersion, 0UL,
+                ps.SimulationToWorld(), ps.EmitterScale(),
+                new NativeParticleMeshResult { VertexCount = 20, IndexCount = 30, ParticleCount = 5 },
+                null);
+            Assert.True(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+            ps.transform.position = new Vector3(1f, 2f, 3f);
+            Assert.False(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+
+            // Control 4: moving a parent transform also invalidates fast hit.
+            var parentGo = Track(new GameObject("fast_cache_parent"));
+            ps.transform.SetParent(parentGo.transform, false);
+            geom.CommitNativeMainBatchResult(
+                r, ps, in view, cam, epoch, meshHandle: 42UL, ps.transform.SyncedVersion, 0UL,
+                ps.SimulationToWorld(), ps.EmitterScale(),
+                new NativeParticleMeshResult { VertexCount = 20, IndexCount = 30, ParticleCount = 5 },
+                null);
+            Assert.True(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+            parentGo.transform.position = new Vector3(4f, 5f, 6f);
+            Assert.False(geom.IsNativeMainCacheHitFast(r, ps, in view, cam, epoch));
+        }
     }
 }
