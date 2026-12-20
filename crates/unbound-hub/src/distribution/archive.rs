@@ -9,8 +9,69 @@ const MAX_EXPANDED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const MAX_FILES: usize = 250_000;
 const BUFFER: usize = 128 * 1024;
 
+impl Release {
+    pub(super) fn validate(&self, hub: bool) -> Result<()> {
+        ensure!(
+            self.platform == platform() && self.protocol == PROTOCOL,
+            "Incompatible release"
+        );
+        let version = Version::parse(&self.version)?;
+        ensure!(
+            version.pre.is_empty() && version.build.is_empty(),
+            "Expected a stable release"
+        );
+        self.artifact.validate()?;
+        let (tag, file) = self.artifact.asset(Product::Releases)?;
+        let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+        let valid = if hub {
+            let mirror = tag
+                .strip_prefix('v')
+                .and_then(|s| Version::parse(s).ok())
+                .is_some_and(|v| v.pre.is_empty() && v.build.is_empty());
+            (tag == format!("hub-v{version}") || mirror)
+                && file == format!("unbound-hub-{version}-{}.{ext}", self.platform)
+        } else {
+            tag == format!("v{version}") && file == format!("unbound-{}.{ext}", self.platform)
+        };
+        ensure!(
+            valid,
+            "Unexpected GitHub release tag or archive name for version {version}"
+        );
+        Ok(())
+    }
+}
+
 impl Artifact {
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(super) fn asset(&self, product: Product) -> Result<(&str, &str)> {
+        let prefix = format!(
+            "https://github.com/ShayperCool/{}/releases/download/",
+            product.repo()
+        );
+        self.url
+            .strip_prefix(&prefix)
+            .and_then(|s| s.split_once('/'))
+            .context("Expected an official Unbound GitHub release URL")
+    }
+
+    pub(crate) fn validate_package(&self, name: &str, version: &str) -> Result<()> {
+        self.validate()?;
+        Version::parse(version)?;
+        let (tag, file) = self.asset(Product::Packages)?;
+        ensure!(
+            name.starts_with("com.unbound.")
+                && name.len() > "com.unbound.".len()
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-' | b'_'))
+                && (tag == format!("{name}@{version}") || tag == format!("{name}%40{version}"))
+                && (file == format!("{name}-{version}.tar.gz")
+                    || file == format!("{name}-{version}.tgz")),
+            "Unexpected GitHub package source for {name} {version}"
+        );
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<()> {
         ensure!(
             self.size > 0 && self.size <= MAX_EXPANDED_BYTES,
             "Invalid archive size"
@@ -75,6 +136,7 @@ impl Store {
             let offset = part.metadata().map(|m| m.len()).unwrap_or(0);
             if offset != artifact.size {
                 report("Downloading", offset.min(artifact.size), artifact.size);
+                check_cancelled(cancelled)?;
                 self.download(artifact, &part, offset, report, cancelled)?;
             }
             File::open(&part)?
@@ -85,7 +147,7 @@ impl Store {
         {
             drop(file);
             fs::remove_file(if path.is_file() { &path } else { &part })?;
-            bail!("The downloaded file did not match the signed catalog. Retry the download.");
+            bail!("The downloaded file did not match the catalog. Retry the download.");
         }
         if !path.exists() {
             fs::rename(&part, &path)?;
@@ -133,25 +195,27 @@ impl Store {
                 .next()
                 .context("Missing file name")?;
             ensure!(!filename.contains(['\\', ':']), "Invalid fixture name");
-            let mut file = File::open(dir.join(filename))?;
+            let tag = artifact
+                .url
+                .rsplit('/')
+                .nth(1)
+                .context("Missing release tag")?;
+            ensure!(
+                !tag.contains(['\\', ':']) && tag != "." && tag != "..",
+                "Invalid fixture tag"
+            );
+            let specific = dir.join(tag).join(filename);
+            let mut file = File::open(if specific.is_file() {
+                specific
+            } else {
+                dir.join(filename)
+            })?;
             file.seek(std::io::SeekFrom::Start(offset))?;
             Box::new(file)
         } else {
             online()?;
             let agent = http();
-            let get = || {
-                agent
-                    .get(&artifact.url)
-                    .header("Accept-Encoding", "identity")
-            };
-            let response = if offset > 0 {
-                match get().header("Range", format!("bytes={offset}-")).call() {
-                    Err(ureq::Error::StatusCode(416)) => get().call()?,
-                    other => other?,
-                }
-            } else {
-                get().call()?
-            };
+            let response = release_download(&agent, &artifact.url, offset)?;
             match response.status().as_u16() {
                 200 => offset = 0,
                 206 => {
@@ -170,10 +234,12 @@ impl Store {
             Box::new(response.into_body().into_reader())
         };
         check_cancelled(cancelled)?;
-        let mut output = File::options().create(true).append(true).open(part)?;
-        if offset == 0 {
-            output.set_len(0)?;
-        }
+        let mut output = File::options()
+            .create(true)
+            .write(true)
+            .truncate(offset == 0)
+            .open(part)?;
+        output.seek(std::io::SeekFrom::Start(offset))?;
         let mut buf = vec![0; BUFFER];
         let mut input = input.take(artifact.size - offset + 1);
         loop {
@@ -210,7 +276,8 @@ struct Extraction<'a> {
 impl Extraction<'_> {
     fn tar(&mut self, file: File) -> Result<()> {
         let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(BufReader::new(file)));
-        for entry in tar.entries()? {
+        for (index, entry) in tar.entries()?.enumerate() {
+            ensure!(index < MAX_FILES, "Too many files in archive");
             check_cancelled(self.cancelled)?;
             let entry = entry?;
             let kind = entry.header().entry_type();
@@ -241,13 +308,8 @@ impl Extraction<'_> {
                 !entry.is_symlink() && matches!(mode & 0o170000, 0 | 0o040000 | 0o100000),
                 "Unsupported archive link or special file"
             );
-            self.write(
-                &entry.name()?.into_owned(),
-                entry.is_dir(),
-                mode,
-                entry.size(),
-                entry,
-            )?;
+            let name = entry.name()?.into_owned();
+            self.write(&name, entry.is_dir(), mode, entry.size(), entry)?;
         }
         Ok(())
     }
@@ -325,4 +387,49 @@ impl Extraction<'_> {
         }
         Ok(())
     }
+}
+
+// GitHub redirects release downloads to a temporary CDN URL. Never let a catalog
+// or a redirect change the requested repository, scheme, or destination host.
+fn release_download(
+    agent: &ureq::Agent,
+    url: &str,
+    offset: u64,
+) -> Result<ureq::http::Response<ureq::Body>> {
+    let fetch = |url: &str| {
+        let get = || agent.get(url).header("Accept-Encoding", "identity");
+        if offset == 0 {
+            get().call()
+        } else {
+            match get().header("Range", format!("bytes={offset}-")).call() {
+                Err(ureq::Error::StatusCode(416)) => get().call(),
+                result => result,
+            }
+        }
+    };
+    let response = fetch(url)?;
+    if !response.status().is_redirection() {
+        return Ok(response);
+    }
+    let location = response
+        .headers()
+        .get("location")
+        .context("Missing GitHub release asset location")?
+        .to_str()?;
+    ensure!(asset_cdn(location), "Unexpected release download redirect");
+    let file = fetch(location)?;
+    ensure!(
+        !file.status().is_redirection(),
+        "Unexpected redirect from the GitHub release archive"
+    );
+    Ok(file)
+}
+
+pub(super) fn asset_cdn(url: &str) -> bool {
+    [
+        "release-assets.githubusercontent.com",
+        "objects.githubusercontent.com",
+    ]
+    .iter()
+    .any(|host| url.starts_with(&format!("https://{host}/github-production-release-asset/")))
 }

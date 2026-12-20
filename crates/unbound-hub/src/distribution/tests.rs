@@ -1,5 +1,4 @@
 use super::*;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::cell::Cell;
@@ -40,58 +39,110 @@ fn artifact(dir: &Path, name: &str, data: &[u8]) -> Artifact {
     }
 }
 
-pub(crate) fn signed_index(dir: &Path, index: serde_json::Value) -> PathBuf {
-    let key = Ed25519KeyPair::from_seed_unchecked(&[3; 32]).unwrap();
+pub(crate) fn write_index(dir: &Path, index: serde_json::Value) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
-    fs::write(dir.join("public.key"), STANDARD.encode(key.public_key())).unwrap();
-    let data = serde_json::to_vec(&index).unwrap();
-    let envelope =
-        json!({"signature":STANDARD.encode(key.sign(&data)), "payload":STANDARD.encode(data)});
     let path = dir.join("index.json");
-    fs::write(&path, envelope.to_string()).unwrap();
+    fs::write(&path, index.to_string()).unwrap();
     path
+}
+
+fn release_name(version: &str, hub: bool) -> String {
+    let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+    if hub {
+        format!("unbound-hub-{version}-{}.{ext}", platform())
+    } else {
+        format!("unbound-{}.{ext}", platform())
+    }
+}
+
+fn release_url(version: &str, hub: bool) -> String {
+    let prefix = if hub { "hub-v" } else { "v" };
+    format!(
+        "https://github.com/ShayperCool/unbound/releases/download/{prefix}{version}/{}",
+        release_name(version, hub)
+    )
 }
 
 #[test]
 fn bad_or_unavailable_refresh_preserves_the_last_verified_version_list() {
     let (temp, store) = fixture();
     let archive = artifact(temp.path(), "test.tar.gz", b"dummy");
-    let release = |version: &str| json!({"version":version,"platform":platform(),"protocol":PROTOCOL,"artifact":archive});
-    let mut incompatible = release("10.0.0");
+    let release = |version: &str, hub: bool| {
+        let mut artifact = archive.clone();
+        artifact.url = release_url(version, hub);
+        json!({"version":version,"platform":platform(),"protocol":PROTOCOL,"artifact":artifact})
+    };
+    let mut incompatible = release("10.0.0", false);
     incompatible["protocol"] = json!(42);
-    let mut foreign = release("4.0.0");
+    let mut foreign = release("4.0.0", false);
     foreign["platform"] = json!("other");
     let dir = temp.path().join("unbound");
-    let file = signed_index(
-        &dir,
-        json!({"schema":1, "engines":[release("1.9.0"),release("1.10.0"), release("3.0.0-alpha"),foreign,incompatible],"hub":[release("999.0.0")]}),
-    );
+    let mut index = json!({"schema":1, "engines":[release("1.9.0",false),release("1.10.0",false), release("3.0.0-alpha",false),foreign,incompatible],"hub":[release("999.0.0",true)]});
+    let file = write_index(&dir, index.clone());
     let load = |refresh| store.index(Product::Releases, refresh, Index::compatible);
     let current = load(true).unwrap();
     assert_eq!(current.engines.len(), 2);
     assert_eq!(current.engines[0].version, "1.10.0");
     assert_eq!(current.hub.unwrap().version, "999.0.0");
-    let mut tampered: serde_json::Value =
-        serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    tampered["payload"] = json!(STANDARD.encode(br#"{"schema":1,"engines":[],"hub":[]}"#));
-    fs::write(&file, tampered.to_string()).unwrap();
-    assert!(
-        load(true)
-            .unwrap_err()
-            .to_string()
-            .contains("Invalid signature")
-    );
-    signed_index(&dir, json!({"schema":2,"engines":[],"hub":[]}));
+    let engine = release_url("1.9.0", false);
+    for url in [
+        engine.replace("https:", "http:"),
+        engine.replace("ShayperCool", "another"),
+        engine.replace("v1.9.0", "v1.2.3"),
+        format!("{engine}?other"),
+        release_url("1.9.0", true),
+    ] {
+        index["engines"][0]["artifact"]["url"] = json!(url);
+        write_index(&dir, index.clone());
+        assert!(load(true).is_err());
+    }
+    write_index(&dir, json!({"schema":2,"engines":[],"hub":[]}));
     assert!(load(true).is_err());
     fs::remove_file(&file).unwrap();
     assert!(load(true).is_err());
     assert_eq!(load(false).unwrap().engines.len(), 2);
-    fs::write(
-        store.cache.join("unbound-index-v1.json"),
-        tampered.to_string(),
-    )
-    .unwrap();
+    fs::write(store.cache.join("unbound-index-v1.json"), index.to_string()).unwrap();
     assert!(load(false).is_err());
+}
+
+#[test]
+fn only_matching_official_package_assets_and_github_release_redirects_are_accepted() {
+    let (temp, _) = fixture();
+    let mut data = artifact(temp.path(), "pkg.tar.gz", b"pkg");
+    let url = "https://github.com/ShayperCool/unbound-packages/releases/download/com.unbound.example@1.2.3/com.unbound.example-1.2.3.tar.gz";
+    for item in [
+        url.to_owned(),
+        url.replace('@', "%40"),
+        url.replace(".tar.gz", ".tgz"),
+    ] {
+        data.url = item;
+        data.validate_package("com.unbound.example", "1.2.3")
+            .unwrap();
+    }
+    for item in [
+        url.replace("unbound-packages/", "unbound/"),
+        url.replace("@1.2.3", "@1.2.4"),
+        url.replace("example-", "other-"),
+        url.replace("https", "http"),
+        url.replace("github.com", "github.com@example.org"),
+    ] {
+        data.url = item;
+        assert!(
+            data.validate_package("com.unbound.example", "1.2.3")
+                .is_err()
+        );
+    }
+    let cdn =
+        "https://release-assets.githubusercontent.com/github-production-release-asset/123/456?sp=r";
+    assert!(archive::asset_cdn(cdn));
+    for bad in [
+        cdn.replace("https", "http"),
+        cdn.replace(".com/", ".com.evil/"),
+        cdn.replace(".com/", ".com@evil/"),
+        cdn.replace("/github-", "/not-"),
+    ] {
+        assert!(!archive::asset_cdn(&bad));
+    }
 }
 
 #[test]
@@ -219,18 +270,22 @@ fn versions_are_independent_and_repair_preserves_running_or_previous_installatio
         let command = format!(
             "#!/bin/sh\ncase \"$1\" in\n--version) echo unbound {actual};;\n--hub-protocol) echo 1;;\n*) exit 1;; esac\n"
         );
+        let dir = temp.path().join(format!("v{version}"));
+        fs::create_dir_all(&dir).unwrap();
+        let mut artifact = tar_file(
+            &dir,
+            &release_name(version, false),
+            &[
+                ("unbound/bin/unbound", command.as_bytes()),
+                ("unbound/managed/Unbound.Host.dll", b"runtime"),
+            ],
+        );
+        artifact.url = release_url(version, false);
         Release {
             platform: platform(),
             protocol: PROTOCOL,
             version: version.into(),
-            artifact: tar_file(
-                temp.path(),
-                &format!("engine-{version}-{actual}.tar.gz"),
-                &[
-                    ("unbound/bin/unbound", command.as_bytes()),
-                    ("unbound/managed/Unbound.Host.dll", b"runtime"),
-                ],
-            ),
+            artifact,
         }
     };
     let install = |r: &Release| store.install(r, &|_, _, _| {}, &AtomicBool::new(false));
@@ -292,15 +347,17 @@ fn hub_release(dir: &Path, version: &str, launch: &str) -> Release {
     let data = format!(
         "#!/bin/sh\nif [ \"$1\" = --version ]; then echo unbound-hub {version}; exit 0; fi\n{launch}\n"
     );
+    let mut artifact = tar_file(
+        dir,
+        &release_name(version, true),
+        &[("unbound-hub/bin/unbound-hub", data.as_bytes())],
+    );
+    artifact.url = release_url(version, true);
     Release {
         version: version.into(),
         protocol: PROTOCOL,
         platform: platform(),
-        artifact: tar_file(
-            dir,
-            &format!("hub-{version}.tar.gz"),
-            &[("unbound-hub/bin/unbound-hub", data.as_bytes())],
-        ),
+        artifact,
     }
 }
 
@@ -409,4 +466,72 @@ fn a_short_lived_write_handle_does_not_invalidate_a_newly_extracted_engine() {
         "unbound 1.0.0"
     );
     waiter.join().unwrap();
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn release_tool_receipt_installs_both_products_without_any_external_service() {
+    let (temp, store) = fixture();
+    let dir = temp.path().join("unbound");
+    fs::create_dir_all(&dir).unwrap();
+    let engine_script=b"#!/bin/sh\ncase \"$1\" in --version) echo unbound 6.0.7;; --hub-protocol) echo 1;; esac\n";
+    tar_file(
+        temp.path(),
+        &release_name("6.0.7", false),
+        &[
+            ("unbound/bin/unbound", engine_script),
+            ("unbound/managed/Unbound.Host.dll", b"host"),
+        ],
+    );
+    hub_release(temp.path(), "100.0.0", r#": > "$UNBOUND_HUB_READY""#);
+    for platform in [
+        "linux-x86_64.tar.gz",
+        "macos-arm64.tar.gz",
+        "windows-x86_64.zip",
+    ] {
+        for product in ["unbound", "unbound-hub-100.0.0"] {
+            let name = format!("{product}-{platform}");
+            let path = temp.path().join(&name);
+            if !platform.starts_with("linux") {
+                fs::write(&path, b"other platform").unwrap();
+            }
+            let digest = Sha256::digest(fs::read(&path).unwrap());
+            fs::write(
+                temp.path().join(format!("{name}.sha256")),
+                format!("{digest:x}  {name}\n"),
+            )
+            .unwrap();
+        }
+    }
+    let output = std::process::Command::new("python3")
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/release"))
+        .args(["-B", "catalog.py", "receipt", "--tag", "v6.0.7", "--dist"])
+        .arg(temp.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::rename(
+        temp.path().join("release-index.json"),
+        dir.join("index.json"),
+    )
+    .unwrap();
+    let index = store
+        .index(Product::Releases, true, Index::compatible)
+        .unwrap();
+    assert_eq!(index.engines.len(), 1);
+    let cancelled = AtomicBool::new(false);
+    let engine = store
+        .install(&index.engines[0], &|_, _, _| {}, &cancelled)
+        .unwrap();
+    verify(&engine).unwrap();
+    store
+        .stage_hub(&index.hub.unwrap(), &|_, _, _| {}, &cancelled)
+        .unwrap();
+    assert!(store.bootstrap(Duration::from_secs(2)).unwrap());
+    let stale = hub_release(temp.path(), "99.0.0", "exit 1");
+    assert!(store.stage_hub(&stale, &|_, _, _| {}, &cancelled).is_err());
 }

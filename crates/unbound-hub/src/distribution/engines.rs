@@ -216,11 +216,7 @@ impl Store {
         cancelled: &AtomicBool,
     ) -> Result<Engine> {
         let version = &release.version;
-        Version::parse(version)?;
-        ensure!(
-            release.platform == platform() && release.protocol == PROTOCOL,
-            "Incompatible engine release"
-        );
+        release.validate(false)?;
         let parent = self.root.join("engines");
         let staging = self.unpack(&release.artifact, "unbound", &parent, report, cancelled)?;
         report("Checking engine", 0, 0);

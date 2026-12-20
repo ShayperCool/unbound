@@ -102,11 +102,10 @@ impl Store {
         report: &Progress<'_>,
         cancelled: &AtomicBool,
     ) -> Result<()> {
+        release.validate(true)?;
         let version = Version::parse(&release.version)?;
         ensure!(
-            version > Version::parse(env!("CARGO_PKG_VERSION"))?
-                && release.platform == platform()
-                && release.protocol == PROTOCOL,
+            version > Version::parse(env!("CARGO_PKG_VERSION"))?,
             "This Hub update is not compatible"
         );
         let parent = self.root.join("updates");

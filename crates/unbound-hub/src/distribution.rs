@@ -1,4 +1,4 @@
-//! The Hub owns installations. Engine and package catalogs have independent trust roots.
+//! Use fixed GitHub repositories for both static catalogs and their release assets.
 //! No downloaded executable is used until both the catalog and the archive have been verified.
 use std::{
     env,
@@ -10,8 +10,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use ring::signature::{ED25519, UnparsedPublicKey};
 use semver::Version;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -58,7 +56,7 @@ impl Index {
             self.schema == 1,
             "Unsupported release index format. Update Unbound Hub."
         );
-        fn available(items: Vec<Release>) -> Result<Vec<Release>> {
+        fn available(items: Vec<Release>, hub: bool) -> Result<Vec<Release>> {
             let mut versions = std::collections::BTreeMap::new();
             for item in items {
                 if item.platform != platform() || item.protocol != PROTOCOL {
@@ -66,7 +64,7 @@ impl Index {
                 }
                 let version = Version::parse(&item.version)?;
                 if version.pre.is_empty() {
-                    item.artifact.validate()?;
+                    item.validate(hub)?;
                     ensure!(
                         versions.insert(version, item).is_none(),
                         "Duplicate release in catalog"
@@ -76,14 +74,22 @@ impl Index {
             Ok(versions.into_values().rev().collect())
         }
         let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
-        let hub = available(self.hub)?
+        let engines = available(self.engines, false)?;
+        let updates = available(self.hub, true)?;
+        for release in &updates {
+            let (tag, _) = release.artifact.asset(Product::Releases)?;
+            if let Some(version) = tag.strip_prefix('v') {
+                ensure!(
+                    engines.iter().any(|item| item.version == version),
+                    "Missing engine release for the bundled Hub"
+                );
+            }
+        }
+        let hub = updates
             .into_iter()
             .next()
             .filter(|r| Version::parse(&r.version).is_ok_and(|v| v > current));
-        Ok(Catalog {
-            engines: available(self.engines)?,
-            hub,
-        })
+        Ok(Catalog { engines, hub })
     }
 }
 
@@ -112,6 +118,12 @@ pub fn unpack_package(
     report: &Progress<'_>,
     cancelled: &AtomicBool,
 ) -> Result<()> {
+    let (tag, _) = artifact.asset(Product::Packages)?;
+    let (name, version) = tag
+        .split_once('@')
+        .or_else(|| tag.split_once("%40"))
+        .context("Invalid package release tag")?;
+    artifact.validate_package(name, version)?;
     let store = Store::open()?;
     let parent = destination.parent().context("Choose a package directory")?;
     let staging = store.unpack(artifact, "package", parent, report, cancelled)?;
@@ -134,12 +146,6 @@ impl Product {
         match self {
             Self::Releases => "unbound",
             Self::Packages => "unbound-packages",
-        }
-    }
-    fn key(self) -> Option<&'static str> {
-        match self {
-            Self::Releases => option_env!("UNBOUND_CATALOG_PUBLIC_KEY"),
-            Self::Packages => option_env!("UNBOUND_PACKAGES_PUBLIC_KEY"),
         }
     }
 }
@@ -188,7 +194,6 @@ impl Store {
         })
     }
 
-    /// Keep the last usable signed document on disk, not just its decoded payload.
     /// A failed refresh must be visible and must never become an empty catalog.
     fn index<T: DeserializeOwned, U>(
         &self,
@@ -196,21 +201,7 @@ impl Store {
         refresh: bool,
         validate: impl FnOnce(T) -> Result<U>,
     ) -> Result<U> {
-        #[derive(Deserialize)]
-        struct Signed {
-            payload: String,
-            signature: String,
-        }
         let repo = product.repo();
-        let key = if let Some(dir) = &self.fixtures {
-            fs::read_to_string(dir.join(repo).join("public.key"))?
-        } else {
-            product.key().with_context(|| format!("This Hub build has no verification key for {repo}. Install a signed release to check for downloads."))?.to_owned()
-        };
-        let key = STANDARD
-            .decode(key.trim())
-            .context("Invalid catalog verification key")?;
-        ensure!(key.len() == 32, "Invalid catalog verification key");
         let file = self.cache.join(format!("{repo}-index-v1.json"));
         let data = if !refresh {
             fs::read(&file).with_context(|| {
@@ -222,23 +213,21 @@ impl Store {
             online()?;
             let url =
                 format!("https://raw.githubusercontent.com/ShayperCool/{repo}/catalog/index.json");
-            http()
+            let mut source = http()
                 .get(&url)
                 .call()
-                .with_context(|| format!("Could not reach {repo} on GitHub"))?
+                .with_context(|| format!("Could not reach {repo} on GitHub"))?;
+            ensure!(
+                source.status().as_u16() == 200,
+                "Unexpected response for the {repo} catalog"
+            );
+            source
                 .body_mut()
                 .with_config()
                 .limit(16 * 1024 * 1024)
                 .read_to_vec()?
         };
-        let signed: Signed = serde_json::from_slice(&data).context("Invalid signed index")?;
-        let payload = STANDARD.decode(signed.payload)?;
-        UnparsedPublicKey::new(&ED25519, &key)
-            .verify(&payload, &STANDARD.decode(signed.signature)?)
-            .map_err(|_| {
-                anyhow::anyhow!("Invalid signature for {repo}. The saved catalog was not replaced.")
-            })?;
-        let index = validate(serde_json::from_slice(&payload).context("Invalid catalog data")?)?;
+        let index = validate(serde_json::from_slice(&data).context("Invalid catalog data")?)?;
         if refresh {
             atomic_write(&file, &data)?;
         }
@@ -258,6 +247,7 @@ fn http() -> ureq::Agent {
     let timeout = Some(Duration::from_secs(15));
     ureq::Agent::config_builder()
         .https_only(true)
+        .max_redirects(0)
         .timeout_resolve(timeout)
         .timeout_connect(timeout)
         .timeout_recv_response(timeout)
