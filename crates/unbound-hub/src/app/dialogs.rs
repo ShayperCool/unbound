@@ -23,7 +23,11 @@ fn footer(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
     ui.add_space(6.);
     ui.separator();
     ui.add_space(2.);
-    ui.with_layout(Layout::right_to_left(Align::Center), body);
+    ui.allocate_ui_with_layout(
+        vec2(ui.available_width(), 38.),
+        Layout::right_to_left(Align::Center),
+        body,
+    );
 }
 
 fn select(ui: &mut Ui, t: Style, key: &str, value: &str, items: impl FnOnce(&mut Ui)) {
@@ -841,7 +845,7 @@ mod tests {
             Settings::default(),
             ProjectsStore::default(),
         );
-        for size in [vec2(700., 480.), vec2(1160., 760.)] {
+        for size in [vec2(1160., 760.), vec2(700., 480.)] {
             let screen = Rect::from_min_size(egui::Pos2::ZERO, size);
             for mode in [Mode::Unbound, Mode::Hybrid, Mode::Unity] {
                 let root = tempfile::tempdir().unwrap();
