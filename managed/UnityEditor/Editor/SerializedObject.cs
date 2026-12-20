@@ -159,18 +159,15 @@ namespace UnityEditor
             return Apply(recordUndo: false, dirty: false);
         }
 
-        internal bool HasMissingReference(string path) => TryGetMissingReference(path, out _);
-
-        internal bool TryGetMissingReference(string path, out Unbound.Runtime.ObjectRef reference)
+        internal bool HasMissingReference(string path)
         {
-            reference = default;
             if (!Unbound.Runtime.MissingReferences.AnyRecorded || string.IsNullOrEmpty(path) || m_Targets == null)
                 return false;
             for (int i = 0; i < m_Targets.Length; i++)
             {
                 if (m_Targets[i] != null
                     && TryResolveMissingOwner(m_Targets[i], path, out var owner, out var relPath)
-                    && Unbound.Runtime.MissingReferences.TryGet(owner, relPath, out reference))
+                    && Unbound.Runtime.MissingReferences.Has(owner, relPath))
                     return true;
             }
             return false;
@@ -178,7 +175,15 @@ namespace UnityEditor
 
         internal int MissingReferenceInstanceId(SerializedNode node)
         {
-            if (node == null || node.Dirty || !TryGetMissingReference(node.Path, out var reference))
+            if (node == null || node.Dirty || node.Replaced || !Unbound.Runtime.MissingReferences.AnyRecorded
+                || string.IsNullOrEmpty(node.Path) || m_Targets == null || m_Targets.Length == 0)
+                return 0;
+            var primary = m_Targets[0];
+            if (primary == null) return 0;
+            for (var cur = node.Parent; cur != null; cur = cur.Parent)
+                if (cur.Replaced) return 0;
+            if (!TryResolveMissingOwner(primary, node.Path, out var owner, out var relPath)
+                || !Unbound.Runtime.MissingReferences.TryGet(owner, relPath, out var reference))
                 return 0;
             return Unbound.Runtime.ObjectRegistry.MissingId(reference);
         }
@@ -208,20 +213,28 @@ namespace UnityEditor
                 }
                 if (seg.StartsWith("data[".AsSpan()) && seg.Length > 6 && seg[seg.Length - 1] == ']')
                 {
+                    if (dot < 0)
+                    {
+                        if (prevElementShape == Unbound.Runtime.Shape.ManagedReference) return false;
+                        break;
+                    }
                     if (!int.TryParse(seg.Slice(5, seg.Length - 6), System.Globalization.NumberStyles.Integer,
                         System.Globalization.CultureInfo.InvariantCulture, out int idx)
                         || current is not System.Collections.IList list
                         || idx < 0 || idx >= list.Count)
                         break;
+                    if (prevElementShape != Unbound.Runtime.Shape.ManagedReference
+                        && prevElementShape != Unbound.Runtime.Shape.Composite
+                        && prevElementShape != Unbound.Runtime.Shape.GuiStyleState)
+                        break;
                     current = list[idx];
                     if (prevElementShape == Unbound.Runtime.Shape.ManagedReference)
                     {
-                        if (current is null || dot < 0) return false;
+                        if (current is null) return false;
                         owner = current;
                         ownerDot = dot;
                     }
                     prevElementShape = Unbound.Runtime.Shape.Unsupported;
-                    if (dot < 0) break;
                     start = dot + 1;
                     continue;
                 }
@@ -236,10 +249,21 @@ namespace UnityEditor
                     }
                 }
                 if (member == null) break;
+                if (dot < 0)
+                {
+                    if (member.Shape == Unbound.Runtime.Shape.ManagedReference) return false;
+                    break;
+                }
+                if (member.Shape != Unbound.Runtime.Shape.ManagedReference
+                    && member.Shape != Unbound.Runtime.Shape.Composite
+                    && member.Shape != Unbound.Runtime.Shape.GuiStyleState
+                    && member.Shape != Unbound.Runtime.Shape.Array
+                    && member.Shape != Unbound.Runtime.Shape.List)
+                    break;
                 current = member.Field.GetValue(current);
                 if (member.Shape == Unbound.Runtime.Shape.ManagedReference)
                 {
-                    if (current is null || dot < 0) return false;
+                    if (current is null) return false;
                     owner = current;
                     ownerDot = dot;
                     prevElementShape = Unbound.Runtime.Shape.Unsupported;
@@ -250,7 +274,6 @@ namespace UnityEditor
                         ? member.ElementShape
                         : Unbound.Runtime.Shape.Unsupported;
                 }
-                if (dot < 0) break;
                 start = dot + 1;
             }
             if (ownerDot >= 0)
@@ -274,22 +297,29 @@ namespace UnityEditor
             // changes (measured: tests/projects/serializedundo).
             // A project settings object's apply is left out: the Test Framework's revert of the
             // run's undo groups leaves it in the file (tests/projects/scenesave settings-writes).
+            List<string> changedPaths = null;
             if (recordUndo)
             {
                 var changes = Changes(out var befores);
-                if (!IsProjectSettings()) Undo.RecordApply(m_Targets, befores, ChangedPaths(), UndoName(befores));
+                if (!IsProjectSettings())
+                {
+                    changedPaths = ChangedPaths();
+                    Undo.RecordApply(m_Targets, befores, changedPaths, UndoName(befores));
+                }
                 if (Undo.postprocessModifications != null) Undo.QueueModifications(Modifications(changes));
             }
+            if (changedPaths == null && Unbound.Runtime.MissingReferences.AnyRecorded)
+                changedPaths = ChangedPaths();
             using (EditorUtility.SuppressSetterDirtyScope.Begin())
             {
                 for (int i = 0; i < m_Targets.Length; i++)
                 {
                     var target = m_Targets[i];
                     if (target == null) continue;
-                    if (Unbound.Runtime.MissingReferences.AnyRecorded)
+                    if (changedPaths != null && Unbound.Runtime.MissingReferences.AnyRecorded)
                     {
-                        foreach (var path in ChangedPaths())
-                            if (TryResolveMissingOwner(target, path, out var missingOwner, out var relPath))
+                        for (int p = 0; p < changedPaths.Count; p++)
+                            if (TryResolveMissingOwner(target, changedPaths[p], out var missingOwner, out var relPath))
                                 Unbound.Runtime.MissingReferences.Clear(missingOwner, relPath);
                     }
                     var tree = TypeTreeTargets.Of(target);

@@ -986,6 +986,32 @@ namespace UnityEngine.Tests
                     Assert.Equal("{fileID: 88}", UnityYamlText.FlowText(RefData(assigned, 1003).Get("m_Icon")));
                 }
                 finally { Object.DestroyImmediate(liveTex); }
+
+                // 6. Control: replacing an ancestor [SerializeReference] clears child missing-ref ID immediately
+                //    before ApplyModifiedProperties().
+                var soReplace = new UnityEditor.SerializedObject(host);
+                Assert.NotEqual(0, soReplace.FindProperty("m_Shading.m_Nested.m_Icon").objectReferenceInstanceIDValue);
+                soReplace.FindProperty("m_Shading").managedReferenceValue = new ManagedShadingPayload();
+                Assert.Equal(0, soReplace.FindProperty("m_Shading.m_Nested.m_Icon").objectReferenceInstanceIDValue);
+
+                // 7. Control: multi-object SerializedObject reports primary target's missing ID (0 when primary
+                //    is genuinely null, even when a secondary target has a missing ref), while explicitly setting
+                //    objectReferenceValue = null and applying still clears the secondary target's missing ref.
+                var cleanPrimary = ScriptableObject.CreateInstance<ManagedRefMissingHost>();
+                cleanPrimary.m_Shading = new ManagedShadingPayload();
+                try
+                {
+                    var multiSo = new UnityEditor.SerializedObject(new Object[] { cleanPrimary, host });
+                    var multiNested = multiSo.FindProperty("m_Shading.m_Nested.m_Icon");
+                    Assert.NotNull(multiNested);
+                    Assert.Equal(0, multiNested.objectReferenceInstanceIDValue);
+                    Assert.False(UnityEditor.UIElements.ObjectField.IsMissingObjectReference(multiNested));
+                    multiNested.objectReferenceValue = null;
+                    Assert.True(multiSo.ApplyModifiedPropertiesWithoutUndo());
+                    var afterMultiClear = SceneFiles.Body(w => w.ScriptBody(host), ids, null);
+                    Assert.Equal("{fileID: 0}", UnityYamlText.FlowText(RefData(afterMultiClear, 1001).Get("m_Nested").Get("m_Icon")));
+                }
+                finally { Object.DestroyImmediate(cleanPrimary); }
             }
             finally { Object.DestroyImmediate(host); }
         }
