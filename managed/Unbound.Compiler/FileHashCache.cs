@@ -23,6 +23,7 @@ internal sealed class FileHashCache
     internal const string FileName = "file-hashes-v2.bin";
 
     readonly string? _path;
+    readonly long _openedAtTicks = DateTime.UtcNow.Ticks;
     long _recordedAtTicks;
     readonly ConcurrentDictionary<string, (long Ticks, long Length, string Hash)> _hashes =
         new(StringComparer.Ordinal);
@@ -214,7 +215,10 @@ internal sealed class FileHashCache
             var dir = Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(dir))
                 Directory.CreateDirectory(dir);
-            long recordedAtTicks = DateTime.UtcNow.Ticks;
+            // Anchor the racy-mtime cutoff to when this compile started (before any file was read)
+            // rather than when SaveIfDirty runs, so a slow compile (>2s) can never falsely mark a
+            // file that was racy at read time as safe.
+            long recordedAtTicks = _openedAtTicks;
             temp = _path + "." + Environment.ProcessId + "." + Environment.CurrentManagedThreadId + "." + Guid.NewGuid().ToString("N") + ".tmp";
             using (var stream = File.Create(temp))
             using (var writer = new BinaryWriter(stream, Encoding.UTF8))
