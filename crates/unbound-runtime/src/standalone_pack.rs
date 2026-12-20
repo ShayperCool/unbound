@@ -1034,6 +1034,7 @@ impl StandalonePack {
     /// spinning HDDs avoid seek thrashing while CPU cores decode textures in parallel.
     pub fn start_startup_prefetch(self: &Arc<Self>) {
         self.prefetch_cancel.store(false, Ordering::Release);
+        self.prefetch_bytes.store(0, Ordering::Release);
         let pack = Arc::clone(self);
         let _ = thread::Builder::new()
             .name("unbound-pack-prefetch".into())
@@ -1129,21 +1130,30 @@ impl StandalonePack {
                         if prev.saturating_add(tex_bytes) > STARTUP_PREFETCH_MAX_BYTES
                             || pack_clone.prefetch_cancel.load(Ordering::Acquire)
                         {
-                            pack_clone
-                                .prefetch_bytes
-                                .fetch_sub(tex_bytes, Ordering::AcqRel);
+                            let _ = pack_clone.prefetch_bytes.try_update(
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                                |cur| Some(cur.saturating_sub(tex_bytes)),
+                            );
                             continue;
                         }
                         let key = asset.guid.to_ascii_lowercase();
                         if let Ok(mut map) = pack_clone.prefetched_textures.lock() {
                             if pack_clone.prefetch_cancel.load(Ordering::Acquire) {
-                                pack_clone
-                                    .prefetch_bytes
-                                    .fetch_sub(tex_bytes, Ordering::AcqRel);
-                            } else if map.insert(key, (width, height, info, owned_tex)).is_some() {
-                                pack_clone
-                                    .prefetch_bytes
-                                    .fetch_sub(tex_bytes, Ordering::AcqRel);
+                                let _ = pack_clone.prefetch_bytes.try_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |cur| Some(cur.saturating_sub(tex_bytes)),
+                                );
+                            } else if let Some(replaced) =
+                                map.insert(key, (width, height, info, owned_tex))
+                            {
+                                let replaced_bytes = replaced.3.data.len();
+                                let _ = pack_clone.prefetch_bytes.try_update(
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                    |cur| Some(cur.saturating_sub(replaced_bytes)),
+                                );
                             }
                         }
                     }

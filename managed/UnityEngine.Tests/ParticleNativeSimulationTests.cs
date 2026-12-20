@@ -1272,5 +1272,45 @@ namespace UnityEngine.Tests
                     $"System {i} world size mismatch: managed={managed.world[i].size} native={native.world[i].size}");
             }
         }
+
+        [Fact]
+        public void IsViewIndependentMainDistinguishesViewDependentSortModes()
+        {
+            var go = new GameObject("mesh_sort_ctrl");
+            try
+            {
+                go.AddComponent<ParticleSystem>();
+                var psr = go.GetComponent<ParticleSystemRenderer>();
+                psr.renderMode = ParticleSystemRenderMode.Mesh;
+                psr.alignment = ParticleSystemRenderSpace.Local;
+
+                // View-independent sort modes share one GPU mesh across views.
+                psr.sortMode = ParticleSystemSortMode.None;
+                Assert.True(psr.IsViewIndependentMain);
+                psr.sortMode = ParticleSystemSortMode.OldestInFront;
+                Assert.True(psr.IsViewIndependentMain);
+                psr.sortMode = ParticleSystemSortMode.YoungestInFront;
+                Assert.True(psr.IsViewIndependentMain);
+
+                // View-dependent sort modes must NOT share a single GPU mesh across cameras/shadow views.
+                psr.sortMode = ParticleSystemSortMode.Distance;
+                Assert.False(psr.IsViewIndependentMain);
+                psr.sortMode = ParticleSystemSortMode.Depth;
+                Assert.False(psr.IsViewIndependentMain);
+                psr.sortMode = ParticleSystemSortMode.DistanceReverse;
+                Assert.False(psr.IsViewIndependentMain);
+                psr.sortMode = ParticleSystemSortMode.DepthReverse;
+                Assert.False(psr.IsViewIndependentMain);
+
+                // Control: view-aligned meshes are never view-independent even with SortMode.None.
+                psr.sortMode = ParticleSystemSortMode.None;
+                psr.alignment = ParticleSystemRenderSpace.View;
+                Assert.False(psr.IsViewIndependentMain);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
     }
 }

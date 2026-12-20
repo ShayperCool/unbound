@@ -4134,3 +4134,483 @@ Shader "Tests/LitStreamMask" {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn prepacked_compact_unorm8_u16_and_default_nt_fallback_renders_expected_pixels() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let unlit_color_shader = r#"
+Shader "Tests/CompactPrepackedUnlit" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float4 color : COLOR; };
+            struct v2f { float4 pos : SV_POSITION; float4 col : COLOR; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.col = v.color; return o; }
+            float4 frag(v2f i) : SV_Target { return i.col; }
+            ENDHLSL
+        }
+    }
+}"#;
+    let lit_nt_shader = r#"
+Shader "Tests/CompactPrepackedLitNT" {
+    SubShader {
+        Pass {
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; float3 normal : NORMAL; float4 color : COLOR; };
+            struct v2f { float4 pos : SV_POSITION; float3 n : TEXCOORD0; float4 col : COLOR; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.n = v.normal; o.col = v.color; return o; }
+            float4 frag(v2f i) : SV_Target { return float4(abs(i.n.z) * i.col.r, i.col.g, i.col.b, 1.0); }
+            ENDHLSL
+        }
+    }
+}"#;
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_compact_prepacked_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("CompactPrepackedUnlit.shader"), unlit_color_shader).unwrap();
+    std::fs::write(dir.join("CompactPrepackedLitNT.shader"), lit_nt_shader).unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let (rt_unlit, rt_lit, mesh_h, mat_unlit, mat_lit) = (601u64, 602u64, 603u64, 604u64, 605u64);
+    for rt in [rt_unlit, rt_lit] {
+        renderer.apply(Upload::UploadTexture(
+            rt,
+            owned::Texture {
+                width: 8,
+                height: 8,
+                format: 0,
+                mip_count: 1,
+                data: Vec::new(),
+                filter_mode: 1,
+                wrap_u: 1,
+                wrap_v: 1,
+                wrap_w: 1,
+                aniso_level: 1,
+                render_target: true,
+                random_write: false,
+                auto_generate_mips: false,
+                defer_mips: false,
+                retain_resolve: false,
+                bind_ms: false,
+                depth_compare: None,
+                samples: 1,
+                depth_bits: 0,
+                layers: 1,
+                dimension: 2,
+                logical: None,
+                screen_order: false,
+                blue_first: false,
+                packed: 0,
+            },
+        ));
+    }
+
+    // Build a compact prepacked mesh: color_unorm8=true, index_is_u16=true, omitted normals/tangents.
+    let positions = [[-1.0f32, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]];
+    let colors = [[255u8, 0, 128, 255]; 3];
+    let empty_uvs: [&[[f32; 4]]; 8] = [&[]; 8];
+    let indices = [0i32, 1, 2];
+    let prepacked = owned::pack_particle_mesh_soa(
+        &positions,
+        &[],
+        &[],
+        &colors,
+        empty_uvs,
+        &indices,
+        indices.len(),
+    );
+    assert!(prepacked.sections.color_unorm8);
+    assert!(prepacked.index_is_u16);
+    assert!(!prepacked.sections.has_nt());
+    renderer.apply(Upload::UploadMeshPrepacked(mesh_h, prepacked));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_unlit,
+        owned::Material {
+            shader: "Tests/CompactPrepackedUnlit".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_lit,
+        owned::Material {
+            shader: "Tests/CompactPrepackedLitNT".into(),
+            ..Default::default()
+        },
+    ));
+
+    let mut batch = CommandBatch::new();
+    batch.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    for (rt, mat) in [(rt_unlit, mat_unlit), (rt_lit, mat_lit)] {
+        batch.push(Command::SetTarget {
+            color: rt,
+            depth: 0,
+            mip: 0,
+            slice: 0,
+            extra: commands::ArenaRange::EMPTY,
+        });
+        batch.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+        batch.push(Command::Draw(commands::Draw {
+            mesh: mesh_h,
+            submesh: 0,
+            material: mat,
+            pass: 0,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+        }));
+    }
+    batch.push(Command::EndFrame);
+    renderer.execute(batch);
+
+    let px_unlit = renderer.read_pixels(rt_unlit, [4, 4, 1, 1], false).unwrap();
+    assert_eq!(
+        px_unlit,
+        vec![255, 0, 128, 255],
+        "Unorm8x4 + u16 compact prepacked mesh must render exact vertex colors"
+    );
+    // Control: lit shader sampling NORMAL on a !has_nt() mesh binds shared default_nt (normal=(0,0,1)).
+    let px_lit = renderer.read_pixels(rt_lit, [4, 4, 1, 1], false).unwrap();
+    assert_eq!(
+        px_lit,
+        vec![255, 0, 128, 255],
+        "Lit shader on a !has_nt() mesh must bind default_nt with unit +Z normal"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn clean_depth_element_srp_cache_invalidates_on_mark_depth_dirty_without_set_target() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::PRIMARY,
+        ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+    });
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    let shader = r#"
+Shader "Tests/SampleDepthSrpCache" {
+    Properties { _DepthTex ("Depth", 2D) = "white" {} }
+    SubShader {
+        Pass {
+            Tags { "LightMode" = "UniversalForward" }
+            Cull Off ZWrite Off ZTest Always
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            Texture2D _DepthTex;
+            SamplerState sampler_DepthTex;
+            struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+            struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; o.uv = v.uv; return o; }
+            float4 frag(v2f i) : SV_Target {
+                float d = _DepthTex.Sample(sampler_DepthTex, i.uv).r;
+                return float4(d, d, d, 1.0);
+            }
+            ENDHLSL
+        }
+    }
+}"#;
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound_depth_dirty_srp_cache_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("SampleDepthSrpCache.shader"), shader).unwrap();
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(unbound_shaders::Settings {
+        unity_version: 600000,
+        device: unbound_compat::GraphicsDevice::Vulkan,
+        ..Default::default()
+    }));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let (rt_out, rt_depth, mesh_h, mat_h) = (701u64, 702u64, 703u64, 704u64);
+    let v3 = |x, y, z| crate::protocol::Vector3 { x, y, z };
+    let v4 = |x, y| crate::protocol::Vector4 {
+        x,
+        y,
+        z: 0.0,
+        w: 0.0,
+    };
+    renderer.apply(Upload::UploadTexture(
+        rt_out,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            format: 0,
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 0,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_depth,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            format: 5, // Depth-only render texture
+            mip_count: 1,
+            data: Vec::new(),
+            filter_mode: 0,
+            wrap_u: 1,
+            wrap_v: 1,
+            wrap_w: 1,
+            aniso_level: 1,
+            render_target: true,
+            random_write: false,
+            auto_generate_mips: false,
+            defer_mips: false,
+            retain_resolve: false,
+            bind_ms: false,
+            depth_compare: None,
+            samples: 1,
+            depth_bits: 24,
+            layers: 1,
+            dimension: 2,
+            logical: None,
+            screen_order: false,
+            blue_first: false,
+            packed: 0,
+        },
+    ));
+    renderer.apply(Upload::UploadMesh(
+        mesh_h,
+        owned::Mesh {
+            positions: vec![v3(-1.0, -1.0, 0.0), v3(3.0, -1.0, 0.0), v3(-1.0, 3.0, 0.0)],
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            colors: Vec::new(),
+            uv: [
+                vec![v4(0.0, 0.0), v4(2.0, 0.0), v4(0.0, 2.0)],
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ],
+            indices: vec![0, 1, 2],
+            submeshes: vec![crate::protocol::SubMeshPacket {
+                index_start: 0,
+                index_count: 3,
+                topology: 0,
+                base_vertex: 0,
+            }],
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_h,
+        owned::Material {
+            shader: "Tests/SampleDepthSrpCache".into(),
+            properties: vec![(
+                PropName::from("_DepthTex"),
+                owned::PropertyValue::Texture {
+                    handle: rt_depth | handle::DEPTH_ELEMENT,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            )],
+            ..Default::default()
+        },
+    ));
+
+    // Step 1: Clear rt_depth to 0.25, then draw into rt_out twice so draw #1 refreshes depth_copy
+    // and draw #2 populates srp_cache with clean depth_copy.
+    let mut b1 = CommandBatch::new();
+    b1.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b1.push(Command::SrpBatching(true));
+    b1.push(Command::SetTarget {
+        color: rt_depth,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b1.push(Command::Clear {
+        flags: 2,
+        color: [0.0; 4],
+        depth: 0.25,
+        stencil: 0,
+    });
+    b1.push(Command::SetTarget {
+        color: rt_out,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b1.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    let tags = b1.push_names([PropName::from("UniversalForward")]);
+    b1.push(Command::PassTags(tags));
+    for _ in 0..2 {
+        b1.push(Command::Draw(commands::Draw {
+            mesh: mesh_h,
+            submesh: 0,
+            material: mat_h,
+            pass: -3,
+            model: IDENTITY,
+            color: [1.0; 4],
+            tint: commands::DrawTint::None,
+            properties: commands::ArenaRange::EMPTY,
+            main_texture: 0,
+            clip: None,
+            flip_winding: false,
+            raw_winding: false,
+        }));
+    }
+    b1.push(Command::EndFrame);
+    renderer.execute(b1);
+
+    assert!(
+        renderer.resources.materials[&mat_h].srp_cache.len() > 0,
+        "clean Element::Depth draw must populate srp_cache"
+    );
+    assert!(
+        !renderer.resources.textures[&rt_depth].depth_copy_dirty,
+        "depth_copy must be clean after sampling"
+    );
+
+    // Step 2: Dirty rt_depth via mark_depth_dirty WITHOUT changing SetTarget (mirrors CopyTexture/DepthBlit).
+    let gen_before = renderer.targets.target_generation;
+    renderer.mark_depth_dirty(rt_depth);
+    assert_ne!(
+        renderer.targets.target_generation, gen_before,
+        "mark_depth_dirty on a clean texture with depth_copy must bump target_generation so srp_cache/fast_texture_bgs re-check depth_copy_dirty"
+    );
+    assert!(renderer.resources.textures[&rt_depth].depth_copy_dirty);
+
+    // Step 3: Draw again on the same bound target without BeginFrame/SetTarget — only
+    // mark_depth_dirty bumped target_generation, so the draw must miss srp_cache once and
+    // refresh depth_copy.
+    let mut b2 = CommandBatch::new();
+    b2.push(Command::SrpBatching(true));
+    let tags2 = b2.push_names([PropName::from("UniversalForward")]);
+    b2.push(Command::PassTags(tags2));
+    b2.push(Command::Draw(commands::Draw {
+        mesh: mesh_h,
+        submesh: 0,
+        material: mat_h,
+        pass: -3,
+        model: IDENTITY,
+        color: [1.0; 4],
+        tint: commands::DrawTint::None,
+        properties: commands::ArenaRange::EMPTY,
+        main_texture: 0,
+        clip: None,
+        flip_winding: false,
+        raw_winding: false,
+    }));
+    b2.push(Command::EndFrame);
+    renderer.execute(b2);
+    assert!(
+        !renderer.resources.textures[&rt_depth].depth_copy_dirty,
+        "next draw after mark_depth_dirty without SetTarget must miss cache once and refresh depth_copy"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -703,7 +703,16 @@ namespace UnityEngine
             get => m_State.m_PendingEditorValidation;
             set => m_State.m_PendingEditorValidation = value;
         }
-        internal int m_CustomRenderQueue { get => m_State.m_CustomRenderQueue; set => m_State.m_CustomRenderQueue = value; }
+        internal int m_CustomRenderQueue
+        {
+            get => m_State.m_CustomRenderQueue;
+            set
+            {
+                if (m_State.m_CustomRenderQueue == value) return;
+                m_State.m_CustomRenderQueue = value;
+                CanvasSystem.MarkVisualDirty();
+            }
+        }
         int m_SerializedQueue { get => m_State.m_SerializedQueue; set => m_State.m_SerializedQueue = value; }
 
         internal MaterialSerializedProperty ModifiedSerializedProperties =>

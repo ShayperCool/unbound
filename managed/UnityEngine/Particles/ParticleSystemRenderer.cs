@@ -1218,7 +1218,9 @@ namespace UnityEngine
         /// position, or view-distance sorting, so shadow and camera passes share one built GPU mesh.</summary>
         internal bool IsViewIndependentMain =>
             m_RenderMode == ParticleSystemRenderMode.Mesh
-            && m_SortMode != ParticleSystemSortMode.Distance
+            && (m_SortMode == ParticleSystemSortMode.None
+                || m_SortMode == ParticleSystemSortMode.OldestInFront
+                || m_SortMode == ParticleSystemSortMode.YoungestInFront)
             && (m_RenderAlignment == ParticleSystemRenderSpace.Local
                 || m_RenderAlignment == ParticleSystemRenderSpace.World
                 || m_RenderAlignment == ParticleSystemRenderSpace.Velocity);

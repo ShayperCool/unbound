@@ -383,11 +383,23 @@ namespace UnityEngine.Tests
                 Assert.Single(draws);
                 Assert.False(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 2501, 5000, ~0));
 
-                // Restore transparent queue and move parent Transform behind the camera (-Z).
-                mat.renderQueue = 3000;
-                draws.Clear();
-                CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
-                Assert.Single(draws);
+                // Control 1b: CopyPropertiesFromMaterial changing m_CustomRenderQueue also invalidates the cache.
+                var transparentDonor = new Material(shader) { renderQueue = 3000 };
+                try
+                {
+                    mat.CopyPropertiesFromMaterial(transparentDonor);
+                    Assert.True(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 2501, 5000, ~0));
+                    draws.Clear();
+                    CanvasSystem.Instance.CollectCameraDraws(ctx, draws, 2501, 5000, ~0);
+                    Assert.Single(draws);
+                    Assert.False(CanvasSystem.Instance.HasActiveCameraDraws(ctx, 0, 2500, ~0));
+                }
+                finally
+                {
+                    Object.DestroyImmediate(transparentDonor);
+                }
+
+                // Move parent Transform behind the camera (-Z).
 
                 parentGo.transform.position = new Vector3(0f, 0f, -20f);
                 // After moving behind the camera, the first pass refreshes bounds and then frustum-culls it.

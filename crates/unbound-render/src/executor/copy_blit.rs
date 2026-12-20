@@ -843,8 +843,13 @@ impl UnityRenderer {
     /// Marks texture `handle`'s float depth copy stale after its hardware depth buffer is written
     /// or cleared so the next float reader updates `depth_copy` lazily right before sampling.
     pub(super) fn mark_depth_dirty(&mut self, handle: u64) {
-        if let Some(t) = self.resources.textures.get_mut(&handle) {
+        if let Some(t) = self.resources.textures.get_mut(&handle)
+            && !t.depth_copy_dirty
+        {
             t.depth_copy_dirty = true;
+            if t.depth_copy.is_some() {
+                self.targets.target_generation = self.targets.target_generation.wrapping_add(1);
+            }
         }
     }
 

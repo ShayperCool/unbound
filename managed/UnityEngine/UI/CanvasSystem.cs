@@ -548,7 +548,7 @@ namespace Unbound.Runtime
             if (!HasValidDrawSummary(canvas, hierarchyRev, structureVer, visualVer)) return false;
             if (canvas.m_CachedMaxQueue < rangeLow || canvas.m_CachedMinQueue > rangeHigh) return true;
             if (hasFrustum
-                && canvas.m_RenderMode == RenderMode.WorldSpace
+                && canvas.rootCanvas.m_RenderMode == RenderMode.WorldSpace
                 && HasValidCullBounds(canvas, hierarchyRev, structureVer, visualVer, rectVer)
                 && !FrameBuilder.InFrustum(viewProj, canvas.m_CachedCullBounds, allowEmpty: true))
                 return true;
