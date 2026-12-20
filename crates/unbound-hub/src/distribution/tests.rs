@@ -335,7 +335,10 @@ fn importing_legacy_engines_neither_bypasses_consent_nor_takes_ownership() {
     assert!(!imported.managed);
     assert_eq!(imported.protocol, 0);
     assert!(verify(&imported).is_err());
-    assert_eq!(store.engines(Vec::new()).unwrap(), [imported.clone()]);
+    assert_eq!(
+        store.engines(Vec::new()).unwrap(),
+        std::slice::from_ref(&imported)
+    );
     store.remove(&imported).unwrap();
     assert!(path.is_file());
     assert!(store.engines(vec![path.clone()]).unwrap().is_empty());
