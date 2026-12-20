@@ -1933,7 +1933,7 @@ namespace Unbound.Runtime
             void SyncScreenLayout();
             /// <summary>Renders runtime panels targeting offscreen RenderTextures (used during
             /// lazy on-demand capture after zero-render simulation ticks).</summary>
-            void RenderOffscreenPanels();
+            void RenderOffscreenPanels() { }
         }
 
         internal static IOverlayPanels OverlayPanels;

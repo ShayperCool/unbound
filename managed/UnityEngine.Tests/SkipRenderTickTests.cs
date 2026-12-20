@@ -1,0 +1,152 @@
+using System;
+using System.Collections;
+using System.Reflection;
+using Unbound.Runtime;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public class SkipRenderTickTests
+    {
+        const BindingFlags StaticPrivate = BindingFlags.Static | BindingFlags.NonPublic;
+
+        sealed class SimProbeBehaviour : MonoBehaviour
+        {
+            public int FixedCount;
+            public int UpdateCount;
+            public int LateCount;
+            public int EndOfFrameCount;
+            public Vector3 LastScreenPoint;
+
+            void Start() => StartCoroutine(TrackEndOfFrame());
+
+            IEnumerator TrackEndOfFrame()
+            {
+                while (true)
+                {
+                    yield return new WaitForEndOfFrame();
+                    EndOfFrameCount++;
+                }
+            }
+
+            void FixedUpdate() => FixedCount++;
+
+            void Update() => UpdateCount++;
+
+            void LateUpdate()
+            {
+                var cam = Camera.main;
+                if (cam != null)
+                    LastScreenPoint = cam.WorldToScreenPoint(transform.position);
+                LateCount++;
+            }
+        }
+
+        [Fact]
+        public unsafe void SkipRenderTickPreservesLifecycleEndOfFrameCameraAndCanvasWithoutGpuDraw()
+        {
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);
+            var prevBooted = bootedField.GetValue(null);
+            var prevLoop = PlayerLoopDriver.CurrentLoop;
+            bool prevPlaying = EditorSession.IsPlaying;
+            GameObject camGo = null;
+            GameObject probeGo = null;
+            GameObject canvasGo = null;
+            try
+            {
+                FrameBuilder.EnsureRegistered();
+                CanvasSystem.EnsureRegistered();
+                PlayerLoopDriver.CurrentLoop = PlayerLoopDriver.DefaultLoop();
+
+                bootedField.SetValue(null, true);
+                EditorSession.IsPlaying = true;
+
+                camGo = new GameObject("Main Camera") { tag = "MainCamera" };
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+
+                probeGo = new GameObject("Probe");
+                probeGo.transform.position = new Vector3(1.5f, 0.5f, 0f);
+                var probe = probeGo.AddComponent<SimProbeBehaviour>();
+
+                canvasGo = new GameObject("Canvas");
+                var canvas = canvasGo.AddComponent<Canvas>();
+                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+                var panelGo = new GameObject("Panel");
+                panelGo.transform.SetParent(canvasGo.transform, false);
+                var rt = panelGo.AddComponent<RectTransform>();
+                rt.anchorMin = new Vector2(0f, 0f);
+                rt.anchorMax = new Vector2(1f, 1f);
+                rt.offsetMin = Vector2.zero;
+                rt.offsetMax = Vector2.zero;
+
+                long flushesBefore = GfxStream.FlushCount;
+                int renderedBefore = Time.renderedFrameCount;
+
+                var keys = new byte[64];
+                fixed (byte* pKeys = keys)
+                {
+                    for (int i = 0; i < 10; i++)
+                    {
+                        var input = new FrameInput
+                        {
+                            RealDeltaTime = 1.0 / 60.0,
+                            ScreenWidth = 640,
+                            ScreenHeight = 360,
+                            Focused = 1,
+                            Keys = pKeys,
+                            FixedStep = 1.0 / 60.0,
+                            EditorFlags = FrameInput.EditorFlagSkipRender,
+                        };
+                        PlayerLoopDriver.Tick(&input);
+                    }
+                }
+
+                Assert.Equal(10, probe.UpdateCount);
+                Assert.Equal(10, probe.LateCount);
+                Assert.True(probe.FixedCount > 0, $"Expected FixedUpdate ticks > 0, got {probe.FixedCount}");
+                Assert.True(probe.EndOfFrameCount >= 9, $"Expected WaitForEndOfFrame resumptions >= 9, got {probe.EndOfFrameCount}");
+                Assert.True(Time.renderedFrameCount >= renderedBefore + 10);
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                Assert.True(PlayerLoopDriver.LastFrameSkippedRender);
+                Assert.False(PlayerLoopDriver.SkipRenderThisFrame);
+                // Camera.WorldToScreenPoint must project non-origin target accurately on CPU.
+                Assert.True(probe.LastScreenPoint.x > 320f && probe.LastScreenPoint.y > 180f && probe.LastScreenPoint.z > 0f,
+                    $"Unexpected WorldToScreenPoint: {probe.LastScreenPoint}");
+                // Canvas RectTransform layout must update to the 640x360 viewport on CPU.
+                Assert.Equal(640f, rt.rect.width, 1);
+                Assert.Equal(360f, rt.rect.height, 1);
+
+                // Control: a single normal frame (EditorFlagSkipRender = 0) flushes the GPU stream
+                // and clears LastFrameSkippedRender.
+                fixed (byte* pKeys = keys)
+                {
+                    var normalInput = new FrameInput
+                    {
+                        RealDeltaTime = 1.0 / 60.0,
+                        ScreenWidth = 640,
+                        ScreenHeight = 360,
+                        Focused = 1,
+                        Keys = pKeys,
+                        FixedStep = 1.0 / 60.0,
+                        EditorFlags = 0,
+                    };
+                    PlayerLoopDriver.Tick(&normalInput);
+                }
+                Assert.True(GfxStream.FlushCount > flushesBefore, "Control frame without EditorFlagSkipRender must flush GfxStream");
+                Assert.False(PlayerLoopDriver.LastFrameSkippedRender);
+            }
+            finally
+            {
+                if (canvasGo != null) Object.DestroyImmediate(canvasGo);
+                if (probeGo != null) Object.DestroyImmediate(probeGo);
+                if (camGo != null) Object.DestroyImmediate(camGo);
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                PlayerLoopDriver.CurrentLoop = prevLoop;
+            }
+        }
+    }
+}

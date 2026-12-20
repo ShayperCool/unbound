@@ -1714,4 +1714,34 @@ mod tests {
         RESTART.store(prev_restart, Ordering::SeqCst);
         STARTUP_COMPILE_RESTART.store(prev_startup, Ordering::SeqCst);
     }
+
+    #[test]
+    fn render_mode_parses_aliases_and_skip_flags() {
+        use super::RenderMode;
+
+        assert_eq!(RenderMode::default(), RenderMode::Always);
+        assert!(!RenderMode::Always.skips_frame_render());
+        assert!(RenderMode::OnDemand.skips_frame_render());
+        assert!(RenderMode::None.skips_frame_render());
+
+        assert_eq!(RenderMode::parse("always").unwrap(), RenderMode::Always);
+        assert_eq!(
+            RenderMode::parse("on-demand").unwrap(),
+            RenderMode::OnDemand
+        );
+        assert_eq!(
+            RenderMode::parse(" ON_DEMAND ").unwrap(),
+            RenderMode::OnDemand
+        );
+        assert_eq!(RenderMode::parse("ondemand").unwrap(), RenderMode::OnDemand);
+        assert_eq!(RenderMode::parse("none").unwrap(), RenderMode::None);
+        assert_eq!(RenderMode::parse("no-render").unwrap(), RenderMode::None);
+        assert!(RenderMode::parse("invalid").is_err());
+
+        assert_eq!(RenderMode::Always.as_str(), "always");
+        assert_eq!(RenderMode::OnDemand.as_str(), "on_demand");
+        assert_eq!(RenderMode::None.as_str(), "none");
+        assert_eq!(FrameInput::EDITOR_FLAG_SKIP_RENDER, 1 << 3);
+        assert_eq!(FrameInput::EDITOR_FLAG_FORCE_STEP, 1 << 4);
+    }
 }

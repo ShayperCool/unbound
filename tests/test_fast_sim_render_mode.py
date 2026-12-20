@@ -1,0 +1,922 @@
+#!/usr/bin/env python3
+"""
+End-to-end test suite for Fast-Sim / No-Render & On-Demand Lazy Render mode
+(`--render-mode always|on-demand|none`, `--software-gpu`, and MCP `playmode`/`play_step`/`screenshot`).
+
+Verifies:
+  1. Fast-sim throughput: 600 frames (10.0s @ 60 FPS) in `none` and `on_demand` run in a
+     fraction of a second with 0 GPU frames rendered during stepping; `screenshot` in `none`
+     fails cleanly with `render_disabled` unless `force_render=true`.
+  2. Semantic equivalence: PhysX rigidbody motion, FixedUpdate/Update/LateUpdate/WaitForEndOfFrame
+     counts, Camera.WorldToScreenPoint, Canvas/RectTransform layout, and script-created
+     Shader/Material/RenderTexture/Texture2D/CommandBuffer match 1:1 between `always`,
+     `on_demand`, and `none`.
+  3. Lazy on-demand screenshot parity: step 60 frames with `render_mode=on_demand` (0 renders
+     during frames 1-60), capture `screenshot` on frame 60, and verify pixel-for-pixel parity
+     against `render_mode=always` (`MAE`, `median_block32`, `max_block32`), plus mid-session
+     `on_demand -> always -> on_demand` transitions and `unbound run` CLI parity.
+  4. Software fallback & GPU-less resilience: `--render-mode=none` succeeds with zero GPU
+     device (`DISPLAY=""` and `VK_ICD_FILENAMES="/nonexistent"`), and
+     `--render-mode=on-demand --software-gpu` renders a valid non-black PNG via CPU fallback
+     when a software Vulkan/wgpu adapter (e.g. Mesa Lavapipe) is present.
+
+Usage:
+    python3 tests/test_fast_sim_render_mode.py [--unbound /path/to/unbound]
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import re
+import shutil
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zlib
+from pathlib import Path
+
+
+def resolve_unbound_bin(explicit: str | None) -> Path:
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not p.is_file():
+            raise SystemExit(f"--unbound binary not found: {p}")
+        return p
+    repo = Path(__file__).resolve().parents[1]
+    sys.path.insert(0, str(repo / "tools"))
+    import build as unbound_build  # type: ignore
+
+    target = unbound_build.default_target(repo, unbound_build.build_root())
+    for cand in (
+        target / "release" / "unbound",
+        repo / "target" / "release" / "unbound",
+    ):
+        if cand.is_file():
+            return cand
+    raise SystemExit("Could not locate release `unbound` binary; pass --unbound PATH")
+
+
+class McpStdioClient:
+    def __init__(self, proc: subprocess.Popen[bytes]):
+        self.proc = proc
+        self._next_id = 1
+        self.stderr_lines: list[str] = []
+        self._stderr_thread = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_thread.start()
+
+    def _drain_stderr(self) -> None:
+        assert self.proc.stderr is not None
+        for raw in self.proc.stderr:
+            self.stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+
+    def send_raw(self, obj: dict) -> None:
+        assert self.proc.stdin is not None
+        self.proc.stdin.write((json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def request(self, method: str, params: dict | None = None, timeout: float = 120.0) -> dict:
+        req_id = self._next_id
+        self._next_id += 1
+        payload: dict = {"jsonrpc": "2.0", "id": req_id, "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_raw(payload)
+        assert self.proc.stdout is not None
+        box: list[bytes] = []
+        err: list[BaseException] = []
+
+        def read_line() -> None:
+            try:
+                box.append(self.proc.stdout.readline())  # type: ignore[union-attr]
+            except BaseException as exc:
+                err.append(exc)
+
+        t = threading.Thread(target=read_line, daemon=True)
+        t.start()
+        t.join(timeout)
+        if t.is_alive():
+            raise TimeoutError(
+                f"Timeout waiting for MCP response id={req_id}\n" + "\n".join(self.stderr_lines[-40:])
+            )
+        if err:
+            raise err[0]
+        if not box or not box[0]:
+            raise RuntimeError(
+                f"EOF waiting for id={req_id} (rc={self.proc.poll()})\n"
+                + "\n".join(self.stderr_lines[-40:])
+            )
+        msg = json.loads(box[0].decode("utf-8"))
+        if msg.get("id") != req_id:
+            raise AssertionError(f"Mismatched id: expected {req_id}, got {msg!r}")
+        if msg.get("error") is not None:
+            raise RuntimeError(f"JSON-RPC error: {msg['error']}")
+        return msg["result"]
+
+    def notify(self, method: str, params: dict | None = None) -> None:
+        payload: dict = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            payload["params"] = params
+        self.send_raw(payload)
+
+    def initialize(self) -> None:
+        res = self.request(
+            "initialize",
+            {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "fast-sim-test", "version": "1.0"},
+            },
+        )
+        assert res["serverInfo"]["name"] == "unbound-edit"
+        self.notify("notifications/initialized")
+
+    def call_tool(self, name: str, arguments: dict | None = None, *, expect_error: bool = False) -> dict:
+        res = self.request("tools/call", {"name": name, "arguments": arguments or {}})
+        is_err = bool(res.get("isError", False))
+        content = res.get("content", [])
+        parsed: dict = {}
+        for item in content:
+            if item.get("type") == "text":
+                try:
+                    data = json.loads(item["text"])
+                    if isinstance(data, dict):
+                        parsed.update(data)
+                    else:
+                        parsed["value"] = data
+                except json.JSONDecodeError:
+                    parsed["text"] = item["text"]
+            elif item.get("type") == "image":
+                parsed["imageBase64"] = item["data"]
+                parsed["mimeType"] = item.get("mimeType")
+        if expect_error:
+            assert is_err, f"Expected error for {name}, got success: {parsed}"
+            return parsed
+        assert not is_err, f"Tool {name} failed: {parsed}\nStderr:\n" + "\n".join(self.stderr_lines[-25:])
+        return parsed
+
+    def close(self) -> None:
+        try:
+            self.call_tool("session_close", {"discard": True})
+        except Exception:
+            pass
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            self.proc.kill()
+            self.proc.wait(timeout=5)
+
+
+def decode_png_rgba(data: bytes) -> tuple[int, int, bytes]:
+    """Minimal pure-stdlib PNG decoder for 8-bit RGB/RGBA non-interlaced PNGs."""
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", "Not a valid PNG signature"
+    pos = 8
+    width = height = bit_depth = color_type = 0
+    idat = bytearray()
+    while pos < len(data):
+        length = struct.unpack(">I", data[pos : pos + 4])[0]
+        ctype = data[pos + 4 : pos + 8]
+        chunk = data[pos + 8 : pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, comp, filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            assert bit_depth == 8 and comp == 0 and filt == 0 and interlace == 0
+            assert color_type in (2, 6), f"Unsupported PNG color_type {color_type}"
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    bpp = 4 if color_type == 6 else 3
+    stride = width * bpp
+    raw = zlib.decompress(bytes(idat))
+    out = bytearray(width * height * 4)
+    prev = bytearray(stride)
+    idx = 0
+    for y in range(height):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx : idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                left = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        prev = row
+        dst_off = y * width * 4
+        if bpp == 4:
+            out[dst_off : dst_off + width * 4] = row
+        else:
+            for x in range(width):
+                out[dst_off + x * 4 : dst_off + x * 4 + 3] = row[x * 3 : x * 3 + 3]
+                out[dst_off + x * 4 + 3] = 255
+    return width, height, bytes(out)
+
+
+def compare_png_metrics(png_a: bytes, png_b: bytes) -> dict[str, float]:
+    wa, ha, rgba_a = decode_png_rgba(png_a)
+    wb, hb, rgba_b = decode_png_rgba(png_b)
+    assert (wa, ha) == (wb, hb), f"Dimension mismatch: {(wa, ha)} vs {(wb, hb)}"
+    total_abs = 0
+    for i in range(0, len(rgba_a), 4):
+        total_abs += abs(rgba_a[i] - rgba_b[i])
+        total_abs += abs(rgba_a[i + 1] - rgba_b[i + 1])
+        total_abs += abs(rgba_a[i + 2] - rgba_b[i + 2])
+    mae = total_abs / (wa * ha * 3)
+
+    block_maes: list[float] = []
+    for by in range(0, ha, 32):
+        for bx in range(0, wa, 32):
+            bh = min(32, ha - by)
+            bw = min(32, wa - bx)
+            b_sum = 0
+            for y in range(by, by + bh):
+                row_off = y * wa * 4
+                for x in range(bx, bx + bw):
+                    p = row_off + x * 4
+                    b_sum += (
+                        abs(rgba_a[p] - rgba_b[p])
+                        + abs(rgba_a[p + 1] - rgba_b[p + 1])
+                        + abs(rgba_a[p + 2] - rgba_b[p + 2])
+                    )
+            block_maes.append(b_sum / (bw * bh * 3))
+    return {
+        "mae": mae,
+        "median_block32": statistics.median(block_maes),
+        "max_block32": max(block_maes),
+    }
+
+
+def assert_non_black_png(png: bytes) -> None:
+    w, h, rgba = decode_png_rgba(png)
+    assert w >= 64 and h >= 64
+    rgb_sum = 0
+    distinct = set()
+    for i in range(0, len(rgba), 4):
+        rgb = (rgba[i], rgba[i + 1], rgba[i + 2])
+        rgb_sum += rgb[0] + rgb[1] + rgb[2]
+        if len(distinct) < 8:
+            distinct.add(rgb)
+    mean_rgb = rgb_sum / (w * h * 3)
+    assert mean_rgb > 5.0, f"PNG appears nearly black (mean RGB={mean_rgb:.2f})"
+    assert len(distinct) >= 3, f"PNG lacks expected scene variation (distinct={distinct})"
+
+
+def create_fixture_project(root: Path) -> None:
+    """Creates a minimal Unity 6000.0.71f1 project exercising physics, coroutines, Camera, Canvas, and rendering."""
+    (root / "Assets" / "Scenes").mkdir(parents=True)
+    (root / "Assets" / "Scripts").mkdir(parents=True)
+    (root / "Packages").mkdir(parents=True)
+    (root / "ProjectSettings").mkdir(parents=True)
+
+    (root / "ProjectSettings" / "ProjectVersion.txt").write_text(
+        "m_EditorVersion: 6000.0.71f1\n", encoding="utf-8"
+    )
+    (root / "Packages" / "manifest.json").write_text(
+        json.dumps({"dependencies": {"com.unity.modules.physics": "1.0.0", "com.unity.modules.ui": "1.0.0"}}, indent=2),
+        encoding="utf-8",
+    )
+    (root / "ProjectSettings" / "EditorBuildSettings.asset").write_text(
+        """%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1045 &1
+EditorBuildSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Scenes:
+  - enabled: 1
+    path: Assets/Scenes/Main.unity
+    guid: 11111111111111111111111111111111
+""",
+        encoding="utf-8",
+    )
+    (root / "ProjectSettings" / "TimeManager.asset").write_text(
+        """%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!5 &1
+TimeManager:
+  m_ObjectHideFlags: 0
+  Fixed Timestep: 0.02
+  Maximum Allowed Timestep: 0.33333334
+  m_TimeScale: 1
+  Maximum Particle Timestep: 0.03
+""",
+        encoding="utf-8",
+    )
+
+    script_guid = "22222222222222222222222222222222"
+    (root / "Assets" / "Scripts" / "SimProbe.cs").write_text(
+        """using System.Collections;
+using System.Globalization;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+public class SimProbe : MonoBehaviour
+{
+    public int fixedUpdateCount;
+    public int updateCount;
+    public int lateUpdateCount;
+    public int endOfFrameCount;
+    public float sphereY;
+    public float screenX;
+    public float screenY;
+    public float canvasWidth;
+    public float canvasHeight;
+    public bool gpuObjectsSafe;
+
+    private GameObject _sphere;
+    private GameObject _cube;
+    private RectTransform _panelRect;
+    private RenderTexture _rt;
+    private Texture2D _tex;
+    private Material _mat;
+    private CommandBuffer _cb;
+
+    void Awake()
+    {
+        // Build a deterministic colorful scene with PhysX physics, a rotating cube, and a Canvas.
+        var lightGo = new GameObject("Sun");
+        var light = lightGo.AddComponent<Light>();
+        light.type = LightType.Directional;
+        light.color = new Color(1.0f, 0.96f, 0.88f, 1f);
+        light.intensity = 1.2f;
+        lightGo.transform.rotation = Quaternion.Euler(45f, -30f, 0f);
+
+        var ground = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        ground.name = "Ground";
+        ground.transform.position = new Vector3(0f, -1.5f, 0f);
+        ground.transform.localScale = new Vector3(10f, 1f, 10f);
+        var groundMat = new Material(Shader.Find("Standard"));
+        groundMat.color = new Color(0.25f, 0.55f, 0.30f, 1f);
+        ground.GetComponent<Renderer>().sharedMaterial = groundMat;
+
+        _sphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        _sphere.name = "FallingSphere";
+        _sphere.transform.position = new Vector3(-1.2f, 2.5f, 0f);
+        var rb = _sphere.AddComponent<Rigidbody>();
+        rb.mass = 1.0f;
+        var sphereMat = new Material(Shader.Find("Standard"));
+        sphereMat.color = new Color(0.90f, 0.25f, 0.20f, 1f);
+        _sphere.GetComponent<Renderer>().sharedMaterial = sphereMat;
+
+        _cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        _cube.name = "SpinningCube";
+        _cube.transform.position = new Vector3(1.5f, 0.5f, 0f);
+        var cubeMat = new Material(Shader.Find("Standard"));
+        cubeMat.color = new Color(0.20f, 0.45f, 0.92f, 1f);
+        _cube.GetComponent<Renderer>().sharedMaterial = cubeMat;
+
+        var canvasGo = new GameObject("HudCanvas");
+        var canvas = canvasGo.AddComponent<Canvas>();
+        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+        var panelGo = new GameObject("HudPanel");
+        panelGo.transform.SetParent(canvasGo.transform, false);
+        _panelRect = panelGo.AddComponent<RectTransform>();
+        _panelRect.anchorMin = new Vector2(0f, 0f);
+        _panelRect.anchorMax = new Vector2(1f, 1f);
+        _panelRect.offsetMin = Vector2.zero;
+        _panelRect.offsetMax = Vector2.zero;
+
+        // Verify GPU/rendering script objects allocate safely even before lazy GPU init.
+        var sh = Shader.Find("Standard");
+        _mat = new Material(sh);
+        _rt = new RenderTexture(64, 64, 16);
+        _rt.Create();
+        _tex = new Texture2D(16, 16, TextureFormat.RGBA32, false);
+        _tex.SetPixel(0, 0, Color.yellow);
+        _tex.Apply(false, makeNoLongerReadable: true);
+        _cb = new CommandBuffer { name = "ProbeCB" };
+        _cb.SetGlobalFloat("_ProbeVal", 1.25f);
+        gpuObjectsSafe = (sh != null && _mat != null && _rt != null && _tex != null && _cb != null);
+    }
+
+    void Start()
+    {
+        StartCoroutine(EndOfFrameCounter());
+    }
+
+    IEnumerator EndOfFrameCounter()
+    {
+        while (true)
+        {
+            yield return new WaitForEndOfFrame();
+            endOfFrameCount++;
+        }
+    }
+
+    void FixedUpdate()
+    {
+        fixedUpdateCount++;
+    }
+
+    void Update()
+    {
+        updateCount++;
+        _cube.transform.Rotate(0f, 90f * Time.deltaTime, 45f * Time.deltaTime);
+    }
+
+    void LateUpdate()
+    {
+        lateUpdateCount++;
+        sphereY = _sphere.transform.position.y;
+        var cam = Camera.main;
+        if (cam != null)
+        {
+            var sp = cam.WorldToScreenPoint(_cube.transform.position);
+            screenX = sp.x;
+            screenY = sp.y;
+        }
+        if (_panelRect != null)
+        {
+            canvasWidth = _panelRect.rect.width;
+            canvasHeight = _panelRect.rect.height;
+        }
+        if (updateCount == 60)
+        {
+            Debug.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "SIMPROBE_F60 fixed={0} upd={1} late={2} eof={3} t={4:F4} y={5:F5} sx={6:F3} sy={7:F3} cw={8:F1} ch={9:F1} safe={10}",
+                fixedUpdateCount, updateCount, lateUpdateCount, endOfFrameCount,
+                Time.time, sphereY, screenX, screenY, canvasWidth, canvasHeight, gpuObjectsSafe));
+        }
+    }
+
+    void OnDestroy()
+    {
+        if (_rt != null) _rt.Release();
+        if (_cb != null) _cb.Release();
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (root / "Assets" / "Scripts" / "SimProbe.cs.meta").write_text(
+        f"fileFormatVersion: 2\nguid: {script_guid}\nMonoImporter:\n  serializedVersion: 2\n",
+        encoding="utf-8",
+    )
+
+    scene_yaml = f"""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!29 &1
+OcclusionCullingSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+--- !u!104 &2
+RenderSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 10
+  m_AmbientMode: 3
+  m_AmbientSkyColor: {{r: 0.35, g: 0.38, b: 0.45, a: 1}}
+--- !u!1 &100
+GameObject:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {{fileID: 0}}
+  m_PrefabInstance: {{fileID: 0}}
+  m_PrefabAsset: {{fileID: 0}}
+  serializedVersion: 6
+  m_Component:
+  - component: {{fileID: 101}}
+  - component: {{fileID: 102}}
+  - component: {{fileID: 103}}
+  m_Layer: 0
+  m_Name: Main Camera
+  m_TagString: MainCamera
+  m_Icon: {{fileID: 0}}
+  m_NavMeshLayer: 0
+  m_StaticEditorFlags: 0
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  serializedVersion: 2
+  m_LocalRotation: {{x: 0.08715574, y: 0, z: 0, w: 0.9961947}}
+  m_LocalPosition: {{x: 0, y: 1.5, z: -8}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_ConstrainProportionsScale: 0
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!20 &102
+Camera:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  serializedVersion: 2
+  m_ClearFlags: 2
+  m_BackGroundColor: {{r: 0.14, g: 0.18, b: 0.28, a: 1}}
+  m_projectionMatrixMode: 1
+  m_FOVAxisMode: 0
+  field of view: 60
+  orthographic: 0
+  orthographic size: 5
+  near clip plane: 0.3
+  far clip plane: 1000
+  m_NormalizedViewPortRect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  m_Depth: -1
+  m_CullingMask:
+    serializedVersion: 2
+    m_Bits: 4294967295
+  m_RenderingPath: -1
+  m_TargetTexture: {{fileID: 0}}
+  m_TargetDisplay: 0
+--- !u!114 &103
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {{fileID: 11500000, guid: {script_guid}, type: 3}}
+  m_Name: 
+  m_EditorClassIdentifier: 
+"""
+    (root / "Assets" / "Scenes" / "Main.unity").write_text(scene_yaml, encoding="utf-8")
+    (root / "Assets" / "Scenes" / "Main.unity.meta").write_text(
+        "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\nDefaultImporter:\n",
+        encoding="utf-8",
+    )
+
+
+def start_mcp_session(
+    unbound_bin: Path,
+    project: Path,
+    project_data: Path,
+    render_mode: str,
+    *,
+    extra_args: list[str] | None = None,
+    env_override: dict[str, str] | None = None,
+) -> McpStdioClient:
+    cmd = [
+        str(unbound_bin),
+        "--project-data",
+        str(project_data),
+        "edit",
+        "--project",
+        str(project),
+        "--headless",
+        "--mcp-stdio",
+        "--size",
+        "320x240",
+        "--fixed-fps",
+        "60",
+        "--render-mode",
+        render_mode,
+        "--no-watch",
+        "--no-prewarm",
+    ]
+    if extra_args:
+        cmd.extend(extra_args)
+    env = os.environ.copy()
+    if env_override:
+        env.update(env_override)
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    client = McpStdioClient(proc)
+    client.initialize()
+    # Wait until EditSession finishes booting and transitions out of 'starting'.
+    deadline = time.monotonic() + 60.0
+    while time.monotonic() < deadline:
+        st = client.call_tool("session_status")
+        if st.get("phase") != "starting":
+            break
+        time.sleep(0.05)
+    return client
+
+
+def parse_simprobe_line(entries: list[dict]) -> dict[str, str]:
+    for entry in entries:
+        msg = entry.get("message", "")
+        if "SIMPROBE_F60" in msg:
+            out: dict[str, str] = {}
+            for tok in msg.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    out[k] = v
+            return out
+    raise AssertionError(f"SIMPROBE_F60 line not found in console entries: {entries}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--unbound", default=None)
+    args = parser.parse_args()
+    unbound_bin = resolve_unbound_bin(args.unbound)
+
+    with tempfile.TemporaryDirectory(prefix="unbound-fastsim-e2e-") as td:
+        tmp = Path(td)
+        project = tmp / "proj"
+        project_data = tmp / "pdata"
+        create_fixture_project(project)
+
+        print(f"[1/4] Fast-sim throughput & render_mode=none checks ({unbound_bin})...")
+        c_none = start_mcp_session(unbound_bin, project, project_data, "none")
+        try:
+            st = c_none.call_tool("session_status")
+            assert st["renderMode"] == "none", st
+            assert st["rendererInitialized"] is False, st
+            assert st["gpuFramesRendered"] == 0, st
+
+            # Enter play mode and pause so play_step controls exact frame count deterministically.
+            enter = c_none.call_tool("play_enter", {"render_mode": "none", "fixed_fps": 60})
+            assert enter["render_mode"] == "none"
+            assert enter["renderer_initialized"] is False
+            c_none.call_tool("play_pause")
+
+            # Screenshot in render_mode=none must fail cleanly with render_disabled.
+            err = c_none.call_tool("screenshot", {}, expect_error=True)
+            assert err.get("code") == "render_disabled", f"Expected render_disabled, got {err}"
+
+            # Step 60 frames first to capture SIMPROBE_F60, then 540 more (total 600 frames = 10.0s).
+            s60 = c_none.call_tool("play_step", {"frames": 60})
+            assert s60["frames_stepped"] == 60
+            assert s60["gpu_frames_rendered"] == 0
+            assert s60["new_error_count"] == 0, s60["new_errors"]
+            logs_none = c_none.call_tool("console_read", {"search": "SIMPROBE_F60", "limit": 10})
+            probe_none = parse_simprobe_line(logs_none["entries"])
+
+            s600 = c_none.call_tool("play_step", {"frames": 600})
+            assert s600["frames_stepped"] == 600
+            assert abs(s600["simulated_seconds"] - 10.0) < 1e-4
+            assert s600["gpu_frames_rendered"] == 0
+            assert s600["render_mode"] == "none"
+            assert s600["new_error_count"] == 0, s600["new_errors"]
+            assert s600["wall_ms"] < 5000.0, f"Expected fast 600-frame batch step, took {s600['wall_ms']:.1f}ms"
+
+            # Verify playmode domain facade action='step' with seconds=2.5 (150 frames @ 60 FPS).
+            s_sec = c_none.call_tool("playmode", {"action": "step", "seconds": 2.5})
+            assert s_sec["frames_stepped"] == 150
+            assert s_sec["gpu_frames_rendered"] == 0
+            print(
+                f"      render_mode=none: 600 frames in {s600['wall_ms']:.1f} ms "
+                f"({s600['effective_fps']:.0f} sim FPS, 0 GPU frames)"
+            )
+        finally:
+            c_none.close()
+
+        print("[2/4] Baseline render_mode=always (60 frames + screenshot)...")
+        c_always = start_mcp_session(unbound_bin, project, project_data, "always")
+        try:
+            st = c_always.call_tool("session_status")
+            assert st["renderMode"] == "always"
+            assert st["rendererInitialized"] is True
+            c_always.call_tool("play_enter", {"render_mode": "always", "fixed_fps": 60})
+            c_always.call_tool("play_pause")
+            step_a = c_always.call_tool("play_step", {"frames": 60})
+            assert step_a["frames_stepped"] == 60
+            assert step_a["gpu_frames_rendered"] >= 60, step_a
+            assert step_a["new_error_count"] == 0, step_a["new_errors"]
+            logs_always = c_always.call_tool("console_read", {"search": "SIMPROBE_F60", "limit": 10})
+            probe_always = parse_simprobe_line(logs_always["entries"])
+
+            shot_always = c_always.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
+            png_always = base64.b64decode(shot_always["imageBase64"])
+            assert_non_black_png(png_always)
+            assert shot_always["lazy_rendered"] is False
+            assert shot_always["render_mode"] == "always"
+            print(f"      render_mode=always: 60 frames in {step_a['wall_ms']:.1f} ms ({step_a['gpu_frames_rendered']} GPU frames)")
+        finally:
+            c_always.close()
+
+        print("[3/4] Lazy render_mode=on_demand parity + mid-session switching...")
+        c_od = start_mcp_session(unbound_bin, project, project_data, "on-demand")
+        try:
+            st0 = c_od.call_tool("session_status")
+            assert st0["renderMode"] == "on_demand"
+            assert st0["rendererInitialized"] is False
+            assert st0["gpuFramesRendered"] == 0
+
+            c_od.call_tool("play_enter", {"render_mode": "on_demand", "fixed_fps": 60})
+            c_od.call_tool("play_pause")
+            step_od = c_od.call_tool("play_step", {"frames": 60})
+            assert step_od["frames_stepped"] == 60
+            assert step_od["gpu_frames_rendered"] == 0
+            assert step_od["new_error_count"] == 0, step_od["new_errors"]
+
+            # Confirm still zero GPU initialization after 60 simulated frames!
+            st60 = c_od.call_tool("session_status")
+            assert st60["rendererInitialized"] is False
+            assert st60["gpuFramesRendered"] == 0
+
+            # 1:1 Semantic equivalence across always, on_demand, and none!
+            logs_od = c_od.call_tool("console_read", {"search": "SIMPROBE_F60", "limit": 10})
+            probe_od = parse_simprobe_line(logs_od["entries"])
+            assert probe_od == probe_always, f"on_demand != always:\n  od={probe_od}\n  al={probe_always}"
+            assert probe_none == probe_always, f"none != always:\n  none={probe_none}\n  al={probe_always}"
+            assert probe_od["safe"] == "True"
+            assert int(probe_od["fixed"]) > 0
+            assert int(probe_od["upd"]) == 60
+            assert int(probe_od["late"]) == 60
+            assert int(probe_od["eof"]) >= 59
+            assert float(probe_od["cw"]) == 320.0 and float(probe_od["ch"]) == 240.0
+            print(f"      1:1 semantic parity verified: {probe_od}")
+
+            # Trigger lazy on-demand screenshot at frame 60!
+            shot_od = c_od.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
+            png_od = base64.b64decode(shot_od["imageBase64"])
+            assert_non_black_png(png_od)
+            assert shot_od["render_mode"] == "on_demand"
+            assert shot_od["lazy_rendered"] is True
+            assert shot_od["gpu_lazy_initialized"] is True
+            assert shot_od["renderer_backend"] in ("gpu", "software")
+
+            metrics = compare_png_metrics(png_always, png_od)
+            print(
+                f"      Frame-60 on_demand vs always parity: "
+                f"MAE={metrics['mae']:.4f}, median_block32={metrics['median_block32']:.4f}, "
+                f"max_block32={metrics['max_block32']:.4f} (backend={shot_od['renderer_backend']})"
+            )
+            assert metrics["mae"] <= 1.0, f"Visual MAE too high: {metrics}"
+            assert metrics["max_block32"] <= 3.0, f"Localized max_block32 too high: {metrics}"
+
+            # Immediately returns to zero-render fast stepping after screenshot!
+            step_after = c_od.call_tool("play_step", {"frames": 600})
+            assert step_after["frames_stepped"] == 600
+            assert step_after["gpu_frames_rendered"] == 0
+            assert step_after["render_mode"] == "on_demand"
+            assert step_after["wall_ms"] < 5000.0
+            print(
+                f"      render_mode=on_demand post-screenshot: 600 frames in {step_after['wall_ms']:.1f} ms "
+                f"({step_after['effective_fps']:.0f} sim FPS, 0 GPU frames)"
+            )
+
+            # Mid-session switching: on_demand -> always -> on_demand
+            sw1 = c_od.call_tool("playmode", {"action": "set_render_mode", "render_mode": "always"})
+            assert sw1["render_mode"] == "always"
+            assert sw1["renderer_initialized"] is True
+            step_al2 = c_od.call_tool("play_step", {"frames": 5})
+            assert step_al2["gpu_frames_rendered"] >= 5, step_al2
+
+            sw2 = c_od.call_tool("playmode", {"action": "set_render_mode", "render_mode": "on_demand"})
+            assert sw2["render_mode"] == "on_demand"
+            step_od2 = c_od.call_tool("play_step", {"frames": 30})
+            assert step_od2["gpu_frames_rendered"] == 0
+            shot_od2 = c_od.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
+            assert shot_od2["lazy_rendered"] is True
+            assert shot_od2["gpu_lazy_initialized"] is False
+            assert_non_black_png(base64.b64decode(shot_od2["imageBase64"]))
+        finally:
+            c_od.close()
+
+        print("[4/4] CLI `unbound run` parity, GPU-less resilience, and --software-gpu fallback...")
+        run_always_png = tmp / "run_always_f60.png"
+        run_od_png = tmp / "run_od_f60.png"
+        for mode_args, out_png in (
+            (["--headless", "60", "--render-mode", "always", "--screenshot", str(run_always_png)], run_always_png),
+            (["--render-mode", "on-demand", "--frames", "60", "--screenshot", str(run_od_png)], run_od_png),
+        ):
+            r = subprocess.run(
+                [
+                    str(unbound_bin),
+                    "--project-data",
+                    str(project_data),
+                    "run",
+                    "--project",
+                    str(project),
+                    "--size",
+                    "320x240",
+                    "--fixed-fps",
+                    "60",
+                    "--no-watch",
+                    *mode_args,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            assert r.returncode == 0, f"unbound run {mode_args} failed:\n{r.stderr}"
+            assert out_png.is_file(), f"Missing screenshot {out_png}"
+        run_metrics = compare_png_metrics(run_always_png.read_bytes(), run_od_png.read_bytes())
+        print(
+            f"      CLI `unbound run` frame-60 parity: MAE={run_metrics['mae']:.4f}, "
+            f"median_block32={run_metrics['median_block32']:.4f}, max_block32={run_metrics['max_block32']:.4f}"
+        )
+        assert run_metrics["mae"] <= 1.0 and run_metrics["max_block32"] <= 3.0, run_metrics
+
+        # GPU-less resilience: --render-mode=none with empty DISPLAY and nonexistent Vulkan ICD.
+        no_gpu_env = os.environ.copy()
+        no_gpu_env["DISPLAY"] = ""
+        no_gpu_env["WAYLAND_DISPLAY"] = ""
+        no_gpu_env["VK_ICD_FILENAMES"] = "/nonexistent/icd.json"
+        r_nogpu = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(project_data),
+                "run",
+                "--project",
+                str(project),
+                "--render-mode",
+                "none",
+                "--frames",
+                "60",
+                "--fixed-fps",
+                "60",
+                "--no-watch",
+            ],
+            capture_output=True,
+            text=True,
+            env=no_gpu_env,
+            timeout=120,
+        )
+        assert r_nogpu.returncode == 0, f"GPU-less --render-mode=none failed:\n{r_nogpu.stderr}"
+        assert "SIMPROBE_F60" in r_nogpu.stdout or "SIMPROBE_F60" in r_nogpu.stderr
+        print("      GPU-less --render-mode=none passed cleanly with 0 GPU devices.")
+
+        # Software GPU fallback check (Mesa Lavapipe when available on Linux).
+        lvp_icd = Path("/usr/share/vulkan/icd.d/lvp_icd.json")
+        if lvp_icd.is_file() or sys.platform == "win32":
+            sw_png = tmp / "run_software_f15.png"
+            sw_env = os.environ.copy()
+            sw_env["DISPLAY"] = ""
+            r_sw = subprocess.run(
+                [
+                    str(unbound_bin),
+                    "--project-data",
+                    str(project_data),
+                    "run",
+                    "--project",
+                    str(project),
+                    "--render-mode",
+                    "on-demand",
+                    "--software-gpu",
+                    "--size",
+                    "320x240",
+                    "--frames",
+                    "15",
+                    "--fixed-fps",
+                    "60",
+                    "--no-watch",
+                    "--screenshot",
+                    str(sw_png),
+                ],
+                capture_output=True,
+                text=True,
+                env=sw_env,
+                timeout=180,
+            )
+            assert r_sw.returncode == 0, f"--software-gpu run failed:\n{r_sw.stderr}"
+            assert_non_black_png(sw_png.read_bytes())
+
+            c_sw = start_mcp_session(
+                unbound_bin,
+                project,
+                project_data,
+                "on-demand",
+                extra_args=["--software-gpu"],
+                env_override={"DISPLAY": ""},
+            )
+            try:
+                c_sw.call_tool("play_enter", {"render_mode": "on_demand", "fixed_fps": 60})
+                c_sw.call_tool("play_pause")
+                c_sw.call_tool("play_step", {"frames": 5})
+                shot_sw = c_sw.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
+                assert shot_sw["renderer_backend"] == "software", shot_sw
+                assert shot_sw["lazy_rendered"] is True
+                assert_non_black_png(base64.b64decode(shot_sw["imageBase64"]))
+                print("      --software-gpu CPU fallback rendered valid non-black PNG (renderer_backend='software').")
+            finally:
+                c_sw.close()
+        else:
+            print("      (Skipping Lavapipe software-GPU test: no software Vulkan ICD found on host)")
+
+    print("ALL FAST-SIM / ON-DEMAND RENDER E2E CHECKS PASSED!")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

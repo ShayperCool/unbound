@@ -3241,4 +3241,119 @@ mod cli_tests {
             _ => panic!("expected BuildCommand::Ios"),
         }
     }
+
+    #[test]
+    fn cli_parses_render_mode_and_software_gpu_flags() {
+        let run_od = Cli::try_parse_from([
+            "unbound",
+            "run",
+            "-p",
+            "/proj",
+            "--render-mode",
+            "on-demand",
+            "--frames",
+            "60",
+            "--screenshot",
+            "out.png",
+            "--software-gpu",
+        ])
+        .unwrap();
+        match run_od.command {
+            Some(Command::Run {
+                render_mode,
+                no_render,
+                render_on_demand,
+                software_gpu,
+                screenshot,
+                snapshots,
+                headless,
+                ..
+            }) => {
+                let resolved =
+                    resolve_render_mode_arg(render_mode.as_deref(), no_render, render_on_demand)
+                        .unwrap();
+                assert_eq!(resolved, Some(unbound_runtime::RenderMode::OnDemand));
+                assert!(software_gpu);
+                assert!(
+                    validate_run_flags_with_render_mode(
+                        headless,
+                        screenshot.as_deref(),
+                        &snapshots,
+                        resolved,
+                    )
+                    .is_ok()
+                );
+            }
+            _ => panic!("expected Command::Run"),
+        }
+
+        let run_none = Cli::try_parse_from([
+            "unbound",
+            "run",
+            "-p",
+            "/proj",
+            "--no-render",
+            "--frames",
+            "600",
+            "--screenshot",
+            "nope.png",
+        ])
+        .unwrap();
+        match run_none.command {
+            Some(Command::Run {
+                render_mode,
+                no_render,
+                render_on_demand,
+                screenshot,
+                snapshots,
+                headless,
+                ..
+            }) => {
+                let resolved =
+                    resolve_render_mode_arg(render_mode.as_deref(), no_render, render_on_demand)
+                        .unwrap();
+                assert_eq!(resolved, Some(unbound_runtime::RenderMode::None));
+                assert!(
+                    validate_run_flags_with_render_mode(
+                        headless,
+                        screenshot.as_deref(),
+                        &snapshots,
+                        resolved,
+                    )
+                    .is_err()
+                );
+            }
+            _ => panic!("expected Command::Run --no-render"),
+        }
+
+        let edit_od = Cli::try_parse_from([
+            "unbound",
+            "edit",
+            "-p",
+            "/proj",
+            "--render-on-demand",
+            "--software-gpu",
+            "--fixed-fps",
+            "60",
+        ])
+        .unwrap();
+        match edit_od.command {
+            Some(Command::Edit {
+                render_mode,
+                no_render,
+                render_on_demand,
+                software_gpu,
+                fixed_fps,
+                ..
+            }) => {
+                let resolved =
+                    resolve_render_mode_arg(render_mode.as_deref(), no_render, render_on_demand)
+                        .unwrap();
+                assert_eq!(resolved, Some(unbound_runtime::RenderMode::OnDemand));
+                assert!(software_gpu);
+                assert_eq!(fixed_fps, Some(60.0));
+            }
+            _ => panic!("expected Command::Edit --render-on-demand"),
+        }
+    }
 }

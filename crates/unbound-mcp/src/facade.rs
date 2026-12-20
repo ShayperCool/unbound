@@ -2564,4 +2564,85 @@ mod tests {
         assert!(McpToolsMode::resolve(None, Some("bogus")).is_err());
         assert!(McpToolsMode::resolve(Some("bogus"), Some("full")).is_err());
     }
+
+    #[test]
+    fn playmode_domain_tool_discovery_resolution_and_validation() {
+        assert!(
+            !compact_tools().iter().any(|t| t.name == "playmode"),
+            "playmode facade must live under Progressive Discovery, not eager compact tools/list"
+        );
+        assert!(is_domain_tool("playmode"));
+        assert_eq!(tool_domain("playmode"), "session");
+
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "enter",
+                "render_mode": "on_demand",
+                "fixed_fps": 60
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "play_enter");
+        assert_eq!(args["render_mode"], "on_demand");
+        assert_eq!(args["fixed_fps"], 60);
+
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "step",
+                "frames": 600
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "play_step");
+        assert_eq!(args["frames"], 600);
+
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "step",
+                "seconds": 10.0
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "play_step");
+        assert_eq!(args["seconds"], 10.0);
+
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "set_render_mode",
+                "render_mode": "none",
+                "fixed_fps": 120
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "playmode");
+        assert_eq!(args["action"], "set_render_mode");
+        assert_eq!(args["render_mode"], "none");
+        assert_eq!(args["fixed_fps"], 120);
+
+        let (tool, _) = resolve_domain_call("playmode", json!({ "action": "status" })).unwrap();
+        assert_eq!(tool, "session_status");
+
+        // Validation errors.
+        assert!(resolve_domain_call("playmode", json!({ "action": "set_render_mode" })).is_err());
+        assert!(
+            resolve_domain_call(
+                "playmode",
+                json!({ "action": "set_render_mode", "render_mode": "bogus" })
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_domain_call("playmode", json!({ "action": "enter", "fixed_fps": 0 })).is_err()
+        );
+        assert!(
+            translate_batch_execute_arguments(json!({
+                "operations": [{ "tool": "playmode", "arguments": { "action": "enter" } }]
+            }))
+            .is_err()
+        );
+    }
 }
