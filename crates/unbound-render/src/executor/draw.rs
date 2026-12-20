@@ -550,6 +550,13 @@ impl UnityRenderer {
         let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
             return SimpleSrpResult::Miss;
         };
+        if draw.pass == -3
+            && mat
+                .empty_tagged_passes
+                .contains(&self.shader_state.pass_tags_id)
+        {
+            return SimpleSrpResult::Skip;
+        }
         let cached = mat.srp_cache.get_mut(&key).filter(|cached| {
             if !(cached.state_override == self.state.state_override
                 && cached.texture_group_epoch == self.shaders.texture_group_epoch
@@ -1394,6 +1401,9 @@ impl UnityRenderer {
                         pass_indices.push((i, 1));
                     }
                     if let Some(m) = self.resources.materials.get_mut(&draw.material) {
+                        if chosen_all.is_empty() && !m.empty_tagged_passes.contains(&tags_id) {
+                            m.empty_tagged_passes.push(tags_id);
+                        }
                         m.tagged_passes = Some((tags_id, chosen_all));
                     }
                 }

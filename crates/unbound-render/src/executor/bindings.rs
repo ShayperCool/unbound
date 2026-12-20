@@ -745,18 +745,25 @@ pub(super) struct SrpCacheKey {
     pub(super) winding_flip: bool,
 }
 
-/// Per-material O(1) SRP cache with a 1-slot inline MRU entry for consecutive identical draws
-/// (zero hashing) backed by an `FxHashMap` capped at [`SRP_CACHE_MAX_ENTRIES`].
+/// Per-material O(1) SRP cache with a 2-slot inline MRU array (covers alternating pass modes such
+/// as `ShadowCaster` + `UniversalForward`/`GBuffer` with zero hashing) backed by an `FxHashMap`
+/// capped at [`SRP_CACHE_MAX_ENTRIES`].
 #[derive(Default)]
 pub(super) struct SrpMaterialCacheMap {
-    last: Option<(SrpCacheKey, Box<SrpMaterialCache>)>,
+    hot: [Option<(SrpCacheKey, Box<SrpMaterialCache>)>; 2],
     entries: rustc_hash::FxHashMap<SrpCacheKey, Box<SrpMaterialCache>>,
 }
 
 impl SrpMaterialCacheMap {
     #[inline]
     pub(super) fn get_mut(&mut self, key: &SrpCacheKey) -> Option<&mut SrpMaterialCache> {
-        if let Some((k, v)) = self.last.as_mut()
+        let [h0, h1] = &mut self.hot;
+        if let Some((k, v)) = h0.as_mut()
+            && k == key
+        {
+            return Some(v.as_mut());
+        }
+        if let Some((k, v)) = h1.as_mut()
             && k == key
         {
             return Some(v.as_mut());
@@ -765,11 +772,23 @@ impl SrpMaterialCacheMap {
     }
 
     pub(super) fn insert(&mut self, key: SrpCacheKey, entry: Box<SrpMaterialCache>) {
-        if let Some((prev_key, prev_entry)) = self.last.replace((key, entry))
-            && prev_key != key
+        if let Some((k0, _)) = self.hot[0].as_ref()
+            && k0 == &key
         {
+            self.hot[0] = Some((key, entry));
+            self.entries.remove(&key);
+            return;
+        }
+        if let Some((k1, _)) = self.hot[1].as_ref()
+            && k1 == &key
+        {
+            self.hot[1] = self.hot[0].replace((key, entry));
+            self.entries.remove(&key);
+            return;
+        }
+        if let Some((evicted_key, evicted_entry)) = self.hot[1].take() {
             if self.entries.len() >= SRP_CACHE_MAX_ENTRIES
-                && !self.entries.contains_key(&prev_key)
+                && !self.entries.contains_key(&evicted_key)
                 && let Some(&oldest_key) = self
                     .entries
                     .iter()
@@ -778,45 +797,52 @@ impl SrpMaterialCacheMap {
             {
                 self.entries.remove(&oldest_key);
             }
-            self.entries.insert(prev_key, prev_entry);
+            self.entries.insert(evicted_key, evicted_entry);
         }
+        self.hot[1] = self.hot[0].replace((key, entry));
         self.entries.remove(&key);
     }
 
     pub(super) fn clear(&mut self) {
-        self.last = None;
+        self.hot[0] = None;
+        self.hot[1] = None;
         self.entries.clear();
     }
 
     #[inline]
     pub(super) fn values(&self) -> impl Iterator<Item = &SrpMaterialCache> {
-        self.last
-            .as_ref()
-            .map(|(_, v)| v.as_ref())
-            .into_iter()
+        self.hot
+            .iter()
+            .filter_map(|slot| slot.as_ref().map(|(_, v)| v.as_ref()))
             .chain(self.entries.values().map(Box::as_ref))
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SrpMaterialCache) -> bool) {
-        if let Some((_, v)) = self.last.as_ref()
-            && !keep(v)
-        {
-            self.last = None;
+        for slot in &mut self.hot {
+            if let Some((_, v)) = slot.as_ref()
+                && !keep(v)
+            {
+                *slot = None;
+            }
+        }
+        if self.hot[0].is_none() && self.hot[1].is_some() {
+            self.hot[0] = self.hot[1].take();
         }
         self.entries.retain(|_, v| keep(v));
     }
 
     #[cfg(test)]
     pub(super) fn first(&self) -> Option<&SrpMaterialCache> {
-        self.last
+        self.hot[0]
             .as_ref()
+            .or(self.hot[1].as_ref())
             .map(|(_, v)| v.as_ref())
             .or_else(|| self.entries.values().next().map(Box::as_ref))
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        usize::from(self.last.is_some()) + self.entries.len()
+        usize::from(self.hot[0].is_some()) + usize::from(self.hot[1].is_some()) + self.entries.len()
     }
 }
 
@@ -923,6 +949,9 @@ pub(super) struct GpuMaterial {
     pub(super) has_buffer_props: bool,
     /// Cached `resolved.all` pass indices matching `UnityRenderer::pass_tags` at `pass_tags_id`.
     pub(super) tagged_passes: Option<(u32, Vec<usize>)>,
+    /// Interned `pass_tags_id` values confirmed to match zero passes on this material so
+    /// `try_plan_srp_cache_hit` can skip 0-pass tagged draws immediately without falling into `plan_draw`.
+    pub(super) empty_tagged_passes: Vec<u32>,
     /// Precomputed per-slot texture plans per compiled program id.
     pub(super) texture_plans: rustc_hash::FxHashMap<u32, Arc<MaterialTexturePlan>>,
     /// Per-(program, override signature hash) fast texture bind group cache avoiding per-slot
@@ -971,6 +1000,7 @@ impl GpuMaterial {
             declares_main_tex,
             has_buffer_props,
             tagged_passes: None,
+            empty_tagged_passes: Vec::new(),
             texture_plans: Default::default(),
             fast_texture_bgs: Default::default(),
             srp_cache: Default::default(),
@@ -984,6 +1014,8 @@ impl GpuMaterial {
 
     pub(super) fn update_same_shader(&mut self, material: owned::Material) {
         self.srp_cache = Default::default();
+        self.tagged_passes = None;
+        self.empty_tagged_passes.clear();
         self.published_stream_mask = None;
         self.blocks.clear();
         let resolved = Arc::make_mut(&mut self.resolved);
