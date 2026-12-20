@@ -535,3 +535,30 @@ fn release_tool_receipt_installs_both_products_without_any_external_service() {
     let stale = hub_release(temp.path(), "99.0.0", "exit 1");
     assert!(store.stage_hub(&stale, &|_, _, _| {}, &cancelled).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn another_download_can_finish_while_hub_is_showing_its_first_frame() {
+    let (temp, store) = fixture();
+    let parent = store.root.join("updates");
+    fs::create_dir_all(&parent).unwrap();
+    let launch = lock(&parent.join("update.lock")).unwrap();
+    let release = hub_release(temp.path(), "100.0.0", "exit 0");
+    let (tx, rx) = std::sync::mpsc::channel();
+    let child = std::thread::spawn(move || {
+        store.stage_hub(
+            &release,
+            &|label, _, _| {
+                if label == "Checking Hub update" {
+                    tx.send(()).unwrap();
+                }
+            },
+            &AtomicBool::new(false),
+        )
+    });
+    rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    std::thread::sleep(Duration::from_millis(100));
+    drop(launch);
+    child.join().unwrap().unwrap();
+    assert!(parent.join("state.json").is_file());
+}

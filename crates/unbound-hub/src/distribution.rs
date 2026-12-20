@@ -282,15 +282,32 @@ impl Drop for ChangeLock {
 }
 
 fn lock(path: &Path) -> Result<ChangeLock> {
+    lock_until(path, None)
+}
+
+fn lock_until(path: &Path, wait: Option<(std::time::Instant, &AtomicBool)>) -> Result<ChangeLock> {
     let file = File::options()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
         .open(path)?;
-    file.try_lock()
-        .context("Another Hub is already changing this installation. Try again shortly.")?;
-    Ok(ChangeLock(file))
+    loop {
+        match (file.try_lock(), wait) {
+            (Ok(()), _) => return Ok(ChangeLock(file)),
+            (Err(std::fs::TryLockError::WouldBlock), Some((deadline, cancelled)))
+                if std::time::Instant::now() < deadline =>
+            {
+                check_cancelled(cancelled)?;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (Err(error), _) => {
+                return Err(error).context(
+                    "Another Hub is already changing this installation. Try again shortly.",
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

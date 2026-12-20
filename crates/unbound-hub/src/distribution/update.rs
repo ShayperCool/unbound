@@ -136,7 +136,12 @@ impl Store {
             "Unexpected Hub version in archive"
         );
         let digest = archive::digest(&mut File::open(&exe)?, cancelled)?;
-        let _guard = lock(&parent.join("update.lock"))?;
+        // A fast download can finish while the parent is still switching to
+        // this version. Wait for it to commit its activation before staging.
+        let _guard = lock_until(
+            &parent.join("update.lock"),
+            Some((Instant::now() + START_TIMEOUT, cancelled)),
+        )?;
         let mut state = self.updates()?;
         state.check_candidate(&version)?;
         let directory = tempfile::Builder::new()
@@ -168,7 +173,7 @@ impl Store {
         if !parent.join("state.json").try_exists()? {
             return Ok(false);
         }
-        let _guard = lock(&parent.join("update.lock"))?;
+        let activation = lock(&parent.join("update.lock"))?;
         let mut state = self.updates()?;
         let installed = Version::parse(env!("CARGO_PKG_VERSION"))?;
         let wait = env::args_os().any(|arg| arg == "--screenshot" || arg == "--frames");
@@ -191,6 +196,7 @@ impl Store {
                         } else if let Some(previous) = previous {
                             previous.cleanup(&parent);
                         }
+                        drop(activation);
                         return finish_handoff(child, wait);
                     }
                     Err(error) => {
@@ -209,7 +215,10 @@ impl Store {
             && Version::parse(&build.version)? > installed
         {
             match build.start(&parent, timeout, warning.as_deref()) {
-                Ok(child) => return finish_handoff(child, wait),
+                Ok(child) => {
+                    drop(activation);
+                    return finish_handoff(child, wait);
+                }
                 Err(error) => {
                     state.failed = Some(build.version.clone());
                     self.save_updates(&state)?;
