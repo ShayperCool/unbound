@@ -69,6 +69,13 @@ struct MetaStamp {
     verified_at_ns: u128,
 }
 
+#[derive(Debug, Clone)]
+struct PathPrefixAlias {
+    from_lower: String,
+    to_lower: String,
+    from_display: String,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct AssetDb {
     assets: Vec<Asset>,
@@ -85,9 +92,9 @@ pub struct AssetDb {
     guid_aliases: HashMap<Guid, usize>,
     /// Reverse index (`asset_index -> sorted alias GUIDs`) for O(1) alias lookup per asset.
     aliases_by_index: HashMap<usize, Vec<Guid>>,
-    /// Read-only virtual package path prefix aliases (`packages/<orig>` -> `packages/<unbound>`,
-    /// ASCII lowercase) when `virtualPathAlias == true`.
-    path_prefix_aliases: Vec<(String, String)>,
+    /// Read-only virtual package path prefix aliases (`packages/<orig>` -> `packages/<unbound>`)
+    /// when `virtualPathAlias == true`.
+    path_prefix_aliases: Vec<PathPrefixAlias>,
     /// Assets whose `.meta` has no readable GUID, or a GUID another asset has.
     pub problems: Vec<String>,
 }
@@ -921,21 +928,25 @@ impl AssetDb {
 
     /// Unity paths compare case-insensitively and normalize Windows backslashes to `/`.
     pub fn by_path(&self, path: &str) -> Option<&Asset> {
+        self.index_by_path(path).map(|i| &self.assets[i])
+    }
+
+    fn index_by_path(&self, path: &str) -> Option<usize> {
         let key = normalize_path_key(path);
         if let Some(&i) = self.by_path.get(&key) {
-            return Some(&self.assets[i]);
+            return Some(i);
         }
-        for (from_prefix, to_prefix) in &self.path_prefix_aliases {
-            if key == *from_prefix {
-                if let Some(&i) = self.by_path.get(to_prefix) {
-                    return Some(&self.assets[i]);
+        for alias in &self.path_prefix_aliases {
+            if key == alias.from_lower {
+                if let Some(&i) = self.by_path.get(&alias.to_lower) {
+                    return Some(i);
                 }
-            } else if let Some(rest) = key.strip_prefix(from_prefix.as_str())
+            } else if let Some(rest) = key.strip_prefix(alias.from_lower.as_str())
                 && rest.starts_with('/')
             {
-                let aliased = format!("{to_prefix}{rest}");
+                let aliased = format!("{}{rest}", alias.to_lower);
                 if let Some(&i) = self.by_path.get(&aliased) {
-                    return Some(&self.assets[i]);
+                    return Some(i);
                 }
             }
         }
@@ -949,14 +960,45 @@ impl AssetDb {
             .filter_map(|(&guid, &idx)| self.assets.get(idx).map(|asset| (guid, asset)))
     }
 
-    /// Returns all alias GUIDs pointing to the asset at `path` (sorted, O(1) lookup).
-    pub fn alias_guids_for_path(&self, path: &str) -> &[Guid] {
-        let key = normalize_path_key(path);
-        self.by_path
-            .get(&key)
-            .and_then(|idx| self.aliases_by_index.get(idx))
+    /// Returns all alias GUIDs pointing to the asset at `index` (sorted, O(1) lookup).
+    pub fn alias_guids_for_index(&self, index: usize) -> &[Guid] {
+        self.aliases_by_index
+            .get(&index)
             .map(Vec::as_slice)
             .unwrap_or(&[])
+    }
+
+    /// Returns all alias GUIDs pointing to the asset at `path` (sorted, O(1) lookup).
+    /// Resolves virtual package alias paths as well as canonical paths.
+    pub fn alias_guids_for_path(&self, path: &str) -> &[Guid] {
+        self.index_by_path(path)
+            .map(|idx| self.alias_guids_for_index(idx))
+            .unwrap_or(&[])
+    }
+
+    /// Returns any virtual package alias paths (for example `Packages/com.unity.<x>/...`) pointing
+    /// to the canonical asset `path` (`Packages/com.unbound.<x>/...`).
+    /// Allocates nothing when no package path prefix aliases match.
+    pub fn alias_paths_for_path(&self, path: &str) -> Vec<String> {
+        if self.path_prefix_aliases.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for alias in &self.path_prefix_aliases {
+            let to_len = alias.to_lower.len();
+            if path.len() >= to_len
+                && path.is_char_boundary(to_len)
+                && path[..to_len].eq_ignore_ascii_case(&alias.to_lower)
+                && (path.len() == to_len || path.as_bytes()[to_len] == b'/')
+            {
+                let rest = &path[to_len..];
+                let aliased = format!("{}{rest}", alias.from_display);
+                if !self.by_path.contains_key(&normalize_path_key(&aliased)) {
+                    out.push(aliased);
+                }
+            }
+        }
+        out
     }
 
     /// Populates read-only GUID and virtual-path aliases from replaced `com.unbound.*` packages'
@@ -973,17 +1015,20 @@ impl AssetDb {
             if package.virtual_path_alias()
                 && let Some(orig) = &package.replaces
             {
-                let from_prefix = format!("packages/{}", orig.to_ascii_lowercase());
-                let to_prefix = format!("packages/{}", package.name.to_ascii_lowercase());
+                let from_lower = format!("packages/{}", orig.to_ascii_lowercase());
+                let to_lower = format!("packages/{}", package.name.to_ascii_lowercase());
                 if !self
                     .path_prefix_aliases
                     .iter()
-                    .any(|(f, _)| f == &from_prefix)
+                    .any(|alias| alias.from_lower == from_lower)
                 {
-                    self.path_prefix_aliases
-                        .push((from_prefix, to_prefix.clone()));
+                    self.path_prefix_aliases.push(PathPrefixAlias {
+                        from_lower,
+                        to_lower: to_lower.clone(),
+                        from_display: format!("Packages/{orig}"),
+                    });
                 }
-                if let Some(&root_idx) = self.by_path.get(&to_prefix) {
+                if let Some(&root_idx) = self.by_path.get(&to_lower) {
                     let orig_root_guid = package_root_guid(orig);
                     if !self.by_guid.contains_key(&orig_root_guid)
                         && !self.guid_aliases.contains_key(&orig_root_guid)
@@ -1074,7 +1119,7 @@ impl AssetDb {
     /// labels, importer section and AssetBundle name, as a rescan would read them (its GUID is
     /// kept); the asset, or None for a path of no asset.
     pub fn set_header(&mut self, path: &str, header: MetaHeader) -> Option<&Asset> {
-        let &i = self.by_path.get(&normalize_path_key(path))?;
+        let i = self.index_by_path(path)?;
         let asset = &mut self.assets[i];
         asset.labels = header.labels;
         asset.importer = header.importer;
@@ -2447,5 +2492,165 @@ mod db_tests {
 
         db.remove_path(r"Assets\Scenes\Main.unity");
         assert!(db.by_path("Assets/Scenes/Main.unity").is_none());
+    }
+
+    #[test]
+    fn package_alias_guid_and_virtual_path_helpers_cover_aliases_and_controls() {
+        let mut db = AssetDb::default();
+        let pkg_root_guid = package_root_guid("com.unbound.sample");
+        let prefab_guid = Guid::parse("aaaa1111111111111111111111111111").unwrap();
+        let alias_guid = Guid::parse("bbbb2222222222222222222222222222").unwrap();
+        let extra_guid = Guid::parse("cccc3333333333333333333333333333").unwrap();
+        let assets_guid = Guid::parse("dddd4444444444444444444444444444").unwrap();
+        let shadowed_guid = Guid::parse("eeee5555555555555555555555555555").unwrap();
+
+        db.insert(Asset {
+            guid: pkg_root_guid,
+            path: "Packages/com.unbound.sample".into(),
+            file: PathBuf::from("/pkgs/com.unbound.sample"),
+            is_folder: true,
+            labels: Vec::new(),
+            importer: None,
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+        db.insert(Asset {
+            guid: prefab_guid,
+            path: "Packages/com.unbound.sample/Prefabs/Rig.prefab".into(),
+            file: PathBuf::from("/pkgs/com.unbound.sample/Prefabs/Rig.prefab"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: Some("PrefabImporter".into()),
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+        db.insert(Asset {
+            guid: extra_guid,
+            path: "Packages/com.unbound.sample.extra/Prefabs/Other.prefab".into(),
+            file: PathBuf::from("/pkgs/com.unbound.sample.extra/Prefabs/Other.prefab"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: Some("PrefabImporter".into()),
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+        db.insert(Asset {
+            guid: assets_guid,
+            path: "Assets/Game/Item.mat".into(),
+            file: PathBuf::from("/proj/Assets/Game/Item.mat"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: Some("NativeFormatImporter".into()),
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+        // Real canonical asset at an aliased path must never be shadowed by alias_paths_for_path.
+        db.insert(Asset {
+            guid: shadowed_guid,
+            path: "Packages/com.unity.sample/Prefabs/Collision.prefab".into(),
+            file: PathBuf::from("/pkgs/com.unity.sample/Prefabs/Collision.prefab"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: Some("PrefabImporter".into()),
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+        db.insert(Asset {
+            guid: Guid::parse("ffff6666666666666666666666666666").unwrap(),
+            path: "Packages/com.unbound.sample/Prefabs/Collision.prefab".into(),
+            file: PathBuf::from("/pkgs/com.unbound.sample/Prefabs/Collision.prefab"),
+            is_folder: false,
+            labels: Vec::new(),
+            importer: Some("PrefabImporter".into()),
+            bundle: Default::default(),
+            execution_order: 0,
+            info: Default::default(),
+        });
+
+        let mut guid_map = std::collections::BTreeMap::new();
+        guid_map.insert(alias_guid.to_string(), "Prefabs/Rig.prefab".to_string());
+        let pkg = crate::packages::Package {
+            name: "com.unbound.sample".into(),
+            version: "1.0.0".into(),
+            source: crate::packages::PackageSource::Unbound,
+            root: PathBuf::from("/pkgs/com.unbound.sample"),
+            testable: false,
+            replaces: Some("com.unity.sample".into()),
+            replaced_requested_version: Some("1.0.0".into()),
+            compat_version: Some("1.0.0".into()),
+            compat: Some(crate::packages::UnboundCompat {
+                schema_version: 1,
+                replaces: "com.unity.sample".into(),
+                compat_version: "1.0.0".into(),
+                supported_versions: ">=1.0.0 <2.0.0".into(),
+                virtual_path_alias: true,
+                asmdef_guid_map: Default::default(),
+                guid_map,
+            }),
+        };
+        db.apply_package_aliases(std::slice::from_ref(&pkg));
+
+        // Alias GUID lookup by index, canonical path, and virtual alias path.
+        assert_eq!(db.alias_guids_for_index(1), &[alias_guid]);
+        assert_eq!(
+            db.alias_guids_for_path("Packages/com.unbound.sample/Prefabs/Rig.prefab"),
+            &[alias_guid]
+        );
+        assert_eq!(
+            db.alias_guids_for_path("Packages/com.unity.sample/Prefabs/Rig.prefab"),
+            &[alias_guid]
+        );
+        assert!(db.alias_guids_for_path("Assets/Game/Item.mat").is_empty());
+
+        // Virtual alias paths preserve display casing, exclude lookalike sibling package names,
+        // and refuse to shadow real canonical paths.
+        assert_eq!(
+            db.alias_paths_for_path("Packages/com.unbound.sample"),
+            vec!["Packages/com.unity.sample".to_string()]
+        );
+        assert_eq!(
+            db.alias_paths_for_path("Packages/com.unbound.sample/Prefabs/Rig.prefab"),
+            vec!["Packages/com.unity.sample/Prefabs/Rig.prefab".to_string()]
+        );
+        assert!(
+            db.alias_paths_for_path("Packages/com.unbound.sample.extra/Prefabs/Other.prefab")
+                .is_empty()
+        );
+        assert!(db.alias_paths_for_path("Assets/Game/Item.mat").is_empty());
+        assert!(
+            db.alias_paths_for_path("Packages/com.unbound.sample/Prefabs/Collision.prefab")
+                .is_empty()
+        );
+
+        // set_header resolves virtual alias paths as well as canonical paths.
+        let updated = db
+            .set_header(
+                "Packages/com.unity.sample/Prefabs/Rig.prefab",
+                MetaHeader {
+                    guid: Some(prefab_guid),
+                    labels: vec!["rig".into()],
+                    importer: Some("PrefabImporter".into()),
+                    bundle: Default::default(),
+                    execution_order: 0,
+                    info: Default::default(),
+                },
+            )
+            .expect("set_header should resolve virtual alias path");
+        assert_eq!(updated.labels, vec!["rig".to_string()]);
+
+        // Negative control: virtualPathAlias == false keeps GUID aliases but emits no path aliases.
+        let mut pkg_no_vpath = pkg;
+        pkg_no_vpath.compat.as_mut().unwrap().virtual_path_alias = false;
+        db.apply_package_aliases(&[pkg_no_vpath]);
+        assert_eq!(db.alias_guids_for_index(1), &[alias_guid]);
+        assert!(
+            db.alias_paths_for_path("Packages/com.unbound.sample/Prefabs/Rig.prefab")
+                .is_empty()
+        );
     }
 }

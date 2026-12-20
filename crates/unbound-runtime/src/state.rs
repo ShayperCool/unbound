@@ -2200,11 +2200,16 @@ fn asset_list_json(s: &RuntimeState) -> Result<String> {
         importer_file_id: i64,
         importer_override: bool,
         info_complete: bool,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        alias_guids: Vec<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        alias_paths: Vec<String>,
     }
     let db = s.db();
     let list: Vec<AssetListEntry<'_>> = db
         .iter()
-        .map(|a| {
+        .enumerate()
+        .map(|(idx, a)| {
             let summary = (!a.is_folder).then(|| meta_summary_from_asset(a));
             let (effective_kind, importer_script) =
                 effective_kind_with_summary(s, a, summary.as_ref());
@@ -2218,6 +2223,13 @@ fn asset_list_json(s: &RuntimeState) -> Result<String> {
             };
             let info_complete =
                 effective_kind != "plugin" && (effective_kind != "yaml" || main_file_id != 0);
+            let alias_guids: Vec<String> = db
+                .alias_guids_for_index(idx)
+                .iter()
+                .filter(|&&g| g != a.guid)
+                .map(ToString::to_string)
+                .collect();
+            let alias_paths = db.alias_paths_for_path(&a.path);
             AssetListEntry {
                 guid: a.guid.to_string(),
                 path: &a.path,
@@ -2234,6 +2246,8 @@ fn asset_list_json(s: &RuntimeState) -> Result<String> {
                 importer_file_id: importer_script.as_ref().map_or(0, |(_, id)| *id),
                 importer_override: summary.as_ref().is_some_and(|m| m.has_importer_override),
                 info_complete,
+                alias_guids,
+                alias_paths,
             }
         })
         .collect();
@@ -14328,6 +14342,152 @@ mod tests {
         assert!(
             state.db().by_path("Assets/AddedUnderLink.txt").is_some(),
             "edits inside a symlinked Assets root must be detected via Tier 2 fallback"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_list_json_emits_package_guid_and_path_aliases_without_bloating_plain_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-state-asset-list-aliases-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let pkg_root = dir.join("UnboundPackages/com.unbound.sample");
+        let prefabs = pkg_root.join("Prefabs");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::create_dir_all(&prefabs).unwrap();
+
+        let plain_guid = "11111111111111111111111111111111";
+        std::fs::write(assets.join("Note.txt"), "hello\n").unwrap();
+        std::fs::write(
+            assets.join("Note.txt.meta"),
+            format!("fileFormatVersion: 2\nguid: {plain_guid}\nTextScriptImporter:\n"),
+        )
+        .unwrap();
+
+        let prefab_guid = "22222222222222222222222222222222";
+        let alias_guid = "c116b7497ab8ca34c9188965d4295e27";
+        std::fs::write(
+            prefabs.join("Rig.prefab"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: Rig\n",
+        )
+        .unwrap();
+        std::fs::write(
+            prefabs.join("Rig.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {prefab_guid}\nPrefabImporter:\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_root.join("Prefabs.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nfolderAsset: yes\nDefaultImporter:\n",
+        )
+        .unwrap();
+
+        let state = test_runtime_state(&dir, false);
+        let mut guid_map = std::collections::BTreeMap::new();
+        guid_map.insert(alias_guid.to_string(), "Prefabs/Rig.prefab".to_string());
+        let pkg = unbound_project::packages::Package {
+            name: "com.unbound.sample".into(),
+            version: "2.1.0".into(),
+            source: unbound_project::packages::PackageSource::Unbound,
+            root: pkg_root.clone(),
+            testable: false,
+            replaces: Some("com.unity.sample".into()),
+            replaced_requested_version: Some("2.1.0".into()),
+            compat_version: Some("2.1.0".into()),
+            compat: Some(unbound_project::packages::UnboundCompat {
+                schema_version: 1,
+                replaces: "com.unity.sample".into(),
+                compat_version: "2.1.0".into(),
+                supported_versions: ">=2.1.0 <3.0.0".into(),
+                virtual_path_alias: true,
+                asmdef_guid_map: Default::default(),
+                guid_map,
+            }),
+        };
+        let mut combined_db = AssetDb::scan(&[
+            unbound_project::assetdb::Root {
+                dir: &assets,
+                virtual_path: "Assets".into(),
+            },
+            unbound_project::assetdb::Root {
+                dir: &pkg_root,
+                virtual_path: "Packages/com.unbound.sample".into(),
+            },
+        ]);
+        combined_db.apply_package_aliases(&[pkg]);
+        state.update_db(true, |db| *db = combined_db);
+
+        let list: Vec<serde_json::Value> =
+            serde_json::from_str(&super::asset_list_json(&state).unwrap()).unwrap();
+
+        // Plain Assets/ entry omits empty alias fields completely.
+        let plain = list
+            .iter()
+            .find(|e| e["guid"].as_str() == Some(plain_guid))
+            .expect("plain asset listed");
+        assert!(plain.get("aliasGuids").is_none());
+        assert!(plain.get("aliasPaths").is_none());
+
+        // Replaced package prefab appears exactly once with both aliasGuids and aliasPaths.
+        let prefab_entries: Vec<_> = list
+            .iter()
+            .filter(|e| e["guid"].as_str() == Some(prefab_guid))
+            .collect();
+        assert_eq!(prefab_entries.len(), 1);
+        let prefab = prefab_entries[0];
+        assert_eq!(
+            prefab["path"].as_str(),
+            Some("Packages/com.unbound.sample/Prefabs/Rig.prefab")
+        );
+        assert_eq!(prefab["aliasGuids"], serde_json::json!([alias_guid]));
+        assert_eq!(
+            prefab["aliasPaths"],
+            serde_json::json!(["Packages/com.unity.sample/Prefabs/Rig.prefab"])
+        );
+
+        // Replaced package root exposes its virtual path alias and root GUID alias.
+        let root_entry = list
+            .iter()
+            .find(|e| e["path"].as_str() == Some("Packages/com.unbound.sample"))
+            .expect("package root listed");
+        assert_eq!(
+            root_entry["aliasPaths"],
+            serde_json::json!(["Packages/com.unity.sample"])
+        );
+        assert!(
+            root_entry["aliasGuids"]
+                .as_array()
+                .is_some_and(|a| a.len() == 1)
+        );
+
+        // asset-info resolves both alias GUID and virtual alias path, and rejects unknown GUIDs.
+        let info_by_alias: serde_json::Value = serde_json::from_str(
+            &super::asset_info_json(&state, &format!("{{\"guid\":\"{alias_guid}\"}}")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info_by_alias["guid"].as_str(), Some(prefab_guid));
+        assert_eq!(
+            info_by_alias["path"].as_str(),
+            Some("Packages/com.unbound.sample/Prefabs/Rig.prefab")
+        );
+
+        let info_by_vpath: serde_json::Value = serde_json::from_str(
+            &super::asset_info_json(
+                &state,
+                r#"{"path":"Packages/com.unity.sample/Prefabs/Rig.prefab"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(info_by_vpath["guid"].as_str(), Some(prefab_guid));
+
+        assert!(
+            super::asset_info_json(&state, r#"{"guid":"99999999999999999999999999999999"}"#)
+                .is_err()
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -1840,6 +1840,12 @@ namespace Unbound.Runtime
             s_HasCompleteGuidSet = true;
         }
 
+        internal static void SeedAliasPathInfo(string aliasPath, AssetInfo info)
+        {
+            if (string.IsNullOrEmpty(aliasPath) || info == null) return;
+            s_InfoByPath.TryAdd(aliasPath, info);
+        }
+
         static void CachePositiveInfo(string queryGuid, string queryPath, AssetInfo info)
         {
             if (info == null) return;
@@ -2075,14 +2081,18 @@ namespace Unbound.Runtime
             if (!s_Files.ContainsKey(guid)
                 && (expected == null || expected == typeof(GameObject) || expected == typeof(Object))
                 && TryInfoCore(guid, out var info, out _)
-                && info != null && info.MainFileId != 0
-                && TryCreateDeferredPrefabRoot(guid, info.MainFileId, expected, out var deferredRoot))
+                && info != null && info.MainFileId != 0)
             {
-                return deferredRoot;
+                string canonical = !string.IsNullOrEmpty(info.Guid) ? info.Guid : guid;
+                if (!s_Files.ContainsKey(canonical)
+                    && TryCreateDeferredPrefabRoot(canonical, info.MainFileId, expected, out var deferredRoot))
+                {
+                    return deferredRoot;
+                }
             }
             var file = LoadFile(guid);
             if (file == null) return null;
-            if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, guid);
+            if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, file.Guid ?? guid);
             if (file.DeferredPrefabRoot != null
                 && expected != null && expected != typeof(GameObject) && expected != typeof(Object))
             {
@@ -2138,7 +2148,7 @@ namespace Unbound.Runtime
         {
             var file = LoadFile(guid);
             if (file == null) return Array.Empty<Object>();
-            if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, guid);
+            if (file.HasDeferredModelHierarchy) UpgradePartialModel(file, file.Guid ?? guid);
             if (file.DeferredPrefabRoot != null) file.DeferredPrefabRoot.EnsurePrefabHydrated();
             if (file.UnloadedObjects is { Count: > 0 })
                 foreach (var unloadedId in new List<long>(file.UnloadedObjects.Keys))
@@ -2661,6 +2671,14 @@ namespace Unbound.Runtime
             if (EditorHooks.Current.IsRecordingScriptedArtifacts && !string.IsNullOrEmpty(guid))
                 EditorHooks.Current.RecordObservedScriptedAsset(guid);
             if (s_Files.TryGetValue(guid, out var loaded)) return loaded;
+            if (!string.IsNullOrEmpty(guid)
+                && s_InfoByGuid.TryGetValue(guid, out var cachedInfo)
+                && cachedInfo != null
+                && !string.IsNullOrEmpty(cachedInfo.Guid)
+                && !string.Equals(guid, cachedInfo.Guid, StringComparison.OrdinalIgnoreCase))
+            {
+                return LoadFile(cachedInfo.Guid);
+            }
             // An import's own postprocessors loading the asset: the Editor's first import has no
             // artifact to give yet (ShaderGraph's OnPreprocessAsset asks, expecting null), and the
             // asset is not imported from inside its own callbacks.
@@ -2690,6 +2708,11 @@ namespace Unbound.Runtime
                 {
                     s_Files[guid] = null;
                     return null;
+                }
+                if (!string.IsNullOrEmpty(info.Guid)
+                    && !string.Equals(guid, info.Guid, StringComparison.OrdinalIgnoreCase))
+                {
+                    return LoadFile(info.Guid);
                 }
                 // A .meta naming a ScriptedImporter that does not import the file: the
                 // extension's own importer imports it (ScriptedImports.ImportsAsset).

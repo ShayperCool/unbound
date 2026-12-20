@@ -256,6 +256,28 @@ namespace UnityEditor
         /// from the engine when next asked.</summary>
         const int RelistLimit = 64;
 
+        static void RemoveEntryAliases(Entry entry)
+        {
+            if (entry.AliasGuids != null)
+            {
+                for (int i = 0; i < entry.AliasGuids.Length; i++)
+                {
+                    var aliasGuid = entry.AliasGuids[i];
+                    if (!string.IsNullOrEmpty(aliasGuid) && s_ByGuid.TryGetValue(aliasGuid, out var owner) && owner == entry)
+                        s_ByGuid.Remove(aliasGuid);
+                }
+            }
+            if (entry.AliasPaths != null)
+            {
+                for (int i = 0; i < entry.AliasPaths.Length; i++)
+                {
+                    var aliasPath = entry.AliasPaths[i];
+                    if (!string.IsNullOrEmpty(aliasPath) && s_ByPath.TryGetValue(aliasPath, out var owner) && owner == entry)
+                        s_ByPath.Remove(aliasPath);
+                }
+            }
+        }
+
         /// <summary>The listing's entry for a path as an import left it.</summary>
         static void Relist(string path, Imported asset)
         {
@@ -271,8 +293,9 @@ namespace UnityEditor
                 InvalidateMainTypeAndScriptForGuid(old.Guid);
                 InvalidateUnicodeIconPath(old.Path);
                 s_Entries.Remove(old);
-                s_ByPath.Remove(path);
+                s_ByPath.Remove(old.Path);
                 if (s_ByGuid.TryGetValue(old.Guid, out var same) && same == old) s_ByGuid.Remove(old.Guid);
+                RemoveEntryAliases(old);
                 BumpPathTableVersion();
             }
             if (asset == null || string.IsNullOrEmpty(asset.Guid)) return;
@@ -282,6 +305,7 @@ namespace UnityEditor
                 InvalidateUnicodeIconPath(moved.Path);
                 s_Entries.Remove(moved);
                 s_ByPath.Remove(moved.Path);
+                RemoveEntryAliases(moved);
             }
             var entry = new Entry
             {

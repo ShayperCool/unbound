@@ -100,7 +100,7 @@ namespace UnityEditor
         static IEnumerable<Entry> DirectDependencies(Entry asset)
         {
             foreach (var guid in DirectGuids(asset))
-                if (!string.Equals(guid, asset.Guid, StringComparison.OrdinalIgnoreCase) && s_ByGuid.TryGetValue(guid, out var e))
+                if (s_ByGuid.TryGetValue(guid, out var e) && !string.Equals(e.Guid, asset.Guid, StringComparison.OrdinalIgnoreCase))
                     yield return e;
             if (asset.Importer == "ShaderImporter")
                 foreach (var e in DependencyShaders(asset))

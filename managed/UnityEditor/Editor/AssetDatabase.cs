@@ -38,6 +38,8 @@ namespace UnityEditor
             public long ImporterFileId { get; set; }
             public bool ImporterOverride { get; set; }
             public bool InfoComplete { get; set; }
+            public string[] AliasGuids { get; set; }
+            public string[] AliasPaths { get; set; }
 
             // Cached search metadata (populated lazily by SearchIndex, never serialized).
             internal int ListIndex;
@@ -400,15 +402,43 @@ namespace UnityEditor
             s_ByGuid = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             s_ByPath = new Dictionary<string, Entry>(StringComparer.OrdinalIgnoreCase);
             bool hasNativeInfo = false;
+            bool hasAliases = false;
             foreach (var e in s_Entries)
             {
                 s_ByGuid[e.Guid] = e;
                 s_ByPath[e.Path] = e;
                 if (!hasNativeInfo && !string.IsNullOrEmpty(e.File)) hasNativeInfo = true;
+                if (!hasAliases && ((e.AliasGuids != null && e.AliasGuids.Length > 0) || (e.AliasPaths != null && e.AliasPaths.Length > 0)))
+                    hasAliases = true;
                 // An asset listed anew, or whose name changed since, brings its name (AssetBundle names).
                 Entry was = null;
                 previous?.TryGetValue(e.Path, out was);
                 BundleListed(e, was);
+            }
+            if (hasAliases)
+            {
+                for (int i = 0; i < s_Entries.Count; i++)
+                {
+                    var e = s_Entries[i];
+                    if (e.AliasGuids != null)
+                    {
+                        for (int j = 0; j < e.AliasGuids.Length; j++)
+                        {
+                            var aliasGuid = e.AliasGuids[j];
+                            if (!string.IsNullOrEmpty(aliasGuid))
+                                s_ByGuid.TryAdd(aliasGuid, e);
+                        }
+                    }
+                    if (e.AliasPaths != null)
+                    {
+                        for (int j = 0; j < e.AliasPaths.Length; j++)
+                        {
+                            var aliasPath = e.AliasPaths[j];
+                            if (!string.IsNullOrEmpty(aliasPath))
+                                s_ByPath.TryAdd(aliasPath, e);
+                        }
+                    }
+                }
             }
             if (hasNativeInfo && AssetDatabaseRuntime.InfoOverride == null)
                 SeedRuntimeInfoCache(respectScriptedFilter: false);
@@ -436,7 +466,7 @@ namespace UnityEditor
                         && ScriptedImports.MayAffectAsset(e.Path, e.Importer, e.ImporterGuid, e.ImporterOverride);
                     if (!affectedByScripted && e.InfoComplete && !string.IsNullOrEmpty(e.File))
                     {
-                        add(e.Guid, new AssetDatabaseRuntime.AssetInfo
+                        var info = new AssetDatabaseRuntime.AssetInfo
                         {
                             Guid = e.Guid,
                             Path = e.Path,
@@ -448,11 +478,39 @@ namespace UnityEditor
                             Managed = false,
                             ListedKind = e.Kind,
                             ImporterOverride = e.ImporterOverride,
-                        }, true);
+                        };
+                        add(e.Guid, info, true);
+                        if (e.AliasGuids != null)
+                        {
+                            for (int j = 0; j < e.AliasGuids.Length; j++)
+                            {
+                                var aliasGuid = e.AliasGuids[j];
+                                if (!string.IsNullOrEmpty(aliasGuid) && s_ByGuid.TryGetValue(aliasGuid, out var owner) && owner == e)
+                                    add(aliasGuid, info, true);
+                            }
+                        }
+                        if (e.AliasPaths != null)
+                        {
+                            for (int j = 0; j < e.AliasPaths.Length; j++)
+                            {
+                                var aliasPath = e.AliasPaths[j];
+                                if (!string.IsNullOrEmpty(aliasPath) && s_ByPath.TryGetValue(aliasPath, out var owner) && owner == e)
+                                    AssetDatabaseRuntime.SeedAliasPathInfo(aliasPath, info);
+                            }
+                        }
                     }
                     else
                     {
                         add(e.Guid, null, false);
+                        if (e.AliasGuids != null)
+                        {
+                            for (int j = 0; j < e.AliasGuids.Length; j++)
+                            {
+                                var aliasGuid = e.AliasGuids[j];
+                                if (!string.IsNullOrEmpty(aliasGuid) && s_ByGuid.TryGetValue(aliasGuid, out var owner) && owner == e)
+                                    add(aliasGuid, null, false);
+                            }
+                        }
                     }
                 }
             });
@@ -602,10 +660,10 @@ namespace UnityEditor
         /// subFolders.*).</summary>
         public static string[] GetSubFolders(string path)
         {
-            path = path.TrimEnd('/');
-            if (!IsValidFolder(path)) return Array.Empty<string>();
-            path += "/";
-            var folders = Entries.Where(e => e.Kind == "folder" && e.Path.StartsWith(path, StringComparison.OrdinalIgnoreCase) && e.Path.IndexOf('/', path.Length) < 0)
+            var folder = ListedEntry(path);
+            if (folder == null || folder.Kind != "folder") return Array.Empty<string>();
+            string prefix = folder.Path + "/";
+            var folders = Entries.Where(e => e.Kind == "folder" && e.Path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && e.Path.IndexOf('/', prefix.Length) < 0)
                 .Select(e => e.Path).ToArray();
             // Names equal but for case (two folders on a case-sensitive disk) in ordinal order, so
             // the listing does not depend on the database's order.
@@ -890,6 +948,7 @@ namespace UnityEditor
             path = path.Replace('\\', '/').TrimEnd('/');
             _ = Entries;
             if (!s_ByPath.TryGetValue(path, out var e) || string.IsNullOrEmpty(e.Guid)) return false;
+            path = e.Path;
             if (MainTakenOut(path)) return true;
             if (AssetDatabaseRuntime.IsMainLoaded(e.Guid)) return false;
             // A .meta that omits its importer section (common in Unity UPM packages) resolves to
@@ -1345,7 +1404,7 @@ namespace UnityEditor
                             if (s_ByPath.TryGetValue(sanitized, out var entry))
                             {
                                 if (entry.Kind == "folder")
-                                    valid.Add(sanitized + "/");
+                                    valid.Add(entry.Path + "/");
                                 continue;
                             }
                             Debug.LogWarning($"AssetDatabase.FindAssets: Folder not found: '{sanitized}'");
@@ -1356,7 +1415,12 @@ namespace UnityEditor
                 }
                 else
                 {
-                    folders = searchInFolders.Select(f => f.TrimEnd('/') + "/").ToArray();
+                    _ = Entries;
+                    folders = searchInFolders.Select(f =>
+                    {
+                        string trimmed = f.Replace('\\', '/').TrimEnd('/');
+                        return (s_ByPath.TryGetValue(trimmed, out var entry) && entry.Kind == "folder" ? entry.Path : trimmed) + "/";
+                    }).ToArray();
                 }
             }
             var index = EnsureSearchIndex();
@@ -2376,12 +2440,14 @@ namespace UnityEditor
         {
             using var write = SessionImports.Write();
             string guidStr = guid.ToString();
-            if (SettingsAssets.ByGuid(guidStr) == null) AssetFiles.SaveFileIfDirty(guidStr);
-            InvalidateMainTypeAndScriptForGuid(guidStr);
+            Entry entry = null;
+            if (s_ByGuid != null) s_ByGuid.TryGetValue(guidStr, out entry);
+            string canonicalGuid = entry?.Guid ?? guidStr;
+            if (SettingsAssets.ByGuid(canonicalGuid) == null) AssetFiles.SaveFileIfDirty(canonicalGuid);
+            InvalidateMainTypeAndScriptForGuid(canonicalGuid);
             if (s_DependencyHashes.Count > 0)
             {
-                string path = s_ByGuid != null && s_ByGuid.TryGetValue(guidStr, out var entry) ? entry.Path : null;
-                InvalidateDependencyHash(guidStr, path);
+                InvalidateDependencyHash(canonicalGuid, entry?.Path);
             }
         }
 
