@@ -318,7 +318,7 @@ impl Extraction<'_> {
         &mut self,
         name: &str,
         dir: bool,
-        mode: u32,
+        _unix_mode: u32,
         size: u64,
         input: impl Read,
     ) -> Result<()> {
@@ -381,7 +381,7 @@ impl Extraction<'_> {
         }
         ensure!(copied == size, "File size mismatch for {name}");
         #[cfg(unix)]
-        if mode & 0o111 != 0 {
+        if _unix_mode & 0o111 != 0 {
             use std::os::unix::fs::PermissionsExt;
             output.set_permissions(fs::Permissions::from_mode(0o755))?;
         }
