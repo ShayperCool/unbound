@@ -28,6 +28,7 @@ pub struct Notice {
     pub license: String,
     pub license_url: String,
     pub size: Option<u64>,
+    license_files: blake3::Hash,
 }
 
 /// All grants are ephemeral and bound to a canonical project path. Project files can select
@@ -152,6 +153,7 @@ pub fn preview(
                 license: String::new(),
                 license_url: String::new(),
                 size: None,
+                license_files: blake3::hash(&[]),
             }),
     );
     unity.sort_by(|a, b| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
@@ -162,6 +164,7 @@ pub fn preview(
         fingerprint.update(notice.license.as_bytes());
         fingerprint.update(&[0]);
         fingerprint.update(notice.license_url.as_bytes());
+        fingerprint.update(notice.license_files.as_bytes());
     }
     for token in &grants {
         fingerprint.update(token.as_bytes());
@@ -319,6 +322,11 @@ impl Planning<'_> {
             } else {
                 "https://unity.com/legal".to_owned()
             };
+            let shown_version = if kind == PackageSource::Git {
+                request.revision.unwrap_or("Git revision").to_owned()
+            } else {
+                actual.into()
+            };
             let source = match kind {
                 PackageSource::Registry => registry.to_owned(),
                 PackageSource::BuiltIn => "Unity installation".into(),
@@ -329,7 +337,8 @@ impl Planning<'_> {
                 key,
                 Notice {
                     name: name.into(),
-                    version: actual.into(),
+                    version: shown_version,
+                    license_files: license_files(&path)?,
                     reason: reason.unwrap_or("Unity selected").into(),
                     source,
                     license,
@@ -340,6 +349,21 @@ impl Planning<'_> {
         }
         Ok((path, kind, actual.to_owned()))
     }
+}
+
+fn license_files(root: &Path) -> Result<blake3::Hash> {
+    let mut hash = blake3::Hasher::new();
+    for name in ["LICENSE.md", "LICENSE", "LICENSE.txt"] {
+        let path = root.join(name);
+        if let Ok(meta) = path.symlink_metadata()
+            && meta.is_file()
+        {
+            hash.update(name.as_bytes());
+            hash.update(&meta.len().to_le_bytes());
+            hash.update_reader(std::fs::File::open(path)?)?;
+        }
+    }
+    Ok(hash.finalize())
 }
 
 /// Identity of the request the resolver is about to satisfy, before a download or cache lookup
@@ -374,11 +398,7 @@ impl Request<'_> {
             hash.update(root.as_os_str().as_encoded_bytes());
             if root.is_dir() {
                 hash.update(&read_package_bytes(root)?);
-                for file in ["LICENSE.md", "LICENSE", "LICENSE.txt"] {
-                    if let Ok(bytes) = std::fs::read(root.join(file)) {
-                        hash.update(&bytes);
-                    }
-                }
+                hash.update(license_files(root)?.as_bytes());
             } else {
                 hash.update(&std::fs::read(root)?);
             }
@@ -391,7 +411,7 @@ impl Request<'_> {
             grants.contains(&self.token()?),
             "Unity package {}@{} was not approved. Reopen the project in Hub to review the changed dependencies.",
             self.name,
-            self.version
+            crate::git_packages::redacted(self.version)
         );
         Ok(())
     }
@@ -594,5 +614,43 @@ mod tests {
                 .to_string()
                 .contains("directly")
         );
+    }
+    #[test]
+    fn package_notices_hide_git_credentials_and_identify_locked_revision() {
+        let s = Sandbox::new("git");
+        s.write("Packages/manifest.json", r#"{"dependencies":{}}"#);
+        s.write("Packages/packages-lock.json",r#"{"dependencies":{"com.unity.example":{"version":"https://user:private@host.invalid/repo.git#main","source":"git","hash":"deadbeef"}}}"#);
+        for mode in [
+            PackageProvider::Unbound,
+            PackageProvider::Hybrid,
+            PackageProvider::Unity,
+        ] {
+            let p = s.plan(mode, &[]).unwrap();
+            assert_eq!(p.unity.len(), 1);
+            assert!(!format!("{:?}", p.unity).contains("private"));
+            if mode != PackageProvider::Unbound {
+                assert_eq!(p.unity[0].version, "deadbeef");
+            }
+        }
+    }
+
+    #[test]
+    fn cached_package_license_changes_invalidate_saved_choices() {
+        let s = Sandbox::new("cached-license");
+        s.write(
+            "Packages/manifest.json",
+            r#"{"dependencies":{"com.unity.example":"1.0.0"}}"#,
+        );
+        s.write(
+            "Library/PackageCache/com.unity.example@1.0.0/package.json",
+            r#"{"name":"com.unity.example","version":"1.0.0"}"#,
+        );
+        let before = s.plan(PackageProvider::Unity, &[]).unwrap();
+        s.write(
+            "Library/PackageCache/com.unity.example@1.0.0/LICENSE.md",
+            "new terms",
+        );
+        let after = s.plan(PackageProvider::Unity, &[]).unwrap();
+        assert_ne!(before.fingerprint, after.fingerprint);
     }
 }

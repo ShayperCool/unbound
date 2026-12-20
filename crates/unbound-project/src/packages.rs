@@ -1197,6 +1197,8 @@ fn resolve_inner(
                             .map(|json| json.version)
                             .filter(|v| !v.is_empty())
                             .unwrap_or_else(|| version.clone())
+                    } else if source == "git" && (planning.is_some() || grants.is_some()) {
+                        crate::git_packages::redacted(&version)
                     } else {
                         version.clone()
                     };
@@ -1358,7 +1360,12 @@ fn resolve_inner(
                 if let Some(plan) = planning {
                     let (root, kind, actual) = plan
                         .inspect(&request, expand, missing_reason.as_deref())
-                        .with_context(|| format!("Reading metadata for {name}@{version}"))?;
+                        .with_context(|| {
+                            format!(
+                                "Reading metadata for {name}@{}",
+                                crate::git_packages::redacted(&version)
+                            )
+                        })?;
                     if expand {
                         queue.extend(dependency_requests(&root, &builtin, planning));
                     }
@@ -1382,6 +1389,7 @@ fn resolve_inner(
             if grants.is_some() {
                 crate::launcher::report_status(&format!("Resolving package {name}"));
             }
+            let mut source_error = None;
             let mut locate = || {
                 let mut inexact = false;
                 let found = match source.as_str() {
@@ -1401,6 +1409,7 @@ fn resolve_inner(
                                 .map(|json| (root, PackageSource::LocalTarball, json.version)),
                             Err(e) => {
                                 tracing::warn!("package {name} ({version}): {e:#}");
+                                source_error = Some(e);
                                 None
                             }
                         }
@@ -1425,7 +1434,7 @@ fn resolve_inner(
                                 std::env::var_os("UNBOUND_OFFLINE").is_some(),
                             ) {
                                 Ok(root) => read_package_json(&root).map(|json| (root, json.version)),
-                                Err(e) => match other {
+                                Err(e) => match other.filter(|_| grants.is_none()) {
                                     Some((root, found)) => {
                                         tracing::warn!(
                                             "git package {name}: {e:#}; using {} (another commit than the lock's {})",
@@ -1436,6 +1445,7 @@ fn resolve_inner(
                                     }
                                     None => {
                                         tracing::warn!("git package {name}: {e:#}");
+                                        source_error = Some(e);
                                         None
                                     }
                                 },
@@ -1484,6 +1494,7 @@ fn resolve_inner(
                                 Ok(None) => fallback(cached),
                                 Err(e) => {
                                     tracing::warn!("package {name}@{version}: {e:#}");
+                                    source_error = Some(e);
                                     fallback(cached)
                                 }
                             }
@@ -1509,14 +1520,22 @@ fn resolve_inner(
                 locate()
             };
             if grants.is_some() {
+                if let Some(error) = source_error {
+                    return Err(error)
+                        .with_context(|| format!("Could not prepare {name} from {source}"));
+                }
                 anyhow::ensure!(
                     !inexact,
                     "The requested package {name}@{version} is unavailable. Check your connection and try again."
                 );
-                let (path, _, _) = found.as_ref().with_context(|| format!("Could not resolve {name}@{version} from {source}. Check the package source and retry."))?;
+                let (path, _, _) = found.as_ref().with_context(|| format!("Could not resolve {name}@{} from {source}. Check the package source and retry.",crate::git_packages::redacted(&version)))?;
+                let metadata = read_package_json(path)
+                    .with_context(|| format!("Invalid package metadata for {name}"))?;
                 anyhow::ensure!(
-                    package_name(path).as_deref() == Some(&name),
-                    "Unexpected package identity at {}",
+                    metadata.name == name && (source != "registry" || metadata.version == version),
+                    "Unexpected package {}@{} at {}",
+                    metadata.name,
+                    metadata.version,
                     path.display()
                 );
             }
@@ -1995,6 +2014,9 @@ fn download_package(
     let Some(tarball) = document["versions"][version]["dist"]["tarball"].as_str() else {
         return Ok(None);
     };
+    if crate::launcher::launched_from_hub() {
+        crate::launcher::report_status(&format!("Downloading {name} {version}"));
+    }
     tracing::info!("package {name}@{version}: downloading {tarball}");
     let bytes = crate::net::get_authorized(
         tarball,
