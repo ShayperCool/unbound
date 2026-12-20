@@ -7,8 +7,15 @@ use std::{
 };
 
 pub struct Instance {
-    _guard: File,
+    guard: File,
     activate: PathBuf,
+}
+
+impl Drop for Instance {
+    fn drop(&mut self) {
+        // A just-spawned child can briefly retain the underlying open file.
+        let _ = self.guard.unlock();
+    }
 }
 
 impl Instance {
@@ -22,10 +29,7 @@ impl Instance {
             .open(config.with_extension("lock"))?;
         let activate = config.with_extension("activate");
         match guard.try_lock() {
-            Ok(()) => Ok(Some(Self {
-                _guard: guard,
-                activate,
-            })),
+            Ok(()) => Ok(Some(Self { guard, activate })),
             Err(TryLockError::WouldBlock) => {
                 fs::write(&activate, [])?;
                 Ok(None)
@@ -58,6 +62,9 @@ mod tests {
         assert!(!first.activation_requested());
         settings.project(&project).approval = None;
         settings.save(&path).unwrap();
+        // Keep a second handle alive as happens across fork before exec.
+        #[cfg(unix)]
+        let _inherited = first.guard.try_clone().unwrap();
         drop(first);
         let _next = Instance::acquire(&path).unwrap().unwrap();
         assert_eq!(
