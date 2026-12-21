@@ -11,7 +11,17 @@ use unbound_compat::CompileMode;
 use unbound_project::Project;
 
 fn open(args: &ProjectArgs) -> Result<Project> {
-    Project::open(&args.project)
+    if args.player {
+        Project::open_with_options(
+            &args.project,
+            &unbound_project::OpenOptions {
+                skip_non_player_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+    } else {
+        Project::open(&args.project)
+    }
 }
 
 /// The `Packages/packages-lock.json` the Package Manager writes when a project has none (unless
@@ -1983,8 +1993,12 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         anyhow::bail!("--virtual-player cannot be used inside a virtual project clone");
     }
     let script = parse_script(&run)?;
-    let open_options = unbound_project::OpenOptions::from_command_line(&run.editor_args)?;
+    let mut open_options = unbound_project::OpenOptions::from_command_line(&run.editor_args)?;
+    open_options.skip_non_player_unreplaced_unity = true;
     let project = open_in_editor_with_options(args, &open_options)?;
+    if args.player {
+        unbound_build::package_gate::enforce_strict_package_gate_with_logging(&project, false)?;
+    }
     // The game's launches of the Editor's executable (crate::editor_launch).
     crate::editor_launch::install(&project.install.editor_executable());
     let command_line: Vec<String> = if run.editor_args.is_empty() {
@@ -2341,6 +2355,7 @@ pub fn prewarm(args: PrewarmArgs) -> Result<()> {
         &args.project,
         &unbound_project::OpenOptions {
             read_only: true,
+            skip_non_player_unreplaced_unity: true,
             ..Default::default()
         },
     )?;

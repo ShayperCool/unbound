@@ -5908,6 +5908,162 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
     }
 
     #[test]
+    fn desktop_build_strict_unbound_skips_editor_ide_test_packages_with_zero_unity_runtime_leak() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-ds04-strict-skip-non-player-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/windows-x86_64");
+        let out_dir = base.join("Out");
+
+        write_cross_os_project_fixture(&proj_dir, "Clean Unbound App", "Unbound", "1.0.0", false);
+
+        // Declare the 5 standard editor/IDE/test-only Unity packages plus a custom Editor-only
+        // package and a custom TestAssemblies-only package.
+        fs::write(
+            proj_dir.join("Packages/manifest.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.visualstudio": "2.0.22",
+    "com.unity.memoryprofiler": "1.1.1",
+    "com.unity.settings-manager": "2.1.0",
+    "com.unity.test-framework": "1.6.0",
+    "com.unity.test-framework.performance": "3.2.0",
+    "com.unity.custom.editoronly": "1.0.0",
+    "com.unity.custom.testonly": "1.0.0"
+  }
+}"#,
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Packages/packages-lock.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.visualstudio": { "version": "2.0.22", "source": "registry" },
+    "com.unity.memoryprofiler": { "version": "1.1.1", "source": "registry" },
+    "com.unity.settings-manager": { "version": "2.1.0", "source": "registry" },
+    "com.unity.test-framework": { "version": "1.6.0", "source": "registry" },
+    "com.unity.test-framework.performance": { "version": "3.2.0", "source": "registry" },
+    "com.unity.custom.editoronly": { "version": "1.0.0", "source": "registry" },
+    "com.unity.custom.testonly": { "version": "1.0.0", "source": "registry" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        // Populate local PackageCache with realistic layouts to verify structural classification
+        // AND prove none of their files leak into the built player output.
+        let pkg_cache = proj_dir.join("Library/PackageCache");
+        let editor_only_dir = pkg_cache.join("com.unity.custom.editoronly@1.0.0");
+        fs::create_dir_all(editor_only_dir.join("Editor")).unwrap();
+        fs::write(
+            editor_only_dir.join("package.json"),
+            r#"{"name":"com.unity.custom.editoronly","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(editor_only_dir.join("ValidationConfig.json"), "{}").unwrap();
+        fs::write(
+            editor_only_dir.join("Editor/CustomEditor.asmdef"),
+            r#"{"name":"CustomEditor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            editor_only_dir.join("Editor/CustomTool.cs"),
+            "public class CustomTool {}\n",
+        )
+        .unwrap();
+
+        let test_only_dir = pkg_cache.join("com.unity.custom.testonly@1.0.0");
+        fs::create_dir_all(test_only_dir.join("Tests")).unwrap();
+        fs::write(
+            test_only_dir.join("package.json"),
+            r#"{"name":"com.unity.custom.testonly","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            test_only_dir.join("Tests/CustomTests.asmdef"),
+            r#"{"name":"CustomTests","includePlatforms":[],"optionalUnityReferences":["TestAssemblies"]}"#,
+        )
+        .unwrap();
+        fs::write(
+            test_only_dir.join("Tests/CustomTests.cs"),
+            "public class CustomTests {}\n",
+        )
+        .unwrap();
+
+        let mem_dir = pkg_cache.join("com.unity.memoryprofiler@1.1.1");
+        fs::create_dir_all(mem_dir.join("Runtime")).unwrap();
+        fs::write(
+            mem_dir.join("package.json"),
+            r#"{"name":"com.unity.memoryprofiler","version":"1.1.1"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mem_dir.join("Runtime/Unity.MemoryProfiler.asmdef"),
+            r#"{"name":"Unity.MemoryProfiler","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            mem_dir.join("Runtime/MetadataInjector.cs"),
+            "public class MetadataInjector {}\n",
+        )
+        .unwrap();
+
+        let unbound_dir = unbound_project::unbound_dir_at(&proj_dir, None);
+        fs::create_dir_all(&unbound_dir).unwrap();
+        fs::write(
+            unbound_dir.join(unbound_project::packages::PROJECT_PROVIDER_CONFIG),
+            "provider = \"unbound\"\n",
+        )
+        .unwrap();
+
+        let minimal_pe = crate::desktop_pe::tests::build_minimal_pe32_plus(
+            PeSubsystem::WindowsCui,
+            false,
+            false,
+        );
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        let report = build_desktop(&DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out_dir.clone(),
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+        })
+        .expect("strict unbound player build must skip non-player com.unity.* packages");
+
+        assert!(report.artifact_path.exists());
+        // Verify ZERO proprietary com.unity.* artifacts entered the built output directory.
+        for entry in walkdir::WalkDir::new(&out_dir).into_iter().flatten() {
+            let p = entry.path().to_string_lossy();
+            assert!(
+                !p.contains("com.unity.")
+                    && !p.contains("MemoryProfiler")
+                    && !p.contains("TestRunner")
+                    && !p.contains("PerformanceTesting")
+                    && !p.contains("CustomTool")
+                    && !p.contains("CustomTests"),
+                "unexpected Unity package artifact leaked into player output: {p}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn windows_pe_patching_tolerates_unsupported_icon_format_and_keeps_version_info() {
         let base =
             std::env::temp_dir().join(format!("unbound-ds04-win-psd-icon-{}", std::process::id()));

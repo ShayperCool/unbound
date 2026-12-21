@@ -9,6 +9,13 @@
 //! release's rules say so no version below the Editor's own minimum for the package:
 //! [`PackageResolutionRules`]).
 pub mod hub;
+mod role;
+
+pub use role::{
+    PackageBuildRole, classify_active_package_role, classify_package_role,
+    classify_unreplaced_unity_package, format_skipped_non_player_packages_log,
+    is_well_known_non_player_unity_package,
+};
 
 use crate::install::UnityInstall;
 use crate::semver;

@@ -89,6 +89,12 @@ pub struct OpenOptions {
     /// in strict `unbound` mode or explicit `=unbound` overrides (used by `unbound doctor`,
     /// `unbound info`, and player build gate diagnostics).
     pub allow_unreplaced_unity: bool,
+    /// When `true` (and `allow_unreplaced_unity` is `false`), unreplaced non-module `com.unity.*`
+    /// packages classified as non-player (`PackageBuildRole::EditorOnly`: editor/IDE/test-only)
+    /// are skipped with an info log instead of failing `Project::open_with_options`. Explicit
+    /// `--package-override <PKG>=unbound` failures and runtime `com.unity.*` packages still fail
+    /// loudly.
+    pub skip_non_player_unreplaced_unity: bool,
 }
 
 impl OpenOptions {
@@ -773,10 +779,31 @@ impl Project {
             &package_policy,
         )?;
         if !options.allow_unreplaced_unity && !resolution.unreplaced_unity.is_empty() {
-            anyhow::bail!(
-                "{}",
-                packages::format_unreplaced_unity_error(&resolution.unreplaced_unity)
-            );
+            let mut blocking = Vec::new();
+            let mut skipped_non_player = Vec::new();
+            for unreplaced in &resolution.unreplaced_unity {
+                if options.skip_non_player_unreplaced_unity
+                    && !unreplaced.explicit_override
+                    && packages::classify_unreplaced_unity_package(unreplaced)
+                        == packages::PackageBuildRole::EditorOnly
+                {
+                    skipped_non_player.push(unreplaced.name.clone());
+                } else {
+                    blocking.push(unreplaced.clone());
+                }
+            }
+            if !blocking.is_empty() {
+                anyhow::bail!("{}", packages::format_unreplaced_unity_error(&blocking));
+            }
+            if let Some(summary) =
+                packages::format_skipped_non_player_packages_log(&skipped_non_player)
+            {
+                tracing::info!(
+                    target: "unbound::packages",
+                    skipped_count = skipped_non_player.len(),
+                    "{summary}"
+                );
+            }
         }
         if let Some(summary) =
             packages::format_package_version_upgrades_log(&resolution.package_version_upgrades)
@@ -3179,6 +3206,224 @@ mod tests {
             shader_pkgs
                 .iter()
                 .any(|(n, r)| n == "com.unity.sample" && r == &unbound_pkg_root)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_with_skip_non_player_unreplaced_unity_excludes_editor_ide_test_packages_and_rejects_runtime()
+     {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-open-skip-non-player-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("Project");
+        std::fs::create_dir_all(proj.join("Assets/Scripts")).unwrap();
+        std::fs::create_dir_all(proj.join("ProjectSettings")).unwrap();
+        std::fs::create_dir_all(proj.join("Packages")).unwrap();
+        std::fs::write(
+            proj.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Assets/Scripts/Game.cs"),
+            "using UnityEngine;\npublic class Game : MonoBehaviour {}\n",
+        )
+        .unwrap();
+
+        // Populate local PackageCache with realistic editor/IDE/test-only Unity packages,
+        // including an Editor-only asmdef package and a TestAssemblies-only package.
+        let pkg_cache = proj.join("Library/PackageCache");
+        let ide_dir = pkg_cache.join("com.unity.ide.visualstudio@2.0.22");
+        std::fs::create_dir_all(ide_dir.join("Editor")).unwrap();
+        std::fs::write(
+            ide_dir.join("package.json"),
+            r#"{"name":"com.unity.ide.visualstudio","version":"2.0.22"}"#,
+        )
+        .unwrap();
+        std::fs::write(ide_dir.join("ValidationConfig.json"), "{}").unwrap();
+        std::fs::write(
+            ide_dir.join("Editor/com.unity.ide.visualstudio.asmdef"),
+            r#"{"name":"Unity.VisualStudio.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(ide_dir.join("Editor/Ide.cs"), "public class Ide {}\n").unwrap();
+
+        let test_helper_dir = pkg_cache.join("com.unity.custom.testonly@1.0.0");
+        std::fs::create_dir_all(test_helper_dir.join("Tests")).unwrap();
+        std::fs::write(
+            test_helper_dir.join("package.json"),
+            r#"{"name":"com.unity.custom.testonly","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            test_helper_dir.join("Tests/CustomTests.asmdef"),
+            r#"{"name":"CustomTests","includePlatforms":[],"optionalUnityReferences":["TestAssemblies"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            test_helper_dir.join("Tests/TestCase.cs"),
+            "public class TestCase {}\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            proj.join("Packages/manifest.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.visualstudio": "2.0.22",
+    "com.unity.memoryprofiler": "1.1.1",
+    "com.unity.settings-manager": "2.1.0",
+    "com.unity.test-framework": "1.6.0",
+    "com.unity.test-framework.performance": "3.2.0",
+    "com.unity.custom.testonly": "1.0.0"
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Packages/packages-lock.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.visualstudio": { "version": "2.0.22", "source": "registry" },
+    "com.unity.memoryprofiler": { "version": "1.1.1", "source": "registry" },
+    "com.unity.settings-manager": { "version": "2.1.0", "source": "registry" },
+    "com.unity.test-framework": { "version": "1.6.0", "source": "registry" },
+    "com.unity.test-framework.performance": { "version": "3.2.0", "source": "registry" },
+    "com.unity.custom.testonly": { "version": "1.0.0", "source": "registry" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let strict_policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![root.join("empty-unbound-store")],
+        };
+
+        // 1. Default strict open (skip_non_player_unreplaced_unity: false) still fails loudly.
+        let default_err = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(strict_policy.clone()),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("default strict open must fail on unreplaced packages")
+        .to_string();
+        assert!(
+            default_err.contains("com.unity.ide.visualstudio"),
+            "{default_err}"
+        );
+
+        // 2. Player-style open (`skip_non_player_unreplaced_unity: true`) succeeds cleanly and
+        //    excludes ALL 6 non-player `com.unity.*` packages from `packages`, `script_graph`,
+        //    and `asset_db`.
+        let opened = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(strict_policy.clone()),
+                skip_non_player_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            !opened
+                .packages
+                .iter()
+                .any(|p| packages::is_replaceable_unity_package(&p.name)),
+            "skipped com.unity.* packages must never enter Project::packages: {:?}",
+            opened.packages.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        let graph = opened
+            .script_graph(CompileMode::Player, "Standalone")
+            .unwrap();
+        for asm in &graph.assemblies {
+            for src in &asm.sources {
+                assert!(
+                    !src.path.starts_with("Packages/com.unity."),
+                    "skipped com.unity.* source leaked into player graph: {}",
+                    src.path
+                );
+            }
+        }
+        let db = opened.asset_db();
+        assert!(
+            !db.iter().any(|a| a.path.starts_with("Packages/com.unity.")),
+            "skipped com.unity.* asset leaked into AssetDatabase"
+        );
+
+        // 3. Explicit override `com.unity.ide.visualstudio=unbound` MUST still fail loudly.
+        let mut explicit_policy = strict_policy.clone();
+        explicit_policy.overrides.insert(
+            "com.unity.ide.visualstudio".into(),
+            PackageProvider::Unbound,
+        );
+        let explicit_err = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(explicit_policy),
+                skip_non_player_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("explicit override must still fail")
+        .to_string();
+        assert!(
+            explicit_err.contains("com.unity.ide.visualstudio"),
+            "{explicit_err}"
+        );
+
+        // 4. Adding a proprietary runtime package (`com.unity.nonexistent.runtime`) MUST still
+        //    fail loudly even with `skip_non_player_unreplaced_unity: true`.
+        let rt_dir = pkg_cache.join("com.unity.nonexistent.runtime@1.2.3");
+        std::fs::create_dir_all(rt_dir.join("Runtime")).unwrap();
+        std::fs::write(
+            rt_dir.join("package.json"),
+            r#"{"name":"com.unity.nonexistent.runtime","version":"1.2.3"}"#,
+        )
+        .unwrap();
+        std::fs::write(rt_dir.join("Runtime/Core.cs"), "public class Core {}\n").unwrap();
+        std::fs::write(
+            proj.join("Packages/packages-lock.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.visualstudio": { "version": "2.0.22", "source": "registry" },
+    "com.unity.nonexistent.runtime": { "version": "1.2.3", "source": "registry" }
+  }
+}"#,
+        )
+        .unwrap();
+        let runtime_err = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(strict_policy),
+                skip_non_player_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("unreplaced runtime package must still fail")
+        .to_string();
+        assert!(
+            runtime_err.contains("com.unity.nonexistent.runtime"),
+            "{runtime_err}"
+        );
+        assert!(
+            !runtime_err.contains("com.unity.ide.visualstudio"),
+            "non-player package should not be reported as blocking: {runtime_err}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

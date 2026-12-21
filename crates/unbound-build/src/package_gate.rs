@@ -8,22 +8,18 @@
 use anyhow::Result;
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     path::{Path, PathBuf},
 };
+pub use unbound_project::packages::{PackageBuildRole, classify_package_role};
 use unbound_project::{
     PackageProvider, PackageSource, Project,
-    packages::{UnboundPackageIndex, is_replaceable_unity_package, major_minor_of},
+    packages::{
+        UnboundPackageIndex, classify_active_package_role, classify_unreplaced_unity_package,
+        format_skipped_non_player_packages_log, is_replaceable_unity_package,
+        is_well_known_non_player_unity_package, major_minor_of,
+    },
 };
-
-/// Whether a package contributes runtime artifacts to player builds or is verified strictly
-/// editor-only (or metadata-only, such as a feature bundle).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum PackageBuildRole {
-    Runtime,
-    EditorOnly,
-}
 
 /// One non-module `com.unity.*` package flagged by the strict gate or readiness audit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -55,235 +51,6 @@ pub struct ReplacedPackageSummary {
     pub unbound_version: String,
 }
 
-/// Verifies whether a package directory is strictly editor-only (zero runtime DLLs, `.cs`,
-/// shaders, native libraries, or runtime assets). Fails closed (`Runtime`) if the directory does
-/// not exist or contains any file that cannot be proven editor-only.
-pub fn classify_package_role(root: &Path) -> PackageBuildRole {
-    if !root.is_dir() {
-        return PackageBuildRole::Runtime;
-    }
-
-    let mut asmdef_editor_only: BTreeMap<PathBuf, bool> = BTreeMap::new();
-    let mut files: Vec<PathBuf> = Vec::new();
-
-    let walker = walkdir::WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| {
-            e.depth() == 0 || !unbound_project::assetdb::is_hidden(&e.file_name().to_string_lossy())
-        });
-
-    for entry in walker {
-        let Ok(entry) = entry else {
-            return PackageBuildRole::Runtime;
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path().to_path_buf();
-        if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("asmdef"))
-            && let Some(dir) = path.parent()
-        {
-            let is_ed = is_editor_only_asmdef(&path);
-            asmdef_editor_only
-                .entry(dir.to_path_buf())
-                .and_modify(|v| *v &= is_ed)
-                .or_insert(is_ed);
-        }
-        files.push(path);
-    }
-
-    for file in &files {
-        let Ok(rel) = file.strip_prefix(root) else {
-            continue;
-        };
-        // Only skip hidden Unity `~` documentation/samples folders, which Unity never imports.
-        // Do NOT blindly skip `Editor/` or `Tests/`: `.asmdef` platform filters and `.dll`
-        // PluginImporter settings apply regardless of folder name.
-        if has_ignored_tilde_folder_component(rel) {
-            continue;
-        }
-        let ext = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        if ext == "meta" {
-            continue;
-        }
-        if is_package_metadata_file(rel) {
-            continue;
-        }
-
-        let in_editor_folder = has_folder_component(rel, "Editor");
-        // Anything inside a `Resources/` folder outside `Editor/` is bundled into player builds.
-        if !in_editor_folder && has_folder_component(rel, "Resources") {
-            return PackageBuildRole::Runtime;
-        }
-
-        match ext.as_str() {
-            "asmdef" => {
-                if let Some(dir) = file.parent()
-                    && !asmdef_editor_only.get(dir).copied().unwrap_or(false)
-                {
-                    return PackageBuildRole::Runtime;
-                }
-            }
-            "asmref" => {
-                // Conservatively treat `.asmref` as runtime unless strictly inside an `Editor/`
-                // folder with no non-editor `.asmdef` owner.
-                if !in_editor_folder || owned_by_non_editor_asmdef(file, root, &asmdef_editor_only)
-                {
-                    return PackageBuildRole::Runtime;
-                }
-            }
-            "cs" => {
-                let is_ed_cs = match owning_asmdef_editor_only(file, root, &asmdef_editor_only) {
-                    Some(is_ed) => is_ed,
-                    None => in_editor_folder,
-                };
-                if !is_ed_cs {
-                    return PackageBuildRole::Runtime;
-                }
-            }
-            "dll" => {
-                if !is_editor_only_dll_plugin(file) {
-                    return PackageBuildRole::Runtime;
-                }
-            }
-            _ => {
-                // Strict allowlist outside `Editor/`: any unrecognized file (such as
-                // `Runtime/Config.json`, `Runtime/link.xml`, `Runtime/Bridge.jslib`, `.java`,
-                // `.txt`, `.shader`, assets) fails closed to `Runtime`.
-                if !in_editor_folder && !is_proven_non_runtime_file(rel, &ext) {
-                    return PackageBuildRole::Runtime;
-                }
-            }
-        }
-    }
-
-    PackageBuildRole::EditorOnly
-}
-
-fn is_package_metadata_file(rel: &Path) -> bool {
-    let mut comps = rel.components();
-    let Some(first) = comps.next() else {
-        return false;
-    };
-    if comps.next().is_some() {
-        return false;
-    }
-    let name = first.as_os_str().to_string_lossy();
-    let lower = name.to_ascii_lowercase();
-    lower == "package.json"
-        || lower == "unbound-compat.json"
-        || lower.ends_with(".md")
-        || lower.starts_with("license")
-        || lower.starts_with("third party notices")
-        || lower.starts_with("changelog")
-        || lower.starts_with("readme")
-}
-
-fn is_proven_non_runtime_file(rel: &Path, ext: &str) -> bool {
-    if ext == "md" {
-        return true;
-    }
-    if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
-        let lower = name.to_ascii_lowercase();
-        if lower.starts_with("license")
-            || lower.starts_with("third party notices")
-            || lower.starts_with("changelog")
-            || lower.starts_with("readme")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn has_folder_component(rel: &Path, target: &str) -> bool {
-    rel.parent().is_some_and(|parent| {
-        parent
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(target))
-    })
-}
-
-fn has_ignored_tilde_folder_component(rel: &Path) -> bool {
-    rel.parent().is_some_and(|parent| {
-        parent
-            .components()
-            .any(|c| c.as_os_str().to_string_lossy().ends_with('~'))
-    })
-}
-
-fn is_editor_only_asmdef(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return false;
-    };
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
-        return false;
-    };
-    let Some(include) = val.get("includePlatforms").and_then(|v| v.as_array()) else {
-        return false;
-    };
-    !include.is_empty()
-        && include
-            .iter()
-            .all(|v| v.as_str().is_some_and(|p| p == "Editor"))
-}
-
-fn owning_asmdef_editor_only(
-    file: &Path,
-    root: &Path,
-    asmdef_editor_only: &BTreeMap<PathBuf, bool>,
-) -> Option<bool> {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        if let Some(&is_ed) = asmdef_editor_only.get(dir) {
-            return Some(is_ed);
-        }
-        if dir == root {
-            break;
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
-fn owned_by_non_editor_asmdef(
-    file: &Path,
-    root: &Path,
-    asmdef_editor_only: &BTreeMap<PathBuf, bool>,
-) -> bool {
-    owning_asmdef_editor_only(file, root, asmdef_editor_only) == Some(false)
-}
-
-fn is_editor_only_dll_plugin(file: &Path) -> bool {
-    let Some(plugin) =
-        unbound_project::plugins::read_plugin(file, file.to_string_lossy().into_owned(), false)
-    else {
-        return false;
-    };
-    // Strictly editor-only only when enabled for no runtime player platform.
-    const RUNTIME_PLATFORMS: &[&str] = &[
-        "Android",
-        "iOS",
-        "WebGL",
-        "Win",
-        "Win64",
-        "OSXUniversal",
-        "Linux64",
-    ];
-    !RUNTIME_PLATFORMS
-        .iter()
-        .any(|platform| plugin.compatible_with(platform))
-}
-
 /// Audits a project's readiness for `--package-provider=unbound`, splitting unreplaced non-module
 /// `com.unity.*` packages into runtime vs editor-only.
 pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
@@ -309,7 +76,11 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
             continue;
         }
         if let Err(reason) = unbound_index.find_replacement(&pkg.name, &pkg.version) {
-            let role = classify_package_role(&pkg.root);
+            let role = if is_well_known_non_player_unity_package(&pkg.name) {
+                PackageBuildRole::EditorOnly
+            } else {
+                classify_package_role(&pkg.root)
+            };
             let entry = OffendingPackage {
                 name: pkg.name.clone(),
                 requested_major_minor: major_minor_of(&pkg.version),
@@ -325,11 +96,7 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
     }
 
     for unreplaced in &project.unreplaced_unity_packages {
-        let role = unreplaced
-            .inspected_unity_root
-            .as_deref()
-            .map(classify_package_role)
-            .unwrap_or(PackageBuildRole::Runtime);
+        let role = classify_unreplaced_unity_package(unreplaced);
         let entry = OffendingPackage {
             name: unreplaced.name.clone(),
             requested_version: unreplaced.requested_version.clone(),
@@ -355,14 +122,23 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
     }
 }
 
-/// Enforces the strict publication package gate before building a player.
+/// Enforces the strict publication package gate before building or running a player.
 ///
 /// - Always fails if an explicit `--package-override <PKG>=unbound` failed to resolve.
 /// - When `provider == PackageProvider::Unbound`, rejects the build if any active non-module
 ///   `com.unity.*` runtime package remains unreplaced or resolved from a Unity source (allowing
-///   `com.unity.modules.*` built-in engine modules and verified editor-only packages that
-///   contribute zero runtime artifacts).
+///   `com.unity.modules.*` built-in engine modules and excluded non-player editor/IDE/test-only
+///   packages that contribute zero runtime artifacts).
 pub fn enforce_strict_package_gate(project: &Project) -> Result<()> {
+    enforce_strict_package_gate_with_logging(project, true)
+}
+
+/// Same as [`enforce_strict_package_gate`], with optional suppression of the skipped-packages info
+/// log when the caller already logged it while opening the project.
+pub fn enforce_strict_package_gate_with_logging(
+    project: &Project,
+    log_skipped: bool,
+) -> Result<()> {
     let explicit_failures: Vec<_> = project
         .unreplaced_unity_packages
         .iter()
@@ -381,12 +157,9 @@ pub fn enforce_strict_package_gate(project: &Project) -> Result<()> {
     }
 
     let mut offending: Vec<OffendingPackage> = Vec::new();
+    let mut skipped_non_player: Vec<String> = Vec::new();
     for unreplaced in &project.unreplaced_unity_packages {
-        let role = unreplaced
-            .inspected_unity_root
-            .as_deref()
-            .map(classify_package_role)
-            .unwrap_or(PackageBuildRole::Runtime);
+        let role = classify_unreplaced_unity_package(unreplaced);
         if role == PackageBuildRole::Runtime {
             offending.push(OffendingPackage {
                 name: unreplaced.name.clone(),
@@ -395,14 +168,19 @@ pub fn enforce_strict_package_gate(project: &Project) -> Result<()> {
                 role,
                 reason: unreplaced.reason.clone(),
             });
+        } else {
+            skipped_non_player.push(unreplaced.name.clone());
         }
     }
 
+    // Active Unity packages inside `project.packages` (e.g. via `--package-override <pkg>=unity`)
+    // are checked strictly structurally — NEVER exempted by well-known package name — so no
+    // proprietary Unity runtime assembly, DLL, or asset can ever enter player compilation/packing.
     for pkg in &project.packages {
         if !is_replaceable_unity_package(&pkg.name) || pkg.source == PackageSource::Unbound {
             continue;
         }
-        let role = classify_package_role(&pkg.root);
+        let role = classify_active_package_role(&pkg.root, pkg.testable);
         if role == PackageBuildRole::Runtime {
             offending.push(OffendingPackage {
                 name: pkg.name.clone(),
@@ -418,6 +196,15 @@ pub fn enforce_strict_package_gate(project: &Project) -> Result<()> {
     }
 
     if offending.is_empty() {
+        if log_skipped
+            && let Some(summary) = format_skipped_non_player_packages_log(&skipped_non_player)
+        {
+            tracing::info!(
+                target: "unbound::packages",
+                skipped_count = skipped_non_player.len(),
+                "{summary}"
+            );
+        }
         return Ok(());
     }
 
@@ -615,6 +402,7 @@ fn is_non_module_unity_folder(folder: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use unbound_compat::{Profile, UnityVersion};
     use unbound_project::{
         OpenOptions, Package, PackagePolicy, Settings, UnboundCompat, UnityInstall,
@@ -926,6 +714,231 @@ mod tests {
             )
             .is_some()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strict_gate_skips_standard_editor_ide_test_packages_and_blocks_active_or_runtime_leaks() {
+        let dir = scratch_dir("editor-ide-test-skip");
+        let policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            ..Default::default()
+        };
+
+        // Create realistic on-disk layouts matching the 5 standard non-player packages + a
+        // TestAssemblies-only package.
+        let vs_root = dir.join("com.unity.ide.visualstudio@2.0.22");
+        std::fs::create_dir_all(vs_root.join("Editor")).unwrap();
+        std::fs::write(
+            vs_root.join("package.json"),
+            r#"{"name":"com.unity.ide.visualstudio","version":"2.0.22"}"#,
+        )
+        .unwrap();
+        std::fs::write(vs_root.join("ValidationConfig.json"), "{}").unwrap();
+        std::fs::write(vs_root.join("ValidationExceptions.json"), "{}").unwrap();
+        std::fs::write(
+            vs_root.join("Editor/com.unity.ide.visualstudio.asmdef"),
+            r#"{"name":"Unity.VisualStudio.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(vs_root.join("Editor/Vs.cs"), "public class Vs {}\n").unwrap();
+
+        let mem_root = dir.join("com.unity.memoryprofiler@1.1.1");
+        std::fs::create_dir_all(mem_root.join("Runtime")).unwrap();
+        std::fs::write(
+            mem_root.join("package.json"),
+            r#"{"name":"com.unity.memoryprofiler","version":"1.1.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mem_root.join("Runtime/Unity.MemoryProfiler.asmdef"),
+            r#"{"name":"Unity.MemoryProfiler","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            mem_root.join("Runtime/MetadataInjector.cs"),
+            "public class MetadataInjector {}\n",
+        )
+        .unwrap();
+
+        let settings_root = dir.join("com.unity.settings-manager@2.1.0");
+        std::fs::create_dir_all(settings_root.join("Editor")).unwrap();
+        std::fs::create_dir_all(settings_root.join("Content")).unwrap();
+        std::fs::write(
+            settings_root.join("package.json"),
+            r#"{"name":"com.unity.settings-manager","version":"2.1.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(settings_root.join("ValidationExceptions.json"), "{}").unwrap();
+        std::fs::write(settings_root.join("Content/Options.png"), b"PNG").unwrap();
+        std::fs::write(
+            settings_root.join("Editor/Unity.Settings.Editor.asmdef"),
+            r#"{"name":"Unity.Settings.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+
+        let custom_test_root = dir.join("com.unity.custom.test-helper@1.0.0");
+        std::fs::create_dir_all(custom_test_root.join("Tests")).unwrap();
+        std::fs::write(
+            custom_test_root.join("package.json"),
+            r#"{"name":"com.unity.custom.test-helper","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            custom_test_root.join("Tests/Helper.Tests.asmdef"),
+            r#"{"name":"Helper.Tests","includePlatforms":[],"optionalUnityReferences":["TestAssemblies"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            custom_test_root.join("Tests/HelperTest.cs"),
+            "public class HelperTest {}\n",
+        )
+        .unwrap();
+
+        // 1. All 5 standard non-player packages (both with inspected_unity_root and with None,
+        //    simulating a clean machine without Unity caches) plus a TestAssemblies-only package
+        //    are cleanly skipped by strict player gate.
+        let unreplaced = vec![
+            UnreplacedUnityPackage {
+                name: "com.unity.ide.visualstudio".into(),
+                requested_version: "2.0.22".into(),
+                requested_major_minor: "2.0".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: Some(vs_root.clone()),
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.memoryprofiler".into(),
+                requested_version: "1.1.1".into(),
+                requested_major_minor: "1.1".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: Some(mem_root.clone()),
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.settings-manager".into(),
+                requested_version: "2.1.0".into(),
+                requested_major_minor: "2.1".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: Some(settings_root),
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.test-framework".into(),
+                requested_version: "1.6.0".into(),
+                requested_major_minor: "1.6".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.test-framework.performance".into(),
+                requested_version: "3.2.0".into(),
+                requested_major_minor: "3.2".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.custom.test-helper".into(),
+                requested_version: "1.0.0".into(),
+                requested_major_minor: "1.0".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: Some(custom_test_root.clone()),
+            },
+        ];
+        let project = make_project(&dir, policy.clone(), Vec::new(), unreplaced.clone());
+        enforce_strict_package_gate(&project).unwrap();
+
+        let audit = audit_unbound_readiness(&project);
+        assert!(
+            audit.missing_runtime.is_empty(),
+            "{:?}",
+            audit.missing_runtime
+        );
+        assert_eq!(audit.missing_editor_only.len(), 6);
+
+        // 2. Adding a runtime package without replacement (even one whose name sounds profiler-
+        //    adjacent, such as com.unity.profiling.core) MUST still fail loudly.
+        let mut with_runtime = unreplaced.clone();
+        with_runtime.push(UnreplacedUnityPackage {
+            name: "com.unity.profiling.core".into(),
+            requested_version: "1.0.3".into(),
+            requested_major_minor: "1.0".into(),
+            reason: "no com.unbound.* replacement found".into(),
+            explicit_override: false,
+            inspected_unity_root: None,
+        });
+        let failing_runtime = make_project(&dir, policy.clone(), Vec::new(), with_runtime);
+        let err = enforce_strict_package_gate(&failing_runtime)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("com.unity.profiling.core"), "{err}");
+        assert!(!err.contains("com.unity.ide.visualstudio"), "{err}");
+        assert!(!err.contains("com.unity.memoryprofiler"), "{err}");
+
+        // 3. Explicit `--package-override com.unity.ide.visualstudio=unbound` MUST still fail.
+        let explicit_override = make_project(
+            &dir,
+            policy.clone(),
+            Vec::new(),
+            vec![UnreplacedUnityPackage {
+                name: "com.unity.ide.visualstudio".into(),
+                requested_version: "2.0.22".into(),
+                requested_major_minor: "2.0".into(),
+                reason: "no replacement".into(),
+                explicit_override: true,
+                inspected_unity_root: Some(vs_root),
+            }],
+        );
+        assert!(enforce_strict_package_gate(&explicit_override).is_err());
+
+        // 4. Security invariant: an ACTIVE Unity package in `project.packages` (e.g. via
+        //    `--package-override com.unity.memoryprofiler=unity` under global `unbound`) is NOT
+        //    exempted by the well-known name list because its `Runtime/` asmdef would enter the
+        //    player build.
+        let active_mem_leak = make_project(
+            &dir,
+            policy.clone(),
+            vec![Package {
+                name: "com.unity.memoryprofiler".into(),
+                version: "1.1.1".into(),
+                source: PackageSource::Registry,
+                root: mem_root,
+                testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
+            }],
+            Vec::new(),
+        );
+        let err = enforce_strict_package_gate(&active_mem_leak)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("com.unity.memoryprofiler"), "{err}");
+
+        // 5. Security invariant: an ACTIVE testable Unity package with `TestAssemblies` fails
+        //    closed to Runtime because `testable: true` allows compiling its test assembly.
+        let active_testable_leak = make_project(
+            &dir,
+            policy,
+            vec![Package {
+                name: "com.unity.custom.test-helper".into(),
+                version: "1.0.0".into(),
+                source: PackageSource::Embedded,
+                root: custom_test_root,
+                testable: true,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
+            }],
+            Vec::new(),
+        );
+        assert!(enforce_strict_package_gate(&active_testable_leak).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

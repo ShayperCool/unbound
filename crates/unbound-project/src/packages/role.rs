@@ -1,0 +1,593 @@
+//! Classifies `com.unity.*` packages by whether they contribute runtime artifacts to player
+//! builds or are non-player (editor-only, IDE integration, test-framework, or build tooling).
+
+use super::UnreplacedUnityPackage;
+use serde::Serialize;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
+
+/// Whether a package contributes runtime artifacts to player builds or is non-player
+/// (editor-only, IDE-only, test-only, or metadata-only such as a feature bundle).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageBuildRole {
+    Runtime,
+    EditorOnly,
+}
+
+/// Returns `true` for standard Unity Editor / IDE / test-runner / profiler / build-tooling
+/// packages that are routinely listed in `Packages/manifest.json` (or `packages-lock.json`)
+/// but are not required for player builds.
+///
+/// Used ONLY for unreplaced (excluded) packages under `--package-provider=unbound` and for
+/// readiness auditing — NEVER to allow an active Unity package inside `Project::packages` to
+/// bypass structural inspection or output origin verification.
+///
+/// Packages that ship genuine game-runtime APIs (such as `com.unity.profiling.core` or
+/// `com.unity.recorder`) are intentionally excluded from this list.
+pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
+    if name.starts_with("com.unity.ide.")
+        || name.starts_with("com.unity.test-framework.")
+        || name.starts_with("com.unity.toolchain.")
+        || name.starts_with("com.unity.sysroot.")
+    {
+        return true;
+    }
+    matches!(
+        name,
+        "com.unity.test-framework"
+            | "com.unity.testtools.codecoverage"
+            | "com.unity.settings-manager"
+            | "com.unity.memoryprofiler"
+            | "com.unity.editorcoroutines"
+            | "com.unity.searcher"
+            | "com.unity.collab-proxy"
+            | "com.unity.performance.profile-analyzer"
+            | "com.unity.mobile.android-logcat"
+            | "com.unity.device-simulator.devices"
+            | "com.unity.assetbundlebrowser"
+            | "com.unity.shaderanalysis"
+            | "com.unity.sysroot"
+            | "com.unity.services.deployment"
+            | "com.unity.services.deployment.api"
+            | "com.unity.learn.iet-framework.authoring"
+            | "com.unity.package-manager-ui"
+            | "com.unity.ui.builder"
+    )
+}
+
+/// Classifies an unreplaced (excluded) `com.unity.*` package as either `Runtime` or
+/// `EditorOnly` (non-player).
+///
+/// Because an unreplaced package is never added to `Project::packages`, zero scripts, managed
+/// DLLs, native plugins, shaders, or assets from it can enter player builds. Well-known Unity
+/// editor/IDE/test/profiler packages and packages structurally verified on disk to contain zero
+/// runtime artifacts are classified as `EditorOnly`; everything else fails closed to `Runtime`.
+pub fn classify_unreplaced_unity_package(unreplaced: &UnreplacedUnityPackage) -> PackageBuildRole {
+    if is_well_known_non_player_unity_package(&unreplaced.name) {
+        return PackageBuildRole::EditorOnly;
+    }
+    unreplaced
+        .inspected_unity_root
+        .as_deref()
+        .map(classify_package_role)
+        .unwrap_or(PackageBuildRole::Runtime)
+}
+
+/// Formats one concise structured info log line listing non-player `com.unity.*` packages skipped
+/// under `--package-provider=unbound`.
+pub fn format_skipped_non_player_packages_log(skipped: &[String]) -> Option<String> {
+    if skipped.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<&str> = skipped.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    sorted.dedup();
+    Some(format!(
+        "strict --package-provider=unbound: skipping {} non-player (editor/IDE/test-only) com.unity.* package(s): {}",
+        sorted.len(),
+        sorted.join(", ")
+    ))
+}
+
+/// Verifies whether a package directory is strictly non-player (zero runtime DLLs, `.cs`,
+/// shaders, native libraries, or runtime assets). Fails closed (`Runtime`) if the directory does
+/// not exist or contains any file that cannot be proven non-player.
+pub fn classify_package_role(root: &Path) -> PackageBuildRole {
+    classify_package_role_inner(root, true)
+}
+
+/// Structural classification for an *active* Unity package present in `Project::packages`.
+///
+/// When `testable` is `true` (embedded or listed in `manifest.json`'s `testables`), assemblies
+/// marked only with `optionalUnityReferences: ["TestAssemblies"]` could still be compiled unless
+/// gated by `UNITY_INCLUDE_TESTS` or `includePlatforms: ["Editor"]`, so they fail closed to
+/// `Runtime`.
+pub fn classify_active_package_role(root: &Path, testable: bool) -> PackageBuildRole {
+    classify_package_role_inner(root, !testable)
+}
+
+fn classify_package_role_inner(root: &Path, allow_test_assemblies: bool) -> PackageBuildRole {
+    if !root.is_dir() {
+        return PackageBuildRole::Runtime;
+    }
+
+    let mut asmdef_non_player: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    let mut files: Vec<PathBuf> = Vec::new();
+
+    let walker = walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            e.depth() == 0 || !crate::assetdb::is_hidden(&e.file_name().to_string_lossy())
+        });
+
+    for entry in walker {
+        let Ok(entry) = entry else {
+            return PackageBuildRole::Runtime;
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = entry.path().to_path_buf();
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("asmdef"))
+            && let Some(dir) = path.parent()
+        {
+            let is_non_player = is_non_player_asmdef(&path, allow_test_assemblies);
+            asmdef_non_player
+                .entry(dir.to_path_buf())
+                .and_modify(|v| *v &= is_non_player)
+                .or_insert(is_non_player);
+        }
+        files.push(path);
+    }
+
+    for file in &files {
+        let Ok(rel) = file.strip_prefix(root) else {
+            continue;
+        };
+        // Only skip hidden Unity `~` documentation/samples folders, which Unity never imports.
+        // Do NOT blindly skip `Editor/` or `Tests/`: `.asmdef` platform filters and `.dll`
+        // PluginImporter settings apply regardless of folder name.
+        if has_ignored_tilde_folder_component(rel) {
+            continue;
+        }
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+        if ext == "meta" {
+            continue;
+        }
+        if is_package_metadata_file(rel) {
+            continue;
+        }
+
+        let in_editor_folder = has_folder_component(rel, "Editor");
+        // Anything inside a `Resources/` folder outside `Editor/` is bundled into player builds.
+        if !in_editor_folder && has_folder_component(rel, "Resources") {
+            return PackageBuildRole::Runtime;
+        }
+
+        match ext.as_str() {
+            "asmdef" => {
+                if let Some(dir) = file.parent()
+                    && !asmdef_non_player.get(dir).copied().unwrap_or(false)
+                {
+                    return PackageBuildRole::Runtime;
+                }
+            }
+            "asmref" => {
+                // Conservatively treat `.asmref` as runtime unless strictly inside an `Editor/`
+                // folder with no non-editor `.asmdef` owner.
+                if !in_editor_folder || owned_by_runtime_asmdef(file, root, &asmdef_non_player) {
+                    return PackageBuildRole::Runtime;
+                }
+            }
+            "cs" => {
+                let is_non_player_cs =
+                    match owning_asmdef_non_player(file, root, &asmdef_non_player) {
+                        Some(is_np) => is_np,
+                        None => in_editor_folder,
+                    };
+                if !is_non_player_cs {
+                    return PackageBuildRole::Runtime;
+                }
+            }
+            "dll" => {
+                if !is_editor_only_dll_plugin(file) {
+                    return PackageBuildRole::Runtime;
+                }
+            }
+            _ => {
+                // Strict allowlist outside `Editor/`: any unrecognized file (such as
+                // `Runtime/Config.json`, `Runtime/link.xml`, `Runtime/Bridge.jslib`, `.java`,
+                // `.txt`, `.shader`, assets) fails closed to `Runtime`.
+                if !in_editor_folder && !is_proven_non_runtime_file(rel, &ext) {
+                    return PackageBuildRole::Runtime;
+                }
+            }
+        }
+    }
+
+    PackageBuildRole::EditorOnly
+}
+
+fn is_package_metadata_file(rel: &Path) -> bool {
+    let mut comps = rel.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    if comps.next().is_some() {
+        return false;
+    }
+    let name = first.as_os_str().to_string_lossy();
+    let lower = name.to_ascii_lowercase();
+    lower == "package.json"
+        || lower == "unbound-compat.json"
+        || lower == "validationconfig.json"
+        || lower == "validationexceptions.json"
+        || lower.ends_with(".md")
+        || lower.starts_with("license")
+        || lower.starts_with("third party notices")
+        || lower.starts_with("thirdpartynotices")
+        || lower.starts_with("changelog")
+        || lower.starts_with("readme")
+}
+
+fn is_proven_non_runtime_file(rel: &Path, ext: &str) -> bool {
+    if ext == "md" {
+        return true;
+    }
+    if let Some(name) = rel.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if lower.starts_with("license")
+            || lower.starts_with("third party notices")
+            || lower.starts_with("thirdpartynotices")
+            || lower.starts_with("changelog")
+            || lower.starts_with("readme")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_folder_component(rel: &Path, target: &str) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(target))
+    })
+}
+
+fn has_ignored_tilde_folder_component(rel: &Path) -> bool {
+    rel.parent().is_some_and(|parent| {
+        parent
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().ends_with('~'))
+    })
+}
+
+fn is_non_player_asmdef(path: &Path, allow_test_assemblies: bool) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return false;
+    };
+    if let Some(include) = val.get("includePlatforms").and_then(|v| v.as_array())
+        && !include.is_empty()
+        && include
+            .iter()
+            .all(|v| v.as_str().is_some_and(|p| p == "Editor"))
+    {
+        return true;
+    }
+    if allow_test_assemblies
+        && let Some(opt_refs) = val
+            .get("optionalUnityReferences")
+            .and_then(|v| v.as_array())
+        && opt_refs
+            .iter()
+            .any(|v| v.as_str().is_some_and(|r| r == "TestAssemblies"))
+    {
+        return true;
+    }
+    // `defineConstraints` are ANDed in Unity: an exact unconditional `UNITY_EDITOR` or
+    // `UNITY_INCLUDE_TESTS` constraint prevents compilation in standard player builds.
+    // Compound expressions (such as `UNITY_EDITOR || RUNTIME_FLAG`) and negations intentionally
+    // do not match and fail closed to `Runtime`.
+    if let Some(constraints) = val.get("defineConstraints").and_then(|v| v.as_array())
+        && constraints.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|c| matches!(c.trim(), "UNITY_EDITOR" | "UNITY_INCLUDE_TESTS"))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn owning_asmdef_non_player(
+    file: &Path,
+    root: &Path,
+    asmdef_non_player: &BTreeMap<PathBuf, bool>,
+) -> Option<bool> {
+    let mut cur = file.parent();
+    while let Some(dir) = cur {
+        if let Some(&is_np) = asmdef_non_player.get(dir) {
+            return Some(is_np);
+        }
+        if dir == root {
+            break;
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
+fn owned_by_runtime_asmdef(
+    file: &Path,
+    root: &Path,
+    asmdef_non_player: &BTreeMap<PathBuf, bool>,
+) -> bool {
+    owning_asmdef_non_player(file, root, asmdef_non_player) == Some(false)
+}
+
+fn is_editor_only_dll_plugin(file: &Path) -> bool {
+    let Some(plugin) =
+        crate::plugins::read_plugin(file, file.to_string_lossy().into_owned(), false)
+    else {
+        return false;
+    };
+    // Strictly editor-only only when enabled for no runtime player platform.
+    const RUNTIME_PLATFORMS: &[&str] = &[
+        "Android",
+        "iOS",
+        "WebGL",
+        "Win",
+        "Win64",
+        "OSXUniversal",
+        "Linux64",
+    ];
+    !RUNTIME_PLATFORMS
+        .iter()
+        .any(|platform| plugin.compatible_with(platform))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-pkg-role-{label}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn classifies_editor_ide_and_test_asmdefs_and_validation_metadata() {
+        let dir = scratch_dir("editor-and-tests");
+
+        // 1. IDE package with root ValidationConfig.json / ValidationExceptions.json + Editor asmdef.
+        let ide_pkg = dir.join("com.unity.custom.ide");
+        std::fs::create_dir_all(ide_pkg.join("Editor")).unwrap();
+        std::fs::write(
+            ide_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.ide","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(ide_pkg.join("ValidationConfig.json"), "{}").unwrap();
+        std::fs::write(ide_pkg.join("ValidationExceptions.json"), "{}").unwrap();
+        std::fs::write(
+            ide_pkg.join("Editor/Ide.asmdef"),
+            r#"{"name":"Ide.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(ide_pkg.join("Editor/Ide.cs"), "public class Ide {}\n").unwrap();
+        assert_eq!(
+            classify_package_role(&ide_pkg),
+            PackageBuildRole::EditorOnly
+        );
+
+        // 2. Test-only asmdef via optionalUnityReferences: ["TestAssemblies"].
+        let test_pkg = dir.join("com.unity.custom.tests");
+        std::fs::create_dir_all(test_pkg.join("Tests/Runtime")).unwrap();
+        std::fs::write(
+            test_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.tests","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            test_pkg.join("Tests/Runtime/Custom.Tests.asmdef"),
+            r#"{"name":"Custom.Tests","includePlatforms":[],"optionalUnityReferences":["TestAssemblies"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            test_pkg.join("Tests/Runtime/SampleTest.cs"),
+            "public class SampleTest {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&test_pkg),
+            PackageBuildRole::EditorOnly
+        );
+        assert_eq!(
+            classify_active_package_role(&test_pkg, false),
+            PackageBuildRole::EditorOnly
+        );
+        // Active testable packages with TestAssemblies fail closed to Runtime.
+        assert_eq!(
+            classify_active_package_role(&test_pkg, true),
+            PackageBuildRole::Runtime
+        );
+
+        // 3. Test-only asmdef via exact defineConstraints: ["UNITY_INCLUDE_TESTS"].
+        let define_test_pkg = dir.join("com.unity.custom.define-tests");
+        std::fs::create_dir_all(define_test_pkg.join("Tests")).unwrap();
+        std::fs::write(
+            define_test_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.define-tests","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            define_test_pkg.join("Tests/DefineTests.asmdef"),
+            r#"{"name":"DefineTests","includePlatforms":[],"defineConstraints":["UNITY_INCLUDE_TESTS"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            define_test_pkg.join("Tests/Test.cs"),
+            "public class Test {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&define_test_pkg),
+            PackageBuildRole::EditorOnly
+        );
+
+        // 4. Negative controls: compound OR defineConstraint and negated defineConstraint fail closed.
+        let or_constraint_pkg = dir.join("com.unity.custom.or-constraint");
+        std::fs::create_dir_all(or_constraint_pkg.join("Runtime")).unwrap();
+        std::fs::write(
+            or_constraint_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.or-constraint","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            or_constraint_pkg.join("Runtime/Or.asmdef"),
+            r#"{"name":"Or","includePlatforms":[],"defineConstraints":["UNITY_EDITOR || MY_RUNTIME_FLAG"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            or_constraint_pkg.join("Runtime/Or.cs"),
+            "public class Or {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&or_constraint_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        let negated_constraint_pkg = dir.join("com.unity.custom.neg-constraint");
+        std::fs::create_dir_all(negated_constraint_pkg.join("Runtime")).unwrap();
+        std::fs::write(
+            negated_constraint_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.neg-constraint","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            negated_constraint_pkg.join("Runtime/Neg.asmdef"),
+            r#"{"name":"Neg","includePlatforms":[],"defineConstraints":["!UNITY_EDITOR"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            negated_constraint_pkg.join("Runtime/Neg.cs"),
+            "public class Neg {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&negated_constraint_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        // 5. Negative control: Runtime/ValidationConfig.json is NOT root metadata -> Runtime.
+        let nested_json_pkg = dir.join("com.unity.custom.nested-json");
+        std::fs::create_dir_all(nested_json_pkg.join("Runtime")).unwrap();
+        std::fs::write(
+            nested_json_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.nested-json","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(nested_json_pkg.join("Runtime/ValidationConfig.json"), "{}").unwrap();
+        assert_eq!(
+            classify_package_role(&nested_json_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn well_known_non_player_list_allows_editor_ide_test_tools_and_rejects_runtime_packages() {
+        for expected_non_player in [
+            "com.unity.ide.visualstudio",
+            "com.unity.ide.rider",
+            "com.unity.ide.vscode",
+            "com.unity.memoryprofiler",
+            "com.unity.settings-manager",
+            "com.unity.test-framework",
+            "com.unity.test-framework.performance",
+            "com.unity.collab-proxy",
+            "com.unity.searcher",
+            "com.unity.editorcoroutines",
+            "com.unity.performance.profile-analyzer",
+            "com.unity.mobile.android-logcat",
+            "com.unity.testtools.codecoverage",
+        ] {
+            assert!(
+                is_well_known_non_player_unity_package(expected_non_player),
+                "expected {expected_non_player} to be classified as non-player"
+            );
+            // Even without any local Unity cache (`inspected_unity_root: None`), excluded
+            // well-known non-player packages classify as EditorOnly.
+            let unreplaced = UnreplacedUnityPackage {
+                name: expected_non_player.to_string(),
+                requested_version: "1.0.0".to_string(),
+                requested_major_minor: "1.0".to_string(),
+                reason: "no replacement".to_string(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            };
+            assert_eq!(
+                classify_unreplaced_unity_package(&unreplaced),
+                PackageBuildRole::EditorOnly,
+                "expected unreplaced {expected_non_player} to classify as EditorOnly"
+            );
+        }
+
+        // Runtime Unity packages must NEVER be treated as well-known non-player packages.
+        for runtime_pkg in [
+            "com.unity.profiling.core",
+            "com.unity.recorder",
+            "com.unity.ads",
+            "com.unity.cinemachine",
+            "com.unity.inputsystem",
+            "com.unity.ugui",
+            "com.unity.render-pipelines.universal",
+            "com.unity.services.economy",
+            "com.unity.visualscripting",
+            "com.unity.nonexistent.runtime",
+        ] {
+            assert!(
+                !is_well_known_non_player_unity_package(runtime_pkg),
+                "runtime package {runtime_pkg} must not be classified as non-player"
+            );
+            let unreplaced = UnreplacedUnityPackage {
+                name: runtime_pkg.to_string(),
+                requested_version: "1.0.0".to_string(),
+                requested_major_minor: "1.0".to_string(),
+                reason: "no replacement".to_string(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            };
+            assert_eq!(
+                classify_unreplaced_unity_package(&unreplaced),
+                PackageBuildRole::Runtime,
+                "expected unreplaced {runtime_pkg} to fail closed to Runtime"
+            );
+        }
+    }
+}

@@ -904,7 +904,13 @@ fn prepare_editor_build_domain(
 pub fn run_execute_method(args: &ExecuteMethodArgs) -> Result<ExecuteMethodReport> {
     let project_root = fs::canonicalize(&args.project)
         .with_context(|| format!("resolving project path {}", args.project.display()))?;
-    let project = Project::open(&project_root)?;
+    let project = Project::open_with_options(
+        &project_root,
+        &unbound_project::OpenOptions {
+            skip_non_player_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )?;
 
     let inferred_target = args
         .target
