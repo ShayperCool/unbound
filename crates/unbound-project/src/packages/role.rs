@@ -122,21 +122,50 @@ fn classify_package_role_inner(root: &Path, allow_test_assemblies: bool) -> Pack
     let mut asmdef_non_player: BTreeMap<PathBuf, bool> = BTreeMap::new();
     let mut files: Vec<PathBuf> = Vec::new();
 
-    let walker = walkdir::WalkDir::new(root)
+    let mut walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
             e.depth() == 0 || !crate::assetdb::is_hidden(&e.file_name().to_string_lossy())
         });
 
-    for entry in walker {
+    while let Some(entry) = walker.next() {
         let Ok(entry) = entry else {
             return PackageBuildRole::Runtime;
         };
+        // Fail closed on any symlink inside the package: script/plugin walkers follow symlinks,
+        // so a symlinked runtime file or directory would otherwise be silently skipped here.
+        if entry.depth() > 0 && entry.file_type().is_symlink() {
+            return PackageBuildRole::Runtime;
+        }
+        let path = entry.path().to_path_buf();
+        if entry.depth() > 0 && entry.file_type().is_dir() {
+            let Ok(rel) = path.strip_prefix(root) else {
+                return PackageBuildRole::Runtime;
+            };
+            // Skip hidden Unity `~` documentation/samples folders, which Unity never imports.
+            if entry.file_name().to_string_lossy().ends_with('~') {
+                walker.skip_current_dir();
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_default();
+            if crate::plugin_defaults::FOLDER_PLUGIN_EXTENSIONS.contains(&ext.as_str()) {
+                if !is_editor_only_plugin(&path, rel, &ext) {
+                    return PackageBuildRole::Runtime;
+                }
+                // Folder plugin itself was verified strictly editor-only via its PluginImporter
+                // `.meta`; skip descending into its internal payload files.
+                walker.skip_current_dir();
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.path().to_path_buf();
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -189,11 +218,15 @@ fn classify_package_role_inner(root: &Path, allow_test_assemblies: bool) -> Pack
                 }
             }
             "asmref" => {
-                // Conservatively treat `.asmref` as runtime unless strictly inside an `Editor/`
-                // folder with no non-editor `.asmdef` owner.
-                if !in_editor_folder || owned_by_runtime_asmdef(file, root, &asmdef_non_player) {
-                    return PackageBuildRole::Runtime;
-                }
+                // `.asmref` attaches its folder's `.cs` files to a referenced assembly (which
+                // can be any runtime assembly, overriding `Editor/` folder placement and any
+                // parent `.asmdef`). Always fail closed to `Runtime`.
+                return PackageBuildRole::Runtime;
+            }
+            "rsp" => {
+                // Response files (`csc.rsp`, etc.) can inject `-define:` directives into assembly
+                // `defineConstraints` evaluation even when placed inside `Editor/`. Fail closed.
+                return PackageBuildRole::Runtime;
             }
             "cs" => {
                 let is_non_player_cs =
@@ -205,8 +238,8 @@ fn classify_package_role_inner(root: &Path, allow_test_assemblies: bool) -> Pack
                     return PackageBuildRole::Runtime;
                 }
             }
-            "dll" | "so" | "dylib" | "a" | "aar" | "jar" => {
-                if !is_editor_only_plugin(file, rel, &ext) {
+            ext if is_plugin_file_extension(ext) => {
+                if !is_editor_only_plugin(file, rel, ext) {
                     return PackageBuildRole::Runtime;
                 }
             }
@@ -284,8 +317,7 @@ fn is_non_player_asmdef(path: &Path, allow_test_assemblies: bool) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
-    let text = text.strip_prefix('\u{FEFF}').unwrap_or(&text);
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+    let Ok(val) = crate::assemblies::parse_lenient_json::<serde_json::Value>(&text) else {
         return false;
     };
     if let Some(include) = val.get("includePlatforms").and_then(|v| v.as_array())
@@ -306,14 +338,16 @@ fn is_non_player_asmdef(path: &Path, allow_test_assemblies: bool) -> bool {
     {
         return true;
     }
-    // `defineConstraints` are ANDed in Unity: an exact unconditional `UNITY_EDITOR` or
-    // `UNITY_INCLUDE_TESTS` constraint prevents compilation in standard player builds.
-    // Compound expressions (such as `UNITY_EDITOR || RUNTIME_FLAG`) and negations intentionally
-    // do not match and fail closed to `Runtime`.
+    // `defineConstraints` are ANDed in Unity: an exact unconditional `UNITY_EDITOR` (or
+    // `UNITY_INCLUDE_TESTS` when test assemblies are not compiled) constraint prevents compilation
+    // in standard player builds. Compound expressions (such as `UNITY_EDITOR || RUNTIME_FLAG`) and
+    // negations intentionally do not match and fail closed to `Runtime`.
     if let Some(constraints) = val.get("defineConstraints").and_then(|v| v.as_array())
         && constraints.iter().any(|v| {
-            v.as_str()
-                .is_some_and(|c| matches!(c.trim(), "UNITY_EDITOR" | "UNITY_INCLUDE_TESTS"))
+            v.as_str().is_some_and(|c| {
+                let c = c.trim();
+                c == "UNITY_EDITOR" || (allow_test_assemblies && c == "UNITY_INCLUDE_TESTS")
+            })
         })
     {
         return true;
@@ -339,16 +373,12 @@ fn owning_asmdef_non_player(
     None
 }
 
-fn owned_by_runtime_asmdef(
-    file: &Path,
-    root: &Path,
-    asmdef_non_player: &BTreeMap<PathBuf, bool>,
-) -> bool {
-    owning_asmdef_non_player(file, root, asmdef_non_player) == Some(false)
+fn is_plugin_file_extension(ext: &str) -> bool {
+    crate::plugin_defaults::PLUGIN_FILE_EXTENSIONS.contains(&ext) || matches!(ext, "bundle" | "hpp")
 }
 
 fn is_editor_only_plugin(file: &Path, rel: &Path, ext: &str) -> bool {
-    let unity_rel = crate::unity_path(rel);
+    let unity_rel = format!("Packages/_pkg/{}", crate::unity_path(rel));
     let plugin = if ext == "dll" {
         crate::plugins::read_plugin(file, unity_rel.clone(), false)
             .or_else(|| crate::plugins::native_plugin(file, &unity_rel))
@@ -358,19 +388,7 @@ fn is_editor_only_plugin(file: &Path, rel: &Path, ext: &str) -> bool {
     let Some(plugin) = plugin else {
         return false;
     };
-    // Strictly editor-only only when enabled for no runtime player platform.
-    const RUNTIME_PLATFORMS: &[&str] = &[
-        "Android",
-        "iOS",
-        "WebGL",
-        "Win",
-        "Win64",
-        "OSXUniversal",
-        "Linux64",
-    ];
-    !RUNTIME_PLATFORMS
-        .iter()
-        .any(|platform| plugin.compatible_with(platform))
+    plugin.is_strictly_editor_only()
 }
 
 #[cfg(test)]
@@ -618,6 +636,307 @@ PluginImporter:
             classify_package_role(&native_without_meta),
             PackageBuildRole::Runtime
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_structural_bypasses_symlinks_asmref_plugins_analyzers_and_asmdef_edge_cases() {
+        let dir = scratch_dir("structural-bypasses");
+
+        // 1. Symlink inside package fails closed to Runtime (both file and directory symlinks).
+        #[cfg(unix)]
+        {
+            let outside = dir.join("outside-runtime");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("Leak.cs"), "public class Leak {}\n").unwrap();
+
+            let sym_file_pkg = dir.join("com.unity.custom.sym-file");
+            std::fs::create_dir_all(&sym_file_pkg).unwrap();
+            std::fs::write(
+                sym_file_pkg.join("package.json"),
+                r#"{"name":"com.unity.custom.sym-file","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(outside.join("Leak.cs"), sym_file_pkg.join("Leak.cs"))
+                .unwrap();
+            assert_eq!(
+                classify_package_role(&sym_file_pkg),
+                PackageBuildRole::Runtime
+            );
+
+            let sym_dir_pkg = dir.join("com.unity.custom.sym-dir");
+            std::fs::create_dir_all(&sym_dir_pkg).unwrap();
+            std::fs::write(
+                sym_dir_pkg.join("package.json"),
+                r#"{"name":"com.unity.custom.sym-dir","version":"1.0.0"}"#,
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside, sym_dir_pkg.join("Runtime")).unwrap();
+            assert_eq!(
+                classify_package_role(&sym_dir_pkg),
+                PackageBuildRole::Runtime
+            );
+        }
+
+        // 2. `.asmref` inside `Editor/` fails closed to Runtime (even under an Editor-only asmdef).
+        let asmref_pkg = dir.join("com.unity.custom.asmref-in-editor");
+        std::fs::create_dir_all(asmref_pkg.join("Editor/Sub")).unwrap();
+        std::fs::write(
+            asmref_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.asmref-in-editor","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            asmref_pkg.join("Editor/Pkg.Editor.asmdef"),
+            r#"{"name":"Pkg.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            asmref_pkg.join("Editor/Sub/Link.asmref"),
+            r#"{"reference":"SomeRuntimeAsm"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            asmref_pkg.join("Editor/Sub/Leak.cs"),
+            "public class Leak {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&asmref_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        // 3. Folder plugin (`.framework`) and native source (`.mm`) inside `Editor/` with iOS
+        //    enabled fail closed to Runtime; an editor-only `.bundle` classifies as EditorOnly.
+        let ios_framework_pkg = dir.join("com.unity.custom.ios-framework-in-editor");
+        std::fs::create_dir_all(ios_framework_pkg.join("Editor/Sdk.framework")).unwrap();
+        std::fs::write(
+            ios_framework_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.ios-framework-in-editor","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(ios_framework_pkg.join("Editor/Sdk.framework/Sdk"), b"MACHO").unwrap();
+        std::fs::write(
+            ios_framework_pkg.join("Editor/Sdk.framework.meta"),
+            r#"fileFormatVersion: 2
+guid: 663def677815a3a408a3f8435fef7057
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      iPhone: iOS
+    second:
+      enabled: 1
+      settings: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&ios_framework_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        let ios_mm_pkg = dir.join("com.unity.custom.ios-mm-in-editor");
+        std::fs::create_dir_all(ios_mm_pkg.join("Editor")).unwrap();
+        std::fs::write(
+            ios_mm_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.ios-mm-in-editor","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(ios_mm_pkg.join("Editor/Bridge.mm"), "void f() {}\n").unwrap();
+        std::fs::write(
+            ios_mm_pkg.join("Editor/Bridge.mm.meta"),
+            r#"fileFormatVersion: 2
+guid: 763def677815a3a408a3f8435fef7057
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      iPhone: iOS
+    second:
+      enabled: 1
+      settings: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&ios_mm_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        let editor_bundle_pkg = dir.join("com.unity.custom.editor-bundle");
+        std::fs::create_dir_all(editor_bundle_pkg.join("Plugins/macOS/Tool.bundle/Contents/MacOS"))
+            .unwrap();
+        std::fs::write(
+            editor_bundle_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.editor-bundle","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            editor_bundle_pkg.join("Plugins/macOS/Tool.bundle/Contents/MacOS/Tool"),
+            b"MACHO",
+        )
+        .unwrap();
+        std::fs::write(
+            editor_bundle_pkg.join("Plugins/macOS/Tool.bundle.meta"),
+            r#"fileFormatVersion: 2
+guid: 863def677815a3a408a3f8435fef7057
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      Editor: Editor
+    second:
+      enabled: 1
+      settings:
+        OS: OSX
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&editor_bundle_pkg),
+            PackageBuildRole::EditorOnly
+        );
+
+        // 4. RoslynAnalyzer DLL (even with all platforms disabled) fails closed to Runtime.
+        let analyzer_pkg = dir.join("com.unity.custom.roslyn-analyzer");
+        std::fs::create_dir_all(analyzer_pkg.join("Editor")).unwrap();
+        std::fs::write(
+            analyzer_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.roslyn-analyzer","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(analyzer_pkg.join("Editor/Gen.dll"), b"DLL").unwrap();
+        std::fs::write(
+            analyzer_pkg.join("Editor/Gen.dll.meta"),
+            r#"fileFormatVersion: 2
+guid: 963def677815a3a408a3f8435fef7057
+labels:
+- RoslynAnalyzer
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&analyzer_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        // 5. Non-standard runtime platform (VisionOS / PS5) fails closed to Runtime.
+        let vision_pkg = dir.join("com.unity.custom.visionos-plugin");
+        std::fs::create_dir_all(vision_pkg.join("Plugins")).unwrap();
+        std::fs::write(
+            vision_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.visionos-plugin","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(vision_pkg.join("Plugins/libVis.a"), b"ARCH").unwrap();
+        std::fs::write(
+            vision_pkg.join("Plugins/libVis.a.meta"),
+            r#"fileFormatVersion: 2
+guid: a63def677815a3a408a3f8435fef7057
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      VisionOS: VisionOS
+    second:
+      enabled: 1
+      settings: {}
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&vision_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        // 6. Duplicate JSON key in `.asmdef` follows FirstWins (matching assemblies.rs):
+        //    first `includePlatforms: []` makes it a runtime assembly despite a later `["Editor"]`.
+        let dup_key_pkg = dir.join("com.unity.custom.dup-key-asmdef");
+        std::fs::create_dir_all(dup_key_pkg.join("Editor")).unwrap();
+        std::fs::write(
+            dup_key_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.dup-key-asmdef","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dup_key_pkg.join("Editor/Dup.asmdef"),
+            r#"{"name":"Dup","includePlatforms":[],"includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(dup_key_pkg.join("Editor/Dup.cs"), "public class Dup {}\n").unwrap();
+        assert_eq!(
+            classify_package_role(&dup_key_pkg),
+            PackageBuildRole::Runtime
+        );
+
+        // 7. `defineConstraints: ["UNITY_INCLUDE_TESTS"]` fails closed for active testable packages.
+        let testable_define_pkg = dir.join("com.unity.custom.testable-define");
+        std::fs::create_dir_all(testable_define_pkg.join("Tests")).unwrap();
+        std::fs::write(
+            testable_define_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.testable-define","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            testable_define_pkg.join("Tests/T.asmdef"),
+            r#"{"name":"T","includePlatforms":[],"defineConstraints":["UNITY_INCLUDE_TESTS"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            testable_define_pkg.join("Tests/T.cs"),
+            "public class T {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_active_package_role(&testable_define_pkg, false),
+            PackageBuildRole::EditorOnly
+        );
+        assert_eq!(
+            classify_active_package_role(&testable_define_pkg, true),
+            PackageBuildRole::Runtime
+        );
+
+        // 8. `Editor/csc.rsp` fails closed to Runtime (could inject `-define:UNITY_EDITOR`).
+        let rsp_pkg = dir.join("com.unity.custom.rsp-in-editor");
+        std::fs::create_dir_all(rsp_pkg.join("Editor")).unwrap();
+        std::fs::write(
+            rsp_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.rsp-in-editor","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(rsp_pkg.join("Editor/csc.rsp"), "-define:UNITY_EDITOR\n").unwrap();
+        std::fs::write(
+            rsp_pkg.join("Editor/Foo.asmdef"),
+            r#"{"name":"Foo","includePlatforms":[],"defineConstraints":["UNITY_EDITOR"]}"#,
+        )
+        .unwrap();
+        std::fs::write(rsp_pkg.join("Editor/Foo.cs"), "public class Foo {}\n").unwrap();
+        assert_eq!(classify_package_role(&rsp_pkg), PackageBuildRole::Runtime);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

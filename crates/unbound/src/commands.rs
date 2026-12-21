@@ -117,6 +117,9 @@ fn open_in_editor_with_options(
 ) -> Result<Project> {
     let total_start = Instant::now();
     let project = Project::open_with_options(&args.project, options)?;
+    if args.player {
+        unbound_build::package_gate::enforce_strict_package_gate_with_logging(&project, false)?;
+    }
     let open_elapsed = total_start.elapsed();
     if options.read_only {
         return Ok(project);
@@ -1996,11 +1999,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     }
     let script = parse_script(&run)?;
     let mut open_options = unbound_project::OpenOptions::from_command_line(&run.editor_args)?;
-    open_options.skip_non_player_unreplaced_unity = true;
+    open_options.skip_non_player_unreplaced_unity = args.player;
     let project = open_in_editor_with_options(args, &open_options)?;
-    if args.player {
-        unbound_build::package_gate::enforce_strict_package_gate_with_logging(&project, false)?;
-    }
     // The game's launches of the Editor's executable (crate::editor_launch).
     crate::editor_launch::install(&project.install.editor_executable());
     let command_line: Vec<String> = if run.editor_args.is_empty() {

@@ -103,6 +103,64 @@ impl Plugin {
         let settings = self.platform_entry(platform)?.get("settings")?;
         settings.get(key)?.as_str().map(String::from)
     }
+
+    /// Returns `true` only when the plugin is NOT a Roslyn analyzer, has explicit or defaulted
+    /// `platformData`, has `Any` disabled, and has no non-`Editor` platform enabled.
+    /// Fails closed (`false`) if `platformData` is missing, empty, or malformed.
+    pub fn is_strictly_editor_only(&self) -> bool {
+        if self.analyzer {
+            return false;
+        }
+        if self.platform_enabled("Any").unwrap_or(false) {
+            return false;
+        }
+        let is_editor_pair = |first: &unbound_yaml::Map| {
+            let has_editor = first
+                .iter()
+                .any(|(group, name)| group == "Editor" || name.as_str() == Some("Editor"));
+            has_editor
+                && first.iter().all(|(group, name)| {
+                    (group == "Editor" || group.is_empty())
+                        && name.as_str().is_none_or(|n| n.is_empty() || n == "Editor")
+                })
+        };
+        let entry_enabled =
+            |val: &Value| val.get("enabled").and_then(Value::as_bool).unwrap_or(false);
+        let pair_item_ok = |item: &Value| {
+            let Some(first) = item.get("first").and_then(Value::as_map) else {
+                return false;
+            };
+            let Some(second) = item.get("second") else {
+                return false;
+            };
+            !entry_enabled(second) || is_editor_pair(first)
+        };
+
+        match self.importer.get("platformData") {
+            Some(Value::Map(map)) => {
+                if map.is_empty() {
+                    return false;
+                }
+                for (key, val) in map.iter() {
+                    if key == "data" {
+                        if !pair_item_ok(val) {
+                            return false;
+                        }
+                    } else if entry_enabled(val) && key != "Editor" {
+                        return false;
+                    }
+                }
+                true
+            }
+            Some(Value::Seq(items)) => {
+                if items.is_empty() {
+                    return false;
+                }
+                items.iter().all(pair_item_ok)
+            }
+            _ => false,
+        }
+    }
 }
 
 /// The file extensions of the native libraries the Editor of this OS loads: `.so` on Linux,
@@ -135,6 +193,7 @@ pub fn native_plugin(file: &Path, path: &str) -> Option<Plugin> {
 
 /// [`native_plugin`] from a `.meta` already read.
 pub fn native_plugin_from_meta(file: &Path, path: &str, meta: &Value) -> Plugin {
+    let (_, labels) = crate::assetdb::meta_header(meta);
     let (importer, settings_defaulted) = importer_settings(meta, path, false);
     Plugin {
         file: file.to_path_buf(),
@@ -142,7 +201,7 @@ pub fn native_plugin_from_meta(file: &Path, path: &str, meta: &Value) -> Plugin 
         guid: None,
         explicitly_referenced: false,
         define_constraints: Vec::new(),
-        analyzer: false,
+        analyzer: labels.iter().any(|label| label == "RoslynAnalyzer"),
         identity: None,
         settings_defaulted,
         importer,

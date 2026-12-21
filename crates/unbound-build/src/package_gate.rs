@@ -59,6 +59,7 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
     let mut missing_editor_only = Vec::new();
     let unbound_index = UnboundPackageIndex::scan(&project.package_policy.unbound_package_dirs);
 
+    let strict_active = project.package_policy.provider == PackageProvider::Unbound;
     for pkg in &project.packages {
         if let Some(orig) = &pkg.replaces {
             replaced.push(ReplacedPackageSummary {
@@ -75,7 +76,27 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
         if !is_replaceable_unity_package(&pkg.name) || pkg.source == PackageSource::Unbound {
             continue;
         }
-        if let Err(reason) = unbound_index.find_replacement(&pkg.name, &pkg.version) {
+        if strict_active {
+            // Under strict `unbound`, an active Unity package in `project.packages` (e.g. via
+            // `--package-override <PKG>=unity`) is audited strictly structurally — matching
+            // `enforce_strict_package_gate_with_logging` — even if a `com.unbound.*` replacement
+            // exists or the package is in the well-known non-player name list.
+            let role = classify_active_package_role(&pkg.root, pkg.testable);
+            let entry = OffendingPackage {
+                name: pkg.name.clone(),
+                requested_major_minor: major_minor_of(&pkg.version),
+                requested_version: pkg.version.clone(),
+                role,
+                reason: format!(
+                    "resolved from Unity source '{}' instead of com.unbound.*",
+                    pkg.source.as_str()
+                ),
+            };
+            match role {
+                PackageBuildRole::Runtime => missing_runtime.push(entry),
+                PackageBuildRole::EditorOnly => missing_editor_only.push(entry),
+            }
+        } else if let Err(reason) = unbound_index.find_replacement(&pkg.name, &pkg.version) {
             let role = if is_well_known_non_player_unity_package(&pkg.name) {
                 PackageBuildRole::EditorOnly
             } else {
@@ -246,6 +267,9 @@ pub fn collect_graph_source_paths(graph: &unbound_project::Graph) -> Vec<PathBuf
         }
         for plugin in &asm.plugins {
             out.push(plugin.clone());
+        }
+        for analyzer in &asm.analyzers {
+            out.push(analyzer.clone());
         }
     }
     out
@@ -951,6 +975,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("com.unity.memoryprofiler"), "{err}");
+        // Audit agrees with strict gate under `provider == Unbound` for active Unity packages.
+        let active_mem_audit = audit_unbound_readiness(&active_mem_leak);
+        assert_eq!(active_mem_audit.missing_runtime.len(), 1);
+        assert_eq!(
+            active_mem_audit.missing_runtime[0].name,
+            "com.unity.memoryprofiler"
+        );
 
         // 5. Security invariant: an ACTIVE testable Unity package with `TestAssemblies` fails
         //    closed to Runtime because `testable: true` allows compiling its test assembly.
@@ -971,6 +1002,12 @@ mod tests {
             Vec::new(),
         );
         assert!(enforce_strict_package_gate(&active_testable_leak).is_err());
+        let active_testable_audit = audit_unbound_readiness(&active_testable_leak);
+        assert_eq!(active_testable_audit.missing_runtime.len(), 1);
+        assert_eq!(
+            active_testable_audit.missing_runtime[0].name,
+            "com.unity.custom.test-helper"
+        );
 
         // 6. Security invariant: an ACTIVE `com.unity.recorder` (e.g. via `--package-override
         //    com.unity.recorder=unity`) is STILL rejected structurally because its `Runtime/`
@@ -1012,6 +1049,42 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("com.unity.recorder"), "{err}");
+        let active_recorder_audit = audit_unbound_readiness(&active_recorder_leak);
+        assert_eq!(active_recorder_audit.missing_runtime.len(), 1);
+        assert_eq!(
+            active_recorder_audit.missing_runtime[0].name,
+            "com.unity.recorder"
+        );
+
+        // 7. `collect_graph_source_paths` includes Roslyn analyzers so `verify_player_outputs`
+        //    blocks Unity-cached analyzer DLLs from entering player compilation.
+        let unity_analyzer =
+            dir.join("Library/PackageCache/com.unity.burst@1.8.0/Runtime/Burst.Analyzer.dll");
+        let graph = unbound_project::Graph {
+            assemblies: vec![unbound_project::ScriptAssembly {
+                name: "Assembly-CSharp".into(),
+                asmdef: None,
+                predefined: None,
+                sources: Vec::new(),
+                defines: Vec::new(),
+                references: Vec::new(),
+                plugins: Vec::new(),
+                analyzers: vec![unity_analyzer.clone()],
+                additional_files: Vec::new(),
+                allow_unsafe: false,
+                no_engine_references: false,
+                editor_only: false,
+                net_standard: false,
+                root_namespace: String::new(),
+                response_file: None,
+            }],
+            warnings: Vec::new(),
+            excluded_modules: BTreeSet::new(),
+            disabled_modules: Vec::new(),
+        };
+        let collected = collect_graph_source_paths(&graph);
+        assert!(collected.contains(&unity_analyzer));
+        assert!(verify_player_outputs(&active_recorder_leak, &collected).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

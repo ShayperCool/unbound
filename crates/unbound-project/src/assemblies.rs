@@ -1405,7 +1405,7 @@ fn topological(assemblies: Vec<ScriptAssembly>) -> Result<Vec<ScriptAssembly>> {
 /// asmdef files are JSON that Unity reads leniently: comments and trailing commas occur, and a
 /// key may repeat (the first one wins: Input System's TestFixture asmdef names `versionDefines`
 /// twice and the Editor applies the first).
-fn parse_lenient_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+pub(crate) fn parse_lenient_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
     let text = text.trim_start_matches('\u{feff}');
     let value: FirstWins = match serde_json::from_str(text) {
         Ok(v) => v,

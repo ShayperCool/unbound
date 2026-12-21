@@ -7704,8 +7704,14 @@ fn build_player_compile_request(s: &RuntimeState, request: &str) -> Result<Strin
             _ => "Standalone",
         },
     };
-    let project = Project::open(&s.project_root)
-        .with_context(|| format!("opening project at {}", s.project_root.display()))?;
+    let project = Project::open_with_options(
+        &s.project_root,
+        &unbound_project::OpenOptions {
+            skip_non_player_unreplaced_unity: true,
+            ..Default::default()
+        },
+    )
+    .with_context(|| format!("opening project at {}", s.project_root.display()))?;
     let plugins = crate::prepare_plugins(&project);
     let mode = if req.editor_scripts {
         unbound_compat::CompileMode::EditorPlayMode
