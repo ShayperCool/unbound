@@ -1155,8 +1155,8 @@ namespace Unbound.Runtime
                     return sh;
                 }
                 case Shape.PropertyName: return new PropertyName(node.Kind == YKind.Scalar ? node.Scalar : "");
-                case Shape.AnimationCurve: return BuiltinReaders.AnimationCurve(node, m_MetaNames);
-                case Shape.Gradient: return BuiltinReaders.Gradient(node, m_MetaNames);
+                case Shape.AnimationCurve: return m_MetaNames ? BuiltinReaders.AnimationCurveMeta(node) : BuiltinReaders.AnimationCurve(node);
+                case Shape.Gradient: return m_MetaNames ? BuiltinReaders.GradientMeta(node) : BuiltinReaders.Gradient(node);
                 case Shape.RectOffset: return new RectOffset(
                     GetField(node, "m_Left")?.AsInt() ?? 0,
                     GetField(node, "m_Right")?.AsInt() ?? 0,
@@ -2255,9 +2255,19 @@ namespace Unbound.Runtime
 
     internal static class BuiltinReaders
     {
-        internal static AnimationCurve AnimationCurve(YNode node, bool metaNames = false)
+        internal static AnimationCurve AnimationCurve(YNode node)
         {
-            YNode Field(string key) => metaNames ? (node.Get(SerializationRules.MetaName(key)) ?? node.Get(key)) : node.Get(key);
+            var keys = new List<Keyframe>();
+            foreach (var k in node.Get("m_Curve")?.Seq() ?? Array.Empty<YNode>())
+                keys.Add(Keyframe(k.Float));
+            var curve = AnimationCurve(keys, node.Int("m_PreInfinity", 2), node.Int("m_PostInfinity", 2));
+            curve.m_RotationOrder = node.Int("m_RotationOrder", 4);
+            return curve;
+        }
+
+        internal static AnimationCurve AnimationCurveMeta(YNode node)
+        {
+            YNode Field(string key) => node.Get(SerializationRules.MetaName(key)) ?? node.Get(key);
             int IntField(string key, int fallback) => Field(key) is YNode f ? f.AsInt(fallback) : fallback;
             var keys = new List<Keyframe>();
             foreach (var k in Field("m_Curve")?.Seq() ?? Array.Empty<YNode>())
@@ -2294,10 +2304,10 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static Gradient Gradient(YNode node, bool metaNames = false) =>
-            metaNames
-                ? Gradient((key, fallback) => (node.Get(SerializationRules.MetaName(key)) ?? node.Get(key)) is YNode f ? f.AsInt(fallback) : fallback, node.Color)
-                : Gradient(node.Int, node.Color);
+        internal static Gradient Gradient(YNode node) => Gradient(node.Int, node.Color);
+
+        internal static Gradient GradientMeta(YNode node) =>
+            Gradient((key, fallback) => (node.Get(SerializationRules.MetaName(key)) ?? node.Get(key)) is YNode f ? f.AsInt(fallback) : fallback, node.Color);
 
         /// <summary>A gradient from its stored members (the same in YAML and JSON text):
         /// `key0`..`key7`, whose colours are the colour keys' and whose alphas the alpha keys',
