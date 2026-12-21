@@ -1,0 +1,261 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Xml.Linq;
+using Unbound.Runtime;
+using Unbound.UIElements;
+using Unity.Properties;
+using UnityEngine;
+using UnityEngine.UIElements;
+using Xunit;
+
+namespace UnityEngine.Tests
+{
+    [Collection("SerialEngine")]
+    public sealed class NativeAotUiAndTerrainTrimTests
+    {
+        static string FindRepoRoot()
+        {
+            var dir = new DirectoryInfo(AppContext.BaseDirectory);
+            while (dir != null)
+            {
+                if (File.Exists(Path.Combine(dir.FullName, "Cargo.toml"))
+                    && Directory.Exists(Path.Combine(dir.FullName, "managed")))
+                    return dir.FullName;
+                dir = dir.Parent;
+            }
+            throw new DirectoryNotFoundException("Could not locate repository root from " + AppContext.BaseDirectory);
+        }
+
+        static Dictionary<string, string> LoadCoreModuleTrimRoots()
+        {
+            string trimRoots = Path.Combine(FindRepoRoot(), "managed", "TrimRoots.xml");
+            var doc = XDocument.Load(trimRoots);
+            return doc
+                .Descendants("assembly")
+                .Where(a => string.Equals(a.Attribute("fullname")?.Value, "UnityEngine.CoreModule", StringComparison.Ordinal))
+                .Descendants("type")
+                .ToDictionary(
+                    t => t.Attribute("fullname")?.Value ?? "",
+                    t => t.Attribute("preserve")?.Value ?? "",
+                    StringComparer.Ordinal);
+        }
+
+        [Fact]
+        public void TrimRootsPreservesTerrainRenderersAndAllEntriesResolve()
+        {
+            var roots = LoadCoreModuleTrimRoots();
+            var coreAsm = typeof(GameObject).Assembly;
+
+            foreach (var kv in roots)
+            {
+                if (kv.Key.Contains('*')) continue;
+                string clrName = kv.Key.Replace('/', '+');
+                Assert.True(
+                    coreAsm.GetType(clrName) != null,
+                    $"TrimRoots.xml entry '{kv.Key}' (CLR '{clrName}') did not resolve in UnityEngine.CoreModule");
+            }
+
+            foreach (var name in new[]
+            {
+                "UnityEngine.TerrainRenderer",
+                "UnityEngine.DetailRenderer",
+                "UnityEngine.TreeRenderer",
+            })
+            {
+                Assert.True(roots.ContainsKey(name), $"Expected '{name}' in managed/TrimRoots.xml");
+                var type = coreAsm.GetType(name);
+                Assert.NotNull(type);
+                var ctor = type.GetConstructor(
+                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic,
+                    null,
+                    Type.EmptyTypes,
+                    null);
+                Assert.NotNull(ctor);
+            }
+
+            var go = new GameObject("TerrainTrimControl");
+            try
+            {
+                var tr = (TerrainRenderer)ComponentFactory.Create(typeof(TerrainRenderer), go);
+                var dr = (DetailRenderer)ComponentFactory.Create(typeof(DetailRenderer), go);
+                Assert.NotNull(tr);
+                Assert.NotNull(dr);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void TrimRootsPreservesUiElementsControlsBindingsAndGroupBoxFactory()
+        {
+            var roots = LoadCoreModuleTrimRoots();
+            var coreAsm = typeof(VisualElement).Assembly;
+
+            // Every built-in UXML control that ships a nested UxmlFactory plus UXML binding/column objects
+            // must be rooted in TrimRoots.xml with preserve="all" and be reflection-constructible.
+            var requiredAll = new[]
+            {
+                "UnityEngine.UIElements.IStyle",
+                "UnityEngine.UIElements.IResolvedStyle",
+                "Unbound.UIElements.InlineStyle",
+                "Unbound.UIElements.ResolvedStyle",
+                "UnityEngine.UIElements.GroupBox",
+                "UnityEngine.UIElements.GroupBox/UxmlFactory",
+                "UnityEngine.UIElements.GroupBox/UxmlTraits",
+                "UnityEngine.UIElements.DefaultGroupManager",
+                "UnityEngine.UIElements.DataBinding",
+                "UnityEngine.UIElements.DataBinding/UxmlSerializedData",
+                "UnityEngine.UIElements.DropdownField",
+                "UnityEngine.UIElements.RadioButton",
+                "UnityEngine.UIElements.RadioButtonGroup",
+                "UnityEngine.UIElements.Foldout",
+                "UnityEngine.UIElements.Box",
+                "UnityEngine.UIElements.RepeatButton",
+                "UnityEngine.UIElements.Scroller",
+                "UnityEngine.UIElements.EnumField",
+                "UnityEngine.UIElements.ToggleButtonGroup",
+                "UnityEngine.UIElements.MinMaxSlider",
+                "UnityEngine.UIElements.HelpBox",
+                "UnityEngine.UIElements.PopupWindow",
+                "UnityEngine.UIElements.TwoPaneSplitView",
+                "UnityEngine.UIElements.TabView",
+                "UnityEngine.UIElements.Tab",
+                "UnityEngine.UIElements.TreeView",
+                "UnityEngine.UIElements.MultiColumnListView",
+                "UnityEngine.UIElements.MultiColumnTreeView",
+                "UnityEngine.UIElements.Column",
+                "UnityEngine.UIElements.Columns",
+                "UnityEngine.UIElements.SortColumnDescription",
+                "UnityEngine.UIElements.SortColumnDescriptions",
+                "UnityEngine.UIElements.IntegerField",
+                "UnityEngine.UIElements.LongField",
+                "UnityEngine.UIElements.UnsignedIntegerField",
+                "UnityEngine.UIElements.UnsignedLongField",
+                "UnityEngine.UIElements.FloatField",
+                "UnityEngine.UIElements.DoubleField",
+                "UnityEngine.UIElements.Vector2Field",
+                "UnityEngine.UIElements.Vector3Field",
+                "UnityEngine.UIElements.Vector4Field",
+                "UnityEngine.UIElements.Vector2IntField",
+                "UnityEngine.UIElements.Vector3IntField",
+                "UnityEngine.UIElements.RectField",
+                "UnityEngine.UIElements.RectIntField",
+                "UnityEngine.UIElements.BoundsField",
+                "UnityEngine.UIElements.BoundsIntField",
+                "UnityEngine.UIElements.Hash128Field",
+                "UnityEngine.UIElements.IMGUIContainer",
+            };
+
+            foreach (var name in requiredAll)
+            {
+                Assert.True(
+                    roots.TryGetValue(name, out var mode) && string.Equals(mode, "all", StringComparison.Ordinal),
+                    $"Expected '{name}' with preserve=\"all\" in managed/TrimRoots.xml");
+            }
+
+            foreach (var type in new[]
+            {
+                typeof(GroupBox),
+                typeof(GroupBox.UxmlFactory),
+                typeof(GroupBox.UxmlTraits),
+                typeof(DataBinding),
+                typeof(DropdownField),
+                typeof(RadioButtonGroup),
+                typeof(RadioButton),
+                typeof(Foldout),
+                typeof(EnumField),
+            })
+            {
+                var instance = Activator.CreateInstance(type, nonPublic: true);
+                Assert.NotNull(instance);
+            }
+        }
+
+        [Fact]
+        public void UxmlClonesGroupBoxDropdownFieldRadioButtonGroupAndDataBindingWithoutErrors()
+        {
+            var errors = new List<string>();
+            Application.LogCallback onLog = (msg, _, type) =>
+            {
+                if (type == LogType.Error || type == LogType.Exception)
+                    errors.Add(msg);
+            };
+            Application.logMessageReceived += onLog;
+            try
+            {
+                const string uxml = @"<ui:UXML xmlns:ui=""UnityEngine.UIElements"">
+    <ui:GroupBox name=""grp"" text=""Options"">
+        <ui:RadioButtonGroup name=""rbg"" choices=""One,Two"" />
+        <ui:DropdownField name=""dd"" choices=""A,B,C"" index=""1"" />
+        <ui:Label name=""lbl"">
+            <Bindings>
+                <ui:DataBinding property=""text"" data-source-path=""Title"" />
+            </Bindings>
+        </ui:Label>
+    </ui:GroupBox>
+</ui:UXML>";
+                var vta = ScriptableObject.CreateInstance<VisualTreeAsset>();
+                UxmlImporter.Import("Assets/UI/TrimRootsControls.uxml", uxml, vta);
+                var root = vta.Instantiate();
+
+                var groupBox = root.Q<GroupBox>("grp");
+                Assert.NotNull(groupBox);
+                Assert.Equal("Options", groupBox.text);
+
+                var rbg = groupBox.Q<RadioButtonGroup>("rbg");
+                Assert.NotNull(rbg);
+
+                var dd = groupBox.Q<DropdownField>("dd");
+                Assert.NotNull(dd);
+                Assert.Equal(1, dd.index);
+
+                var lbl = groupBox.Q<Label>("lbl");
+                Assert.NotNull(lbl);
+                Assert.IsType<DataBinding>(lbl.GetBinding("text"));
+
+                Assert.Empty(errors);
+            }
+            finally
+            {
+                Application.logMessageReceived -= onLog;
+            }
+        }
+
+        [Fact]
+        public void StylePropertyBagsRegisterAllIStyleAndIResolvedStylePropertiesWithoutDynamicMakeGeneric()
+        {
+            var styleTypes = new HashSet<Type>();
+            var inlineBag = new InlineStylePropertyBag(styleTypes);
+            var resolvedBag = new ResolvedStylePropertyBag();
+
+            var expectedInlineNames = StylePropertyBags.Properties(typeof(IStyle)).Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+            var expectedResolvedNames = StylePropertyBags.Properties(typeof(IResolvedStyle)).Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+
+            var actualInlineNames = inlineBag.GetProperties().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+            var actualResolvedNames = resolvedBag.GetProperties().Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
+
+            Assert.Equal(expectedInlineNames, actualInlineNames);
+            Assert.Equal(expectedResolvedNames, actualResolvedNames);
+
+            foreach (var styleType in styleTypes)
+                StylePropertyBags.RegisterStyleTypeByRuntimeType(styleType);
+
+            // Verify reading ResolvedStyle.alignItems (Align enum) and writing InlineStyle.alignItems
+            // through PropertyContainer works end-to-end.
+            var ve = new VisualElement();
+            ve.style.alignItems = Align.Center;
+            var inline = (InlineStyle)ve.style;
+            var resolved = (ResolvedStyle)ve.resolvedStyle;
+
+            Assert.True(PropertyContainer.TryGetValue<InlineStyle, StyleEnum<Align>>(ref inline, "alignItems", out var inlineAlign));
+            Assert.Equal(Align.Center, inlineAlign.value);
+            Assert.True(PropertyContainer.TryGetValue<ResolvedStyle, Align>(ref resolved, "alignItems", out var resolvedAlign));
+            Assert.True(Enum.IsDefined(typeof(Align), resolvedAlign));
+        }
+    }
+}

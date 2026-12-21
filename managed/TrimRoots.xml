@@ -100,7 +100,6 @@
     <type fullname="Unbound.Runtime.ProjectAudioSettings" preserve="all" />
     <type fullname="Unbound.Runtime.NativeAudioBackend/SettingsJson" preserve="all" />
     <type fullname="Unbound.Runtime.NativeAudioBackend/ConfigurationJson" preserve="all" />
-    <type fullname="Unbound.Runtime.NativeAudioBackend/NativeAudioParamWire" preserve="all" />
     <type fullname="UnityEngine.Shader" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.AnimationClip" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.RuntimeAnimatorController" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
@@ -215,6 +214,9 @@
     <type fullname="UnityEngine.TerrainCollider" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.TerrainData" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.TerrainLayer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TerrainRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.DetailRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
+    <type fullname="UnityEngine.TreeRenderer" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.TextMesh" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Texture2DArray" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
     <type fullname="UnityEngine.Texture3D" preserve="fields"><method name=".ctor" /><method name="ReadSerialized" /><method name="CloneObject" /></type>
@@ -236,26 +238,79 @@
     <type fullname="UnityEngine.TextCore.Text.TextSettings" preserve="all" />
     <type fullname="UnityEngine.TextCore.Text.FontAsset" preserve="all" />
     <type fullname="UnityEngine.Networking.PlayerConnection.PlayerConnection" preserve="all" />
+    <!-- Preserve all built-in UIElements controls, UXML objects/bindings, and style interfaces
+         instantiated dynamically via UXML cloning, reflection, or PropertyBag registration under NativeAOT. -->
     <type fullname="UnityEngine.UIElements.UIDocument" preserve="all" />
     <type fullname="UnityEngine.UIElements.PanelSettings" preserve="all" />
     <type fullname="UnityEngine.UIElements.PanelTextSettings" preserve="all" />
     <type fullname="UnityEngine.UIElements.VisualTreeAsset" preserve="all" />
     <type fullname="UnityEngine.UIElements.StyleSheet" preserve="all" />
     <type fullname="UnityEngine.UIElements.ThemeStyleSheet" preserve="all" />
+    <type fullname="UnityEngine.UIElements.IStyle" preserve="all" />
+    <type fullname="UnityEngine.UIElements.IResolvedStyle" preserve="all" />
+    <type fullname="Unbound.UIElements.InlineStyle" preserve="all" />
+    <type fullname="Unbound.UIElements.ResolvedStyle" preserve="all" />
     <type fullname="UnityEngine.UIElements.VisualElement" preserve="all" />
     <type fullname="UnityEngine.UIElements.BindableElement" preserve="all" />
     <type fullname="UnityEngine.UIElements.TemplateContainer" preserve="all" />
     <type fullname="UnityEngine.UIElements.TextElement" preserve="all" />
     <type fullname="UnityEngine.UIElements.Label" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Box" preserve="all" />
     <type fullname="UnityEngine.UIElements.Button" preserve="all" />
+    <type fullname="UnityEngine.UIElements.RepeatButton" preserve="all" />
     <type fullname="UnityEngine.UIElements.Image" preserve="all" />
     <type fullname="UnityEngine.UIElements.ScrollView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Scroller" preserve="all" />
     <type fullname="UnityEngine.UIElements.Toggle" preserve="all" />
+    <type fullname="UnityEngine.UIElements.ToggleButtonGroup" preserve="all" />
     <type fullname="UnityEngine.UIElements.Slider" preserve="all" />
     <type fullname="UnityEngine.UIElements.SliderInt" preserve="all" />
+    <type fullname="UnityEngine.UIElements.MinMaxSlider" preserve="all" />
     <type fullname="UnityEngine.UIElements.ProgressBar" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Foldout" preserve="all" />
+    <type fullname="UnityEngine.UIElements.GroupBox" preserve="all" />
+    <type fullname="UnityEngine.UIElements.GroupBox/UxmlFactory" preserve="all" />
+    <type fullname="UnityEngine.UIElements.GroupBox/UxmlTraits" preserve="all" />
+    <type fullname="UnityEngine.UIElements.DefaultGroupManager" preserve="all" />
+    <type fullname="UnityEngine.UIElements.RadioButton" preserve="all" />
+    <type fullname="UnityEngine.UIElements.RadioButtonGroup" preserve="all" />
+    <type fullname="UnityEngine.UIElements.DropdownField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.EnumField" preserve="all" />
     <type fullname="UnityEngine.UIElements.TextField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.IntegerField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.LongField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.UnsignedIntegerField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.UnsignedLongField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.FloatField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.DoubleField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Vector2Field" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Vector3Field" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Vector4Field" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Vector2IntField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Vector3IntField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.RectField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.RectIntField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.BoundsField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.BoundsIntField" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Hash128Field" preserve="all" />
     <type fullname="UnityEngine.UIElements.ListView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.TreeView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.MultiColumnListView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.MultiColumnTreeView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.TabView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Tab" preserve="all" />
+    <type fullname="UnityEngine.UIElements.HelpBox" preserve="all" />
+    <type fullname="UnityEngine.UIElements.PopupWindow" preserve="all" />
+    <type fullname="UnityEngine.UIElements.TwoPaneSplitView" preserve="all" />
+    <type fullname="UnityEngine.UIElements.IMGUIContainer" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Binding" preserve="all" />
+    <type fullname="UnityEngine.UIElements.DataBinding" preserve="all" />
+    <type fullname="UnityEngine.UIElements.DataBinding/UxmlSerializedData" preserve="all" />
+    <type fullname="UnityEngine.UIElements.CustomBinding" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Column" preserve="all" />
+    <type fullname="UnityEngine.UIElements.Columns" preserve="all" />
+    <type fullname="UnityEngine.UIElements.SortColumnDescription" preserve="all" />
+    <type fullname="UnityEngine.UIElements.SortColumnDescriptions" preserve="all" />
     <type fullname="UnityEngine.Events.*" preserve="all" />
     <!-- Preserve all UnityEngine.PlayerLoop phase structs and nested leaf structs
          discovered by reflection in PlayerLoopDriver.DefaultLoop / MeasuredDefaultLoop. -->

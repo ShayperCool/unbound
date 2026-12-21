@@ -25,8 +25,6 @@ namespace Unbound.UIElements
 {
     internal static class StylePropertyBags
     {
-        static readonly MethodInfo s_RegisterStyleType = typeof(StylePropertyBags).GetMethod(nameof(RegisterStyleType), BindingFlags.Static | BindingFlags.NonPublic);
-
         /// <summary>Registers the style bags and the style converters (once, with the built-in
         /// property bags).</summary>
         internal static void Register()
@@ -35,8 +33,53 @@ namespace Unbound.UIElements
             PropertyBag.Register(new InlineStylePropertyBag(styleTypes));
             PropertyBag.Register(new ResolvedStylePropertyBag());
             foreach (var styleType in styleTypes)
-                s_RegisterStyleType.MakeGenericMethod(styleType, StyleValueType(styleType)).Invoke(null, null);
+                RegisterStyleTypeByRuntimeType(styleType);
             RegisterValueTypes();
+        }
+
+        /// <summary>Registers a style value property bag and its global converters using static
+        /// generic instantiations so NativeAOT trimming never requires runtime MakeGenericMethod
+        /// codegen over value types.</summary>
+        internal static void RegisterStyleTypeByRuntimeType(Type styleType)
+        {
+            if (styleType == typeof(StyleEnum<Align>)) RegisterStyleType<StyleEnum<Align>, Align>();
+            else if (styleType == typeof(StyleColor)) RegisterStyleType<StyleColor, Color>();
+            else if (styleType == typeof(StyleBackground)) RegisterStyleType<StyleBackground, Background>();
+            else if (styleType == typeof(StyleBackgroundPosition)) RegisterStyleType<StyleBackgroundPosition, BackgroundPosition>();
+            else if (styleType == typeof(StyleBackgroundRepeat)) RegisterStyleType<StyleBackgroundRepeat, BackgroundRepeat>();
+            else if (styleType == typeof(StyleBackgroundSize)) RegisterStyleType<StyleBackgroundSize, BackgroundSize>();
+            else if (styleType == typeof(StyleLength)) RegisterStyleType<StyleLength, Length>();
+            else if (styleType == typeof(StyleFloat)) RegisterStyleType<StyleFloat, float>();
+            else if (styleType == typeof(StyleCursor)) RegisterStyleType<StyleCursor, UnityEngine.UIElements.Cursor>();
+            else if (styleType == typeof(StyleEnum<DisplayStyle>)) RegisterStyleType<StyleEnum<DisplayStyle>, DisplayStyle>();
+            else if (styleType == typeof(StyleEnum<FlexDirection>)) RegisterStyleType<StyleEnum<FlexDirection>, FlexDirection>();
+            else if (styleType == typeof(StyleEnum<Wrap>)) RegisterStyleType<StyleEnum<Wrap>, Wrap>();
+            else if (styleType == typeof(StyleEnum<Justify>)) RegisterStyleType<StyleEnum<Justify>, Justify>();
+            else if (styleType == typeof(StyleEnum<Overflow>)) RegisterStyleType<StyleEnum<Overflow>, Overflow>();
+            else if (styleType == typeof(StyleEnum<Position>)) RegisterStyleType<StyleEnum<Position>, Position>();
+            else if (styleType == typeof(StyleRotate)) RegisterStyleType<StyleRotate, Rotate>();
+            else if (styleType == typeof(StyleScale)) RegisterStyleType<StyleScale, Scale>();
+            else if (styleType == typeof(StyleEnum<TextOverflow>)) RegisterStyleType<StyleEnum<TextOverflow>, TextOverflow>();
+            else if (styleType == typeof(StyleTextShadow)) RegisterStyleType<StyleTextShadow, TextShadow>();
+            else if (styleType == typeof(StyleTransformOrigin)) RegisterStyleType<StyleTransformOrigin, TransformOrigin>();
+            else if (styleType == typeof(StyleList<TimeValue>)) RegisterStyleType<StyleList<TimeValue>, List<TimeValue>>();
+            else if (styleType == typeof(StyleList<StylePropertyName>)) RegisterStyleType<StyleList<StylePropertyName>, List<StylePropertyName>>();
+            else if (styleType == typeof(StyleList<EasingFunction>)) RegisterStyleType<StyleList<EasingFunction>, List<EasingFunction>>();
+            else if (styleType == typeof(StyleTranslate)) RegisterStyleType<StyleTranslate, Translate>();
+            else if (styleType == typeof(StyleEnum<EditorTextRenderingMode>)) RegisterStyleType<StyleEnum<EditorTextRenderingMode>, EditorTextRenderingMode>();
+            else if (styleType == typeof(StyleFont)) RegisterStyleType<StyleFont, Font>();
+            else if (styleType == typeof(StyleFontDefinition)) RegisterStyleType<StyleFontDefinition, FontDefinition>();
+            else if (styleType == typeof(StyleEnum<FontStyle>)) RegisterStyleType<StyleEnum<FontStyle>, FontStyle>();
+            else if (styleType == typeof(StyleEnum<OverflowClipBox>)) RegisterStyleType<StyleEnum<OverflowClipBox>, OverflowClipBox>();
+            else if (styleType == typeof(StyleInt)) RegisterStyleType<StyleInt, int>();
+            else if (styleType == typeof(StyleEnum<SliceType>)) RegisterStyleType<StyleEnum<SliceType>, SliceType>();
+            else if (styleType == typeof(StyleEnum<TextAnchor>)) RegisterStyleType<StyleEnum<TextAnchor>, TextAnchor>();
+            else if (styleType == typeof(StyleEnum<TextGeneratorType>)) RegisterStyleType<StyleEnum<TextGeneratorType>, TextGeneratorType>();
+            else if (styleType == typeof(StyleEnum<TextOverflowPosition>)) RegisterStyleType<StyleEnum<TextOverflowPosition>, TextOverflowPosition>();
+            else if (styleType == typeof(StyleEnum<Visibility>)) RegisterStyleType<StyleEnum<Visibility>, Visibility>();
+            else if (styleType == typeof(StyleEnum<WhiteSpace>)) RegisterStyleType<StyleEnum<WhiteSpace>, WhiteSpace>();
+            else if (styleType == typeof(StyleEnum<ScaleMode>)) RegisterStyleType<StyleEnum<ScaleMode>, ScaleMode>();
+            else throw new NotSupportedException($"StylePropertyBags: unsupported IStyle property type '{styleType.FullName}' (add a static AOT registration entry)");
         }
 
         /// <summary>The bags of the values style properties hold, each member under the name
@@ -209,9 +252,51 @@ namespace Unbound.UIElements
             foreach (var p in StylePropertyBags.Properties(typeof(IStyle)))
             {
                 styleTypes.Add(p.PropertyType);
-                var type = typeof(InlineStyleProperty<>).MakeGenericType(p.PropertyType);
-                Add((IProperty<InlineStyle>)Activator.CreateInstance(type, p));
+                Add(CreateProperty(p));
             }
+        }
+
+        static IProperty<InlineStyle> CreateProperty(PropertyInfo p)
+        {
+            var t = p.PropertyType;
+            if (t == typeof(StyleEnum<Align>)) return new InlineStyleProperty<StyleEnum<Align>>(p);
+            if (t == typeof(StyleColor)) return new InlineStyleProperty<StyleColor>(p);
+            if (t == typeof(StyleBackground)) return new InlineStyleProperty<StyleBackground>(p);
+            if (t == typeof(StyleBackgroundPosition)) return new InlineStyleProperty<StyleBackgroundPosition>(p);
+            if (t == typeof(StyleBackgroundRepeat)) return new InlineStyleProperty<StyleBackgroundRepeat>(p);
+            if (t == typeof(StyleBackgroundSize)) return new InlineStyleProperty<StyleBackgroundSize>(p);
+            if (t == typeof(StyleLength)) return new InlineStyleProperty<StyleLength>(p);
+            if (t == typeof(StyleFloat)) return new InlineStyleProperty<StyleFloat>(p);
+            if (t == typeof(StyleCursor)) return new InlineStyleProperty<StyleCursor>(p);
+            if (t == typeof(StyleEnum<DisplayStyle>)) return new InlineStyleProperty<StyleEnum<DisplayStyle>>(p);
+            if (t == typeof(StyleEnum<FlexDirection>)) return new InlineStyleProperty<StyleEnum<FlexDirection>>(p);
+            if (t == typeof(StyleEnum<Wrap>)) return new InlineStyleProperty<StyleEnum<Wrap>>(p);
+            if (t == typeof(StyleEnum<Justify>)) return new InlineStyleProperty<StyleEnum<Justify>>(p);
+            if (t == typeof(StyleEnum<Overflow>)) return new InlineStyleProperty<StyleEnum<Overflow>>(p);
+            if (t == typeof(StyleEnum<Position>)) return new InlineStyleProperty<StyleEnum<Position>>(p);
+            if (t == typeof(StyleRotate)) return new InlineStyleProperty<StyleRotate>(p);
+            if (t == typeof(StyleScale)) return new InlineStyleProperty<StyleScale>(p);
+            if (t == typeof(StyleEnum<TextOverflow>)) return new InlineStyleProperty<StyleEnum<TextOverflow>>(p);
+            if (t == typeof(StyleTextShadow)) return new InlineStyleProperty<StyleTextShadow>(p);
+            if (t == typeof(StyleTransformOrigin)) return new InlineStyleProperty<StyleTransformOrigin>(p);
+            if (t == typeof(StyleList<TimeValue>)) return new InlineStyleProperty<StyleList<TimeValue>>(p);
+            if (t == typeof(StyleList<StylePropertyName>)) return new InlineStyleProperty<StyleList<StylePropertyName>>(p);
+            if (t == typeof(StyleList<EasingFunction>)) return new InlineStyleProperty<StyleList<EasingFunction>>(p);
+            if (t == typeof(StyleTranslate)) return new InlineStyleProperty<StyleTranslate>(p);
+            if (t == typeof(StyleEnum<EditorTextRenderingMode>)) return new InlineStyleProperty<StyleEnum<EditorTextRenderingMode>>(p);
+            if (t == typeof(StyleFont)) return new InlineStyleProperty<StyleFont>(p);
+            if (t == typeof(StyleFontDefinition)) return new InlineStyleProperty<StyleFontDefinition>(p);
+            if (t == typeof(StyleEnum<FontStyle>)) return new InlineStyleProperty<StyleEnum<FontStyle>>(p);
+            if (t == typeof(StyleEnum<OverflowClipBox>)) return new InlineStyleProperty<StyleEnum<OverflowClipBox>>(p);
+            if (t == typeof(StyleInt)) return new InlineStyleProperty<StyleInt>(p);
+            if (t == typeof(StyleEnum<SliceType>)) return new InlineStyleProperty<StyleEnum<SliceType>>(p);
+            if (t == typeof(StyleEnum<TextAnchor>)) return new InlineStyleProperty<StyleEnum<TextAnchor>>(p);
+            if (t == typeof(StyleEnum<TextGeneratorType>)) return new InlineStyleProperty<StyleEnum<TextGeneratorType>>(p);
+            if (t == typeof(StyleEnum<TextOverflowPosition>)) return new InlineStyleProperty<StyleEnum<TextOverflowPosition>>(p);
+            if (t == typeof(StyleEnum<Visibility>)) return new InlineStyleProperty<StyleEnum<Visibility>>(p);
+            if (t == typeof(StyleEnum<WhiteSpace>)) return new InlineStyleProperty<StyleEnum<WhiteSpace>>(p);
+            if (t == typeof(StyleEnum<ScaleMode>)) return new InlineStyleProperty<StyleEnum<ScaleMode>>(p);
+            throw new NotSupportedException($"InlineStylePropertyBag: unsupported IStyle property type '{t.FullName}' for '{p.Name}'");
         }
 
         sealed class InlineStyleProperty<TStyle> : Property<InlineStyle, TStyle>
@@ -240,10 +325,45 @@ namespace Unbound.UIElements
         internal ResolvedStylePropertyBag()
         {
             foreach (var p in StylePropertyBags.Properties(typeof(IResolvedStyle)))
-            {
-                var type = typeof(ResolvedStyleProperty<>).MakeGenericType(p.PropertyType);
-                Add((IProperty<ResolvedStyle>)Activator.CreateInstance(type, p));
-            }
+                Add(CreateProperty(p));
+        }
+
+        static IProperty<ResolvedStyle> CreateProperty(PropertyInfo p)
+        {
+            var t = p.PropertyType;
+            if (t == typeof(Align)) return new ResolvedStyleProperty<Align>(p);
+            if (t == typeof(Color)) return new ResolvedStyleProperty<Color>(p);
+            if (t == typeof(Background)) return new ResolvedStyleProperty<Background>(p);
+            if (t == typeof(BackgroundPosition)) return new ResolvedStyleProperty<BackgroundPosition>(p);
+            if (t == typeof(BackgroundRepeat)) return new ResolvedStyleProperty<BackgroundRepeat>(p);
+            if (t == typeof(BackgroundSize)) return new ResolvedStyleProperty<BackgroundSize>(p);
+            if (t == typeof(float)) return new ResolvedStyleProperty<float>(p);
+            if (t == typeof(DisplayStyle)) return new ResolvedStyleProperty<DisplayStyle>(p);
+            if (t == typeof(StyleFloat)) return new ResolvedStyleProperty<StyleFloat>(p);
+            if (t == typeof(FlexDirection)) return new ResolvedStyleProperty<FlexDirection>(p);
+            if (t == typeof(Wrap)) return new ResolvedStyleProperty<Wrap>(p);
+            if (t == typeof(Justify)) return new ResolvedStyleProperty<Justify>(p);
+            if (t == typeof(Position)) return new ResolvedStyleProperty<Position>(p);
+            if (t == typeof(Rotate)) return new ResolvedStyleProperty<Rotate>(p);
+            if (t == typeof(Scale)) return new ResolvedStyleProperty<Scale>(p);
+            if (t == typeof(TextOverflow)) return new ResolvedStyleProperty<TextOverflow>(p);
+            if (t == typeof(Vector3)) return new ResolvedStyleProperty<Vector3>(p);
+            if (t == typeof(IEnumerable<TimeValue>)) return new ResolvedStyleProperty<IEnumerable<TimeValue>>(p);
+            if (t == typeof(IEnumerable<StylePropertyName>)) return new ResolvedStyleProperty<IEnumerable<StylePropertyName>>(p);
+            if (t == typeof(IEnumerable<EasingFunction>)) return new ResolvedStyleProperty<IEnumerable<EasingFunction>>(p);
+            if (t == typeof(EditorTextRenderingMode)) return new ResolvedStyleProperty<EditorTextRenderingMode>(p);
+            if (t == typeof(Font)) return new ResolvedStyleProperty<Font>(p);
+            if (t == typeof(FontDefinition)) return new ResolvedStyleProperty<FontDefinition>(p);
+            if (t == typeof(FontStyle)) return new ResolvedStyleProperty<FontStyle>(p);
+            if (t == typeof(int)) return new ResolvedStyleProperty<int>(p);
+            if (t == typeof(SliceType)) return new ResolvedStyleProperty<SliceType>(p);
+            if (t == typeof(TextAnchor)) return new ResolvedStyleProperty<TextAnchor>(p);
+            if (t == typeof(TextGeneratorType)) return new ResolvedStyleProperty<TextGeneratorType>(p);
+            if (t == typeof(TextOverflowPosition)) return new ResolvedStyleProperty<TextOverflowPosition>(p);
+            if (t == typeof(Visibility)) return new ResolvedStyleProperty<Visibility>(p);
+            if (t == typeof(WhiteSpace)) return new ResolvedStyleProperty<WhiteSpace>(p);
+            if (t == typeof(StyleEnum<ScaleMode>)) return new ResolvedStyleProperty<StyleEnum<ScaleMode>>(p);
+            throw new NotSupportedException($"ResolvedStylePropertyBag: unsupported IResolvedStyle property type '{t.FullName}' for '{p.Name}'");
         }
 
         sealed class ResolvedStyleProperty<TValue> : Property<ResolvedStyle, TValue>
