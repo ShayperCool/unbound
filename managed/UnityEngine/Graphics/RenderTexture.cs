@@ -935,6 +935,9 @@ namespace UnityEngine
         internal static RenderTexture GetTemporary(RenderTextureDescriptor desc, bool screenOrder) =>
             GetTemporary(desc, screenOrder ? TemporaryUse.Screen : TemporaryUse.General);
 
+        /// <summary>True when this temporary was allocated with the screen's pixel storage order.</summary>
+        internal bool IsScreenOrder => m_TemporaryUse == TemporaryUse.Screen;
+
         /// <summary>A point-clamped temporary reserved for screenshot copies.</summary>
         internal static RenderTexture GetTemporaryForScreenshotCopy(RenderTextureDescriptor desc) =>
             GetTemporary(desc, TemporaryUse.ScreenshotCopy);

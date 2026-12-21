@@ -1256,6 +1256,7 @@ namespace Unbound.Runtime
                         RenderCamera(editCamera, true);
                         s_StackNeeds.Clear();
                         s_SingleSampleStacks.Clear();
+                        s_ForceRtStacks.Clear();
                     }
                 }
                 s_EditSingleCamera.Clear();
@@ -1343,6 +1344,7 @@ namespace Unbound.Runtime
                             RenderCamera(cameras[i], true);
                         s_StackNeeds.Clear();
                         s_SingleSampleStacks.Clear();
+                        s_ForceRtStacks.Clear();
                     }
                     EndScreenStack();
                     if (!hasOnScreenCamera)
@@ -1629,6 +1631,7 @@ namespace Unbound.Runtime
                 foreach (var camera in cameras) RenderCamera(camera, true);
                 s_StackNeeds.Clear();
                 s_SingleSampleStacks.Clear();
+                s_ForceRtStacks.Clear();
             }
             if (tPipe != 0L) StageProfile.AddRenderPipelineTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPipe, srp);
 
@@ -8170,9 +8173,13 @@ namespace Unbound.Runtime
                     && camera.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor)
                 {
                     // Stored as the screen is, as native plugins drawing in its command buffers
-                    // see it (tests/projects/nativegfx plugin.state.color0.screencamera).
+                    // see it (tests/projects/nativegfx plugin.state.color0.screencamera). In a
+                    // standalone player an LDR MSAA screen camera uses a multisampled screen
+                    // backbuffer directly, so carry cameraSamples on the screen-ordered stand-in.
+                    int standInSamples = ProjectInfo.IsStandalonePlayer && !hdrIntermediate && cameraSamples > 1
+                        ? cameraSamples : 1;
                     screenStandIn = temporaries.Own(RenderTexture.GetTemporary(RenderTexture.TemporaryDescriptor(Math.Max(1, cameraPixelWidth),
-                        Math.Max(1, cameraPixelHeight), 24, RenderTextureFormat.Default, RenderTextureReadWrite.Default, 1), screenOrder: true));
+                        Math.Max(1, cameraPixelHeight), 24, RenderTextureFormat.Default, RenderTextureReadWrite.Default, standInSamples), screenOrder: true));
                     cameraTarget = screenStandIn;
                     RenderTexture.ScreenStandIn = screenStandIn;
                 }
@@ -8195,6 +8202,7 @@ namespace Unbound.Runtime
                 // Resolve the selected camera samples before image effects. Their temporary
                 // texture must not replace an explicit target's sample policy with quality AA.
                 RenderTexture msaaTarget = null, resolveTarget = sceneTarget;
+                bool msaaIsScreenBackbuffer = false;
                 // A screen camera keeps its intermediate for the full-screen cameras after it
                 // that keep the color (Depth only, Don't Clear): they render into it, with its
                 // depth and samples, HDR when either camera is (measured in the Editor:
@@ -8213,25 +8221,49 @@ namespace Unbound.Runtime
                 if (automatic && screenCamera && !joins && !deferredSeed) EndScreenStack();
                 // The stack's first camera takes what any camera of the stack asks for.
                 var needs = (Hdr: hdrIntermediate, Samples: cameraSamples);
+                bool stackForceRt = camera.forceIntoRenderTexture;
                 if (automatic && onScreen && fullScreen && !joins && !deferred && s_StackNeeds.TryGetValue(camera, out var group))
+                {
                     needs = (hdrIntermediate || group.Hdr,
                         s_SingleSampleStacks.Contains(camera) ? 1 : Math.Max(cameraSamples, group.Samples));
-                if (joins && (!hdrIntermediate || GraphicsFormatUtility.IsHDRFormat(stack.graphicsFormat)))
+                    stackForceRt |= s_ForceRtStacks.Contains(camera);
+                }
+                bool needStackUpgrade = joins
+                    && ((hdrIntermediate && !GraphicsFormatUtility.IsHDRFormat(stack.graphicsFormat))
+                        || (camera.forceIntoRenderTexture && stack.IsScreenOrder));
+                if (joins && !needStackUpgrade)
                 {
                     msaaTarget = stack;
                     sceneTarget = msaaTarget;
                     viewport = new Rect(0, 0, stack.width, stack.height);
+                    if (stack.IsScreenOrder)
+                    {
+                        msaaIsScreenBackbuffer = true;
+                        RenderTexture.ScreenStandIn = msaaTarget;
+                    }
                 }
                 else if (joins)
                 {
-                    msaaTarget = RenderTexture.GetTemporary(stack.width, stack.height, 24, RenderTextureFormat.DefaultHDR,
-                        RenderTextureReadWrite.Linear, stack.antiAliasing);
-                    if (camera.clearFlags == CameraClearFlags.Nothing) GfxStream.CopyDepth(depthSource, TextureHandles.Of(msaaTarget));
-                    // A fallback: the plan makes a stack HDR when any of its cameras is, so this runs
-                    // only when allowHDR changed since. The stack's own colors, not the 8-bit screen's.
+                    bool upgradeHdr = hdrIntermediate || GraphicsFormatUtility.IsHDRFormat(stack.graphicsFormat);
+                    msaaTarget = RenderTexture.GetTemporary(stack.width, stack.height, 24,
+                        upgradeHdr ? RenderTextureFormat.DefaultHDR : RenderTextureFormat.Default,
+                        upgradeHdr ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.sRGB,
+                        stack.antiAliasing);
+                    if (camera.clearFlags == CameraClearFlags.Nothing)
+                    {
+                        if (stack.IsScreenOrder) RenderTexture.ScreenStandIn = stack;
+                        GfxStream.CopyDepth(depthSource, TextureHandles.Of(msaaTarget));
+                        if (stack.IsScreenOrder) RenderTexture.ScreenStandIn = previousStandIn;
+                    }
+                    // A fallback: the plan makes a stack HDR (or non-stand-in for forceIntoRenderTexture)
+                    // when any of its cameras asks, so this runs only when allowHDR or
+                    // forceIntoRenderTexture changed since. The stack's own colors, not the 8-bit screen's.
                     bool wireframe = GL.wireframe;
                     if (wireframe) GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
-                    Graphics.Blit(stack, msaaTarget);
+                    if (stack.IsScreenOrder && Unbound.Runtime.GraphicsDeviceProfile.Current.ScreenTopDown)
+                        Graphics.Blit(stack, msaaTarget, new Vector2(1f, -1f), new Vector2(0f, 1f));
+                    else
+                        Graphics.Blit(stack, msaaTarget);
                     if (wireframe) GfxStream.SetGlFlag(GfxStream.CameraWireframe, true);
                     EndScreenStack();
                     KeepScreenStack(msaaTarget);
@@ -8273,7 +8305,24 @@ namespace Unbound.Runtime
                     // alpha; quantizing each sample first loses a byte at partial coverage.
                     var format = needs.Hdr ? RenderTextureFormat.DefaultHDR : sceneTarget != null ? sceneTarget.format : RenderTextureFormat.Default;
                     var readWrite = !needs.Hdr && (sceneTarget == null || sceneTarget.sRGB) ? RenderTextureReadWrite.sRGB : RenderTextureReadWrite.Linear;
-                    msaaTarget = RenderTexture.GetTemporary(w, h, 24, format, readWrite, needs.Samples);
+                    // In a standalone player, a full-screen forward LDR screen camera with quality
+                    // MSAA renders directly to a multisampled swapchain backbuffer (not a flipped
+                    // RenderTexture): _ProjectionParams.x stays +1 and RenderTexture.active stays
+                    // null, matching Unity 6000.0.71f1 macOS Metal standalone players (Editor Game
+                    // View / batchmode stays a regular intermediate RT as measured in
+                    // tests/projects/cameramsaa). Partial-rect cameras keep a regular intermediate
+                    // RT so RenderTexture.ScreenStandIn always preserves its full-screen invariant.
+                    bool screenBackbufferMsaa = ProjectInfo.IsStandalonePlayer
+                        && onScreen && fullScreen && !needs.Hdr && !stackForceRt
+                        && needs.Samples > 1 && screenStandIn == null;
+                    msaaTarget = screenBackbufferMsaa
+                        ? RenderTexture.GetTemporary(RenderTexture.TemporaryDescriptor(w, h, 24, format, readWrite, needs.Samples), screenOrder: true)
+                        : RenderTexture.GetTemporary(w, h, 24, format, readWrite, needs.Samples);
+                    if (screenBackbufferMsaa)
+                    {
+                        msaaIsScreenBackbuffer = true;
+                        RenderTexture.ScreenStandIn = msaaTarget;
+                    }
                     // A full-screen one is the screen's stack (above) until another camera draws.
                     if (automatic && onScreen && fullScreen) KeepScreenStack(msaaTarget);
                     else temporaries.Own(msaaTarget);
@@ -8302,7 +8351,7 @@ namespace Unbound.Runtime
                 // On the screen the intermediate starts as the screen under the camera's rect:
                 // Depth only and Don't Clear keep the color earlier cameras drew there.
                 else if (!deferred && msaaTarget != null && !joins && resolveTarget == null && keepsColor)
-                    SeedFromScreen(msaaTarget, displayViewport, !fullScreen);
+                    SeedFromScreen(msaaTarget, displayViewport, !fullScreen, msaaIsScreenBackbuffer ? previousStandIn : RenderTexture.ScreenStandIn);
                 int width = (int)viewport.width, height = (int)viewport.height;
                 // The camera's textures, as the camera asks and as directional shadows need
                 // (measured: tests/projects/builtinrp events.*): depth, then depth and normals.
@@ -8358,7 +8407,10 @@ namespace Unbound.Runtime
                         GfxStream.SetTarget(TextureHandles.Of(gbufferDepth));
                         GfxStream.Viewport(viewport);
                         GfxStream.Clear((byte)(GfxStream.ClearDepth | GfxStream.ClearStencil), Color.black);
+                        bool stackScreenOrder = stack != null && stack.IsScreenOrder;
+                        if (stackScreenOrder) RenderTexture.ScreenStandIn = stack;
                         GfxStream.CopyDepth(depthSource, TextureHandles.Of(gbufferDepth));
+                        if (stackScreenOrder) RenderTexture.ScreenStandIn = previousStandIn;
                     }
                     // Don't Clear: an HDR camera's G-buffer depth starts without marks (measured:
                     // tests/projects/builtinfx deferredDontClear.hdr), as does one without a target
@@ -8457,6 +8509,12 @@ namespace Unbound.Runtime
                 void ResolveIntermediate()
                 {
                     if (msaaTarget == null) return;
+                    bool wasScreenBackbuffer = msaaIsScreenBackbuffer;
+                    if (wasScreenBackbuffer)
+                    {
+                        RenderTexture.ScreenStandIn = previousStandIn;
+                        msaaIsScreenBackbuffer = false;
+                    }
                     // The resolve is the device's, not a draw: GL.wireframe leaves it alone.
                     bool wireframe = GL.wireframe;
                     if (wireframe) GfxStream.SetGlFlag(GfxStream.CameraWireframe, false);
@@ -8468,14 +8526,19 @@ namespace Unbound.Runtime
                         RenderTexture.ScreenStandIn = null;
                         cameraTarget = resolveTarget = null;
                     }
+                    bool topDownResolve = wasScreenBackbuffer && Unbound.Runtime.GraphicsDeviceProfile.Current.ScreenTopDown;
                     // An explicit target takes the stretched resolve (above); on the screen a
                     // partial camera only covers its presentation rect (tests/projects/textureformats).
                     if (resolveTarget == null && partial)
                     {
                         var presentation = displayFlag != 0 ? ScreenDisplayViewport(camera) : displayViewport;
                         if (presentation.width > 0f && presentation.height > 0f)
-                            Immediate.BlitInto(msaaTarget, null, presentation);
+                            Immediate.BlitInto(msaaTarget, null, presentation,
+                                topDownResolve ? new Vector2(1f, -1f) : Vector2.one,
+                                topDownResolve ? new Vector2(0f, 1f) : Vector2.zero);
                     }
+                    else if (topDownResolve)
+                        Graphics.Blit(msaaTarget, resolveTarget, new Vector2(1f, -1f), new Vector2(0f, 1f));
                     else
                         Graphics.Blit(msaaTarget, resolveTarget);
                     if (resolveTarget == null && fullScreen && (displayFlag == 0 || !partial))
@@ -8843,6 +8906,10 @@ namespace Unbound.Runtime
         /// <summary>The first cameras of stacks a deferred camera continues: those render with one
         /// sample whatever their cameras ask for.</summary>
         internal static readonly HashSet<Camera> s_SingleSampleStacks = new HashSet<Camera>();
+        /// <summary>The first cameras of stacks where any member sets
+        /// <see cref="Camera.forceIntoRenderTexture"/>: those stay on a regular offscreen RT rather
+        /// than a standalone multisampled screen stand-in.</summary>
+        internal static readonly HashSet<Camera> s_ForceRtStacks = new HashSet<Camera>();
 
         /// <summary>The screen's stacks: a full-screen camera, then the full-screen ones right after
         /// it that keep the color.</summary>
@@ -8850,6 +8917,7 @@ namespace Unbound.Runtime
         {
             s_StackNeeds.Clear();
             s_SingleSampleStacks.Clear();
+            s_ForceRtStacks.Clear();
             Camera first = null;
             bool hdr = false;
             int samples = 1;
@@ -8873,6 +8941,7 @@ namespace Unbound.Runtime
                 }
                 if (first == null) continue;
                 hdr |= EffectiveAllowHDR(c);
+                if (c.forceIntoRenderTexture) s_ForceRtStacks.Add(first);
                 samples = Math.Max(samples, c.allowMSAA ? Math.Max(1, QualitySettings.antiAliasing) : 1);
             }
             if (first != null) s_StackNeeds[first] = (hdr, samples);
@@ -8911,7 +8980,7 @@ namespace Unbound.Runtime
         /// (the buffer goes back onto the whole target).</summary>
         static void SeedLightBuffer(Camera camera, bool onScreen, RenderTexture cameraTarget, RenderTexture light, bool partial)
         {
-            if (onScreen) SeedFromScreen(light, ScreenDisplayViewport(camera), partial);
+            if (onScreen) SeedFromScreen(light, ScreenDisplayViewport(camera), partial, RenderTexture.ScreenStandIn);
             else if (cameraTarget != null && cameraTarget != light) SeedFromTarget(cameraTarget, light);
         }
 
@@ -8941,7 +9010,7 @@ namespace Unbound.Runtime
         /// whole of a screen camera's intermediate (its pixel size). The screen is copied as the
         /// bytes it stores into an 8-bit texture of the same encoding (sRGB in Linear color
         /// space), so sampling reads the colors the screen shows.</summary>
-        static void SeedFromScreen(RenderTexture intermediate, Rect pixelRect, bool partial)
+        static void SeedFromScreen(RenderTexture intermediate, Rect pixelRect, bool partial, RenderTexture screenSource = null)
         {
             int width = Math.Max(1, Screen.width), height = Math.Max(1, Screen.height);
             // A device whose partial (camera rect not the whole screen) HDR intermediates read the
@@ -8952,7 +9021,7 @@ namespace Unbound.Runtime
             var screen = RenderTexture.GetTemporary(width, height, 0, RenderTextureFormat.ARGB32,
                 undecoded ? RenderTextureReadWrite.Linear : RenderTextureReadWrite.Default);
             screen.filterMode = FilterMode.Point;
-            GfxStream.CopyTexture(RenderTexture.ScreenStandIn?.EnsureCreated() ?? 0, 0, 0, new RectInt(0, 0, width, height),
+            GfxStream.CopyTexture(screenSource?.EnsureCreated() ?? 0, 0, 0, new RectInt(0, 0, width, height),
                 screen.EnsureCreated(), 0, 0, 0, 0);
             // A copy, not a draw: GL.wireframe leaves it alone.
             bool wireframe = GL.wireframe;

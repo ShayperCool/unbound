@@ -175,7 +175,14 @@ namespace Unbound.Runtime
         }
 
         static readonly int s_MainTex = UnityEngine.Shader.PropertyToID("_MainTex");
+        static readonly int s_MainTexSt = UnityEngine.Shader.PropertyToID("_MainTex_ST");
+        static readonly object s_FlipYSt = new UnityEngine.Vector4(1f, -1f, 0f, 1f);
         static readonly Dictionary<int, object> s_BlitProperties = new Dictionary<int, object>();
+
+        static object BlitScaleOffset(UnityEngine.Vector2 scale, UnityEngine.Vector2 offset) =>
+            scale.x == 1f && scale.y == -1f && offset.x == 0f && offset.y == 1f
+                ? s_FlipYSt
+                : new UnityEngine.Vector4(scale.x, scale.y, offset.x, offset.y);
 
         /// <summary>Graphics.Blit: the source as <c>_MainTex</c>, a unit quad over the destination (the
         /// screen when null) with the material's passes (all when <paramref name="pass"/> is -1); the
@@ -198,7 +205,7 @@ namespace Unbound.Runtime
             material.ObserveProfilerPass(pass, allPasses: pass == -1);
             if (source != null) material.SetBlitSource(s_MainTex, source);
             if (scale != UnityEngine.Vector2.one || offset != UnityEngine.Vector2.zero)
-                s_BlitProperties[UnityEngine.Shader.PropertyToID("_MainTex_ST")] = new UnityEngine.Vector4(scale.x, scale.y, offset.x, offset.y);
+                s_BlitProperties[s_MainTexSt] = BlitScaleOffset(scale, offset);
             BlitWith(TargetHandle(destination), material, pass, s_BlitProperties, destinationSlice, profileDraw: false, layers: GfxStream.LayersOf(destination));
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
@@ -206,12 +213,19 @@ namespace Unbound.Runtime
         /// <summary>A copy of <paramref name="source"/> stretched over <paramref name="viewport"/>
         /// (pixels) of the destination (the screen when null) instead of all of it; the
         /// destination becomes the active render texture.</summary>
-        internal static void BlitInto(UnityEngine.Texture source, UnityEngine.RenderTexture destination, UnityEngine.Rect viewport)
+        internal static void BlitInto(UnityEngine.Texture source, UnityEngine.RenderTexture destination, UnityEngine.Rect viewport) =>
+            BlitInto(source, destination, viewport, UnityEngine.Vector2.one, UnityEngine.Vector2.zero);
+
+        internal static void BlitInto(UnityEngine.Texture source, UnityEngine.RenderTexture destination, UnityEngine.Rect viewport,
+            UnityEngine.Vector2 scale, UnityEngine.Vector2 offset)
         {
             destination ??= UnityEngine.RenderTexture.ScreenStandIn;
+            s_BlitProperties.Clear();
             var material = BlitCopy;
             material.SetTexture(s_MainTex, source);
-            BlitWith(TargetHandle(destination), material, -1, null, 0, viewport, layers: GfxStream.LayersOf(destination));
+            if (scale != UnityEngine.Vector2.one || offset != UnityEngine.Vector2.zero)
+                s_BlitProperties[s_MainTexSt] = BlitScaleOffset(scale, offset);
+            BlitWith(TargetHandle(destination), material, -1, s_BlitProperties, 0, viewport, layers: GfxStream.LayersOf(destination));
             UnityEngine.RenderTexture.SetActiveQuietly(destination);
         }
 

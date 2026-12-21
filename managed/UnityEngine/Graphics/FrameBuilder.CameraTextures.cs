@@ -526,6 +526,7 @@ namespace Unbound.Runtime
             s_CubeCamera.Clear();
             s_StackNeeds.Clear();
             s_SingleSampleStacks.Clear();
+            s_ForceRtStacks.Clear();
             s_LightBuffers.Clear();
             s_ObjectLights.Clear();
             s_RendererPlainLights.Clear();
