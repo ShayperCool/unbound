@@ -769,6 +769,16 @@ namespace Unbound.Runtime.Jobs
                 && m_CachedTopologyVersion == TransformWorldNative.TopologyVersion;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        static bool IsLiveTransform(UnityEngine.Transform t)
+        {
+            if ((object)t == null || t.m_Destroyed) return false;
+            var h = t.m_Header;
+            int slot = t.m_Slot;
+            return h != null && (uint)slot < h->Count
+                && (h->NodeFlags[slot] & TransformHierarchyHeader.NodeFlagAlive) != 0;
+        }
+
         void RebuildSnapshot(int count)
         {
             ReleaseCachedSnapshot();
@@ -786,7 +796,7 @@ namespace Unbound.Runtime.Jobs
             for (int i = 0; i < count; i++)
             {
                 var t = m_Transforms[i];
-                if ((object)t == null || t.m_Destroyed || t.m_Header == null)
+                if (!IsLiveTransform(t))
                 {
                     m_Keys[i] = int.MaxValue;
                     continue;
@@ -813,6 +823,10 @@ namespace Unbound.Runtime.Jobs
             {
                 int j = i;
                 int g = m_Keys[m_Order[i]];
+                // Null/destroyed transforms sort to the tail with key int.MaxValue; exclude them
+                // from hierarchy groups so read-write transform jobs skip invalid slots while
+                // read-only jobs still visit 0..count with isValid == false (Unity 6000.0.71f1).
+                if (g == int.MaxValue) break;
                 while (j < count && m_Keys[m_Order[j]] == g) j++;
                 m_LastGroups.Add((i, j));
                 i = j;
@@ -845,7 +859,7 @@ namespace Unbound.Runtime.Jobs
                 int userIdx = m_Order[i];
                 sortedToUser[i] = userIdx;
                 var t = m_Transforms[userIdx];
-                if ((object)t != null && !t.m_Destroyed && t.m_Header != null)
+                if (IsLiveTransform(t))
                     access[i] = new UnityEngine.Jobs.TransformAccess(t.m_Header, t.m_Slot);
                 else
                     access[i] = new UnityEngine.Jobs.TransformAccess(null, -1);
