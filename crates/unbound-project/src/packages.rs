@@ -1032,6 +1032,17 @@ impl UnboundPackageIndex {
             })
     }
 
+    /// Returns the `com.unity.*` package name replaced by `unbound_name`, if declared in its
+    /// `unbound-compat.json`.
+    fn replaced_unity_name(&self, unbound_name: &str) -> Option<&str> {
+        self.by_name.get(unbound_name)?.iter().find_map(|cand| {
+            cand.compat
+                .as_ref()
+                .map(|c| c.replaces.as_str())
+                .filter(|r| !r.is_empty())
+        })
+    }
+
     /// A saved compatible choice wins even if the exact version has since been published.
     fn select_direct(&self, name: &str, requirements: &[&str]) -> Option<&IndexedUnboundPackage> {
         self.by_name
@@ -1303,7 +1314,76 @@ fn resolve_inner(
      -> Result<Resolution> {
         let mut resolution = Resolution::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
-        while let Some((name, (mut version, source, hash), indirect)) = queue.pop() {
+        let root_names: BTreeSet<String> = queue
+            .iter()
+            .map(|(req_name, _, _)| req_name.clone())
+            .collect();
+        let mut direct_unbound_replaces: BTreeSet<String> = BTreeSet::new();
+        if let Some(index) = unbound_index.as_ref() {
+            for (req_name, _, req_indirect) in &queue {
+                if !*req_indirect
+                    && req_name.starts_with("com.unbound.")
+                    && let Some(unity_name) = index.replaced_unity_name(req_name)
+                {
+                    direct_unbound_replaces.insert(unity_name.to_owned());
+                }
+            }
+            for (override_name, override_provider) in &policy.overrides {
+                if override_name.starts_with("com.unbound.")
+                    && *override_provider != PackageProvider::Unity
+                    && let Some(unity_name) = index.replaced_unity_name(override_name)
+                {
+                    direct_unbound_replaces.insert(unity_name.to_owned());
+                }
+            }
+        }
+        while let Some((mut name, (mut version, mut source, mut hash), indirect)) = queue.pop() {
+            // Avoid resolving both `com.unity.<pkg>` and `com.unbound.<pkg>` when a `com.unbound.*`
+            // package transitively depends on another `com.unbound.*` replacement whose Unity
+            // counterpart resolves from Unity (for example `--package-provider=unity` +
+            // `--package-override com.unity.a=unbound`, or `--package-provider=hybrid` +
+            // `--package-override com.unity.b=unity`).
+            if indirect
+                && name.starts_with("com.unbound.")
+                && source == "registry"
+                && !manifest.dependencies.contains_key(&name)
+                && !policy
+                    .overrides
+                    .get(&name)
+                    .is_some_and(|p| *p != PackageProvider::Unity)
+                && let Some((replaces_unity, fallback_ver)) =
+                    unbound_index.as_ref().and_then(|idx| {
+                        let chosen = match agreed.get(&name) {
+                            Some(root) => idx.by_name.get(&name)?.iter().find(|p| &p.root == root),
+                            None => idx.select_direct(&name, &[&version]),
+                        }
+                        .or_else(|| idx.by_name.get(&name)?.first())?;
+                        let unity_name = chosen
+                            .compat
+                            .as_ref()
+                            .map(|c| c.replaces.as_str())
+                            .filter(|r| !r.is_empty())?;
+                        Some((unity_name.to_owned(), chosen.compat_version.clone()))
+                    })
+                && policy.effective_provider(&replaces_unity) == PackageProvider::Unity
+                && !direct_unbound_replaces.contains(&replaces_unity)
+            {
+                if (has_lock && root_names.contains(&replaces_unity))
+                    || embedded_roots.contains_key(&replaces_unity)
+                {
+                    continue;
+                }
+                name = replaces_unity;
+                if !fallback_ver.is_empty() {
+                    version = fallback_ver;
+                }
+                source = if builtin.join(&name).join("package.json").exists() {
+                    "builtin".into()
+                } else {
+                    "registry".into()
+                };
+                hash = None;
+            }
             if indirect && protected.contains(&name) {
                 continue;
             }
@@ -1473,6 +1553,14 @@ fn resolve_inner(
                         }
                         Err(reason) => missing_reason = Some(reason),
                     }
+                } else if direct_unbound_replaces.contains(&name) {
+                    continue;
+                }
+                if resolution.packages.iter().any(|p| {
+                    p.replaces.as_deref() == Some(name.as_str())
+                        || p.compat.as_ref().is_some_and(|c| c.replaces == name)
+                }) {
+                    continue;
                 }
             }
 
@@ -1488,6 +1576,14 @@ fn resolve_inner(
                             None => idx.select_direct(&name, &[&version]),
                         })
             {
+                let replaces_unity = chosen
+                    .compat
+                    .as_ref()
+                    .map(|c| c.replaces.as_str())
+                    .filter(|r| !r.is_empty());
+                if replaces_unity.is_some_and(|u| resolution.packages.iter().any(|p| p.name == u)) {
+                    continue;
+                }
                 let resolved_root = chosen.root.clone();
                 let resolved_version = chosen.version.clone();
                 let compat = chosen.compat.clone();
@@ -4543,5 +4639,351 @@ provider = "hybrid"
                 },
             ]
         );
+    }
+
+    #[test]
+    fn mixed_provider_never_resolves_both_unity_and_unbound_replacements() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-mixed-dedup-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let install = UnityInstall {
+            data: root.join("UnityEditor/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let unbound_store = root.join("unbound-packages");
+
+        // Unbound packages:
+        // - com.unbound.alpha (replaces com.unity.alpha) depends on com.unbound.beta@1.3.2 & com.unbound.helper@1.0.0
+        // - com.unbound.zeta (replaces com.unity.zeta) depends on com.unbound.beta@1.3.2 (tests opposite queue pop order)
+        // - com.unbound.beta@1.3.2 (replaces com.unity.beta >=1.0.0 <2.0.0)
+        // - com.unbound.helper@1.0.0 (pure helper, no `replaces`)
+        // - com.unbound.gamma@2.0.0 (replaces com.unity.gamma >=2.0.0 <3.0.0)
+        // - com.unbound.delta@1.0.0 (replaces com.unity.delta) depends on com.unbound.gamma@2.0.0
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.alpha@1.0",
+            "com.unbound.alpha",
+            "1.0.0",
+            r#""com.unbound.beta": "1.3.2", "com.unbound.helper": "1.0.0""#,
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.alpha",
+                    "compatVersion": "1.0.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.zeta@1.0",
+            "com.unbound.zeta",
+            "1.0.0",
+            r#""com.unbound.beta": "1.3.2""#,
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.zeta",
+                    "compatVersion": "1.0.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.beta@1.3",
+            "com.unbound.beta",
+            "1.3.2",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.beta",
+                    "compatVersion": "1.3.2",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.helper@1.0",
+            "com.unbound.helper",
+            "1.0.0",
+            "",
+            None,
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.gamma@2.0",
+            "com.unbound.gamma",
+            "2.0.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.gamma",
+                    "compatVersion": "2.0.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.delta@1.0",
+            "com.unbound.delta",
+            "1.0.0",
+            r#""com.unbound.gamma": "2.0.0""#,
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.delta",
+                    "compatVersion": "1.0.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+
+        let setup_cache = |project: &Path| {
+            let cache = project.join("Library/PackageCache");
+            package(
+                &cache.join("com.unity.alpha@1.0.0"),
+                "com.unity.alpha",
+                "1.0.0",
+                r#""com.unity.beta": "1.2.0""#,
+            );
+            package(
+                &cache.join("com.unity.zeta@1.0.0"),
+                "com.unity.zeta",
+                "1.0.0",
+                r#""com.unity.beta": "1.2.0""#,
+            );
+            package(
+                &cache.join("com.unity.beta@1.2.0"),
+                "com.unity.beta",
+                "1.2.0",
+                "",
+            );
+            package(
+                &cache.join("com.unity.beta@1.3.2"),
+                "com.unity.beta",
+                "1.3.2",
+                "",
+            );
+            package(
+                &cache.join("com.unity.consumer@1.0.0"),
+                "com.unity.consumer",
+                "1.0.0",
+                r#""com.unity.beta": "1.2.0""#,
+            );
+            package(
+                &cache.join("com.unity.gamma@1.2.0"),
+                "com.unity.gamma",
+                "1.2.0",
+                "",
+            );
+            package(
+                &cache.join("com.unity.delta@1.0.0"),
+                "com.unity.delta",
+                "1.0.0",
+                r#""com.unity.gamma": "1.2.0""#,
+            );
+        };
+
+        // Case 1: --package-provider=unity + --package-override com.unity.alpha=unbound (and zeta=unbound
+        // for opposite BTreeMap pop order), tested both with and without packages-lock.json.
+        for (idx, (pkg_name, with_lock)) in [
+            ("com.unity.alpha", true),
+            ("com.unity.alpha", false),
+            ("com.unity.zeta", true),
+            ("com.unity.zeta", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let project = root.join(format!("case1-{idx}"));
+            setup_cache(&project);
+            write(
+                &project.join("Packages/manifest.json"),
+                &format!(r#"{{"dependencies":{{"{pkg_name}":"1.0.0","com.unity.beta":"1.2.0"}}}}"#),
+            );
+            if with_lock {
+                write(
+                    &project.join("Packages/packages-lock.json"),
+                    &format!(
+                        r#"{{"dependencies":{{"{pkg_name}":{{"version":"1.0.0","source":"registry"}},"com.unity.beta":{{"version":"1.2.0","source":"registry"}}}}}}"#
+                    ),
+                );
+            }
+            let mut overrides = BTreeMap::new();
+            overrides.insert(pkg_name.into(), PackageProvider::Unbound);
+            let policy = PackagePolicy {
+                provider: PackageProvider::Unity,
+                overrides,
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            let expected_unbound = pkg_name.replace("com.unity.", "com.unbound.");
+            assert!(
+                res.packages.iter().any(|p| p.name == expected_unbound),
+                "case {idx}: expected {expected_unbound}, got {:?}",
+                res.packages.iter().map(|p| &p.name).collect::<Vec<_>>()
+            );
+            assert!(
+                !res.packages.iter().any(|p| p.name == pkg_name),
+                "case {idx}: must not also resolve {pkg_name}"
+            );
+            assert!(
+                res.packages.iter().any(|p| p.name == "com.unity.beta"),
+                "case {idx}: expected com.unity.beta"
+            );
+            assert!(
+                !res.packages.iter().any(|p| p.name == "com.unbound.beta"),
+                "case {idx}: must not resolve both com.unity.beta and com.unbound.beta"
+            );
+            if with_lock {
+                let beta = res
+                    .packages
+                    .iter()
+                    .find(|p| p.name == "com.unity.beta")
+                    .unwrap();
+                assert_eq!(beta.version, "1.2.0", "case {idx}: locked version must win");
+            }
+            if pkg_name == "com.unity.alpha" {
+                // Control: pure helper with no `replaces` must still resolve.
+                assert!(
+                    res.packages
+                        .iter()
+                        .any(|p| p.name == "com.unbound.helper"
+                            && p.source == PackageSource::Unbound),
+                    "case {idx}: pure com.unbound.helper must still resolve"
+                );
+            }
+        }
+
+        // Case 2: --package-provider=hybrid + --package-override com.unity.beta=unity.
+        {
+            let project = root.join("case2");
+            setup_cache(&project);
+            write(
+                &project.join("Packages/manifest.json"),
+                r#"{"dependencies":{"com.unity.alpha":"1.0.0","com.unity.beta":"1.2.0"}}"#,
+            );
+            let mut overrides = BTreeMap::new();
+            overrides.insert("com.unity.beta".into(), PackageProvider::Unity);
+            let policy = PackagePolicy {
+                provider: PackageProvider::Hybrid,
+                overrides,
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            assert!(res.packages.iter().any(|p| p.name == "com.unbound.alpha"));
+            assert!(res.packages.iter().any(|p| p.name == "com.unity.beta"));
+            assert!(!res.packages.iter().any(|p| p.name == "com.unbound.beta"));
+        }
+
+        // Case 3: --package-provider=unity + --package-override com.unity.alpha=unbound when
+        // com.unity.beta is NOT in manifest.json (only reached via com.unbound.alpha -> com.unbound.beta).
+        {
+            let project = root.join("case3");
+            setup_cache(&project);
+            write(
+                &project.join("Packages/manifest.json"),
+                r#"{"dependencies":{"com.unity.alpha":"1.0.0"}}"#,
+            );
+            let mut overrides = BTreeMap::new();
+            overrides.insert("com.unity.alpha".into(), PackageProvider::Unbound);
+            let policy = PackagePolicy {
+                provider: PackageProvider::Unity,
+                overrides,
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            assert!(res.packages.iter().any(|p| p.name == "com.unbound.alpha"));
+            assert!(res.packages.iter().any(|p| p.name == "com.unity.beta"));
+            assert!(!res.packages.iter().any(|p| p.name == "com.unbound.beta"));
+        }
+
+        // Case 4: Direct com.unbound.beta in manifest.json + transitive com.unity.beta from
+        // com.unity.consumer under --package-provider=unity.
+        {
+            let project = root.join("case4");
+            setup_cache(&project);
+            write(
+                &project.join("Packages/manifest.json"),
+                r#"{"dependencies":{"com.unbound.beta":"1.3.2","com.unity.consumer":"1.0.0"}}"#,
+            );
+            let policy = PackagePolicy {
+                provider: PackageProvider::Unity,
+                overrides: BTreeMap::new(),
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            assert!(res.packages.iter().any(|p| p.name == "com.unbound.beta"));
+            assert!(res.packages.iter().any(|p| p.name == "com.unity.consumer"));
+            assert!(!res.packages.iter().any(|p| p.name == "com.unity.beta"));
+        }
+
+        // Case 5: Hybrid fallback on major mismatch (com.unity.gamma@1.2.0 falls back to Unity while
+        // com.unbound.delta depends on com.unbound.gamma@2.0.0): must never emit both packages.
+        {
+            let project = root.join("case5");
+            setup_cache(&project);
+            write(
+                &project.join("Packages/manifest.json"),
+                r#"{"dependencies":{"com.unity.delta":"1.0.0","com.unity.gamma":"1.2.0"}}"#,
+            );
+            let policy = PackagePolicy {
+                provider: PackageProvider::Hybrid,
+                overrides: BTreeMap::new(),
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            let has_unity_gamma = res.packages.iter().any(|p| p.name == "com.unity.gamma");
+            let has_unbound_gamma = res.packages.iter().any(|p| p.name == "com.unbound.gamma");
+            assert!(
+                !(has_unity_gamma && has_unbound_gamma),
+                "must never resolve both com.unity.gamma and com.unbound.gamma"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
