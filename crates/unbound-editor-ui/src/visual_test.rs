@@ -3311,19 +3311,14 @@ fn multi_window_pop_out_renders_secondary_os_windows_routes_input_and_docks_back
     );
     app.state.status.is_playing = false;
 
-    // Keyboard shortcuts (e.g., Ctrl+S Save and E Rotate tool) work when a secondary window has focus!
+    // Keyboard shortcuts (e.g., Cmd/Ctrl+S Save and E Rotate tool) work when a secondary window has focus!
     let mut shortcut_raw = secondary_input(insp_id, 420., 760., 1);
-    let mods = egui::Modifiers {
-        ctrl: true,
-        command: true,
-        ..Default::default()
-    };
     shortcut_raw.events.push(egui::Event::Key {
         key: egui::Key::S,
         physical_key: Some(egui::Key::S),
         pressed: true,
         repeat: false,
-        modifiers: mods,
+        modifiers: egui::Modifiers::COMMAND,
     });
     shortcut_raw.events.push(egui::Event::Key {
         key: egui::Key::E,

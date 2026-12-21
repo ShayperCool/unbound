@@ -678,13 +678,20 @@ public static class HashShimProbe
                 Assert.Equal(typeof(GameObject), Unbound.MonoType.Resolve(null, "UnityEngine.GameObject, UnityEngine.dll", false, false));
 
                 // ConsoleLogPath survives POSIX getgroups() OverflowException under sandboxed mobile runtimes.
-                ConsoleLogPath.s_GetAttributes = _ => throw new OverflowException("simulated getgroups overflow");
                 string tempFile = Path.Combine(Path.GetTempPath(), $"unbound-android-log-{Guid.NewGuid():N}.log");
                 File.WriteAllText(tempFile, "ok");
                 try
                 {
+                    string expected = ConsoleLogPath.Resolve(tempFile);
+                    int getAttrCalls = 0;
+                    ConsoleLogPath.s_GetAttributes = _ =>
+                    {
+                        getAttrCalls++;
+                        throw new OverflowException("simulated getgroups overflow");
+                    };
                     var resolved = ConsoleLogPath.Resolve(tempFile);
-                    Assert.Equal(Path.GetFullPath(tempFile), resolved);
+                    Assert.True(getAttrCalls > 0);
+                    Assert.Equal(expected, resolved);
                 }
                 finally
                 {
