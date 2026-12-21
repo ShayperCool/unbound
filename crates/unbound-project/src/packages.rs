@@ -1963,7 +1963,13 @@ fn resolve_inner(
                 .collect()
         };
         loop {
-            let requests = feature_graph_requests(&resolution, &roots, &builtin, planning);
+            let requests = feature_graph_requests(
+                &resolution,
+                &roots,
+                &builtin,
+                planning,
+                unbound_index.as_ref(),
+            );
             if requests == previous {
                 break;
             }
@@ -2263,12 +2269,20 @@ fn feature_graph_requests(
     roots: &[PackageRequest],
     builtin: &Path,
     planning: Option<&hub::Planning<'_>>,
+    unbound_index: Option<&UnboundPackageIndex>,
 ) -> Vec<PackageRequest> {
     let mut by_name: BTreeMap<&str, &Package> = BTreeMap::new();
     for package in &resolution.packages {
         by_name.insert(package.name.as_str(), package);
         if let Some(orig) = package.replaces.as_deref() {
             by_name.insert(orig, package);
+        } else if let Some(orig) = package
+            .compat
+            .as_ref()
+            .map(|c| c.replaces.as_str())
+            .filter(|r| !r.is_empty())
+        {
+            by_name.entry(orig).or_insert(package);
         }
     }
     let mut reachable = BTreeSet::new();
@@ -2276,8 +2290,13 @@ fn feature_graph_requests(
     let mut index = 0;
     while index < requests.len() {
         let name = requests[index].0.as_str();
-        if reachable.insert(name.to_owned())
-            && let Some(package) = by_name.get(name)
+        let package = by_name.get(name).copied().or_else(|| {
+            unbound_index
+                .and_then(|idx| idx.replaced_unity_name(name))
+                .and_then(|unity_name| by_name.get(unity_name).copied())
+        });
+        if let Some(package) = package
+            && reachable.insert(package.name.clone())
         {
             requests.extend(dependency_requests(&package.root, builtin, planning));
         }
@@ -3074,7 +3093,8 @@ mod tests {
             direct("com.probe.member", "1.0.0"),
             direct("com.probe.other-root", "1.0.0"),
         ];
-        let requests = feature_graph_requests(&resolution, &roots, &root.join("builtin"), None);
+        let requests =
+            feature_graph_requests(&resolution, &roots, &root.join("builtin"), None, None);
         assert_eq!(
             requests
                 .iter()
@@ -5174,6 +5194,87 @@ provider = "hybrid"
             assert_eq!(beta.source, PackageSource::Local);
             assert_eq!(beta.version, "1.1.0");
             assert!(res.packages.iter().any(|p| p.name == "com.unbound.zeta"));
+            assert!(!res.packages.iter().any(|p| p.name == "com.unbound.beta"));
+        }
+
+        // Case 9: Feature reconciliation (`reconcile == true` with `builtin_feature_defaults` and
+        // no lockfile) must preserve transitive dependencies (`com.unity.sub`) of a `com.unbound.*`
+        // dependency rewritten to `com.unity.*` (`com.unbound.alpha` -> `com.unbound.beta` ->
+        // `com.unity.beta` -> `com.unity.sub`).
+        {
+            let mut responses = BTreeMap::new();
+            responses.insert(
+                "/com.probe.member".into(),
+                r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
+            );
+            let (registry, stop, server) = serve_registry(responses);
+            let project = root.join("case9");
+            let data = root.join("case9-data");
+            write(
+                &data.join(
+                    "Resources/PackageManager/BuiltInPackages/com.probe.feature/package.json",
+                ),
+                r#"{"name":"com.probe.feature","type":"feature","version":"1.0.0","dependencies":{"com.probe.member":"default"}}"#,
+            );
+            write(
+                &data.join("Resources/PackageManager/Editor/manifest.json"),
+                r#"{"packages":{"com.probe.member":{"version":"1.0.0"}}}"#,
+            );
+            let cache = project.join("Library/PackageCache");
+            package(
+                &cache.join("com.probe.member@1.0.0"),
+                "com.probe.member",
+                "1.0.0",
+                "",
+            );
+            package(
+                &cache.join("com.unity.alpha@1.0.0"),
+                "com.unity.alpha",
+                "1.0.0",
+                r#""com.unity.beta": "1.3.2""#,
+            );
+            package(
+                &cache.join("com.unity.beta@1.3.2"),
+                "com.unity.beta",
+                "1.3.2",
+                r#""com.unity.sub": "1.0.0""#,
+            );
+            package(
+                &cache.join("com.unity.sub@1.0.0"),
+                "com.unity.sub",
+                "1.0.0",
+                "",
+            );
+            write(
+                &project.join("Packages/manifest.json"),
+                &format!(
+                    r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.unity.alpha":"1.0.0"}}}}"#
+                ),
+            );
+            let case9_install = UnityInstall {
+                data,
+                version: UnityVersion::new(6000, 0, 71),
+            };
+            let mut overrides = BTreeMap::new();
+            overrides.insert("com.unity.alpha".into(), PackageProvider::Unbound);
+            let policy = PackagePolicy {
+                provider: PackageProvider::Unity,
+                overrides,
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let rules = PackageResolutionRules {
+                builtin_feature_defaults: true,
+                ..PackageResolutionRules::default()
+            };
+            let res = resolve_with_policy(&project, &case9_install, rules, &policy).unwrap();
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = server.join();
+            assert!(res.packages.iter().any(|p| p.name == "com.unbound.alpha"));
+            assert!(res.packages.iter().any(|p| p.name == "com.unity.beta"));
+            assert!(
+                res.packages.iter().any(|p| p.name == "com.unity.sub"),
+                "transitive dependency com.unity.sub of rewritten com.unity.beta must survive feature reconciliation"
+            );
             assert!(!res.packages.iter().any(|p| p.name == "com.unbound.beta"));
         }
 
