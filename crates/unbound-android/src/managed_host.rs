@@ -4078,10 +4078,14 @@ mod tests {
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static SCENE_STATE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static EXTRACTED_ASSETS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn unified_render_precompiled_bundle_answers_shader_list_and_find() {
         let _guard = SCENE_STATE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
@@ -4307,6 +4311,9 @@ mod tests {
 
     #[test]
     fn texture_raw_and_decode_blocks_handle_utex_round_trip() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir =
             std::env::temp_dir().join(format!("unbound_android_utex_call_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4326,7 +4333,7 @@ mod tests {
 
         let guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         {
-            let mut table = extracted_assets().lock().unwrap();
+            let mut table = extracted_assets().lock().unwrap_or_else(|e| e.into_inner());
             table.by_guid.insert(
                 guid.into(),
                 IndexedAsset {
@@ -4881,6 +4888,9 @@ mod tests {
 
     #[test]
     fn register_extracted_assets_uses_precomputed_file_id_and_shader_name_without_disk_io() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         use crate::asset_pack::PackedAssetEntry;
         let missing_dir = std::env::temp_dir().join("unbound_android_nonexistent_test_dir");
         let manifest = AndroidPackManifest {
@@ -4909,20 +4919,23 @@ mod tests {
             ..AndroidPackManifest::default()
         };
         register_extracted_assets(missing_dir, &manifest);
-        let table = extracted_assets().lock().unwrap();
+        let (main_file_id, bloom_guid) = {
+            let table = extracted_assets().lock().unwrap_or_else(|e| e.into_inner());
+            (
+                table
+                    .by_guid
+                    .get("11111111111111111111111111111111")
+                    .map(|a| a.main_file_id),
+                table
+                    .shaders_by_name
+                    .as_ref()
+                    .and_then(|m| m.get("Hidden/Universal Render Pipeline/Bloom"))
+                    .cloned(),
+            )
+        };
+        assert_eq!(main_file_id, Some(11400000));
         assert_eq!(
-            table
-                .by_guid
-                .get("11111111111111111111111111111111")
-                .map(|a| a.main_file_id),
-            Some(11400000)
-        );
-        assert_eq!(
-            table
-                .shaders_by_name
-                .as_ref()
-                .and_then(|m| m.get("Hidden/Universal Render Pipeline/Bloom"))
-                .map(String::as_str),
+            bloom_guid.as_deref(),
             Some("22222222222222222222222222222222")
         );
     }
@@ -5333,6 +5346,9 @@ InputManager:
 
     #[test]
     fn unknown_android_rpc_fails_explicitly_and_common_mobile_rpcs_work() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let call = |method: &str, req: &str| -> (i32, String) {
             let mut buf = NativeBuffer::empty();
             let rc = unsafe {
@@ -5572,6 +5588,9 @@ InputManager:
 
     #[test]
     fn aliased_resources_asset_resolves_both_guids_without_duplicating_resources_load_all() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "unbound_android_alias_resources_test_{}",
             std::process::id()
@@ -5613,18 +5632,27 @@ InputManager:
         };
 
         register_extracted_assets(tmp.clone(), &manifest);
-        let table = extracted_assets().lock().unwrap();
-        assert!(table.by_guid.contains_key(&primary));
-        assert!(table.by_guid.contains_key(&alias));
         let key = resources_key_from_unity_path(&unity_path).unwrap();
-        let entries = table.resources_by_key.get(&key).unwrap();
+        let (has_primary, has_alias, resource_guids) = {
+            let table = extracted_assets().lock().unwrap_or_else(|e| e.into_inner());
+            (
+                table.by_guid.contains_key(&primary),
+                table.by_guid.contains_key(&alias),
+                table
+                    .resources_by_key
+                    .get(&key)
+                    .map(|entries| entries.iter().map(|e| e.guid.clone()).collect::<Vec<_>>()),
+            )
+        };
+        assert!(has_primary);
+        assert!(has_alias);
+        let resource_guids = resource_guids.unwrap();
         assert_eq!(
-            entries.len(),
+            resource_guids.len(),
             1,
             "Resources lookup must deduplicate primary + alias rows sharing one unity_path"
         );
-        assert_eq!(entries[0].guid, primary);
-        drop(table);
+        assert_eq!(resource_guids[0], primary);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
