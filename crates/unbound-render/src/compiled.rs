@@ -575,27 +575,27 @@ pub struct CompiledPrograms {
 /// What a draw's uniform block is filled from.
 #[derive(Clone, Copy)]
 pub struct DrawValues<'a, 'buffers> {
-    pub model: [f32; 16],
+    pub model: &'a [f32; 16],
     pub gizmo_draw: bool,
     /// Pipeline-level default `unity_RenderingLayer.x` bitmask (`0` Built-in RP, `1` SRP).
     pub default_rendering_layer: u32,
     pub color: [f32; 4],
     /// `unity_SpriteColor`: a renderer's own color (white for other draws).
     pub sprite_color: [f32; 4],
-    pub view: [f32; 16],
+    pub view: &'a [f32; 16],
     /// The projection as Unity's API has it (OpenGL's convention).
-    pub proj: [f32; 16],
+    pub proj: &'a [f32; 16],
     /// The projection the device draws with (`GL.GetGPUProjectionMatrix` for the target):
     /// `UNITY_MATRIX_P` and `UNITY_MATRIX_VP`.
-    pub gpu_proj: [f32; 16],
+    pub gpu_proj: &'a [f32; 16],
     /// The projection is flipped for the target (`_ProjectionParams.x` -1).
     pub flipped: bool,
     /// The device's depth is reversed (`_ZBufferParams`).
     pub reversed_z: bool,
     /// The camera's matrices (its last setup): the camera built-ins read them, not the current
     /// ones a blit or command buffer set.
-    pub camera_view: [f32; 16],
-    pub camera_proj: [f32; 16],
+    pub camera_view: &'a [f32; 16],
+    pub camera_proj: &'a [f32; 16],
     /// Exact `[near, far]` clip planes from the camera when its projection is not custom, avoiding
     /// float32 matrix-inversion cancellation in `_ProjectionParams` and `_ZBufferParams`.
     pub camera_clip_planes: Option<[f32; 2]>,

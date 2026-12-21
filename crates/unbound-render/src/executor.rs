@@ -292,12 +292,6 @@ struct PlannedDraw {
     vertex_sections: resources::VertexSections,
     /// 8-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
     vertex_stream_mask: u8,
-    /// Shared zero UV buffer bound for any absent UV0..3 stream read by `pipeline`.
-    default_uv: Option<wgpu::Buffer>,
-    /// Shared default normal/tangent buffer bound when `nt` is absent and read by `pipeline`.
-    default_nt: Option<wgpu::Buffer>,
-    /// Shared white vertex-color buffer bound when `color` is absent and read by `pipeline`.
-    default_color: Option<wgpu::Buffer>,
     /// Channels 4..7, for programs that read them.
     extra: Option<wgpu::Buffer>,
     index: wgpu::Buffer,

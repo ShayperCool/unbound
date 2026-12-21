@@ -1384,7 +1384,8 @@ impl UnityRenderer {
                                         )
                                     } else {
                                         (
-                                            d.default_uv
+                                            self.resources
+                                                .zero_uv
                                                 .as_ref()
                                                 .expect("default_uv bound for absent UV0"),
                                             first * uv_stride,
@@ -1404,7 +1405,8 @@ impl UnityRenderer {
                                         (&d.vertex, d.vertex_sections.nt_offset + first * nt_stride)
                                     } else {
                                         (
-                                            d.default_nt
+                                            self.resources
+                                                .default_nt
                                                 .as_ref()
                                                 .expect("default_nt bound for absent NT"),
                                             first * nt_stride,
@@ -1432,7 +1434,8 @@ impl UnityRenderer {
                                         let color_stride =
                                             size_of::<resources::ColorVertex>() as u64;
                                         (
-                                            d.default_color
+                                            self.resources
+                                                .white_color
                                                 .as_ref()
                                                 .expect("default_color bound for absent Color"),
                                             first * color_stride,
@@ -1453,7 +1456,8 @@ impl UnityRenderer {
                                         )
                                     } else {
                                         (
-                                            d.default_uv
+                                            self.resources
+                                                .zero_uv
                                                 .as_ref()
                                                 .expect("default_uv bound for absent UV1"),
                                             first * uv_stride,
@@ -1474,7 +1478,8 @@ impl UnityRenderer {
                                         )
                                     } else {
                                         (
-                                            d.default_uv
+                                            self.resources
+                                                .zero_uv
                                                 .as_ref()
                                                 .expect("default_uv bound for absent UV2"),
                                             first * uv_stride,
@@ -1495,7 +1500,8 @@ impl UnityRenderer {
                                         )
                                     } else {
                                         (
-                                            d.default_uv
+                                            self.resources
+                                                .zero_uv
                                                 .as_ref()
                                                 .expect("default_uv bound for absent UV3"),
                                             first * uv_stride,

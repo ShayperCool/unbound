@@ -436,17 +436,17 @@ pub(super) fn zero_extra_parts(
     buffer
 }
 
-pub(super) fn zero_uv_parts(
+pub(super) fn ensure_zero_uv(
     device: &wgpu::Device,
     slot: &mut Option<wgpu::Buffer>,
     vertices: u32,
-) -> wgpu::Buffer {
+) {
     let stride = size_of::<resources::Uv0Vertex>() as u64;
     let size = (u64::from(vertices) * stride).max(stride);
     if let Some(b) = slot.as_ref()
         && b.size() >= size
     {
-        return b.clone();
+        return;
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("unbound zero uv vertices"),
@@ -454,22 +454,21 @@ pub(super) fn zero_uv_parts(
         usage: wgpu::BufferUsages::VERTEX,
         mapped_at_creation: false,
     });
-    *slot = Some(buffer.clone());
-    buffer
+    *slot = Some(buffer);
 }
 
-pub(super) fn white_color_parts(
+pub(super) fn ensure_white_color(
     device: &wgpu::Device,
     slot: &mut Option<wgpu::Buffer>,
     vertices: u32,
-) -> wgpu::Buffer {
+) {
     let stride = size_of::<resources::ColorVertex>() as u64;
     let count = u64::from(vertices).max(1).next_power_of_two();
     let size = count * stride;
     if let Some(b) = slot.as_ref()
         && b.size() >= size
     {
-        return b.clone();
+        return;
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("unbound white color vertices"),
@@ -496,22 +495,21 @@ pub(super) fn white_color_parts(
         }
     }
     buffer.unmap();
-    *slot = Some(buffer.clone());
-    buffer
+    *slot = Some(buffer);
 }
 
-pub(super) fn default_nt_parts(
+pub(super) fn ensure_default_nt(
     device: &wgpu::Device,
     slot: &mut Option<wgpu::Buffer>,
     vertices: u32,
-) -> wgpu::Buffer {
+) {
     let stride = size_of::<resources::NormalTangentVertex>() as u64;
     let count = u64::from(vertices).max(1).next_power_of_two();
     let size = (count * stride).next_multiple_of(4);
     if let Some(b) = slot.as_ref()
         && b.size() >= size
     {
-        return b.clone();
+        return;
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("unbound default normal tangent vertices"),
@@ -544,24 +542,21 @@ pub(super) fn default_nt_parts(
         }
     }
     buffer.unmap();
-    *slot = Some(buffer.clone());
-    buffer
+    *slot = Some(buffer);
 }
 
-/// Resolves shared default GPU vertex buffers for any optional streams required by `stream_mask`
-/// that are omitted from `vertex_sections`.
+/// Ensures shared default GPU vertex buffers are allocated and sized for any optional streams
+/// required by `stream_mask` that are omitted from `vertex_sections`. Because these buffers only
+/// ever grow monotonically and hold constant defaults, `encode` borrows them directly from
+/// `self.resources` without cloning `wgpu::Buffer` handles into every `PlannedDraw`.
 #[inline]
-pub(super) fn resolve_default_vertex_buffers(
+pub(super) fn ensure_default_vertex_buffers(
     device: &wgpu::Device,
     zero_uv: &mut Option<wgpu::Buffer>,
     default_nt: &mut Option<wgpu::Buffer>,
     white_color: &mut Option<wgpu::Buffer>,
     stream_mask: u8,
     vertex_sections: resources::VertexSections,
-) -> (
-    Option<wgpu::Buffer>,
-    Option<wgpu::Buffer>,
-    Option<wgpu::Buffer>,
 ) {
     let needs_uv = ((stream_mask & resources::VERTEX_STREAM_UV0 != 0)
         && vertex_sections.uv0_offset == resources::SECTION_ABSENT)
@@ -571,13 +566,15 @@ pub(super) fn resolve_default_vertex_buffers(
             && vertex_sections.uv2_offset == resources::SECTION_ABSENT)
         || ((stream_mask & resources::VERTEX_STREAM_UV3 != 0)
             && vertex_sections.uv3_offset == resources::SECTION_ABSENT);
-    let uv = needs_uv.then(|| zero_uv_parts(device, zero_uv, vertex_sections.vertices));
-    let nt = ((stream_mask & resources::VERTEX_STREAM_NT != 0) && !vertex_sections.has_nt())
-        .then(|| default_nt_parts(device, default_nt, vertex_sections.vertices));
-    let color = ((stream_mask & resources::VERTEX_STREAM_COLOR != 0)
-        && !vertex_sections.has_color())
-    .then(|| white_color_parts(device, white_color, vertex_sections.vertices));
-    (uv, nt, color)
+    if needs_uv {
+        ensure_zero_uv(device, zero_uv, vertex_sections.vertices);
+    }
+    if (stream_mask & resources::VERTEX_STREAM_NT != 0) && !vertex_sections.has_nt() {
+        ensure_default_nt(device, default_nt, vertex_sections.vertices);
+    }
+    if (stream_mask & resources::VERTEX_STREAM_COLOR != 0) && !vertex_sections.has_color() {
+        ensure_white_color(device, white_color, vertex_sections.vertices);
+    }
 }
 
 pub(super) fn push_draw_color_uniform_parts(
@@ -745,48 +742,40 @@ pub(super) struct SrpCacheKey {
     pub(super) winding_flip: bool,
 }
 
-/// Per-material O(1) SRP cache with a 2-slot inline MRU array (covers alternating pass modes such
-/// as `ShadowCaster` + `UniversalForward`/`GBuffer` with zero hashing) backed by an `FxHashMap`
-/// capped at [`SRP_CACHE_MAX_ENTRIES`].
+/// Per-material O(1) SRP cache with a 4-slot inline MRU array (covers alternating pass modes such
+/// as `ShadowCaster`, `DepthOnly`/`DepthNormals`, `UniversalForward`/`GBuffer`, and mirrored
+/// winding with zero hashing) backed by an `FxHashMap` capped at [`SRP_CACHE_MAX_ENTRIES`].
 #[derive(Default)]
 pub(super) struct SrpMaterialCacheMap {
-    hot: [Option<(SrpCacheKey, Box<SrpMaterialCache>)>; 2],
+    hot: [Option<(SrpCacheKey, Box<SrpMaterialCache>)>; 4],
     entries: rustc_hash::FxHashMap<SrpCacheKey, Box<SrpMaterialCache>>,
 }
 
 impl SrpMaterialCacheMap {
     #[inline]
     pub(super) fn get_mut(&mut self, key: &SrpCacheKey) -> Option<&mut SrpMaterialCache> {
-        let [h0, h1] = &mut self.hot;
-        if let Some((k, v)) = h0.as_mut()
-            && k == key
-        {
-            return Some(v.as_mut());
-        }
-        if let Some((k, v)) = h1.as_mut()
-            && k == key
-        {
-            return Some(v.as_mut());
+        for slot in &mut self.hot {
+            if let Some((k, v)) = slot.as_mut()
+                && k == key
+            {
+                return Some(v.as_mut());
+            }
         }
         self.entries.get_mut(key).map(Box::as_mut)
     }
 
     pub(super) fn insert(&mut self, key: SrpCacheKey, entry: Box<SrpMaterialCache>) {
-        if let Some((k0, _)) = self.hot[0].as_ref()
-            && k0 == &key
+        if let Some(pos) = self
+            .hot
+            .iter()
+            .position(|slot| slot.as_ref().is_some_and(|(k, _)| k == &key))
         {
-            self.hot[0] = Some((key, entry));
+            self.hot[pos] = Some((key, entry));
+            self.hot[..=pos].rotate_right(1);
             self.entries.remove(&key);
             return;
         }
-        if let Some((k1, _)) = self.hot[1].as_ref()
-            && k1 == &key
-        {
-            self.hot[1] = self.hot[0].replace((key, entry));
-            self.entries.remove(&key);
-            return;
-        }
-        if let Some((evicted_key, evicted_entry)) = self.hot[1].take() {
+        if let Some((evicted_key, evicted_entry)) = self.hot[3].take() {
             if self.entries.len() >= SRP_CACHE_MAX_ENTRIES
                 && !self.entries.contains_key(&evicted_key)
                 && let Some(&oldest_key) = self
@@ -799,13 +788,15 @@ impl SrpMaterialCacheMap {
             }
             self.entries.insert(evicted_key, evicted_entry);
         }
-        self.hot[1] = self.hot[0].replace((key, entry));
+        self.hot.rotate_right(1);
+        self.hot[0] = Some((key, entry));
         self.entries.remove(&key);
     }
 
     pub(super) fn clear(&mut self) {
-        self.hot[0] = None;
-        self.hot[1] = None;
+        for slot in &mut self.hot {
+            *slot = None;
+        }
         self.entries.clear();
     }
 
@@ -818,31 +809,29 @@ impl SrpMaterialCacheMap {
     }
 
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SrpMaterialCache) -> bool) {
-        for slot in &mut self.hot {
-            if let Some((_, v)) = slot.as_ref()
-                && !keep(v)
+        let mut write = 0usize;
+        for read in 0..self.hot.len() {
+            if let Some((k, v)) = self.hot[read].take()
+                && keep(&v)
             {
-                *slot = None;
+                self.hot[write] = Some((k, v));
+                write += 1;
             }
-        }
-        if self.hot[0].is_none() && self.hot[1].is_some() {
-            self.hot[0] = self.hot[1].take();
         }
         self.entries.retain(|_, v| keep(v));
     }
 
     #[cfg(test)]
     pub(super) fn first(&self) -> Option<&SrpMaterialCache> {
-        self.hot[0]
-            .as_ref()
-            .or(self.hot[1].as_ref())
-            .map(|(_, v)| v.as_ref())
+        self.hot
+            .iter()
+            .find_map(|slot| slot.as_ref().map(|(_, v)| v.as_ref()))
             .or_else(|| self.entries.values().next().map(Box::as_ref))
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        usize::from(self.hot[0].is_some()) + usize::from(self.hot[1].is_some()) + self.entries.len()
+        self.hot.iter().filter(|s| s.is_some()).count() + self.entries.len()
     }
 }
 

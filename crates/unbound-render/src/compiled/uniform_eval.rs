@@ -572,38 +572,38 @@ pub(super) fn builtin_value(
                 named_value(name, tex_base, v, textures)
             }
         }
-        ObjectToWorld => mat(v.model),
+        ObjectToWorld => mat(*v.model),
         WorldToObject => mat(if v.instance_empty {
             [0.0; 16]
         } else if v.gizmo_draw {
             // Gizmos transform normals as directions. Unity's shader sources factor their
             // normal matrix through this uniform and the inverse view matrix.
-            transpose(&v.model)
+            transpose(v.model)
         } else {
-            inverse(&v.model)
+            inverse(v.model)
         }),
-        MatrixV => mat(v.view),
+        MatrixV => mat(*v.view),
         MatrixInvV => mat(view_inverse()),
-        MatrixVP => mat(cam.map_or_else(|| mul(&v.gpu_proj, &v.view), |c| c.matrix_vp)),
-        Projection => mat(v.gpu_proj),
+        MatrixVP => mat(cam.map_or_else(|| mul(v.gpu_proj, v.view), |c| c.matrix_vp)),
+        Projection => mat(*v.gpu_proj),
         // The camera's own projection and its inverse stay in the API's convention.
-        CameraProjection => mat(v.proj),
-        InvProjection => mat(cam.map_or_else(|| inverse(&v.proj), |c| c.proj_inv)),
+        CameraProjection => mat(*v.proj),
+        InvProjection => mat(cam.map_or_else(|| inverse(v.proj), |c| c.proj_inv)),
         WorldToCamera => {
-            mat(cam.map_or_else(|| mul(&flip_z, &v.camera_view), |c| c.world_to_camera))
+            mat(cam.map_or_else(|| mul(&flip_z, v.camera_view), |c| c.world_to_camera))
         }
         CameraToWorld => mat(cam.map_or_else(
-            || inverse(&mul(&flip_z, &v.camera_view)),
+            || inverse(&mul(&flip_z, v.camera_view)),
             |c| c.camera_to_world,
         )),
-        TransposeModelView => mat(transpose(&mul(&v.view, &v.model))),
+        TransposeModelView => mat(transpose(&mul(v.view, v.model))),
         InvTransModelView => mat(if v.gizmo_draw {
-            let vit = cam.map_or_else(|| transpose(&inverse(&v.view)), |c| c.view_inv_t);
-            mul(&vit, &v.model)
+            let vit = cam.map_or_else(|| transpose(&inverse(v.view)), |c| c.view_inv_t);
+            mul(&vit, v.model)
         } else {
-            transpose(&inverse(&mul(&v.view, &v.model)))
+            transpose(&inverse(&mul(v.view, v.model)))
         }),
-        ModelView => mat(mul(&v.view, &v.model)),
+        ModelView => mat(mul(v.view, v.model)),
         Time => vec(cam.map_or_else(|| time_vector(t), |c| c.time_vec)),
         SinTime => vec(cam.map_or_else(|| sin_time_vector(t), |c| c.sin_time)),
         CosTime => vec(cam.map_or_else(|| cos_time_vector(t), |c| c.cos_time)),

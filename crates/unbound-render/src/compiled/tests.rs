@@ -561,14 +561,14 @@ pub(super) fn fill_over_block_matches(program: &Compiled, bound_name: &str, boun
             globals_index: &globals_index,
             overrides,
             hidden,
-            model,
-            view: model,
-            proj: model,
-            gpu_proj: model,
+            model: &model,
+            view: &model,
+            proj: &model,
+            gpu_proj: &model,
             flipped: false,
             reversed_z: false,
-            camera_view: model,
-            camera_proj: model,
+            camera_view: &model,
+            camera_proj: &model,
             camera_clip_planes: None,
             screen: [960.0, 540.0],
             time: 1.0,
@@ -787,14 +787,14 @@ fn uniforms_are_filled_by_name() {
         globals_index: &globals_index,
         overrides: &[],
         hidden: None,
-        model,
-        view: model,
-        proj: model,
-        gpu_proj: model,
+        model: &model,
+        view: &model,
+        proj: &model,
+        gpu_proj: &model,
         flipped: false,
         reversed_z: false,
-        camera_view: model,
-        camera_proj: model,
+        camera_view: &model,
+        camera_proj: &model,
         camera_clip_planes: None,
         screen: [960.0, 540.0],
         time: 1.0,
@@ -925,7 +925,7 @@ fn uniforms_are_filled_by_name() {
     );
     // An instance an instance multiplier adds past the call's count has no instance data.
     let added = DrawValues {
-        model: [0.0; 16],
+        model: &[0.0; 16],
         instance: Some(2),
         instance_empty: true,
         ..instance
@@ -1115,14 +1115,14 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: model1,
-        view: model1,
-        proj: model1,
-        gpu_proj: model1,
+        model: &model1,
+        view: &model1,
+        proj: &model1,
+        gpu_proj: &model1,
         flipped: false,
         reversed_z: false,
-        camera_view: model1,
-        camera_proj: model1,
+        camera_view: &model1,
+        camera_proj: &model1,
         camera_clip_planes: None,
         screen: [1280.0, 720.0],
         time: 0.0,
@@ -1155,7 +1155,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         })
     };
     let v1 = DrawValues {
-        model: model1,
+        model: &model1,
         constant_buffer: &cb1,
         ..base
     };
@@ -1171,7 +1171,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
     );
     let len_after_d1 = caches.data.len();
     let v2 = DrawValues {
-        model: model2,
+        model: &model2,
         constant_buffer: &cb1,
         ..base
     };
@@ -1213,7 +1213,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         })
     };
     let v3 = DrawValues {
-        model: model1,
+        model: &model1,
         constant_buffer: &cb2,
         ..base
     };
@@ -1244,7 +1244,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         PropertyValue::Vector([9.0, 8.0, 7.0, 6.0]),
     )];
     let v4 = DrawValues {
-        model: model1,
+        model: &model1,
         constant_buffer: &cb1,
         overrides: &overrides,
         ..base
@@ -1283,7 +1283,7 @@ fn standalone_constant_buffers_are_shared_across_draws() {
         })
     };
     let v5 = DrawValues {
-        model: model1,
+        model: &model1,
         constant_buffer: &cb_short,
         ..base
     };
@@ -1457,14 +1457,14 @@ fn a_cached_binding_follows_materials_textures_and_bound_buffers() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [1280.0, 720.0],
         time: 1.0,
@@ -1736,14 +1736,14 @@ fn shared_global_binding_and_camera_cache_reuse_and_invalidate() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: model1,
-        view: view1,
-        proj,
-        gpu_proj: proj,
+        model: &model1,
+        view: &view1,
+        proj: &proj,
+        gpu_proj: &proj,
         flipped: false,
         reversed_z: true,
-        camera_view: view1,
-        camera_proj: proj,
+        camera_view: &view1,
+        camera_proj: &proj,
         camera_clip_planes: None,
         screen: [1280.0, 720.0],
         time: 1.5,
@@ -1815,7 +1815,7 @@ fn shared_global_binding_and_camera_cache_reuse_and_invalidate() {
 
     // Draw 2 (mat_b, model2, same camera & globals) MUST reuse BOTH binding 1 and binding 2!
     let v2 = DrawValues {
-        model: model2,
+        model: &model2,
         material: &mat_b,
         ..base
     };
@@ -1863,8 +1863,8 @@ fn shared_global_binding_and_camera_cache_reuse_and_invalidate() {
 
     // Camera change invalidates binding 1 (has_camera_builtin) while binding 2 stays shared!
     let v3 = DrawValues {
-        view: view2,
-        camera_view: view2,
+        view: &view2,
+        camera_view: &view2,
         ..base
     };
     let cam2 = CachedCamera::compute(2, CameraInput::from_values(&v3), &v3);
@@ -2059,14 +2059,14 @@ fn constant_buffer_non_zero_offset_slices_and_separates_cache_entries() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [1280.0, 720.0],
         time: 0.0,
@@ -2520,14 +2520,14 @@ fn try_push_dots_indirect_fast_matches_packed_visibility_and_invalidates_control
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [640.0, 480.0],
         time: 1.0,

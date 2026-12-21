@@ -823,7 +823,7 @@ pub(super) fn push_program_uniforms_with_hints(
         && !values.gizmo_draw
         && values.hidden.is_none()
         && values.default_rendering_layer == 1
-        && is_identity_matrix(&values.model)
+        && is_identity_matrix(values.model)
         && is_white_color(&values.color)
         && is_white_color(&values.sprite_color)
     {
@@ -968,7 +968,7 @@ pub(super) fn push_program_uniforms_with_hints(
         && !values.gizmo_draw
         && values.hidden.is_none()
         && values.default_rendering_layer == 1
-        && is_identity_matrix(&values.model)
+        && is_identity_matrix(values.model)
         && is_white_color(&values.color)
         && is_white_color(&values.sprite_color);
 
@@ -1196,14 +1196,30 @@ pub(super) fn push_program_uniforms_with_hints(
                 }
             }
 
-            // Fast path 3: collision-free override-keyed dedup for non-per-draw bindings with
-            // simple scalar/vector/matrix draw overrides (e.g. shared wind parameters).
-            let mut override_cache_entry: Option<(u64, u32, u32, Option<(u32, u32)>)> = None;
-            if !bp.has_per_draw_builtin
+            // Fast path 3: collision-free override-keyed dedup for non-per-draw bindings and
+            // identity-model per-draw bindings (e.g. particle draws, rootless static batches,
+            // shared wind parameters) with simple scalar/vector/matrix draw overrides.
+            let mut override_cache_entry: Option<(
+                u64,
+                SharedBindingKey,
+                u32,
+                u32,
+                Option<(u32, u32)>,
+            )> = None;
+            let can_cache_override = (!bp.has_per_draw_builtin
+                || (is_identity_plain && !bp.has_per_draw_dots && !bp.has_dots_metadata))
                 && (override_mask & bit) != 0
                 && simple_overrides
-                && !any_non_tex_derived
-            {
+                && !any_non_tex_derived;
+            if can_cache_override {
+                let ov_key = if bp.has_per_draw_builtin {
+                    SharedBindingKey {
+                        camera_id: cam.id,
+                        ..key
+                    }
+                } else {
+                    key
+                };
                 let ov_props = if values.hidden.is_none() {
                     effective_props_range
                 } else {
@@ -1212,7 +1228,7 @@ pub(super) fn push_program_uniforms_with_hints(
                 if k < MAX_UNIFORM_BINDINGS
                     && let Some((p_start, p_len)) = ov_props
                     && let Some((lk, ls, ll, cached_at)) = caches.last_override_props[k]
-                    && lk == key
+                    && lk == ov_key
                     && ls == p_start
                     && ll == p_len
                 {
@@ -1260,14 +1276,14 @@ pub(super) fn push_program_uniforms_with_hints(
                 }
                 if valid && !caches.override_sig_scratch.is_empty() {
                     let mut hasher = rustc_hash::FxHasher::default();
-                    key.hash(&mut hasher);
+                    ov_key.hash(&mut hasher);
                     caches.override_sig_scratch.as_slice().hash(&mut hasher);
                     let sig_hash = hasher.finish();
                     if let Some(&(_, _, _, cached_at)) =
                         caches
                             .shared_override_bindings
                             .find(sig_hash, |&(k2, start, len, _)| {
-                                k2 == key
+                                k2 == ov_key
                                     && caches.override_key_arena
                                         [start as usize..(start + len) as usize]
                                         == *caches.override_sig_scratch.as_slice()
@@ -1276,7 +1292,8 @@ pub(super) fn push_program_uniforms_with_hints(
                         if k < MAX_UNIFORM_BINDINGS
                             && let Some((p_start, p_len)) = ov_props
                         {
-                            caches.last_override_props[k] = Some((key, p_start, p_len, cached_at));
+                            caches.last_override_props[k] =
+                                Some((ov_key, p_start, p_len, cached_at));
                         }
                         offsets[k] = cached_at;
                         shared_mask |= bit;
@@ -1287,7 +1304,8 @@ pub(super) fn push_program_uniforms_with_hints(
                     caches
                         .override_key_arena
                         .extend_from_slice(&caches.override_sig_scratch);
-                    override_cache_entry = Some((sig_hash, arena_start, arena_len, ov_props));
+                    override_cache_entry =
+                        Some((sig_hash, ov_key, arena_start, arena_len, ov_props));
                 }
             }
 
@@ -1371,12 +1389,13 @@ pub(super) fn push_program_uniforms_with_hints(
                         .write((id_key, p_start, p_len, at));
                     pending_dots_identity_count += 1;
                 }
-                if let Some((sig_hash, arena_start, arena_len, ov_props)) = override_cache_entry
+                if let Some((sig_hash, ov_key, arena_start, arena_len, ov_props)) =
+                    override_cache_entry
                     && pending_override_count < MAX_UNIFORM_BINDINGS
                 {
                     pending_override_cache[pending_override_count].write((
                         sig_hash,
-                        key,
+                        ov_key,
                         arena_start,
                         arena_len,
                         at,

@@ -695,7 +695,7 @@ impl UnityRenderer {
         } else {
             None
         };
-        let (default_uv, default_nt, default_color) = resolve_default_vertex_buffers(
+        ensure_default_vertex_buffers(
             &self.gpu.device,
             &mut self.resources.zero_uv,
             &mut self.resources.default_nt,
@@ -781,16 +781,22 @@ impl UnityRenderer {
             }
             program_offsets
         } else {
-            let (view, projection) = (self.state.view, self.state.projection);
             let flipped = self.gpu.conventions.flips(target.screen_like);
-            let gpu_projection = match self.state.cached_gpu_projection {
-                Some((cached_flipped, cached_proj)) if cached_flipped == flipped => cached_proj,
-                _ => {
-                    let proj = self.gpu.conventions.gpu_projection(&projection, flipped);
-                    self.state.cached_gpu_projection = Some((flipped, proj));
-                    proj
-                }
-            };
+            if !matches!(self.state.cached_gpu_projection, Some((f, _)) if f == flipped) {
+                let proj = self
+                    .gpu
+                    .conventions
+                    .gpu_projection(&self.state.projection, flipped);
+                self.state.cached_gpu_projection = Some((flipped, proj));
+            }
+            let view = &self.state.view;
+            let projection = &self.state.projection;
+            let gpu_projection = &self
+                .state
+                .cached_gpu_projection
+                .as_ref()
+                .expect("cached_gpu_projection populated")
+                .1;
             let material_props: &owned::Material = &resolved.material;
             let globals: &[(PropName, owned::PropertyValue)] = &self.shader_state.globals;
             let textures = &self.resources.textures;
@@ -886,8 +892,10 @@ impl UnityRenderer {
                     bytes,
                 })
             };
-            let (camera_view, camera_proj, camera_clip_planes) =
-                self.state.camera.unwrap_or((view, projection, None));
+            let (camera_view, camera_proj, camera_clip_planes) = match &self.state.camera {
+                Some((cv, cp, clip)) => (cv, cp, *clip),
+                None => (view, projection, None),
+            };
             let values = compiled::DrawValues {
                 gizmo_draw: self.state.gizmo_draw,
                 default_rendering_layer: self.targets.default_rendering_layer,
@@ -896,7 +904,7 @@ impl UnityRenderer {
                     commands::DrawTint::None => [1.0; 4],
                     _ => draw.color,
                 },
-                model: draw.model,
+                model: &draw.model,
                 view,
                 proj: projection,
                 gpu_proj: gpu_projection,
@@ -1003,9 +1011,6 @@ impl UnityRenderer {
             vertex,
             vertex_sections,
             vertex_stream_mask: stream_mask,
-            default_uv,
-            default_nt,
-            default_color,
             extra,
             index,
             index_format: mesh_index_format,
@@ -2348,8 +2353,10 @@ impl UnityRenderer {
                     bytes,
                 })
             };
-            let (camera_view, camera_proj, camera_clip_planes) =
-                self.state.camera.unwrap_or((view, projection, None));
+            let (camera_view, camera_proj, camera_clip_planes) = match &self.state.camera {
+                Some((cv, cp, clip)) => (cv, cp, *clip),
+                None => (&view, &projection, None),
+            };
             let values = compiled::DrawValues {
                 gizmo_draw: self.state.gizmo_draw,
                 default_rendering_layer: self.targets.default_rendering_layer,
@@ -2358,10 +2365,10 @@ impl UnityRenderer {
                     commands::DrawTint::None => [1.0; 4],
                     _ => draw.color,
                 },
-                model: draw.model,
-                view,
-                proj: projection,
-                gpu_proj: gpu_projection,
+                model: &draw.model,
+                view: &view,
+                proj: &projection,
+                gpu_proj: &gpu_projection,
                 flipped,
                 reversed_z: self.gpu.conventions.reversed_z,
                 camera_view,
@@ -2846,7 +2853,7 @@ impl UnityRenderer {
                 None
             };
             let stream_mask = self.shaders.compiled.vertex_stream_mask(id);
-            let (default_uv, default_nt, default_color) = resolve_default_vertex_buffers(
+            ensure_default_vertex_buffers(
                 &self.gpu.device,
                 &mut self.resources.zero_uv,
                 &mut self.resources.default_nt,
@@ -2864,9 +2871,6 @@ impl UnityRenderer {
                 vertex: vertex.clone(),
                 vertex_sections,
                 vertex_stream_mask: stream_mask,
-                default_uv,
-                default_nt,
-                default_color,
                 extra,
                 index: index.clone(),
                 index_format: mesh_index_format,

@@ -143,28 +143,28 @@ fn prepadded_material_block_and_single_pass_overrides_match_full_fill() {
     let size = |_: PropName| None;
     let cb = |_: PropName| None;
     let values = DrawValues {
-        model: [
+        model: &[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
         gizmo_draw: false,
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        view: [
+        view: &[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
-        proj: [
+        proj: &[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
-        gpu_proj: [
+        gpu_proj: &[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
         flipped: false,
         reversed_z: false,
-        camera_view: [
+        camera_view: &[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
-        camera_proj: [
+        camera_proj: &[
             1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
         ],
         camera_clip_planes: None,
@@ -227,18 +227,18 @@ fn default_rendering_layer_follows_pipeline_state_and_material_override_wins() {
     let size = |_: PropName| None;
     let cb = |_: PropName| None;
     let base = DrawValues {
-        model: identity,
+        model: &identity,
         gizmo_draw: false,
         default_rendering_layer: 0,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        view: identity,
-        proj: identity,
-        gpu_proj: identity,
+        view: &identity,
+        proj: &identity,
+        gpu_proj: &identity,
         flipped: false,
         reversed_z: false,
-        camera_view: identity,
-        camera_proj: identity,
+        camera_view: &identity,
+        camera_proj: &identity,
         camera_clip_planes: None,
         screen: [64.0, 64.0],
         time: 0.0,
@@ -329,18 +329,18 @@ fn explicit_clip_planes_avoid_float32_projection_cancellation() {
     let size = |_: PropName| None;
     let cb = |_: PropName| None;
     let v_exact = DrawValues {
-        model: identity,
+        model: &identity,
         gizmo_draw: false,
         default_rendering_layer: 0,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        view: identity,
-        proj,
-        gpu_proj: proj,
+        view: &identity,
+        proj: &proj,
+        gpu_proj: &proj,
         flipped: false,
         reversed_z: false,
-        camera_view: identity,
-        camera_proj: proj,
+        camera_view: &identity,
+        camera_proj: &proj,
         camera_clip_planes: Some([near, far]),
         screen: [200.0, 150.0],
         time: 0.0,
@@ -469,14 +469,14 @@ fn override_dedup_and_instanced_sharing_and_templates_match_fill() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [640.0, 480.0],
         time: 1.0,
@@ -503,12 +503,12 @@ fn override_dedup_and_instanced_sharing_and_templates_match_fill() {
     let mut model_b = ident;
     model_b[12] = 5.0;
     let inst0 = DrawValues {
-        model: model_b,
+        model: &model_b,
         instance: Some(0),
         ..base_values
     };
     let inst1 = DrawValues {
-        model: model_b,
+        model: &model_b,
         instance: Some(1),
         ..base_values
     };
@@ -561,7 +561,7 @@ fn override_dedup_and_instanced_sharing_and_templates_match_fill() {
         ..base_values
     };
     let v_ov_a2 = DrawValues {
-        model: model_b,
+        model: &model_b,
         overrides: &ov_a,
         ..base_values
     };
@@ -690,19 +690,19 @@ fn huge_draw_batch_grows_uniform_slab_without_overflow_or_corruption() {
     let ident = [
         1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
-    let mut values = DrawValues {
+    let values = DrawValues {
         gizmo_draw: false,
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [1280.0, 720.0],
         time: 0.5,
@@ -726,14 +726,19 @@ fn huge_draw_batch_grows_uniform_slab_without_overflow_or_corruption() {
     let mut caches = UniformCaches::default();
     let mut recorded = Vec::with_capacity(DRAWS);
     for i in 0..DRAWS {
-        values.model[12] = i as f32;
+        let mut model = ident;
+        model[12] = i as f32;
+        let draw_values = DrawValues {
+            model: &model,
+            ..values
+        };
         let offs = push_program_uniforms(
             0,
             &program,
             &plan,
             &layout,
             Some(&block),
-            &values,
+            &draw_values,
             &cam,
             &mut caches,
         );
@@ -829,14 +834,14 @@ fn templated_binding_array_overrides_match_fill_for_shorter_and_non_array_overri
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [640.0, 480.0],
         time: 1.0,
@@ -1103,14 +1108,14 @@ fn override_bits_prefilter_matches_fill_including_shadowing_buffer() {
             default_rendering_layer: 1,
             color: [1.0; 4],
             sprite_color: [1.0; 4],
-            model: ident,
-            view: ident,
-            proj: ident,
-            gpu_proj: ident,
+            model: &ident,
+            view: &ident,
+            proj: &ident,
+            gpu_proj: &ident,
             flipped: false,
             reversed_z: true,
-            camera_view: ident,
-            camera_proj: ident,
+            camera_view: &ident,
+            camera_proj: &ident,
             camera_clip_planes: None,
             screen: [640.0, 480.0],
             time: 1.0,
@@ -1168,14 +1173,14 @@ fn camera_revision_cache_reuses_and_invalidates() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [800.0, 600.0],
         time: 2.0,
@@ -1397,14 +1402,14 @@ fn gpu_instancing_layout_writes_matrices_lightmaps_terrain_and_custom_props() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [640.0, 480.0],
         time: 0.0,
@@ -1488,10 +1493,10 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
         mesh_instance_stride: None,
         mesh_instance_uniform_scaling: false,
         mesh_instance_max_count: None,
-        uniform_size: 128,
+        uniform_size: 144,
         uniform_bindings: vec![unbound_shaders::UniformBinding {
             offset: 0,
-            size: 128,
+            size: 144,
         }],
         uniforms: vec![
             Uniform {
@@ -1510,6 +1515,16 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
                 scalar: Scalar::Float,
                 rows: 4,
                 columns: 4,
+                count: 1,
+                stride: 0,
+                unread: false,
+            },
+            Uniform {
+                name: "_Tint".into(),
+                offset: 128,
+                scalar: Scalar::Float,
+                rows: 4,
+                columns: 1,
                 count: 1,
                 stride: 0,
                 unread: false,
@@ -1546,47 +1561,49 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
     let globals_index = crate::protocol::owned::NameIndex::default();
     let size = |_: PropName| None;
     let cb = |_: PropName| None;
-    let ident = [
+    static IDENT: [f32; 16] = [
         1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
     ];
-    let mut translated = ident;
-    translated[12] = 7.0;
+    static TRANSLATED: [f32; 16] = [
+        1.0f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 7.0, 0.0, 0.0, 1.0,
+    ];
 
-    let make_values = |model: [f32; 16], view: [f32; 16], color: [f32; 4]| DrawValues {
-        gizmo_draw: false,
-        default_rendering_layer: 1,
-        color,
-        sprite_color: color,
-        model,
-        view,
-        proj: ident,
-        gpu_proj: ident,
-        flipped: false,
-        reversed_z: true,
-        camera_view: view,
-        camera_proj: ident,
-        camera_clip_planes: None,
-        screen: [640.0, 480.0],
-        time: 0.0,
-        linear: true,
-        material: &material,
-        overrides: &[],
-        hidden: None,
-        lab: &lab,
-        globals: &globals,
-        globals_index: &globals_index,
-        globals_revision: 1,
-        textures_generation: 1,
-        main_texture_handle: 0,
-        texture_size: &size,
-        constant_buffer: &cb,
-        instance: None,
-        instance_empty: false,
-        element: None,
-    };
+    let make_values =
+        |model: &'static [f32; 16], view: &'static [f32; 16], color: [f32; 4]| DrawValues {
+            gizmo_draw: false,
+            default_rendering_layer: 1,
+            color,
+            sprite_color: color,
+            model,
+            view,
+            proj: &IDENT,
+            gpu_proj: &IDENT,
+            flipped: false,
+            reversed_z: true,
+            camera_view: view,
+            camera_proj: &IDENT,
+            camera_clip_planes: None,
+            screen: [640.0, 480.0],
+            time: 0.0,
+            linear: true,
+            material: &material,
+            overrides: &[],
+            hidden: None,
+            lab: &lab,
+            globals: &globals,
+            globals_index: &globals_index,
+            globals_revision: 1,
+            textures_generation: 1,
+            main_texture_handle: 0,
+            texture_size: &size,
+            constant_buffer: &cb,
+            instance: None,
+            instance_empty: false,
+            element: None,
+        };
 
     let mut caches = UniformCaches::default();
-    let v1 = make_values(ident, ident, [1.0; 4]);
+    let v1 = make_values(&IDENT, &IDENT, [1.0; 4]);
     let cam1 = CachedCamera::compute(1, CameraInput::from_values(&v1), &v1);
     let o1 = push_program_uniforms(
         0,
@@ -1615,7 +1632,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
     assert_eq!(caches.data.len(), bytes_after_first);
 
     // Control 1: non-identity model must allocate a fresh slot with the translated matrix.
-    let v_moved = make_values(translated, ident, [1.0; 4]);
+    let v_moved = make_values(&TRANSLATED, &IDENT, [1.0; 4]);
     let o_moved = push_program_uniforms(
         0,
         &program,
@@ -1636,7 +1653,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
     assert!((tx - 7.0).abs() < 1e-5);
 
     // Control 2: different camera_id (e.g. next shadow slice) must allocate a fresh slot even for identity model.
-    let v_cam2 = make_values(ident, translated, [1.0; 4]);
+    let v_cam2 = make_values(&IDENT, &TRANSLATED, [1.0; 4]);
     let cam2 = CachedCamera::compute(2, CameraInput::from_values(&v_cam2), &v_cam2);
     let o_cam2 = push_program_uniforms(
         0,
@@ -1658,7 +1675,7 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
     assert!((mvp_tx - 7.0).abs() < 1e-5);
 
     // Control 3: non-white color must not alias the cached white identity slot.
-    let v_tinted = make_values(ident, ident, [0.5, 0.5, 0.5, 1.0]);
+    let v_tinted = make_values(&IDENT, &IDENT, [0.5, 0.5, 0.5, 1.0]);
     let o_tinted = push_program_uniforms(
         0,
         &program,
@@ -1706,6 +1723,114 @@ fn shared_identity_bindings_deduplicates_identity_and_separates_controls() {
     );
     assert_ne!(o_no_id_1.offsets[0], o1.offsets[0]);
     assert_ne!(o_no_id_2.offsets[0], o_no_id_1.offsets[0]);
+
+    // Control 5: identity-model per-draw binding with identical simple scalar/vector overrides
+    // (e.g. ParticleSystemRenderer / static-batched draws with PerObjectData) reuses one slot,
+    // while differing override values, cameras, or non-identity models allocate distinct slots.
+    let ov_a = vec![(
+        PropName::from("_Tint"),
+        PropertyValue::Vector([0.25, 0.5, 0.75, 1.0]),
+    )];
+    let ov_b = vec![(
+        PropName::from("_Tint"),
+        PropertyValue::Vector([0.9, 0.1, 0.2, 1.0]),
+    )];
+    let v_id_ov_a = DrawValues {
+        overrides: &ov_a,
+        ..v1
+    };
+    let o_ov_a1 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_id_ov_a,
+        &cam1,
+        &mut caches,
+    );
+    let len_after_ov_a1 = caches.data.len();
+    let o_ov_a2 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_id_ov_a,
+        &cam1,
+        &mut caches,
+    );
+    assert_eq!(
+        o_ov_a1.offsets[0], o_ov_a2.offsets[0],
+        "identical identity-model + simple-override draws must share one uniform slot"
+    );
+    assert_eq!(caches.data.len(), len_after_ov_a1);
+
+    let v_id_ov_b = DrawValues {
+        overrides: &ov_b,
+        ..v1
+    };
+    let o_ov_b = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_id_ov_b,
+        &cam1,
+        &mut caches,
+    );
+    assert_ne!(o_ov_b.offsets[0], o_ov_a1.offsets[0]);
+    let tint_a = f32::from_le_bytes(
+        caches.data[o_ov_a1.offsets[0] as usize + 128..o_ov_a1.offsets[0] as usize + 132]
+            .try_into()
+            .unwrap(),
+    );
+    let tint_b = f32::from_le_bytes(
+        caches.data[o_ov_b.offsets[0] as usize + 128..o_ov_b.offsets[0] as usize + 132]
+            .try_into()
+            .unwrap(),
+    );
+    assert!((tint_a - 0.25).abs() < 1e-5);
+    assert!((tint_b - 0.9).abs() < 1e-5);
+
+    let v_id_ov_cam2 = DrawValues {
+        overrides: &ov_a,
+        ..v_cam2
+    };
+    let o_ov_cam2 = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_id_ov_cam2,
+        &cam2,
+        &mut caches,
+    );
+    assert_ne!(
+        o_ov_cam2.offsets[0], o_ov_a1.offsets[0],
+        "different camera must not alias cached identity-model override slot"
+    );
+
+    let v_moved_ov_a = DrawValues {
+        overrides: &ov_a,
+        ..v_moved
+    };
+    let o_moved_ov_a = push_program_uniforms(
+        0,
+        &program,
+        &plan,
+        &layout,
+        Some(&block),
+        &v_moved_ov_a,
+        &cam1,
+        &mut caches,
+    );
+    assert_ne!(
+        o_moved_ov_a.offsets[0], o_ov_a1.offsets[0],
+        "non-identity model must not alias cached identity-model override slot"
+    );
 }
 
 #[test]
@@ -1826,14 +1951,14 @@ fn mixed_dots_metadata_identity_binding_dedups_and_isolates_props_ranges() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [1280.0, 720.0],
         time: 0.0,
@@ -2185,14 +2310,14 @@ fn props_range_deduplicates_non_dots_shared_override_binding() {
         default_rendering_layer: 1,
         color: [1.0; 4],
         sprite_color: [1.0; 4],
-        model: ident,
-        view: ident,
-        proj: ident,
-        gpu_proj: ident,
+        model: &ident,
+        view: &ident,
+        proj: &ident,
+        gpu_proj: &ident,
         flipped: false,
         reversed_z: true,
-        camera_view: ident,
-        camera_proj: ident,
+        camera_view: &ident,
+        camera_proj: &ident,
         camera_clip_planes: None,
         screen: [64.0, 64.0],
         time: 0.0,
