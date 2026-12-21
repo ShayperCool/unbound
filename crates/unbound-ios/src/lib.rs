@@ -990,6 +990,72 @@ pub unsafe extern "C" fn unbound_ios_load_documents(
     }
 }
 
+const ABI_MARKER_BUF_LEN: usize = 128;
+
+const fn write_bytes(buf: &mut [u8; ABI_MARKER_BUF_LEN], mut pos: usize, s: &[u8]) -> usize {
+    let mut i = 0;
+    while i < s.len() {
+        buf[pos] = s[i];
+        pos += 1;
+        i += 1;
+    }
+    pos
+}
+
+const fn write_u32_decimal(
+    buf: &mut [u8; ABI_MARKER_BUF_LEN],
+    mut pos: usize,
+    mut n: u32,
+) -> usize {
+    let mut digits = [0u8; 10];
+    let mut count = 0;
+    if n == 0 {
+        buf[pos] = b'0';
+        return pos + 1;
+    }
+    while n > 0 {
+        digits[count] = b'0' + (n % 10) as u8;
+        n /= 10;
+        count += 1;
+    }
+    while count > 0 {
+        count -= 1;
+        buf[pos] = digits[count];
+        pos += 1;
+    }
+    pos
+}
+
+const fn build_ios_abi_marker() -> [u8; ABI_MARKER_BUF_LEN] {
+    let mut buf = [0u8; ABI_MARKER_BUF_LEN];
+    let mut p = 0;
+    p = write_bytes(&mut buf, p, b"UNBOUND_PLAYBACK_ABI_V1:jobs=");
+    p = write_u32_decimal(&mut buf, p, unbound_jobs::ffi::JOBS_API_VERSION);
+    p = write_bytes(&mut buf, p, b";world=");
+    p = write_u32_decimal(&mut buf, p, unbound_world::ffi::WORLD_API_VERSION);
+    p = write_bytes(&mut buf, p, b";render_world=");
+    p = write_u32_decimal(&mut buf, p, unbound_world::ffi::RENDER_WORLD_API_VERSION);
+    p = write_bytes(&mut buf, p, b";particle=");
+    p = write_u32_decimal(&mut buf, p, unbound_world::particles::PARTICLE_API_VERSION);
+    p = write_bytes(&mut buf, p, b";particle_mesh=");
+    p = write_u32_decimal(
+        &mut buf,
+        p,
+        unbound_world::particle_mesh::PARTICLE_MESH_API_VERSION,
+    );
+    p = write_bytes(&mut buf, p, b";skinning=");
+    p = write_u32_decimal(&mut buf, p, unbound_world::skinning::SKINNING_API_VERSION);
+    let _ = write_bytes(&mut buf, p, b";END");
+    buf
+}
+
+/// Compile-time ASCII ABI fingerprint embedded into `libunbound_ios.a` so `tools/release/package.py`
+/// can verify that staged native staticlibs and `UnityEngine.CoreModule.dll` agree on every
+/// native/managed bridge API version before packing `unbound-player-ios.tar.gz`.
+#[used]
+#[unsafe(no_mangle)]
+pub static UNBOUND_IOS_ABI_MARKER: [u8; ABI_MARKER_BUF_LEN] = build_ios_abi_marker();
+
 /// Returns the native `unbound-jobs` C function table (`JobsApi`) for `Native.Initialize`.
 #[unsafe(no_mangle)]
 pub extern "C" fn unbound_ios_jobs_api() -> *const c_void {
@@ -1172,6 +1238,22 @@ mod tests {
             unsafe { (*rw_ptr).version },
             unbound_world::ffi::RENDER_WORLD_API_VERSION
         );
+
+        let end = UNBOUND_IOS_ABI_MARKER
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(UNBOUND_IOS_ABI_MARKER.len());
+        let marker = std::str::from_utf8(&UNBOUND_IOS_ABI_MARKER[..end]).unwrap();
+        let expected = format!(
+            "UNBOUND_PLAYBACK_ABI_V1:jobs={};world={};render_world={};particle={};particle_mesh={};skinning={};END",
+            unbound_jobs::ffi::JOBS_API_VERSION,
+            unbound_world::ffi::WORLD_API_VERSION,
+            unbound_world::ffi::RENDER_WORLD_API_VERSION,
+            unbound_world::particles::PARTICLE_API_VERSION,
+            unbound_world::particle_mesh::PARTICLE_MESH_API_VERSION,
+            unbound_world::skinning::SKINNING_API_VERSION,
+        );
+        assert_eq!(marker, expected);
     }
 
     #[test]

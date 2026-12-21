@@ -257,5 +257,19 @@ namespace UnityEngine.Tests
             Assert.True(PropertyContainer.TryGetValue<ResolvedStyle, Align>(ref resolved, "alignItems", out var resolvedAlign));
             Assert.True(Enum.IsDefined(typeof(Align), resolvedAlign));
         }
+
+        [Fact]
+        public void NativeAbiMarkerMatchesManagedConstantsAndIsEmbeddedInCoreModuleBinary()
+        {
+            Assert.Equal(NativeAbiMarker.Value, NativeAbiMarker.ExpectedFromConstants());
+
+            string dllPath = typeof(GameObject).Assembly.Location;
+            Assert.True(File.Exists(dllPath), $"Expected UnityEngine.CoreModule.dll at '{dllPath}'");
+            byte[] dllBytes = File.ReadAllBytes(dllPath);
+            byte[] markerBytes = System.Text.Encoding.ASCII.GetBytes(NativeAbiMarker.Value);
+            Assert.True(
+                dllBytes.AsSpan().IndexOf(markerBytes) >= 0,
+                $"Expected ASCII ABI marker '{NativeAbiMarker.Value}' to be embedded verbatim in {dllPath}");
+        }
     }
 }
