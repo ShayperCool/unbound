@@ -853,7 +853,7 @@ pub mod owned {
         (floor_log2.saturating_sub(min_shift) as usize).min(PREPACKED_POOL_BUCKETS - 1)
     }
 
-    fn take_prepacked_vertex_buf(total: usize) -> Vec<u8> {
+    fn take_prepacked_vertex_buf_raw(total: usize) -> Vec<u8> {
         let b = size_bucket(total, PREPACKED_VERTEX_MIN_SHIFT);
         let mut buf = {
             let mut popped = PREPACKED_VERTEX_BUCKETS[b]
@@ -877,11 +877,16 @@ pub mod owned {
                 Vec::with_capacity(target_cap)
             })
         };
-        if buf.len() < total {
-            buf.resize(total, 0);
-        } else {
-            buf.truncate(total);
+        buf.clear();
+        if buf.capacity() < total {
+            buf.reserve(total);
         }
+        buf
+    }
+
+    fn take_prepacked_vertex_buf(total: usize) -> Vec<u8> {
+        let mut buf = take_prepacked_vertex_buf_raw(total);
+        buf.resize(total, 0);
         buf
     }
 
@@ -1056,11 +1061,11 @@ pub mod owned {
             n as u32, has_uv0, has_nt, true, true, has_uv1, has_uv2, has_uv3,
         );
         let total = sections.total_bytes as usize;
-        let mut vertex_bytes = take_prepacked_vertex_buf(total);
+        let mut vertex_bytes = take_prepacked_vertex_buf_raw(total);
 
         let mut all_positions_zero = true;
         if n == 0 {
-            vertex_bytes.fill(0);
+            vertex_bytes.resize(total, 0);
         } else {
             for p in positions {
                 if p[0] != 0.0 || p[1] != 0.0 || p[2] != 0.0 {
@@ -1070,82 +1075,95 @@ pub mod owned {
             }
 
             // Section 0: Position (12 B/vert) — identical layout to `[f32; 3]`.
-            let pos_bytes = n * size_of::<super::PositionVertex>();
-            vertex_bytes[..pos_bytes].copy_from_slice(bytemuck::cast_slice(positions));
-            let mut cursor = pos_bytes;
+            vertex_bytes.extend_from_slice(bytemuck::cast_slice(positions));
 
-            let write_uv_section =
-                |bytes: &mut [u8], cursor: &mut usize, offset: u64, src: &[[f32; 4]]| {
-                    let start = offset as usize;
-                    bytes[*cursor..start].fill(0);
-                    let end = start + n * size_of::<super::Uv0Vertex>();
-                    let copy_n = src.len().min(n);
-                    let copy_end = start + copy_n * size_of::<super::Uv0Vertex>();
-                    bytes[start..copy_end].copy_from_slice(bytemuck::cast_slice(&src[..copy_n]));
-                    bytes[copy_end..end].fill(0);
-                    *cursor = end;
-                };
+            let write_uv_section = |bytes: &mut Vec<u8>, offset: u64, src: &[[f32; 4]]| {
+                let start = offset as usize;
+                bytes.resize(start, 0);
+                let end = start + n * size_of::<super::Uv0Vertex>();
+                let copy_n = src.len().min(n);
+                if copy_n > 0 {
+                    bytes.extend_from_slice(bytemuck::cast_slice(&src[..copy_n]));
+                }
+                if bytes.len() < end {
+                    bytes.resize(end, 0);
+                }
+            };
 
             // Section 1: UV0 (16 B/vert, optional).
             if sections.has_uv0() {
-                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv0_offset, uvs[0]);
+                write_uv_section(&mut vertex_bytes, sections.uv0_offset, uvs[0]);
             }
 
             // Section 2: Normal + Tangent (28 B/vert, optional).
             if sections.has_nt() {
                 let nt_start = sections.nt_offset as usize;
-                vertex_bytes[cursor..nt_start].fill(0);
-                let nt_end = nt_start + n * size_of::<super::NormalTangentVertex>();
-                let nt_dst: &mut [super::NormalTangentVertex] =
-                    bytemuck::cast_slice_mut(&mut vertex_bytes[nt_start..nt_end]);
+                vertex_bytes.resize(nt_start, 0);
+                let mut chunk = [super::NormalTangentVertex::zeroed(); 64];
                 if normals.len() >= n && tangents.len() >= n {
-                    for ((dst, &nm), &tg) in nt_dst.iter_mut().zip(normals).zip(tangents) {
-                        dst.normal = nm;
-                        dst.tangent = tg;
+                    let mut i = 0;
+                    while i < n {
+                        let take = (n - i).min(chunk.len());
+                        for k in 0..take {
+                            chunk[k].normal = normals[i + k];
+                            chunk[k].tangent = tangents[i + k];
+                        }
+                        vertex_bytes.extend_from_slice(bytemuck::cast_slice(&chunk[..take]));
+                        i += take;
                     }
                 } else if normals.len() >= n && tangents.is_empty() {
-                    for (dst, &nm) in nt_dst.iter_mut().zip(normals) {
-                        dst.normal = nm;
-                        dst.tangent = [1.0, 0.0, 0.0, 1.0];
+                    let mut i = 0;
+                    while i < n {
+                        let take = (n - i).min(chunk.len());
+                        for k in 0..take {
+                            chunk[k].normal = normals[i + k];
+                            chunk[k].tangent = [1.0, 0.0, 0.0, 1.0];
+                        }
+                        vertex_bytes.extend_from_slice(bytemuck::cast_slice(&chunk[..take]));
+                        i += take;
                     }
                 } else {
-                    for (i, dst) in nt_dst.iter_mut().enumerate() {
-                        dst.normal = normals.get(i).copied().unwrap_or([0.0, 0.0, -1.0]);
-                        dst.tangent = tangents.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                    let mut i = 0;
+                    while i < n {
+                        let take = (n - i).min(chunk.len());
+                        for k in 0..take {
+                            chunk[k].normal =
+                                normals.get(i + k).copied().unwrap_or([0.0, 0.0, -1.0]);
+                            chunk[k].tangent =
+                                tangents.get(i + k).copied().unwrap_or([1.0, 0.0, 0.0, 1.0]);
+                        }
+                        vertex_bytes.extend_from_slice(bytemuck::cast_slice(&chunk[..take]));
+                        i += take;
                     }
                 }
-                cursor = nt_end;
             }
 
             // Section 3: Compact RGBA8 (`Unorm8x4`, 4 B/vert) vertex color — direct byte copy
             // matching GPU `vec4<f32>` normalization (`u8 / 255.0`) without CPU float expansion.
             let color_start = sections.color_offset as usize;
-            vertex_bytes[cursor..color_start].fill(0);
+            vertex_bytes.resize(color_start, 0);
             let color_end = color_start + n * 4;
-            let color_dst = &mut vertex_bytes[color_start..color_end];
             if colors_rgba8.is_empty() {
-                color_dst.fill(255u8);
+                vertex_bytes.resize(color_end, 255u8);
             } else if colors_rgba8.len() >= n {
-                color_dst.copy_from_slice(bytemuck::cast_slice(&colors_rgba8[..n]));
+                vertex_bytes.extend_from_slice(bytemuck::cast_slice(&colors_rgba8[..n]));
             } else {
-                let copy_n = colors_rgba8.len();
-                let copy_bytes = copy_n * 4;
-                color_dst[..copy_bytes].copy_from_slice(bytemuck::cast_slice(colors_rgba8));
-                color_dst[copy_bytes..].fill(255u8);
+                vertex_bytes.extend_from_slice(bytemuck::cast_slice(colors_rgba8));
+                vertex_bytes.resize(color_end, 255u8);
             }
-            cursor = color_end;
 
             // Sections 4..6: UV1..UV3 (16 B/vert each, only when own distinct channel exists).
             if sections.has_own_uv1() {
-                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv1_offset, uvs[1]);
+                write_uv_section(&mut vertex_bytes, sections.uv1_offset, uvs[1]);
             }
             if sections.has_own_uv2() {
-                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv2_offset, uvs[2]);
+                write_uv_section(&mut vertex_bytes, sections.uv2_offset, uvs[2]);
             }
             if sections.has_own_uv3() {
-                write_uv_section(&mut vertex_bytes, &mut cursor, sections.uv3_offset, uvs[3]);
+                write_uv_section(&mut vertex_bytes, sections.uv3_offset, uvs[3]);
             }
-            vertex_bytes[cursor..total].fill(0);
+            vertex_bytes.resize(total, 0);
+            debug_assert_eq!(vertex_bytes.len(), total);
         }
 
         let extra_vertices = if uvs[4..].iter().all(|u| u.is_empty()) {
