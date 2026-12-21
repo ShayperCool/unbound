@@ -1876,6 +1876,8 @@ namespace Unbound.Runtime
             }
             for (int i = 0; i < count; i++)
             {
+                if (trackingType == DispatchGlobalTrs && components[i] is Renderer r && r.m_StaticBatched)
+                    return false;
                 var t = components[i].transform;
                 var h = t.m_Header;
                 if (h == null || t.m_Slot < 0

@@ -909,5 +909,83 @@ namespace UnityEngine.Tests
                 EditorSession.IsPlaying = prevPlaying;
             }
         }
+
+        [Fact]
+        public void StaticBatching_StandaloneReadsPackedUdocProjectSettingsAndHonorsDisabledFlag()
+        {
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevPlaying = EditorSession.IsPlaying;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            var prevLoader = Native.DocumentLoaderOverride;
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"unbound_sb_udoc_{Guid.NewGuid():N}");
+            try
+            {
+                // Stage a packed standalone layout containing ONLY ProjectSettings.asset.udoc (no loose .asset),
+                // matching `unbound build desktop`.
+                string psDir = System.IO.Path.Combine(tempDir, "ProjectSettings");
+                System.IO.Directory.CreateDirectory(psDir);
+                System.IO.File.WriteAllBytes(System.IO.Path.Combine(psDir, "ProjectSettings.asset.udoc"), new byte[] { 1 });
+
+                int configuredStaticBatching = 0;
+                Native.DocumentLoaderOverride = key =>
+                {
+                    if (!key.EndsWith("ProjectSettings.asset", StringComparison.OrdinalIgnoreCase))
+                        return null;
+                    using var jdoc = System.Text.Json.JsonDocument.Parse(
+                        $"{{\"m_BuildTargetBatching\":[{{\"m_BuildTarget\":\"Standalone\",\"m_StaticBatching\":{configuredStaticBatching},\"m_DynamicBatching\":0}}]}}");
+                    var root = YNode.FromJson(jdoc.RootElement);
+                    return new List<YDocument> { new YDocument { ClassId = 129, FileId = 1, Body = root } };
+                };
+
+                var mesh = MakeQuadMesh(withNormalsAndTangents: false, readable: true);
+                var mat = MakeInstancedForwardMaterial(out _, enableInstancing: false);
+
+                GameObject MakeStaticGo(string name, float x, bool withAnimator)
+                {
+                    var go = Track(new GameObject(name));
+                    go.m_StaticEditorFlags = 20u; // BatchingStatic | OccludeeStatic
+                    go.transform.position = new Vector3(x, 2f, 5f);
+                    go.AddComponent<MeshFilter>().sharedMesh = mesh;
+                    go.AddComponent<MeshRenderer>().sharedMaterial = mat;
+                    if (withAnimator)
+                        go.AddComponent<Animator>();
+                    return go;
+                }
+
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.IsDesktopPlayer = true;
+                EditorSession.IsPlaying = false;
+
+                // 1) m_StaticBatching = 0 in packed ProjectSettings.asset.udoc MUST skip scene static batching.
+                var animatedOff = MakeStaticGo("AnimatedBladesOff", 10f, withAnimator: true);
+                var staticOff = MakeStaticGo("StaticHouseOff", 14f, withAnimator: false);
+                StaticBatchingUtility.ResetDomainState();
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                Assert.False(animatedOff.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.False(staticOff.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.Same(mesh, animatedOff.GetComponent<MeshFilter>().sharedMesh);
+
+                // 2) Control: m_StaticBatching = 1 in packed ProjectSettings.asset.udoc MUST combine.
+                configuredStaticBatching = 1;
+                var animatedOn = MakeStaticGo("AnimatedBladesOn", 20f, withAnimator: true);
+                var staticOn = MakeStaticGo("StaticHouseOn", 24f, withAnimator: false);
+                StaticBatchingUtility.ResetDomainState();
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                Assert.True(animatedOn.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.True(staticOn.GetComponent<MeshRenderer>().isPartOfStaticBatch);
+                Assert.Same(
+                    animatedOn.GetComponent<MeshFilter>().sharedMesh,
+                    staticOn.GetComponent<MeshFilter>().sharedMesh);
+            }
+            finally
+            {
+                StaticBatchingUtility.ResetDomainState();
+                Native.DocumentLoaderOverride = prevLoader;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                EditorSession.IsPlaying = prevPlaying;
+                try { if (System.IO.Directory.Exists(tempDir)) System.IO.Directory.Delete(tempDir, true); } catch { }
+            }
+        }
     }
 }

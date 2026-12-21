@@ -582,11 +582,19 @@ namespace Unbound.Runtime
                 {
                     for (int i = 0; i < count; i++)
                     {
-                        var transform = changed[i].transform;
+                        var comp = changed[i];
+                        var transform = comp.transform;
                         switch (tracking)
                         {
                             case ObjectDispatcher.TransformTrackingType.GlobalTRS:
-                                data.localToWorldMatrices[i] = transform.localToWorldMatrix;
+                                if (comp is MeshRenderer mr && mr.UsesCombinedStaticMesh(out _))
+                                    data.localToWorldMatrices[i] = mr.m_StaticBatchRoot != null
+                                        ? mr.m_StaticBatchRoot.localToWorldMatrix
+                                        : Matrix4x4.identity;
+                                else if (comp is Renderer r && r.m_StaticBatched)
+                                    data.localToWorldMatrices[i] = r.RenderMatrix;
+                                else
+                                    data.localToWorldMatrices[i] = transform.localToWorldMatrix;
                                 break;
                             case ObjectDispatcher.TransformTrackingType.LocalTRS:
                                 data.positions[i] = transform.localPosition;

@@ -67,47 +67,50 @@ namespace UnityEngine
             if (s_StandaloneStaticBatchingEnabled.HasValue)
                 return s_StandaloneStaticBatchingEnabled.Value;
             bool enabled = true;
-            if ((Native.IsReady || Native.DocumentLoaderOverride != null) && !string.IsNullOrEmpty(ProjectInfo.ProjectPath))
+            if (Native.IsReady || Native.DocumentLoaderOverride != null)
             {
-                string direct = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
-                string path = System.IO.File.Exists(direct) ? direct : null;
-                if (path == null)
+                string path = null;
+                if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath))
                 {
-                    string underAssets = System.IO.Path.Combine(ProjectInfo.ProjectPath, "assets", "ProjectSettings", "ProjectSettings.asset");
-                    if (System.IO.File.Exists(underAssets))
-                        path = underAssets;
-                }
-                if (path != null)
-                {
-                    string targetName = Application.platform switch
+                    string direct = System.IO.Path.Combine(ProjectInfo.ProjectPath, "ProjectSettings", "ProjectSettings.asset");
+                    if (System.IO.File.Exists(direct) || System.IO.File.Exists(direct + ".udoc"))
+                        path = direct;
+                    else
                     {
-                        RuntimePlatform.Android => "Android",
-                        RuntimePlatform.IPhonePlayer => "iPhone",
-                        RuntimePlatform.WebGLPlayer => "WebGL",
-                        _ => "Standalone",
-                    };
-                    try
-                    {
-                        foreach (var doc in Native.LoadDocuments(path))
-                        {
-                            if (doc.ClassId != 129) continue;
-                            var list = doc.Body.Get("m_BuildTargetBatching");
-                            if (list?.Items == null) break;
-                            for (int i = 0; i < list.Items.Length; i++)
-                            {
-                                var entry = list.Items[i];
-                                if (string.Equals(entry?.Get("m_BuildTarget")?.AsString(), targetName, StringComparison.OrdinalIgnoreCase))
-                                {
-                                    if (entry.Get("m_StaticBatching") is YNode sb)
-                                        enabled = sb.AsInt(1) != 0;
-                                    break;
-                                }
-                            }
-                            break;
-                        }
+                        string underAssets = System.IO.Path.Combine(ProjectInfo.ProjectPath, "assets", "ProjectSettings", "ProjectSettings.asset");
+                        if (System.IO.File.Exists(underAssets) || System.IO.File.Exists(underAssets + ".udoc"))
+                            path = underAssets;
                     }
-                    catch { }
                 }
+                path ??= "ProjectSettings/ProjectSettings.asset";
+                string targetName = Application.platform switch
+                {
+                    RuntimePlatform.Android => "Android",
+                    RuntimePlatform.IPhonePlayer => "iPhone",
+                    RuntimePlatform.WebGLPlayer => "WebGL",
+                    _ => "Standalone",
+                };
+                try
+                {
+                    foreach (var doc in Native.LoadDocuments(path))
+                    {
+                        if (doc.ClassId != 129) continue;
+                        var list = doc.Body.Get("m_BuildTargetBatching");
+                        if (list?.Items == null) break;
+                        for (int i = 0; i < list.Items.Length; i++)
+                        {
+                            var entry = list.Items[i];
+                            if (string.Equals(entry?.Get("m_BuildTarget")?.AsString(), targetName, StringComparison.OrdinalIgnoreCase))
+                            {
+                                if (entry.Get("m_StaticBatching") is YNode sb)
+                                    enabled = sb.AsInt(1) != 0;
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                }
+                catch { }
             }
             s_StandaloneStaticBatchingEnabled = enabled;
             return enabled;
@@ -513,7 +516,7 @@ namespace UnityEngine
                 cand.Filter.m_Mesh = combined;
                 combined.m_UsedByMeshFilter = true;
                 mr.InvalidateCachedMeshFilter();
-                if (mr.m_NativeRenderSlot >= 0) RenderWorldNative.UpdateRendererMeta(mr);
+                mr.Dirty();
             }
         }
 

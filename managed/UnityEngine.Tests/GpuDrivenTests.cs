@@ -434,5 +434,137 @@ namespace UnityEngine.Tests
             Assert.Equal(0b01, group.LevelMask(a));
             processor.Dispose();
         }
+
+        [Fact]
+        public void StaticBatchedRenderersUseRootTransformBakedBoundsAndIdentityLightmapStWithoutDoubleTransform()
+        {
+            var processor = new GPUDrivenProcessor();
+            using var dispatcher = new ObjectDispatcher();
+            dispatcher.EnableTransformTracking<MeshRenderer>(ObjectDispatcher.TransformTrackingType.GlobalTRS);
+
+            static Mesh MakeTriMesh(string name)
+            {
+                var m = new Mesh { name = name };
+                m.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                m.uv = new[] { Vector2.zero, Vector2.right, Vector2.up };
+                m.triangles = new[] { 0, 1, 2 };
+                m.RecalculateBounds();
+                return m;
+            }
+
+            // Create two rootless static-batched renderers at non-origin world positions (one with an Animator
+            // whose transform rotates after static batching) plus a non-batched dynamic control renderer.
+            var bakedA = Renderer("baked-animated-blades", m_Dots);
+            bakedA.gameObject.m_StaticEditorFlags = 20u; // BatchingStatic | OccludeeStatic
+            bakedA.gameObject.AddComponent<Animator>();
+            bakedA.transform.position = new Vector3(48f, -6f, -43f);
+            bakedA.transform.rotation = Quaternion.Euler(0f, 35f, 0f);
+            bakedA.lightmapIndex = 0;
+            bakedA.lightmapScaleOffset = new Vector4(0.25f, 0.5f, 0.1f, 0.2f);
+            bakedA.GetComponent<MeshFilter>().sharedMesh = Keep(MakeTriMesh("blades-mesh"));
+
+            var bakedB = Renderer("baked-static-control", m_Dots);
+            bakedB.gameObject.m_StaticEditorFlags = 4u;
+            bakedB.transform.position = new Vector3(-12f, 4f, 18f);
+            bakedB.lightmapIndex = 0;
+            bakedB.lightmapScaleOffset = new Vector4(0.5f, 0.5f, 0.25f, 0.25f);
+            bakedB.GetComponent<MeshFilter>().sharedMesh = Keep(MakeTriMesh("house-mesh"));
+
+            var dynamicCtrl = Renderer("dynamic-control", m_Dots);
+            dynamicCtrl.transform.position = new Vector3(5f, 7f, -9f);
+            dynamicCtrl.GetComponent<MeshFilter>().sharedMesh = Keep(MakeTriMesh("dynamic-mesh"));
+
+            var origLocalBounds = bakedA.GetComponent<MeshFilter>().sharedMesh.bounds;
+            var expectedWorldBoundsA = UnityEngine.Renderer.TransformBounds(origLocalBounds, bakedA.transform.localToWorldMatrix);
+
+            StaticBatchingUtility.Combine(new[] { bakedA.gameObject, bakedB.gameObject }, staticBatchRoot: null);
+            Assert.True(bakedA.isPartOfStaticBatch);
+            Assert.True(bakedB.isPartOfStaticBatch);
+            Assert.False(dynamicCtrl.isPartOfStaticBatch);
+
+            // Simulate Animator rotating the static-batched GameObject's transform after batching.
+            bakedA.transform.localRotation = Quaternion.Euler(0f, 0f, 90f);
+            dynamicCtrl.transform.position = new Vector3(15f, 7f, -9f);
+
+            // 1. GPUDrivenProcessor dispatch must pass Identity l2w (never double-transforming world-baked vertices),
+            //    world-space localBounds matching the baked position, and identity lightmapScaleOffset when baked.
+            var matrices = new Dictionary<int, Matrix4x4>();
+            var bounds = new Dictionary<int, Bounds>();
+            var lmSt = new Dictionary<int, Vector4>();
+            var isStatic = new Dictionary<int, bool>();
+            processor.EnableGPUDrivenRenderingAndDispatchRendererData(
+                new[] { bakedA.GetInstanceID(), bakedB.GetInstanceID(), dynamicCtrl.GetInstanceID() },
+                (in GPUDrivenRendererGroupData data, IList<Mesh> meshes, IList<Material> materials) =>
+                {
+                    for (int i = 0; i < data.rendererGroupID.Length; i++)
+                    {
+                        int id = data.rendererGroupID[i];
+                        matrices[id] = data.localToWorldMatrix[i];
+                        bounds[id] = data.localBounds[i];
+                        lmSt[id] = data.lightmapScaleOffset[i];
+                        isStatic[id] = data.packedRendererData[i].isPartOfStaticBatch;
+                    }
+                });
+
+            Assert.True(isStatic[bakedA.GetInstanceID()]);
+            Assert.Equal(Matrix4x4.identity, matrices[bakedA.GetInstanceID()]);
+            Assert.Equal(new Vector4(1f, 1f, 0f, 0f), lmSt[bakedA.GetInstanceID()]);
+            Assert.InRange(Vector3.Distance(expectedWorldBoundsA.center, bounds[bakedA.GetInstanceID()].center), 0f, 1e-3f);
+            Assert.InRange(Vector3.Distance(expectedWorldBoundsA.extents, bounds[bakedA.GetInstanceID()].extents), 0f, 1e-3f);
+
+            // Control: non-batched dynamic renderer still receives its live localToWorldMatrix.
+            Assert.False(isStatic[dynamicCtrl.GetInstanceID()]);
+            Assert.Equal(dynamicCtrl.transform.localToWorldMatrix, matrices[dynamicCtrl.GetInstanceID()]);
+
+            // 2. ObjectDispatcher GlobalTRS must report Identity for rootless static-batched renderers
+            //    even when their transform rotates, while reporting the live world matrix for dynamic controls.
+            using (var tx = dispatcher.GetTransformChangesAndClear<MeshRenderer>(ObjectDispatcher.TransformTrackingType.GlobalTRS, Allocator.Temp))
+            {
+                bool sawBakedA = false, sawDynamic = false;
+                for (int i = 0; i < tx.transformedID.Length; i++)
+                {
+                    if (tx.transformedID[i] == bakedA.GetInstanceID())
+                    {
+                        sawBakedA = true;
+                        Assert.Equal(Matrix4x4.identity, tx.localToWorldMatrices[i]);
+                    }
+                    else if (tx.transformedID[i] == dynamicCtrl.GetInstanceID())
+                    {
+                        sawDynamic = true;
+                        Assert.Equal(dynamicCtrl.transform.localToWorldMatrix, tx.localToWorldMatrices[i]);
+                    }
+                }
+                Assert.True(sawBakedA);
+                Assert.True(sawDynamic);
+            }
+
+            // 3. Rooted static batch: GPUDrivenProcessor uses the staticBatchRoot's transform and root-local bounds.
+            var rootGo = Keep(new GameObject("batch-root"));
+            rootGo.transform.position = new Vector3(100f, 10f, 20f);
+            var rootedA = Renderer("rooted-a", m_Dots);
+            rootedA.GetComponent<MeshFilter>().sharedMesh = Keep(MakeTriMesh("rooted-a-mesh"));
+            rootedA.transform.SetParent(rootGo.transform, false);
+            rootedA.transform.localPosition = new Vector3(3f, 4f, 5f);
+            var rootedB = Renderer("rooted-b", m_Dots);
+            rootedB.GetComponent<MeshFilter>().sharedMesh = Keep(MakeTriMesh("rooted-b-mesh"));
+            rootedB.transform.SetParent(rootGo.transform, false);
+            rootedB.transform.localPosition = new Vector3(-3f, 0f, 0f);
+            StaticBatchingUtility.Combine(new[] { rootedA.gameObject, rootedB.gameObject }, staticBatchRoot: rootGo);
+
+            Matrix4x4 rootedMat = default;
+            Bounds rootedBounds = default;
+            processor.EnableGPUDrivenRenderingAndDispatchRendererData(
+                new[] { rootedA.GetInstanceID() },
+                (in GPUDrivenRendererGroupData data, IList<Mesh> meshes, IList<Material> materials) =>
+                {
+                    rootedMat = data.localToWorldMatrix[0];
+                    rootedBounds = data.localBounds[0];
+                });
+            Assert.Equal(rootGo.transform.localToWorldMatrix, rootedMat);
+            var expectedRootedWorld = UnityEngine.Renderer.TransformBounds(rootedBounds, rootedMat);
+            Assert.InRange(Vector3.Distance(new Vector3(103.5f, 14.5f, 25f), expectedRootedWorld.center), 0f, 1e-3f);
+
+            processor.Dispose();
+        }
     }
 }

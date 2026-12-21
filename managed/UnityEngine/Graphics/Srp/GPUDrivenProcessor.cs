@@ -294,6 +294,18 @@ namespace UnityEngine.Rendering
             if (renderer.HasPropertyBlock()) return false;
             if (ReceivesVisibilityMessages(go)) return false;
             if (renderer.forceRenderingOff || go.GetComponent<TextMesh>() != null) return false;
+            // GPUDrivenRendererGroupData carries a single contiguous subMeshStartIndex; multi-material
+            // static-batched renderers whose submeshes were packed non-contiguously stay on the
+            // normal static-batched draw path.
+            if (renderer.UsesCombinedStaticMesh(out _) && renderer.m_StaticBatchSubMeshes is { } subMap && subMap.Length > 1)
+            {
+                int first = subMap[0];
+                for (int s = 1; s < subMap.Length; s++)
+                {
+                    if (subMap[s] != first + s)
+                        return false;
+                }
+            }
             // Unbound's own refusal, warned once: the drawer supports static global illumination only
             // (the Manual's requirements; whether the Editor's drawer refuses realtime GI renderers
             // is not measured): such renderers keep their realtime lightmaps on the ordinary path.
@@ -437,22 +449,29 @@ namespace UnityEngine.Rendering
             {
                 var renderer = valid[i];
                 var go = renderer.m_GameObject;
+                bool usesCombined = renderer.UsesCombinedStaticMesh(out _);
                 data.rendererGroupID[i] = renderer.m_InstanceID;
-                data.lightmapScaleOffset[i] = renderer.lightmapScaleOffset;
+                data.lightmapScaleOffset[i] = usesCombined && renderer.m_StaticBatchBakedLightmapST
+                    ? new Vector4(1f, 1f, 0f, 0f)
+                    : renderer.lightmapScaleOffset;
                 data.gameObjectLayer[i] = go.layer;
                 data.renderingLayerMask[i] = renderer.renderingLayerMask;
                 data.lightmapIndex[i] = renderer.lightmapIndex & 0xFFFF;
                 data.rendererPriority[i] = renderer.rendererPriority;
                 data.subMeshStartIndex[i] = (short)renderer.subMeshStartIndex;
                 data.editorData[i] = new GPUDrivenRendererEditorData { sceneCullingMask = go.sceneCullingMask };
-                var model = renderer.transform.localToWorldMatrix;
+                var model = usesCombined
+                    ? (renderer.m_StaticBatchRoot != null ? renderer.m_StaticBatchRoot.localToWorldMatrix : Matrix4x4.identity)
+                    : (renderer.m_StaticBatched ? renderer.RenderMatrix : renderer.transform.localToWorldMatrix);
                 bool moved = renderer.motionVectorGenerationMode == MotionVectorGenerationMode.Object && renderer.m_HasPreviousModel && renderer.m_PreviousModel != model;
                 data.packedRendererData[i] = new GPUDrivenPackedRendererData(renderer.receiveShadows, renderer.staticShadowCaster, LodMask(renderer), renderer.shadowCastingMode,
                     renderer.lightProbeUsage, renderer.motionVectorGenerationMode, renderer.isPartOfStaticBatch, moved, SpeedTreeWindSystem.HasTree(renderer),
                     renderer.smallMeshCulling, false);
                 if (!materialUpdateOnly)
                 {
-                    data.localBounds[i] = renderer.localBounds;
+                    data.localBounds[i] = usesCombined
+                        ? UnityEngine.Renderer.TransformBounds(renderer.localBounds, renderer.m_StaticBatchLocal)
+                        : renderer.localBounds;
                     var group = renderer.m_LODGroup;
                     data.lodGroupID[i] = group is null || !group ? 0 : group.m_InstanceID;
                     data.localToWorldMatrix[i] = model;
