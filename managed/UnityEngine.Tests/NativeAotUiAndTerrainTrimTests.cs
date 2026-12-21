@@ -305,5 +305,78 @@ namespace UnityEngine.Tests
                 Assert.Equal(42L, doc.RootElement.GetProperty("fileId").GetInt64());
             }
         }
+
+        enum CustomNonContainerEnum { Alpha, Beta }
+
+        [Fact]
+        public void DataBindingNonContainerValuesUseAotFastPathWithoutDynamicMakeGenericMethod()
+        {
+            var invokerType = typeof(DataBinding).Assembly.GetType(
+                "UnityEngine.UIElements.UaDataBindingSystem+UaNonContainerInvoker",
+                throwOnError: true);
+            var invokersField = invokerType.GetField("s_Invokers", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(invokersField);
+            var invokers = (System.Collections.IDictionary)invokersField.GetValue(null);
+            Assert.NotNull(invokers);
+
+            // Clear any prior test entries for the types we assert below.
+            var fastPathTypes = new[] { typeof(int), typeof(float), typeof(bool), typeof(string), typeof(StyleKeyword) };
+            foreach (var t in fastPathTypes) invokers.Remove(t);
+            invokers.Remove(typeof(CustomNonContainerEnum));
+
+            var settings = ScriptableObject.CreateInstance<PanelSettings>();
+            using var panel = RuntimePanel.Create(settings);
+            try
+            {
+                var intLabel = new Label("unset") { dataSource = 42 };
+                intLabel.SetBinding("text", new DataBinding { bindingMode = BindingMode.ToTarget });
+
+                var floatSlider = new Slider(0f, 10f) { value = 0f, dataSource = 3.5f };
+                floatSlider.SetBinding("value", new DataBinding { bindingMode = BindingMode.ToTarget });
+
+                var boolToggle = new Toggle { value = false, dataSource = true };
+                boolToggle.SetBinding("value", new DataBinding { bindingMode = BindingMode.ToTarget });
+
+                var stringLabel = new Label("unset") { dataSource = "aot-bound" };
+                stringLabel.SetBinding("text", new DataBinding { bindingMode = BindingMode.ToTarget });
+
+                var styledBox = new VisualElement { dataSource = StyleKeyword.Auto };
+                styledBox.style.width = new StyleLength(12f);
+                styledBox.SetBinding("style.width", new DataBinding { bindingMode = BindingMode.ToTarget });
+
+                var customBinding = new DataBinding { bindingMode = BindingMode.ToTarget };
+                customBinding.sourceToUiConverters.AddConverter((ref CustomNonContainerEnum e) => e.ToString());
+                var customLabel = new Label("unset") { dataSource = CustomNonContainerEnum.Beta };
+                customLabel.SetBinding("text", customBinding);
+
+                panel.visualTree.Add(intLabel);
+                panel.visualTree.Add(floatSlider);
+                panel.visualTree.Add(boolToggle);
+                panel.visualTree.Add(stringLabel);
+                panel.visualTree.Add(styledBox);
+                panel.visualTree.Add(customLabel);
+
+                panel.Update();
+                panel.Repaint(null);
+
+                Assert.Equal("42", intLabel.text);
+                Assert.Equal(3.5f, floatSlider.value);
+                Assert.True(boolToggle.value);
+                Assert.Equal("aot-bound", stringLabel.text);
+                Assert.Equal(StyleKeyword.Auto, styledBox.style.width.keyword);
+
+                foreach (var t in fastPathTypes)
+                    Assert.False(invokers.Contains(t), $"Type {t.FullName} should use the AOT static switch instead of s_Invokers MakeGenericMethod");
+
+                // Control: a custom non-container enum outside the static switch falls back to s_Invokers and still binds.
+                Assert.Equal("Beta", customLabel.text);
+                Assert.True(invokers.Contains(typeof(CustomNonContainerEnum)), "Control non-container enum should populate s_Invokers fallback");
+            }
+            finally
+            {
+                invokers.Remove(typeof(CustomNonContainerEnum));
+                Object.DestroyImmediate(settings);
+            }
+        }
     }
 }
