@@ -1890,26 +1890,41 @@ fn render_menu_tree(
 
 /// Non-blocking informational top banner displayed on first project open when `Packages/manifest.json`
 /// declares older minor/patch `com.unity.*` versions that Unbound resolved to newer compatible
-/// `com.unbound.*` versions. Uses direct typed Rust state (zero JSON) and persists per-project
-/// dismissal strictly under `<unbound_dir>/package-upgrade-notice-dismissed`.
+/// `com.unbound.*` versions. Uses direct typed Rust state (zero JSON), zero per-frame string
+/// allocations, and persists per-project dismissal strictly under
+/// `<unbound_dir>/package-upgrade-notice-dismissed`.
 pub fn show_package_upgrade_banner(ui: &mut Ui, state: &mut EditorState) {
     if !state.package_upgrade_banner.is_visible() {
         return;
     }
-    let theme = state.theme.clone();
-    let count = state.package_upgrade_banner.upgrades.len();
-    let expanded = state.package_upgrade_banner.expanded;
-    let visible_limit = if expanded || count <= 3 { count } else { 3 };
+    let panel_alt = state.theme.panel_alt;
+    let sem_prefab = state.theme.sem_prefab;
+    let border = state.theme.border;
+    let border_subtle = state.theme.border_subtle;
+    let elevated = state.theme.elevated;
+    let text = state.theme.text;
+    let text_2 = state.theme.text_2;
+    let text_3 = state.theme.text_3;
+
+    let banner = &state.package_upgrade_banner;
+    let count = banner.rows.len();
+    let expanded = banner.expanded;
+    let collapsed_limit = crate::state::PackageUpgradeBannerState::COLLAPSED_LIMIT;
+    let visible_limit = if expanded || count <= collapsed_limit {
+        count
+    } else {
+        collapsed_limit
+    };
 
     let mut dismiss_session = false;
     let mut dismiss_forever = false;
     let mut toggle_expand = false;
 
-    egui::Panel::top("editor_pkg_upgrade_banner")
+    let resp = egui::Panel::top("editor_pkg_upgrade_banner")
         .show_separator_line(false)
         .frame(
             egui::Frame::NONE
-                .fill(theme.panel_alt)
+                .fill(panel_alt)
                 .inner_margin(Margin {
                     left: 16,
                     right: 12,
@@ -1918,51 +1933,27 @@ pub fn show_package_upgrade_banner(ui: &mut Ui, state: &mut EditorState) {
                 }),
         )
         .show(ui, |ui| {
-            let mut panel_rect = ui.max_rect();
-            panel_rect.min.x -= 16.0;
-            panel_rect.max.x += 12.0;
-            panel_rect.min.y -= 9.0;
-            panel_rect.max.y += 9.0;
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(
-                    panel_rect.min,
-                    egui::pos2(panel_rect.min.x + 3.0, panel_rect.max.y),
-                ),
-                0.0,
-                theme.sem_prefab,
-            );
-            ui.painter().hline(
-                panel_rect.x_range(),
-                panel_rect.max.y - 0.5,
-                Stroke::new(1.0, theme.border),
-            );
-
             let inline_note = ui.available_width() >= 1140.0;
-            let note_text = "Packages/manifest.json was not modified. Compatibility is preserved within the major version.";
+            const NOTE_TEXT: &str = "Packages/manifest.json was not modified. Compatibility is preserved within the major version.";
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
-                widgets::icon_widget(ui, 15.0, IconKind::Package, theme.sem_prefab);
-                let heading_text = if count == 1 {
-                    "Using 1 newer compatible Unbound package".to_string()
-                } else {
-                    format!("Using {count} newer compatible Unbound packages")
-                };
+                widgets::icon_widget(ui, 15.0, IconKind::Package, sem_prefab);
                 ui.label(
-                    crate::theme::heading(&heading_text)
+                    crate::theme::heading(banner.heading.as_str())
                         .size(12.5)
-                        .color(theme.text),
+                        .color(text),
                 );
                 if inline_note {
-                    ui.label(RichText::new(note_text).size(12.0).color(theme.text_2));
+                    ui.label(RichText::new(NOTE_TEXT).size(12.0).color(text_2));
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     let close_btn = egui::Button::new(
-                        RichText::new("Dismiss").size(12.0).color(theme.text_2),
+                        RichText::new("Dismiss").size(12.0).color(text_2),
                     )
                     .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::new(1.0, theme.border_subtle))
+                    .stroke(Stroke::new(1.0, border_subtle))
                     .corner_radius(CornerRadius::same(5));
                     if ui.add(close_btn).clicked() {
                         dismiss_session = true;
@@ -1971,25 +1962,23 @@ pub fn show_package_upgrade_banner(ui: &mut Ui, state: &mut EditorState) {
                     let never_btn = egui::Button::new(
                         RichText::new("Don't show again for this project")
                             .size(12.0)
-                            .color(theme.text),
+                            .color(text),
                     )
-                    .fill(theme.elevated)
-                    .stroke(Stroke::new(1.0, theme.border))
+                    .fill(elevated)
+                    .stroke(Stroke::new(1.0, border))
                     .corner_radius(CornerRadius::same(5));
                     if ui.add(never_btn).clicked() {
                         dismiss_forever = true;
                     }
 
-                    if count > 3 {
+                    if count > collapsed_limit {
                         let toggle_label = if expanded {
-                            "Show less".to_string()
+                            "Show less"
                         } else {
-                            format!("Show all ({count})")
+                            banner.show_all_label.as_str()
                         };
                         let toggle_btn = egui::Button::new(
-                            RichText::new(toggle_label)
-                                .size(12.0)
-                                .color(theme.text_2),
+                            RichText::new(toggle_label).size(12.0).color(text_2),
                         )
                         .fill(Color32::TRANSPARENT)
                         .stroke(Stroke::NONE);
@@ -2006,56 +1995,58 @@ pub fn show_package_upgrade_banner(ui: &mut Ui, state: &mut EditorState) {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     if !inline_note {
-                        ui.label(RichText::new(note_text).size(12.0).color(theme.text_2));
+                        ui.label(RichText::new(NOTE_TEXT).size(12.0).color(text_2));
                         ui.add_space(2.0);
                     }
-                    for upgrade in state
-                        .package_upgrade_banner
-                        .upgrades
-                        .iter()
-                        .take(visible_limit)
-                    {
+                    for row in banner.rows.iter().take(visible_limit) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    upgrade.package_id, upgrade.requested_version
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme.text_2),
+                                RichText::new(row.requested.as_str())
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(text_2),
                             );
                             ui.label(
                                 RichText::new("->")
                                     .monospace()
                                     .size(11.5)
-                                    .color(theme.text_3),
+                                    .color(text_3),
                             );
                             ui.label(
-                                RichText::new(format!(
-                                    "{} {}",
-                                    upgrade.resolved_package_id, upgrade.resolved_version
-                                ))
-                                .monospace()
-                                .size(11.5)
-                                .color(theme.text),
+                                RichText::new(row.resolved.as_str())
+                                    .monospace()
+                                    .size(11.5)
+                                    .color(text),
                             );
                         });
                     }
-                    if !expanded && count > visible_limit {
-                        ui.label(
-                            RichText::new(format!(
-                                "+{} more upgraded packages",
-                                count - visible_limit
-                            ))
-                            .size(11.5)
-                            .color(theme.text_3),
-                        );
+                    if !expanded
+                        && let Some(more_label) = banner.more_label.as_deref()
+                    {
+                        ui.label(RichText::new(more_label).size(11.5).color(text_3));
                     }
                 });
             });
         });
+
+    // Paint left accent bar and bottom divider using the panel's final post-layout rect so
+    // variable-height expand/collapse and frame-0 renders stay pixel-aligned.
+    let panel_rect = resp.response.rect;
+    let painter = ui.ctx().layer_painter(resp.response.layer_id);
+    painter.rect_filled(
+        egui::Rect::from_min_max(
+            panel_rect.min,
+            egui::pos2(panel_rect.min.x + 3.0, panel_rect.max.y),
+        ),
+        0.0,
+        sem_prefab,
+    );
+    painter.hline(
+        panel_rect.x_range(),
+        panel_rect.max.y - 0.5,
+        Stroke::new(1.0, border),
+    );
 
     if toggle_expand {
         state.package_upgrade_banner.expanded = !state.package_upgrade_banner.expanded;
@@ -2174,6 +2165,29 @@ mod tests {
             tmp.join("other/Library/Unbound"),
         );
         assert!(!empty.is_visible());
+
+        // Pre-formatted singular/plural labels.
+        let four: Vec<_> = (1..=4)
+            .map(|i| unbound_project::PackageVersionUpgrade {
+                package_id: format!("com.unity.pkg{i}"),
+                requested_version: "1.0.0".into(),
+                resolved_package_id: format!("com.unbound.pkg{i}"),
+                resolved_version: "1.1.0".into(),
+            })
+            .collect();
+        let four_state = crate::state::PackageUpgradeBannerState::from_project(
+            four,
+            tmp.join("four/Library/Unbound"),
+        );
+        assert_eq!(
+            four_state.heading,
+            "Using 4 newer compatible Unbound packages"
+        );
+        assert_eq!(four_state.show_all_label, "Show all (4)");
+        assert_eq!(
+            four_state.more_label.as_deref(),
+            Some("+1 more upgraded package")
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

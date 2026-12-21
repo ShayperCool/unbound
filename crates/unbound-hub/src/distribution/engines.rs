@@ -42,7 +42,7 @@ pub fn lease(engine: &Engine) -> Result<Option<File>> {
 }
 
 pub fn verify(engine: &Engine) -> Result<()> {
-    let actual = probe(&engine.executable)?;
+    let actual = probe_inner(&engine.executable, false)?;
     ensure!(
         actual.version == engine.version,
         "The selected engine changed to {}. Refresh your installations.",
@@ -315,6 +315,10 @@ pub(super) fn binary(name: &str) -> String {
 }
 
 fn probe(executable: &Path) -> Result<Engine> {
+    probe_inner(executable, true)
+}
+
+fn probe_inner(executable: &Path, check_modules: bool) -> Result<Engine> {
     let version = output(executable, "--version")?;
     let version = version
         .strip_prefix("unbound ")
@@ -324,7 +328,7 @@ fn probe(executable: &Path) -> Result<Engine> {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let supports_modules = crate::modules::probe_support(executable);
+    let supports_modules = check_modules && crate::modules::probe_support(executable);
     Ok(Engine {
         version: version.to_owned(),
         executable: executable.to_owned(),

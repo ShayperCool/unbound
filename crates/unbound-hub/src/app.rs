@@ -124,6 +124,11 @@ impl ModulesDialog {
     }
 
     fn refresh(&mut self) {
+        self.error = None;
+        self.refresh_keeping_error();
+    }
+
+    fn refresh_keeping_error(&mut self) {
         if self.loading.is_some() || self.operation.is_some() {
             return;
         }
@@ -651,7 +656,6 @@ impl Hub {
             match result {
                 Ok(report) => {
                     m.report = Some(report);
-                    m.error = None;
                 }
                 Err(e) => {
                     m.error = Some(format!("{e:#}"));
@@ -663,7 +667,6 @@ impl Hub {
             let engine_version = m.engine.version.clone();
             match result {
                 Ok(()) => {
-                    m.error = None;
                     m.refresh();
                     self.history.push_front(History {
                         label: format!("Unbound {engine_version} · {label}"),
@@ -673,6 +676,7 @@ impl Hub {
                     });
                 }
                 Err(_) if task.cancelling() => {
+                    m.refresh_keeping_error();
                     self.history.push_front(History {
                         label: format!("Unbound {engine_version} · {label}"),
                         result: "Cancelled".into(),
@@ -683,6 +687,7 @@ impl Hub {
                 Err(e) => {
                     let message = format!("{e:#}");
                     m.error = Some(message.clone());
+                    m.refresh_keeping_error();
                     self.history.push_front(History {
                         label: format!("Unbound {engine_version} · {label}"),
                         result: message,

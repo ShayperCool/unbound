@@ -405,6 +405,9 @@ pub fn compute_package_version_upgrades(
         let Some(unity_id) = pkg.replaces.as_deref() else {
             continue;
         };
+        if !unity_id.starts_with("com.unity.") {
+            continue;
+        }
         let Some(requested_raw) = manifest_dependencies.get(unity_id) else {
             continue;
         };
@@ -415,7 +418,7 @@ pub fn compute_package_version_upgrades(
         let Some(resolved_ver) = semver::Version::parse(resolved_str) else {
             continue;
         };
-        if resolved_ver > requested_ver {
+        if resolved_ver.major() == requested_ver.major() && resolved_ver > requested_ver {
             upgrades.push(PackageVersionUpgrade {
                 package_id: unity_id.to_string(),
                 requested_version: requested_raw.clone(),
@@ -466,11 +469,13 @@ pub fn is_package_upgrade_notice_dismissed(unbound_dir: &Path) -> bool {
 /// Persists the per-project "Don't show again for this project" dismissal marker inside
 /// `unbound_dir` (never writing into `Assets/`, `Packages/`, or `ProjectSettings/`).
 pub fn dismiss_package_upgrade_notice(unbound_dir: &Path) -> Result<()> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     std::fs::create_dir_all(unbound_dir)
         .with_context(|| format!("creating {}", unbound_dir.display()))?;
     let target = unbound_dir.join(PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = unbound_dir.join(format!(
-        ".{PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE}.{}.tmp",
+        ".{PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE}.{}.{seq}.tmp",
         std::process::id()
     ));
     std::fs::write(&tmp, b"dismissed\n").with_context(|| format!("writing {}", tmp.display()))?;
@@ -4425,5 +4430,118 @@ provider = "hybrid"
         assert_eq!(pkg_entries, vec![std::ffi::OsString::from("manifest.json")]);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compute_package_version_upgrades_handles_semver_and_specifier_edge_cases() {
+        let make_pkg =
+            |name: &str, version: &str, replaces: Option<&str>, source: PackageSource| Package {
+                name: name.into(),
+                version: version.into(),
+                root: PathBuf::from("/tmp/fake"),
+                source,
+                testable: false,
+                replaces: replaces.map(str::to_string),
+                replaced_requested_version: None,
+                compat_version: Some(version.into()),
+                compat: None,
+            };
+
+        let mut manifest = BTreeMap::new();
+        // 1. Build metadata equal -> NOT an upgrade.
+        manifest.insert("com.unity.meta".into(), "1.2.3".into());
+        // 2. Prerelease -> release within major -> IS an upgrade.
+        manifest.insert("com.unity.prerelease".into(), "1.2.3-pre.1".into());
+        // 3. Prerelease numeric upgrade: pre.2 -> pre.10 -> IS an upgrade.
+        manifest.insert("com.unity.prenum".into(), "1.2.3-pre.2".into());
+        // 4. Prerelease numeric downgrade: pre.10 -> pre.2 -> NOT an upgrade.
+        manifest.insert("com.unity.predown".into(), "1.2.3-pre.10".into());
+        // 5. Major version mismatch: 1.9.0 -> 2.0.0 -> NOT an upgrade (out of major-compat scope).
+        manifest.insert("com.unity.major".into(), "1.9.0".into());
+        // 6. Non-semver specifiers (git, file:, tarball) -> NOT upgrades.
+        manifest.insert(
+            "com.unity.git".into(),
+            "https://example.com/pkg.git#v1.0.0".into(),
+        );
+        manifest.insert("com.unity.local".into(), "file:../local-pkg".into());
+        manifest.insert("com.unity.tgz".into(), "file:../pkg-1.0.0.tgz".into());
+        // 7. Non-Unity package -> NOT an upgrade.
+        manifest.insert("com.thirdparty.foo".into(), "1.0.0".into());
+
+        let packages = vec![
+            make_pkg(
+                "com.unbound.meta",
+                "1.2.3+build99",
+                Some("com.unity.meta"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.prerelease",
+                "1.2.3",
+                Some("com.unity.prerelease"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.prenum",
+                "1.2.3-pre.10",
+                Some("com.unity.prenum"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.predown",
+                "1.2.3-pre.2",
+                Some("com.unity.predown"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.major",
+                "2.0.0",
+                Some("com.unity.major"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.git",
+                "1.5.0",
+                Some("com.unity.git"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.local",
+                "1.5.0",
+                Some("com.unity.local"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.tgz",
+                "1.5.0",
+                Some("com.unity.tgz"),
+                PackageSource::Unbound,
+            ),
+            make_pkg(
+                "com.unbound.thirdparty",
+                "1.5.0",
+                Some("com.thirdparty.foo"),
+                PackageSource::Unbound,
+            ),
+        ];
+
+        let upgrades = compute_package_version_upgrades(&manifest, &packages);
+        assert_eq!(
+            upgrades,
+            vec![
+                PackageVersionUpgrade {
+                    package_id: "com.unity.prenum".into(),
+                    requested_version: "1.2.3-pre.2".into(),
+                    resolved_package_id: "com.unbound.prenum".into(),
+                    resolved_version: "1.2.3-pre.10".into(),
+                },
+                PackageVersionUpgrade {
+                    package_id: "com.unity.prerelease".into(),
+                    requested_version: "1.2.3-pre.1".into(),
+                    resolved_package_id: "com.unbound.prerelease".into(),
+                    resolved_version: "1.2.3".into(),
+                },
+            ]
+        );
     }
 }

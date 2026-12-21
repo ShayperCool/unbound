@@ -560,3 +560,84 @@ fn modules_and_android_eula_dialogs_fit_minimum_window_and_stay_monochrome() {
         }
     }
 }
+
+#[test]
+fn modules_dialog_long_error_scrolls_without_clipping_footer_and_shows_cancelling() {
+    let (mut hub, ctx) = fixture();
+    let engine = hub.engines[0].clone();
+    let long_error = (1..=45)
+        .map(|i| format!("sdkmanager error line {i}: failed to verify package archive checksum"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    hub.dialog = Some(Dialog::Modules(ModulesDialog {
+        engine: engine.clone(),
+        report: Some(sample_modules_report()),
+        loading: None,
+        operation: None,
+        error: Some(long_error),
+        consent: None,
+    }));
+
+    let screen_rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(700., 480.));
+    let mut modal_rect = Rect::NOTHING;
+    let mut last_shapes = Vec::new();
+    for _ in 0..3 {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen_rect),
+                ..Default::default()
+            },
+            |ui| {
+                hub.draw(ui);
+                modal_rect = hub.show_dialog(&ctx).unwrap();
+            },
+        );
+        out.textures_delta.clear();
+        last_shapes = out.shapes;
+    }
+    assert!(
+        screen_rect.shrink(10.).contains_rect(modal_rect),
+        "modules dialog with long error clips at 700x480: {modal_rect:?}"
+    );
+    assert!(
+        last_shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Close")),
+        "Close footer button must stay visible with long multi-line error"
+    );
+
+    // Verify cancelling state keeps a disabled "Cancelling…" button rendered instead of disappearing.
+    let task = Task::start("Installing Android", |status| {
+        while !status.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    });
+    task.cancel();
+    hub.dialog = Some(Dialog::Modules(ModulesDialog {
+        engine,
+        report: Some(sample_modules_report()),
+        loading: None,
+        operation: Some(("Install Android Playback Engine".into(), task)),
+        error: None,
+        consent: None,
+    }));
+    let mut out = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(screen_rect),
+            ..Default::default()
+        },
+        |ui| {
+            hub.draw(ui);
+            hub.show_dialog(&ctx);
+        },
+    );
+    out.textures_delta.clear();
+    assert!(
+        out.shapes
+            .iter()
+            .any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "Cancelling…")),
+        "Cancelling… footer button must render while cancellation is in progress"
+    );
+}

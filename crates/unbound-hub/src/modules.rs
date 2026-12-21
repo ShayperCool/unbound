@@ -89,7 +89,10 @@ pub fn parse_progress_line(line: &str) -> Option<ModuleProgressEvent> {
 }
 
 pub fn requires_android_license(target: &str) -> bool {
-    matches!(target, "android-sdk" | "android-tools" | "android-ndk")
+    matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "android-sdk" | "android-tools" | "android-ndk" | "ndk"
+    )
 }
 
 pub fn is_managed_toolchain_target(id: &str) -> bool {
@@ -118,6 +121,28 @@ fn base_command(executable: &Path) -> Command {
     cmd
 }
 
+/// Drains `reader` to EOF without closing the pipe early (avoiding `SIGPIPE`/`EPIPE` in the child
+/// if output exceeds `limit`), retaining at most `limit` bytes in memory and decoding lossily so
+/// invalid UTF-8 bytes never abort collection.
+fn drain_bounded<R: Read>(mut reader: R, limit: usize) -> String {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < limit {
+                    let take = (limit - kept.len()).min(n);
+                    kept.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&kept).into_owned()
+}
+
 fn run_capture(executable: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     let mut cmd = base_command(executable);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -126,16 +151,9 @@ fn run_capture(executable: &Path, args: &[&str], timeout: Duration) -> Result<St
 
     let stdout_pipe = child.stdout.take().context("Missing child stdout pipe")?;
     let stderr_pipe = child.stderr.take().context("Missing child stderr pipe")?;
-    let stdout_thread = thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stdout_pipe.take(MAX_LIST_BYTES).read_to_string(&mut buf);
-        buf
-    });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr_pipe.take(MAX_STDERR_BYTES).read_to_string(&mut buf);
-        buf
-    });
+    let stdout_thread = thread::spawn(move || drain_bounded(stdout_pipe, MAX_LIST_BYTES as usize));
+    let stderr_thread =
+        thread::spawn(move || drain_bounded(stderr_pipe, MAX_STDERR_BYTES as usize));
 
     let start = Instant::now();
     let status = loop {
@@ -145,8 +163,6 @@ fn run_capture(executable: &Path, args: &[&str], timeout: Duration) -> Result<St
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
             bail!(
                 "Timed out running {} {}",
                 executable.display(),
@@ -172,17 +188,16 @@ fn run_capture(executable: &Path, args: &[&str], timeout: Duration) -> Result<St
     Ok(stdout)
 }
 
-/// Returns `true` only if `executable` supports `modules list --json` and returns a valid report.
-/// Older engines that predate `unbound modules` cleanly return `false`.
+/// Returns `true` only if `executable` supports `modules list --json`.
+/// Uses `modules list --help` so probing performs zero disk or toolchain scans and stays fast
+/// (~2 ms); older engines that predate `unbound modules` exit non-zero and return `false`.
 pub fn probe_support(executable: &Path) -> bool {
     run_capture(
         executable,
-        &["modules", "list", "--json"],
+        &["modules", "list", "--help"],
         Duration::from_secs(5),
     )
-    .ok()
-    .and_then(|out| parse_status_report(&out).ok())
-    .is_some()
+    .is_ok_and(|out| out.contains("--json"))
 }
 
 fn probe_dotnet_toolchain(executable: &Path) -> ToolchainStatus {
@@ -291,24 +306,24 @@ fn run_streaming(
     let (line_tx, line_rx) = mpsc::channel::<String>();
     let stdout_thread = thread::spawn(move || {
         let mut reader = BufReader::new(stdout_pipe);
-        let mut line = String::new();
+        let mut raw_line = Vec::new();
         loop {
-            line.clear();
-            match reader.read_line(&mut line) {
-                Ok(0) | Err(_) => break,
+            raw_line.clear();
+            match reader.read_until(b'\n', &mut raw_line) {
+                Ok(0) => break,
                 Ok(_) => {
-                    if line_tx.send(line.clone()).is_err() {
+                    let text = String::from_utf8_lossy(&raw_line).into_owned();
+                    if line_tx.send(text).is_err() {
                         break;
                     }
                 }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
             }
         }
     });
-    let stderr_thread = thread::spawn(move || {
-        let mut buf = String::new();
-        let _ = stderr_pipe.take(MAX_STDERR_BYTES).read_to_string(&mut buf);
-        buf
-    });
+    let stderr_thread =
+        thread::spawn(move || drain_bounded(stderr_pipe, MAX_STDERR_BYTES as usize));
 
     let mut non_json_lines: Vec<String> = Vec::new();
     let mut handle_line = |line: String| {
@@ -330,8 +345,6 @@ fn run_streaming(
             let _ = child.kill();
             let _ = child.wait();
             drop(line_rx);
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
             bail!("Cancelled");
         }
         if let Some(status) = child.try_wait()? {
@@ -468,6 +481,9 @@ mod tests {
         assert!(requires_android_license("android-sdk"));
         assert!(requires_android_license("android-tools"));
         assert!(requires_android_license("android-ndk"));
+        assert!(requires_android_license("ndk"));
+        assert!(requires_android_license(" Android-SDK "));
+        assert!(requires_android_license("NDK"));
         assert!(!requires_android_license("android"));
         assert!(!requires_android_license("ios"));
         assert!(!requires_android_license("jdk"));
@@ -480,7 +496,13 @@ mod tests {
             supports_modules: true,
         };
         let cancelled = AtomicBool::new(false);
-        for target in ["android-sdk", "android-tools", "android-ndk"] {
+        for target in [
+            "android-sdk",
+            "android-tools",
+            "android-ndk",
+            "ndk",
+            " Android-Tools ",
+        ] {
             let err = install(&fake_engine, target, false, &mut |_| {}, &cancelled).unwrap_err();
             assert!(
                 err.to_string().contains(ANDROID_SDK_LICENSE_URL),
@@ -523,7 +545,12 @@ if [ "$1" = "--hub-dotnet" ]; then
   echo "/opt/dotnet"
   exit 0
 fi
-if [ "$1" = "modules" ] && [ "$2" = "list" ]; then
+if [ "$1" = "modules" ] && [ "$2" = "list" ] && [ "$3" = "--help" ]; then
+  echo "List installed PlaybackEngine modules and toolchains"
+  echo "  --json  Output structured JSON"
+  exit 0
+fi
+if [ "$1" = "modules" ] && [ "$2" = "list" ] && [ "$3" = "--json" ]; then
   echo '{{"version":"6.0.6","modules":[{{"id":"android","displayName":"Android Playback Engine","version":"6.0.6","installed":false,"source":null,"path":null,"archiveFilename":"android.tar.gz","archiveUrl":"https://example.com/a.tar.gz","archiveSize":1024}}],"toolchains":[{{"id":"android-sdk","displayName":"Android SDK","installed":false,"managed":false,"path":null,"version":null,"licenseRequired":true,"installHint":"unbound modules install android-tools --accept-android-license"}}]}}'
   exit 0
 fi
@@ -621,5 +648,152 @@ exit 1
         exclusive
             .try_lock()
             .expect("lease should be released after modules install completes");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancellation_remove_errors_large_stderr_non_utf8_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let engines_dir = tmp.path().join("engines");
+        let bin_dir = engines_dir.join("6.0.6/bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let lease_file = engines_dir.join(".6.0.6.lease");
+        File::create(&lease_file).unwrap();
+
+        let started = tmp.path().join("started");
+        let exe = bin_dir.join("unbound");
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "modules" ] && [ "$2" = "install" ] && [ "$3" = "hang" ]; then
+  : > "{started}"
+  exec sleep 30
+fi
+if [ "$1" = "modules" ] && [ "$2" = "install" ] && [ "$3" = "fail-stderr" ]; then
+  echo "sdkmanager failed: checksum mismatch" >&2
+  exit 3
+fi
+if [ "$1" = "modules" ] && [ "$2" = "install" ] && [ "$3" = "fail-stdout" ]; then
+  echo "plain stdout failure line"
+  exit 4
+fi
+if [ "$1" = "modules" ] && [ "$2" = "install" ] && [ "$3" = "noisy" ]; then
+  # Write >100 KiB to stderr (must be drained without SIGPIPE) and invalid UTF-8 on stdout before valid NDJSON.
+  dd if=/dev/zero bs=1024 count=100 2>/dev/null | tr '\0' 'E' >&2
+  printf 'bad-utf8-\377-line\n'
+  echo '{{"event":"done","target":"noisy","stage":"install","message":"Completed noisy install"}}'
+  exit 0
+fi
+if [ "$1" = "modules" ] && [ "$2" = "remove" ]; then
+  : > "{started}"
+  echo '{{"event":"start","target":"android","stage":"remove","message":"Removing Android"}}'
+  sleep 0.15
+  echo '{{"event":"done","target":"android","stage":"remove","message":"Removed Android"}}'
+  exit 0
+fi
+if [ "$1" = "slow-capture" ]; then
+  exec sleep 5
+fi
+exit 1
+"#,
+            started = started.display()
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let engine = Engine {
+            version: "6.0.6".into(),
+            executable: exe.clone(),
+            managed: true,
+            protocol: 1,
+            supports_modules: true,
+        };
+
+        // 1. Cancellation kills the running child promptly and releases the engine lease.
+        let engine_bg = engine.clone();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_bg = cancelled.clone();
+        let handle =
+            thread::spawn(move || install(&engine_bg, "hang", false, &mut |_| {}, &cancelled_bg));
+        let wait_start = Instant::now();
+        while !started.exists() && wait_start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(started.exists(), "hang child never started");
+        cancelled.store(true, Ordering::Release);
+        let cancel_err = handle.join().unwrap().unwrap_err();
+        assert!(cancel_err.to_string().contains("Cancelled"));
+        let exclusive = File::options()
+            .read(true)
+            .write(true)
+            .open(&lease_file)
+            .unwrap();
+        exclusive
+            .try_lock()
+            .expect("lease must be released after cancellation");
+        drop(exclusive);
+
+        // 2. Non-zero exit propagates stderr and falls back to non-JSON stdout lines.
+        let no_cancel = AtomicBool::new(false);
+        let err = install(&engine, "fail-stderr", false, &mut |_| {}, &no_cancel).unwrap_err();
+        assert!(
+            err.to_string().contains("checksum mismatch"),
+            "got: {err:#}"
+        );
+        let err = install(&engine, "fail-stdout", false, &mut |_| {}, &no_cancel).unwrap_err();
+        assert!(
+            err.to_string().contains("plain stdout failure line"),
+            "got: {err:#}"
+        );
+
+        // 3. >64 KiB stderr does not SIGPIPE the child, and non-UTF-8 stdout does not drop subsequent NDJSON.
+        let mut noisy_events = Vec::new();
+        install(
+            &engine,
+            "noisy",
+            false,
+            &mut |ev| noisy_events.push(ev.clone()),
+            &no_cancel,
+        )
+        .expect("large stderr + invalid UTF-8 stdout must not fail child");
+        assert_eq!(noisy_events.len(), 1);
+        assert_eq!(noisy_events[0].event, "done");
+
+        // 4. `remove` streams NDJSON progress and holds/releases the engine lease.
+        let _ = fs::remove_file(&started);
+        let engine_rm = engine.clone();
+        let rm_handle = thread::spawn(move || {
+            let mut events = Vec::new();
+            let c = AtomicBool::new(false);
+            remove(&engine_rm, "android", &mut |ev| events.push(ev.clone()), &c).unwrap();
+            events
+        });
+        let rm_start = Instant::now();
+        while !started.exists() && rm_start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists());
+        let rm_events = rm_handle.join().unwrap();
+        assert_eq!(rm_events.len(), 2);
+        assert_eq!(rm_events[0].stage, "remove");
+        assert_eq!(rm_events[1].event, "done");
+        let exclusive = File::options()
+            .read(true)
+            .write(true)
+            .open(&lease_file)
+            .unwrap();
+        exclusive
+            .try_lock()
+            .expect("lease must be released after remove");
+        drop(exclusive);
+
+        // 5. `run_capture` enforces timeout and kills hung child.
+        let timeout_err =
+            run_capture(&exe, &["slow-capture"], Duration::from_millis(120)).unwrap_err();
+        assert!(
+            timeout_err.to_string().contains("Timed out"),
+            "got: {timeout_err:#}"
+        );
     }
 }

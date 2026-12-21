@@ -12,6 +12,8 @@ pub struct Version {
 impl Version {
     pub fn parse(text: &str) -> Option<Self> {
         let text = text.trim();
+        // SemVer 2.0.0 §10: build metadata (`+...`) is ignored when determining version precedence.
+        let text = text.split_once('+').map_or(text, |(base, _)| base).trim();
         if text.is_empty() {
             return None;
         }
@@ -81,7 +83,39 @@ impl Ord for Version {
             (None, None) => Ordering::Equal,
             (None, Some(_)) => Ordering::Greater,
             (Some(_), None) => Ordering::Less,
-            (Some(a), Some(b)) => a.cmp(b),
+            (Some(a), Some(b)) => cmp_prerelease(a, b),
+        }
+    }
+}
+
+/// SemVer 2.0.0 §11.4 pre-release identifier comparison:
+/// dot-separated identifiers compare numeric-only parts numerically, numeric < alphanumeric,
+/// alphanumeric lexically in ASCII order, and fewer identifiers < more identifiers.
+fn cmp_prerelease(a: &str, b: &str) -> Ordering {
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(ap), Some(bp)) => {
+                let a_num = (!ap.is_empty() && ap.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| ap.parse::<u128>().ok())
+                    .flatten();
+                let b_num = (!bp.is_empty() && bp.bytes().all(|c| c.is_ascii_digit()))
+                    .then(|| bp.parse::<u128>().ok())
+                    .flatten();
+                let ord = match (a_num, b_num) {
+                    (Some(an), Some(bn)) => an.cmp(&bn),
+                    (Some(_), None) => Ordering::Less,
+                    (None, Some(_)) => Ordering::Greater,
+                    (None, None) => ap.cmp(bp),
+                };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
         }
     }
 }
@@ -346,5 +380,40 @@ mod tests {
         assert!(matches_range("[2.0.0,3.0.0)", "2.7.6"));
         assert!(!matches_range("", "2.0.0"));
         assert!(!matches_range(">=", "2.0.0"));
+    }
+
+    #[test]
+    fn semver_build_metadata_and_prerelease_precedence() {
+        use super::Version;
+
+        // Build metadata is ignored for precedence (SemVer 2.0.0 §10).
+        assert_eq!(
+            Version::parse("1.2.3+build1").unwrap(),
+            Version::parse("1.2.3").unwrap()
+        );
+        assert_eq!(
+            Version::parse("1.2.3-pre.1+build.42").unwrap(),
+            Version::parse("1.2.3-pre.1").unwrap()
+        );
+        assert!(Version::parse("+build").is_none());
+
+        // SemVer 2.0.0 §11.4 prerelease precedence chain.
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            let low = Version::parse(pair[0]).unwrap();
+            let high = Version::parse(pair[1]).unwrap();
+            assert!(low < high, "expected {} < {}", pair[0], pair[1]);
+        }
+        // Unity stage-letter releases remain ordered.
+        assert!(Version::parse("6000.0.70f1").unwrap() < Version::parse("6000.0.71f1").unwrap());
     }
 }

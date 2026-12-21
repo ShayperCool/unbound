@@ -77,7 +77,7 @@ pub(crate) struct PlayUiCacheKey {
     pub(crate) console_last_seq: u64,
     pub(crate) console_counts: (usize, usize, usize, usize),
     pub(crate) has_toast: bool,
-    pub(crate) has_pkg_upgrade_banner: bool,
+    pub(crate) pkg_upgrade_banner: (bool, bool),
     pub(crate) show_stats: bool,
 }
 
@@ -4924,7 +4924,10 @@ impl EditorApp {
                 self.state.console_counts.exceptions,
             ),
             has_toast: self.state.status_toast.is_some(),
-            has_pkg_upgrade_banner: self.state.package_upgrade_banner.is_visible(),
+            pkg_upgrade_banner: (
+                self.state.package_upgrade_banner.is_visible(),
+                self.state.package_upgrade_banner.expanded,
+            ),
             show_stats: self.state.game_show_stats,
         }
     }

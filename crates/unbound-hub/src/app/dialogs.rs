@@ -898,23 +898,32 @@ impl Hub {
             tabs::progress(ui, t, &task.reporter.snapshot());
         }
 
+        let err_scroll_max = if compact { 56. } else { 112. };
         if let Some(err) = m.error.clone() {
             Frame::new()
                 .fill(t.field)
                 .stroke(Stroke::new(1., t.edge))
                 .corner_radius(8.)
-                .inner_margin(12.)
+                .inner_margin(10.)
                 .show(ui, |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.horizontal_top(|ui| {
                         let (_, icon_r) = ui.allocate_space(Vec2::splat(18.));
                         t.icon(ui, icon_r.center(), Icon::CircleAlert, 16., t.error);
                         ui.vertical(|ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(&err).color(t.text).size(14.))
-                                    .wrap()
-                                    .selectable(true),
-                            );
+                            ScrollArea::vertical()
+                                .id_salt(("modules-error", &m.engine.version))
+                                .auto_shrink([false, true])
+                                .max_height(err_scroll_max)
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&err).color(t.text).size(13.5),
+                                        )
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                });
                             ui.horizontal(|ui| {
                                 if ui.small_button("Copy details").clicked() {
                                     ctx.copy_text(err.clone());
@@ -941,10 +950,14 @@ impl Hub {
         }
         let mut pending: Option<PendingAction> = None;
 
-        let reserved = if compact { 184. } else { 228. }
+        let reserved = if compact { 196. } else { 232. }
             + if m.operation.is_some() { 94. } else { 0. }
-            + if m.error.is_some() { 84. } else { 0. };
-        let max_scroll = (ctx.content_rect().height() - reserved).clamp(110., 500.);
+            + if m.error.is_some() {
+                err_scroll_max + 68.
+            } else {
+                0.
+            };
+        let max_scroll = (ctx.content_rect().height() - reserved).clamp(90., 500.);
 
         ScrollArea::vertical()
             .id_salt(("modules-modal", &m.engine.version))
@@ -1222,14 +1235,17 @@ impl Hub {
 
         footer(ui, |ui, width| {
             if let Some((_, op)) = &m.operation {
-                let label = if op.cancelling() {
+                let cancelling = op.cancelling();
+                let label = if cancelling {
                     "Cancelling…"
                 } else {
                     "Cancel"
                 };
-                if !op.cancelling() && t.action(ui, width, label, None, Kind::Secondary) {
-                    op.cancel();
-                }
+                ui.add_enabled_ui(!cancelling, |ui| {
+                    if t.action(ui, width, label, None, Kind::Secondary) {
+                        op.cancel();
+                    }
+                });
             } else {
                 if t.action(ui, width, "Close", None, Kind::Secondary) {
                     close = true;

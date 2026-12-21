@@ -1179,7 +1179,14 @@ impl AssetPreviewState {
     }
 }
 
-/// Complete persistent state of the native Unbound Editor GUI.
+/// Pre-formatted row strings for [`PackageUpgradeBannerState`] so per-frame UI painting performs
+/// zero string allocations.
+#[derive(Clone, Debug)]
+pub struct PackageUpgradeRowDisplay {
+    pub requested: String,
+    pub resolved: String,
+}
+
 /// Direct typed Rust state for the non-blocking Unity 6000 package version upgrade notice banner
 /// shown on first open when `Packages/manifest.json` declares older minor/patch `com.unity.*`
 /// versions that resolved to newer compatible `com.unbound.*` versions.
@@ -1189,20 +1196,52 @@ pub struct PackageUpgradeBannerState {
     pub unbound_dir: Option<std::path::PathBuf>,
     pub dismissed: bool,
     pub expanded: bool,
+    pub heading: String,
+    pub show_all_label: String,
+    pub more_label: Option<String>,
+    pub rows: Vec<PackageUpgradeRowDisplay>,
 }
 
 impl PackageUpgradeBannerState {
+    pub const COLLAPSED_LIMIT: usize = 3;
+
     pub fn from_project(
         upgrades: Vec<unbound_project::PackageVersionUpgrade>,
         unbound_dir: std::path::PathBuf,
     ) -> Self {
+        let count = upgrades.len();
         let dismissed = upgrades.is_empty()
             || unbound_project::packages::is_package_upgrade_notice_dismissed(&unbound_dir);
+        let heading = if count == 1 {
+            "Using 1 newer compatible Unbound package".to_string()
+        } else {
+            format!("Using {count} newer compatible Unbound packages")
+        };
+        let show_all_label = format!("Show all ({count})");
+        let more_label = (count > Self::COLLAPSED_LIMIT).then(|| {
+            let remaining = count - Self::COLLAPSED_LIMIT;
+            if remaining == 1 {
+                "+1 more upgraded package".to_string()
+            } else {
+                format!("+{remaining} more upgraded packages")
+            }
+        });
+        let rows = upgrades
+            .iter()
+            .map(|u| PackageUpgradeRowDisplay {
+                requested: format!("{} {}", u.package_id, u.requested_version),
+                resolved: format!("{} {}", u.resolved_package_id, u.resolved_version),
+            })
+            .collect();
         Self {
             upgrades,
             unbound_dir: Some(unbound_dir),
             dismissed,
             expanded: false,
+            heading,
+            show_all_label,
+            more_label,
+            rows,
         }
     }
 
