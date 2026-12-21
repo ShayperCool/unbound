@@ -827,6 +827,41 @@ def main() -> int:
         )
         assert run_metrics["mae"] <= 1.0 and run_metrics["max_block32"] <= 3.0, run_metrics
 
+        # Explicit `--headless N --render-mode always` without captures must still initialize the
+        # offscreen GPU renderer and submit all N GPU frames (unlike legacy `--headless N`).
+        info_env = os.environ.copy()
+        info_env["RUST_LOG"] = "unbound=info"
+        r_always_nocap = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(project_data),
+                "run",
+                "--project",
+                str(project),
+                "--size",
+                "320x240",
+                "--fixed-fps",
+                "60",
+                "--no-watch",
+                "--headless",
+                "10",
+                "--render-mode",
+                "always",
+            ],
+            capture_output=True,
+            text=True,
+            env=info_env,
+            timeout=120,
+        )
+        assert r_always_nocap.returncode == 0, (
+            f"explicit --headless 10 --render-mode always failed:\n{r_always_nocap.stderr}"
+        )
+        nocap_log = r_always_nocap.stdout + "\n" + r_always_nocap.stderr
+        assert "render_mode=always, gpu_frames=10" in nocap_log, (
+            f"expected 10 GPU frames in explicit headless always mode, got:\n{nocap_log}"
+        )
+
         # GPU-less resilience: --render-mode=none with empty DISPLAY and nonexistent Vulkan ICD.
         no_gpu_env = os.environ.copy()
         no_gpu_env["DISPLAY"] = ""

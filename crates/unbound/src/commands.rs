@@ -2044,10 +2044,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     let effective_fixed_fps = run
         .fixed_fps
         .or_else(|| (run.render_mode != unbound_runtime::RenderMode::Always).then_some(60.0));
-    let headless_offscreen_always = run.render_mode == unbound_runtime::RenderMode::Always
-        && run.render_mode_explicit
-        && run.headless.is_some()
-        && (run.screenshot.is_some() || !run.snapshots.is_empty());
+    let headless_offscreen_always =
+        uses_headless_offscreen_always(run.render_mode, run.render_mode_explicit, run.headless);
     let fast_sim_headless = run.render_mode != unbound_runtime::RenderMode::Always;
     let is_headless_run = run.headless.is_some() || fast_sim_headless;
     if !run.virtual_players.is_empty() && args.player {
@@ -3465,6 +3463,38 @@ mod stub_generation_tests {
             );
         }
     }
+
+    #[test]
+    fn explicit_headless_always_uses_offscreen_renderer_even_without_captures() {
+        assert!(uses_headless_offscreen_always(
+            unbound_runtime::RenderMode::Always,
+            true,
+            Some(60),
+        ));
+        assert!(!uses_headless_offscreen_always(
+            unbound_runtime::RenderMode::Always,
+            false,
+            Some(60),
+        ));
+        assert!(!uses_headless_offscreen_always(
+            unbound_runtime::RenderMode::Always,
+            true,
+            None,
+        ));
+        assert!(!uses_headless_offscreen_always(
+            unbound_runtime::RenderMode::OnDemand,
+            true,
+            Some(60),
+        ));
+    }
+}
+
+fn uses_headless_offscreen_always(
+    render_mode: unbound_runtime::RenderMode,
+    render_mode_explicit: bool,
+    headless: Option<u32>,
+) -> bool {
+    render_mode == unbound_runtime::RenderMode::Always && render_mode_explicit && headless.is_some()
 }
 
 fn ime_supported_for(version: unbound_compat::UnityVersion) -> bool {
