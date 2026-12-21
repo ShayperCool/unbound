@@ -4754,3 +4754,105 @@ fn workspace_gallery() {
         capture(&mut app, out, 1440, 900, &dir.join(format!("{name}.png")));
     }
 }
+
+#[test]
+fn package_version_upgrade_banner_renders_and_persists_dismissal() {
+    let tmp = std::env::temp_dir().join(format!(
+        "unbound-ui-pkg-banner-visual-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let unbound_dir = tmp.join("Library/Unbound");
+
+    let upgrades = vec![
+        unbound_project::PackageVersionUpgrade {
+            package_id: "com.unity.inputsystem".into(),
+            requested_version: "1.11.2".into(),
+            resolved_package_id: "com.unbound.inputsystem".into(),
+            resolved_version: "1.20.2".into(),
+        },
+        unbound_project::PackageVersionUpgrade {
+            package_id: "com.unity.cinemachine".into(),
+            requested_version: "3.1.2".into(),
+            resolved_package_id: "com.unbound.cinemachine".into(),
+            resolved_version: "3.2.0".into(),
+        },
+        unbound_project::PackageVersionUpgrade {
+            package_id: "com.unity.textmeshpro".into(),
+            requested_version: "3.0.7".into(),
+            resolved_package_id: "com.unbound.textmeshpro".into(),
+            resolved_version: "3.2.1".into(),
+        },
+    ];
+
+    let mut app = fixture().with_package_version_upgrades(upgrades.clone(), unbound_dir.clone());
+    let mut output = frame(&mut app, 1);
+    for _ in 0..2 {
+        output.append(frame(&mut app, 1));
+    }
+
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Using 3 newer compatible Unbound packages")),
+        "missing banner heading in {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Packages/manifest.json was not modified")),
+        "missing manifest untouched note"
+    );
+    assert!(
+        texts.iter().any(|t| t == "com.unity.inputsystem 1.11.2"),
+        "missing requested package version"
+    );
+    assert!(
+        texts.iter().any(|t| t == "com.unbound.inputsystem 1.20.2"),
+        "missing resolved package version"
+    );
+
+    let never_btn = label_rect(&output, "Don't show again for this project");
+    let vp = app.state.scene_viewport_rect.unwrap();
+    assert!(
+        never_btn.bottom() < vp.top(),
+        "banner must sit cleanly above Scene View ({never_btn:?} vs {vp:?})"
+    );
+
+    if let Some(path) = std::env::var_os("UNBOUND_PKG_BANNER_CAPTURE").map(std::path::PathBuf::from)
+    {
+        capture(&mut app, output, 1344, 840, &path);
+    } else {
+        output.textures_delta.clear();
+    }
+
+    // Click "Don't show again for this project" and confirm immediate hide + persistence.
+    let pos = never_btn.center();
+    for pressed in [true, false] {
+        let mut raw = input(1);
+        raw.events.push(egui::Event::PointerMoved(pos));
+        raw.events.push(egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        });
+        app.ui_frame(raw).textures_delta.clear();
+    }
+    assert!(!app.state.package_upgrade_banner.is_visible());
+    assert!(unbound_project::packages::is_package_upgrade_notice_dismissed(&unbound_dir));
+
+    // Reopening the project keeps the banner hidden.
+    let reopened = fixture().with_package_version_upgrades(upgrades, unbound_dir);
+    assert!(!reopened.state.package_upgrade_banner.is_visible());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

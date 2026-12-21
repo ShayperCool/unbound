@@ -657,6 +657,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: policy,
             unreplaced_unity_packages: unreplaced,
+            package_version_upgrades: Vec::new(),
             package_feature_lock: FeatureLock::default(),
         }
     }

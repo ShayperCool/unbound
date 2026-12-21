@@ -38,6 +38,7 @@ pub struct Preview {
     pub unity: Vec<Notice>,
     pub selected: BTreeSet<PathBuf>,
     pub unavailable: Vec<(String, String)>,
+    pub package_version_upgrades: Vec<PackageVersionUpgrade>,
     pub fingerprint: String,
     provider: PackageProvider,
     grants: BTreeSet<String>,
@@ -180,6 +181,7 @@ pub fn preview(
     Ok(Preview {
         unity,
         unavailable,
+        package_version_upgrades: resolution.package_version_upgrades,
         selected: resolution
             .packages
             .into_iter()

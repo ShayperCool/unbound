@@ -1923,6 +1923,7 @@ mod mobile_hint_tests {
             inexact_packages: Vec::new(),
             package_policy: unbound_project::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: Default::default(),
         };
 

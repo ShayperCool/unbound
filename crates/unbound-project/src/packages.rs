@@ -29,6 +29,9 @@ pub const ENV_PACKAGE_OVERRIDES: &str = "UNBOUND_PACKAGE_OVERRIDES";
 pub const ENV_UNBOUND_PACKAGES: &str = "UNBOUND_UNBOUND_PACKAGES";
 /// Optional per-project package provider configuration file under `unbound_dir(&project)`.
 pub const PROJECT_PROVIDER_CONFIG: &str = "package-provider.toml";
+/// Per-project marker file stored inside `unbound_dir(&project)` when the user dismisses the
+/// package version upgrade notice ("Don't show again for this project").
+pub const PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE: &str = "package-upgrade-notice-dismissed";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageSource {
@@ -375,6 +378,109 @@ pub struct UnreplacedUnityPackage {
     pub inspected_unity_root: Option<PathBuf>,
 }
 
+/// Informational record of a `com.unity.*` package declared in `Packages/manifest.json`
+/// that resolved to a newer compatible `com.unbound.*` version without modifying the manifest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackageVersionUpgrade {
+    pub package_id: String,
+    pub requested_version: String,
+    pub resolved_package_id: String,
+    pub resolved_version: String,
+}
+
+/// Computes sorted `PackageVersionUpgrade` entries whenever a resolved `com.unbound.*` package
+/// replaces a `com.unity.*` entry from `Packages/manifest.json` with a strictly newer semver
+/// version. Exact version matches, downgrades, and non-semver specifiers (`file:`, git URLs) are
+/// excluded. Purely informational; never mutates `Packages/manifest.json`.
+pub fn compute_package_version_upgrades(
+    manifest_dependencies: &BTreeMap<String, String>,
+    packages: &[Package],
+) -> Vec<PackageVersionUpgrade> {
+    let mut upgrades = Vec::new();
+    for pkg in packages {
+        if pkg.source != PackageSource::Unbound {
+            continue;
+        }
+        let Some(unity_id) = pkg.replaces.as_deref() else {
+            continue;
+        };
+        let Some(requested_raw) = manifest_dependencies.get(unity_id) else {
+            continue;
+        };
+        let Some(requested_ver) = semver::Version::parse(requested_raw) else {
+            continue;
+        };
+        let resolved_str = pkg.compat_version_or_version();
+        let Some(resolved_ver) = semver::Version::parse(resolved_str) else {
+            continue;
+        };
+        if resolved_ver > requested_ver {
+            upgrades.push(PackageVersionUpgrade {
+                package_id: unity_id.to_string(),
+                requested_version: requested_raw.clone(),
+                resolved_package_id: pkg.name.clone(),
+                resolved_version: resolved_str.to_string(),
+            });
+        }
+    }
+    upgrades.sort_by(|a, b| {
+        (&a.package_id, &a.resolved_package_id).cmp(&(&b.package_id, &b.resolved_package_id))
+    });
+    upgrades.dedup();
+    upgrades
+}
+
+/// Formats ONE concise structured info log line summarizing resolved minor/patch `com.unbound.*`
+/// upgrades while clarifying that `Packages/manifest.json` is untouched.
+pub fn format_package_version_upgrades_log(upgrades: &[PackageVersionUpgrade]) -> Option<String> {
+    if upgrades.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = upgrades
+        .iter()
+        .map(|u| {
+            format!(
+                "{} {} -> {} {}",
+                u.package_id, u.requested_version, u.resolved_package_id, u.resolved_version
+            )
+        })
+        .collect();
+    Some(format!(
+        "Resolved {} newer compatible Unbound package{}: {} (Packages/manifest.json untouched; backward-compatible within the major version)",
+        upgrades.len(),
+        if upgrades.len() == 1 { "" } else { "s" },
+        items.join(", ")
+    ))
+}
+
+/// Returns `true` if the user previously clicked "Don't show again for this project" for the
+/// package version upgrade notice. Stored strictly under `unbound_dir` (never inside `Assets/`,
+/// `Packages/`, or `ProjectSettings/`).
+pub fn is_package_upgrade_notice_dismissed(unbound_dir: &Path) -> bool {
+    unbound_dir
+        .join(PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE)
+        .is_file()
+}
+
+/// Persists the per-project "Don't show again for this project" dismissal marker inside
+/// `unbound_dir` (never writing into `Assets/`, `Packages/`, or `ProjectSettings/`).
+pub fn dismiss_package_upgrade_notice(unbound_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(unbound_dir)
+        .with_context(|| format!("creating {}", unbound_dir.display()))?;
+    let target = unbound_dir.join(PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE);
+    let tmp = unbound_dir.join(format!(
+        ".{PACKAGE_UPGRADE_NOTICE_DISMISSED_FILE}.{}.tmp",
+        std::process::id()
+    ));
+    std::fs::write(&tmp, b"dismissed\n").with_context(|| format!("writing {}", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, &target) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("persisting {}", target.display()));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default)]
 pub struct Resolution {
     pub packages: Vec<Package>,
@@ -386,6 +492,9 @@ pub struct Resolution {
     /// Non-module `com.unity.*` packages that required `unbound` provider and lacked a compatible
     /// `com.unbound.*` replacement (sorted by name).
     pub unreplaced_unity: Vec<UnreplacedUnityPackage>,
+    /// Informational list of `Packages/manifest.json` `com.unity.*` entries that resolved to a
+    /// strictly newer compatible `com.unbound.*` version without modifying `manifest.json`.
+    pub package_version_upgrades: Vec<PackageVersionUpgrade>,
     pub feature_lock: FeatureLock,
 }
 
@@ -1792,6 +1901,8 @@ fn resolve_inner(
             }
         }
     }
+    resolution.package_version_upgrades =
+        compute_package_version_upgrades(&manifest.dependencies, &resolution.packages);
     Ok(resolution)
 }
 
@@ -4165,6 +4276,153 @@ provider = "hybrid"
                 .iter()
                 .any(|u| u.name == "com.unity.feature.sample" && u.inspected_unity_root.is_some())
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_version_upgrades_triggers_only_when_resolved_is_newer_and_never_touches_manifest() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-pkg-upgrade-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("proj");
+        let unity_data = root.join("unity/Editor/Data");
+        let unbound_store = root.join("unbound-store");
+        std::fs::create_dir_all(&unity_data).unwrap();
+        std::fs::create_dir_all(project.join("Assets")).unwrap();
+        std::fs::create_dir_all(project.join("ProjectSettings")).unwrap();
+
+        let install = UnityInstall {
+            data: unity_data,
+            version: UnityVersion::new(6000, 0, 71),
+        };
+
+        // 1. Upgraded: manifest asks 1.11.2 -> com.unbound.inputsystem resolves 1.20.2.
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.inputsystem@1.20.2",
+            "com.unbound.inputsystem",
+            "1.20.2",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.inputsystem",
+                    "compatVersion": "1.20.2",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        // 2. Exact match: manifest asks 2.9.0 -> com.unbound.exact resolves 2.9.0 (must NOT trigger).
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.exact@2.9.0",
+            "com.unbound.exact",
+            "2.9.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.exact",
+                    "compatVersion": "2.9.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        // 3. Older compat version: manifest asks 1.5.0 -> com.unbound.older resolves 1.4.0 (must NOT trigger).
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.older@1.4.0",
+            "com.unbound.older",
+            "1.4.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.older",
+                    "compatVersion": "1.4.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+
+        let manifest_path = project.join("Packages/manifest.json");
+        let manifest_before = r#"{
+  "dependencies": {
+    "com.unity.inputsystem": "1.11.2",
+    "com.unity.exact": "2.9.0",
+    "com.unity.older": "1.5.0"
+  }
+}
+"#;
+        write(&manifest_path, manifest_before);
+
+        let policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store],
+        };
+        let res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &policy,
+        )
+        .unwrap();
+
+        // Only com.unity.inputsystem 1.11.2 -> com.unbound.inputsystem 1.20.2 triggers!
+        assert_eq!(
+            res.package_version_upgrades,
+            vec![PackageVersionUpgrade {
+                package_id: "com.unity.inputsystem".into(),
+                requested_version: "1.11.2".into(),
+                resolved_package_id: "com.unbound.inputsystem".into(),
+                resolved_version: "1.20.2".into(),
+            }]
+        );
+
+        // Packages/manifest.json must be byte-for-byte identical.
+        let manifest_after = std::fs::read_to_string(&manifest_path).unwrap();
+        assert_eq!(manifest_after, manifest_before);
+
+        // Structured CLI log line includes exact upgrade and untouched manifest note.
+        let log_line = format_package_version_upgrades_log(&res.package_version_upgrades).unwrap();
+        assert!(
+            log_line.contains("com.unity.inputsystem 1.11.2 -> com.unbound.inputsystem 1.20.2")
+        );
+        assert!(log_line.contains("Packages/manifest.json untouched"));
+        assert!(format_package_version_upgrades_log(&[]).is_none());
+
+        // Per-project dismissal persists strictly under unbound_dir, never inside Assets/Packages/ProjectSettings.
+        let project_unbound_dir = crate::unbound_dir(&project);
+        let other_unbound_dir = root.join("other-proj/Library/Unbound");
+        assert!(!is_package_upgrade_notice_dismissed(&project_unbound_dir));
+        assert!(!is_package_upgrade_notice_dismissed(&other_unbound_dir));
+        dismiss_package_upgrade_notice(&project_unbound_dir).unwrap();
+        assert!(is_package_upgrade_notice_dismissed(&project_unbound_dir));
+        assert!(!is_package_upgrade_notice_dismissed(&other_unbound_dir));
+        assert!(
+            std::fs::read_dir(project.join("Assets"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "dismissal must never write into Assets/"
+        );
+        assert!(
+            std::fs::read_dir(project.join("ProjectSettings"))
+                .unwrap()
+                .next()
+                .is_none(),
+            "dismissal must never write into ProjectSettings/"
+        );
+        let pkg_entries: Vec<_> = std::fs::read_dir(project.join("Packages"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(pkg_entries, vec![std::ffi::OsString::from("manifest.json")]);
 
         let _ = std::fs::remove_dir_all(&root);
     }

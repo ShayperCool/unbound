@@ -1180,6 +1180,50 @@ impl AssetPreviewState {
 }
 
 /// Complete persistent state of the native Unbound Editor GUI.
+/// Direct typed Rust state for the non-blocking Unity 6000 package version upgrade notice banner
+/// shown on first open when `Packages/manifest.json` declares older minor/patch `com.unity.*`
+/// versions that resolved to newer compatible `com.unbound.*` versions.
+#[derive(Clone, Debug, Default)]
+pub struct PackageUpgradeBannerState {
+    pub upgrades: Vec<unbound_project::PackageVersionUpgrade>,
+    pub unbound_dir: Option<std::path::PathBuf>,
+    pub dismissed: bool,
+    pub expanded: bool,
+}
+
+impl PackageUpgradeBannerState {
+    pub fn from_project(
+        upgrades: Vec<unbound_project::PackageVersionUpgrade>,
+        unbound_dir: std::path::PathBuf,
+    ) -> Self {
+        let dismissed = upgrades.is_empty()
+            || unbound_project::packages::is_package_upgrade_notice_dismissed(&unbound_dir);
+        Self {
+            upgrades,
+            unbound_dir: Some(unbound_dir),
+            dismissed,
+            expanded: false,
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        !self.dismissed && !self.upgrades.is_empty()
+    }
+
+    pub fn dismiss_for_project(&mut self) {
+        self.dismissed = true;
+        if let Some(dir) = &self.unbound_dir
+            && let Err(err) = unbound_project::packages::dismiss_package_upgrade_notice(dir)
+        {
+            tracing::warn!(
+                "could not persist package upgrade notice dismissal in {}: {err:#}",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// Top-level native Editor state.
 pub struct EditorState {
     // Theme & Visuals
     pub theme: Theme,
@@ -1405,6 +1449,7 @@ pub struct EditorState {
     pub player_settings_raw: Value,
     pub render_settings_raw: Value,
     pub(crate) package_browser: crate::panels::build_packages_validator::PackageBrowser,
+    pub package_upgrade_banner: PackageUpgradeBannerState,
     pub validation_report_raw: Value,
     pub settings_dirty: bool,
     pub new_tag_input: String,
@@ -1714,6 +1759,7 @@ impl EditorState {
             player_settings_raw: Value::Null,
             render_settings_raw: Value::Null,
             package_browser: Default::default(),
+            package_upgrade_banner: PackageUpgradeBannerState::default(),
             validation_report_raw: Value::Null,
             settings_dirty: true,
             new_tag_input: String::new(),

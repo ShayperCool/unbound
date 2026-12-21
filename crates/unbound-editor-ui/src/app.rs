@@ -77,6 +77,7 @@ pub(crate) struct PlayUiCacheKey {
     pub(crate) console_last_seq: u64,
     pub(crate) console_counts: (usize, usize, usize, usize),
     pub(crate) has_toast: bool,
+    pub(crate) has_pkg_upgrade_banner: bool,
     pub(crate) show_stats: bool,
 }
 
@@ -397,6 +398,18 @@ impl EditorApp {
         handle: Option<unbound_runtime::prewarm::PrewarmProgressHandle>,
     ) {
         self.prewarm_modal.set_handle(handle);
+    }
+
+    /// Attaches typed [`unbound_project::PackageVersionUpgrade`] records resolved on project open
+    /// so `EditorApp` renders the non-blocking upgrade info banner on first open (zero JSON).
+    pub fn with_package_version_upgrades(
+        mut self,
+        upgrades: Vec<unbound_project::PackageVersionUpgrade>,
+        unbound_dir: std::path::PathBuf,
+    ) -> Self {
+        self.state.package_upgrade_banner =
+            crate::state::PackageUpgradeBannerState::from_project(upgrades, unbound_dir);
+        self
     }
 
     pub(crate) fn handle_secondary_window_state_event(
@@ -4558,6 +4571,7 @@ impl EditorApp {
 
             panels::chrome::show_menu_bar(ui, &mut self.state, &mut self.layout, &self.bridge);
             panels::chrome::show_toolbar(ui, &mut self.state, &mut self.layout, &self.bridge);
+            panels::chrome::show_package_upgrade_banner(ui, &mut self.state);
             panels::chrome::show_status_bar(ui, &mut self.state, &mut self.layout);
 
             let dock_style = self.state.theme.dock_style(ui.style());
@@ -4910,6 +4924,7 @@ impl EditorApp {
                 self.state.console_counts.exceptions,
             ),
             has_toast: self.state.status_toast.is_some(),
+            has_pkg_upgrade_banner: self.state.package_upgrade_banner.is_visible(),
             show_stats: self.state.game_show_stats,
         }
     }

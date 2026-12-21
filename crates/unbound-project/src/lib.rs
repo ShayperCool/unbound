@@ -37,7 +37,8 @@ pub use assetdb::AssetDb;
 pub use compile::CodeOptimization;
 pub use install::UnityInstall;
 pub use packages::{
-    Package, PackagePolicy, PackageProvider, PackageSource, UnboundCompat, UnreplacedUnityPackage,
+    Package, PackagePolicy, PackageProvider, PackageSource, PackageVersionUpgrade, UnboundCompat,
+    UnreplacedUnityPackage,
 };
 pub use settings::{PlayModeAtlases, Settings};
 
@@ -145,6 +146,9 @@ pub struct Project {
     /// Non-module `com.unity.*` packages that required `unbound` provider and lacked a compatible
     /// `com.unbound.*` replacement (only non-empty when opened with `allow_unreplaced_unity`).
     pub unreplaced_unity_packages: Vec<packages::UnreplacedUnityPackage>,
+    /// Informational `com.unity.*` manifest entries that resolved to strictly newer compatible
+    /// `com.unbound.*` versions without modifying `Packages/manifest.json`.
+    pub package_version_upgrades: Vec<packages::PackageVersionUpgrade>,
     pub package_feature_lock: packages::FeatureLock,
 }
 
@@ -774,6 +778,15 @@ impl Project {
                 packages::format_unreplaced_unity_error(&resolution.unreplaced_unity)
             );
         }
+        if let Some(summary) =
+            packages::format_package_version_upgrades_log(&resolution.package_version_upgrades)
+        {
+            tracing::info!(
+                target: "unbound::packages",
+                upgrade_count = resolution.package_version_upgrades.len(),
+                "{summary}"
+            );
+        }
         Ok(Self {
             assets: root.join("Assets"),
             root,
@@ -789,6 +802,7 @@ impl Project {
             inexact_packages: resolution.inexact,
             package_policy,
             unreplaced_unity_packages: resolution.unreplaced_unity,
+            package_version_upgrades: resolution.package_version_upgrades,
             package_feature_lock: resolution.feature_lock,
         })
     }
@@ -2078,6 +2092,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let file = root.join("ProjectSettings/ProjectVersion.txt");
@@ -2131,6 +2146,7 @@ mod tests {
                 inexact_packages: Vec::new(),
                 package_policy: packages::PackagePolicy::default(),
                 unreplaced_unity_packages: Vec::new(),
+                package_version_upgrades: Vec::new(),
                 package_feature_lock: packages::FeatureLock::default(),
             };
             let graph = project
@@ -2214,6 +2230,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let paths: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
@@ -2274,6 +2291,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let managed: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
@@ -2333,6 +2351,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
@@ -2413,6 +2432,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
@@ -2504,6 +2524,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let graph = project
@@ -2786,6 +2807,7 @@ mod tests {
             inexact_packages: Vec::new(),
             package_policy: Default::default(),
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: Default::default(),
         };
 
@@ -3023,6 +3045,7 @@ mod tests {
                 ..Default::default()
             },
             unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
 

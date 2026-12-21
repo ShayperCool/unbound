@@ -2730,6 +2730,10 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
                 gui_bridge.clone(),
                 initial_theme,
                 reopen_hub_flag,
+            )
+            .with_package_version_upgrades(
+                project.package_version_upgrades.clone(),
+                project.unbound_dir(),
             );
             (Some(gui_bridge), Some(Box::new(editor_overlay)))
         } else {
@@ -2800,7 +2804,11 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         initial_theme,
         reopen_hub_flag.clone(),
     )
-    .with_prewarm_progress(bg_prewarm.as_ref().map(|bg| bg.progress.clone()));
+    .with_prewarm_progress(bg_prewarm.as_ref().map(|bg| bg.progress.clone()))
+    .with_package_version_upgrades(
+        project.package_version_upgrades.clone(),
+        project.unbound_dir(),
+    );
     let session = crate::edit_session::EditSession::new(
         game,
         mcp,

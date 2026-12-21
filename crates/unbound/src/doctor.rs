@@ -599,6 +599,7 @@ pub fn doctor(
             "target": target,
             "packageProvider": project.package_policy.provider.as_str(),
             "packageOverrides": project.package_policy.overrides,
+            "packageVersionUpgrades": &project.package_version_upgrades,
             "unboundReadiness": unbound_readiness,
             "analysisSeconds": {"project": project_seconds, "database": database_seconds, "inventory": inventory_seconds, "messages": message_seconds, "serializedFields": fields_seconds, "settings": settings_start.elapsed().as_secs_f64() - shaders_seconds, "shaders": shaders_seconds, "total": start.elapsed().as_secs_f64()},
             "hasTable": coverage.has_table,
@@ -654,6 +655,17 @@ pub fn doctor(
                 &project.package_policy.overrides
             )
         );
+    }
+    if !project.package_version_upgrades.is_empty() {
+        println!(
+            "Package version upgrades (Packages/manifest.json untouched; backward-compatible within the major version):"
+        );
+        for up in &project.package_version_upgrades {
+            println!(
+                "  {} {} -> {} {}",
+                up.package_id, up.requested_version, up.resolved_package_id, up.resolved_version
+            );
+        }
     }
     if let Some(readiness) = &unbound_readiness {
         println!(
