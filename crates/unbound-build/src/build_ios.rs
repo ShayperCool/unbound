@@ -4719,6 +4719,7 @@ pub(crate) fn generate_ios_xcode_project(
         );
     let mut additional_streaming_assets = Vec::new();
     let mut excluded_plugins = callbacks.excluded_plugins.clone();
+    let mut post_preprocess_preloaded_assets: Vec<(String, i64)> = Vec::new();
     if callbacks.has_preprocess() {
         let rt = managed_runtime.get_or_init()?;
         let pre = crate::build_callbacks::invoke_build_callbacks_detailed(
@@ -4737,6 +4738,11 @@ pub(crate) fn generate_ios_xcode_project(
         println!("Ran {} iOS preprocess callback(s)", pre.invoked.len());
         additional_streaming_assets = pre.additional_streaming_assets;
         excluded_plugins = pre.excluded_plugins;
+        post_preprocess_preloaded_assets = pre
+            .preloaded_assets
+            .into_iter()
+            .map(|p| (p.guid, p.file_id))
+            .collect();
     }
 
     // 2. Scan EDM4U `<iosPods>`, `Assets/Plugins/iOS/` + UPM native plugins, and `GoogleService-Info.plist`.
@@ -4906,20 +4912,27 @@ pub(crate) fn generate_ios_xcode_project(
             }
             Ok(out)
         };
-        crate::build_ios_assets::pack_ios_assets_with_scenes(
+        crate::build_ios_assets::pack_ios_assets_with_options(
             &project,
             &unbound_data_dir,
             &args.scenes,
+            &post_preprocess_preloaded_assets,
             Some(&mut import_scripted),
         )?
     } else {
-        crate::build_ios_assets::pack_ios_assets_with_scenes(
+        crate::build_ios_assets::pack_ios_assets_with_options(
             &project,
             &unbound_data_dir,
             &args.scenes,
+            &post_preprocess_preloaded_assets,
             None,
         )?
     };
+    let _ = crate::desktop_pack_helpers::stage_ui_default_theme_if_needed(
+        &project,
+        asset_summary.has_ui_toolkit_assets,
+        &data_dir,
+    )?;
     println!(
         "Packed iOS assets: textures={} (ASTC={}, cache_hits={}, {:.1} KiB -> {:.1} KiB), models={} (cache_hits={}), materials={}, sprites={}, resources={}, docs={}",
         asset_summary.texture_count,
@@ -4999,6 +5012,10 @@ pub(crate) fn generate_ios_xcode_project(
             ""
         }
     );
+    crate::build_ios_assets::reconcile_ios_shader_bundle_into_resources(
+        &unbound_data_dir,
+        &shader_bundle_path,
+    )?;
 
     // 4. Native iOS static libraries (`Libraries/libunbound_ios.a`, NativeAOT managed static
     //    libraries, and static PhysX 4.1) on macOS, OR portable staging of NativeAOT inputs +

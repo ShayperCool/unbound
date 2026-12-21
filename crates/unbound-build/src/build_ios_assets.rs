@@ -5,7 +5,7 @@
 //! `.udoc` descriptors under `Data/unbound/` with content-addressed host disk caching.
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
@@ -165,6 +165,9 @@ pub struct IosAssetPackSummary {
     /// `references` (`RefIds` / legacy hex tables) in packed scenes, prefabs, and `.asset` files,
     /// so NativeAOT preserves polymorphic managed reference types and registers their assemblies.
     pub serialize_reference_types: BTreeSet<(String, String)>,
+    /// True when the packed iOS assets include any UI Toolkit asset (`.tss`, `.uss`, `.uxml`, or
+    /// `PanelSettings`), so `build_ios` stages the baked `Resources/ui_default_theme.bin` subset.
+    pub has_ui_toolkit_assets: bool,
 }
 
 /// One entry in `Data/unbound/resources.json`'s `Resources.Load*` lookup table.
@@ -515,6 +518,22 @@ pub fn pack_ios_assets_with_scenes(
     override_scenes: &[String],
     scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
+    pack_ios_assets_with_options(
+        project,
+        unbound_data_dir,
+        override_scenes,
+        &[],
+        scripted_importer,
+    )
+}
+
+pub fn pack_ios_assets_with_options(
+    project: &Project,
+    unbound_data_dir: &Path,
+    override_scenes: &[String],
+    post_preprocess_preloaded_assets: &[(String, i64)],
+    scripted_importer: Option<ScriptedImporterFn<'_>>,
+) -> Result<IosAssetPackSummary> {
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
     let models_out = assets_out.join("models");
@@ -560,8 +579,50 @@ pub fn pack_ios_assets_with_scenes(
     let mut discovered_shaders_set: BTreeSet<PathBuf> =
         discovered_shaders.iter().cloned().collect();
 
-    let guid_map = walk.guid_to_path;
-    let alias_to_primary_guid: std::collections::HashMap<String, String> = asset_db
+    let mut guid_map = walk.guid_to_path;
+    let mut path_to_unity_rel = walk.path_to_unity_rel;
+    let mut unity_rel_to_path: HashMap<String, PathBuf> = HashMap::new();
+    for (disk_path, unity_path) in &path_to_unity_rel {
+        unity_rel_to_path.insert(unity_path.to_ascii_lowercase(), disk_path.clone());
+    }
+    for asset in asset_db.iter() {
+        let norm_rel = asset.path.replace('\\', "/");
+        if crate::asset_discovery::has_test_segment(&norm_rel, false) {
+            continue;
+        }
+        let ext = asset
+            .file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if crate::asset_discovery::has_editor_segment(&norm_rel)
+            && matches!(
+                ext.as_str(),
+                "shader"
+                    | "shadergraph"
+                    | "shadersubgraph"
+                    | "compute"
+                    | "urtshader"
+                    | "raytrace"
+                    | "cs"
+                    | "dll"
+            )
+        {
+            continue;
+        }
+        unity_rel_to_path
+            .entry(norm_rel.to_ascii_lowercase())
+            .or_insert_with(|| asset.file.clone());
+        path_to_unity_rel
+            .entry(asset.file.clone())
+            .or_insert(norm_rel);
+        let guid_key = asset.guid.to_string().to_ascii_lowercase();
+        guid_map
+            .entry(guid_key)
+            .or_insert_with(|| asset.file.clone());
+    }
+    let alias_to_primary_guid: HashMap<String, String> = asset_db
         .guid_aliases()
         .map(|(alias, target)| {
             (
@@ -602,14 +663,38 @@ pub fn pack_ios_assets_with_scenes(
         None
     }));
 
+    // Merge post-preprocess `PlayerSettings.GetPreloadedAssets()` (captured in memory after
+    // `IPreprocessBuildWithReport` callbacks such as `LocalizationBuildPlayer`) with the freshly
+    // re-read `ProjectSettings/ProjectSettings.asset` so newly registered preloaded assets and
+    // their transitive dependencies are packed into `Data/unbound/` and listed in `resources.json`.
+    let mut merged_preloaded: Vec<(String, i64)> = Vec::new();
+    let mut seen_preloaded: BTreeSet<(String, i64)> = BTreeSet::new();
+    for (g, fid) in post_preprocess_preloaded_assets {
+        let lower = g.trim().to_ascii_lowercase();
+        if lower.len() == 32 && *fid != 0 && seen_preloaded.insert((lower.clone(), *fid)) {
+            merged_preloaded.push((lower, *fid));
+        }
+    }
+    let settings_preloaded = unbound_project::settings::Settings::read(&project.root)
+        .map(|s| s.preloaded_assets)
+        .unwrap_or_else(|_| project.settings.preloaded_assets.clone());
+    for (guid, fid) in settings_preloaded {
+        let lower = guid.to_string().to_ascii_lowercase();
+        if lower.len() == 32 && fid != 0 && seen_preloaded.insert((lower.clone(), fid)) {
+            merged_preloaded.push((lower, fid));
+        }
+    }
+
     // Collect candidate files in deterministic order: all reachable files (across Assets/ and
-    // Packages/) or all non-Editor files under Assets/ when no build scenes are configured.
+    // Packages/) or all non-Editor files under Assets/ plus their transitive package references
+    // when no build scenes are configured.
     // Models are packed before prefabs/scenes so `.umesh` containers exist when `doc_loader`
     // flattens `PrefabInstance` references to `.fbx`/`.obj` assets.
+    let project_settings_root = project.root.join("ProjectSettings");
     let mut files: Vec<PathBuf> = if let Some(ref allow) = walk.reachable {
         allow
             .iter()
-            .filter(|p| p.is_file() && !p.starts_with(project.root.join("ProjectSettings")))
+            .filter(|p| p.is_file() && !p.starts_with(&project_settings_root))
             .cloned()
             .collect()
     } else {
@@ -619,12 +704,74 @@ pub fn pack_ios_assets_with_scenes(
                 .into_iter()
                 .filter_map(|e| e.ok())
                 .filter(|e| e.file_type().is_file())
+                .filter(|e| {
+                    let rel = e
+                        .path()
+                        .strip_prefix(&project.root)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        .unwrap_or_default();
+                    !crate::asset_discovery::has_editor_segment(&rel)
+                        && !crate::asset_discovery::has_test_segment(&rel, false)
+                })
                 .map(|e| e.into_path())
                 .collect()
         } else {
             Vec::new()
         }
     };
+
+    // Enqueue transitive GUID references for (a) post-preprocess `preloadedAssets` (e.g.
+    // `LocalizationSettings` + locale/string table assets) and (b) when no build scenes are
+    // configured, runtime `Packages/` assets referenced by `Assets/` scenes, prefabs, materials,
+    // and `.asset` files (e.g. URP default `ParticlesUnlit.mat` / `Lit.mat`).
+    let mut extra_seed_guids: Vec<String> =
+        merged_preloaded.iter().map(|(g, _)| g.clone()).collect();
+    if walk.reachable.is_none() {
+        let mut scanned = Vec::new();
+        for p in files.iter().chain(discovered_scenes.iter().map(|(_, p)| p)) {
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if is_guid_scannable_ext(&ext)
+                && let Ok(bytes) = fs::read(p)
+            {
+                scanned.clear();
+                crate::asset_discovery::scan_guid_references(&bytes, &mut scanned);
+                for g in &scanned {
+                    extra_seed_guids.push(g.to_string().to_ascii_lowercase());
+                }
+            }
+            let meta_path = PathBuf::from(format!("{}.meta", p.display()));
+            if meta_path.is_file()
+                && let Ok(meta_bytes) = fs::read(&meta_path)
+            {
+                scanned.clear();
+                crate::asset_discovery::scan_guid_references(&meta_bytes, &mut scanned);
+                for g in &scanned {
+                    extra_seed_guids.push(g.to_string().to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    if !extra_seed_guids.is_empty() {
+        let mut seed_seen: BTreeSet<PathBuf> = files.iter().cloned().collect();
+        let mut seed_worklist: VecDeque<PathBuf> = VecDeque::new();
+        enqueue_discovered_model_guids(
+            &extra_seed_guids,
+            &guid_map,
+            &project_settings_root,
+            &mut summary.reachable_guids,
+            &mut seed_seen,
+            &mut seed_worklist,
+            &mut discovered_shaders,
+            &mut discovered_shaders_set,
+        );
+        files.extend(seed_worklist);
+    }
+
     files.sort();
     files.dedup();
     files.sort_by(|a, b| {
@@ -641,7 +788,6 @@ pub fn pack_ios_assets_with_scenes(
 
     let mut worklist: VecDeque<PathBuf> = files.into_iter().collect();
     let mut seen_files: BTreeSet<PathBuf> = worklist.iter().cloned().collect();
-    let project_settings_root = project.root.join("ProjectSettings");
 
     struct PendingScriptedEntry {
         req: ScriptedIosAssetRequest,
@@ -686,8 +832,7 @@ pub fn pack_ios_assets_with_scenes(
 
     while let Some(path) = worklist.pop_front() {
         let path = &path;
-        let rel_str = walk
-            .path_to_unity_rel
+        let rel_str = path_to_unity_rel
             .get(path)
             .cloned()
             .or_else(|| {
@@ -696,11 +841,7 @@ pub fn pack_ios_assets_with_scenes(
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
             })
             .unwrap_or_default();
-        if rel_str.is_empty()
-            || rel_str
-                .split('/')
-                .any(|seg| seg.eq_ignore_ascii_case("Editor") || seg.eq_ignore_ascii_case("Tests"))
-        {
+        if rel_str.is_empty() || crate::asset_discovery::has_test_segment(&rel_str, false) {
             continue;
         }
         let Some(ext) = path
@@ -712,6 +853,89 @@ pub fn pack_ios_assets_with_scenes(
         };
         if ext == "meta" || ext == "cs" || ext == "unity" || ext == "dll" {
             continue;
+        }
+        // Match `asset_discovery.rs`: keep explicitly referenced non-shader data assets under
+        // `Editor/` (such as built-in 2D default sprites), while excluding Editor-only shaders,
+        // compute/raytracing shaders, and scripts.
+        if crate::asset_discovery::has_editor_segment(&rel_str)
+            && matches!(
+                ext.as_str(),
+                "shader" | "shadergraph" | "shadersubgraph" | "compute" | "urtshader" | "raytrace"
+            )
+        {
+            continue;
+        }
+
+        if crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&rel_str) {
+            summary.has_ui_toolkit_assets = true;
+        }
+
+        // Scan `.tss`, `.uss`, and `.uxml` text files for `@import`, `url(...)`, and `src="..."`
+        // asset references (including `project://database/...`, `/Assets/...`, relative paths, and
+        // percent-encoded names) and transitively enqueue targets BEFORE checking ScriptedImporter
+        // `.meta` entries so UI Toolkit theme/style/sprite dependencies are never dropped.
+        if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
+            && let Ok(text) = fs::read_to_string(path)
+        {
+            let mut ui_ref_guids: Vec<String> = Vec::new();
+            let mut fallback_paths: Vec<PathBuf> = Vec::new();
+            for target in
+                crate::desktop_pack_helpers::scan_ui_toolkit_text_references(&text, &rel_str)
+            {
+                let mut resolved: Option<PathBuf> = None;
+                if let Some(ref g) = target.guid {
+                    if let Some(p) = guid_map.get(g) {
+                        resolved = Some(p.clone());
+                    }
+                }
+                if resolved.is_none()
+                    && let Some(ref upath) = target.unity_path
+                {
+                    resolved = unity_rel_to_path.get(&upath.to_ascii_lowercase()).cloned();
+                }
+                let Some(disk_path) = resolved else {
+                    continue;
+                };
+                if !disk_path.is_file() || disk_path.starts_with(&project_settings_root) {
+                    continue;
+                }
+                let ref_rel = path_to_unity_rel
+                    .get(&disk_path)
+                    .cloned()
+                    .or_else(|| {
+                        disk_path
+                            .strip_prefix(&project.root)
+                            .ok()
+                            .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    })
+                    .unwrap_or_default();
+                if !ref_rel.is_empty() {
+                    let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel);
+                    summary.reachable_guids.insert(ref_guid.clone());
+                    if guid_map.contains_key(&ref_guid) {
+                        ui_ref_guids.push(ref_guid);
+                        continue;
+                    }
+                }
+                fallback_paths.push(disk_path);
+            }
+            if !ui_ref_guids.is_empty() {
+                enqueue_discovered_model_guids(
+                    &ui_ref_guids,
+                    &guid_map,
+                    &project_settings_root,
+                    &mut summary.reachable_guids,
+                    &mut seen_files,
+                    &mut worklist,
+                    &mut discovered_shaders,
+                    &mut discovered_shaders_set,
+                );
+            }
+            for disk_path in fallback_paths {
+                if seen_files.insert(disk_path.clone()) {
+                    worklist.push_back(disk_path);
+                }
+            }
         }
 
         let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
@@ -745,7 +969,8 @@ pub fn pack_ios_assets_with_scenes(
         }
 
         // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
-        // certificate/key or data importers producing ScriptableObjects).
+        // certificate/key or data importers producing ScriptableObjects). UI Toolkit text assets
+        // (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at runtime by `UiImporters`.
         if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
             && !is_model_asset_ext(&ext)
             && ext != "mat"
@@ -755,6 +980,7 @@ pub fn pack_ios_assets_with_scenes(
             && !is_audio_asset_ext(&ext)
             && !is_shader_asset_ext(&ext)
             && !is_compute_asset_ext(&ext)
+            && !crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
             && let Some(si) = meta_val.get("ScriptedImporter")
             && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
             && !script_ref.guid.is_zero()
@@ -988,8 +1214,7 @@ pub fn pack_ios_assets_with_scenes(
         if !sg_path.is_file() {
             continue;
         }
-        let rel_str = walk
-            .path_to_unity_rel
+        let rel_str = path_to_unity_rel
             .get(&sg_path)
             .cloned()
             .or_else(|| {
@@ -1144,14 +1369,10 @@ pub fn pack_ios_assets_with_scenes(
         }
     }
 
-    for (guid, file_id) in &project.settings.preloaded_assets {
-        let g = guid.to_string().to_ascii_lowercase();
-        if !g.is_empty() && *file_id != 0 {
-            res_index.preloaded_assets.push(PackedIosPreloadedAsset {
-                guid: g,
-                file_id: *file_id,
-            });
-        }
+    for (guid, file_id) in merged_preloaded {
+        res_index
+            .preloaded_assets
+            .push(PackedIosPreloadedAsset { guid, file_id });
     }
 
     res_index.resources.sort_by(|a, b| {
@@ -1265,6 +1486,77 @@ pub fn pack_ios_assets_with_scenes(
     )?;
 
     Ok(summary)
+}
+
+/// Reconciles `Data/unbound/resources.json` against the precompiled `shaders.ushader` bundle after
+/// `precompile_project_shaders` completes:
+/// - merges stripped ShaderLab headers for built-in Unity shaders (e.g. `Hidden/TextCore/Distance
+///   Field SSD`, `Hidden/Internal-UIRDefault`) and compiled ShaderGraphs so offline `Shader.Find`
+///   and material property metadata (such as `_GradientScale`) match the precompiled bundle;
+/// - rewrites `.shadergraph` `shader_guids` / `shader_names` / `assets` entries to their compiled
+///   content-hashed shader names (`Name#<16hex>`) and removes unhashed stub headers that would
+///   shadow the compiled shader at runtime.
+pub(crate) fn reconcile_ios_shader_bundle_into_resources(
+    unbound_data_dir: &Path,
+    shader_bundle_path: &Path,
+) -> Result<()> {
+    let resources_path = unbound_data_dir.join("resources.json");
+    let raw = fs::read_to_string(&resources_path)
+        .with_context(|| format!("reading {}", resources_path.display()))?;
+    let mut res_index: PackedIosResourcesIndex = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing {}", resources_path.display()))?;
+
+    crate::build_android::merge_precompiled_shader_headers(
+        shader_bundle_path,
+        &mut res_index.shader_headers,
+    )?;
+
+    let base_to_hashed = crate::desktop_pack_helpers::build_hashed_shader_name_map(
+        res_index.shader_headers.keys().map(String::as_str),
+    );
+    if !base_to_hashed.is_empty() {
+        let mut stubs_to_remove: BTreeSet<String> = BTreeSet::new();
+        for (guid, shader_name) in res_index.shader_guids.iter_mut() {
+            if let Some(compiled_name) = base_to_hashed.get(shader_name.as_str()) {
+                let is_shadergraph = res_index
+                    .assets
+                    .get(guid)
+                    .is_some_and(|a| a.path.to_ascii_lowercase().ends_with(".shadergraph"));
+                if is_shadergraph {
+                    stubs_to_remove.insert(shader_name.clone());
+                    *shader_name = compiled_name.clone();
+                    if let Some(asset) = res_index.assets.get_mut(guid) {
+                        asset.main_name = Some(compiled_name.clone());
+                    }
+                }
+            }
+        }
+        for stub in &stubs_to_remove {
+            res_index.shader_headers.remove(stub);
+        }
+        let mut names: BTreeSet<String> = res_index
+            .shader_names
+            .into_iter()
+            .filter(|n| !stubs_to_remove.contains(n))
+            .collect();
+        for name in res_index.shader_headers.keys() {
+            names.insert(name.clone());
+        }
+        for name in res_index.shader_guids.values() {
+            names.insert(name.clone());
+        }
+        res_index.shader_names = names.into_iter().collect();
+    } else {
+        let mut names: BTreeSet<String> = res_index.shader_names.into_iter().collect();
+        for name in res_index.shader_headers.keys() {
+            names.insert(name.clone());
+        }
+        res_index.shader_names = names.into_iter().collect();
+    }
+
+    fs::write(&resources_path, serde_json::to_string_pretty(&res_index)?)
+        .with_context(|| format!("writing {}", resources_path.display()))?;
+    Ok(())
 }
 
 /// Strips CG/HLSL/GLSL program bodies from a `.shader` file while preserving ShaderLab
@@ -2052,6 +2344,39 @@ fn single_sprite_alignment_pivot(alignment: i32, custom: [f32; 2]) -> [f32; 2] {
     }
 }
 
+fn is_guid_scannable_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mat"
+            | "prefab"
+            | "asset"
+            | "unity"
+            | "controller"
+            | "overridecontroller"
+            | "anim"
+            | "playable"
+            | "spriteatlas"
+            | "spriteatlasv2"
+            | "shader"
+            | "shadergraph"
+            | "shadersubgraph"
+            | "rendertexture"
+            | "mixer"
+            | "terrainlayer"
+            | "guiskin"
+            | "fontsettings"
+            | "physicmaterial"
+            | "physicsmaterial2d"
+            | "flare"
+            | "lighting"
+            | "cubemap"
+            | "mask"
+            | "uss"
+            | "tss"
+            | "uxml"
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn enqueue_discovered_model_guids(
     seed_guids: &[String],
@@ -2097,32 +2422,7 @@ fn enqueue_discovered_model_guids(
         // Transitively follow GUID references inside newly discovered YAML/text assets (for
         // example legacy external `.mat` files found by `find_material` referencing textures or
         // custom shaders) as well as their `.meta` files.
-        let is_scannable = matches!(
-            ext.as_str(),
-            "mat"
-                | "prefab"
-                | "asset"
-                | "controller"
-                | "overridecontroller"
-                | "anim"
-                | "playable"
-                | "spriteatlas"
-                | "spriteatlasv2"
-                | "shader"
-                | "shadergraph"
-                | "shadersubgraph"
-                | "rendertexture"
-                | "mixer"
-                | "terrainlayer"
-                | "guiskin"
-                | "fontsettings"
-                | "physicmaterial"
-                | "physicsmaterial2d"
-                | "flare"
-                | "lighting"
-                | "cubemap"
-                | "mask"
-        );
+        let is_scannable = is_guid_scannable_ext(&ext);
         if is_scannable && let Ok(bytes) = fs::read(ref_path) {
             scanned.clear();
             crate::asset_discovery::scan_guid_references(&bytes, &mut scanned);
@@ -4036,6 +4336,441 @@ InputManager:
             ro.format.starts_with("ASTC"),
             "non-readable 16x16 texture should compress to ASTC, got {}",
             ro.format
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_packs_ui_toolkit_tss_imports_and_project_database_urls() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-uitk-refs-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Assets/UI/Themes")).unwrap();
+        fs::create_dir_all(dir.join("Assets/UI/Styles")).unwrap();
+        fs::create_dir_all(dir.join("Assets/UI/Icons")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Fonts")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scene_guid = "10000000000000000000000000000011";
+        let portrait_tss_guid = "20000000000000000000000000000021";
+        let base_tss_guid = "20000000000000000000000000000022";
+        let screen_uss_guid = "20000000000000000000000000000023";
+        let icon_guid = "20000000000000000000000000000024";
+        let font_guid = "20000000000000000000000000000025";
+        let unused_icon_guid = "20000000000000000000000000000026";
+
+        fs::write(
+            dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  themeUss: {{fileID: -4733365628477956816, guid: {portrait_tss_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+
+        // Simulate Unity's ScriptedImporter .meta on .tss/.uss files.
+        let tss_meta = |g: &str| {
+            format!(
+                "fileFormatVersion: 2\nguid: {g}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}}\n"
+            )
+        };
+        fs::write(
+            dir.join("Assets/UI/Themes/RuntimeTheme-Portrait.tss"),
+            "@import url(\"RuntimeTheme-Default.tss\");\n@import url(\"/Assets/UI/Styles/Screen.uss\");\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Themes/RuntimeTheme-Portrait.tss.meta"),
+            tss_meta(portrait_tss_guid),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Themes/RuntimeTheme-Default.tss"),
+            "@import url(\"unity-theme://default\");\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Themes/RuntimeTheme-Default.tss.meta"),
+            tss_meta(base_tss_guid),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Styles/Screen.uss"),
+            ":root {\n  -unity-font: url('project://database/Assets/Fonts/Custom%20Font.ttf');\n}\n.icon {\n  background-image: url('project://database/Assets/UI/Icons/Target%20Icon.png#Target');\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Styles/Screen.uss.meta"),
+            tss_meta(screen_uss_guid),
+        )
+        .unwrap();
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 200, 30, 255]));
+        img.save(dir.join("Assets/UI/Icons/Target Icon.png"))
+            .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Icons/Target Icon.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {icon_guid}\n"),
+        )
+        .unwrap();
+        img.save(dir.join("Assets/UI/Icons/Unused.png")).unwrap();
+        fs::write(
+            dir.join("Assets/UI/Icons/Unused.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {unused_icon_guid}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("Assets/Fonts/Custom Font.ttf"), b"FAKEFONT").unwrap();
+        fs::write(
+            dir.join("Assets/Fonts/Custom Font.ttf.meta"),
+            format!("fileFormatVersion: 2\nguid: {font_guid}\n"),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open test project");
+        let out_dir = dir.join("out");
+        let summary = pack_ios_assets_with_options(&project, &out_dir, &[], &[], None)
+            .expect("pack iOS assets");
+        assert!(
+            summary.has_ui_toolkit_assets,
+            "UI Toolkit assets must set has_ui_toolkit_assets"
+        );
+
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                .unwrap();
+        for (label, g) in [
+            ("RuntimeTheme-Portrait.tss", portrait_tss_guid),
+            ("RuntimeTheme-Default.tss", base_tss_guid),
+            ("Screen.uss", screen_uss_guid),
+            ("Target Icon.png", icon_guid),
+            ("Custom Font.ttf", font_guid),
+        ] {
+            assert!(
+                res_json.assets.contains_key(g),
+                "{label} ({g}) must be packed via UI Toolkit text references"
+            );
+        }
+        assert!(
+            !res_json.assets.contains_key(unused_icon_guid),
+            "unreferenced control texture must stay excluded"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_stages_post_preprocess_preloaded_assets_transitively() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-preloaded-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Settings")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scene_guid = "30000000000000000000000000000001";
+        let settings_guid = "30000000000000000000000000000002";
+        let child_table_guid = "30000000000000000000000000000003";
+        let unused_guid = "30000000000000000000000000000004";
+
+        fs::write(
+            dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity"),
+            "%YAML 1.1\n--- !u!1 &1\nGameObject:\n  m_Name: Root\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/LocalizationConfig.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: LocalizationConfig\n  m_Table: {{fileID: 11400000, guid: {child_table_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/LocalizationConfig.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {settings_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/StringTable.asset"),
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: StringTable\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/StringTable.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {child_table_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/Unused.asset"),
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: Unused\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Settings/Unused.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {unused_guid}\n"),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open test project");
+        let out_dir = dir.join("out");
+        let preloaded = vec![(settings_guid.to_string(), 11400000i64)];
+        let _ = pack_ios_assets_with_options(&project, &out_dir, &[], &preloaded, None)
+            .expect("pack iOS assets");
+
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                .unwrap();
+        assert!(
+            res_json.assets.contains_key(settings_guid),
+            "post-preprocess preloaded asset must be packed"
+        );
+        assert!(
+            res_json.assets.contains_key(child_table_guid),
+            "transitive dependency of preloaded asset must be packed"
+        );
+        assert!(
+            !res_json.assets.contains_key(unused_guid),
+            "unreferenced control asset must stay excluded"
+        );
+        assert!(
+            res_json
+                .preloaded_assets
+                .iter()
+                .any(|p| p.guid == settings_guid && p.file_id == 11400000),
+            "resources.json preloaded_assets must include post-preprocess entry"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_without_build_scenes_packs_referenced_package_runtime_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-no-build-scenes-pkg-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Packages/com.example.rp/Runtime/Materials")).unwrap();
+        fs::create_dir_all(dir.join("Packages/com.example.rp/Editor")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        fs::write(
+            dir.join("Packages/com.example.rp/package.json"),
+            r#"{"name":"com.example.rp","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.example.rp":"file:com.example.rp"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scene_guid = "40000000000000000000000000000001";
+        let pkg_mat_guid = "40000000000000000000000000000002";
+        let editor_shader_guid = "40000000000000000000000000000003";
+
+        // Intentionally NO ProjectSettings/EditorBuildSettings.asset.
+        fs::write(
+            dir.join("Assets/Scenes/Demo.unity"),
+            format!(
+                "%YAML 1.1\n--- !u!23 &1\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {pkg_mat_guid}, type: 2}}\n  m_Bake: {{fileID: 4800000, guid: {editor_shader_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Demo.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/com.example.rp/Runtime/Materials/Default.mat"),
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Default\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/com.example.rp/Runtime/Materials/Default.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {pkg_mat_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/com.example.rp/Editor/Bake.shader"),
+            "Shader \"Hidden/Example/Bake\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/com.example.rp/Editor/Bake.shader.meta"),
+            format!("fileFormatVersion: 2\nguid: {editor_shader_guid}\n"),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open test project");
+        let out_dir = dir.join("out");
+        let _ = pack_ios_assets_with_options(&project, &out_dir, &[], &[], None)
+            .expect("pack iOS assets");
+
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                .unwrap();
+        assert!(
+            res_json.assets.contains_key(pkg_mat_guid),
+            "runtime package material referenced by scene must be packed even without EditorBuildSettings"
+        );
+        assert!(
+            !res_json.assets.contains_key(editor_shader_guid),
+            "Editor-only package shader control must remain excluded"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_ios_shader_bundle_merges_builtin_headers_and_hashed_shadergraphs() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-shader-reconcile-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let sg_guid = "50000000000000000000000000000001";
+        let mut res = PackedIosResourcesIndex::default();
+        res.assets.insert(
+            sg_guid.to_string(),
+            PackedIosAssetEntry {
+                guid: sg_guid.to_string(),
+                path: "Assets/Shaders/Dissolve.shadergraph".to_string(),
+                kind: "shader".to_string(),
+                main_file_id: 4_800_000,
+                main_name: None,
+                doc_path: String::new(),
+                raw_path: String::new(),
+            },
+        );
+        res.shader_names.push("Shader Graphs/Dissolve".to_string());
+        res.shader_guids
+            .insert(sg_guid.to_string(), "Shader Graphs/Dissolve".to_string());
+        res.shader_headers.insert(
+            "Shader Graphs/Dissolve".to_string(),
+            "Shader \"Shader Graphs/Dissolve\" { SubShader { Pass {} } }".to_string(),
+        );
+        fs::write(
+            dir.join("resources.json"),
+            serde_json::to_string_pretty(&res).unwrap(),
+        )
+        .unwrap();
+
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "Metal".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Hidden/TextCore/Distance Field SSD".to_string(),
+                    guid: None,
+                    virtual_path: "precompiled/TMP_SSD.shader".to_string(),
+                    stripped_shaderlab: "Shader \"Hidden/TextCore/Distance Field SSD\" {\nProperties {\n    _GradientScale (\"Gradient Scale\", Float) = 5.0\n}\nSubShader {\nPass {\nCGPROGRAM\n// __UNBOUND_PRECOMPILED__:a\nENDCG\n}\n}\n}".to_string(),
+                },
+                unbound_shaders::bundle::PackedShaderEntry {
+                    name: "Shader Graphs/Dissolve#0123456789abcdef".to_string(),
+                    guid: None,
+                    virtual_path: "generated/Dissolve.shader".to_string(),
+                    stripped_shaderlab: "Shader \"Shader Graphs/Dissolve#0123456789abcdef\" {\nProperties {\n    _DissolveAmount (\"Amount\", Range(0, 1)) = 0.5\n}\nSubShader {\nTags { \"RenderPipeline\"=\"UniversalPipeline\" }\nPass {}\n}\n}".to_string(),
+                },
+            ],
+            variants: Vec::new(),
+            compute_kernels: Vec::new(),
+        };
+        let bundle_path = dir.join("shaders.ushader");
+        fs::write(&bundle_path, bundle.encode().unwrap()).unwrap();
+
+        reconcile_ios_shader_bundle_into_resources(&dir, &bundle_path)
+            .expect("reconcile iOS shader bundle");
+
+        let updated: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(dir.join("resources.json")).unwrap()).unwrap();
+        let ssd = updated
+            .shader_headers
+            .get("Hidden/TextCore/Distance Field SSD")
+            .expect("built-in shader header merged");
+        assert!(ssd.contains("_GradientScale"), "got: {ssd}");
+        assert!(!ssd.contains("CGPROGRAM"), "got: {ssd}");
+        assert!(
+            updated
+                .shader_names
+                .contains(&"Hidden/TextCore/Distance Field SSD".to_string())
+        );
+
+        let hashed = "Shader Graphs/Dissolve#0123456789abcdef";
+        assert_eq!(
+            updated.shader_guids.get(sg_guid).map(String::as_str),
+            Some(hashed)
+        );
+        assert_eq!(updated.assets[sg_guid].main_name.as_deref(), Some(hashed));
+        assert!(updated.shader_headers.contains_key(hashed));
+        assert!(
+            !updated
+                .shader_headers
+                .contains_key("Shader Graphs/Dissolve"),
+            "unhashed stub header must be removed after reconciliation"
+        );
+        assert!(updated.shader_names.contains(&hashed.to_string()));
+        assert!(
+            !updated
+                .shader_names
+                .contains(&"Shader Graphs/Dissolve".to_string())
         );
 
         let _ = fs::remove_dir_all(&dir);
