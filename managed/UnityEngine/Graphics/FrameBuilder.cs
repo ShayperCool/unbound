@@ -6344,15 +6344,15 @@ namespace Unbound.Runtime
             {
                 psr.RequestStreamsIfPresent();
                 var mats = psr.m_Materials;
-                var mainMat = mats.Length > 0 ? (mats[0] ?? Material.Error) : Material.Error;
-                var trailMat = mats.Length > 1 ? mats[1] : null;
+                var mainMat = (mats.Length > 0 && mats[0] != null && !mats[0].m_Destroyed) ? mats[0] : Material.Error;
+                var trailMat = (mats.Length > 1 && mats[1] != null && !mats[1].m_Destroyed) ? mats[1] : null;
                 if (mainMat != null && !mainMat.m_Destroyed
                     && TryGetFallbackMaterialQueue(table, mainMat, passMode, passTags, out int mq))
                 {
                     if (mq < minQ) minQ = mq;
                     if (mq > maxQ) maxQ = mq;
                 }
-                if (trailMat != null && !trailMat.m_Destroyed
+                if (trailMat != null
                     && TryGetFallbackMaterialQueue(table, trailMat, passMode, passTags, out int tq))
                 {
                     if (tq < minQ) minQ = tq;

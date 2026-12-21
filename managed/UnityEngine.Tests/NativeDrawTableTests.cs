@@ -1578,16 +1578,34 @@ namespace UnityEngine.Tests
         {
             Assert.True(RenderWorldNative.HasDrawTable, "libunbound_world DrawTable API should be loaded");
             using var mock = MockStandardPasses();
+            var basePassCall = ShaderPassInfo.s_CallForTests;
+            ShaderPassInfo.s_CallForTests = name =>
+            {
+                if (name == "Unbound/TestFallbackShadowOnly")
+                {
+                    return JsonSerializer.Serialize(new
+                    {
+                        shader = name,
+                        found = true,
+                        tags = new Dictionary<string, string>(),
+                        dependencies = new Dictionary<string, string>(),
+                        passes = new[]
+                        {
+                            new { name = "ShadowCaster", tags = new Dictionary<string, string> { ["LightMode"] = "ShadowCaster" } },
+                        },
+                    });
+                }
+                return basePassCall(name);
+            };
             GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
             GraphicsSettings.useScriptableRenderPipelineBatching = true;
 
             var cam = MakeCamera();
-            var mesh = MakeQuadMesh("FallbackMpbQuad");
-            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+            var forwardShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
                 "Shader \"Unbound/TestFallbackQueue\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
-            var fallbackOnlyMat = Track(new Material(shader) { name = "FallbackOnlyMat", renderQueue = 3000 });
-            // Use a MaterialPropertyBlock with a non-batched custom property / or MeshRenderer with
-            // SpriteMaskInteraction or ParticleSystemRenderer so it routes through the fallback slot path.
+            var shadowOnlyShader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestFallbackShadowOnly\" { SubShader { Pass { Tags { \"LightMode\"=\"ShadowCaster\" } } } }"));
+            var fallbackOnlyMat = Track(new Material(forwardShader) { name = "FallbackOnlyMat", renderQueue = 3000 });
             var psGo = Track(new GameObject("FallbackParticles"));
             psGo.transform.position = Vector3.zero;
             var ps = psGo.AddComponent<ParticleSystem>();
@@ -1630,10 +1648,11 @@ namespace UnityEngine.Tests
             fallbackOnlyMat.renderQueue = 2000;
             Assert.Equal(1, DrawOpaquePass());
 
-            // 3) Toggling shader pass disabled -> enabled MUST invalidate DrawSlotSkip cleanly.
-            fallbackOnlyMat.SetShaderPassEnabled("UniversalForward", false);
+            // 3) Switching shader to a pass-less shader genuinely caches DrawSlotSkip (hasPass=false),
+            //    and switching back to forwardShader MUST invalidate DrawSlotSkip cleanly.
+            fallbackOnlyMat.shader = shadowOnlyShader;
             Assert.Equal(0, DrawOpaquePass());
-            fallbackOnlyMat.SetShaderPassEnabled("UniversalForward", true);
+            fallbackOnlyMat.shader = forwardShader;
             Assert.Equal(1, DrawOpaquePass());
 
             // 4) int.MaxValue renderQueue must not overflow fbMaxEnc = fbMaxQ + 1.
@@ -1641,18 +1660,26 @@ namespace UnityEngine.Tests
             Assert.Equal(0, DrawOpaquePass());
 
             // 5) Assigning trailMaterial and enabling ParticleSystem.trails.enabled on a system
-            //    whose main material has no matching pass (cached as DrawSlotSkip) MUST invalidate
-            //    the cached DrawTable slot so the ribbon trail draw is emitted.
+            //    cached as DrawSlotSkip (shadowOnlyShader, hasPass=false) MUST invalidate the slot
+            //    via Dirty() so the ribbon trail draw is emitted.
             fallbackOnlyMat.renderQueue = 2000;
-            fallbackOnlyMat.SetShaderPassEnabled("UniversalForward", false);
+            fallbackOnlyMat.shader = shadowOnlyShader;
             Assert.Equal(0, DrawOpaquePass());
-            var trailMat = Track(new Material(shader) { name = "FallbackTrailMat", renderQueue = 2000 });
+            var trailMat = Track(new Material(forwardShader) { name = "FallbackTrailMat", renderQueue = 2000 });
             psr.trailMaterial = trailMat;
             var trails = ps.trails;
             trails.enabled = true;
             trails.mode = ParticleSystemTrailMode.Ribbon;
             ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 5f, startSize = 1f }, 1);
             ps.Emit(new ParticleSystem.EmitParams { position = Vector3.right, startLifetime = 5f, startSize = 1f }, 1);
+            Assert.Equal(1, DrawOpaquePass());
+
+            // 6) Destroying a ParticleSystemRenderer's sharedMaterial MUST invalidate the cached
+            //    DrawTable slot and substitute Material.Error (opaque queue 2000) instead of DrawSlotSkip.
+            trails.enabled = false;
+            psr.trailMaterial = null;
+            Assert.Equal(0, DrawOpaquePass());
+            Object.DestroyImmediate(fallbackOnlyMat);
             Assert.Equal(1, DrawOpaquePass());
         }
 
