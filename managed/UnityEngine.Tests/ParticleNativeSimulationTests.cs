@@ -1458,5 +1458,169 @@ namespace UnityEngine.Tests
                 }
             }
         }
+
+        [Fact]
+        public void NativeMatchesManagedForWorld3DCollisionAcrossSpacesAndQualities()
+        {
+            Assert.True(ParticleNative.HasNative);
+
+            (ParticleSystem.Particle[] main, ParticleSystem.Particle[] sub) Run(
+                bool forceManaged,
+                ParticleSystemSimulationSpace space,
+                ParticleSystemCollisionQuality quality,
+                bool randomBounce)
+            {
+                var objects = new System.Collections.Generic.List<GameObject>();
+                try
+                {
+                    ParticleNative.ForceManagedFallback = forceManaged;
+
+                    var floorGo = new GameObject("WorldCollideFloor");
+                    objects.Add(floorGo);
+                    floorGo.transform.position = new Vector3(0f, -0.5f, 0f);
+                    var box = floorGo.AddComponent<BoxCollider>();
+                    box.size = new Vector3(40f, 1f, 40f);
+
+                    var childGo = new GameObject("WorldCollideSub");
+                    objects.Add(childGo);
+                    var subPs = childGo.AddComponent<ParticleSystem>();
+                    subPs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    subPs.useAutoRandomSeed = false;
+                    subPs.randomSeed = 7777u;
+                    var subMain = subPs.main;
+                    subMain.simulationSpace = ParticleSystemSimulationSpace.World;
+                    subMain.startLifetime = 1.5f;
+                    subMain.startSpeed = 1.0f;
+                    subMain.maxParticles = 256;
+                    var subEm = subPs.emission;
+                    subEm.enabled = true;
+                    subEm.rateOverTime = 0f;
+                    subEm.SetBursts(new[] { new ParticleSystem.Burst(0f, 1) });
+
+                    var go = new GameObject("WorldCollideParent");
+                    objects.Add(go);
+                    go.transform.position = new Vector3(0.5f, 1.8f, -0.5f);
+                    go.transform.rotation = Quaternion.Euler(0f, 20f, 0f);
+                    childGo.transform.SetParent(go.transform, false);
+                    var ps = go.AddComponent<ParticleSystem>();
+                    ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    ps.useAutoRandomSeed = false;
+                    ps.randomSeed = 5151u;
+                    var main = ps.main;
+                    main.duration = 5f;
+                    main.simulationSpace = space;
+                    main.startLifetime = 2.0f;
+                    main.startSpeed = 3.5f;
+                    main.startSize = 0.3f;
+                    main.gravityModifier = 1.0f;
+                    main.maxParticles = 128;
+
+                    var sol = ps.sizeOverLifetime;
+                    sol.enabled = true;
+                    sol.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 0.9f), new Keyframe(1f, 1.3f)));
+
+                    var col = ps.collision;
+                    col.enabled = true;
+                    col.type = ParticleSystemCollisionType.World;
+                    col.mode = ParticleSystemCollisionMode.Collision3D;
+                    col.quality = quality;
+                    col.bounce = randomBounce ? new ParticleSystem.MinMaxCurve(0.4f, 0.8f) : new ParticleSystem.MinMaxCurve(0.6f);
+                    col.dampen = 0.1f;
+                    col.lifetimeLoss = 0.2f;
+                    col.radiusScale = 1.0f;
+                    col.minKillSpeed = 1.0f;
+                    col.maxKillSpeed = 25f;
+
+                    var subs = ps.subEmitters;
+                    subs.enabled = true;
+                    subs.AddSubEmitter(subPs, ParticleSystemSubEmitterType.Collision, ParticleSystemSubEmitterProperties.InheritLifetime);
+
+                    if (!forceManaged)
+                    {
+                        Assert.True(ps.CanStepParticlesNative(), "World 3D collision must be eligible for native kinematic pre-step");
+                        col.mode = ParticleSystemCollisionMode.Collision2D;
+                        Assert.False(ps.CanStepParticlesNative(), "World 2D collision control must remain on managed path");
+                        col.mode = ParticleSystemCollisionMode.Collision3D;
+                    }
+
+                    var em = ps.emission;
+                    em.enabled = false;
+
+                    for (int i = 0; i < 24; i++)
+                    {
+                        var ep = new ParticleSystem.EmitParams
+                        {
+                            position = new Vector3((i % 4) * 0.25f, 0.5f + (i / 4) * 0.15f, 0f),
+                            velocity = new Vector3(0.4f, -(1.5f + (i % 5) * 0.7f), 0.1f),
+                            startSize = 0.25f + (i % 3) * 0.08f,
+                            startLifetime = 2.0f,
+                            startColor = Color.white,
+                        };
+                        ps.Emit(ep, 1);
+                    }
+
+                    if (quality == ParticleSystemCollisionQuality.Medium)
+                    {
+                        ps.Play();
+                        float prevDt = Time.s_DeltaTime;
+                        int prevFrame = Time.s_FrameCount;
+                        try
+                        {
+                            for (int step = 0; step < 10; step++)
+                            {
+                                Time.s_DeltaTime = 0.05f;
+                                Time.s_FrameCount++;
+                                ParticleSystemManager.UpdateAll();
+                                ParticleSystemManager.EndUpdateAll();
+                            }
+                        }
+                        finally
+                        {
+                            Time.s_DeltaTime = prevDt;
+                            Time.s_FrameCount = prevFrame;
+                        }
+                    }
+                    else
+                    {
+                        for (int step = 0; step < 10; step++)
+                            ps.Simulate(0.05f, withChildren: true, restart: false);
+                    }
+
+                    var mainOut = new ParticleSystem.Particle[ps.particleCount];
+                    ps.GetParticles(mainOut);
+                    var subOut = new ParticleSystem.Particle[subPs.particleCount];
+                    subPs.GetParticles(subOut);
+                    return (mainOut, subOut);
+                }
+                finally
+                {
+                    ParticleNative.ForceManagedFallback = false;
+                    foreach (var go in objects)
+                        if (go != null) Object.DestroyImmediate(go);
+                }
+            }
+
+            foreach (var (space, quality, randomBounce) in new[]
+            {
+                (ParticleSystemSimulationSpace.World, ParticleSystemCollisionQuality.High, false),
+                (ParticleSystemSimulationSpace.Local, ParticleSystemCollisionQuality.High, true),
+                (ParticleSystemSimulationSpace.World, ParticleSystemCollisionQuality.Medium, false),
+            })
+            {
+                var managed = Run(forceManaged: true, space, quality, randomBounce);
+                var native = Run(forceManaged: false, space, quality, randomBounce);
+
+                Assert.Equal(managed.main.Length, native.main.Length);
+                Assert.True(managed.sub.Length > 0, $"Expected World-3D collision sub-emitter spawns ({space}, {quality})");
+                Assert.Equal(managed.sub.Length, native.sub.Length);
+                for (int i = 0; i < managed.main.Length; i++)
+                {
+                    AssertVec3Near(managed.main[i].position, native.main[i].position, 1e-4f, $"{space}/{quality} main[{i}].pos");
+                    AssertVec3Near(managed.main[i].velocity, native.main[i].velocity, 1e-4f, $"{space}/{quality} main[{i}].vel");
+                    Assert.True(Mathf.Abs(managed.main[i].remainingLifetime - native.main[i].remainingLifetime) < 1e-4f,
+                        $"{space}/{quality} main[{i}].life mismatch");
+                }
+            }
+        }
     }
 }

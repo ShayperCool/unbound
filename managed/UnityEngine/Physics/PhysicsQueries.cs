@@ -82,12 +82,17 @@ namespace Unbound.Runtime
         internal readonly struct Target : IDisposable
         {
             readonly W.Space m_Previous;
+            readonly bool m_Active;
             internal Target(W.Space space)
             {
                 m_Previous = s_Target;
+                m_Active = true;
                 s_Target = space;
             }
-            public void Dispose() => s_Target = m_Previous;
+            public void Dispose()
+            {
+                if (m_Active) s_Target = m_Previous;
+            }
         }
 
         /// <summary>Queries in the scope search this physics scene (null: the default one).</summary>
@@ -97,6 +102,8 @@ namespace Unbound.Runtime
         static uint ReadyWorld()
         {
             var space = s_Target ?? W.DefaultSpace;
+            if (s_PreparedSingleSpace != null && ReferenceEquals(space, s_PreparedSingleSpace))
+                return s_PreparedSingleWorld;
             if (s_PreparedWorlds != null) return s_PreparedWorlds.TryGetValue(space, out uint prepared) ? prepared : 0;
             // Objects that just changed scene join their physics scene before it is searched.
             W.SceneMembershipChanged();
@@ -105,6 +112,38 @@ namespace Unbound.Runtime
         }
 
         [ThreadStatic] static Dictionary<W.Space, uint> s_PreparedWorlds;
+        [ThreadStatic] static W.Space s_PreparedSingleSpace;
+        [ThreadStatic] static uint s_PreparedSingleWorld;
+
+        internal readonly struct PreparedSingleScope : IDisposable
+        {
+            readonly W.Space m_PreviousSpace;
+            readonly uint m_PreviousWorld;
+            readonly bool m_Active;
+            internal PreparedSingleScope(W.Space space)
+            {
+                m_PreviousSpace = s_PreparedSingleSpace;
+                m_PreviousWorld = s_PreparedSingleWorld;
+                m_Active = true;
+                var target = space ?? W.DefaultSpace;
+                if (s_PreparedSingleSpace != null && ReferenceEquals(target, s_PreparedSingleSpace))
+                    return;
+                W.SceneMembershipChanged();
+                W.PrepareQuery(target);
+                s_PreparedSingleSpace = target;
+                s_PreparedSingleWorld = target.Colliders.Count == 0 ? 0 : target.World;
+            }
+            public void Dispose()
+            {
+                if (!m_Active) return;
+                s_PreparedSingleSpace = m_PreviousSpace;
+                s_PreparedSingleWorld = m_PreviousWorld;
+            }
+        }
+
+        /// <summary>Zero-allocation prepared scope for one physics scene across a tight batch of
+        /// queries (e.g. a particle system's World-3D collision pass).</summary>
+        internal static PreparedSingleScope PreparedSingle(W.Space space) => new PreparedSingleScope(space);
 
         internal readonly struct PreparedScope : IDisposable
         {
@@ -223,11 +262,40 @@ namespace Unbound.Runtime
         /// (Kinematic too) are passed (Unity 6000.0.71f1, tests/projects/particlerender
         /// collide/rules/3d/*); of equally close hits the first the query reports wins.</summary>
         internal static bool ParticleSweep(Vector3 origin, float radius, Vector3 direction, float maxDistance, int layerMask, bool bodies,
-            out float distance, out Vector3 normal, out Collider collider)
+            out float distance, out Vector3 normal, out Collider collider, bool directionNormalized = false)
         {
-            int count = ReadCast(false, B3.Proxy.Sphere, origin, origin, Quaternion.identity, radius, direction, maxDistance, layerMask,
-                QueryTriggerInteraction.Ignore, bodies, false, InitialDepth);
+            int count;
             float length = Length(maxDistance);
+            if (directionNormalized && maxDistance > 0f)
+            {
+                EnsureScratch(64);
+                uint world = ReadyWorld();
+                if (world == 0 || layerMask == 0)
+                {
+                    distance = 0f;
+                    normal = default;
+                    collider = null;
+                    return false;
+                }
+                var translation = direction * length;
+                int flags = CastFlags(QueryTriggerInteraction.Ignore) | InitialDepth;
+                float clampedRadius = Mathf.Max(0f, radius);
+                ulong mask = Mask(layerMask);
+                int closestFlag = bodies ? 1 : 0;
+                while (true)
+                {
+                    int capacity = s_Hits.Length;
+                    fixed (B3.Hit* hits = s_Hits)
+                        count = B3.ua3_shapecast(world, (int)B3.Proxy.Sphere, origin, origin, Quaternion.identity, clampedRadius, translation, mask, flags, closestFlag, hits, capacity);
+                    if (count <= capacity) break;
+                    Array.Resize(ref s_Hits, count);
+                }
+            }
+            else
+            {
+                count = ReadCast(false, B3.Proxy.Sphere, origin, origin, Quaternion.identity, radius, direction, maxDistance, layerMask,
+                    QueryTriggerInteraction.Ignore, bodies, false, InitialDepth);
+            }
             int best = -1;
             collider = null;
             for (int i = 0; i < count; i++)

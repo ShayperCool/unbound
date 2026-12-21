@@ -2054,48 +2054,64 @@ namespace UnityEngine
                 if (anyDead) RemoveDeadSlots(0, deathSubs ? DeadSlotRemoval.DeathWithSubEmitters : DeadSlotRemoval.Death);
                 return;
             }
-            BeginRayPass(0, count);
-            for (int i = 0; i < count; i++)
+            bool prepareWorld3D = m_Collision.enabled
+                && m_Collision.type == ParticleSystemCollisionType.World
+                && m_Collision.mode == ParticleSystemCollisionMode.Collision3D;
+            bool prevPrepared = m_CollisionWorldPrepared;
+            var worldSpace = prepareWorld3D ? PhysicsWorld.SpaceOf(m_GameObject) : null;
+            using var preparedScope = prepareWorld3D ? PhysicsQueries.PreparedSingle(worldSpace) : default;
+            using var targetScope = prepareWorld3D ? PhysicsQueries.In(worldSpace) : default;
+            if (prepareWorld3D) m_CollisionWorldPrepared = true;
+            try
             {
-                BeginModuleSample(i, m_Particles[i].m_RandomSeed);
-                if (m_Particles[i].IsTrailCarrier)
+                BeginRayPass(0, count);
+                for (int i = 0; i < count; i++)
                 {
-                    // It stays at rest until its trail is spent, then leaves with this step's dead.
-                    if (CarriedTrailSpent(m_Particles[i].m_TrailId)) { marks[i] = SlotMark.Dead; anyDead = true; }
-                    continue;
+                    BeginModuleSample(i, m_Particles[i].m_RandomSeed);
+                    if (m_Particles[i].IsTrailCarrier)
+                    {
+                        // It stays at rest until its trail is spent, then leaves with this step's dead.
+                        if (CarriedTrailSpent(m_Particles[i].m_TrailId)) { marks[i] = SlotMark.Dead; anyDead = true; }
+                        continue;
+                    }
+                    // A particle a trigger killed in the previous update dies now, without ageing again,
+                    // like one whose life ran out exactly at the end of that update.
+                    bool killed = (m_Particles[i].m_Flags & Particle.FlagKilled) != 0;
+                    float ageBefore = 0f;
+                    if (deathSubs)
+                    {
+                        // Integrate's first action; its lifetime curves use the age before the step.
+                        if (!killed && (m_Particles[i].m_Flags & Particle.FlagAgeInitialized) == 0) m_Particles[i].InitializeAge();
+                        ageBefore = m_Particles[i].Age01;
+                    }
+                    bool agedOut = false;
+                    m_IntegrateSlot = m_RingSlot = i;
+                    if (!killed && Integrate(ref m_Particles[i], dt, ref m_Context, true, out agedOut)) continue;
+                    marks[i] = SlotMark.Dead;
+                    anyDead = true;
+                    if (deathSubs)
+                    {
+                        // Its Death sub-emitters fire where the whole step's movement takes it, not where
+                        // its life ran out (6000.0.71f1 trigger lifetime natural/trigger_death_child and
+                        // broad sub_emitters_child: .46 at 2/s with .013 s left of a .025 s step emits at
+                        // .51; killed at .51, it emits at .56 in the next step; the broad parent dying in
+                        // the first of two steps emits at 1.05). Only the event's position moves: the
+                        // particle itself, its trail and what children inherit from it stay as they were.
+                        // The movement uses this slot's module samples, so it is taken now.
+                        var end = m_Particles[i];
+                        if (killed || agedOut) Move(ref end, dt, ref m_Context, ageBefore, out _);
+                        m_SlotPoints[i] = end.m_Position;
+                    }
                 }
-                // A particle a trigger killed in the previous update dies now, without ageing again,
-                // like one whose life ran out exactly at the end of that update.
-                bool killed = (m_Particles[i].m_Flags & Particle.FlagKilled) != 0;
-                float ageBefore = 0f;
-                if (deathSubs)
-                {
-                    // Integrate's first action; its lifetime curves use the age before the step.
-                    if (!killed && (m_Particles[i].m_Flags & Particle.FlagAgeInitialized) == 0) m_Particles[i].InitializeAge();
-                    ageBefore = m_Particles[i].Age01;
-                }
-                bool agedOut = false;
-                m_IntegrateSlot = m_RingSlot = i;
-                if (!killed && Integrate(ref m_Particles[i], dt, ref m_Context, true, out agedOut)) continue;
-                marks[i] = SlotMark.Dead;
-                anyDead = true;
-                if (deathSubs)
-                {
-                    // Its Death sub-emitters fire where the whole step's movement takes it, not where
-                    // its life ran out (6000.0.71f1 trigger lifetime natural/trigger_death_child and
-                    // broad sub_emitters_child: .46 at 2/s with .013 s left of a .025 s step emits at
-                    // .51; killed at .51, it emits at .56 in the next step; the broad parent dying in
-                    // the first of two steps emits at 1.05). Only the event's position moves: the
-                    // particle itself, its trail and what children inherit from it stay as they were.
-                    // The movement uses this slot's module samples, so it is taken now.
-                    var end = m_Particles[i];
-                    if (killed || agedOut) Move(ref end, dt, ref m_Context, ageBefore, out _);
-                    m_SlotPoints[i] = end.m_Position;
-                }
+                // The step's collision pass answers its hits once all particles moved.
+                m_IntegrateSlot = m_RingSlot = -1;
+                FlushCollisions(m_Context);
             }
-            // The step's collision pass answers its hits once all particles moved.
-            m_IntegrateSlot = m_RingSlot = -1;
-            FlushCollisions(m_Context);
+            finally
+            {
+                m_CollisionWorldPrepared = prevPrepared;
+                m_IntegrateSlot = m_RingSlot = -1;
+            }
             // Death sub-emitters fire while the dead leave; a cycle back to this system can
             // append particles, which RemoveDeadSlots treats as alive.
             if (anyDead) RemoveDeadSlots(0, deathSubs ? DeadSlotRemoval.DeathWithSubEmitters : DeadSlotRemoval.Death);

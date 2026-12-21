@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Version of [`ParticleApi`]; both Rust and managed sides verify this before installing.
-pub const PARTICLE_API_VERSION: u32 = 4;
+pub const PARTICLE_API_VERSION: u32 = 5;
 
 // Particle flag bits (mirrored in `managed/UnityEngine/Particles/ParticleTypes.cs`).
 pub const FLAG_FLIP_ROTATION: u32 = 2;
@@ -28,8 +28,9 @@ pub const STEP_RESULT_ANY_DEAD: u32 = 1 << 0;
 pub const STEP_RESULT_ANY_TRAIL_CARRIER: u32 = 1 << 1;
 pub const STEP_RESULT_ANY_COLLISION_HIT: u32 = 1 << 2;
 
-// Plane collision flags (`NativeStepConfig.collision_flags`).
+// Collision flags (`NativeStepConfig.collision_flags`).
 pub const COLLISION_FLAG_SUB_EMITTERS: u32 = 1 << 0;
+pub const COLLISION_FLAG_WORLD_OUT: u32 = 1 << 1;
 pub const MAX_COLLISION_PLANES: usize = 8;
 
 const MIN_COLLISION_STEP: f32 = 1e-6_f32;
@@ -334,6 +335,18 @@ pub struct NativeStepConfig {
     pub collision_planes: [[f32; 4]; MAX_COLLISION_PLANES],
 }
 
+/// Per-particle post-kinematic collision inputs emitted by native stepping when World-3D
+/// collisions run on the main thread after parallel integration.
+/// Mirrored in `managed/UnityEngine/Particles/ParticleNative.cs`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NativeWorldCollisionStep {
+    pub velocity: [f32; 3],
+    pub speed_modifier: f32,
+    pub event_size: [f32; 3],
+    pub active: u32,
+}
+
 /// Descriptor for one particle system step inside a cross-system parallel simulation batch.
 /// Mirrored in `managed/UnityEngine/Particles/ParticleNative.cs`.
 #[repr(C)]
@@ -344,6 +357,7 @@ pub struct NativeParticleStepBatchJob {
     pub slot_points: *mut [f32; 3],
     pub force_random: *mut UnityRng,
     pub pre_step_ages: *mut f32,
+    pub world_collide_out: *mut NativeWorldCollisionStep,
     pub count: u32,
     pub cfg_index: u32,
 }
@@ -472,6 +486,7 @@ pub struct ParticleApi {
         slot_marks: *mut u8,
         slot_points: *mut [f32; 3],
         pre_step_ages: *mut f32,
+        world_collide_out: *mut NativeWorldCollisionStep,
     ) -> u32,
     pub mesh_api: extern "C" fn() -> *const ParticleMeshApi,
     pub step_particles_batch: extern "C" fn(request: *const NativeParticleStepBatchRequest) -> u32,
@@ -1872,6 +1887,7 @@ fn step_chunk(
     marks: &mut [u8],
     mut slot_points: Option<&mut [[f32; 3]]>,
     mut pre_step_ages: Option<&mut [f32]>,
+    mut world_collide_out: Option<&mut [NativeWorldCollisionStep]>,
     force_samples: Option<&[[f32; 3]]>,
     mut inline_force_rng: Option<&mut [UnityRng; 4]>,
     cfg: &NativeStepConfig,
@@ -1885,6 +1901,9 @@ fn step_chunk(
     let has_rot = (flags & (CFG_ROTATION_ENABLED | CFG_ROTATION_BY_SPEED_ENABLED)) != 0;
     let dt = cfg.dt;
     let has_plane_collision = cfg.collision_plane_count > 0 && dt >= MIN_COLLISION_STEP;
+    let has_world_collide_out =
+        (cfg.collision_flags & COLLISION_FLAG_WORLD_OUT) != 0 && world_collide_out.is_some();
+    let need_event_size = has_plane_collision || has_world_collide_out;
     let has_collision_subs = (cfg.collision_flags & COLLISION_FLAG_SUB_EMITTERS) != 0;
     let limit_keep = if (flags & CFG_LIMIT_VELOCITY_ENABLED) != 0 {
         let dampen = clamp01(cfg.limit_dampen);
@@ -1911,6 +1930,9 @@ fn step_chunk(
                     inline_samples[l] = rng[l].next_vector();
                 }
             }
+        }
+        if let Some(ref mut wc) = world_collide_out {
+            wc[local_i].active = 0;
         }
         if (p.flags & FLAG_ORPHAN_TRAIL) != 0 {
             result_bits |= STEP_RESULT_ANY_TRAIL_CARRIER;
@@ -1969,7 +1991,7 @@ fn step_chunk(
             0.0_f32
         };
         // Collisions see the size a particle had where its previous step ended.
-        let event_size = if has_plane_collision {
+        let event_size = if need_event_size {
             current_size_3d(p, cfg, curves, keys)
         } else {
             [0.0; 3]
@@ -2046,6 +2068,19 @@ fn step_chunk(
         p.rotation[0] += p.angular_velocity[0] * dt;
         p.rotation[1] += p.angular_velocity[1] * dt;
         p.rotation[2] += p.angular_velocity[2] * dt;
+
+        if has_world_collide_out && let Some(ref mut wc) = world_collide_out {
+            wc[local_i] = NativeWorldCollisionStep {
+                velocity: [
+                    moving[0] * speed_mod,
+                    moving[1] * speed_mod,
+                    moving[2] * speed_mod,
+                ],
+                speed_modifier: speed_mod,
+                event_size,
+                active: 1,
+            };
+        }
 
         if has_plane_collision {
             let radius = event_size[0].max(event_size[1].max(event_size[2]))
@@ -2179,6 +2214,7 @@ pub fn step_particles_slice(
     marks: &mut [u8],
     slot_points: Option<&mut [[f32; 3]]>,
     pre_step_ages: Option<&mut [f32]>,
+    world_collide_out: Option<&mut [NativeWorldCollisionStep]>,
     allow_parallel: bool,
 ) -> u32 {
     let count = particles.len();
@@ -2211,6 +2247,7 @@ pub fn step_particles_slice(
             marks,
             slot_points,
             pre_step_ages,
+            world_collide_out,
             None,
             inline_rng,
             cfg,
@@ -2250,6 +2287,7 @@ pub fn step_particles_slice(
     let m_ptr = MutPtr(marks.as_mut_ptr());
     let pt_ptr = slot_points.map(|pts| MutPtr(pts.as_mut_ptr()));
     let age_ptr = pre_step_ages.map(|ages| MutPtr(ages.as_mut_ptr()));
+    let wc_ptr = world_collide_out.map(|wc| MutPtr(wc.as_mut_ptr()));
 
     unbound_jobs::parallel_for(num_chunks, |chunk_idx| {
         let start = chunk_idx * chunk_size;
@@ -2261,12 +2299,15 @@ pub fn step_particles_slice(
             pt_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
         let age_chunk =
             age_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
+        let wc_chunk =
+            wc_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
         let bits = step_chunk(
             start,
             p_chunk,
             m_chunk,
             pt_chunk,
             age_chunk,
+            wc_chunk,
             force_samples_ref,
             None,
             cfg,
@@ -2371,6 +2412,11 @@ pub unsafe fn step_particles_batch_parallel(req: &NativeParticleStepBatchRequest
         } else {
             Some(unsafe { &mut *(job.force_random as *mut [UnityRng; 4]) })
         };
+        let wc_opt = if job.world_collide_out.is_null() {
+            None
+        } else {
+            Some(unsafe { std::slice::from_raw_parts_mut(job.world_collide_out, n) })
+        };
         let res = step_particles_slice(
             p_slice,
             cfg,
@@ -2380,6 +2426,7 @@ pub unsafe fn step_particles_batch_parallel(req: &NativeParticleStepBatchRequest
             marks_slice,
             points_opt,
             ages_opt,
+            wc_opt,
             allow_inner_parallel,
         );
         unsafe {
@@ -2483,6 +2530,7 @@ extern "C" fn ffi_step_particles(
     slot_marks: *mut u8,
     slot_points: *mut [f32; 3],
     pre_step_ages: *mut f32,
+    world_collide_out: *mut NativeWorldCollisionStep,
 ) -> u32 {
     if count == 0
         || particles.is_null()
@@ -2514,6 +2562,11 @@ extern "C" fn ffi_step_particles(
         } else {
             Some(std::slice::from_raw_parts_mut(pre_step_ages, n))
         };
+        let wc_opt = if world_collide_out.is_null() {
+            None
+        } else {
+            Some(std::slice::from_raw_parts_mut(world_collide_out, n))
+        };
         let force_rng_opt = if force_random.is_null() {
             None
         } else {
@@ -2528,6 +2581,7 @@ extern "C" fn ffi_step_particles(
             marks_slice,
             points_opt,
             ages_opt,
+            wc_opt,
             true,
         )
     }
@@ -3449,6 +3503,7 @@ mod tests {
             &mut marks_s,
             Some(&mut pts_s),
             None,
+            None,
             false,
         );
         let res_p = step_particles_slice(
@@ -3459,6 +3514,7 @@ mod tests {
             Some(&mut frng_p),
             &mut marks_p,
             Some(&mut pts_p),
+            None,
             None,
             true,
         );
@@ -3509,7 +3565,8 @@ mod tests {
 
     #[test]
     fn step_particles_batch_parallel_matches_single_system_and_save_pre_step() {
-        assert_eq!(size_of::<NativeParticleStepBatchJob>(), 48);
+        assert_eq!(size_of::<NativeParticleStepBatchJob>(), 56);
+        assert_eq!(size_of::<NativeWorldCollisionStep>(), 32);
 
         let sys_count = 6usize;
         let per_sys = 64usize;
@@ -3627,6 +3684,7 @@ mod tests {
                 &mut seq_marks[s],
                 Some(&mut seq_pts[s]),
                 ages_opt,
+                None,
                 false,
             );
         }
@@ -3644,6 +3702,7 @@ mod tests {
                 } else {
                     std::ptr::null_mut()
                 },
+                world_collide_out: std::ptr::null_mut(),
                 count: per_sys as u32,
                 cfg_index: s as u32,
             });
@@ -3866,6 +3925,7 @@ mod tests {
             &mut marks,
             None,
             None,
+            None,
             false,
         );
         assert_ne!(res & STEP_RESULT_ANY_COLLISION_HIT, 0);
@@ -3908,11 +3968,81 @@ mod tests {
             &mut marks_no_sub,
             None,
             None,
+            None,
             false,
         );
         assert_eq!(res_no_sub & STEP_RESULT_ANY_COLLISION_HIT, 0);
         assert_ne!(p2_no_sub[0].flags & FLAG_KILLED, 0);
         assert_eq!(p2_no_sub[0].lifetime, 0.0);
         assert_eq!(marks_no_sub[0], SLOT_MARK_SKIP_BIRTH);
+    }
+
+    #[test]
+    fn world_collision_out_records_kinematics_and_skips_inactive_slots() {
+        let mut curves = vec![NativeCurve::default(); CURVE_SLOTS_PER_SYSTEM];
+        curves[CURVE_VEL_SPEED_MOD].scalar = 2.0;
+        let mut p_alive = NativeParticle::default();
+        p_alive.position = [1.0, 2.0, 3.0];
+        p_alive.velocity = [0.5, -1.0, 0.25];
+        p_alive.start_size = [0.6, 0.4, 0.2];
+        p_alive.start_lifetime = 2.0;
+        p_alive.lifetime = 1.5;
+        p_alive.age_percent = 25.0;
+        p_alive.inv_start_lifetime = 0.5;
+        p_alive.flags = FLAG_AGE_INITIALIZED;
+
+        let mut p_dying = p_alive;
+        p_dying.lifetime = 0.01;
+        p_dying.age_percent = 99.5;
+
+        let mut p_orphan = p_alive;
+        p_orphan.flags |= FLAG_ORPHAN_TRAIL;
+
+        let mut particles = [p_alive, p_dying, p_orphan];
+        let mut marks = [0u8; 3];
+        let mut pts = [[0.0_f32; 3]; 3];
+        let mut ages = [0.0_f32; 3];
+        let mut wc = [NativeWorldCollisionStep::default(); 3];
+        let cfg = NativeStepConfig {
+            flags: CFG_VELOCITY_ENABLED
+                | CFG_VEL_LIN_VALID
+                | CFG_SAVE_PRE_STEP
+                | CFG_STORAGE_3D_SIZE
+                | CFG_HAS_NON_UNIFORM_SIZES,
+            dt: 0.1,
+            collision_flags: COLLISION_FLAG_WORLD_OUT,
+            world_to_sim: [0.0, 0.0, 0.0, 1.0],
+            emitter_rotation: [0.0, 0.0, 0.0, 1.0],
+            limit_to_module: [0.0, 0.0, 0.0, 1.0],
+            limit_from_module: [0.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        let res = step_particles_slice(
+            &mut particles,
+            &cfg,
+            &curves,
+            &[],
+            None,
+            &mut marks,
+            Some(&mut pts),
+            Some(&mut ages),
+            Some(&mut wc),
+            false,
+        );
+        assert_ne!(res & STEP_RESULT_ANY_DEAD, 0);
+        assert_ne!(res & STEP_RESULT_ANY_TRAIL_CARRIER, 0);
+        assert_eq!(wc[0].active, 1);
+        assert!((wc[0].speed_modifier - 2.0).abs() < 1e-5);
+        assert!((wc[0].velocity[0] - 1.0).abs() < 1e-5);
+        assert!((wc[0].velocity[1] + 2.0).abs() < 1e-5);
+        assert!((wc[0].velocity[2] - 0.5).abs() < 1e-5);
+        assert!((wc[0].event_size[0] - 0.6).abs() < 1e-5);
+        assert!((wc[0].event_size[1] - 0.4).abs() < 1e-5);
+        assert!((wc[0].event_size[2] - 0.2).abs() < 1e-5);
+        assert_eq!(pts[0], [1.0, 2.0, 3.0]);
+        assert!((ages[0] - 0.5).abs() < 1e-5);
+        assert_eq!(wc[1].active, 0);
+        assert_eq!(marks[1], SLOT_MARK_DEAD);
+        assert_eq!(wc[2].active, 0);
     }
 }

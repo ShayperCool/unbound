@@ -88,6 +88,17 @@ namespace Unbound.Runtime
         internal Vector4 CollisionPlane7;
     }
 
+    /// <summary>Per-particle post-kinematic collision inputs mirroring <c>NativeWorldCollisionStep</c>
+    /// in <c>crates/unbound-world/src/particles.rs</c>.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct NativeWorldCollisionStep
+    {
+        internal Vector3 Velocity;
+        internal float SpeedModifier;
+        internal Vector3 EventSize;
+        internal uint Active;
+    }
+
     /// <summary>Per-system simulation batch job mirroring <c>NativeParticleStepBatchJob</c> in
     /// <c>crates/unbound-world/src/particles.rs</c>.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -98,6 +109,7 @@ namespace Unbound.Runtime
         internal Vector3* SlotPoints;
         internal UnityEngine.Random.State* ForceRandom;
         internal float* PreStepAges;
+        internal NativeWorldCollisionStep* WorldCollideOut;
         internal uint Count;
         internal uint CfgIndex;
     }
@@ -174,7 +186,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct ParticleApi
     {
-        internal const uint CurrentVersion = 4;
+        internal const uint CurrentVersion = 5;
 
         internal uint Version;
         internal uint ParticleSize;
@@ -182,7 +194,7 @@ namespace Unbound.Runtime
         internal uint CurveSize;
         internal uint KeyframeSize;
         internal delegate* unmanaged[Cdecl]<float, float, float, float, float, int, int, float, float, float*, void> NoiseField;
-        internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, float*, uint> StepParticles;
+        internal delegate* unmanaged[Cdecl]<ParticleSystem.Particle*, uint, NativeParticleStepConfig*, NativeParticleCurve*, uint, NativeParticleKeyframe*, uint, UnityEngine.Random.State*, byte*, Vector3*, float*, NativeWorldCollisionStep*, uint> StepParticles;
         internal delegate* unmanaged[Cdecl]<void*> MeshApi;
         internal delegate* unmanaged[Cdecl]<NativeParticleStepBatchRequest*, uint> StepParticlesBatch;
         internal delegate* unmanaged[Cdecl]<NativeParticleBoundsBatchRequest*, uint> ComputeBoundsBatch;
@@ -199,6 +211,7 @@ namespace Unbound.Runtime
         internal const uint StepResultAnyCollisionHit = 1u << 2;
 
         internal const uint CollisionFlagSubEmitters = 1u << 0;
+        internal const uint CollisionFlagWorldOut = 1u << 1;
         internal const int MaxCollisionPlanes = 8;
 
         internal const uint CfgHasGravity = 1u << 0;
@@ -454,7 +467,9 @@ namespace Unbound.Runtime
             Vector3[] slotPoints,
             bool passSlotPoints,
             float[] preStepAges,
-            bool passPreStepAges)
+            bool passPreStepAges,
+            NativeWorldCollisionStep[] worldCollideOut,
+            bool passWorldCollideOut)
         {
             NativeParticleStepConfig cfg = config;
             fixed (ParticleSystem.Particle* pPtr = particles)
@@ -463,6 +478,7 @@ namespace Unbound.Runtime
             fixed (UnityEngine.Random.State* fPtr = passForceRandom ? forceRandom : null)
             fixed (Vector3* ptPtr = passSlotPoints ? slotPoints : null)
             fixed (float* agePtr = passPreStepAges ? preStepAges : null)
+            fixed (NativeWorldCollisionStep* wcPtr = passWorldCollideOut ? worldCollideOut : null)
             {
                 return s_Api->StepParticles(
                     pPtr,
@@ -475,7 +491,8 @@ namespace Unbound.Runtime
                     fPtr,
                     slotMarks,
                     ptPtr,
-                    agePtr);
+                    agePtr,
+                    wcPtr);
             }
         }
 
@@ -501,9 +518,14 @@ namespace UnityEngine
 
     public sealed partial class ParticleSystem
     {
+        internal bool HasNativeWorld3DCollision =>
+            m_Collision.enabled
+            && m_Collision.type == ParticleSystemCollisionType.World
+            && m_Collision.mode == ParticleSystemCollisionMode.Collision3D;
+
         /// <summary>Returns whether this system's existing-particle integration is eligible for the
-        /// native Rust kernel (non-plane or messaging/random collisions, triggers, external forces,
-        /// unready noise random, or mismatched velocity curve modes fall back to managed).</summary>
+        /// native Rust kernel (2D World collisions, messaging/random plane collisions, triggers,
+        /// external forces, unready noise random, or mismatched velocity curve modes fall back to managed).</summary>
         internal bool CanStepParticlesNative()
         {
             if (!ParticleNative.Enabled) return false;
@@ -511,11 +533,17 @@ namespace UnityEngine
                 return false;
             if (m_Collision.enabled)
             {
-                if (m_Collision.type != ParticleSystemCollisionType.Planes
-                    || m_Collision.sendCollisionMessages
-                    || CollisionDrawsRandom
-                    || m_Collision.planes.Count > ParticleNative.MaxCollisionPlanes)
+                if (m_Collision.type == ParticleSystemCollisionType.Planes)
+                {
+                    if (m_Collision.sendCollisionMessages
+                        || CollisionDrawsRandom
+                        || m_Collision.planes.Count > ParticleNative.MaxCollisionPlanes)
+                        return false;
+                }
+                else if (m_Collision.mode != ParticleSystemCollisionMode.Collision3D)
+                {
                     return false;
+                }
             }
             // Defer to managed when noise is enabled before playback random is initialized so
             // steps where no particle enters Move() never prematurely call EnsureModuleRandom().
@@ -598,8 +626,10 @@ namespace UnityEngine
             bool hasPlaneCollision = m_Collision.enabled
                 && m_Collision.type == ParticleSystemCollisionType.Planes
                 && m_CollisionPlaneCount > 0;
+            bool hasWorld3DCollision = HasNativeWorld3DCollision;
             bool needParticleSize = (m_LimitVelocity.enabled && m_LimitVelocity.multiplyDragByParticleSize)
-                || hasPlaneCollision;
+                || hasPlaneCollision
+                || hasWorld3DCollision;
 
             Vector3 noiseOffset = default;
             float noiseFrequency = 0.5f;
@@ -756,6 +786,10 @@ namespace UnityEngine
                 SizeBySpeedRange = m_SizeBySpeed.range,
                 RotBySpeedRange = m_RotationBySpeed.range,
             };
+            if (hasWorld3DCollision)
+            {
+                cfg.CollisionFlags |= ParticleNative.CollisionFlagWorldOut;
+            }
             if (hasPlaneCollision)
             {
                 var C = m_Collision;
@@ -781,8 +815,8 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>Finishes managed post-step work (orphan trail carrier expiry and Collision/Birth
-        /// sub-emitter emissions) after native Rust particle integration.</summary>
+        /// <summary>Finishes managed post-step work (orphan trail carrier expiry, World-3D collision
+        /// sweeps, and Collision/Birth sub-emitter emissions) after native Rust particle integration.</summary>
         void FinishNativeStep(float dt, int count, SlotMark[] marks, uint result, out bool anyDead)
         {
             anyDead = (result & ParticleNative.StepResultAnyDead) != 0;
@@ -797,8 +831,51 @@ namespace UnityEngine
                     }
                 }
             }
-            bool anyCollisionHit = (result & ParticleNative.StepResultAnyCollisionHit) != 0;
             bool birthSubs = m_Context.BirthSubs;
+            if (HasNativeWorld3DCollision)
+            {
+                var worldMoves = m_WorldCollideSteps;
+                var preAges = m_PreStepAges;
+                var prePoints = m_SlotPoints;
+                var space = PhysicsWorld.SpaceOf(m_GameObject);
+                bool prevPrepared = m_CollisionWorldPrepared;
+                using (PhysicsQueries.PreparedSingle(space))
+                using (PhysicsQueries.In(space))
+                {
+                    m_CollisionWorldPrepared = true;
+                    try
+                    {
+                        BeginRayPass(0, count);
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (worldMoves[i].Active == 0) continue;
+                            m_IntegrateSlot = m_RingSlot = i;
+                            ref var p = ref m_Particles[i];
+                            if (!Collide(ref p, worldMoves[i].EventSize, worldMoves[i].Velocity, dt, worldMoves[i].SpeedModifier, m_Context, out bool deferred))
+                            {
+                                EndLifeInStep(ref p, existing: true);
+                                continue;
+                            }
+                            if (deferred)
+                            {
+                                CompletePendingCollision(preAges[i], prePoints[i], existing: true, birthSubs, m_Context.BirthsInFinalStep, worldMoves[i].EventSize);
+                                continue;
+                            }
+                            if (birthSubs && (p.m_AgePercent < 100f || m_Context.BirthsInFinalStep))
+                                BirthSubEmitters(ref p, preAges[i], p.m_StartLifetime - p.m_Lifetime, dt, prePoints[i], in m_Context.SimToWorld);
+                        }
+                        m_IntegrateSlot = m_RingSlot = -1;
+                        FlushCollisions(m_Context);
+                    }
+                    finally
+                    {
+                        m_CollisionWorldPrepared = prevPrepared;
+                        m_IntegrateSlot = m_RingSlot = -1;
+                    }
+                }
+                return;
+            }
+            bool anyCollisionHit = (result & ParticleNative.StepResultAnyCollisionHit) != 0;
             if (anyCollisionHit || birthSubs)
             {
                 var preAges = m_PreStepAges;
@@ -822,16 +899,18 @@ namespace UnityEngine
         }
 
         /// <summary>Attempts to run the step's existing-particle integration loop in native Rust.
-        /// Returns false when modules requiring managed scene queries (collisions, triggers,
-        /// external force fields, or invalid mismatched velocity curve modes) are active or
-        /// native support is unavailable.</summary>
+        /// Returns false when modules requiring managed scene queries (2D World collisions, messaging/random
+        /// plane collisions, triggers, external force fields, or invalid mismatched velocity curve modes)
+        /// are active or native support is unavailable.</summary>
         unsafe bool TryStepParticlesNative(float dt, int count, SlotMark[] marks, bool deathSubs, out bool anyDead)
         {
             anyDead = false;
             if (!CanStepParticlesNative()) return false;
 
-            bool savePreStep = m_Context.BirthSubs;
+            bool hasWorld3D = HasNativeWorld3DCollision;
+            bool savePreStep = m_Context.BirthSubs || hasWorld3D;
             var preAges = savePreStep ? EnsurePreStepAges(count) : null;
+            var worldMoves = hasWorld3D ? EnsureWorldCollideSteps(count) : null;
 
             var curves = ParticleNative.EnsureCurves(ParticleNative.CurveSlotsPerSystem);
             var keys = ParticleNative.EnsureKeys(0);
@@ -857,7 +936,9 @@ namespace UnityEngine
                     m_SlotPoints,
                     deathSubs || savePreStep,
                     preAges,
-                    savePreStep);
+                    savePreStep,
+                    worldMoves,
+                    hasWorld3D);
             }
 
             FinishNativeStep(dt, count, marks, result, out anyDead);

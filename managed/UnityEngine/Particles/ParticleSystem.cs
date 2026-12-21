@@ -854,6 +854,10 @@ namespace UnityEngine
         internal Vector3[] m_SlotPoints = Array.Empty<Vector3>();
         /// <summary>Pinned pre-step age in seconds for Birth sub-emitters when integrating in native Rust.</summary>
         internal float[] m_PreStepAges = Array.Empty<float>();
+        /// <summary>Pinned post-kinematic collision inputs for World-3D collision systems stepped in native Rust.</summary>
+        internal NativeWorldCollisionStep[] m_WorldCollideSteps = Array.Empty<NativeWorldCollisionStep>();
+        /// <summary>True while the active World-3D collision pass already entered a prepared physics scope.</summary>
+        internal bool m_CollisionWorldPrepared;
         /// <summary>Per-frame parallel simulation batch handoff flags populated by
         /// <see cref="ParticleSystemManager.PrepareSimBatchNative"/> and consumed in the same frame's
         /// <see cref="CullingFrameUpdate"/> -> <see cref="FrameUpdate"/> -> <see cref="Step"/>.</summary>
@@ -911,6 +915,13 @@ namespace UnityEngine
             if (m_PreStepAges.Length < count)
                 m_PreStepAges = GC.AllocateArray<float>(Math.Max(count, m_PreStepAges.Length * 2), pinned: true);
             return m_PreStepAges;
+        }
+
+        internal NativeWorldCollisionStep[] EnsureWorldCollideSteps(int count)
+        {
+            if (m_WorldCollideSteps.Length < count)
+                m_WorldCollideSteps = GC.AllocateArray<NativeWorldCollisionStep>(Math.Max(count, m_WorldCollideSteps.Length * 2), pinned: true);
+            return m_WorldCollideSteps;
         }
 
         /// <summary>Marks for the slots from <paramref name="from"/> to <paramref name="count"/>
@@ -1977,9 +1988,11 @@ namespace UnityEngine
 
             usedDt = used;
             deathSubs = m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Death);
-            savePreStep = m_Context.BirthSubs;
+            bool hasWorld3D = HasNativeWorld3DCollision;
+            savePreStep = m_Context.BirthSubs || hasWorld3D;
             marks = SlotMarks(m_Count);
             if (savePreStep) EnsurePreStepAges(m_Count);
+            if (hasWorld3D) EnsureWorldCollideSteps(m_Count);
             return true;
         }
 
@@ -2205,6 +2218,7 @@ namespace Unbound.Runtime
                     ps.PackNativeStepConfig(usedDt, deathSubs, savePreStep, s_BatchCurves, curveBase,
                         ref keys, ref keyCount, out s_BatchCfgs[jobCount], out bool passForceRandom);
 
+                    bool hasWorld3D = ps.HasNativeWorld3DCollision;
                     s_BatchSystems[jobCount] = ps;
                     s_BatchJobs[jobCount] = new NativeParticleStepBatchJob
                     {
@@ -2223,6 +2237,10 @@ namespace Unbound.Runtime
                         PreStepAges = savePreStep && ps.m_PreStepAges.Length >= ps.m_Count
                             ? (float*)System.Runtime.CompilerServices.Unsafe.AsPointer(
                                 ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_PreStepAges))
+                            : null,
+                        WorldCollideOut = hasWorld3D && ps.m_WorldCollideSteps.Length >= ps.m_Count
+                            ? (NativeWorldCollisionStep*)System.Runtime.CompilerServices.Unsafe.AsPointer(
+                                ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(ps.m_WorldCollideSteps))
                             : null,
                         Count = (uint)ps.m_Count,
                         CfgIndex = (uint)jobCount,

@@ -607,10 +607,19 @@ namespace UnityEngine
             // The system's own physics scene (collide/rules/3d/local, local_split).
             float distance;
             Vector3 hitNormal;
-            using (PhysicsQueries.In(Unbound.Runtime.PhysicsWorld.SpaceOf(m_GameObject)))
+            if (m_CollisionWorldPrepared)
+            {
                 if (!PhysicsQueries.ParticleSweep(from, sweepRadius, direction, length + shrink, m_Collision.collidesWith, MeetsDynamicColliders,
-                        out distance, out hitNormal, out hit))
+                        out distance, out hitNormal, out hit, directionNormalized: true))
                     return false;
+            }
+            else
+            {
+                using (PhysicsQueries.In(Unbound.Runtime.PhysicsWorld.SpaceOf(m_GameObject)))
+                    if (!PhysicsQueries.ParticleSweep(from, sweepRadius, direction, length + shrink, m_Collision.collidesWith, MeetsDynamicColliders,
+                            out distance, out hitNormal, out hit, directionNormalized: true))
+                        return false;
+            }
             if (distance > 0f)
             {
                 contact = from + direction * (distance - shrink);
