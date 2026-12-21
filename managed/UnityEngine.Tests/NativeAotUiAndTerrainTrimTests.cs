@@ -271,5 +271,39 @@ namespace UnityEngine.Tests
                 dllBytes.AsSpan().IndexOf(markerBytes) >= 0,
                 $"Expected ASCII ABI marker '{NativeAbiMarker.Value}' to be embedded verbatim in {dllPath}");
         }
+
+        [Fact]
+        public void EditorResourceRequestsSerializeWithoutAnonymousTypeReflection()
+        {
+            string pathJson = Unbound.UIElements.UiResources.FormatEditorResourcePathRequest("StyleSheets/Generated/Default.tss.asset");
+            using (var doc = System.Text.Json.JsonDocument.Parse(pathJson))
+                Assert.Equal("StyleSheets/Generated/Default.tss.asset", doc.RootElement.GetProperty("path").GetString());
+
+            string escapedPathJson = Unbound.UIElements.UiResources.FormatEditorResourcePathRequest("Dir\\Sub\"Name\"");
+            using (var doc = System.Text.Json.JsonDocument.Parse(escapedPathJson))
+                Assert.Equal("Dir\\Sub\"Name\"", doc.RootElement.GetProperty("path").GetString());
+
+            string nameJson = Unbound.UIElements.UiResources.FormatEditorResourceNameRequest("Toggle On");
+            using (var doc = System.Text.Json.JsonDocument.Parse(nameJson))
+                Assert.Equal("Toggle On", doc.RootElement.GetProperty("name").GetString());
+
+            string pathIdJson = Unbound.UIElements.UiResources.FormatEditorResourcePathIdRequest(123456789L);
+            using (var doc = System.Text.Json.JsonDocument.Parse(pathIdJson))
+                Assert.Equal(123456789L, doc.RootElement.GetProperty("pathId").GetInt64());
+
+            string guidJson = BuiltinSpriteData.FormatEditorResourceGuidRequest("0000000000000000d000000000000000", 10913L);
+            using (var doc = System.Text.Json.JsonDocument.Parse(guidJson))
+            {
+                Assert.Equal("0000000000000000d000000000000000", doc.RootElement.GetProperty("guid").GetString());
+                Assert.Equal(10913L, doc.RootElement.GetProperty("fileId").GetInt64());
+            }
+
+            string nullGuidJson = BuiltinSpriteData.FormatEditorResourceGuidRequest(null, 42L);
+            using (var doc = System.Text.Json.JsonDocument.Parse(nullGuidJson))
+            {
+                Assert.Equal(System.Text.Json.JsonValueKind.Null, doc.RootElement.GetProperty("guid").ValueKind);
+                Assert.Equal(42L, doc.RootElement.GetProperty("fileId").GetInt64());
+            }
+        }
     }
 }

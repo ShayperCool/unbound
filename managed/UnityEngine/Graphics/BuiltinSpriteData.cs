@@ -144,12 +144,17 @@ namespace Unbound.Runtime
             return (TextureWrapMode)wrap;
         }
 
+        internal static string FormatEditorResourceGuidRequest(string guid, long fileId) =>
+            guid == null
+                ? string.Create(CultureInfo.InvariantCulture, $"{{\"guid\":null,\"fileId\":{fileId}}}")
+                : string.Create(CultureInfo.InvariantCulture, $"{{\"guid\":\"{JsonEncodedText.Encode(guid).Value}\",\"fileId\":{fileId}}}");
+
         /// <summary>The `fields` of the install's object `fileId` as the host's `editor-resource`
         /// call answers it; an error when the host cannot answer or the object is not of class
         /// `classId`.</summary>
         internal static JsonElement RecordFields(string guid, long fileId, int classId, string className)
         {
-            var answer = Native.Call("editor-resource", JsonSerializer.Serialize(new { guid, fileId }));
+            var answer = Native.Call("editor-resource", FormatEditorResourceGuidRequest(guid, fileId));
             using var document = JsonDocument.Parse(answer);
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("classId", out var classElement)
