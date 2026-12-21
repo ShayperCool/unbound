@@ -810,33 +810,47 @@ namespace UnityEditor.Animations
             void RemapState(AnimatorState st)
             {
                 if (st == null || !visited.Add(st)) return;
+                bool changed = false;
                 if (st.Motion != null && map(st.Motion) is Motion mapped && !ReferenceEquals(mapped, st.Motion))
                 {
                     st.Motion = mapped;
-                    st.Edited();
+                    changed = true;
                 }
                 if (st.Motion is BlendTree bt) RemapBlendTree(bt);
                 for (int i = 0; i < st.Behaviours.Count; i++)
                 {
                     if (st.Behaviours[i] != null && map(st.Behaviours[i]) is StateMachineBehaviour mappedSmb && !ReferenceEquals(mappedSmb, st.Behaviours[i]))
+                    {
                         st.Behaviours[i] = mappedSmb;
+                        changed = true;
+                    }
                 }
+                if (changed) st.Edited();
             }
 
             void RemapStateMachine(AnimatorStateMachine sm)
             {
                 if (sm == null || !visited.Add(sm)) return;
+                bool changed = false;
                 for (int i = 0; i < sm.States.Count; i++) RemapState(sm.States[i]);
                 for (int i = 0; i < sm.Machines.Count; i++) RemapStateMachine(sm.Machines[i]);
                 for (int i = 0; i < sm.Behaviours.Count; i++)
                 {
                     if (sm.Behaviours[i] != null && map(sm.Behaviours[i]) is StateMachineBehaviour mappedSmb && !ReferenceEquals(mappedSmb, sm.Behaviours[i]))
+                    {
                         sm.Behaviours[i] = mappedSmb;
+                        changed = true;
+                    }
                 }
+                if (changed) sm.Edited();
                 sm.SyncToData();
             }
 
-            if (obj is RuntimeAnimatorController controller)
+            if (obj is AnimatorOverrideController overrideController)
+            {
+                overrideController.RemapOverrideReferences(map);
+            }
+            else if (obj is RuntimeAnimatorController controller)
             {
                 foreach (var layer in controller.m_Layers)
                 {
@@ -850,7 +864,11 @@ namespace UnityEditor.Animations
                         if (stateData?.Owner is AnimatorState st) RemapState(st);
                         if (motion != null && map(motion) is Motion mapped && !ReferenceEquals(mapped, motion))
                             layer.SyncedMotions[i] = (stateData, mapped);
-                        if (layer.SyncedMotions[i].Motion is BlendTree bt) RemapBlendTree(bt);
+                        if (layer.SyncedMotions[i].Motion is BlendTree bt)
+                        {
+                            RemapBlendTree(bt);
+                            bt.SyncToData();
+                        }
                     }
                     for (int i = 0; i < layer.SyncedBehaviours.Count; i++)
                     {

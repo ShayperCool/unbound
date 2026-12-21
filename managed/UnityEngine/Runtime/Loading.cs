@@ -4471,10 +4471,15 @@ namespace Unbound.Runtime
             loaded.DomainEvictedSubAssets = null;
             ImportedInSession(guid);
             EditorHooks.Current.ForgetAssetPreprocessed(loaded.Path);
+            var sharedTexture = (Texture)ImportedTextureOf(loaded) ?? ImportedLayeredTextureOf(loaded);
+            if (sharedTexture != null) s_ReimportTextureHandles[guid] = sharedTexture.m_NativeHandle;
             InvalidateInfo(guid, loaded.Path);
             UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache: true);
-            var (fresh, registered) = ReadFileAgain(guid);
+            LoadedFile fresh;
+            Dictionary<(string, long), Object> registered;
+            try { (fresh, registered) = ReadFileAgain(guid); }
+            finally { s_ReimportTextureHandles.Remove(guid); }
             if (fresh == null)
             {
                 Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its loaded objects keep their old content: its file no longer imports");
@@ -4552,6 +4557,7 @@ namespace Unbound.Runtime
                 }
 
                 List<Object> adopted = null;
+                List<(long FileId, Object Obj)> adoptedEntries = null;
                 foreach (var pair in fresh.Objects)
                 {
                     var freshObj = pair.Value;
@@ -4562,13 +4568,13 @@ namespace Unbound.Runtime
                         if (fRoot != null && map.TryGetValue(fRoot, out var mappedRoot) && !ReferenceEquals(mappedRoot, fRoot))
                             continue;
                         map[freshObj] = freshObj;
-                        registered[(guid, pair.Key)] = freshObj;
+                        (adoptedEntries ??= new List<(long, Object)>()).Add((pair.Key, freshObj));
                         if (freshObj is Component) (adopted ??= new List<Object>()).Add(freshObj);
                     }
                     else if (!map.ContainsKey(freshObj))
                     {
                         map[freshObj] = freshObj;
-                        registered[(guid, pair.Key)] = freshObj;
+                        (adoptedEntries ??= new List<(long, Object)>()).Add((pair.Key, freshObj));
                         (adopted ??= new List<Object>()).Add(freshObj);
                     }
                 }
@@ -4614,6 +4620,7 @@ namespace Unbound.Runtime
                     else if (oldObj is Material oldMat && freshObj is Material freshMat)
                     {
                         oldMat.RevertTo(freshMat, destroySaved: false);
+                        oldMat.RemapObjectReferences(Kept);
                     }
                     else if (oldObj is Texture2D oldTex && freshObj is Texture2D freshTex)
                     {
@@ -4663,7 +4670,23 @@ namespace Unbound.Runtime
                 loaded.MainObject = fresh.MainObject != null && map.TryGetValue(fresh.MainObject, out var keptMain)
                     ? keptMain
                     : fresh.MainObject;
+                loaded.MainFileId = fresh.MainFileId;
                 loaded.PostprocessAnswer = fresh.PostprocessAnswer;
+                loaded.UnloadedObjects = null;
+                if (fresh.SourceObjects != null)
+                {
+                    var remappedSources = new HashSet<Object>(ReferenceEqualityComparer.Instance);
+                    foreach (var src in fresh.SourceObjects)
+                    {
+                        var target = src != null && map.TryGetValue(src, out var mappedSrc) ? mappedSrc : src;
+                        if (target != null && !target.m_Destroyed) remappedSources.Add(target);
+                    }
+                    loaded.SourceObjects = remappedSources;
+                }
+                else
+                {
+                    loaded.SourceObjects = null;
+                }
 
                 var oldSnapshot = new List<(long Id, Object Obj)>(loaded.Objects.Count);
                 foreach (var pair in loaded.Objects) oldSnapshot.Add((pair.Key, pair.Value));
@@ -4675,6 +4698,8 @@ namespace Unbound.Runtime
                         && target is not null && !target.m_Destroyed)
                     {
                         loaded.Objects[pair.Key] = target;
+                        if (loaded.MainFileId == 0 && ReferenceEquals(target, loaded.MainObject))
+                            loaded.MainFileId = pair.Key;
                     }
                 }
 
@@ -4695,6 +4720,9 @@ namespace Unbound.Runtime
                     }
                 }
                 RefreshObjects(loaded, removedIds);
+                if (adoptedEntries != null)
+                    for (int i = 0; i < adoptedEntries.Count; i++)
+                        registered[(guid, adoptedEntries[i].FileId)] = adoptedEntries[i].Obj;
                 for (int i = 0; i < removedObjects.Count; i++)
                     if (!removedObjects[i].m_Destroyed) Object.DestroyImmediate(removedObjects[i], true);
                 foreach (var o in loaded.Objects.Values)
@@ -4903,15 +4931,68 @@ namespace Unbound.Runtime
         }
 
         /// <summary>The fields below Object of <paramref name="obj"/> (including any
-        /// <see cref="ISharedAssetState"/> container) that hold an object <paramref name="map"/>
-        /// replaces, given its replacement.</summary>
+        /// <see cref="ISharedAssetState"/> container, material bindings, animation curves,
+        /// renderer materials, animator graphs, and serialized script collections) that hold an
+        /// object <paramref name="map"/> replaces, given its replacement.</summary>
         static void RemapReferences(Object obj, Func<Object, Object> map)
         {
             RemapObjectFields(obj, map, typeof(Object));
             if (obj is AnimationClip clip) clip.RemapObjectReferences(map);
             else if (obj is Sprite sprite) sprite.RemapSecondaryTextures(map);
             else if (obj is Renderer renderer) renderer.RemapMaterialReferences(map);
+            else if (obj is Material material) material.RemapObjectReferences(map);
+            else if (obj is Animation anim) anim.RemapClipReferences(map);
+            else if (obj is AnimatorOverrideController aoc) aoc.RemapOverrideReferences(map);
+            else if (obj is MonoBehaviour || obj is ScriptableObject) RemapScriptFields(obj, obj.GetType(), map, 0);
             EditorHooks.Current.RemapEditorObjectReferences(obj, map);
+        }
+
+        static void RemapScriptFields(object target, Type type, Func<Object, Object> map, int depth)
+        {
+            if (target == null || depth > 10) return;
+            foreach (var member in SerializationRules.Members(type))
+            {
+                if (member.Shape == Shape.UnityObject)
+                {
+                    if (member.Field.GetValue(target) is Object val && val != null)
+                    {
+                        var mapped = map(val);
+                        if (!ReferenceEquals(mapped, val)) member.Field.SetValue(target, mapped);
+                    }
+                }
+                else if (member.Shape == Shape.Array || member.Shape == Shape.List)
+                {
+                    if (member.Field.GetValue(target) is not System.Collections.IList list) continue;
+                    if (member.ElementShape == Shape.UnityObject)
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            if (list[i] is Object el && el != null)
+                            {
+                                var mapped = map(el);
+                                if (!ReferenceEquals(mapped, el)) list[i] = mapped;
+                            }
+                        }
+                    }
+                    else if (SerializationRules.IsComposite(member.ElementShape))
+                    {
+                        for (int i = 0; i < list.Count; i++)
+                        {
+                            var item = list[i];
+                            if (item == null) continue;
+                            RemapScriptFields(item, item.GetType(), map, depth + 1);
+                            if (member.ElementType.IsValueType) list[i] = item;
+                        }
+                    }
+                }
+                else if (SerializationRules.IsComposite(member.Shape))
+                {
+                    var child = member.Field.GetValue(target);
+                    if (child == null) continue;
+                    RemapScriptFields(child, child.GetType(), map, depth + 1);
+                    if (member.Field.FieldType.IsValueType) member.Field.SetValue(target, child);
+                }
+            }
         }
 
         static void RemapObjectFields(object target, Func<Object, Object> map, Type stopAt)

@@ -2904,6 +2904,28 @@ namespace UnityEngine
             if (destroySaved) DestroyImmediate(saved, true);
         }
 
+        /// <summary>Remaps shader and bound texture references when an asset is reimported in place
+        /// so materials point at surviving kept objects instead of destroyed temporary copies.</summary>
+        internal void RemapObjectReferences(Func<Object, Object> map)
+        {
+            if (map == null) return;
+            bool changed = false;
+            if (m_Shader != null && map(m_Shader) is Shader mappedShader && !ReferenceEquals(mappedShader, m_Shader))
+            {
+                m_Shader = mappedShader;
+                changed = true;
+            }
+            foreach (var slot in m_Textures.Values)
+            {
+                if (slot != null && slot.Texture != null && map(slot.Texture) is Texture mappedTex && !ReferenceEquals(mappedTex, slot.Texture))
+                {
+                    slot.Texture = mappedTex;
+                    changed = true;
+                }
+            }
+            if (changed) m_State.m_TextureSyncEpoch = -1;
+        }
+
         /// <summary>
         /// Documented (6000.0): copies the property values, keywords, render queue and global
         /// illumination flags of <paramref name="mat"/>; the shader stays. A variant's values are

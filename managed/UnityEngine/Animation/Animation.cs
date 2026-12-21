@@ -28,6 +28,26 @@ namespace UnityEngine
 
         public Animation() { }
 
+        internal void RemapClipReferences(Func<Object, Object> map)
+        {
+            if (map == null) return;
+            bool changed = false;
+            if (m_Animation != null && map(m_Animation) is AnimationClip mappedMain && !ReferenceEquals(mappedMain, m_Animation))
+            {
+                m_Animation = mappedMain;
+                changed = true;
+            }
+            for (int i = 0; i < m_Animations.Count; i++)
+            {
+                if (m_Animations[i] != null && map(m_Animations[i]) is AnimationClip mapped && !ReferenceEquals(mapped, m_Animations[i]))
+                {
+                    m_Animations[i] = mapped;
+                    changed = true;
+                }
+            }
+            if (changed) m_StatesBuilt = false;
+        }
+
         public AnimationClip clip
         {
             get => m_Animation;

@@ -1714,9 +1714,11 @@ namespace Unbound.Runtime
             CollectExisting(asset.transform);
 
             var keptGos = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
+            var synced = new List<(Object Src, Object Dst)>();
             void Structure(GameObject source, GameObject target)
             {
                 map[source] = target;
+                synced.Add((source, target));
                 keptGos.Add(target);
                 var kept = new HashSet<Object>(ReferenceEqualityComparer.Instance);
                 var order = new List<Component>();
@@ -1736,6 +1738,7 @@ namespace Unbound.Runtime
                         }
                         map[c] = made;
                     }
+                    synced.Add((c, made));
                     kept.Add(made);
                     order.Add((Component)made);
                 }
@@ -1780,10 +1783,11 @@ namespace Unbound.Runtime
                 // An object of a scene cannot be referenced by an asset.
                 return !x.IsPersistentAsset && (x is GameObject || x is Component) ? null : x;
             }
-            foreach (var pair in map)
+            for (int i = 0; i < synced.Count; i++)
             {
-                if (pair.Key == null || pair.Value == null || pair.Value.m_Destroyed) continue;
-                if (pair.Key is Component src && pair.Value is Component dst
+                var (srcObj, dstObj) = synced[i];
+                if (srcObj == null || dstObj == null || dstObj.m_Destroyed || ReferenceEquals(srcObj, dstObj)) continue;
+                if (srcObj is Component src && dstObj is Component dst
                     && src is not MonoBehaviour && !SceneFiles.Writable(src.GetType()))
                 {
                     var (hasCopyFrom, hasReadSer) = ComponentCopySupport(src.GetType());
@@ -1791,7 +1795,7 @@ namespace Unbound.Runtime
                     else if (hasReadSer)
                         Debug.LogWarning($"Unbound: {src.GetType().Name} has no CopyFrom override; syncing prefab asset keeps its existing fields.");
                 }
-                PrefabValues.Write(pair.Value, PrefabValues.Flatten(PrefabValues.Fields(pair.Key, ToAsset, refs)), refs);
+                PrefabValues.Write(dstObj, PrefabValues.Flatten(PrefabValues.Fields(srcObj, ToAsset, refs)), refs);
             }
         }
     }

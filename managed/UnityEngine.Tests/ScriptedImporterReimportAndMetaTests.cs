@@ -65,6 +65,18 @@ namespace UnityEngine.Tests
             [SerializeField] public string m_StringValue = "hello";
         }
 
+        sealed class SpriteHolderBehaviour : MonoBehaviour
+        {
+            [SerializeField] public Sprite[] m_Frames;
+            [SerializeField] public List<Sprite> m_ExtraFrames = new List<Sprite>();
+        }
+
+        sealed class SimpleSaveAndReimportImporter : ScriptedImporter
+        {
+            [SerializeField] public int m_Revision = 1;
+            public override void OnImportAsset(AssetImportContext ctx) { }
+        }
+
         sealed class LogCapture : ILogHandler
         {
             internal readonly List<string> Lines = new List<string>();
@@ -488,6 +500,208 @@ namespace UnityEngine.Tests
             finally
             {
                 Debug.unityLogger.logHandler = prevLogger;
+                AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
+                if (hadPrevImporter) AssetDatabaseRuntime.Importers["scripted"] = prevImporter;
+                else AssetDatabaseRuntime.Importers.Remove("scripted");
+                AssetDatabaseRuntime.Invalidate(guid);
+                ProjectImports.ResetForTests();
+                ProjectInfo.ProjectPath = prevProjectPath;
+            }
+        }
+
+        [Fact]
+        public void ReimportScriptedInPlacePreservesAdoptedSkinnedWeightsRemapsMaterialsScriptsAndOverrideControllers()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound_si_remap_" + Guid.NewGuid().ToString("N"));
+            m_TempDirs.Add(tempRoot);
+            Directory.CreateDirectory(Path.Combine(tempRoot, "Assets"));
+            File.WriteAllText(Path.Combine(tempRoot, "Assets", "Rig.mockrig"), "v1");
+            File.WriteAllText(Path.Combine(tempRoot, "Assets", "Rig.mockrig.meta"),
+                "fileFormatVersion: 2\nguid: d1000000000000000000000000000002\n"
+                + "ScriptedImporter:\n  externalObjects: {}\n  userData: \n  revision: 1\n");
+
+            const string guid = "d1000000000000000000000000000002";
+            const string path = "Assets/Rig.mockrig";
+
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool hadPrevImporter = AssetDatabaseRuntime.Importers.TryGetValue("scripted", out var prevImporter);
+            var prevInfoOverride = AssetDatabaseRuntime.InfoOverride;
+
+            int importCount = 0;
+            bool addAdoptedRoot = false;
+            var texBacking = new Texture2D(4, 4);
+            m_Objects.Add(texBacking);
+            var sharedShader = Shader.Find("Hidden/InternalErrorShader");
+
+            LoadedFile BuildImport(AssetDatabaseRuntime.AssetInfo info)
+            {
+                importCount++;
+                var file = new LoadedFile { Guid = guid, Path = path };
+
+                var sprite = Sprite.Create(texBacking, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f), 100f);
+                sprite.name = "RigSprite";
+                sprite.IsPersistentAsset = true;
+                file.Objects[21300010] = sprite;
+
+                var clipA = new AnimationClip { name = "ClipA" };
+                clipA.IsPersistentAsset = true;
+                var clipB = new AnimationClip { name = "ClipB" };
+                clipB.IsPersistentAsset = true;
+                file.Objects[7400010] = clipA;
+                file.Objects[7400011] = clipB;
+
+                var mesh = new Mesh { name = "RigMesh", IsPersistentAsset = true };
+                mesh.vertices = new[] { Vector3.zero, Vector3.right, Vector3.up };
+                mesh.triangles = new[] { 0, 1, 2 };
+                mesh.AddBlendShapeFrame("Smile", 100f, new[] { Vector3.up, Vector3.zero, Vector3.zero }, null, null);
+                file.Objects[4300010] = mesh;
+
+                var mat = new Material(sharedShader) { name = "RigMat", IsPersistentAsset = true };
+                mat.mainTexture = texBacking;
+                file.Objects[2100010] = mat;
+
+                var baseCtrl = new AnimatorController { name = "BaseCtrl", IsPersistentAsset = true };
+                baseCtrl.AddLayer("Base Layer");
+                var sm = baseCtrl.layers[0].stateMachine;
+                sm.IsPersistentAsset = true;
+                var st = sm.AddState("Idle");
+                st.motion = clipA;
+                st.IsPersistentAsset = true;
+                file.Objects[9100010] = baseCtrl;
+                file.Objects[11070010] = sm;
+                file.Objects[11020010] = st;
+
+                var overrideCtrl = new AnimatorOverrideController(baseCtrl) { name = "OverrideCtrl", IsPersistentAsset = true };
+                overrideCtrl[clipA] = clipB;
+                file.Objects[22100010] = overrideCtrl;
+
+                using (ScriptedImports.Scope())
+                using (ObjectRegistry.AsAssets())
+                {
+                    var rootA = new GameObject("RootA") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    var srA = rootA.AddComponent<SpriteRenderer>();
+                    srA.sprite = sprite;
+                    srA.IsPersistentAsset = true;
+                    file.Objects[100010] = rootA;
+                    file.Objects[400010] = rootA.transform;
+                    file.Objects[21200010] = srA;
+
+                    var rootB = new GameObject("RootB") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    var srB = rootB.AddComponent<SpriteRenderer>();
+                    srB.sprite = sprite;
+                    srB.IsPersistentAsset = true;
+                    file.Objects[100011] = rootB;
+                    file.Objects[400011] = rootB.transform;
+                    file.Objects[21200011] = srB;
+
+                    if (addAdoptedRoot)
+                    {
+                        var adoptedRoot = new GameObject("AdoptedRoot") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                        var smr = adoptedRoot.AddComponent<SkinnedMeshRenderer>();
+                        smr.sharedMesh = mesh;
+                        smr.sharedMaterial = mat;
+                        smr.SetBlendShapeWeight(0, 75f);
+                        smr.IsPersistentAsset = true;
+
+                        var holder = adoptedRoot.AddComponent<SpriteHolderBehaviour>();
+                        holder.m_Frames = new[] { sprite };
+                        holder.m_ExtraFrames = new List<Sprite> { sprite };
+                        holder.IsPersistentAsset = true;
+
+                        var legacyAnim = adoptedRoot.AddComponent<Animation>();
+                        legacyAnim.m_Animation = clipA;
+                        legacyAnim.m_Animations.Add(clipA);
+                        legacyAnim.m_Animations.Add(clipB);
+                        legacyAnim.IsPersistentAsset = true;
+
+                        file.Objects[100012] = adoptedRoot;
+                        file.Objects[400012] = adoptedRoot.transform;
+                        file.Objects[13700012] = smr;
+                        file.Objects[11400012] = holder;
+                        file.Objects[11100012] = legacyAnim;
+                    }
+
+                    file.MainObject = rootA;
+                }
+
+                return file;
+            }
+
+            try
+            {
+                ProjectInfo.ProjectPath = tempRoot;
+                ProjectImports.ResetForTests();
+                AssetDatabaseRuntime.Importers["scripted"] = BuildImport;
+                AssetDatabaseRuntime.InfoOverride = g =>
+                    string.Equals(g, guid, StringComparison.OrdinalIgnoreCase)
+                        ? new AssetDatabaseRuntime.AssetInfo
+                        {
+                            Guid = guid,
+                            Path = path,
+                            File = Path.Combine(tempRoot, "Assets", "Rig.mockrig"),
+                            Kind = "scripted",
+                            ListedKind = "default",
+                        }
+                        : null;
+
+                using var listing = AssetDatabase.ListForTests(
+                    "[{\"guid\":\"" + guid + "\",\"path\":\"" + path + "\",\"kind\":\"scripted\"}]");
+
+                var initialRootA = AssetDatabase.LoadMainAssetAtPath(path) as GameObject;
+                Assert.NotNull(initialRootA);
+                var initialAll = AssetDatabase.LoadAllAssetsAtPath(path);
+                var initialSprite = initialAll.OfType<Sprite>().Single();
+                var initialClipA = initialAll.OfType<AnimationClip>().Single(c => c.name == "ClipA");
+                var initialClipB = initialAll.OfType<AnimationClip>().Single(c => c.name == "ClipB");
+                var initialMesh = initialAll.OfType<Mesh>().Single();
+                var initialMat = initialAll.OfType<Material>().Single();
+
+                // Reimport with 2 matched roots + 1 newly adopted root containing SkinnedMeshRenderer,
+                // MonoBehaviour with Sprite[]/List<Sprite>, and legacy Animation with m_Animations.
+                addAdoptedRoot = true;
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+                Assert.Equal(2, importCount);
+
+                var afterAll = AssetDatabase.LoadAllAssetsAtPath(path);
+                var adoptedGo = afterAll.OfType<GameObject>().Single(g => g.name == "AdoptedRoot");
+                var smrAfter = adoptedGo.GetComponent<SkinnedMeshRenderer>();
+                Assert.Equal(75f, smrAfter.GetBlendShapeWeight(0), 3);
+                Assert.Same(initialMesh, smrAfter.sharedMesh);
+                Assert.Same(initialMat, smrAfter.sharedMaterial);
+                Assert.Same(texBacking, initialMat.mainTexture);
+
+                var holderAfter = adoptedGo.GetComponent<SpriteHolderBehaviour>();
+                Assert.Single(holderAfter.m_Frames);
+                Assert.Same(initialSprite, holderAfter.m_Frames[0]);
+                Assert.Single(holderAfter.m_ExtraFrames);
+                Assert.Same(initialSprite, holderAfter.m_ExtraFrames[0]);
+
+                var animAfter = adoptedGo.GetComponent<Animation>();
+                Assert.Same(initialClipA, animAfter.m_Animation);
+                Assert.Equal(2, animAfter.m_Animations.Count);
+                Assert.Same(initialClipA, animAfter.m_Animations[0]);
+                Assert.Same(initialClipB, animAfter.m_Animations[1]);
+
+                var overrideAfter = afterAll.OfType<AnimatorOverrideController>().Single();
+                Assert.Same(initialClipB, overrideAfter[initialClipA]);
+
+                // SaveAndReimport() on a loaded ScriptedImporter reimports in place eagerly.
+                var importer = (SimpleSaveAndReimportImporter)ObjectConstruction.CreateWithBacking(typeof(SimpleSaveAndReimportImporter));
+                m_Objects.Add(importer);
+                importer.m_AssetPath = path;
+                importer.m_SettingsType = "ScriptedImporter";
+                importer.m_Settings = UnityYamlText.ParseTopLevel("ScriptedImporter:\n  externalObjects: {}\n  userData: \n  revision: 1\n")
+                    .Get("ScriptedImporter").ToNode();
+                importer.m_Revision = 2;
+                EditorUtility.SetDirty(importer);
+                importer.SaveAndReimport();
+
+                Assert.Equal(3, importCount);
+                Assert.Contains("  revision: 2\n", File.ReadAllText(Path.Combine(tempRoot, "Assets", "Rig.mockrig.meta")));
+                Assert.Same(initialRootA, AssetDatabase.LoadMainAssetAtPath(path));
+            }
+            finally
+            {
                 AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
                 if (hadPrevImporter) AssetDatabaseRuntime.Importers["scripted"] = prevImporter;
                 else AssetDatabaseRuntime.Importers.Remove("scripted");

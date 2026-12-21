@@ -212,6 +212,35 @@ namespace UnityEngine
 
         internal override int OverrideVersion => m_Version + (m_Controller != null ? m_Controller.OverrideVersion : 0);
 
+        internal void RemapOverrideReferences(Func<Object, Object> map)
+        {
+            if (map == null) return;
+            bool changed = false;
+            if (m_Controller != null && map(m_Controller) is RuntimeAnimatorController mappedCtrl && !ReferenceEquals(mappedCtrl, m_Controller))
+            {
+                m_Controller = mappedCtrl;
+                changed = true;
+            }
+            if (m_Overrides.Count > 0)
+            {
+                var updated = new List<(AnimationClip Key, AnimationClip Val)>(m_Overrides.Count);
+                foreach (var pair in m_Overrides)
+                {
+                    var key = pair.Key != null && map(pair.Key) is AnimationClip mk ? mk : pair.Key;
+                    var val = pair.Value != null && map(pair.Value) is AnimationClip mv ? mv : pair.Value;
+                    if (!ReferenceEquals(key, pair.Key) || !ReferenceEquals(val, pair.Value)) changed = true;
+                    updated.Add((key, val));
+                }
+                if (changed)
+                {
+                    m_Overrides.Clear();
+                    for (int i = 0; i < updated.Count; i++)
+                        if (updated[i].Key != null) m_Overrides[updated[i].Key] = updated[i].Val;
+                }
+            }
+            if (changed) m_Version++;
+        }
+
         /// <summary>The original clips of the overridden controller.</summary>
         List<AnimationClip> Originals()
         {
