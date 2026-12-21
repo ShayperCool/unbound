@@ -70,6 +70,22 @@ namespace Unbound.Runtime
         internal float NoiseOctaveMultiplier;
         internal Vector2 SizeBySpeedRange;
         internal Vector2 RotBySpeedRange;
+        internal uint CollisionPlaneCount;
+        internal uint CollisionFlags;
+        internal float CollisionBounce;
+        internal float CollisionDampen;
+        internal float CollisionLifetimeLoss;
+        internal float CollisionRadiusScale;
+        internal float CollisionMinKillSpeedSq;
+        internal float CollisionMaxKillSpeedSq;
+        internal Vector4 CollisionPlane0;
+        internal Vector4 CollisionPlane1;
+        internal Vector4 CollisionPlane2;
+        internal Vector4 CollisionPlane3;
+        internal Vector4 CollisionPlane4;
+        internal Vector4 CollisionPlane5;
+        internal Vector4 CollisionPlane6;
+        internal Vector4 CollisionPlane7;
     }
 
     /// <summary>Per-system simulation batch job mirroring <c>NativeParticleStepBatchJob</c> in
@@ -180,6 +196,10 @@ namespace Unbound.Runtime
     {
         internal const uint StepResultAnyDead = 1u << 0;
         internal const uint StepResultAnyTrailCarrier = 1u << 1;
+        internal const uint StepResultAnyCollisionHit = 1u << 2;
+
+        internal const uint CollisionFlagSubEmitters = 1u << 0;
+        internal const int MaxCollisionPlanes = 8;
 
         internal const uint CfgHasGravity = 1u << 0;
         internal const uint CfgForceEnabled = 1u << 1;
@@ -482,13 +502,21 @@ namespace UnityEngine
     public sealed partial class ParticleSystem
     {
         /// <summary>Returns whether this system's existing-particle integration is eligible for the
-        /// native Rust kernel (no collisions, triggers, external forces, unready noise random, or
-        /// mismatched velocity curve modes).</summary>
+        /// native Rust kernel (non-plane or messaging/random collisions, triggers, external forces,
+        /// unready noise random, or mismatched velocity curve modes fall back to managed).</summary>
         internal bool CanStepParticlesNative()
         {
             if (!ParticleNative.Enabled) return false;
-            if (m_Collision.enabled || m_Trigger.enabled || m_ExternalForces.enabled)
+            if (m_Trigger.enabled || m_ExternalForces.enabled)
                 return false;
+            if (m_Collision.enabled)
+            {
+                if (m_Collision.type != ParticleSystemCollisionType.Planes
+                    || m_Collision.sendCollisionMessages
+                    || CollisionDrawsRandom
+                    || m_Collision.planes.Count > ParticleNative.MaxCollisionPlanes)
+                    return false;
+            }
             // Defer to managed when noise is enabled before playback random is initialized so
             // steps where no particle enters Move() never prematurely call EnsureModuleRandom().
             if (m_Noise.enabled && !m_InitialRandomReady)
@@ -567,6 +595,12 @@ namespace UnityEngine
                 ParticleNative.PackModuleCurve(in V.radial, V.radial.mode, ref curves[curveBase + ParticleNative.CurveVelRadial], ref keys, ref keyCount);
             }
 
+            bool hasPlaneCollision = m_Collision.enabled
+                && m_Collision.type == ParticleSystemCollisionType.Planes
+                && m_CollisionPlaneCount > 0;
+            bool needParticleSize = (m_LimitVelocity.enabled && m_LimitVelocity.multiplyDragByParticleSize)
+                || hasPlaneCollision;
+
             Vector3 noiseOffset = default;
             float noiseFrequency = 0.5f;
             var N = m_Noise;
@@ -596,7 +630,7 @@ namespace UnityEngine
                 }
                 ParticleNative.PackModuleCurve(in N.positionAmount, N.positionAmount.mode, ref curves[curveBase + ParticleNative.CurveNoisePosAmount], ref keys, ref keyCount);
                 ParticleNative.PackModuleCurve(in N.rotationAmount, N.rotationAmount.mode, ref curves[curveBase + ParticleNative.CurveNoiseRotAmount], ref keys, ref keyCount);
-                if (m_LimitVelocity.enabled && m_LimitVelocity.multiplyDragByParticleSize)
+                if (needParticleSize)
                     ParticleNative.PackModuleCurve(in N.sizeAmount, N.sizeAmount.mode, ref curves[curveBase + ParticleNative.CurveNoiseSizeAmount], ref keys, ref keyCount);
             }
 
@@ -637,33 +671,34 @@ namespace UnityEngine
                 }
                 ParticleNative.PackModuleCurve(in L.drag, L.drag.mode, ref curves[curveBase + ParticleNative.CurveLimitDrag], ref keys, ref keyCount);
                 if (L.multiplyDragByParticleSize)
-                {
                     flags |= ParticleNative.CfgLimitDragBySize;
-                    if (m_Size.enabled)
-                    {
-                        flags |= ParticleNative.CfgSizeEnabled;
-                        ParticleNative.PackModuleCurve(in m_Size.x, m_Size.x.mode, ref curves[curveBase + ParticleNative.CurveSizeX], ref keys, ref keyCount);
-                        if (m_Size.separateAxes)
-                        {
-                            flags |= ParticleNative.CfgSizeSeparateAxes;
-                            ParticleNative.PackModuleCurve(in m_Size.y, m_Size.y.mode, ref curves[curveBase + ParticleNative.CurveSizeY], ref keys, ref keyCount);
-                            ParticleNative.PackModuleCurve(in m_Size.z, m_Size.z.mode, ref curves[curveBase + ParticleNative.CurveSizeZ], ref keys, ref keyCount);
-                        }
-                    }
-                    if (m_SizeBySpeed.enabled)
-                    {
-                        flags |= ParticleNative.CfgSizeBySpeedEnabled;
-                        ParticleNative.PackModuleCurve(in m_SizeBySpeed.x, m_SizeBySpeed.x.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedX], ref keys, ref keyCount);
-                        if (m_SizeBySpeed.separateAxes)
-                        {
-                            flags |= ParticleNative.CfgSizeBySpeedSeparateAxes;
-                            ParticleNative.PackModuleCurve(in m_SizeBySpeed.y, m_SizeBySpeed.y.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedY], ref keys, ref keyCount);
-                            ParticleNative.PackModuleCurve(in m_SizeBySpeed.z, m_SizeBySpeed.z.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
-                        }
-                    }
-                }
                 if (L.multiplyDragByParticleVelocity)
                     flags |= ParticleNative.CfgLimitDragByVelocity;
+            }
+            if (needParticleSize)
+            {
+                if (m_Size.enabled)
+                {
+                    flags |= ParticleNative.CfgSizeEnabled;
+                    ParticleNative.PackModuleCurve(in m_Size.x, m_Size.x.mode, ref curves[curveBase + ParticleNative.CurveSizeX], ref keys, ref keyCount);
+                    if (m_Size.separateAxes)
+                    {
+                        flags |= ParticleNative.CfgSizeSeparateAxes;
+                        ParticleNative.PackModuleCurve(in m_Size.y, m_Size.y.mode, ref curves[curveBase + ParticleNative.CurveSizeY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in m_Size.z, m_Size.z.mode, ref curves[curveBase + ParticleNative.CurveSizeZ], ref keys, ref keyCount);
+                    }
+                }
+                if (m_SizeBySpeed.enabled)
+                {
+                    flags |= ParticleNative.CfgSizeBySpeedEnabled;
+                    ParticleNative.PackModuleCurve(in m_SizeBySpeed.x, m_SizeBySpeed.x.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedX], ref keys, ref keyCount);
+                    if (m_SizeBySpeed.separateAxes)
+                    {
+                        flags |= ParticleNative.CfgSizeBySpeedSeparateAxes;
+                        ParticleNative.PackModuleCurve(in m_SizeBySpeed.y, m_SizeBySpeed.y.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedY], ref keys, ref keyCount);
+                        ParticleNative.PackModuleCurve(in m_SizeBySpeed.z, m_SizeBySpeed.z.mode, ref curves[curveBase + ParticleNative.CurveSizeBySpeedZ], ref keys, ref keyCount);
+                    }
+                }
             }
 
             if (m_Rotation.enabled)
@@ -721,9 +756,32 @@ namespace UnityEngine
                 SizeBySpeedRange = m_SizeBySpeed.range,
                 RotBySpeedRange = m_RotationBySpeed.range,
             };
+            if (hasPlaneCollision)
+            {
+                var C = m_Collision;
+                int planeCount = m_CollisionPlaneCount;
+                if (planeCount > ParticleNative.MaxCollisionPlanes) planeCount = ParticleNative.MaxCollisionPlanes;
+                cfg.CollisionPlaneCount = (uint)planeCount;
+                if (m_SubEmitters.enabled && HasSubEmitters(ParticleSystemSubEmitterType.Collision))
+                    cfg.CollisionFlags = ParticleNative.CollisionFlagSubEmitters;
+                cfg.CollisionBounce = CurveAtStart(in C.bounce, 0f);
+                cfg.CollisionDampen = CurveAtStart(in C.dampen, 0f);
+                cfg.CollisionLifetimeLoss = CurveAtStart(in C.lifetimeLoss, 0f);
+                cfg.CollisionRadiusScale = C.radiusScale;
+                cfg.CollisionMinKillSpeedSq = C.minKillSpeed * C.minKillSpeed;
+                cfg.CollisionMaxKillSpeedSq = C.maxKillSpeed * C.maxKillSpeed;
+                if (planeCount > 0) cfg.CollisionPlane0 = m_CollisionPlanes[0];
+                if (planeCount > 1) cfg.CollisionPlane1 = m_CollisionPlanes[1];
+                if (planeCount > 2) cfg.CollisionPlane2 = m_CollisionPlanes[2];
+                if (planeCount > 3) cfg.CollisionPlane3 = m_CollisionPlanes[3];
+                if (planeCount > 4) cfg.CollisionPlane4 = m_CollisionPlanes[4];
+                if (planeCount > 5) cfg.CollisionPlane5 = m_CollisionPlanes[5];
+                if (planeCount > 6) cfg.CollisionPlane6 = m_CollisionPlanes[6];
+                if (planeCount > 7) cfg.CollisionPlane7 = m_CollisionPlanes[7];
+            }
         }
 
-        /// <summary>Finishes managed post-step work (orphan trail carrier expiry and Birth
+        /// <summary>Finishes managed post-step work (orphan trail carrier expiry and Collision/Birth
         /// sub-emitter emissions) after native Rust particle integration.</summary>
         void FinishNativeStep(float dt, int count, SlotMark[] marks, uint result, out bool anyDead)
         {
@@ -739,13 +797,23 @@ namespace UnityEngine
                     }
                 }
             }
-            if (m_Context.BirthSubs)
+            bool anyCollisionHit = (result & ParticleNative.StepResultAnyCollisionHit) != 0;
+            bool birthSubs = m_Context.BirthSubs;
+            if (anyCollisionHit || birthSubs)
             {
                 var preAges = m_PreStepAges;
                 var prePoints = m_SlotPoints;
                 for (int i = 0; i < count; i++)
                 {
-                    if (marks[i] != 0 || m_Particles[i].IsTrailCarrier) continue;
+                    var mark = marks[i];
+                    if ((mark & SlotMark.CollisionHit) != 0)
+                    {
+                        EventSubEmitters(ParticleSystemSubEmitterType.Collision, m_Particles[i], m_Particles[i].m_Position);
+                        if ((mark & SlotMark.CollisionKilled) != 0)
+                            EndLifeInStep(ref m_Particles[i], existing: true);
+                    }
+                    if (!birthSubs || (mark & (SlotMark.Dead | SlotMark.SkipBirth)) != 0 || m_Particles[i].IsTrailCarrier)
+                        continue;
                     ref var p = ref m_Particles[i];
                     if (p.m_AgePercent < 100f || m_Context.BirthsInFinalStep)
                         BirthSubEmitters(ref p, preAges[i], p.m_StartLifetime - p.m_Lifetime, dt, prePoints[i], in m_Context.SimToWorld);

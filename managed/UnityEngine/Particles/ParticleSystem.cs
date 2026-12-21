@@ -846,7 +846,7 @@ namespace UnityEngine
         enum DeadSlotRemoval : byte { Drop, Death, DeathWithSubEmitters }
 
         [Flags]
-        internal enum SlotMark : byte { Dead = 1, SkipBirth = 2 }
+        internal enum SlotMark : byte { Dead = 1, SkipBirth = 2, CollisionHit = 4, CollisionKilled = 8 }
 
         // Per-slot removal state and a point each slot carries through the compaction (a dying
         // particle's event position, a newborn's origin), reused by every step (grown, never shrunk).

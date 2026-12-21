@@ -20,10 +20,21 @@ pub const FLAG_KILLED: u32 = 64;
 // Slot mark bits (mirrored in `managed/UnityEngine/Particles/ParticleSystem.cs`).
 pub const SLOT_MARK_DEAD: u8 = 1;
 pub const SLOT_MARK_SKIP_BIRTH: u8 = 2;
+pub const SLOT_MARK_COLLISION_HIT: u8 = 4;
+pub const SLOT_MARK_COLLISION_KILLED: u8 = 8;
 
 // Return bitmask from `step_particles`.
 pub const STEP_RESULT_ANY_DEAD: u32 = 1 << 0;
 pub const STEP_RESULT_ANY_TRAIL_CARRIER: u32 = 1 << 1;
+pub const STEP_RESULT_ANY_COLLISION_HIT: u32 = 1 << 2;
+
+// Plane collision flags (`NativeStepConfig.collision_flags`).
+pub const COLLISION_FLAG_SUB_EMITTERS: u32 = 1 << 0;
+pub const MAX_COLLISION_PLANES: usize = 8;
+
+const MIN_COLLISION_STEP: f32 = 1e-6_f32;
+const PLANE_PARALLEL_COSINE: f32 = 1e-4_f32;
+const MIN_SPEED_MODIFIER: f32 = 1e-6_f32;
 
 // Config feature flags (`NativeStepConfig.flags`).
 pub const CFG_HAS_GRAVITY: u32 = 1 << 0;
@@ -312,6 +323,15 @@ pub struct NativeStepConfig {
     pub noise_octave_multiplier: f32,
     pub size_by_speed_range: [f32; 2],
     pub rot_by_speed_range: [f32; 2],
+    pub collision_plane_count: u32,
+    pub collision_flags: u32,
+    pub collision_bounce: f32,
+    pub collision_dampen: f32,
+    pub collision_lifetime_loss: f32,
+    pub collision_radius_scale: f32,
+    pub collision_min_kill_speed_sq: f32,
+    pub collision_max_kill_speed_sq: f32,
+    pub collision_planes: [[f32; 4]; MAX_COLLISION_PLANES],
 }
 
 /// Descriptor for one particle system step inside a cross-system parallel simulation batch.
@@ -1797,8 +1817,55 @@ fn angular_velocity(
 /// Steps one 4-lane-aligned slice `[base_idx .. base_idx + particles.len())`.
 /// When `inline_force_rng` is `Some`, draws each 4-lane group's randomized force samples
 /// directly on the stack with zero heap allocation (single-threaded path). Otherwise reads
+#[inline(always)]
+fn vec3_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline(always)]
+fn bounce_vec(mut x: [f32; 3], normal: [f32; 3], bounce: f32, dampen: f32) -> [f32; 3] {
+    let d1 = vec3_dot(x, normal) * -2.0_f32;
+    x = vec3_add(x, vec3_scale_scalar(normal, d1));
+    x = vec3_scale_scalar(x, 1.0_f32 - dampen);
+    let d2 = vec3_dot(x, normal);
+    let n_part = vec3_scale_scalar(vec3_scale_scalar(normal, d2), 1.0_f32 - bounce);
+    vec3_sub(x, n_part)
+}
+
+#[inline]
+fn plane_contact(
+    end: [f32; 3],
+    velocity: [f32; 3],
+    radius: f32,
+    cfg: &NativeStepConfig,
+) -> Option<([f32; 3], [f32; 3])> {
+    let count = (cfg.collision_plane_count as usize).min(MAX_COLLISION_PLANES);
+    let speed = vec3_mag(velocity);
+    let direction = if speed > 0.0_f32 {
+        [
+            velocity[0] / speed,
+            velocity[1] / speed,
+            velocity[2] / speed,
+        ]
+    } else {
+        [0.0; 3]
+    };
+    for i in 0..count {
+        let plane = cfg.collision_planes[i];
+        let n = [plane[0], plane[1], plane[2]];
+        let distance = vec3_dot(n, end) + plane[3];
+        if distance > radius || vec3_dot(n, direction).abs() < PLANE_PARALLEL_COSINE {
+            continue;
+        }
+        let t = (radius - distance) / vec3_dot(velocity, n);
+        let contact = vec3_add(end, vec3_scale_scalar(velocity, t));
+        return Some((contact, n));
+    }
+    None
+}
+
 /// pre-generated samples from `force_samples` (parallel path).
-/// Returns `(any_dead, any_trail_carrier)`.
+/// Returns a bitmask of `STEP_RESULT_*`.
 fn step_chunk(
     base_idx: usize,
     particles: &mut [NativeParticle],
@@ -1810,13 +1877,15 @@ fn step_chunk(
     cfg: &NativeStepConfig,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
-) -> (bool, bool) {
+) -> u32 {
     debug_assert_eq!(base_idx & 3, 0);
     let flags = cfg.flags;
     let death_subs = (flags & CFG_DEATH_SUBS) != 0;
     let save_pre_step = (flags & CFG_SAVE_PRE_STEP) != 0;
     let has_rot = (flags & (CFG_ROTATION_ENABLED | CFG_ROTATION_BY_SPEED_ENABLED)) != 0;
     let dt = cfg.dt;
+    let has_plane_collision = cfg.collision_plane_count > 0 && dt >= MIN_COLLISION_STEP;
+    let has_collision_subs = (cfg.collision_flags & COLLISION_FLAG_SUB_EMITTERS) != 0;
     let limit_keep = if (flags & CFG_LIMIT_VELOCITY_ENABLED) != 0 {
         let dampen = clamp01(cfg.limit_dampen);
         if dampen >= 1.0_f32 {
@@ -1827,8 +1896,7 @@ fn step_chunk(
     } else {
         1.0_f32
     };
-    let mut any_dead = false;
-    let mut any_trail_carrier = false;
+    let mut result_bits = 0u32;
     let mut group_seed = 0u32;
     let mut inline_samples = [[0.0_f32; 3]; 4];
 
@@ -1845,7 +1913,7 @@ fn step_chunk(
             }
         }
         if (p.flags & FLAG_ORPHAN_TRAIL) != 0 {
-            any_trail_carrier = true;
+            result_bits |= STEP_RESULT_ANY_TRAIL_CARRIER;
             continue;
         }
 
@@ -1869,7 +1937,7 @@ fn step_chunk(
 
         if killed {
             marks[local_i] = SLOT_MARK_DEAD;
-            any_dead = true;
+            result_bits |= STEP_RESULT_ANY_DEAD;
             if death_subs {
                 let mut end = *p;
                 move_particle(
@@ -1900,6 +1968,12 @@ fn step_chunk(
         } else {
             0.0_f32
         };
+        // Collisions see the size a particle had where its previous step ended.
+        let event_size = if has_plane_collision {
+            current_size_3d(p, cfg, curves, keys)
+        } else {
+            [0.0; 3]
+        };
 
         if p.age_percent <= 100.0_f32 {
             p.age_percent =
@@ -1927,7 +2001,7 @@ fn step_chunk(
                 continue;
             }
             marks[local_i] = SLOT_MARK_DEAD;
-            any_dead = true;
+            result_bits |= STEP_RESULT_ANY_DEAD;
             if death_subs {
                 let mut end = *p;
                 move_particle(
@@ -1956,7 +2030,7 @@ fn step_chunk(
             }
         }
 
-        let (_speed_mod, moving) = move_particle(
+        let (speed_mod, moving) = move_particle(
             p,
             age,
             group_seed,
@@ -1972,9 +2046,63 @@ fn step_chunk(
         p.rotation[0] += p.angular_velocity[0] * dt;
         p.rotation[1] += p.angular_velocity[1] * dt;
         p.rotation[2] += p.angular_velocity[2] * dt;
+
+        if has_plane_collision {
+            let radius = event_size[0].max(event_size[1].max(event_size[2]))
+                * (cfg.collision_radius_scale * 0.5_f32);
+            let vel = [
+                moving[0] * speed_mod,
+                moving[1] * speed_mod,
+                moving[2] * speed_mod,
+            ];
+            if let Some((contact, normal)) = plane_contact(p.position, vel, radius, cfg) {
+                let end = p.position;
+                p.position = vec3_add(
+                    contact,
+                    bounce_vec(
+                        vec3_sub(end, contact),
+                        normal,
+                        cfg.collision_bounce,
+                        cfg.collision_dampen,
+                    ),
+                );
+                let bounced = bounce_vec(vel, normal, cfg.collision_bounce, cfg.collision_dampen);
+                p.velocity = if speed_mod.abs() > MIN_SPEED_MODIFIER {
+                    [
+                        bounced[0] / speed_mod - p.animated_velocity[0],
+                        bounced[1] / speed_mod - p.animated_velocity[1],
+                        bounced[2] / speed_mod - p.animated_velocity[2],
+                    ]
+                } else {
+                    [0.0; 3]
+                };
+                p.age_percent += cfg.collision_lifetime_loss * 100.0_f32;
+                export_lifetime(p);
+                if has_collision_subs {
+                    marks[local_i] |= SLOT_MARK_COLLISION_HIT;
+                    result_bits |= STEP_RESULT_ANY_COLLISION_HIT;
+                }
+                let speed2 = vec3_sqr_mag(vel);
+                let alive = !(speed2 < cfg.collision_min_kill_speed_sq
+                    || speed2 > cfg.collision_max_kill_speed_sq)
+                    && p.age_percent <= 100.0_f32;
+                if !alive {
+                    marks[local_i] |= SLOT_MARK_SKIP_BIRTH;
+                    if has_collision_subs {
+                        // Preserve post-loss lifetime until FinishNativeStep fires Collision
+                        // sub-emitters (which may inherit it), then FinishNativeStep ends life.
+                        marks[local_i] |= SLOT_MARK_COLLISION_KILLED;
+                    } else {
+                        p.age_percent = 100.0_f32;
+                        p.lifetime = 0.0_f32;
+                        p.flags |= FLAG_KILLED;
+                    }
+                }
+            }
+        }
     }
 
-    (any_dead, any_trail_carrier)
+    result_bits
 }
 
 thread_local! {
@@ -2023,7 +2151,7 @@ fn generate_force_samples(count: usize, force_random: &mut [UnityRng; 4]) -> For
 
 #[inline(always)]
 fn work_per_particle(cfg: &NativeStepConfig) -> usize {
-    if (cfg.flags & CFG_NOISE_ENABLED) != 0 {
+    let base = if (cfg.flags & CFG_NOISE_ENABLED) != 0 {
         let oct = cfg.noise_octave_count.max(1) as usize;
         match cfg.noise_quality {
             NOISE_QUALITY_HIGH => oct * 12,
@@ -2032,6 +2160,11 @@ fn work_per_particle(cfg: &NativeStepConfig) -> usize {
         }
     } else {
         1
+    };
+    if cfg.collision_plane_count > 0 {
+        base + 1
+    } else {
+        base
     }
 }
 
@@ -2072,7 +2205,7 @@ pub fn step_particles_slice(
         } else {
             None
         };
-        let (any_dead, any_carrier) = step_chunk(
+        return step_chunk(
             0,
             particles,
             marks,
@@ -2084,12 +2217,6 @@ pub fn step_particles_slice(
             curves,
             keys,
         );
-        return (if any_dead { STEP_RESULT_ANY_DEAD } else { 0 })
-            | (if any_carrier {
-                STEP_RESULT_ANY_TRAIL_CARRIER
-            } else {
-                0
-            });
     }
 
     let force_samples_guard = if need_force_samples {
@@ -2134,7 +2261,7 @@ pub fn step_particles_slice(
             pt_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
         let age_chunk =
             age_ptr.map(|ptr| unsafe { std::slice::from_raw_parts_mut(ptr.get().add(start), len) });
-        let (dead, carrier) = step_chunk(
+        let bits = step_chunk(
             start,
             p_chunk,
             m_chunk,
@@ -2146,12 +2273,6 @@ pub fn step_particles_slice(
             curves,
             keys,
         );
-        let bits = (if dead { STEP_RESULT_ANY_DEAD } else { 0 })
-            | (if carrier {
-                STEP_RESULT_ANY_TRAIL_CARRIER
-            } else {
-                0
-            });
         if bits != 0 {
             result_bits.fetch_or(bits, Ordering::Relaxed);
         }
@@ -2920,7 +3041,7 @@ mod tests {
         assert_eq!(offset_of!(NativeCurve, min_post_wrap), 28);
 
         // NativeStepConfig layout
-        assert_eq!(size_of::<NativeStepConfig>(), 188);
+        assert_eq!(size_of::<NativeStepConfig>(), 348);
         assert_eq!(offset_of!(NativeStepConfig, flags), 0);
         assert_eq!(offset_of!(NativeStepConfig, dt), 4);
         assert_eq!(offset_of!(NativeStepConfig, nt), 8);
@@ -2949,6 +3070,21 @@ mod tests {
         assert_eq!(offset_of!(NativeStepConfig, noise_octave_multiplier), 168);
         assert_eq!(offset_of!(NativeStepConfig, size_by_speed_range), 172);
         assert_eq!(offset_of!(NativeStepConfig, rot_by_speed_range), 180);
+        assert_eq!(offset_of!(NativeStepConfig, collision_plane_count), 188);
+        assert_eq!(offset_of!(NativeStepConfig, collision_flags), 192);
+        assert_eq!(offset_of!(NativeStepConfig, collision_bounce), 196);
+        assert_eq!(offset_of!(NativeStepConfig, collision_dampen), 200);
+        assert_eq!(offset_of!(NativeStepConfig, collision_lifetime_loss), 204);
+        assert_eq!(offset_of!(NativeStepConfig, collision_radius_scale), 208);
+        assert_eq!(
+            offset_of!(NativeStepConfig, collision_min_kill_speed_sq),
+            212
+        );
+        assert_eq!(
+            offset_of!(NativeStepConfig, collision_max_kill_speed_sq),
+            216
+        );
+        assert_eq!(offset_of!(NativeStepConfig, collision_planes), 220);
     }
 
     #[test]
@@ -3287,6 +3423,7 @@ mod tests {
             noise_octave_multiplier: 0.5,
             size_by_speed_range: [0.0, 1.0],
             rot_by_speed_range: [0.0, 1.0],
+            ..Default::default()
         };
 
         let mut single = base.clone();
@@ -3677,5 +3814,105 @@ mod tests {
         let mut bad_abi = req;
         bad_abi.struct_size = 0;
         assert_eq!(ffi_compute_particle_bounds_batch(&bad_abi), 0);
+    }
+
+    #[test]
+    fn plane_collision_bounce_dampen_kill_parallel_and_sub_emitters() {
+        let mut p0 = NativeParticle::default();
+        // Hits y=0 plane from y=0.6 falling at (2, -10, 0) with radius 0.5 (start_size=1, scale=1).
+        p0.position = [0.0, 0.6, 0.0];
+        p0.velocity = [2.0, -10.0, 0.0];
+        p0.start_size = [1.0, 1.0, 1.0];
+        p0.start_lifetime = 2.0;
+        p0.lifetime = 2.0;
+
+        let mut p1 = p0;
+        // Moving parallel to y=0 plane: cosine == 0 < PLANE_PARALLEL_COSINE -> must not collide.
+        p1.position = [0.0, 0.2, 0.0];
+        p1.velocity = [5.0, 0.0, 0.0];
+
+        let mut p2 = p0;
+        // Hits y=0 plane slower than min_kill_speed (sqrt(4) = 2) -> bounced then marked FlagKilled & SkipBirth.
+        p2.position = [0.0, 0.55, 0.0];
+        p2.velocity = [0.0, -1.0, 0.0];
+
+        let mut particles = [p0, p1, p2];
+        let mut marks = [0u8; 3];
+        let curves = [NativeCurve::default(); CURVE_SLOTS_PER_SYSTEM];
+        let mut planes = [[0.0_f32; 4]; MAX_COLLISION_PLANES];
+        planes[0] = [0.0, 1.0, 0.0, 0.0]; // y = 0, normal +Y
+
+        let cfg = NativeStepConfig {
+            dt: 0.1,
+            max_particles: 100,
+            collision_plane_count: 1,
+            collision_flags: COLLISION_FLAG_SUB_EMITTERS,
+            collision_bounce: 0.5,
+            collision_dampen: 0.2,
+            collision_lifetime_loss: 0.25,
+            collision_radius_scale: 1.0,
+            collision_min_kill_speed_sq: 4.0,
+            collision_max_kill_speed_sq: 10000.0,
+            collision_planes: planes,
+            ..Default::default()
+        };
+
+        let res = step_particles_slice(
+            &mut particles,
+            &cfg,
+            &curves,
+            &[],
+            None,
+            &mut marks,
+            None,
+            None,
+            false,
+        );
+        assert_ne!(res & STEP_RESULT_ANY_COLLISION_HIT, 0);
+        // p0 bounced: vel = (2, -10, 0) -> reflected (2, 10, 0) -> *0.8 = (1.6, 8.0, 0) -> normal*(1-0.5) => (1.6, 4.0, 0).
+        assert!((particles[0].velocity[0] - 1.6).abs() < 1e-4);
+        assert!((particles[0].velocity[1] - 4.0).abs() < 1e-4);
+        // p0 age: 0.1/2.0 = 5% + 25% lifetime_loss = 30%.
+        assert!((particles[0].age_percent - 30.0).abs() < 1e-4);
+        assert_eq!(marks[0], SLOT_MARK_COLLISION_HIT);
+        assert_eq!(particles[0].flags & FLAG_KILLED, 0);
+
+        // p1 moved parallel -> no hit, no bounce.
+        assert!((particles[1].position[0] - 0.5).abs() < 1e-5);
+        assert!((particles[1].position[1] - 0.2).abs() < 1e-5);
+        assert_eq!(marks[1], 0);
+
+        // p2 speed^2 = 1 < 4 -> killed in step; with collision sub-emitters active, post-loss
+        // lifetime stays intact until FinishNativeStep emits and calls EndLifeInStep.
+        assert_eq!(particles[2].flags & FLAG_KILLED, 0);
+        assert!(particles[2].lifetime > 0.0);
+        assert_eq!(
+            marks[2],
+            SLOT_MARK_COLLISION_HIT | SLOT_MARK_COLLISION_KILLED | SLOT_MARK_SKIP_BIRTH
+        );
+        assert_eq!(res & STEP_RESULT_ANY_DEAD, 0);
+
+        // Control without collision sub-emitters: native sets FLAG_KILLED and zeroes lifetime directly.
+        let mut p2_no_sub = [p2];
+        let mut marks_no_sub = [0u8; 1];
+        let cfg_no_sub = NativeStepConfig {
+            collision_flags: 0,
+            ..cfg
+        };
+        let res_no_sub = step_particles_slice(
+            &mut p2_no_sub,
+            &cfg_no_sub,
+            &curves,
+            &[],
+            None,
+            &mut marks_no_sub,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(res_no_sub & STEP_RESULT_ANY_COLLISION_HIT, 0);
+        assert_ne!(p2_no_sub[0].flags & FLAG_KILLED, 0);
+        assert_eq!(p2_no_sub[0].lifetime, 0.0);
+        assert_eq!(marks_no_sub[0], SLOT_MARK_SKIP_BIRTH);
     }
 }

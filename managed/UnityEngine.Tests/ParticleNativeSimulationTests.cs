@@ -69,7 +69,7 @@ namespace UnityEngine.Tests
             Assert.Equal(28, (int)Marshal.OffsetOf<NativeParticleCurve>("MinPostWrap"));
 
             // NativeParticleStepConfig layout
-            Assert.Equal(188, Unsafe.SizeOf<NativeParticleStepConfig>());
+            Assert.Equal(348, Unsafe.SizeOf<NativeParticleStepConfig>());
             Assert.Equal(0, (int)Marshal.OffsetOf<NativeParticleStepConfig>("Flags"));
             Assert.Equal(4, (int)Marshal.OffsetOf<NativeParticleStepConfig>("Dt"));
             Assert.Equal(8, (int)Marshal.OffsetOf<NativeParticleStepConfig>("Nt"));
@@ -98,6 +98,16 @@ namespace UnityEngine.Tests
             Assert.Equal(168, (int)Marshal.OffsetOf<NativeParticleStepConfig>("NoiseOctaveMultiplier"));
             Assert.Equal(172, (int)Marshal.OffsetOf<NativeParticleStepConfig>("SizeBySpeedRange"));
             Assert.Equal(180, (int)Marshal.OffsetOf<NativeParticleStepConfig>("RotBySpeedRange"));
+            Assert.Equal(188, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionPlaneCount"));
+            Assert.Equal(192, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionFlags"));
+            Assert.Equal(196, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionBounce"));
+            Assert.Equal(200, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionDampen"));
+            Assert.Equal(204, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionLifetimeLoss"));
+            Assert.Equal(208, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionRadiusScale"));
+            Assert.Equal(212, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionMinKillSpeedSq"));
+            Assert.Equal(216, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionMaxKillSpeedSq"));
+            Assert.Equal(220, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionPlane0"));
+            Assert.Equal(332, (int)Marshal.OffsetOf<NativeParticleStepConfig>("CollisionPlane7"));
         }
 
         static ParticleSystem CreateRichSystem(
@@ -1310,6 +1320,142 @@ namespace UnityEngine.Tests
             finally
             {
                 Object.DestroyImmediate(go);
+            }
+        }
+
+        [Fact]
+        public void PlaneCollisionNativeMatchesManagedWithSubEmittersAndKillSpeed()
+        {
+            Assert.True(ParticleNative.HasNative, "libunbound_world native particle API should be loaded");
+
+            (ParticleSystem.Particle[] main, ParticleSystem.Particle[] sub) Run(bool forceManaged, ParticleSystemSimulationSpace space)
+            {
+                var objects = new System.Collections.Generic.List<GameObject>();
+                ParticleNative.ForceManagedFallback = forceManaged;
+                try
+                {
+                    var planeGo = new GameObject("CollisionPlane");
+                    objects.Add(planeGo);
+                    planeGo.transform.position = new Vector3(0f, -0.5f, 0f);
+                    planeGo.transform.rotation = Quaternion.Euler(10f, 0f, -8f);
+
+                    var childGo = new GameObject("CollisionSub");
+                    objects.Add(childGo);
+                    var subPs = childGo.AddComponent<ParticleSystem>();
+                    subPs.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    subPs.useAutoRandomSeed = false;
+                    subPs.randomSeed = 777u;
+                    var subMain = subPs.main;
+                    subMain.duration = 5f;
+                    subMain.startLifetime = 1.5f;
+                    subMain.startSpeed = 1.2f;
+                    subMain.maxParticles = 256;
+                    var subEm = subPs.emission;
+                    subEm.enabled = true;
+                    subEm.rateOverTime = 0f;
+                    subEm.SetBursts(new[] { new ParticleSystem.Burst(0f, 1) });
+
+                    var go = new GameObject("PlaneCollideParent");
+                    objects.Add(go);
+                    go.transform.position = new Vector3(1f, 2f, -1f);
+                    go.transform.rotation = Quaternion.Euler(0f, 25f, 0f);
+                    childGo.transform.SetParent(go.transform, false);
+                    var ps = go.AddComponent<ParticleSystem>();
+                    ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    ps.useAutoRandomSeed = false;
+                    ps.randomSeed = 4242u;
+                    var main = ps.main;
+                    main.duration = 5f;
+                    main.simulationSpace = space;
+                    main.startLifetime = 2.0f;
+                    main.startSpeed = 4.0f;
+                    main.startSize = 0.4f;
+                    main.gravityModifier = 1.0f;
+                    main.maxParticles = 128;
+
+                    var sol = ps.sizeOverLifetime;
+                    sol.enabled = true;
+                    sol.size = new ParticleSystem.MinMaxCurve(1f, new AnimationCurve(new Keyframe(0f, 0.8f), new Keyframe(1f, 1.4f)));
+
+                    var col = ps.collision;
+                    col.enabled = true;
+                    col.type = ParticleSystemCollisionType.Planes;
+                    col.bounce = 0.6f;
+                    col.dampen = 0.15f;
+                    col.lifetimeLoss = 0.2f;
+                    col.radiusScale = 1.2f;
+                    col.minKillSpeed = 1.5f;
+                    col.maxKillSpeed = 20f;
+                    col.SetPlane(0, planeGo.transform);
+
+                    var subs = ps.subEmitters;
+                    subs.enabled = true;
+                    subs.AddSubEmitter(subPs, ParticleSystemSubEmitterType.Collision, ParticleSystemSubEmitterProperties.InheritLifetime);
+
+                    var em = ps.emission;
+                    em.enabled = false;
+
+                    // Emit downward-falling and parallel particles, then step across multiple frames.
+                    var initial = new ParticleSystem.Particle[32];
+                    for (int i = 0; i < initial.Length; i++)
+                    {
+                        var ep = new ParticleSystem.EmitParams
+                        {
+                            position = new Vector3((i % 4) * 0.2f, 0.2f + (i / 4) * 0.15f, 0f),
+                            velocity = (i % 5 == 0)
+                                ? new Vector3(3.0f, 0.0f, 0.0f) // nearly parallel / non-colliding
+                                : new Vector3(0.5f, -(1.0f + (i % 6) * 0.8f), 0.2f),
+                            startSize = 0.35f + (i % 3) * 0.1f,
+                            startLifetime = 2.0f,
+                            startColor = Color.white,
+                        };
+                        ps.Emit(ep, 1);
+                    }
+
+                    for (int step = 0; step < 12; step++)
+                    {
+                        ps.Simulate(0.05f, withChildren: true, restart: false);
+                    }
+
+                    var mainOut = new ParticleSystem.Particle[ps.particleCount];
+                    ps.GetParticles(mainOut);
+                    var subOut = new ParticleSystem.Particle[subPs.particleCount];
+                    subPs.GetParticles(subOut);
+                    return (mainOut, subOut);
+                }
+                finally
+                {
+                    ParticleNative.ForceManagedFallback = false;
+                    foreach (var go in objects)
+                        if (go != null) Object.DestroyImmediate(go);
+                }
+            }
+
+            foreach (var space in new[] { ParticleSystemSimulationSpace.World, ParticleSystemSimulationSpace.Local })
+            {
+                var managed = Run(forceManaged: true, space);
+                var native = Run(forceManaged: false, space);
+
+                Assert.Equal(managed.main.Length, native.main.Length);
+                Assert.True(managed.sub.Length > 0, $"Expected collision sub-emitter spawns in {space} space");
+                Assert.Equal(managed.sub.Length, native.sub.Length);
+
+                for (int i = 0; i < managed.main.Length; i++)
+                {
+                    Assert.True((managed.main[i].position - native.main[i].position).magnitude < 1e-4f,
+                        $"{space} main[{i}] pos mismatch: managed={managed.main[i].position} native={native.main[i].position}");
+                    Assert.True((managed.main[i].velocity - native.main[i].velocity).magnitude < 1e-4f,
+                        $"{space} main[{i}] vel mismatch: managed={managed.main[i].velocity} native={native.main[i].velocity}");
+                    Assert.True(Mathf.Abs(managed.main[i].remainingLifetime - native.main[i].remainingLifetime) < 1e-4f,
+                        $"{space} main[{i}] life mismatch: managed={managed.main[i].remainingLifetime} native={native.main[i].remainingLifetime}");
+                }
+                for (int i = 0; i < managed.sub.Length; i++)
+                {
+                    Assert.True((managed.sub[i].position - native.sub[i].position).magnitude < 1e-4f,
+                        $"{space} sub[{i}] pos mismatch: managed={managed.sub[i].position} native={native.sub[i].position}");
+                    Assert.True(Mathf.Abs(managed.sub[i].remainingLifetime - native.sub[i].remainingLifetime) < 1e-4f,
+                        $"{space} sub[{i}] life mismatch: managed={managed.sub[i].remainingLifetime} native={native.sub[i].remainingLifetime}");
+                }
             }
         }
     }
