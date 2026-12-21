@@ -53,9 +53,15 @@ pub fn parallel_for_with_max_helpers<F: Fn(usize) + Sync>(len: usize, max_helper
         return;
     }
 
+    // High bit of `Barrier::remaining` signals that the caller entered the slow path while holding
+    // `wait_lock` and will not destroy `Shared` until the last helper sets `*wait_lock = true` and
+    // notifies `done`. While the bit is clear, helpers never touch `wait_lock` or `done`, making
+    // the spin fast path free of stack use-after-free.
+    const WAITING_BIT: usize = 1 << (usize::BITS - 1);
+
     struct Barrier {
         remaining: AtomicUsize,
-        wait_lock: Mutex<()>,
+        wait_lock: Mutex<bool>,
         done: Condvar,
     }
 
@@ -78,19 +84,26 @@ pub fn parallel_for_with_max_helpers<F: Fn(usize) + Sync>(len: usize, max_helper
                 }
                 std::hint::spin_loop();
             }
-            if self.barrier.remaining.load(Ordering::Acquire) == 0 {
-                return;
-            }
-            let mut g = self
+            let mut notified = self
                 .barrier
                 .wait_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            while self.barrier.remaining.load(Ordering::Acquire) > 0 {
-                g = self
+            if self
+                .barrier
+                .remaining
+                .fetch_or(WAITING_BIT, Ordering::AcqRel)
+                == 0
+            {
+                // Every active helper already observed `WAITING_BIT == 0` on its final `fetch_sub`,
+                // so no helper will touch `wait_lock` or `done`.
+                return;
+            }
+            while !*notified {
+                notified = self
                     .barrier
                     .done
-                    .wait(g)
+                    .wait(notified)
                     .unwrap_or_else(PoisonError::into_inner);
             }
         }
@@ -106,8 +119,9 @@ pub fn parallel_for_with_max_helpers<F: Fn(usize) + Sync>(len: usize, max_helper
 
     fn helper_entry<F: Fn(usize) + Sync>(shared_ptr: usize) {
         // SAFETY: `JoinGuard` on the caller's stack cancels unclaimed entries and blocks until
-        // every claimed helper has decremented `barrier.remaining`, guaranteeing `shared` outlives
-        // every helper even if any thread unwinds.
+        // every claimed helper has finished touching `shared` (either via `fetch_sub(1)` observing
+        // `WAITING_BIT == 0`, or via releasing `wait_lock` after setting `*notified = true` and
+        // signalling `done`), guaranteeing `shared` outlives every helper even on unwind.
         let s = unsafe { &*(shared_ptr as *const Shared<'_, F>) };
         let res = catch_unwind(AssertUnwindSafe(|| {
             loop {
@@ -124,12 +138,13 @@ pub fn parallel_for_with_max_helpers<F: Fn(usize) + Sync>(len: usize, max_helper
                 *slot = Some(payload);
             }
         }
-        if s.barrier.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let _g = s
+        if s.barrier.remaining.fetch_sub(1, Ordering::AcqRel) == (WAITING_BIT | 1) {
+            let mut notified = s
                 .barrier
                 .wait_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            *notified = true;
             s.barrier.done.notify_one();
         }
     }
@@ -141,7 +156,7 @@ pub fn parallel_for_with_max_helpers<F: Fn(usize) + Sync>(len: usize, max_helper
         panic: Mutex::new(None),
         barrier: Barrier {
             remaining: AtomicUsize::new(helpers),
-            wait_lock: Mutex::new(()),
+            wait_lock: Mutex::new(false),
             done: Condvar::new(),
         },
     };

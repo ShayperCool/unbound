@@ -645,5 +645,24 @@ fn parallel_for_visits_each_index_once_and_handles_edge_cases() {
             });
             assert!(tiny.iter().all(|c| c.load(Ordering::Relaxed) == 1));
         }
+
+        // Stress the boundary between JoinGuard's spin fast path and slow-path condvar wait so
+        // stack-allocated barriers are never destroyed while a finishing helper still notifies.
+        for iter in 0..1000 {
+            let delay_spins = (iter & 7) * 32;
+            let items: [AtomicU32; 16] = std::array::from_fn(|_| AtomicU32::new(0));
+            parallel_for_with_max_helpers(16, 4, |i| {
+                if thread_index() != 0 && i == 15 {
+                    for _ in 0..delay_spins {
+                        std::hint::spin_loop();
+                    }
+                }
+                items[i].fetch_add(1, Ordering::Relaxed);
+            });
+            // Clobber stack right after returning to surface any lingering stack use-after-free.
+            let mut clobber = [0xA5u8; 256];
+            std::hint::black_box(&mut clobber);
+            assert!(items.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        }
     });
 }
