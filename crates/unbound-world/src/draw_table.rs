@@ -107,6 +107,8 @@ const GFX_OP_STATE_OVERRIDE: u8 = 18;
 const GFX_OP_INSTANCED_BATCH: u8 = 45;
 const GFX_OP_DRAW_INDEX_RANGE: u8 = 46;
 const GFX_OP_DRAW_INDEX_RANGES: u8 = 52;
+/// `op::DRAW` flag bit matching `unbound_render::commands::Draw.clip.is_some()`.
+const GFX_DRAW_FLAG_CLIP: u8 = 1;
 /// `op::DRAW` flag bit matching `unbound_render::commands::DRAW_FLAG_REUSE_PROPERTIES`.
 const GFX_DRAW_FLAG_REUSE_PROPERTIES: u8 = 32;
 const GFX_PROP_VECTOR_KIND: u8 = 1;
@@ -887,7 +889,10 @@ pub struct NativeVisibleEmitParams {
     pub direct_submit: u8,
     /// When non-zero, masks incoming `visible_slots` with `0x7FFF_FFFF` (for `cull_camera_builtin`).
     pub strip_slot_bits: u8,
-    pub _pad0: [u8; 6],
+    /// When non-zero, stamps `scissor` (`[x, y, width, height]`) and `GFX_DRAW_FLAG_CLIP` on every emitted draw.
+    pub has_scissor: u8,
+    pub _pad0: [u8; 5],
+    pub scissor: [f32; 4],
 }
 
 /// Parameters controlling native shadow/mixed key collection, sorting, batching, and binary emission.
@@ -915,7 +920,10 @@ pub struct NativeShadowEmitParams {
     pub sorting_layer_min: i16,
     pub sorting_layer_max: i16,
     pub is_shadows: u8,
-    pub _pad0: [u8; 3],
+    /// When non-zero, stamps `scissor` (`[x, y, width, height]`) and `GFX_DRAW_FLAG_CLIP` on every emitted draw.
+    pub has_scissor: u8,
+    pub _pad0: [u8; 2],
+    pub scissor: [f32; 4],
 }
 
 /// One output segment of a sorted draw list: either a contiguous slice of pre-encoded `GfxStream`
@@ -3953,6 +3961,7 @@ fn emit_sorted_segments(
     let allow_auto_inst = params.allow_auto_instancing != 0 && !is_builtin_forward;
     let allow_static_coalesce = !is_builtin_forward;
     let srp_set_pass = params.srp_batcher_set_pass != 0;
+    let clip_rect = (params.has_scissor != 0).then_some(params.scissor);
     let default_rlm = params.default_rendering_layer_mask;
     let rlm_str_id = if params.rendering_layer_str_id != 0 {
         params.rendering_layer_str_id
@@ -4185,6 +4194,7 @@ fn emit_sorted_segments(
                 },
                 builtin_sh.as_ref(),
                 head_wind_props,
+                clip_rect,
                 &mut seg_prev_props,
             );
             record_draw_stats(
@@ -4237,6 +4247,7 @@ fn emit_sorted_segments(
                         scale,
                         &string_ids,
                         head_wind_props,
+                        clip_rect,
                     );
                     seg_prev_props = None;
                     if kw_id != 0 && !already_global {
@@ -4397,6 +4408,7 @@ fn emit_sorted_segments(
                     None,
                     None,
                     head_wind_props,
+                    clip_rect,
                     &mut seg_prev_props,
                 );
             }
@@ -4535,6 +4547,7 @@ fn emit_sorted_segments(
                     None,
                     None,
                     head_wind_props,
+                    clip_rect,
                     &mut seg_prev_props,
                 );
             }
@@ -4588,6 +4601,7 @@ fn emit_sorted_segments(
                 None,
                 None,
                 head_wind_props,
+                clip_rect,
                 &mut seg_prev_props,
             );
         }
@@ -5306,7 +5320,9 @@ pub unsafe fn collect_and_emit_visible(
             sorting_layer_min: params.sorting_layer_min,
             sorting_layer_max: params.sorting_layer_max,
             is_shadows: 0,
-            _pad0: [0; 3],
+            has_scissor: params.has_scissor,
+            _pad0: [0; 2],
+            scissor: params.scissor,
         };
         emit_sorted_segments(rw, t_idx, &emit_params, next_seq, &mut out);
     }
@@ -5607,6 +5623,7 @@ fn write_draw_header(
     material: u64,
     pass: i32,
     model: &[f32; 16],
+    clip: Option<[f32; 4]>,
 ) -> usize {
     let mut raw = [0u8; 134];
     raw[0] = GFX_OP_DRAW;
@@ -5623,7 +5640,14 @@ fn write_draw_header(
     raw[93..97].copy_from_slice(&one);
     raw[97..101].copy_from_slice(&one);
     raw[101..105].copy_from_slice(&one);
-    // mainTexture = 0 (105..113), flags = 0 (113), clip = 0 (114..130), prop_count = 0 (130..134)
+    // mainTexture = 0 (105..113), flags (113), clip (114..130), prop_count = 0 (130..134)
+    if let Some(c) = clip {
+        raw[113] = GFX_DRAW_FLAG_CLIP;
+        raw[114..118].copy_from_slice(&c[0].to_le_bytes());
+        raw[118..122].copy_from_slice(&c[1].to_le_bytes());
+        raw[122..126].copy_from_slice(&c[2].to_le_bytes());
+        raw[126..130].copy_from_slice(&c[3].to_le_bytes());
+    }
     let prop_count_pos = buf.len() + 130;
     buf.extend_from_slice(&raw);
     prop_count_pos
@@ -5650,9 +5674,10 @@ fn encode_draw_ex(
     builtin_vertex_lights: Option<(&BuiltinLightStore, f32, f32)>,
     builtin_sh: Option<&[[f32; 4]; 7]>,
     wind_props: &[NativeWindProp],
+    clip: Option<[f32; 4]>,
     prev_props: &mut Option<(usize, usize)>,
 ) {
-    let prop_count_pos = write_draw_header(buf, mesh, submesh, material, pass, model);
+    let prop_count_pos = write_draw_header(buf, mesh, submesh, material, pass, model, clip);
     let mut prop_count = 0u32;
 
     if rendering_layer_mask != default_rlm && rlm_str_id != 0 {
@@ -5872,8 +5897,9 @@ fn encode_builtin_forward_add_draw(
     scale: f32,
     ids: &NativeDrawStringIds,
     wind_props: &[NativeWindProp],
+    clip: Option<[f32; 4]>,
 ) {
-    let prop_count_pos = write_draw_header(buf, mesh, submesh, material, add_pass, model);
+    let prop_count_pos = write_draw_header(buf, mesh, submesh, material, add_pass, model, clip);
     let mut prop_count = 0u32;
 
     if ids.light_color0 != 0 {
@@ -7048,18 +7074,22 @@ mod tests {
         assert_eq!(offset_of!(NativeSortKey, group_level_count), 84);
         assert_eq!(offset_of!(NativeSortKey, sort_flags), 86);
 
-        assert_eq!(size_of::<NativeShadowEmitParams>(), 56);
+        assert_eq!(size_of::<NativeShadowEmitParams>(), 72);
         assert_eq!(offset_of!(NativeShadowEmitParams, stamp), 8);
         assert_eq!(offset_of!(NativeShadowEmitParams, sorting_criteria), 20);
         assert_eq!(offset_of!(NativeShadowEmitParams, direct_submit), 46);
+        assert_eq!(offset_of!(NativeShadowEmitParams, has_scissor), 53);
+        assert_eq!(offset_of!(NativeShadowEmitParams, scissor), 56);
 
-        assert_eq!(size_of::<NativeVisibleEmitParams>(), 96);
+        assert_eq!(size_of::<NativeVisibleEmitParams>(), 112);
         assert_eq!(offset_of!(NativeVisibleEmitParams, stamp), 8);
         assert_eq!(offset_of!(NativeVisibleEmitParams, sorting_criteria), 28);
         assert_eq!(offset_of!(NativeVisibleEmitParams, cam_pos), 48);
         assert_eq!(offset_of!(NativeVisibleEmitParams, cam_axis), 60);
         assert_eq!(offset_of!(NativeVisibleEmitParams, distance_axis_mode), 84);
         assert_eq!(offset_of!(NativeVisibleEmitParams, direct_submit), 88);
+        assert_eq!(offset_of!(NativeVisibleEmitParams, has_scissor), 90);
+        assert_eq!(offset_of!(NativeVisibleEmitParams, scissor), 96);
 
         assert_eq!(size_of::<NativeEmitSegment>(), 88);
         assert_eq!(offset_of!(NativeEmitSegment, first_material), 48);
@@ -8208,7 +8238,9 @@ mod tests {
             sorting_layer_min: 0,
             sorting_layer_max: 0,
             is_shadows: 1,
-            _pad0: [0; 3],
+            has_scissor: 0,
+            _pad0: [0; 2],
+            scissor: [0.0; 4],
         };
         let mut res = NativeShadowEmitResult::default();
         emit_sorted_segments(&mut rw, 0, &params, seq, &mut res);
@@ -8763,5 +8795,91 @@ mod tests {
         let seg2 = &dt.stream_bytes[dt.segments[2].byte_offset as usize
             ..(dt.segments[2].byte_offset + dt.segments[2].byte_len) as usize];
         assert_ne!(seg2[0], GFX_OP_STATE_OVERRIDE);
+    }
+
+    #[test]
+    fn active_scissor_emits_clip_flag_and_rect_preserving_reuse_properties() {
+        let mut rw = RenderWorld::default();
+        rw.draw_string_ids.rendering_layer = 9;
+        let tid = 0usize;
+        rw.draw_tables.resize_with(1, DrawTable::default);
+
+        let e0 = NativeDrawEntry {
+            mesh_handle: 101,
+            material_handle: 201,
+            material_slot: 0,
+            submesh: 0,
+            explicit_pass: -3,
+            forward_add_pass: -1,
+            pass_count: 1,
+            queue: 2000,
+            triangles: 12,
+            vertices: 24,
+            sb_index_start: 0,
+            sb_index_count: 0,
+            rendering_layer_mask: 2,
+            renderer_slot: 0,
+            flags: 0,
+            model: IDENTITY_MATRIX,
+            ..Default::default()
+        };
+        let e1 = NativeDrawEntry {
+            mesh_handle: 102,
+            renderer_slot: 1,
+            ..e0
+        };
+        rw.draw_tables[tid].entries = vec![e0, e1];
+        rw.draw_tables[tid].sort_keys = vec![
+            NativeSortKey {
+                index: 0,
+                sequence: 1,
+                ..Default::default()
+            },
+            NativeSortKey {
+                index: 1,
+                sequence: 2,
+                ..Default::default()
+            },
+        ];
+
+        let scissor = [128.0f32, 256.0, 512.0, 512.0];
+        let params = NativeShadowEmitParams {
+            can_direct_emit: 1,
+            default_rendering_layer_mask: 1,
+            rendering_layer_str_id: 9,
+            is_shadows: 1,
+            has_scissor: 1,
+            scissor,
+            ..Default::default()
+        };
+        let mut out = NativeShadowEmitResult::default();
+        emit_sorted_segments(&mut rw, tid, &params, 10, &mut out);
+
+        let dt = &rw.draw_tables[tid];
+        assert_eq!(dt.segments.len(), 1);
+        assert_eq!(dt.segments[0].draw_commands, 2);
+        let bytes = &dt.stream_bytes;
+        // First draw: header (134) + 1 Vec4 property (4 id + 1 kind + 16 payload = 21) = 155 bytes.
+        assert_eq!(bytes[0], GFX_OP_DRAW);
+        assert_eq!(bytes[113], GFX_DRAW_FLAG_CLIP);
+        for k in 0..4 {
+            let v = f32::from_le_bytes(bytes[114 + k * 4..118 + k * 4].try_into().unwrap());
+            assert_eq!(v, scissor[k]);
+        }
+        // Second draw reuses identical property payload and MUST preserve GFX_DRAW_FLAG_CLIP.
+        let off2 = 134 + 21;
+        assert_eq!(bytes[off2], GFX_OP_DRAW);
+        assert_eq!(
+            bytes[off2 + 113],
+            GFX_DRAW_FLAG_CLIP | GFX_DRAW_FLAG_REUSE_PROPERTIES
+        );
+        for k in 0..4 {
+            let v = f32::from_le_bytes(
+                bytes[off2 + 114 + k * 4..off2 + 118 + k * 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(v, scissor[k]);
+        }
     }
 }

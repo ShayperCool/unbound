@@ -264,8 +264,23 @@ namespace Unbound.Runtime
 
         internal static uint CurrentStreamEpoch => s_StreamEpoch;
 
+        internal static bool HasPendingDrawState =>
+            s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None;
+
         internal static bool HasActiveScissorOrPendingDrawState =>
-            s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None;
+            s_State.Scissor.HasValue || HasPendingDrawState;
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        internal static bool TryGetScissor(out Rect scissor)
+        {
+            if (s_State.Scissor is Rect r)
+            {
+                scissor = r;
+                return true;
+            }
+            scissor = default;
+            return false;
+        }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         internal static uint TryGetInternedPropertyId(int propertyId)
@@ -1664,7 +1679,7 @@ namespace Unbound.Runtime
             ulong argsBuffer, uint argsOffset, ulong mesh, int submesh, ulong material, int pass,
             in Matrix4x4 model, Color color, Dictionary<int, object> properties)
         {
-            if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None
+            if (s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None
                 || properties == null || properties.Count == 0)
                 return false;
             EnsureStreamSync();
@@ -1693,7 +1708,8 @@ namespace Unbound.Runtime
                 s_LastPendingMaterial = material;
             }
             s_PendingDrawOrDispatch = true;
-            byte flags = reuseProps ? DrawFlagReuseProperties : DrawFlagReusePropSet;
+            bool hasScissor = TryGetScissor(out var scissorRect);
+            byte flags = (byte)((hasScissor ? 1 : 0) | (reuseProps ? DrawFlagReuseProperties : DrawFlagReusePropSet));
             int drawBytes = reuseProps ? 130 : 134;
             int totalBytes = 49 + 10 + 18 + drawBytes;
             Reserve(totalBytes);
@@ -1736,7 +1752,7 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(d + 89, color);
                 Unsafe.WriteUnaligned(d + 105, 0UL);
                 d[113] = flags;
-                Unsafe.WriteUnaligned(d + 114, default(Rect));
+                Unsafe.WriteUnaligned(d + 114, hasScissor ? scissorRect : default(Rect));
                 if (reusePropSet) Unsafe.WriteUnaligned(d + 130, reusePropSetId);
             }
             s_Length = pos + totalBytes;
@@ -1977,7 +1993,7 @@ namespace Unbound.Runtime
         internal static void DrawFastNoProps(ulong mesh, int submesh, ulong material, int pass, in Matrix4x4 model,
             bool flipWinding = false, uint indexStart = 0, uint indexCount = 0)
         {
-            if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None)
+            if (s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None)
             {
                 if (indexCount > 0) DrawIndexRange(indexStart, indexCount, 0);
                 Draw(mesh, submesh, material, pass, in model, UnityEngine.Color.white, flipWinding: flipWinding);
@@ -1992,7 +2008,7 @@ namespace Unbound.Runtime
             int passes, long triangles, long vertices, ulong srpKey,
             bool flipWinding = false, uint indexStart = 0, uint indexCount = 0)
         {
-            if (s_State.Scissor.HasValue || s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None)
+            if (s_PendingCommand >= 0 || s_PendingMotion != PendingMotion.None)
             {
                 Unbound.Runtime.Profiling.RenderStats.NextDrawPasses(passes);
                 Unbound.Runtime.Profiling.RenderStats.NextDrawGeometry(triangles, vertices);
@@ -2045,9 +2061,9 @@ namespace Unbound.Runtime
                 Unsafe.WriteUnaligned(dst + 25, model);
                 Unsafe.WriteUnaligned(dst + 89, UnityEngine.Color.white);
                 Unsafe.WriteUnaligned(dst + 105, 0UL);
-                dst[113] = flipWinding ? (byte)4 : (byte)0;
-                Unsafe.WriteUnaligned(dst + 114, 0UL);
-                Unsafe.WriteUnaligned(dst + 122, 0UL);
+                bool hasScissor = TryGetScissor(out var scissorRect);
+                dst[113] = (byte)((hasScissor ? 1 : 0) | (flipWinding ? 4 : 0));
+                Unsafe.WriteUnaligned(dst + 114, hasScissor ? scissorRect : default(Rect));
                 Unsafe.WriteUnaligned(dst + 130, 0u);
             }
             s_Length = pos + totalBytes;

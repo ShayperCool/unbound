@@ -2457,7 +2457,7 @@ namespace Unbound.Runtime
 
                 const PerObjectData UnsupportedNativePerObject = PerObjectData.MotionVectors;
                 bool isShadowsFastCandidate = shadows.HasValue && data.UsedNativeCull
-                    && RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasActiveScissorOrPendingDrawState
+                    && RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasPendingDrawState
                     && drawing.overrideMaterial == null && drawing.overrideShader == null && tagged == null
                     && !splitCull.Excluded && allLayers && includeDefaultBatchLayer
                     && !SortingGroup.HasAnyActive
@@ -2474,7 +2474,7 @@ namespace Unbound.Runtime
 
                 bool isVisibleFastCandidate = !shadows.HasValue && data.UsedNativeCull && data.VisibleSlotCount > 0
                     && data.VisibleSlotsLayoutEpoch == RenderRegistry.Renderers.SlotLayoutEpoch
-                    && RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasActiveScissorOrPendingDrawState
+                    && RenderWorldNative.HasDrawTable && s_ShadowSlotCacheDepth == 0 && !GfxStream.HasPendingDrawState
                     && drawing.overrideMaterial == null && drawing.overrideShader == null
                     && includeDefaultBatchLayer
                     && (drawing.perObjectData & UnsupportedNativePerObject) == 0
@@ -4550,6 +4550,7 @@ namespace Unbound.Runtime
             bool anyFallback = fbKeyCount > 0;
             uint mixRlmStrId = GfxStream.TryGetInternedPropertyId(s_RenderingLayerId);
             uint mixStreamEpoch = GfxStream.CurrentStreamEpoch;
+            bool hasScissor = GfxStream.TryGetScissor(out var activeScissor);
             var mixEp = new NativeShadowEmitParams
             {
                 SequenceStart = s_Sequence,
@@ -4570,6 +4571,8 @@ namespace Unbound.Runtime
                 DirectSubmit = 0,
                 AllSortingLayers = 1,
                 IsShadows = isShadows ? (byte)1 : (byte)0,
+                HasScissor = hasScissor ? (byte)1 : (byte)0,
+                Scissor = activeScissor,
             };
 
             RenderWorldNative.DrawTableSortAndEmitMixed(
@@ -4905,6 +4908,7 @@ namespace Unbound.Runtime
                 Vector3 camAxis = context.Metric == DistanceMetric.CustomAxis ? context.Axis : context.Forward;
                 bool inlineDirectSubmit = canDirectEmit && GfxStream.CanDirectSubmitNative
                     && GfxStream.HasSamePassTags(passTags) && !GfxStream.Pending;
+                bool hasScissor = GfxStream.TryGetScissor(out var activeScissor);
                 var vp = new NativeVisibleEmitParams
                 {
                     SequenceStart = s_Sequence,
@@ -4936,6 +4940,8 @@ namespace Unbound.Runtime
                     PassMode = RenderWorldNative.PassModeSrpTagged,
                     DirectSubmit = inlineDirectSubmit ? (byte)1 : (byte)0,
                     StripSlotBits = 0,
+                    HasScissor = hasScissor ? (byte)1 : (byte)0,
+                    Scissor = activeScissor,
                 };
 
                 long seqBase = s_Sequence;
@@ -4974,6 +4980,8 @@ namespace Unbound.Runtime
                         SortingLayerMin = layers.lowerBound,
                         SortingLayerMax = layers.upperBound,
                         IsShadows = 0,
+                        HasScissor = hasScissor ? (byte)1 : (byte)0,
+                        Scissor = activeScissor,
                     };
                     RenderWorldNative.DrawTableSortAndEmitMixed(table.TableId, in retryEp, ReadOnlySpan<NativeSortKey>.Empty, out res);
                     EmitNativeDirectResult(table, passTags, in res);
@@ -5152,6 +5160,7 @@ namespace Unbound.Runtime
                 uint rlmStrId = GfxStream.TryGetInternedPropertyId(s_RenderingLayerId);
                 bool inlineDirectSubmit = canDirectEmit && GfxStream.CanDirectSubmitNative
                     && GfxStream.HasSamePassTags(passTags) && !GfxStream.Pending;
+                bool hasScissor = GfxStream.TryGetScissor(out var activeScissor);
                 var ep = new NativeShadowEmitParams
                 {
                     SequenceStart = s_Sequence,
@@ -5174,6 +5183,8 @@ namespace Unbound.Runtime
                     SortingLayerMin = layers.lowerBound,
                     SortingLayerMax = layers.upperBound,
                     IsShadows = 1,
+                    HasScissor = hasScissor ? (byte)1 : (byte)0,
+                    Scissor = activeScissor,
                 };
 
                 long seqBase = s_Sequence;
@@ -5434,7 +5445,7 @@ namespace Unbound.Runtime
         {
             if (s_Queued.Count > 0 || Immediate.Queued.Count > 0 || Projector.s_Enabled.Count > 0) return false;
             if (visibleCount <= 0 || visibleSlots == null) return s_Items.Count == 0;
-            if (!RenderWorldNative.HasDrawTable || s_ShadowSlotCacheDepth != 0 || GfxStream.HasActiveScissorOrPendingDrawState)
+            if (!RenderWorldNative.HasDrawTable || s_ShadowSlotCacheDepth != 0 || GfxStream.HasPendingDrawState)
                 return false;
             if (context.BuiltinVisibleLayoutEpoch != RenderRegistry.Renderers.SlotLayoutEpoch
                 || !RenderRegistry.Renderers.EnsureNativeSynced())
@@ -5536,6 +5547,7 @@ namespace Unbound.Runtime
                 bool inlineDirectSubmit = GfxStream.CanDirectSubmitNative && !GfxStream.Pending;
 
                 uint builtinSortCriteria = BuiltinCameraSortCriteria(camera.opaqueSortMode);
+                bool hasScissor = GfxStream.TryGetScissor(out var activeScissor);
                 var vp = new NativeVisibleEmitParams
                 {
                     SequenceStart = s_Sequence,
@@ -5567,6 +5579,8 @@ namespace Unbound.Runtime
                     PassMode = RenderWorldNative.PassModeBuiltinForward,
                     DirectSubmit = inlineDirectSubmit ? (byte)1 : (byte)0,
                     StripSlotBits = 1,
+                    HasScissor = hasScissor ? (byte)1 : (byte)0,
+                    Scissor = activeScissor,
                 };
 
                 long seqBase = s_Sequence;
@@ -5629,6 +5643,8 @@ namespace Unbound.Runtime
                     DirectSubmit = (GfxStream.CanDirectSubmitNative && !GfxStream.Pending) ? (byte)1 : (byte)0,
                     AllSortingLayers = 1,
                     IsShadows = 0,
+                    HasScissor = hasScissor ? (byte)1 : (byte)0,
+                    Scissor = activeScissor,
                 };
                 RenderWorldNative.DrawTableSortAndEmitMixed(table.TableId, in ep, ReadOnlySpan<NativeSortKey>.Empty, out res);
                 EmitNativeDirectResult(table, null, in res, setPassTags: false);

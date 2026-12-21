@@ -206,18 +206,22 @@ namespace UnityEngine.Tests
             Assert.Equal(64, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.Distance)));
             Assert.Equal(84, (int)Marshal.OffsetOf<NativeSortKey>(nameof(NativeSortKey.GroupLevelCount)));
 
-            Assert.Equal(56, Marshal.SizeOf<NativeShadowEmitParams>());
+            Assert.Equal(72, Marshal.SizeOf<NativeShadowEmitParams>());
             Assert.Equal(0, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.SequenceStart)));
             Assert.Equal(32, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.DefaultRenderingLayerMask)));
             Assert.Equal(36, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.RenderingLayerStrId)));
             Assert.Equal(46, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.DirectSubmit)));
+            Assert.Equal(53, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.HasScissor)));
+            Assert.Equal(56, (int)Marshal.OffsetOf<NativeShadowEmitParams>(nameof(NativeShadowEmitParams.Scissor)));
 
-            Assert.Equal(96, Marshal.SizeOf<NativeVisibleEmitParams>());
+            Assert.Equal(112, Marshal.SizeOf<NativeVisibleEmitParams>());
             Assert.Equal(0, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.SequenceStart)));
             Assert.Equal(48, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamPos)));
             Assert.Equal(60, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.CamAxis)));
             Assert.Equal(84, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.AxisMode)));
             Assert.Equal(88, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.DirectSubmit)));
+            Assert.Equal(90, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.HasScissor)));
+            Assert.Equal(96, (int)Marshal.OffsetOf<NativeVisibleEmitParams>(nameof(NativeVisibleEmitParams.Scissor)));
 
             Assert.Equal(88, Marshal.SizeOf<NativeEmitSegment>());
             Assert.Equal(48, (int)Marshal.OffsetOf<NativeEmitSegment>(nameof(NativeEmitSegment.FirstMaterial)));

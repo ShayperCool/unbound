@@ -511,9 +511,10 @@ namespace Unbound.Runtime
         internal short SortingLayerMin;
         internal short SortingLayerMax;
         internal byte IsShadows;
+        internal byte HasScissor;
         internal byte Pad0;
         internal byte Pad1;
-        internal byte Pad2;
+        internal Rect Scissor;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -548,12 +549,13 @@ namespace Unbound.Runtime
         internal byte PassMode;
         internal byte DirectSubmit;
         internal byte StripSlotBits;
+        internal byte HasScissor;
         internal byte Pad0;
         internal byte Pad1;
         internal byte Pad2;
         internal byte Pad3;
         internal byte Pad4;
-        internal byte Pad5;
+        internal Rect Scissor;
     }
 
     [StructLayout(LayoutKind.Sequential)]
