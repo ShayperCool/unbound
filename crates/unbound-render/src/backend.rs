@@ -1350,8 +1350,12 @@ impl<R: Rendering> Backend<R> {
             self.go_direct();
         }
         // Only OpenGL Core has a context of the plugins' to make current (the other devices'
-        // plugins use the device's own interface): the work alone elsewhere.
-        if unbound_graphics::current_device() != unbound_compat::GraphicsDevice::OpenGLCore {
+        // plugins use the device's own interface): the work alone elsewhere. Likewise, before any
+        // renderer or GPU device has been started (e.g. deferred `RenderMode::OnDemand` / `None`),
+        // skip `gl_interop::with` so native plugin load/unload cannot spuriously initialize OpenGL.
+        if (!self.is_installed() && !crate::device::is_started())
+            || unbound_graphics::current_device() != unbound_compat::GraphicsDevice::OpenGLCore
+        {
             return work();
         }
         // Flush any queued texture/target uploads before the plugin inspects the GL share group.
@@ -2658,5 +2662,29 @@ SubShader {
         assert_eq!(after["passes"][0]["name"], "HOT");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pending_plugin_context_does_not_initialize_gl_interop_before_gpu_start() {
+        let _mt = ForcedMultithreadingGuard::new(None);
+        let pending = crate::gl_interop::PENDING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let was_initialized = crate::gl_interop::is_initialized();
+        let backend: Backend<Recorder> = Backend::default();
+        let mut ran_work = false;
+        backend.plugin_context(&mut || ran_work = true);
+        assert!(ran_work);
+        assert!(
+            backend.is_direct(),
+            "plugin_context before install still latches direct mode"
+        );
+        if !was_initialized && !crate::device::is_started() {
+            assert!(
+                !crate::gl_interop::is_initialized(),
+                "plugin_context on a pending backend with no GPU device must not initialize gl_interop"
+            );
+        }
+        drop(pending);
     }
 }

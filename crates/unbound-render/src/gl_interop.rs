@@ -156,6 +156,14 @@ pub fn set_renderer(device: &wgpu::Device) {
 /// The plugins' context, made at the first need; its failure is kept and reported once.
 static INTEROP: std::sync::Mutex<Option<Result<Interop, String>>> = std::sync::Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) fn is_initialized() -> bool {
+    INTEROP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_some()
+}
+
 thread_local! {
     /// This thread runs the renderer (the game's, marked by [`mark_render_thread`]): the context
     /// stays current on it, so that a plugin's OpenGL calls from scripts outside callbacks find

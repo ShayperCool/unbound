@@ -65,6 +65,14 @@ pub struct RenderResources {
 
 /// The renderer's GPU device, made once by [`start`] before the game boots.
 static STARTED: std::sync::Mutex<Option<RenderResources>> = std::sync::Mutex::new(None);
+/// True once any GPU device has been initialized in this process (used by lazy headless modes to
+/// avoid spinning up an OpenGL interop context before any renderer exists).
+static DEVICE_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Returns whether a GPU device has been initialized in this process.
+pub fn is_started() -> bool {
+    DEVICE_STARTED.load(std::sync::atomic::Ordering::Acquire)
+}
 
 /// Forces selection of a wgpu software/fallback adapter (e.g. Mesa Lavapipe / Windows WARP)
 /// when set via `--software-gpu` or `UNBOUND_SOFTWARE_GPU=1`.
@@ -474,6 +482,7 @@ fn start_internal(device: GraphicsDevice, forced: bool, headless: bool) -> bool 
     }
     crate::gl_interop::set_renderer(&resources.device);
     *STARTED.lock().unwrap_or_else(|e| e.into_inner()) = Some(resources);
+    DEVICE_STARTED.store(true, std::sync::atomic::Ordering::Release);
     true
 }
 
