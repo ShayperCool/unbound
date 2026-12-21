@@ -12,13 +12,15 @@ use unbound_project::Project;
 
 fn open(args: &ProjectArgs) -> Result<Project> {
     if args.player {
-        Project::open_with_options(
+        let project = Project::open_with_options(
             &args.project,
             &unbound_project::OpenOptions {
                 skip_non_player_unreplaced_unity: true,
                 ..Default::default()
             },
-        )
+        )?;
+        unbound_build::package_gate::enforce_strict_package_gate_with_logging(&project, false)?;
+        Ok(project)
     } else {
         Project::open(&args.project)
     }

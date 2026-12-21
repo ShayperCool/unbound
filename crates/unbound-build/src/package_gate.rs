@@ -848,6 +848,38 @@ mod tests {
                 explicit_override: false,
                 inspected_unity_root: Some(custom_test_root.clone()),
             },
+            UnreplacedUnityPackage {
+                name: "com.unity.multiplayer.center".into(),
+                requested_version: "1.0.0".into(),
+                requested_major_minor: "1.0".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.collab-proxy".into(),
+                requested_version: "2.11.4".into(),
+                requested_major_minor: "2.11".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.editorcoroutines".into(),
+                requested_version: "1.0.0".into(),
+                requested_major_minor: "1.0".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
+            UnreplacedUnityPackage {
+                name: "com.unity.recorder".into(),
+                requested_version: "5.1.7".into(),
+                requested_major_minor: "5.1".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
         ];
         let project = make_project(&dir, policy.clone(), Vec::new(), unreplaced.clone());
         enforce_strict_package_gate(&project).unwrap();
@@ -858,7 +890,7 @@ mod tests {
             "{:?}",
             audit.missing_runtime
         );
-        assert_eq!(audit.missing_editor_only.len(), 6);
+        assert_eq!(audit.missing_editor_only.len(), 10);
 
         // 2. Adding a runtime package without replacement (even one whose name sounds profiler-
         //    adjacent, such as com.unity.profiling.core) MUST still fail loudly.
@@ -924,7 +956,7 @@ mod tests {
         //    closed to Runtime because `testable: true` allows compiling its test assembly.
         let active_testable_leak = make_project(
             &dir,
-            policy,
+            policy.clone(),
             vec![Package {
                 name: "com.unity.custom.test-helper".into(),
                 version: "1.0.0".into(),
@@ -939,6 +971,47 @@ mod tests {
             Vec::new(),
         );
         assert!(enforce_strict_package_gate(&active_testable_leak).is_err());
+
+        // 6. Security invariant: an ACTIVE `com.unity.recorder` (e.g. via `--package-override
+        //    com.unity.recorder=unity`) is STILL rejected structurally because its `Runtime/`
+        //    asmdef would enter the player build.
+        let recorder_root = dir.join("com.unity.recorder@5.1.7");
+        std::fs::create_dir_all(recorder_root.join("Runtime")).unwrap();
+        std::fs::write(
+            recorder_root.join("package.json"),
+            r#"{"name":"com.unity.recorder","version":"5.1.7"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            recorder_root.join("Runtime/Unity.Recorder.asmdef"),
+            r#"{"name":"Unity.Recorder","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            recorder_root.join("Runtime/RecorderBindings.cs"),
+            "public class RecorderBindings {}\n",
+        )
+        .unwrap();
+        let active_recorder_leak = make_project(
+            &dir,
+            policy,
+            vec![Package {
+                name: "com.unity.recorder".into(),
+                version: "5.1.7".into(),
+                source: PackageSource::Registry,
+                root: recorder_root,
+                testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
+            }],
+            Vec::new(),
+        );
+        let err = enforce_strict_package_gate(&active_recorder_leak)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("com.unity.recorder"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

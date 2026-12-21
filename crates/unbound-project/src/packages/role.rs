@@ -25,13 +25,15 @@ pub enum PackageBuildRole {
 /// readiness auditing — NEVER to allow an active Unity package inside `Project::packages` to
 /// bypass structural inspection or output origin verification.
 ///
-/// Packages that ship genuine game-runtime APIs (such as `com.unity.profiling.core` or
-/// `com.unity.recorder`) are intentionally excluded from this list.
+/// Packages that ship genuine game-runtime APIs (such as `com.unity.profiling.core`,
+/// `com.unity.purchasing`, `com.unity.cinemachine`, or `com.unity.ugui`) are intentionally
+/// excluded from this list.
 pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
     if name.starts_with("com.unity.ide.")
         || name.starts_with("com.unity.test-framework.")
         || name.starts_with("com.unity.toolchain.")
         || name.starts_with("com.unity.sysroot.")
+        || name.starts_with("com.unity.feature.")
     {
         return true;
     }
@@ -44,6 +46,9 @@ pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
             | "com.unity.editorcoroutines"
             | "com.unity.searcher"
             | "com.unity.collab-proxy"
+            | "com.unity.multiplayer.center"
+            | "com.unity.recorder"
+            | "com.unity.bindings.openimageio"
             | "com.unity.performance.profile-analyzer"
             | "com.unity.mobile.android-logcat"
             | "com.unity.device-simulator.devices"
@@ -200,8 +205,8 @@ fn classify_package_role_inner(root: &Path, allow_test_assemblies: bool) -> Pack
                     return PackageBuildRole::Runtime;
                 }
             }
-            "dll" => {
-                if !is_editor_only_dll_plugin(file) {
+            "dll" | "so" | "dylib" | "a" | "aar" | "jar" => {
+                if !is_editor_only_plugin(file, rel, &ext) {
                     return PackageBuildRole::Runtime;
                 }
             }
@@ -342,10 +347,15 @@ fn owned_by_runtime_asmdef(
     owning_asmdef_non_player(file, root, asmdef_non_player) == Some(false)
 }
 
-fn is_editor_only_dll_plugin(file: &Path) -> bool {
-    let Some(plugin) =
-        crate::plugins::read_plugin(file, file.to_string_lossy().into_owned(), false)
-    else {
+fn is_editor_only_plugin(file: &Path, rel: &Path, ext: &str) -> bool {
+    let unity_rel = crate::unity_path(rel);
+    let plugin = if ext == "dll" {
+        crate::plugins::read_plugin(file, unity_rel.clone(), false)
+            .or_else(|| crate::plugins::native_plugin(file, &unity_rel))
+    } else {
+        crate::plugins::native_plugin(file, &unity_rel)
+    };
+    let Some(plugin) = plugin else {
         return false;
     };
     // Strictly editor-only only when enabled for no runtime player platform.
@@ -517,6 +527,98 @@ mod tests {
             PackageBuildRole::Runtime
         );
 
+        // 6. Native plugins: editor-only `.so`/native `.dll` with all player platforms disabled
+        //    classify as EditorOnly; a runtime `.so` (even inside `Editor/`) or `.so` without a
+        //    `.meta` fails closed to Runtime.
+        let editor_native_pkg = dir.join("com.unity.custom.editor-native");
+        std::fs::create_dir_all(editor_native_pkg.join("Plugins/Linux")).unwrap();
+        std::fs::write(
+            editor_native_pkg.join("package.json"),
+            r#"{"name":"com.unity.custom.editor-native","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(editor_native_pkg.join("Plugins/Linux/libTool.so"), b"ELF").unwrap();
+        std::fs::write(
+            editor_native_pkg.join("Plugins/Linux/libTool.so.meta"),
+            r#"fileFormatVersion: 2
+guid: 463def677815a3a408a3f8435fef7057
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      Editor: Editor
+    second:
+      enabled: 1
+      settings:
+        OS: Linux
+  - first:
+      Standalone: Linux64
+    second:
+      enabled: 0
+      settings:
+        CPU: None
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&editor_native_pkg),
+            PackageBuildRole::EditorOnly
+        );
+
+        let runtime_native_in_editor = dir.join("com.unity.custom.runtime-native-in-editor");
+        std::fs::create_dir_all(runtime_native_in_editor.join("Editor")).unwrap();
+        std::fs::write(
+            runtime_native_in_editor.join("package.json"),
+            r#"{"name":"com.unity.custom.runtime-native-in-editor","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(runtime_native_in_editor.join("Editor/libLeak.so"), b"ELF").unwrap();
+        std::fs::write(
+            runtime_native_in_editor.join("Editor/libLeak.so.meta"),
+            r#"fileFormatVersion: 2
+guid: 563def677815a3a408a3f8435fef7057
+PluginImporter:
+  platformData:
+  - first:
+      Any: 
+    second:
+      enabled: 0
+      settings: {}
+  - first:
+      Standalone: Linux64
+    second:
+      enabled: 1
+      settings:
+        CPU: x86_64
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&runtime_native_in_editor),
+            PackageBuildRole::Runtime
+        );
+
+        let native_without_meta = dir.join("com.unity.custom.native-no-meta");
+        std::fs::create_dir_all(native_without_meta.join("Plugins/Linux")).unwrap();
+        std::fs::write(
+            native_without_meta.join("package.json"),
+            r#"{"name":"com.unity.custom.native-no-meta","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            native_without_meta.join("Plugins/Linux/libNoMeta.so"),
+            b"ELF",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_package_role(&native_without_meta),
+            PackageBuildRole::Runtime
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -531,6 +633,10 @@ mod tests {
             "com.unity.test-framework",
             "com.unity.test-framework.performance",
             "com.unity.collab-proxy",
+            "com.unity.multiplayer.center",
+            "com.unity.recorder",
+            "com.unity.bindings.openimageio",
+            "com.unity.feature.development",
             "com.unity.searcher",
             "com.unity.editorcoroutines",
             "com.unity.performance.profile-analyzer",
@@ -561,11 +667,12 @@ mod tests {
         // Runtime Unity packages must NEVER be treated as well-known non-player packages.
         for runtime_pkg in [
             "com.unity.profiling.core",
-            "com.unity.recorder",
+            "com.unity.purchasing",
             "com.unity.ads",
             "com.unity.cinemachine",
             "com.unity.inputsystem",
             "com.unity.ugui",
+            "com.unity.addressables",
             "com.unity.render-pipelines.universal",
             "com.unity.services.economy",
             "com.unity.visualscripting",
