@@ -774,6 +774,39 @@ namespace UnityEngine.UIElements
 
             public static BindingResult UpdateUI(DataBinding binding, in BindingContext context, object value)
             {
+                switch (value)
+                {
+                    case bool v: return binding.UpdateUI(context, ref v);
+                    case int v: return binding.UpdateUI(context, ref v);
+                    case uint v: return binding.UpdateUI(context, ref v);
+                    case long v: return binding.UpdateUI(context, ref v);
+                    case ulong v: return binding.UpdateUI(context, ref v);
+                    case short v: return binding.UpdateUI(context, ref v);
+                    case ushort v: return binding.UpdateUI(context, ref v);
+                    case byte v: return binding.UpdateUI(context, ref v);
+                    case sbyte v: return binding.UpdateUI(context, ref v);
+                    case float v: return binding.UpdateUI(context, ref v);
+                    case double v: return binding.UpdateUI(context, ref v);
+                    case decimal v: return binding.UpdateUI(context, ref v);
+                    case char v: return binding.UpdateUI(context, ref v);
+                    case string v: return binding.UpdateUI(context, ref v);
+                    case Color v: return binding.UpdateUI(context, ref v);
+                    case Color32 v: return binding.UpdateUI(context, ref v);
+                    case Vector2 v: return binding.UpdateUI(context, ref v);
+                    case Vector3 v: return binding.UpdateUI(context, ref v);
+                    case Vector4 v: return binding.UpdateUI(context, ref v);
+                    case Vector2Int v: return binding.UpdateUI(context, ref v);
+                    case Vector3Int v: return binding.UpdateUI(context, ref v);
+                    case Rect v: return binding.UpdateUI(context, ref v);
+                    case RectInt v: return binding.UpdateUI(context, ref v);
+                    case Bounds v: return binding.UpdateUI(context, ref v);
+                    case BoundsInt v: return binding.UpdateUI(context, ref v);
+                    case Quaternion v: return binding.UpdateUI(context, ref v);
+                    case Length v: return binding.UpdateUI(context, ref v);
+                    case Angle v: return binding.UpdateUI(context, ref v);
+                    case TimeValue v: return binding.UpdateUI(context, ref v);
+                    case StyleKeyword v: return binding.UpdateUI(context, ref v);
+                }
                 var type = value.GetType();
                 if (!s_Invokers.TryGetValue(type, out var invoker))
                 {
