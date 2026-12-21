@@ -1057,7 +1057,9 @@ namespace UnityEngine
                 {
                     // Evaluate the actual curves once per source update, before the audio thread.
                     // A one-value rolloff table uses the existing packet layout and storage.
-                    m_RolloffTable = m_RolloffMode == AudioRolloffMode.Custom ? new float[1] : null;
+                    m_RolloffTable = m_RolloffMode == AudioRolloffMode.Custom
+                        ? (m_RolloffTable != null && m_RolloffTable.Length == 1 ? m_RolloffTable : new float[1])
+                        : null;
                     m_SpatialBlendTable = null;
                     m_SpreadTable = null;
                 }
@@ -1161,7 +1163,7 @@ namespace UnityEngine
             bool isOwnHandle = handle == m_Handle && handle != 0;
             bool hasRolloffScalar = m_RolloffTable != null && packet.CurveLength == 1;
             int rolloffBits = hasRolloffScalar ? BitConverter.SingleToInt32Bits(m_RolloffTable[0]) : 0;
-            bool canCompare = isOwnHandle && !curvesRebuilt && filterCount == 0 && m_LastFilterCount == 0
+            bool canCompare = isOwnHandle && (!curvesRebuilt || Compat.AudioSpatialStereoMeasured) && filterCount == 0 && m_LastFilterCount == 0
                 && m_SpatialBlendTable == null && m_SpreadTable == null
                 && (m_RolloffTable == null || hasRolloffScalar);
             bool unchanged = canCompare
