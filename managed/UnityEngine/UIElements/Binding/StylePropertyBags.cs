@@ -144,14 +144,6 @@ namespace Unbound.UIElements
             PropertyBag.RegisterList<StyleList<TimeValue>, TimeValue>();
         }
 
-        /// <summary>The T of a Style* type's IStyleValue&lt;T&gt;.</summary>
-        internal static Type StyleValueType(Type styleType)
-        {
-            foreach (var i in styleType.GetInterfaces())
-                if (i.IsGenericType && i.GetGenericTypeDefinition() == typeof(IStyleValue<>)) return i.GetGenericArguments()[0];
-            throw new InvalidOperationException(styleType + " is not a style value");
-        }
-
         static void RegisterStyleType<TStyle, TValue>() where TStyle : struct, IStyleValue<TValue>
         {
             PropertyBag.Register(new StyleValuePropertyBag<TStyle, TValue>());
