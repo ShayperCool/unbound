@@ -475,5 +475,51 @@ namespace UnityEngine.Tests
                 if (loaded?.MainObject != null) Object.DestroyImmediate(loaded.MainObject, true);
             }
         }
+
+        [Fact]
+        public void ComputeShaderImporter_PackedRawBinUsesUnityAssetPathAsFileKey()
+        {
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-cs-raw-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempDir);
+            LoadedFile packedLoaded = null;
+            LoadedFile normalLoaded = null;
+            try
+            {
+                const string source = "#pragma kernel MainUploadScatterInstances\n#pragma kernel OccluderDepthDownscale\n";
+                string rawBin = System.IO.Path.Combine(tempDir, "0123456789abcdef0123456789abcdef.bin");
+                System.IO.File.WriteAllText(rawBin, source);
+                const string unityPath = "Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/OccluderDepthDownscale.compute";
+                packedLoaded = Unbound.Runtime.ComputeShaderImporter.Import(new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = "0123456789abcdef0123456789abcdef",
+                    Path = unityPath,
+                    File = rawBin,
+                    Kind = "compute",
+                });
+                var packedCs = Assert.IsType<ComputeShader>(packedLoaded.MainObject);
+                Assert.Equal(unityPath, packedCs.m_File);
+                Assert.True(packedCs.HasKernel("OccluderDepthDownscale"));
+
+                // Control: a regular on-disk .compute file retains its disk path for runtime compilation.
+                string normalCompute = System.IO.Path.Combine(tempDir, "Scatter.compute");
+                System.IO.File.WriteAllText(normalCompute, source);
+                normalLoaded = Unbound.Runtime.ComputeShaderImporter.Import(new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = "11111111111111111111111111111111",
+                    Path = "Assets/Shaders/Scatter.compute",
+                    File = normalCompute,
+                    Kind = "compute",
+                });
+                var normalCs = Assert.IsType<ComputeShader>(normalLoaded.MainObject);
+                Assert.Equal(normalCompute, normalCs.m_File);
+                Assert.True(normalCs.HasKernel("MainUploadScatterInstances"));
+            }
+            finally
+            {
+                if (packedLoaded?.MainObject != null) Object.DestroyImmediate(packedLoaded.MainObject, true);
+                if (normalLoaded?.MainObject != null) Object.DestroyImmediate(normalLoaded.MainObject, true);
+                if (System.IO.Directory.Exists(tempDir)) System.IO.Directory.Delete(tempDir, true);
+            }
+        }
     }
 }

@@ -1283,7 +1283,7 @@ fn main() {
         formats: &[(String, String)],
     ) -> Result<Arc<KernelGpu>, String> {
         let compiled = if let Some(bundle) = self.shaders.compiled.precompiled()
-            && let Some(hit) = bundle.lookup_compute(file, kernel, keywords)
+            && let Some(hit) = lookup_precompiled_compute_kernel(bundle, file, kernel, keywords)
         {
             specialize_precompiled_kernel_formats(hit, formats)
         } else {
@@ -2241,6 +2241,124 @@ pub(super) fn encode_copy(encoder: &mut wgpu::CommandEncoder, c: &BufferCopyOp) 
     );
 }
 
+/// Extracts normalized bundle-relative compute shader lookup keys from an on-device path
+/// (such as a randomized iOS Simulator/device container path
+/// `<container>/<App>.app/Data/unbound/raw/<hash>.bin`), in lookup priority order.
+pub(crate) fn precompiled_compute_bundle_keys(file: &str) -> Vec<String> {
+    let slash = file.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    let mut keys = Vec::new();
+    let mut push = |candidate: String| {
+        let c = candidate.trim_start_matches('/').to_string();
+        if !c.is_empty() && !keys.iter().any(|k| k == &c) {
+            keys.push(c);
+        }
+    };
+
+    if let Some(idx) = lower.rfind("/data/unbound/") {
+        let after_data = &lower[idx + "/data/".len()..];
+        let after_unbound = &lower[idx + "/data/unbound/".len()..];
+        push(after_unbound.to_string());
+        push(after_data.to_string());
+        push(lower[idx + 1..].to_string());
+    } else if let Some(idx) = lower.rfind("/unbound/") {
+        let after_unbound = &lower[idx + "/unbound/".len()..];
+        push(after_unbound.to_string());
+        push(lower[idx + 1..].to_string());
+    }
+    if let Some(idx) = lower.rfind("/raw/") {
+        push(lower[idx + 1..].to_string());
+    }
+    keys
+}
+
+struct CachedResourcesJsonMap {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    by_raw_path: FxHashMap<String, String>,
+}
+
+fn resolve_packed_raw_compute_unity_path(file: &str) -> Option<String> {
+    let slash = file.replace('\\', "/");
+    let lower = slash.to_ascii_lowercase();
+    let marker = "/unbound/raw/";
+    let idx = lower.rfind(marker)?;
+    let unbound_dir = std::path::Path::new(&slash[..idx + "/unbound".len()]);
+    let raw_rel = &lower[idx + "/unbound/".len()..];
+    let res_path = unbound_dir.join("resources.json");
+    let meta = std::fs::metadata(&res_path).ok()?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
+
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedResourcesJsonMap>>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.path == res_path
+            && cached.len == len
+            && cached.modified == modified
+        {
+            return cached.by_raw_path.get(raw_rel).cloned();
+        }
+    }
+
+    let text = std::fs::read_to_string(&res_path).ok()?;
+    let root: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let mut by_raw_path = FxHashMap::default();
+    if let Some(assets) = root.get("assets").and_then(serde_json::Value::as_object) {
+        for entry in assets.values() {
+            if let (Some(raw_p), Some(unity_p)) = (
+                entry.get("raw_path").and_then(serde_json::Value::as_str),
+                entry.get("path").and_then(serde_json::Value::as_str),
+            ) && !raw_p.is_empty()
+                && !unity_p.is_empty()
+            {
+                by_raw_path.insert(
+                    raw_p.replace('\\', "/").to_ascii_lowercase(),
+                    unity_p.to_string(),
+                );
+            }
+        }
+    }
+    let found = by_raw_path.get(raw_rel).cloned();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedResourcesJsonMap {
+        path: res_path,
+        len,
+        modified,
+        by_raw_path,
+    });
+    found
+}
+
+/// Looks up a precompiled compute kernel in `bundle`, normalizing randomized iOS/mobile
+/// app-container paths (`<container>/Data/unbound/raw/<hash>.bin`) to bundle-relative keys
+/// and resolving packed raw compute hashes via sibling `resources.json` when present.
+pub(crate) fn lookup_precompiled_compute_kernel(
+    bundle: &unbound_shaders::bundle::PrecompiledShaderIndex,
+    file: &str,
+    kernel: &str,
+    keywords: &[String],
+) -> Option<Arc<CompiledKernel>> {
+    if let Some(hit) = bundle.lookup_compute(file, kernel, keywords) {
+        return Some(hit);
+    }
+    for candidate in precompiled_compute_bundle_keys(file) {
+        if let Some(hit) = bundle.lookup_compute(&candidate, kernel, keywords) {
+            return Some(hit);
+        }
+    }
+    if let Some(unity_path) = resolve_packed_raw_compute_unity_path(file)
+        && let Some(hit) = bundle.lookup_compute(&unity_path, kernel, keywords)
+    {
+        return Some(hit);
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -2440,5 +2558,130 @@ mod tests {
             ResourceKind::StorageTexture { format, .. } => assert_eq!(format, "Rgb10a2Unorm"),
             other => panic!("unexpected resource kind: {other:?}"),
         }
+    }
+
+    #[test]
+    fn lookup_precompiled_compute_kernel_resolves_randomized_ios_container_paths() {
+        use unbound_shaders::bundle::{
+            PrecompiledComputeKernel, PrecompiledShaderBundle, PrecompiledShaderIndex,
+        };
+
+        let make_kernel = |file: &str, kernel: &str| PrecompiledComputeKernel {
+            file: file.into(),
+            kernel: kernel.into(),
+            keywords: Vec::new(),
+            compiled: CompiledKernel {
+                wgsl: format!("// {file}::{kernel}"),
+                entry: kernel.into(),
+                workgroup_size: [8, 8, 1],
+                blocks: Vec::new(),
+                resources: Vec::new(),
+                keywords: Vec::new(),
+            },
+        };
+
+        let hash_raw = "0123456789abcdef0123456789abcdef";
+        let hash_unbound = "fedcba9876543210fedcba9876543210";
+        let hash_mapped = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let bundle = PrecompiledShaderIndex::from_bundle(PrecompiledShaderBundle {
+            device: "Metal".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: Vec::new(),
+            variants: Vec::new(),
+            compute_kernels: vec![
+                make_kernel(&format!("raw/{hash_raw}.bin"), "MainUploadScatterInstances"),
+                make_kernel(
+                    &format!("unbound/raw/{hash_unbound}.bin"),
+                    "ScatterUpdateProbesMain",
+                ),
+                make_kernel(
+                    "Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/OccluderDepthDownscale.compute",
+                    "OccluderDepthDownscale",
+                ),
+            ],
+        });
+
+        // Randomized iOS Simulator and device container UUIDs must both resolve `raw/<hash>.bin`
+        // and `unbound/raw/<hash>.bin` bundle keys.
+        let sim_path = format!(
+            "/Users/dev/Library/Developer/CoreSimulator/Devices/11111111-2222-3333-4444-555555555555/data/Containers/Bundle/Application/AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE/App.app/Data/unbound/raw/{hash_raw}.bin"
+        );
+        let device_path = format!(
+            "/private/var/containers/Bundle/Application/99999999-8888-7777-6666-555555555555/App.app/Data/unbound/raw/{hash_raw}.bin"
+        );
+        let sim_hit = lookup_precompiled_compute_kernel(
+            &bundle,
+            &sim_path,
+            "MainUploadScatterInstances",
+            &[],
+        )
+        .expect("simulator container path should resolve raw/<hash>.bin");
+        assert_eq!(sim_hit.entry, "MainUploadScatterInstances");
+        let dev_hit = lookup_precompiled_compute_kernel(
+            &bundle,
+            &device_path,
+            "MainUploadScatterInstances",
+            &[],
+        )
+        .expect("device container path should resolve raw/<hash>.bin");
+        assert_eq!(dev_hit.entry, "MainUploadScatterInstances");
+
+        let unbound_prefixed_path = format!(
+            "/var/containers/Bundle/Application/12345678-0000-0000-0000-000000000000/App.app/Data/unbound/raw/{hash_unbound}.bin"
+        );
+        let hit2 = lookup_precompiled_compute_kernel(
+            &bundle,
+            &unbound_prefixed_path,
+            "ScatterUpdateProbesMain",
+            &[],
+        )
+        .expect("container path should resolve unbound/raw/<hash>.bin");
+        assert_eq!(hit2.entry, "ScatterUpdateProbesMain");
+
+        // Packed iOS `Data/unbound/raw/<guid>.bin` mapped through sibling `resources.json` resolves
+        // kernels indexed by their Unity asset path (`Packages/.../*.compute`).
+        let temp_root =
+            std::env::temp_dir().join(format!("unbound-render-ios-compute-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_root);
+        let unbound_dir = temp_root.join("App.app/Data/unbound");
+        std::fs::create_dir_all(unbound_dir.join("raw")).unwrap();
+        std::fs::write(
+            unbound_dir.join("resources.json"),
+            serde_json::json!({
+                "assets": {
+                    hash_mapped: {
+                        "path": "Packages/com.unity.render-pipelines.universal/Shaders/PostProcessing/OccluderDepthDownscale.compute",
+                        "raw_path": format!("raw/{hash_mapped}.bin"),
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mapped_raw = unbound_dir.join(format!("raw/{hash_mapped}.bin"));
+        let mapped_hit = lookup_precompiled_compute_kernel(
+            &bundle,
+            &mapped_raw.to_string_lossy(),
+            "OccluderDepthDownscale",
+            &[],
+        )
+        .expect("packed raw compute path should resolve via sibling resources.json");
+        assert_eq!(mapped_hit.entry, "OccluderDepthDownscale");
+        let _ = std::fs::remove_dir_all(&temp_root);
+
+        // Negative control: unknown raw hash or wrong kernel name returns None.
+        assert!(
+            lookup_precompiled_compute_kernel(
+                &bundle,
+                "/var/containers/Bundle/Application/UUID/App.app/Data/unbound/raw/deadbeef.bin",
+                "MainUploadScatterInstances",
+                &[],
+            )
+            .is_none()
+        );
+        assert!(
+            lookup_precompiled_compute_kernel(&bundle, &sim_path, "NonExistentKernel", &[],)
+                .is_none()
+        );
     }
 }
