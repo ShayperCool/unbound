@@ -275,6 +275,15 @@ namespace Unbound.UIElements
             return copy;
         }
 
+        internal static string FormatEditorResourcePathRequest(string path) =>
+            "{\"path\":\"" + JsonEncodedText.Encode(path ?? string.Empty).Value + "\"}";
+
+        internal static string FormatEditorResourceNameRequest(string name) =>
+            "{\"name\":\"" + JsonEncodedText.Encode(name ?? string.Empty).Value + "\"}";
+
+        internal static string FormatEditorResourcePathIdRequest(long pathId) =>
+            string.Create(CultureInfo.InvariantCulture, $"{{\"pathId\":{pathId}}}");
+
         /// <summary>A resource of the Editor by its path (EditorGUIUtility.Load).</summary>
         internal static Object EditorLoad(string path)
         {
@@ -284,7 +293,7 @@ namespace Unbound.UIElements
                 id = 0;
                 try
                 {
-                    var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { path }));
+                    var json = Native.Call("editor-resource", FormatEditorResourcePathRequest(path));
                     using var doc = JsonDocument.Parse(json);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object) id = doc.RootElement.GetProperty("pathId").GetInt64();
                 }
@@ -309,7 +318,7 @@ namespace Unbound.UIElements
                 id = 0;
                 try
                 {
-                    var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { name }));
+                    var json = Native.Call("editor-resource", FormatEditorResourceNameRequest(name));
                     using var doc = JsonDocument.Parse(json);
                     if (doc.RootElement.ValueKind == JsonValueKind.Object) id = doc.RootElement.GetProperty("pathId").GetInt64();
                 }
@@ -330,7 +339,7 @@ namespace Unbound.UIElements
             Object obj = null;
             try
             {
-                var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { pathId }));
+                var json = Native.Call("editor-resource", FormatEditorResourcePathIdRequest(pathId));
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 int classId = root.GetProperty("classId").GetInt32();
@@ -483,7 +492,7 @@ namespace Unbound.UIElements
         {
             try
             {
-                var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { pathId }));
+                var json = Native.Call("editor-resource", FormatEditorResourcePathIdRequest(pathId));
                 using var doc = JsonDocument.Parse(json);
                 var root = doc.RootElement;
                 int classId = root.GetProperty("classId").GetInt32();
@@ -543,7 +552,7 @@ namespace Unbound.UIElements
 
         static void AttachChildFromTransform(Transform parent, long transformPathId)
         {
-            var json = Native.Call("editor-resource", JsonSerializer.Serialize(new { pathId = transformPathId }));
+            var json = Native.Call("editor-resource", FormatEditorResourcePathIdRequest(transformPathId));
             using var doc = JsonDocument.Parse(json);
             var fields = doc.RootElement.GetProperty("fields");
             if (!fields.TryGetProperty("m_GameObject", out var goRef) || !goRef.TryGetProperty("fileID", out var fid))
