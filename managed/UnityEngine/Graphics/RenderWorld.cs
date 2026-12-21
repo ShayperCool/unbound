@@ -734,7 +734,7 @@ namespace Unbound.Runtime
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct RenderWorldApi
     {
-        internal const uint CurrentVersion = 10;
+        internal const uint CurrentVersion = 11;
 
         internal uint Version;
         internal delegate* unmanaged[Cdecl]<ulong*> TransformEpochPtr;
@@ -783,6 +783,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<uint, ulong, void> RendererSetSceneCullingMask;
         internal delegate* unmanaged[Cdecl]<NativeWindProfileRange*, uint, NativeWindProp*, uint, void> DrawTableSetWindProfiles;
         internal delegate* unmanaged[Cdecl]<uint, NativeStateOverride*, uint, void> DrawTableSetTaggedBlocks;
+        internal delegate* unmanaged[Cdecl]<uint*, float*, float*, uint, void> RendererSetWorldBoundsBatch;
     }
 
     /// <summary>
@@ -853,6 +854,9 @@ namespace Unbound.Runtime
         static int[] s_LightIndicesScratch = new int[1024];
         static byte[] s_LightInLightmapScratch = new byte[1024];
         static int[] s_ProbeIndicesScratch = new int[512];
+        static uint[] s_WorldBoundsSlotsScratch = new uint[256];
+        static Vector3[] s_WorldBoundsCentersScratch = new Vector3[256];
+        static Vector3[] s_WorldBoundsExtentsScratch = new Vector3[256];
 
         // Dynamic-bounds renderers (SkinnedMeshRenderer, ParticleSystemRenderer, TrailRenderer,
         // LineRenderer, BillboardRenderer, VFXRenderer, TilemapRenderer, SpriteShapeRenderer,
@@ -1569,6 +1573,8 @@ namespace Unbound.Runtime
             try
             {
                 ParticleSystemRenderer.PrepareBoundsBatchNative(s_DynamicRenderers, maskToSync, prepare);
+                bool canBatchBounds = api->RendererSetWorldBoundsBatch != null;
+                int batchCount = 0;
                 for (int i = 0; i < s_DynamicRenderers.Count; i++)
                 {
                     var r = s_DynamicRenderers[i];
@@ -1579,13 +1585,48 @@ namespace Unbound.Runtime
                     bool nothingToDraw = r.NothingToDraw;
                     if (prepare && !nothingToDraw) r.PrepareCullingBounds();
                     var b = useCullingBounds ? r.CullingBounds : r.BoundsFast;
-                    UpdateRendererWorldBounds(r, in b);
+                    if (canBatchBounds)
+                    {
+                        Vector3 c = b.center, e = b.extents;
+                        if (!r.m_HasNativeWorldBounds
+                            || !FloatBits.Same(r.m_LastNativeWorldCenter, c)
+                            || !FloatBits.Same(r.m_LastNativeWorldExtents, e))
+                        {
+                            r.m_LastNativeWorldCenter = c;
+                            r.m_LastNativeWorldExtents = e;
+                            r.m_HasNativeWorldBounds = true;
+                            if (batchCount >= s_WorldBoundsSlotsScratch.Length)
+                            {
+                                int next = s_WorldBoundsSlotsScratch.Length * 2;
+                                Array.Resize(ref s_WorldBoundsSlotsScratch, next);
+                                Array.Resize(ref s_WorldBoundsCentersScratch, next);
+                                Array.Resize(ref s_WorldBoundsExtentsScratch, next);
+                            }
+                            s_WorldBoundsSlotsScratch[batchCount] = (uint)r.m_NativeRenderSlot;
+                            s_WorldBoundsCentersScratch[batchCount] = c;
+                            s_WorldBoundsExtentsScratch[batchCount] = e;
+                            batchCount++;
+                        }
+                    }
+                    else
+                    {
+                        UpdateRendererWorldBounds(r, in b);
+                    }
                     bool trusts = prepare ? FrameBuilder.Culler.TrustsBounds(r) : FrameBuilder.Culler.TrustsBoundsFast(r);
                     if (nothingToDraw != r.m_LastNativeNothingToDraw || trusts != r.m_LastNativeTrustsBounds)
                     {
                         r.m_LastNativeNothingToDraw = nothingToDraw;
                         r.m_LastNativeTrustsBounds = trusts;
                         UpdateRendererMeta(r);
+                    }
+                }
+                if (batchCount > 0)
+                {
+                    fixed (uint* sp = s_WorldBoundsSlotsScratch)
+                    fixed (Vector3* cp = s_WorldBoundsCentersScratch)
+                    fixed (Vector3* ep = s_WorldBoundsExtentsScratch)
+                    {
+                        api->RendererSetWorldBoundsBatch(sp, (float*)cp, (float*)ep, (uint)batchCount);
                     }
                 }
             }

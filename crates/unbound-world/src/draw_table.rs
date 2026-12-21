@@ -5051,7 +5051,13 @@ pub unsafe fn cull_and_emit_shadow_split(
                 }
                 DRAW_SLOT_SKIP => {}
                 DRAW_SLOT_FALLBACK => {
-                    dt.fallback_scratch.push(slot as u32);
+                    let meta = dt.slots[slot];
+                    if meta.model_version == 0
+                        || ((meta.model_slot as i32) - 1 <= range_high
+                            && (meta.model_version - 1) >= range_low)
+                    {
+                        dt.fallback_scratch.push(slot as u32);
+                    }
                 }
                 _ => {
                     dt.uncached_scratch.push(slot as u32);
@@ -5277,7 +5283,13 @@ pub unsafe fn collect_and_emit_visible(
                 }
                 DRAW_SLOT_SKIP => {}
                 DRAW_SLOT_FALLBACK => {
-                    dt.fallback_scratch.push(raw_slot);
+                    let meta = dt.slots[slot];
+                    if meta.model_version == 0
+                        || ((meta.model_slot as i32) - 1 <= range_high
+                            && (meta.model_version - 1) >= range_low)
+                    {
+                        dt.fallback_scratch.push(raw_slot);
+                    }
                 }
                 _ => {
                     dt.uncached_scratch.push(raw_slot);
@@ -8881,5 +8893,107 @@ mod tests {
             );
             assert_eq!(v, scissor[k]);
         }
+    }
+
+    #[test]
+    fn fallback_queue_range_filters_out_of_range_visible_slots_and_preserves_unbounded() {
+        let mut rw = RenderWorld::default();
+        rw.draw_tables.resize_with(1, DrawTable::default);
+        let mut seq = 0i64;
+        rw.draw_tables[0].set_slot(
+            0,
+            1,
+            DRAW_SLOT_FALLBACK,
+            ptr::null_mut(),
+            3001,
+            3001,
+            &[],
+            None,
+            false,
+            0,
+            5000,
+            true,
+            0,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        rw.draw_tables[0].set_slot(
+            1,
+            1,
+            DRAW_SLOT_FALLBACK,
+            ptr::null_mut(),
+            2001,
+            3001,
+            &[],
+            None,
+            false,
+            0,
+            5000,
+            true,
+            0,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        rw.draw_tables[0].set_slot(
+            2,
+            1,
+            DRAW_SLOT_FALLBACK,
+            ptr::null_mut(),
+            0,
+            0,
+            &[],
+            None,
+            false,
+            0,
+            5000,
+            true,
+            0,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        for _ in 0..3 {
+            rw.renderers
+                .flags
+                .push(RENDERER_FLAG_ALIVE | crate::render_world::RENDERER_FLAG_ACTIVE);
+            rw.renderers
+                .shadow_modes
+                .push(crate::render_world::SHADOW_CASTING_ON);
+            rw.renderers.layers.push(0);
+            rw.renderers.rendering_layer_masks.push(1);
+            rw.renderers.sorting_layer_values.push(0);
+            rw.renderers.sorting_group_slots.push(-1);
+        }
+
+        let vis = [0u32, 1, 2];
+        let opaque_p = NativeVisibleEmitParams {
+            stamp: 1,
+            layer_mask: u32::MAX,
+            rendering_layer_mask: u32::MAX,
+            range_low: 0,
+            range_high: 2500,
+            all_sorting_layers: 1,
+            use_queue: 1,
+            can_direct_emit: 1,
+            pass_mode: PASS_MODE_SRP_TAGGED,
+            ..Default::default()
+        };
+        let res_opaque = unsafe { collect_and_emit_visible(&mut rw, 0, &vis, &opaque_p) };
+        assert_eq!(res_opaque.fallback_count, 2);
+        assert_eq!(rw.draw_tables[0].fallback_scratch, vec![1, 2]);
+
+        let trans_p = NativeVisibleEmitParams {
+            range_low: 2501,
+            range_high: 5000,
+            ..opaque_p
+        };
+        let res_trans = unsafe { collect_and_emit_visible(&mut rw, 0, &vis, &trans_p) };
+        assert_eq!(res_trans.fallback_count, 3);
+        assert_eq!(rw.draw_tables[0].fallback_scratch, vec![0, 1, 2]);
     }
 }

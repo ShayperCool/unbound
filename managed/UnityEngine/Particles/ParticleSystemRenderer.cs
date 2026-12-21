@@ -451,6 +451,8 @@ namespace UnityEngine
             }
         }
 
+        internal bool HasTrailsEnabled => System != null && System.m_Trails.enabled;
+
         ParticleSystem m_CachedLocalBoundsSystem;
         Transform m_CachedLocalBoundsTransform;
         int m_CachedLocalBoundsVersion = -1;
@@ -1085,7 +1087,7 @@ namespace UnityEngine
             if (material == null) return;
             // A renderer list that leaves the draw out gets no geometry built for it (the system
             // still requests its streams, as building them would).
-            if (FrameBuilder.CollectingListDrops(material))
+            if (FrameBuilder.CollectingListDrops(material, out bool preFiltered))
             {
                 RequestStreams(ps);
                 return;
@@ -1132,7 +1134,14 @@ namespace UnityEngine
                 Sequence = FrameBuilder.NextSequence(),
                 Masked = this,
                 Groups = FrameBuilder.GroupsOf(this, camera),
+                PreFiltered = preFiltered,
             });
+        }
+
+        internal void RequestStreamsIfPresent()
+        {
+            var ps = System;
+            if (ps != null) RequestStreams(ps);
         }
 
         /// <summary>The system keeps the optional per-particle sums the renderer's vertex streams
@@ -1152,7 +1161,7 @@ namespace UnityEngine
         {
             if (!ps.m_Trails.enabled || (ps.m_Trails.mode == ParticleSystemTrailMode.PerParticle && ps.m_TrailList.Count == 0)) return;
             var material = trailMaterial;
-            if (material == null || FrameBuilder.CollectingListDrops(material)) return;
+            if (material == null || FrameBuilder.CollectingListDrops(material, out bool preFiltered)) return;
             ulong trailMeshHandle;
             long trailTris, trailVerts;
             if (Native.HasUploadParticleMeshNative && ParticleMeshNative.HasNativeBuffers)
@@ -1183,6 +1192,7 @@ namespace UnityEngine
                 Sequence = FrameBuilder.NextSequence(),
                 Masked = this,
                 Groups = FrameBuilder.GroupsOf(this, camera),
+                PreFiltered = preFiltered,
             });
         }
 

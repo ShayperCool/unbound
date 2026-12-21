@@ -2405,6 +2405,25 @@ namespace Unbound.Runtime
             s_CollectingList is RenderQueueRange range && material != null && s_ActiveListScratch != null
             && MatchMaterialForActiveList(material, range, s_ActiveListScratch).Outside;
 
+        /// <summary>Like <see cref="CollectingListDrops"/>, also reporting whether a non-dropped
+        /// draw has already been verified against the active list's queue, LOD, pass-tag, and
+        /// disabled-pass checks (so <see cref="DrawItem.PreFiltered"/> can be set).</summary>
+        internal static bool CollectingListDrops(Material material, out bool preFiltered)
+        {
+            if (s_CollectingList is RenderQueueRange range && material != null && s_ActiveListScratch != null)
+            {
+                if (MatchMaterialForActiveList(material, range, s_ActiveListScratch).Outside)
+                {
+                    preFiltered = false;
+                    return true;
+                }
+                preFiltered = s_ShadowSlotCacheDepth > 0;
+                return false;
+            }
+            preFiltered = false;
+            return false;
+        }
+
         /// <summary>
         /// A renderer list: the culled renderers' draws whose queue, layer, rendering layer and
         /// sorting layer pass the filter, sorted by the criteria, each drawing its passes whose
@@ -6174,11 +6193,140 @@ namespace Unbound.Runtime
                     useSortLayer, useQueue, useFrontToBack, backToFront, lightmaps, probes, proxyVolumes, reflections, context, tagged))
                 return;
 
-            RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, 0, 0,
+            uint fbMinEnc = 0u;
+            int fbMaxEnc = 0;
+            if (TryGetFallbackQueueRange(table, r, passMode, passTags, out int fbMinQ, out int fbMaxQ, out bool fbSkip))
+            {
+                if (fbSkip)
+                {
+                    RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotSkip, null, 0, 0,
+                        ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
+                    table.Populated = true;
+                    return;
+                }
+                fbMinEnc = (uint)(fbMinQ + 1);
+                fbMaxEnc = fbMaxQ + 1;
+            }
+
+            RenderWorldNative.DrawTableSetSlot(table.TableId, (uint)slot, stamp, RenderWorldNative.DrawSlotFallback, null, fbMinEnc, fbMaxEnc,
                 ReadOnlySpan<NativeDrawEntry>.Empty, false, rangeLow, rangeHigh, useQueue, ZeroDistKey, ref s_Sequence);
             table.Populated = true;
-            try { r.CollectDraws(context, listItems); }
-            catch (Exception e) { Debug.LogException(e, r); }
+            if (fbMaxEnc == 0 || (fbMinQ <= rangeHigh && fbMaxQ >= rangeLow))
+            {
+                try { r.CollectDraws(context, listItems); }
+                catch (Exception e) { Debug.LogException(e, r); }
+            }
+        }
+
+        /// <summary>Reads a fallback material's render queue and pass-match status without triggering
+        /// shader instancing queries or material GPU syncs.</summary>
+        static bool TryGetFallbackMaterialQueue(NativeDrawTableState table, Material mat, byte passMode, List<string> passTags,
+            out int queue)
+        {
+            if (table.MaterialMap.TryGetValue(mat, out uint matSlot))
+            {
+                ref readonly var cm = ref table.Materials[matSlot];
+                queue = cm.Queue;
+                return cm.HasPass;
+            }
+            mat.Inherit();
+            if (passMode == RenderWorldNative.PassModeBuiltinForward)
+            {
+                var sh = mat.shader;
+                if (sh != null && sh.IsLodHidden)
+                {
+                    queue = 0;
+                    return false;
+                }
+                queue = mat.QueueForDraw();
+                return true;
+            }
+            mat.GetTagListDrawInfo(passTags, out queue, out _, out _, out _, out _, out _, out bool hasPass);
+            return hasPass;
+        }
+
+        /// <summary>Resolves the render-queue envelope across a fallback renderer's materials so
+        /// native <c>DrawTable</c> collection can skip out-of-range fallback renderers (e.g.
+        /// transparent particles during opaque passes) or mark pass-less renderers as skipped.</summary>
+        static bool TryGetFallbackQueueRange(NativeDrawTableState table, Renderer r, byte passMode, List<string> passTags,
+            out int minQ, out int maxQ, out bool skip)
+        {
+            minQ = int.MaxValue;
+            maxQ = int.MinValue;
+            skip = false;
+            if (r is ParticleSystemRenderer psr)
+            {
+                psr.RequestStreamsIfPresent();
+                var mats = psr.m_Materials;
+                var mainMat = mats.Length > 0 ? (mats[0] ?? Material.Error) : Material.Error;
+                var trailMat = mats.Length > 1 ? mats[1] : null;
+                if (mainMat != null && !mainMat.m_Destroyed
+                    && TryGetFallbackMaterialQueue(table, mainMat, passMode, passTags, out int mq))
+                {
+                    if (mq < minQ) minQ = mq;
+                    if (mq > maxQ) maxQ = mq;
+                }
+                if (trailMat != null && !trailMat.m_Destroyed
+                    && TryGetFallbackMaterialQueue(table, trailMat, passMode, passTags, out int tq))
+                {
+                    if (tq < minQ) minQ = tq;
+                    if (tq > maxQ) maxQ = tq;
+                }
+                else if (trailMat == null && psr.HasTrailsEnabled)
+                {
+                    // Trails with null material may substitute the error material.
+                    if (TryGetFallbackMaterialQueue(table, Material.Error, passMode, passTags, out int eq))
+                    {
+                        if (eq < minQ) minQ = eq;
+                        if (eq > maxQ) maxQ = eq;
+                    }
+                }
+                if (minQ > maxQ)
+                {
+                    skip = true;
+                    minQ = 0;
+                    maxQ = 0;
+                    return true;
+                }
+                return minQ >= 0 && maxQ >= minQ;
+            }
+            if (r is MeshRenderer || r is SkinnedMeshRenderer || r is SpriteRenderer)
+            {
+                var mats = r.m_Materials;
+                if (mats == null || mats.Length == 0)
+                {
+                    skip = true;
+                    minQ = 0;
+                    maxQ = 0;
+                    return true;
+                }
+                for (int i = 0; i < mats.Length; i++)
+                {
+                    var mat = mats[i];
+                    if (mat == null || mat.m_Destroyed)
+                    {
+                        // Missing material may render with Material.Error; stay conservative.
+                        minQ = 0;
+                        maxQ = 0;
+                        return false;
+                    }
+                    if (!TryGetFallbackMaterialQueue(table, mat, passMode, passTags, out int mq))
+                        continue;
+                    if (mq < minQ) minQ = mq;
+                    if (mq > maxQ) maxQ = mq;
+                }
+                if (minQ > maxQ)
+                {
+                    skip = true;
+                    minQ = 0;
+                    maxQ = 0;
+                    return true;
+                }
+                return minQ >= 0 && maxQ >= minQ;
+            }
+            minQ = 0;
+            maxQ = 0;
+            return false;
         }
 
         static unsafe bool TryPopulateSkinnedNativeDrawTableSlot(NativeDrawTableState table, int slot, SkinnedMeshRenderer smr, uint stamp,

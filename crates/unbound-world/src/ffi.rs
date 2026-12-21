@@ -29,7 +29,7 @@ use crate::world;
 pub const WORLD_API_VERSION: u32 = 4;
 
 /// Version of [`RenderWorldApi`]; both Rust and managed sides verify this before installing.
-pub const RENDER_WORLD_API_VERSION: u32 = 10;
+pub const RENDER_WORLD_API_VERSION: u32 = 11;
 
 #[repr(C)]
 pub struct WorldApi {
@@ -316,6 +316,8 @@ pub struct RenderWorldApi {
         extern "C" fn(*const NativeWindProfileRange, u32, *const NativeWindProp, u32),
     // Version 10: Per-tag `RenderStateBlock` overrides for native `DrawTable` emission.
     pub draw_table_set_tagged_blocks: extern "C" fn(u32, *const NativeStateOverride, u32),
+    // Version 11: Batched world-bounds updates for dynamic renderers under one RenderWorld lock.
+    pub renderer_set_world_bounds_batch: extern "C" fn(*const u32, *const f32, *const f32, u32),
 }
 
 static RENDER_API: RenderWorldApi = RenderWorldApi {
@@ -366,6 +368,7 @@ static RENDER_API: RenderWorldApi = RenderWorldApi {
     renderer_set_scene_culling_mask: rw_renderer_set_scene_culling_mask,
     draw_table_set_wind_profiles: rw_draw_table_set_wind_profiles,
     draw_table_set_tagged_blocks: rw_draw_table_set_tagged_blocks,
+    renderer_set_world_bounds_batch: rw_renderer_set_world_bounds_batch,
 };
 
 static API: WorldApi = WorldApi {
@@ -818,6 +821,29 @@ extern "C" fn rw_renderer_set_world_bounds(slot: u32, center: *const f32, extent
     ffi_guard!("rw_renderer_set_world_bounds", (), {
         let (c, e) = unsafe { (read_vec3(center), read_vec3(extents)) };
         render_world::with_render_world(|rw| rw.renderers.set_world_bounds(slot, c, e));
+    })
+}
+
+extern "C" fn rw_renderer_set_world_bounds_batch(
+    slots: *const u32,
+    centers: *const f32,
+    extents: *const f32,
+    count: u32,
+) {
+    ffi_guard!("rw_renderer_set_world_bounds_batch", (), {
+        let n = count as usize;
+        if n == 0 || slots.is_null() || centers.is_null() || extents.is_null() {
+            return;
+        }
+        let slot_slice = unsafe { std::slice::from_raw_parts(slots, n) };
+        let center_slice = unsafe { std::slice::from_raw_parts(centers as *const [f32; 3], n) };
+        let extent_slice = unsafe { std::slice::from_raw_parts(extents as *const [f32; 3], n) };
+        render_world::with_render_world(|rw| {
+            for i in 0..n {
+                rw.renderers
+                    .set_world_bounds(slot_slice[i], center_slice[i], extent_slice[i]);
+            }
+        });
     })
 }
 
