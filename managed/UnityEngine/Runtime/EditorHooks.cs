@@ -185,6 +185,7 @@ namespace Unbound.Runtime
         bool IsEditorSettingsOrPersistentSystemAsset(Object obj);
         void RunAssetLoadCallbacks(IEnumerable<Object> objects, Action action);
         void SyncPrefabContents(GameObject freshRoot, GameObject oldRoot, Dictionary<Object, Object> map);
+        void RemapEditorObjectReferences(Object obj, Func<Object, Object> map);
         bool IsPartOfPrefabInstance(Object obj);
 
         // --- Scenes / Settings / BuildTarget / Lightmapping ---
@@ -498,6 +499,7 @@ namespace Unbound.Runtime
         public bool IsEditorSettingsOrPersistentSystemAsset(Object obj) => false;
         public void RunAssetLoadCallbacks(IEnumerable<Object> objects, Action action) => action?.Invoke();
         public void SyncPrefabContents(GameObject freshRoot, GameObject oldRoot, Dictionary<Object, Object> map) { }
+        public void RemapEditorObjectReferences(Object obj, Func<Object, Object> map) { }
         public bool IsPartOfPrefabInstance(Object obj) => false;
 
         public string NormalizeSceneProjectRelative(string path) => path ?? "";

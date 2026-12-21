@@ -2612,6 +2612,8 @@ namespace UnityEditor
             }
             else if (Compat.PackageExtractCompressMeasured && IsModelImporterAsset(path))
                 ReimportModelFromDiskMeta(guid, path);
+            else if (IsScriptedImporterAsset(guid, path))
+                AssetDatabaseRuntime.ReimportScriptedInPlace(guid, changed: false);
             else if (AssetDatabaseRuntime.LoadedRefusal(guid) is string why)
             {
                 if (Compat.AssetPostprocessorParityMeasured && Kind(path) == "font")
@@ -2621,6 +2623,16 @@ namespace UnityEditor
             else AssetDatabaseRuntime.ReimportInPlace(guid, changed: false);
             ProjectImports.Wrote(path);
             SessionImports.Imported(path);
+        }
+
+        /// <summary>Whether <paramref name="path"/> is currently imported by a
+        /// <see cref="UnityEditor.AssetImporters.ScriptedImporter"/>.</summary>
+        internal static bool IsScriptedImporterAsset(string guid, string path)
+        {
+            if (AssetDatabaseRuntime.TryInfo(guid, out var info) && info != null)
+                return info.Kind == "scripted"
+                    && ScriptedImports.ImportsAsset(info.Importer, info.ImporterFileId, info.Path, info.ImporterOverride);
+            return Kind(path) == "scripted";
         }
 
         /// <summary>Whether <paramref name="path"/> is a model asset imported by <see cref="ModelImporter"/>

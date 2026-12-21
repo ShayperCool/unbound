@@ -42,6 +42,17 @@ namespace UnityEngine
         }
         /// <summary>Instances `material`/`materials` made for this renderer.</summary>
         internal readonly HashSet<Material> m_OwnedMaterials = new HashSet<Material>();
+
+        internal void RemapMaterialReferences(Func<Object, Object> map)
+        {
+            var slots = m_MaterialSlots;
+            if (slots == null) return;
+            for (int i = 0; i < slots.Length; i++)
+            {
+                if (slots[i] != null && map(slots[i]) is Material mapped && !ReferenceEquals(mapped, slots[i]))
+                    slots[i] = mapped;
+            }
+        }
         internal int m_SortingLayerID;
         internal short m_SortingOrder;
         internal MaterialPropertyBlock m_PropertyBlock;

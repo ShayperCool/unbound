@@ -183,6 +183,38 @@ namespace UnityEngine
 
         internal bool HasDeferredModelCurves => m_State.m_DeferredModelGuid != null;
 
+        /// <summary>Remaps object references stored in PPtr curves and animation events when an
+        /// asset is reimported in place so curves do not reference destroyed temporary copies.</summary>
+        internal void RemapObjectReferences(Func<Object, Object> map)
+        {
+            bool changed = false;
+            foreach (var curve in m_State.m_ObjectCurves)
+            {
+                var values = curve?.Values;
+                if (values == null) continue;
+                for (int i = 0; i < values.Length; i++)
+                {
+                    var mapped = map(values[i]);
+                    if (!ReferenceEquals(mapped, values[i]))
+                    {
+                        values[i] = mapped;
+                        changed = true;
+                    }
+                }
+            }
+            foreach (var evt in m_State.m_Events)
+            {
+                if (evt == null) continue;
+                var mapped = map(evt.m_ObjectReferenceParameter);
+                if (!ReferenceEquals(mapped, evt.m_ObjectReferenceParameter))
+                {
+                    evt.m_ObjectReferenceParameter = mapped;
+                    changed = true;
+                }
+            }
+            if (changed) m_State.m_Version++;
+        }
+
         internal void SetDeferredModelClip(string guid, int clipIndex, bool isEmpty, bool hasKeysAfterStart,
             bool hasRootTransformCurves, bool hasParameterCurves)
         {

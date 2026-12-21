@@ -664,6 +664,17 @@ namespace UnityEngine
             }
         }
 
+        internal void RemapSecondaryTextures(Func<Object, Object> map)
+        {
+            var secondary = m_State.m_SecondaryTextures;
+            if (secondary == null) return;
+            for (int i = 0; i < secondary.Length; i++)
+            {
+                if (secondary[i].texture != null && map(secondary[i].texture) is Texture2D mapped && !ReferenceEquals(mapped, secondary[i].texture))
+                    secondary[i].texture = mapped;
+            }
+        }
+
         public int GetSecondaryTextureCount() => SecondaryTextures?.Length ?? 0;
 
         public int GetSecondaryTextures(SecondarySpriteTexture[] secondaryTexture)

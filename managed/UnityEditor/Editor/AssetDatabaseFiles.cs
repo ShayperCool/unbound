@@ -619,6 +619,10 @@ namespace UnityEditor
                             Debug.LogError($"Unbound: '{canonical}' changed and could not be imported again: {e.Message}");
                         }
                     }
+                    else if (!unloaded && IsScriptedImporterAsset(guid, canonical))
+                    {
+                        AssetDatabaseRuntime.ReimportScriptedInPlace(guid, changed: true);
+                    }
                     else
                     {
                         AssetDatabaseRuntime.ReimportInPlace(guid);

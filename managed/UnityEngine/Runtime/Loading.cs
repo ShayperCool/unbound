@@ -4445,6 +4445,268 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Whether a non-hierarchy sub-asset of a <c>ScriptedImporter</c> can take a new
+        /// import's content in place without losing object identity.</summary>
+        static bool CanScriptedObjectTakeInPlace(Object oldObj, Object freshObj) =>
+            InPlaceRefusal(oldObj, freshObj) == null
+            || oldObj is Mesh
+            || oldObj is AnimationClip;
+
+        /// <summary>Reimports a loaded <c>ScriptedImporter</c> asset in place, running its
+        /// preprocessors, importer, and postprocessors again. Surviving objects (including
+        /// generated <see cref="GameObject"/> prefab hierarchies, <see cref="Texture2D"/>,
+        /// <see cref="Sprite"/>, <see cref="AnimationClip"/>, <see cref="Mesh"/>,
+        /// <see cref="Material"/>, <see cref="TextAsset"/>, and game script objects) keep their
+        /// identities and instance IDs; newly generated or injected sub-assets and complex editor
+        /// objects (such as animator controllers) are adopted cleanly with references remapped to
+        /// kept objects, and removed or replaced objects are destroyed without leaking.</summary>
+        internal static bool ReimportScriptedInPlace(string guid, bool changed = true)
+        {
+            BumpPrefabAssetRevision();
+            if (!s_Files.TryGetValue(guid, out var loaded) || loaded == null)
+            {
+                Invalidate(guid);
+                return false;
+            }
+            loaded.DomainEvictedSubAssets = null;
+            ImportedInSession(guid);
+            EditorHooks.Current.ForgetAssetPreprocessed(loaded.Path);
+            InvalidateInfo(guid, loaded.Path);
+            UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
+            EditorHooks.Current.InvalidateCachesForReimport(guid, invalidateArtifactCache: true);
+            var (fresh, registered) = ReadFileAgain(guid);
+            if (fresh == null)
+            {
+                Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its loaded objects keep their old content: its file no longer imports");
+                return false;
+            }
+            try
+            {
+                var map = new Dictionary<Object, Object>(ReferenceEqualityComparer.Instance);
+                foreach (var pair in fresh.Objects)
+                {
+                    var freshObj = pair.Value;
+                    if (freshObj == null || freshObj.m_Destroyed) continue;
+                    if (!loaded.Objects.TryGetValue(pair.Key, out var oldObj)
+                        || oldObj == null || oldObj.m_Destroyed
+                        || oldObj.GetType() != freshObj.GetType())
+                        continue;
+                    if (freshObj is GameObject fgo && oldObj is GameObject ogo)
+                    {
+                        if (fgo.m_Transform == null || ogo.m_Transform == null
+                            || fgo.m_Transform.GetType() != ogo.m_Transform.GetType())
+                            continue;
+                        map[freshObj] = oldObj;
+                    }
+                    else if (freshObj is Component)
+                    {
+                        map[freshObj] = oldObj;
+                    }
+                    else if (CanScriptedObjectTakeInPlace(oldObj, freshObj))
+                    {
+                        map[freshObj] = oldObj;
+                    }
+                }
+
+                // Keep a GameObject mapping only when its hierarchy root also maps to the same root.
+                List<Object> drop = null;
+                foreach (var pair in map)
+                {
+                    if (pair.Key is GameObject fg && pair.Value is GameObject og)
+                    {
+                        var fRoot = fg.transform.root.gameObject;
+                        var oRoot = og.transform.root.gameObject;
+                        if (!map.TryGetValue(fRoot, out var mappedRoot) || !ReferenceEquals(mappedRoot, oRoot))
+                            (drop ??= new List<Object>()).Add(pair.Key);
+                    }
+                }
+                if (drop != null)
+                {
+                    for (int i = 0; i < drop.Count; i++) map.Remove(drop[i]);
+                    drop.Clear();
+                }
+
+                // Keep a Component mapping only when its owning GameObject maps to the old component's GameObject.
+                foreach (var pair in map)
+                {
+                    if (pair.Key is Component fc && pair.Value is Component oc)
+                    {
+                        if (fc.m_GameObject == null || !map.TryGetValue(fc.m_GameObject, out var mappedGo)
+                            || !ReferenceEquals(mappedGo, oc.m_GameObject))
+                            (drop ??= new List<Object>()).Add(pair.Key);
+                    }
+                }
+                if (drop != null)
+                    for (int i = 0; i < drop.Count; i++) map.Remove(drop[i]);
+
+                // Identify matched root GameObjects to sync in place and adopt all unmatched objects.
+                List<(GameObject FreshRoot, GameObject OldRoot)> matchedRoots = null;
+                foreach (var pair in fresh.Objects)
+                {
+                    if (pair.Value is GameObject fgo && !fgo.m_Destroyed && fgo.transform.parent == null
+                        && map.TryGetValue(fgo, out var mapped) && mapped is GameObject ogo && !ogo.m_Destroyed
+                        && ogo.transform.parent == null)
+                    {
+                        (matchedRoots ??= new List<(GameObject, GameObject)>()).Add((fgo, ogo));
+                    }
+                }
+
+                List<Object> adopted = null;
+                foreach (var pair in fresh.Objects)
+                {
+                    var freshObj = pair.Value;
+                    if (freshObj == null || freshObj.m_Destroyed) continue;
+                    if (freshObj is GameObject || freshObj is Component)
+                    {
+                        var fRoot = freshObj is GameObject g ? g.transform.root.gameObject : ((Component)freshObj).m_GameObject?.transform.root.gameObject;
+                        if (fRoot != null && map.TryGetValue(fRoot, out var mappedRoot) && !ReferenceEquals(mappedRoot, fRoot))
+                            continue;
+                        map[freshObj] = freshObj;
+                        registered[(guid, pair.Key)] = freshObj;
+                        if (freshObj is Component) (adopted ??= new List<Object>()).Add(freshObj);
+                    }
+                    else if (!map.ContainsKey(freshObj))
+                    {
+                        map[freshObj] = freshObj;
+                        registered[(guid, pair.Key)] = freshObj;
+                        (adopted ??= new List<Object>()).Add(freshObj);
+                    }
+                }
+
+                // Sync matched GameObject hierarchies in place (updates children, components, and references via map).
+                if (matchedRoots != null)
+                {
+                    using (PrefabRecordTiming.QuietScope.Begin())
+                    using (EditorHooks.BeginSuppressSetterDirty())
+                        for (int i = 0; i < matchedRoots.Count; i++)
+                            EditorHooks.Current.SyncPrefabContents(matchedRoots[i].FreshRoot, matchedRoots[i].OldRoot, map);
+                }
+
+                Object Kept(Object o) => o != null && map.TryGetValue(o, out var mine) ? mine : o;
+                var copier = new SerializedCopier(Kept);
+
+                // Update mapped non-hierarchy sub-assets in place.
+                foreach (var pair in fresh.Objects)
+                {
+                    var freshObj = pair.Value;
+                    if (freshObj == null || freshObj.m_Destroyed || freshObj is GameObject || freshObj is Component) continue;
+                    if (!map.TryGetValue(freshObj, out var oldObj) || ReferenceEquals(oldObj, freshObj)) continue;
+
+                    oldObj.m_Name = freshObj.m_Name;
+                    if (oldObj.GetType() == typeof(UnityEngine.UIElements.VisualTreeAsset))
+                    {
+                        Unbound.UIElements.UxmlImporter.Adopt((UnityEngine.UIElements.VisualTreeAsset)oldObj, (UnityEngine.UIElements.VisualTreeAsset)freshObj, loaded.Path, changed);
+                    }
+                    else if (Compat.UiToolkitScriptedImportersMeasured
+                        && (oldObj.GetType() == typeof(UnityEngine.UIElements.StyleSheet) || oldObj.GetType() == typeof(UnityEngine.UIElements.ThemeStyleSheet)))
+                    {
+                        Unbound.UIElements.UssImporter.Adopt((UnityEngine.UIElements.StyleSheet)oldObj, (UnityEngine.UIElements.StyleSheet)freshObj, loaded.Path, changed);
+                    }
+                    else if (oldObj is ScriptableObject)
+                    {
+                        copier.CopyScriptObject(freshObj, oldObj);
+                    }
+                    else if (oldObj is Mesh oldMesh && freshObj is Mesh freshMesh)
+                    {
+                        using (EditorHooks.BeginSuppressSetterDirty())
+                            oldMesh.RevertTo(freshMesh);
+                    }
+                    else if (oldObj is Material oldMat && freshObj is Material freshMat)
+                    {
+                        oldMat.RevertTo(freshMat, destroySaved: false);
+                    }
+                    else if (oldObj is Texture2D oldTex && freshObj is Texture2D freshTex)
+                    {
+                        oldTex.IncrementUpdateCount();
+                        if (oldTex.TakeImport(freshTex) is string why)
+                            Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its texture '{oldTex.name}' {why}");
+                        oldTex.alphaIsTransparency = freshTex.alphaIsTransparency;
+                    }
+                    else if (Compat.AssetPostprocessorParityMeasured && oldObj is Texture2DArray oldArr && freshObj is Texture2DArray freshArr)
+                    {
+                        oldArr.IncrementUpdateCount();
+                        if (oldArr.TakeImport(freshArr) is string why)
+                            Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its texture '{oldArr.name}' {why}");
+                    }
+                    else if (Compat.AssetPostprocessorParityMeasured && oldObj is Texture3D oldVol && freshObj is Texture3D freshVol)
+                    {
+                        oldVol.IncrementUpdateCount();
+                        if (oldVol.TakeImport(freshVol) is string why)
+                            Debug.LogWarning($"Unbound: {loaded.Path} was imported again; its texture '{oldVol.name}' {why}");
+                    }
+                    else if (Compat.ImporterReimportMeasured && oldObj is Shader oldShader && freshObj is Shader freshShader)
+                    {
+                        oldShader.TakeImport(freshShader);
+                    }
+                    else if (Compat.ImporterReimportMeasured && oldObj is ComputeShader oldCompute && freshObj is ComputeShader freshCompute)
+                    {
+                        oldCompute.TakeImport(freshCompute);
+                    }
+                    else
+                    {
+                        SwapContent(freshObj, oldObj);
+                        RemapReferences(oldObj, Kept);
+                    }
+                    oldObj.SetHideFlagsQuietly(freshObj.HideFlagsNoThrow);
+                }
+
+                // Remap references inside adopted fresh objects (e.g. AnimatorController -> kept AnimationClips,
+                // newly added Sprites -> kept Texture2D, newly adopted GameObject components -> kept sub-assets).
+                if (adopted != null)
+                    for (int i = 0; i < adopted.Count; i++)
+                        RemapReferences(adopted[i], Kept);
+
+                foreach (var pair in map)
+                    if (pair.Key != null && pair.Value != null && !pair.Value.m_Destroyed)
+                        pair.Value.SetHideFlagsQuietly(pair.Key.HideFlagsNoThrow);
+
+                loaded.MainObject = fresh.MainObject != null && map.TryGetValue(fresh.MainObject, out var keptMain)
+                    ? keptMain
+                    : fresh.MainObject;
+                loaded.PostprocessAnswer = fresh.PostprocessAnswer;
+
+                var oldSnapshot = new List<(long Id, Object Obj)>(loaded.Objects.Count);
+                foreach (var pair in loaded.Objects) oldSnapshot.Add((pair.Key, pair.Value));
+
+                loaded.Objects.Clear();
+                foreach (var pair in fresh.Objects)
+                {
+                    if (pair.Value is not null && map.TryGetValue(pair.Value, out var target)
+                        && target is not null && !target.m_Destroyed)
+                    {
+                        loaded.Objects[pair.Key] = target;
+                    }
+                }
+
+                var removedIds = new List<long>();
+                var removedObjects = new List<Object>();
+                foreach (var (id, oldObj) in oldSnapshot)
+                {
+                    bool hasId = loaded.Objects.TryGetValue(id, out var current);
+                    if (!hasId) removedIds.Add(id);
+                    if (oldObj == null || oldObj.m_Destroyed || (hasId && ReferenceEquals(current, oldObj))) continue;
+                    if (oldObj is GameObject oldGo)
+                    {
+                        if (oldGo.transform.parent == null) removedObjects.Add(oldGo);
+                    }
+                    else if (oldObj is not Component)
+                    {
+                        removedObjects.Add(oldObj);
+                    }
+                }
+                RefreshObjects(loaded, removedIds);
+                for (int i = 0; i < removedObjects.Count; i++)
+                    if (!removedObjects[i].m_Destroyed) Object.DestroyImmediate(removedObjects[i], true);
+                foreach (var o in loaded.Objects.Values)
+                    if (o != null && !o.m_Destroyed) EditorHooks.Current.ClearDirty(o);
+                return true;
+            }
+            finally
+            {
+                DestroyFresh(fresh, registered);
+            }
+        }
+
         /// <summary>The renderer handle each asset read again in place makes its new 2D texture
         /// import under: its loaded texture's (<see cref="ReimportInPlace"/>).</summary>
         static readonly Dictionary<string, ulong> s_ReimportTextureHandles = new Dictionary<string, ulong>(StringComparer.OrdinalIgnoreCase);
@@ -4643,7 +4905,14 @@ namespace Unbound.Runtime
         /// <summary>The fields below Object of <paramref name="obj"/> (including any
         /// <see cref="ISharedAssetState"/> container) that hold an object <paramref name="map"/>
         /// replaces, given its replacement.</summary>
-        static void RemapReferences(Object obj, Func<Object, Object> map) => RemapObjectFields(obj, map, typeof(Object));
+        static void RemapReferences(Object obj, Func<Object, Object> map)
+        {
+            RemapObjectFields(obj, map, typeof(Object));
+            if (obj is AnimationClip clip) clip.RemapObjectReferences(map);
+            else if (obj is Sprite sprite) sprite.RemapSecondaryTextures(map);
+            else if (obj is Renderer renderer) renderer.RemapMaterialReferences(map);
+            EditorHooks.Current.RemapEditorObjectReferences(obj, map);
+        }
 
         static void RemapObjectFields(object target, Func<Object, Object> map, Type stopAt)
         {

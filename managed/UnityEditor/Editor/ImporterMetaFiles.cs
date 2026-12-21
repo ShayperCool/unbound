@@ -350,6 +350,12 @@ namespace Unbound.Runtime
                 AssetDatabaseRuntime.ReimportModelInPlace(guid);
                 return;
             }
+            if (importer is UnityEditor.AssetImporters.ScriptedImporter && AssetDatabaseRuntime.IsLoaded(guid)
+                && (Native.IsReady || AssetDatabaseRuntime.Importers.ContainsKey("scripted"))
+                && AssetDatabaseRuntime.ReimportScriptedInPlace(guid, changed: true))
+            {
+                return;
+            }
             AssetDatabaseRuntime.Invalidate(guid);
         }
 

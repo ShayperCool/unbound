@@ -784,6 +784,104 @@ namespace UnityEditor.Animations
             }
         }
 
+        internal static void RemapAnimatorObjectReferences(Object obj, Func<Object, Object> map)
+        {
+            if (obj == null || map == null) return;
+            var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
+
+            void RemapBlendTree(BlendTree bt)
+            {
+                if (bt == null || !visited.Add(bt)) return;
+                bool changed = false;
+                for (int i = 0; i < bt.Children.Count; i++)
+                {
+                    var child = bt.Children[i];
+                    if (child.motion != null && map(child.motion) is Motion mapped && !ReferenceEquals(mapped, child.motion))
+                    {
+                        child.motion = mapped;
+                        bt.Children[i] = child;
+                        changed = true;
+                    }
+                    if (child.motion is BlendTree nested) RemapBlendTree(nested);
+                }
+                if (changed) bt.Edited();
+            }
+
+            void RemapState(AnimatorState st)
+            {
+                if (st == null || !visited.Add(st)) return;
+                if (st.Motion != null && map(st.Motion) is Motion mapped && !ReferenceEquals(mapped, st.Motion))
+                {
+                    st.Motion = mapped;
+                    st.Edited();
+                }
+                if (st.Motion is BlendTree bt) RemapBlendTree(bt);
+                for (int i = 0; i < st.Behaviours.Count; i++)
+                {
+                    if (st.Behaviours[i] != null && map(st.Behaviours[i]) is StateMachineBehaviour mappedSmb && !ReferenceEquals(mappedSmb, st.Behaviours[i]))
+                        st.Behaviours[i] = mappedSmb;
+                }
+            }
+
+            void RemapStateMachine(AnimatorStateMachine sm)
+            {
+                if (sm == null || !visited.Add(sm)) return;
+                for (int i = 0; i < sm.States.Count; i++) RemapState(sm.States[i]);
+                for (int i = 0; i < sm.Machines.Count; i++) RemapStateMachine(sm.Machines[i]);
+                for (int i = 0; i < sm.Behaviours.Count; i++)
+                {
+                    if (sm.Behaviours[i] != null && map(sm.Behaviours[i]) is StateMachineBehaviour mappedSmb && !ReferenceEquals(mappedSmb, sm.Behaviours[i]))
+                        sm.Behaviours[i] = mappedSmb;
+                }
+                sm.SyncToData();
+            }
+
+            if (obj is RuntimeAnimatorController controller)
+            {
+                foreach (var layer in controller.m_Layers)
+                {
+                    if (layer.Mask != null && map(layer.Mask) is AvatarMask mappedMask && !ReferenceEquals(mappedMask, layer.Mask))
+                        layer.Mask = mappedMask;
+                    if (layer.StateMachine?.Owner is AnimatorStateMachine sm)
+                        RemapStateMachine(sm);
+                    for (int i = 0; i < layer.SyncedMotions.Count; i++)
+                    {
+                        var (stateData, motion) = layer.SyncedMotions[i];
+                        if (stateData?.Owner is AnimatorState st) RemapState(st);
+                        if (motion != null && map(motion) is Motion mapped && !ReferenceEquals(mapped, motion))
+                            layer.SyncedMotions[i] = (stateData, mapped);
+                        if (layer.SyncedMotions[i].Motion is BlendTree bt) RemapBlendTree(bt);
+                    }
+                    for (int i = 0; i < layer.SyncedBehaviours.Count; i++)
+                    {
+                        var list = layer.SyncedBehaviours[i].Behaviours;
+                        if (list == null) continue;
+                        for (int j = 0; j < list.Count; j++)
+                        {
+                            if (list[j] != null && map(list[j]) is StateMachineBehaviour mappedSmb && !ReferenceEquals(mappedSmb, list[j]))
+                                list[j] = mappedSmb;
+                        }
+                    }
+                }
+                controller.m_Graph = null;
+                controller.Edited();
+            }
+            else if (obj is AnimatorStateMachine sm)
+            {
+                RemapStateMachine(sm);
+            }
+            else if (obj is AnimatorState st)
+            {
+                RemapState(st);
+                st.SyncToData();
+            }
+            else if (obj is BlendTree bt)
+            {
+                RemapBlendTree(bt);
+                bt.SyncToData();
+            }
+        }
+
         internal readonly List<Vector3> StatePositions = new List<Vector3>();
         internal readonly List<Vector3> MachinePositions = new List<Vector3>();
         internal int m_EditStamp;
@@ -1799,7 +1897,7 @@ namespace UnityEditor.Animations
         /// <summary>The parameter a new tree and a new child of a Direct tree read (measured).</summary>
         const string k_DefaultParameter = "Blend";
 
-        void Edited()
+        internal void Edited()
         {
             m_EditStamp = ControllerEdits.Next();
             ControllerObjects.Dirty(this);
