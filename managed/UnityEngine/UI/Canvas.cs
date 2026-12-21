@@ -1012,7 +1012,12 @@ namespace UnityEngine
             if (rect == null) return false;
             if (!ScreenPointToLocalPointInRectangle(rect, screenPoint, cam, out var local)) return false;
             var r = rect.rect;
-            return local.x >= r.xMin - offset.x && local.x <= r.xMax + offset.z && local.y >= r.yMin - offset.y && local.y <= r.yMax + offset.w;
+            float x0 = r.xMin + offset.x;
+            float x1 = r.xMax - offset.z;
+            float y0 = r.yMin + offset.y;
+            float y1 = r.yMax - offset.w;
+            return local.x >= Math.Min(x0, x1) && local.x <= Math.Max(x0, x1)
+                && local.y >= Math.Min(y0, y1) && local.y <= Math.Max(y0, y1);
         }
 
         public static bool ScreenPointToWorldPointInRectangle(RectTransform rect, Vector2 screenPoint, Camera cam, out Vector3 worldPoint)
