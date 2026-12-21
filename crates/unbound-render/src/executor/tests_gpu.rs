@@ -5470,11 +5470,9 @@ SubShader {
         renderer.read_pixels(rt_h, [4, 4, 1, 1], false).unwrap(),
         vec![255, 0, 0, 255]
     );
-    assert!(
-        renderer.resources.materials[&mat_h]
-            .empty_tagged_passes
-            .contains(&shadow_tags_id)
-    );
+    assert!(renderer.resources.materials[&mat_h]
+        .empty_tagged_passes
+        .contains(&shadow_tags_id));
 
     // 3. Control: updating material to a shader with a ShadowCaster pass clears empty_tagged_passes
     //    and renders green.
@@ -5485,11 +5483,9 @@ SubShader {
             ..Default::default()
         },
     ));
-    assert!(
-        renderer.resources.materials[&mat_h]
-            .empty_tagged_passes
-            .is_empty()
-    );
+    assert!(renderer.resources.materials[&mat_h]
+        .empty_tagged_passes
+        .is_empty());
     renderer.execute(make_tagged_batch("ShadowCaster"));
     renderer.flush_deferred();
     assert_eq!(
@@ -5754,4 +5750,491 @@ SubShader {
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn msaa_screen_stand_in_preserves_clip_y_and_projection_params_sign_on_gpu() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let supports_2x = adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+    let required_features = if supports_2x {
+        wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES
+    } else {
+        wgpu::Features::empty()
+    };
+    let msaa_samples = if supports_2x { 2 } else { 4 };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound-msaa-screen-standin-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+    std::fs::write(
+        tmp_dir.join("ClipYGradient.shader"),
+        r#"Shader "Tests/ClipYGradient" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 glstate_matrix_projection;
+        float4 _ProjectionParams;
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = mul(glstate_matrix_projection, float4(v.vertex.xyz, 1.0));
+            o.uv = o.pos.xy / o.pos.w;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            float r = saturate(i.uv.y * 0.5 + 0.5);
+            float g = _ProjectionParams.x > 0.0 ? 1.0 : 0.0;
+            return float4(r, g, 0.0, 1.0);
+        }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        tmp_dir.join("BlitCopySt.shader"),
+        r#"Shader "Tests/BlitCopySt" {
+Properties {
+    _MainTex ("Main", 2D) = "white" {}
+}
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 glstate_matrix_projection;
+        Texture2D _MainTex;
+        SamplerState sampler_MainTex;
+        float4 _MainTex_ST;
+        struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+        struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = mul(glstate_matrix_projection, float4(v.vertex.xyz, 1.0));
+            o.uv = v.uv * _MainTex_ST.xy + _MainTex_ST.zw;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return _MainTex.Sample(sampler_MainTex, i.uv);
+        }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    let device_kind = unbound_compat::GraphicsDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    let device_kind = unbound_compat::GraphicsDevice::Vulkan;
+
+    let shader_settings = unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: device_kind,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(device_kind);
+    assert!(
+        conventions.flips(false) && !conventions.flips(true) && conventions.top_down(true),
+        "test requires a UNITY_UV_STARTS_AT_TOP device profile"
+    );
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let rt_standin = 9101u64;
+    let rt_regular = 9102u64;
+    let quad_ndc = 9103u64;
+    let quad_unit = 9104u64;
+    let mat_grad = 9105u64;
+    let mat_blit_flip = 9106u64;
+    let mat_blit_plain = 9107u64;
+
+    renderer.apply(Upload::UploadTexture(
+        rt_standin,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            render_target: true,
+            samples: msaa_samples,
+            depth_bits: 24,
+            screen_order: true,
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UploadTexture(
+        rt_regular,
+        owned::Texture {
+            width: 8,
+            height: 8,
+            render_target: true,
+            samples: msaa_samples,
+            depth_bits: 24,
+            screen_order: false,
+            ..Default::default()
+        },
+    ));
+
+    let v3 = |x: f32, y: f32, z: f32| crate::protocol::Vector3 { x, y, z };
+    let v4 = |x: f32, y: f32| crate::protocol::Vector4 {
+        x,
+        y,
+        z: 0.0,
+        w: 0.0,
+    };
+    let make_quad = |x0: f32, y0: f32, x1: f32, y1: f32| owned::Mesh {
+        positions: vec![
+            v3(x0, y0, 0.0),
+            v3(x1, y0, 0.0),
+            v3(x1, y1, 0.0),
+            v3(x0, y1, 0.0),
+        ],
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        colors: Vec::new(),
+        uv: [
+            vec![v4(0.0, 0.0), v4(1.0, 0.0), v4(1.0, 1.0), v4(0.0, 1.0)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        submeshes: vec![crate::protocol::SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            topology: 0,
+            base_vertex: 0,
+        }],
+    };
+    renderer.apply(Upload::UploadMesh(
+        quad_ndc,
+        make_quad(-1.0, -1.0, 1.0, 1.0),
+    ));
+    renderer.apply(Upload::UploadMesh(quad_unit, make_quad(0.0, 0.0, 1.0, 1.0)));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_grad,
+        owned::Material {
+            shader: "Tests/ClipYGradient".into(),
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_blit_flip,
+        owned::Material {
+            shader: "Tests/BlitCopySt".into(),
+            properties: vec![(
+                PropName::from("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: rt_standin,
+                    st: [1.0, -1.0, 0.0, 1.0],
+                },
+            )],
+            ..Default::default()
+        },
+    ));
+    renderer.apply(Upload::UpdateMaterial(
+        mat_blit_plain,
+        owned::Material {
+            shader: "Tests/BlitCopySt".into(),
+            properties: vec![(
+                PropName::from("_MainTex"),
+                owned::PropertyValue::Texture {
+                    handle: rt_regular,
+                    st: [1.0, 1.0, 0.0, 0.0],
+                },
+            )],
+            ..Default::default()
+        },
+    ));
+
+    // Matches Immediate.Ortho = Matrix4x4.Ortho(0, 1, 0, 1, -1, 1) (column-major).
+    let ortho_unit: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, -1.0, 0.0, 1.0,
+    ];
+
+    let read_top_bottom = |r: &mut UnityRenderer| -> ([u8; 4], [u8; 4]) {
+        let top = r.read_pixels(0, [4, 7, 1, 1], false).unwrap();
+        let bottom = r.read_pixels(0, [4, 0, 1, 1], false).unwrap();
+        (
+            [top[0], top[1], top[2], top[3]],
+            [bottom[0], bottom[1], bottom[2], bottom[3]],
+        )
+    };
+
+    // 1. Baseline: direct screen render (1x, color = 0).
+    let mut b_direct = CommandBatch::new();
+    b_direct.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b_direct.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b_direct.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b_direct.push(Command::Clear {
+        flags: 1 | 2,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_direct.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b_direct.push(Command::Draw(commands::Draw {
+        mesh: quad_ndc,
+        submesh: 0,
+        material: mat_grad,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    b_direct.push(Command::EndFrame);
+    renderer.execute(b_direct);
+    let (direct_top, direct_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        direct_top[0] >= 220 && direct_top[1] == 255,
+        "direct screen top pixel must have uv.y≈+1 and _ProjectionParams.x==+1, got {direct_top:?}"
+    );
+    assert!(
+        direct_bottom[0] <= 35 && direct_bottom[1] == 255,
+        "direct screen bottom pixel must have uv.y≈-1 and _ProjectionParams.x==+1, got {direct_bottom:?}"
+    );
+
+    // 2. Fix path: MSAA screen-ordered stand-in with ScreenStandIn + top-down FlipY resolve.
+    let mut b_standin = CommandBatch::new();
+    b_standin.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b_standin.push(Command::ScreenStandIn(rt_standin));
+    b_standin.push(Command::SetTarget {
+        color: rt_standin,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b_standin.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b_standin.push(Command::Clear {
+        flags: 1 | 2,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_standin.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b_standin.push(Command::Draw(commands::Draw {
+        mesh: quad_ndc,
+        submesh: 0,
+        material: mat_grad,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    b_standin.push(Command::ScreenStandIn(0));
+    b_standin.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b_standin.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b_standin.push(Command::Camera {
+        view: IDENTITY,
+        projection: ortho_unit,
+        clip_planes: None,
+        flags: 0,
+    });
+    b_standin.push(Command::Draw(commands::Draw {
+        mesh: quad_unit,
+        submesh: 0,
+        material: mat_blit_flip,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    b_standin.push(Command::EndFrame);
+    renderer.execute(b_standin);
+    let (standin_top, standin_bottom) = read_top_bottom(&mut renderer);
+    for c in 0..4 {
+        assert!(
+            standin_top[c].abs_diff(direct_top[c]) <= 2,
+            "MSAA screen stand-in top pixel {standin_top:?} must match direct screen {direct_top:?}"
+        );
+        assert!(
+            standin_bottom[c].abs_diff(direct_bottom[c]) <= 2,
+            "MSAA screen stand-in bottom pixel {standin_bottom:?} must match direct screen {direct_bottom:?}"
+        );
+    }
+
+    // 3. Control (pre-fix path): MSAA regular RT without ScreenStandIn flips projection (-1)
+    //    and inverts raw clip-space UV (o.pos.xy / o.pos.w) after resolving to the screen.
+    let mut b_ctrl = CommandBatch::new();
+    b_ctrl.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b_ctrl.push(Command::SetTarget {
+        color: rt_regular,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b_ctrl.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b_ctrl.push(Command::Clear {
+        flags: 1 | 2,
+        color: [0.0, 0.0, 0.0, 1.0],
+        depth: 1.0,
+        stencil: 0,
+    });
+    b_ctrl.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b_ctrl.push(Command::Draw(commands::Draw {
+        mesh: quad_ndc,
+        submesh: 0,
+        material: mat_grad,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    b_ctrl.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b_ctrl.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b_ctrl.push(Command::Camera {
+        view: IDENTITY,
+        projection: ortho_unit,
+        clip_planes: None,
+        flags: 0,
+    });
+    b_ctrl.push(Command::Draw(commands::Draw {
+        mesh: quad_unit,
+        submesh: 0,
+        material: mat_blit_plain,
+        pass: -1,
+        model: IDENTITY,
+        color: [1.0; 4],
+        main_texture: 0,
+        clip: None,
+        properties: commands::ArenaRange::EMPTY,
+        flip_winding: false,
+        raw_winding: false,
+        tint: commands::DrawTint::None,
+    }));
+    b_ctrl.push(Command::EndFrame);
+    renderer.execute(b_ctrl);
+    let (ctrl_top, ctrl_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        ctrl_top[0] <= 35 && ctrl_top[1] == 0,
+        "regular MSAA RT control must invert clip-space uv.y and set _ProjectionParams.x==-1 at top, got {ctrl_top:?}"
+    );
+    assert!(
+        ctrl_bottom[0] >= 220 && ctrl_bottom[1] == 0,
+        "regular MSAA RT control must invert clip-space uv.y and set _ProjectionParams.x==-1 at bottom, got {ctrl_bottom:?}"
+    );
 }
