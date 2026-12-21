@@ -262,22 +262,31 @@ pub(crate) fn stage_synthesized_rp_globals(
     Ok(overrides)
 }
 
-/// Reconciles `.shadergraph` asset entries and `shader_guids` against the real content-hashed
-/// shader names precompiled into `shaders.ushader` (e.g. `"Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906"`),
-/// removing any unhashed placeholder stub header that would shadow the compiled shader at runtime.
-pub(crate) fn reconcile_shadergraph_entries(pack_result: &mut DesktopPackResult) {
-    let compiled_keys: Vec<String> = pack_result.shader_headers.keys().cloned().collect();
+/// Maps base shader names (e.g. `"Shader Graphs/Dissolve"`) to their content-hashed compiled
+/// names (e.g. `"Shader Graphs/Dissolve#f5b301367069f906"`) present in `shader_headers`.
+pub(crate) fn build_hashed_shader_name_map<'a>(
+    shader_names: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, String> {
     let mut base_to_hashed: HashMap<String, String> = HashMap::new();
-    for key in &compiled_keys {
+    for key in shader_names {
         if let Some((base, hash)) = key.rsplit_once('#')
             && hash.len() == 16
             && hash.bytes().all(|b| b.is_ascii_hexdigit())
         {
             base_to_hashed
                 .entry(base.to_string())
-                .or_insert_with(|| key.clone());
+                .or_insert_with(|| key.to_string());
         }
     }
+    base_to_hashed
+}
+
+/// Reconciles `.shadergraph` asset entries and `shader_guids` against the real content-hashed
+/// shader names precompiled into `shaders.ushader` (e.g. `"Universal Render Pipeline/Nature/SpeedTree9_URP#f5b301367069f906"`),
+/// removing any unhashed placeholder stub header that would shadow the compiled shader at runtime.
+pub(crate) fn reconcile_shadergraph_entries(pack_result: &mut DesktopPackResult) {
+    let base_to_hashed =
+        build_hashed_shader_name_map(pack_result.shader_headers.keys().map(String::as_str));
     if base_to_hashed.is_empty() {
         return;
     }
@@ -391,6 +400,16 @@ pub(crate) fn apply_baked_sico_assets(
 
 const DEFAULT_UI_THEME_PATH: &str = "StyleSheets/Generated/Default.tss.asset";
 
+/// Returns true when a Unity asset path indicates the project uses UI Toolkit (`.tss`, `.uss`,
+/// `.uxml`, or `PanelSettings`).
+pub(crate) fn is_ui_toolkit_asset_path(unity_path: &str) -> bool {
+    let lower = unity_path.to_ascii_lowercase();
+    lower.ends_with(".tss")
+        || lower.ends_with(".uss")
+        || lower.ends_with(".uxml")
+        || lower.contains("panelsettings")
+}
+
 /// Stages the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) whenever the
 /// standalone pack contains UI Toolkit assets (`.tss`, `.uss`, `.uxml`, or `PanelSettings`).
 pub(crate) fn stage_ui_default_theme(
@@ -398,13 +417,19 @@ pub(crate) fn stage_ui_default_theme(
     assets: &[DesktopPackedAsset],
     data_dir: &Path,
 ) -> Result<bool> {
-    let uses_uitk = assets.iter().any(|a| {
-        let lower = a.unity_path.to_ascii_lowercase();
-        lower.ends_with(".tss")
-            || lower.ends_with(".uss")
-            || lower.ends_with(".uxml")
-            || lower.contains("panelsettings")
-    });
+    let uses_uitk = assets
+        .iter()
+        .any(|a| is_ui_toolkit_asset_path(&a.unity_path));
+    stage_ui_default_theme_if_needed(project, uses_uitk, data_dir)
+}
+
+/// Stages the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) under `data_dir`
+/// when `uses_uitk` is true and the Unity installation's `unity editor resources` file is present.
+pub(crate) fn stage_ui_default_theme_if_needed(
+    project: &Project,
+    uses_uitk: bool,
+    data_dir: &Path,
+) -> Result<bool> {
     if !uses_uitk {
         return Ok(false);
     }
@@ -690,7 +715,7 @@ pub(crate) fn apply_post_preprocess_boot_overrides(
     Ok(())
 }
 
-fn is_ui_toolkit_text_path(unity_path: &str) -> bool {
+pub(crate) fn is_ui_toolkit_text_path(unity_path: &str) -> bool {
     let lower = unity_path.to_ascii_lowercase();
     lower.ends_with(".tss") || lower.ends_with(".uss") || lower.ends_with(".uxml")
 }
