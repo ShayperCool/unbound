@@ -436,7 +436,10 @@ namespace UnityEditor.AssetImporters
         internal override bool WriteCustomMeta(YText section)
         {
             var text = new System.Text.StringBuilder("ScriptedImporter:\n");
-            var writer = new UnityYamlWriter.Writer(text, new Dictionary<Object, long>(), null, null, new AssetDatabaseRuntime.Locations());
+            var writer = new UnityYamlWriter.Writer(text, new Dictionary<Object, long>(), null, null, new AssetDatabaseRuntime.Locations())
+            {
+                MetaNames = true,
+            };
             string problem = null;
             try { writer.Fields(this, GetType(), 1); }
             catch (NotSupportedException e) { problem = e.Message; }
@@ -458,7 +461,10 @@ namespace UnityEditor.AssetImporters
         internal string SnapshotCustomFields()
         {
             var text = new System.Text.StringBuilder("ScriptedImporter:\n");
-            var writer = new UnityYamlWriter.Writer(text, new Dictionary<Object, long>(), null, null, new AssetDatabaseRuntime.Locations());
+            var writer = new UnityYamlWriter.Writer(text, new Dictionary<Object, long>(), null, null, new AssetDatabaseRuntime.Locations())
+            {
+                MetaNames = true,
+            };
             try { writer.Fields(this, GetType(), 1); }
             catch (NotSupportedException) { return null; }
             if (writer.HasManagedReferences) return null;

@@ -420,6 +420,9 @@ namespace Unbound.Runtime
             }
         }
 
+        YNode GetField(YNode map, string key) =>
+            m_MetaNames ? (map.Get(SerializationRules.MetaName(key)) ?? map.Get(key)) : map.Get(key);
+
         static YNode ModificationLayerFields(YNode body) =>
             body.Get(PrefabLinks.ModificationLayers)?.Get("fields");
 
@@ -721,12 +724,12 @@ namespace Unbound.Runtime
                         Mark(node, "x"); Mark(node, "y"); Mark(node, "width"); Mark(node, "height");
                         return;
                     case Shape.Bounds:
-                        if (node.Get("m_Center") is YNode c && c.Kind == YKind.Map) { Mark(c, "x"); Mark(c, "y"); Mark(c, "z"); }
-                        if (node.Get("m_Extent") is YNode e && e.Kind == YKind.Map) { Mark(e, "x"); Mark(e, "y"); Mark(e, "z"); }
+                        if (GetField(node, "m_Center") is YNode c && c.Kind == YKind.Map) { Mark(c, "x"); Mark(c, "y"); Mark(c, "z"); }
+                        if (GetField(node, "m_Extent") is YNode e && e.Kind == YKind.Map) { Mark(e, "x"); Mark(e, "y"); Mark(e, "z"); }
                         return;
                     case Shape.BoundsInt:
-                        if (node.Get("m_Position") is YNode p) { Mark(p, "x"); Mark(p, "y"); Mark(p, "z"); }
-                        if (node.Get("m_Size") is YNode s) { Mark(s, "x"); Mark(s, "y"); Mark(s, "z"); }
+                        if (GetField(node, "m_Position") is YNode p) { Mark(p, "x"); Mark(p, "y"); Mark(p, "z"); }
+                        if (GetField(node, "m_Size") is YNode s) { Mark(s, "x"); Mark(s, "y"); Mark(s, "z"); }
                         return;
                     default:
                         ReadValue(node, valueType, shape, element, elementShape, null, depth);
@@ -1112,11 +1115,18 @@ namespace Unbound.Runtime
                 }
                 case Shape.Rect: return new Rect(node.Float("x"), node.Float("y"), node.Float("width"), node.Float("height"));
                 case Shape.RectInt: return new RectInt(node.Int("x"), node.Int("y"), node.Int("width"), node.Int("height"));
-                case Shape.Bounds: return new Bounds(node.Vector3("m_Center"), node.Vector3("m_Extent") * 2f);
+                case Shape.Bounds:
+                {
+                    var center = GetField(node, "m_Center");
+                    var extent = GetField(node, "m_Extent");
+                    return new Bounds(
+                        center == null ? Vector3.zero : new Vector3(center.Float("x"), center.Float("y"), center.Float("z")),
+                        (extent == null ? Vector3.zero : new Vector3(extent.Float("x"), extent.Float("y"), extent.Float("z"))) * 2f);
+                }
                 case Shape.BoundsInt:
                 {
-                    var p = node.Get("m_Position");
-                    var s = node.Get("m_Size");
+                    var p = GetField(node, "m_Position");
+                    var s = GetField(node, "m_Size");
                     return new BoundsInt(p?.Int("x") ?? 0, p?.Int("y") ?? 0, p?.Int("z") ?? 0, s?.Int("x") ?? 0, s?.Int("y") ?? 0, s?.Int("z") ?? 0);
                 }
                 case Shape.Matrix4x4:
@@ -1127,13 +1137,13 @@ namespace Unbound.Runtime
                             m[r, c] = node.Float($"e{r}{c}");
                     return m;
                 }
-                case Shape.LayerMask: return (LayerMask)(int)node.Long("m_Bits");
+                case Shape.LayerMask: return (LayerMask)(int)(GetField(node, "m_Bits")?.AsLong() ?? 0);
                 case Shape.Hash128: return Hash128.Parse(node.Str("Hash", node.Kind == YKind.Scalar ? node.Scalar : ""));
                 // Members the data does not name keep their value (as text read over an object).
                 case Shape.RenderingLayerMask:
                 {
                     var mask = existing is RenderingLayerMask current ? current : default;
-                    if (node.Get("m_Bits") is YNode bits) mask.value = unchecked((uint)bits.AsLong());
+                    if (GetField(node, "m_Bits") is YNode bits) mask.value = unchecked((uint)bits.AsLong());
                     return mask;
                 }
                 case Shape.SphericalHarmonicsL2:
@@ -1145,9 +1155,13 @@ namespace Unbound.Runtime
                     return sh;
                 }
                 case Shape.PropertyName: return new PropertyName(node.Kind == YKind.Scalar ? node.Scalar : "");
-                case Shape.AnimationCurve: return BuiltinReaders.AnimationCurve(node);
-                case Shape.Gradient: return BuiltinReaders.Gradient(node);
-                case Shape.RectOffset: return new RectOffset(node.Int("m_Left"), node.Int("m_Right"), node.Int("m_Top"), node.Int("m_Bottom"));
+                case Shape.AnimationCurve: return BuiltinReaders.AnimationCurve(node, m_MetaNames);
+                case Shape.Gradient: return BuiltinReaders.Gradient(node, m_MetaNames);
+                case Shape.RectOffset: return new RectOffset(
+                    GetField(node, "m_Left")?.AsInt() ?? 0,
+                    GetField(node, "m_Right")?.AsInt() ?? 0,
+                    GetField(node, "m_Top")?.AsInt() ?? 0,
+                    GetField(node, "m_Bottom")?.AsInt() ?? 0);
                 case Shape.GuiStyleState:
                 case Shape.Composite:
                 {
@@ -2241,13 +2255,15 @@ namespace Unbound.Runtime
 
     internal static class BuiltinReaders
     {
-        internal static AnimationCurve AnimationCurve(YNode node)
+        internal static AnimationCurve AnimationCurve(YNode node, bool metaNames = false)
         {
+            YNode Field(string key) => metaNames ? (node.Get(SerializationRules.MetaName(key)) ?? node.Get(key)) : node.Get(key);
+            int IntField(string key, int fallback) => Field(key) is YNode f ? f.AsInt(fallback) : fallback;
             var keys = new List<Keyframe>();
-            foreach (var k in node.Get("m_Curve")?.Seq() ?? Array.Empty<YNode>())
+            foreach (var k in Field("m_Curve")?.Seq() ?? Array.Empty<YNode>())
                 keys.Add(Keyframe(k.Float));
-            var curve = AnimationCurve(keys, node.Int("m_PreInfinity", 2), node.Int("m_PostInfinity", 2));
-            curve.m_RotationOrder = node.Int("m_RotationOrder", 4);
+            var curve = AnimationCurve(keys, IntField("m_PreInfinity", 2), IntField("m_PostInfinity", 2));
+            curve.m_RotationOrder = IntField("m_RotationOrder", 4);
             return curve;
         }
 
@@ -2278,7 +2294,10 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static Gradient Gradient(YNode node) => Gradient(node.Int, node.Color);
+        internal static Gradient Gradient(YNode node, bool metaNames = false) =>
+            metaNames
+                ? Gradient((key, fallback) => (node.Get(SerializationRules.MetaName(key)) ?? node.Get(key)) is YNode f ? f.AsInt(fallback) : fallback, node.Color)
+                : Gradient(node.Int, node.Color);
 
         /// <summary>A gradient from its stored members (the same in YAML and JSON text):
         /// `key0`..`key7`, whose colours are the colour keys' and whose alphas the alpha keys',

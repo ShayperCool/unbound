@@ -461,6 +461,14 @@ namespace Unbound.Runtime
             /// <c>.Array.size</c>/<c>.Array.data[i]</c> flatten and apply cleanly).</summary>
             internal bool ExpandHexArrays;
 
+            /// <summary>When true, writes field keys in their <c>.meta</c> form
+            /// (<see cref="SerializationRules.MetaName"/>: leading <c>m_</c> stripped and the
+            /// following ASCII letter lower-cased, matching Unity 6000.0.71f1 <c>ScriptedImporter</c>
+            /// <c>.meta</c> serialization).</summary>
+            internal bool MetaNames;
+
+            string KeyName(string name) => MetaNames ? SerializationRules.MetaName(name) : name;
+
             object m_MissingOwner;
             bool m_TrackMissing;
             List<MissingPathSegment> m_MissingPath;
@@ -484,9 +492,10 @@ namespace Unbound.Runtime
                     foreach (var member in SerializationRules.Members(type, guiStatePayload))
                     {
                         var value = member.Field.GetValue(obj);
+                        string yamlName = MetaNames ? member.MetaName : member.Name;
                         if (member.Shape == Shape.ManagedReference)
                         {
-                            Key(member.Name, level);
+                            Key(yamlName, level);
                             Line(level + 1, "rid", Rid(value));
                             continue;
                         }
@@ -497,11 +506,11 @@ namespace Unbound.Runtime
                                 MissingReferences.Clear(m_MissingOwner, path);
                             else if (MissingReferences.TryGet(m_MissingOwner, path, out var unresolved))
                             {
-                                Line(level, member.Name, ReferenceText(unresolved));
+                                Line(level, yamlName, ReferenceText(unresolved));
                                 continue;
                             }
                         }
-                        Member(member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level);
+                        Member(yamlName, member.Name, value, member.Field.FieldType, member.Shape, member.ElementType, member.ElementShape, level);
                     }
                 }
                 finally
@@ -568,7 +577,7 @@ namespace Unbound.Runtime
                 return sb.ToString();
             }
 
-            void Member(string name, object value, Type type, Shape shape, Type elementType, Shape elementShape, int level)
+            void Member(string name, string missingName, object value, Type type, Shape shape, Type elementType, Shape elementShape, int level)
             {
                 if (shape == Shape.Array || shape == Shape.List)
                 {
@@ -587,7 +596,7 @@ namespace Unbound.Runtime
                     Indent(level);
                     m_Out.Append(name).Append(":\n");
                     bool trackList = m_TrackMissing && (elementShape == Shape.UnityObject || SerializationRules.IsComposite(elementShape));
-                    if (trackList) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = name, Index = -1 });
+                    if (trackList) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = missingName, Index = -1 });
                     try
                     {
                         for (int i = 0; i < list.Count; i++)
@@ -632,7 +641,7 @@ namespace Unbound.Runtime
                     Indent(level);
                     m_Out.Append(name).Append(":\n");
                     BeforeSerialize(composite);
-                    if (m_TrackMissing) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = name, Index = -1 });
+                    if (m_TrackMissing) (m_MissingPath ??= new List<MissingPathSegment>(4)).Add(new MissingPathSegment { Name = missingName, Index = -1 });
                     try { Fields(composite, composite.GetType(), level + 1, shape == Shape.GuiStyleState); }
                     finally { if (m_TrackMissing) m_MissingPath.RemoveAt(m_MissingPath.Count - 1); }
                     return;
@@ -728,11 +737,11 @@ namespace Unbound.Runtime
                     }
                     case Shape.LayerMask:
                         Line(level, "serializedVersion", "2");
-                        Line(level, "m_Bits", ((uint)((LayerMask)value).value).ToString(CultureInfo.InvariantCulture));
+                        Line(level, KeyName("m_Bits"), ((uint)((LayerMask)value).value).ToString(CultureInfo.InvariantCulture));
                         return;
                     case Shape.RenderingLayerMask:
                         Line(level, "serializedVersion", "0");
-                        Line(level, "m_Bits", ((RenderingLayerMask)value).value.ToString(CultureInfo.InvariantCulture));
+                        Line(level, KeyName("m_Bits"), ((RenderingLayerMask)value).value.ToString(CultureInfo.InvariantCulture));
                         return;
                     case Shape.SphericalHarmonicsL2:
                     {
@@ -743,8 +752,8 @@ namespace Unbound.Runtime
                     case Shape.Bounds:
                     {
                         var b = (Bounds)value;
-                        Line(level, "m_Center", Flow(b.center, typeof(Vector3), Shape.Vector3));
-                        Line(level, "m_Extent", Flow(b.extents, typeof(Vector3), Shape.Vector3));
+                        Line(level, KeyName("m_Center"), Flow(b.center, typeof(Vector3), Shape.Vector3));
+                        Line(level, KeyName("m_Extent"), Flow(b.extents, typeof(Vector3), Shape.Vector3));
                         return;
                     }
                     case Shape.Hash128:
@@ -769,10 +778,10 @@ namespace Unbound.Runtime
                     case Shape.RectOffset:
                     {
                         var o = (RectOffset)value ?? new RectOffset();
-                        Line(level, "m_Left", o.left.ToString(CultureInfo.InvariantCulture));
-                        Line(level, "m_Right", o.right.ToString(CultureInfo.InvariantCulture));
-                        Line(level, "m_Top", o.top.ToString(CultureInfo.InvariantCulture));
-                        Line(level, "m_Bottom", o.bottom.ToString(CultureInfo.InvariantCulture));
+                        Line(level, KeyName("m_Left"), o.left.ToString(CultureInfo.InvariantCulture));
+                        Line(level, KeyName("m_Right"), o.right.ToString(CultureInfo.InvariantCulture));
+                        Line(level, KeyName("m_Top"), o.top.ToString(CultureInfo.InvariantCulture));
+                        Line(level, KeyName("m_Bottom"), o.bottom.ToString(CultureInfo.InvariantCulture));
                         return;
                     }
                     case Shape.AnimationCurve:
@@ -802,10 +811,11 @@ namespace Unbound.Runtime
             {
                 Line(level, "serializedVersion", "2");
                 var keys = curve.keys;
-                if (keys.Length == 0) Line(level, "m_Curve", "[]");
+                string curveKey = KeyName("m_Curve");
+                if (keys.Length == 0) Line(level, curveKey, "[]");
                 else
                 {
-                    Key("m_Curve", level);
+                    Key(curveKey, level);
                     foreach (var k in keys)
                     {
                         Item("serializedVersion", "3", level);
@@ -821,9 +831,9 @@ namespace Unbound.Runtime
                         Line(level + 1, "outWeight", F(k.outWeight));
                     }
                 }
-                Line(level, "m_PreInfinity", Infinity(curve.preWrapMode).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_PostInfinity", Infinity(curve.postWrapMode).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_RotationOrder", curve.m_RotationOrder.ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_PreInfinity"), Infinity(curve.preWrapMode).ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_PostInfinity"), Infinity(curve.postWrapMode).ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_RotationOrder"), curve.m_RotationOrder.ToString(CultureInfo.InvariantCulture));
             }
 
             const int GradientSlots = BuiltinLayout.GradientSlots;
@@ -837,10 +847,10 @@ namespace Unbound.Runtime
                     Line(level, BuiltinLayout.GradientCTimeNames[i], g.RawColorTimeAt(i).ToString(CultureInfo.InvariantCulture));
                 for (int i = 0; i < GradientSlots; i++)
                     Line(level, BuiltinLayout.GradientATimeNames[i], g.RawAlphaTimeAt(i).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_Mode", ((int)g.mode).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_ColorSpace", ((int)g.colorSpace).ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_NumColorKeys", g.ColorKeyCount.ToString(CultureInfo.InvariantCulture));
-                Line(level, "m_NumAlphaKeys", g.AlphaKeyCount.ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_Mode"), ((int)g.mode).ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_ColorSpace"), ((int)g.colorSpace).ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_NumColorKeys"), g.ColorKeyCount.ToString(CultureInfo.InvariantCulture));
+                Line(level, KeyName("m_NumAlphaKeys"), g.AlphaKeyCount.ToString(CultureInfo.InvariantCulture));
             }
 
             string Flow(object value, Type type, Shape shape)
@@ -888,7 +898,7 @@ namespace Unbound.Runtime
                     case Shape.BoundsInt:
                     {
                         var b = (BoundsInt)value;
-                        return $"{{m_Position: {Flow(b.position, typeof(Vector3Int), Shape.Vector3Int)}, m_Size: {Flow(b.size, typeof(Vector3Int), Shape.Vector3Int)}}}";
+                        return $"{{{KeyName("m_Position")}: {Flow(b.position, typeof(Vector3Int), Shape.Vector3Int)}, {KeyName("m_Size")}: {Flow(b.size, typeof(Vector3Int), Shape.Vector3Int)}}}";
                     }
                     case Shape.PropertyName: return Scalar(value?.ToString() ?? "");
                     default:
