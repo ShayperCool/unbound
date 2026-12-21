@@ -74,6 +74,16 @@ IOS_SDK_SPECS = {
     'iphonesimulator': ('simulator', 'aarch64-apple-ios-sim'),
 }
 
+PLAYBACK_ABI_MARKER_RE = re.compile(rb'UNBOUND_PLAYBACK_ABI_V1:([a-z0-9_=;]+);END')
+REQUIRED_IOS_ABI_KEYS = (
+    'jobs',
+    'world',
+    'render_world',
+    'particle',
+    'particle_mesh',
+    'skinning',
+)
+
 IOS_TEMPLATE_DIRECTORY_BUILD_PROPS = """<Project>
   <PropertyGroup>
     <BaseIntermediateOutputPath Condition="'$(UnboundIosIntermediateDir)' != ''">$(UnboundIosIntermediateDir)/</BaseIntermediateOutputPath>
@@ -786,6 +796,78 @@ def _find_optional_ios_physx(sdk_name, search_dirs):
     return None
 
 
+def read_playback_abi_marker(path):
+    """Extract and validate the embedded `UNBOUND_PLAYBACK_ABI_V1:...;END` marker from a binary."""
+    data = Path(path).read_bytes()
+    matches = PLAYBACK_ABI_MARKER_RE.findall(data)
+    if not matches:
+        raise ValueError(
+            f'{path} is missing a UNBOUND_PLAYBACK_ABI_V1 marker; rebuild native and managed '
+            'iOS playback binaries from the same revision'
+        )
+    parsed_first = None
+    for raw_payload in matches:
+        payload = raw_payload.decode('ascii')
+        parsed = {}
+        for entry in payload.split(';'):
+            if '=' not in entry:
+                raise ValueError(
+                    f'{path} has a malformed UNBOUND_PLAYBACK_ABI_V1 entry "{entry}"'
+                )
+            key, raw_val = entry.split('=', 1)
+            if not key or not raw_val.isdigit():
+                raise ValueError(
+                    f'{path} has a malformed UNBOUND_PLAYBACK_ABI_V1 entry "{entry}"'
+                )
+            if key in parsed:
+                raise ValueError(
+                    f'{path} has duplicate UNBOUND_PLAYBACK_ABI_V1 key "{key}"'
+                )
+            parsed[key] = int(raw_val)
+        missing = [k for k in REQUIRED_IOS_ABI_KEYS if k not in parsed]
+        if missing:
+            raise ValueError(
+                f'{path} UNBOUND_PLAYBACK_ABI_V1 marker is missing required key(s): '
+                + ', '.join(missing)
+            )
+        if parsed_first is None:
+            parsed_first = parsed
+        elif parsed != parsed_first:
+            raise ValueError(
+                f'{path} contains conflicting UNBOUND_PLAYBACK_ABI_V1 markers: '
+                f'{parsed_first} vs {parsed}'
+            )
+    return parsed_first
+
+
+def verify_ios_playback_abi(resolved_sdks, managed_src):
+    """Verify staged `UnityEngine.CoreModule.dll` and every `libunbound_ios.a` share identical ABI versions."""
+    core_dll = Path(managed_src) / 'UnityEngine.CoreModule.dll'
+    managed_abi = read_playback_abi_marker(core_dll)
+    errors = []
+    for sdk_name, info in resolved_sdks.items():
+        native_lib = Path(info['libunbound_ios'])
+        native_abi = read_playback_abi_marker(native_lib)
+        diffs = []
+        for key in sorted(set(managed_abi) | set(native_abi)):
+            m_val = managed_abi.get(key)
+            n_val = native_abi.get(key)
+            if m_val != n_val:
+                diffs.append(f'{key}: native={n_val} vs managed={m_val}')
+        if diffs:
+            errors.append(
+                f'{sdk_name} ({native_lib}) ABI mismatch against {core_dll}: '
+                + ', '.join(diffs)
+            )
+    if errors:
+        raise ValueError(
+            'iOS PlaybackEngine native/managed ABI mismatch — rebuild libunbound_ios.a and '
+            'managed assemblies from the same commit before packaging: '
+            + '; '.join(errors)
+        )
+    return managed_abi
+
+
 def package_ios_playback_engine(
     out,
     target,
@@ -830,6 +912,11 @@ def package_ios_playback_engine(
             'build managed/UnityEngine or pass --ios-managed-dir'
         )
 
+    try:
+        verified_abi = verify_ios_playback_abi(resolved_sdks, managed_src)
+    except ValueError as exc:
+        sys.exit(f'package: {exc}')
+
     ios_host_src = ROOT / 'managed' / 'Unbound.IosHost'
     csproj_src = ios_host_src / 'Unbound.IosHost.csproj'
     trim_roots_src = ROOT / 'managed' / 'TrimRoots.xml'
@@ -849,6 +936,7 @@ def package_ios_playback_engine(
                     'rootName': root_name,
                     'manifest': manifest,
                     'managedSrc': str(managed_src),
+                    'abi': verified_abi,
                     'sdks': {
                         sdk_name: {
                             'subdir': info['subdir'],

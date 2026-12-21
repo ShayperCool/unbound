@@ -505,17 +505,21 @@ class PackageHelperTests(unittest.TestCase):
             physx_dir = root / 'ios-physx'
             managed_dir = root / 'ios-managed'
             out = root / 'dist'
+            abi_marker = (
+                b'UNBOUND_PLAYBACK_ABI_V1:'
+                b'jobs=1;world=4;render_world=11;particle=5;particle_mesh=2;skinning=2;END'
+            )
 
             for sdk_name, (subdir, rust_target) in package.IOS_SDK_SPECS.items():
                 lib_dir = target / rust_target / 'ios-release'
                 lib_dir.mkdir(parents=True)
-                (lib_dir / 'libunbound_ios.a').write_bytes(f'AR-{sdk_name}'.encode())
+                (lib_dir / 'libunbound_ios.a').write_bytes(f'AR-{sdk_name}\0'.encode() + abi_marker)
                 px_dir = physx_dir / subdir
                 px_dir.mkdir(parents=True)
                 (px_dir / 'libunbound_physx.a').write_bytes(f'PX-{sdk_name}'.encode())
 
             managed_dir.mkdir(parents=True)
-            (managed_dir / 'UnityEngine.CoreModule.dll').write_bytes(b'CORE')
+            (managed_dir / 'UnityEngine.CoreModule.dll').write_bytes(b'CORE\0' + abi_marker)
             (managed_dir / 'UnityEngine.PhysicsModule.dll').write_bytes(b'PHYS')
 
             def fake_run(cmd, **_kwargs):
@@ -557,6 +561,97 @@ class PackageHelperTests(unittest.TestCase):
                 )
                 self.assertEqual(manifest['format'], 'unbound-ios-playback-v1')
                 self.assertEqual(manifest['sdks'], ['iphoneos', 'iphonesimulator'])
+
+    def test_ios_playback_abi_check_passes_when_matched_and_fails_on_mismatch_or_missing_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / 'target'
+            managed_dir = root / 'ios-managed'
+            out = root / 'dist'
+            managed_dir.mkdir(parents=True)
+
+            matched_marker = (
+                b'UNBOUND_PLAYBACK_ABI_V1:'
+                b'jobs=1;world=4;render_world=11;particle=5;particle_mesh=2;skinning=2;END'
+            )
+            stale_particle_marker = (
+                b'UNBOUND_PLAYBACK_ABI_V1:'
+                b'jobs=1;world=4;render_world=11;particle=4;particle_mesh=2;skinning=2;END'
+            )
+
+            dev_lib = target / 'aarch64-apple-ios' / 'ios-release' / 'libunbound_ios.a'
+            sim_lib = target / 'aarch64-apple-ios-sim' / 'ios-release' / 'libunbound_ios.a'
+            dev_lib.parent.mkdir(parents=True)
+            sim_lib.parent.mkdir(parents=True)
+            dev_lib.write_bytes(b'AR-DEV\0' + matched_marker)
+            sim_lib.write_bytes(b'AR-SIM\0' + matched_marker)
+            core_dll = managed_dir / 'UnityEngine.CoreModule.dll'
+            core_dll.write_bytes(b'MZ-CORE\0' + matched_marker)
+
+            # 1. Matching markers pass dry-run and expose parsed ABI versions.
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                package.package_ios_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    sdks=('iphoneos', 'iphonesimulator'),
+                    ios_managed_dir=managed_dir,
+                    dry_run=True,
+                )
+            plan = json.loads(buf.getvalue())
+            self.assertEqual(plan['abi']['particle'], 5)
+            self.assertEqual(plan['abi']['render_world'], 11)
+
+            # 2. Stale simulator staticlib (particle=4 vs managed particle=5) fails loudly without writing archive.
+            sim_lib.write_bytes(b'AR-SIM\0' + stale_particle_marker)
+            with self.assertRaises(SystemExit) as ctx:
+                package.package_ios_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    sdks=('iphoneos', 'iphonesimulator'),
+                    ios_managed_dir=managed_dir,
+                )
+            msg = str(ctx.exception)
+            self.assertIn('iphonesimulator', msg)
+            self.assertIn('particle: native=4 vs managed=5', msg)
+            self.assertFalse((out / 'unbound-player-ios.tar.gz').exists())
+
+            # 3. Missing marker in staticlib fails loudly.
+            sim_lib.write_bytes(b'AR-SIM-WITHOUT-MARKER')
+            with self.assertRaises(SystemExit) as ctx:
+                package.package_ios_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    sdks=('iphonesimulator',),
+                    ios_managed_dir=managed_dir,
+                    dry_run=True,
+                )
+            self.assertIn('missing a UNBOUND_PLAYBACK_ABI_V1 marker', str(ctx.exception))
+
+            # 4. Missing marker in UnityEngine.CoreModule.dll fails loudly.
+            sim_lib.write_bytes(b'AR-SIM\0' + matched_marker)
+            core_dll.write_bytes(b'MZ-CORE-WITHOUT-MARKER')
+            with self.assertRaises(SystemExit) as ctx:
+                package.package_ios_playback_engine(
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    sdks=('iphonesimulator',),
+                    ios_managed_dir=managed_dir,
+                    dry_run=True,
+                )
+            self.assertIn('UnityEngine.CoreModule.dll', str(ctx.exception))
+            self.assertIn('missing a UNBOUND_PLAYBACK_ABI_V1 marker', str(ctx.exception))
+
+            # 5. Conflicting duplicate markers in one archive fail loudly.
+            core_dll.write_bytes(b'MZ-CORE\0' + matched_marker)
+            sim_lib.write_bytes(b'SLICE1' + matched_marker + b'SLICE2' + stale_particle_marker)
+            with self.assertRaises(ValueError) as vctx:
+                package.read_playback_abi_marker(sim_lib)
+            self.assertIn('conflicting UNBOUND_PLAYBACK_ABI_V1 markers', str(vctx.exception))
 
 
 if __name__ == '__main__':
