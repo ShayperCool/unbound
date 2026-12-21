@@ -10,6 +10,20 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 pub(crate) type Task = Box<dyn FnOnce() + Send + 'static>;
 
+enum PoolItem {
+    Boxed(Task),
+    Parallel {
+        func: fn(usize),
+        data: usize,
+        remaining: usize,
+    },
+}
+
+enum ClaimedWork {
+    Boxed(Task),
+    Parallel(fn(usize), usize),
+}
+
 thread_local! {
     /// `JobsUtility.ThreadIndex` of a worker thread: its index in its pool plus one (the main
     /// thread, and every thread that is not a worker, is 0).
@@ -24,7 +38,7 @@ thread_local! {
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 struct PoolState {
-    queue: VecDeque<Task>,
+    queue: VecDeque<PoolItem>,
     shutting_down: bool,
 }
 
@@ -42,7 +56,7 @@ impl PoolShared {
     pub(crate) fn spawn(&self, task: impl FnOnce() + Send + 'static) {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.queue.push_back(Box::new(task));
+            state.queue.push_back(PoolItem::Boxed(Box::new(task)));
         }
         self.condvar.notify_one();
     }
@@ -55,7 +69,7 @@ impl PoolShared {
         {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             for _ in 0..count {
-                state.queue.push_back(make());
+                state.queue.push_back(PoolItem::Boxed(make()));
             }
         }
         if count >= self.num_threads {
@@ -65,6 +79,44 @@ impl PoolShared {
                 self.condvar.notify_one();
             }
         }
+    }
+
+    pub(crate) fn spawn_parallel(&self, count: usize, func: fn(usize), data: usize) -> usize {
+        let count = count.min(self.num_threads);
+        if count == 0 {
+            return 0;
+        }
+        {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.queue.push_back(PoolItem::Parallel {
+                func,
+                data,
+                remaining: count,
+            });
+        }
+        if count >= self.num_threads {
+            self.condvar.notify_all();
+        } else {
+            for _ in 0..count {
+                self.condvar.notify_one();
+            }
+        }
+        count
+    }
+
+    pub(crate) fn cancel_parallel(&self, data: usize) -> usize {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        for idx in 0..state.queue.len() {
+            if let PoolItem::Parallel {
+                data: d, remaining, ..
+            } = state.queue[idx]
+                && d == data
+            {
+                state.queue.remove(idx);
+                return remaining;
+            }
+        }
+        0
     }
 }
 
@@ -113,6 +165,14 @@ impl JobPool {
     pub(crate) fn spawn_n(&self, count: usize, make: impl FnMut() -> Task) {
         self.shared.spawn_n(count, make);
     }
+
+    pub(crate) fn spawn_parallel(&self, count: usize, func: fn(usize), data: usize) -> usize {
+        self.shared.spawn_parallel(count, func, data)
+    }
+
+    pub(crate) fn cancel_parallel(&self, data: usize) -> usize {
+        self.shared.cancel_parallel(data)
+    }
 }
 
 impl Drop for JobPool {
@@ -131,11 +191,30 @@ impl Drop for JobPool {
 
 fn worker_loop(shared: &PoolShared) {
     loop {
-        let task = {
+        let work = {
             let mut state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
-                if let Some(task) = state.queue.pop_front() {
-                    break Some(task);
+                match state.queue.front_mut() {
+                    Some(PoolItem::Boxed(_)) => {
+                        let Some(PoolItem::Boxed(task)) = state.queue.pop_front() else {
+                            unreachable!();
+                        };
+                        break Some(ClaimedWork::Boxed(task));
+                    }
+                    Some(PoolItem::Parallel {
+                        func,
+                        data,
+                        remaining,
+                    }) => {
+                        let f = *func;
+                        let d = *data;
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            state.queue.pop_front();
+                        }
+                        break Some(ClaimedWork::Parallel(f, d));
+                    }
+                    None => {}
                 }
                 if state.shutting_down {
                     break None;
@@ -146,10 +225,14 @@ fn worker_loop(shared: &PoolShared) {
                     .unwrap_or_else(PoisonError::into_inner);
             }
         };
-        let Some(task) = task else {
+        let Some(work) = work else {
             return;
         };
-        if let Err(panic) = catch_unwind(AssertUnwindSafe(task)) {
+        let res = match work {
+            ClaimedWork::Boxed(task) => catch_unwind(AssertUnwindSafe(task)),
+            ClaimedWork::Parallel(func, data) => catch_unwind(AssertUnwindSafe(|| func(data))),
+        };
+        if let Err(panic) = res {
             tracing::error!(
                 "Unbound: a job worker task panicked: {}",
                 crate::panic_message(&panic)

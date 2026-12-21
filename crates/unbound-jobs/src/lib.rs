@@ -21,13 +21,19 @@ pub use workers::{max_workers, processor_count, thread_index, worker_count};
 
 /// Runs `f(i)` for every `i` in `0..len` across the calling thread and at most
 /// `min(len - 1, worker_count)` job workers, waking only the needed idle workers with zero
-/// busy-spinning. Runs inline when `len <= 1`, when no workers are active, or when already on a
-/// job worker thread.
+/// heap allocations and cancelling unclaimed helpers once the range is drained. Runs inline when
+/// `len <= 1`, when no workers are active, or when already on a job worker thread.
 pub fn parallel_for<F: Fn(usize) + Sync>(len: usize, f: F) {
+    parallel_for_with_max_helpers(len, usize::MAX, f);
+}
+
+/// Like [`parallel_for`], additionally capping the number of worker threads woken to at most
+/// `max_helpers` so small-to-medium batches avoid waking idle OS threads for trivial work.
+pub fn parallel_for_with_max_helpers<F: Fn(usize) + Sync>(len: usize, max_helpers: usize, f: F) {
     if len == 0 {
         return;
     }
-    if len == 1 || workers::on_current_worker() {
+    if len == 1 || max_helpers == 0 || workers::on_current_worker() {
         for i in 0..len {
             f(i);
         }
@@ -39,7 +45,7 @@ pub fn parallel_for<F: Fn(usize) + Sync>(len: usize, f: F) {
         }
         return;
     };
-    let helpers = (len - 1).min(pool.num_threads());
+    let helpers = (len - 1).min(max_helpers).min(pool.num_threads());
     if helpers == 0 {
         for i in 0..len {
             f(i);
@@ -48,23 +54,43 @@ pub fn parallel_for<F: Fn(usize) + Sync>(len: usize, f: F) {
     }
 
     struct Barrier {
-        remaining: Mutex<usize>,
+        remaining: AtomicUsize,
+        wait_lock: Mutex<()>,
         done: Condvar,
     }
 
-    struct JoinGuard<'a>(&'a Barrier);
+    struct JoinGuard<'a> {
+        pool: &'a workers::JobPool,
+        barrier: &'a Barrier,
+        shared_ptr: usize,
+    }
     impl Drop for JoinGuard<'_> {
         fn drop(&mut self) {
-            let mut rem = self
-                .0
-                .remaining
+            let cancelled = self.pool.cancel_parallel(self.shared_ptr);
+            if cancelled > 0 {
+                self.barrier
+                    .remaining
+                    .fetch_sub(cancelled, Ordering::AcqRel);
+            }
+            for _ in 0..64 {
+                if self.barrier.remaining.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                std::hint::spin_loop();
+            }
+            if self.barrier.remaining.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            let mut g = self
+                .barrier
+                .wait_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            while *rem > 0 {
-                rem = self
-                    .0
+            while self.barrier.remaining.load(Ordering::Acquire) > 0 {
+                g = self
+                    .barrier
                     .done
-                    .wait(rem)
+                    .wait(g)
                     .unwrap_or_else(PoisonError::into_inner);
             }
         }
@@ -78,49 +104,60 @@ pub fn parallel_for<F: Fn(usize) + Sync>(len: usize, f: F) {
         barrier: Barrier,
     }
 
+    fn helper_entry<F: Fn(usize) + Sync>(shared_ptr: usize) {
+        // SAFETY: `JoinGuard` on the caller's stack cancels unclaimed entries and blocks until
+        // every claimed helper has decremented `barrier.remaining`, guaranteeing `shared` outlives
+        // every helper even if any thread unwinds.
+        let s = unsafe { &*(shared_ptr as *const Shared<'_, F>) };
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            loop {
+                let i = s.next.fetch_add(1, Ordering::Relaxed);
+                if i >= s.len {
+                    break;
+                }
+                (s.f)(i);
+            }
+        }));
+        if let Err(payload) = res {
+            let mut slot = s.panic.lock().unwrap_or_else(PoisonError::into_inner);
+            if slot.is_none() {
+                *slot = Some(payload);
+            }
+        }
+        if s.barrier.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = s
+                .barrier
+                .wait_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            s.barrier.done.notify_one();
+        }
+    }
+
     let shared = Shared {
         len,
         next: AtomicUsize::new(0),
         f: &f,
         panic: Mutex::new(None),
         barrier: Barrier {
-            remaining: Mutex::new(helpers),
+            remaining: AtomicUsize::new(helpers),
+            wait_lock: Mutex::new(()),
             done: Condvar::new(),
         },
     };
     let shared_ptr = (&raw const shared) as usize;
-    let guard = JoinGuard(&shared.barrier);
-    pool.spawn_n(helpers, || {
-        Box::new(move || {
-            // SAFETY: `guard` on the caller's stack blocks in `Drop` until `remaining == 0`,
-            // guaranteeing `shared` outlives every helper even if any thread unwinds.
-            let s = unsafe { &*(shared_ptr as *const Shared<'_, F>) };
-            let res = catch_unwind(AssertUnwindSafe(|| {
-                loop {
-                    let i = s.next.fetch_add(1, Ordering::Relaxed);
-                    if i >= s.len {
-                        break;
-                    }
-                    (s.f)(i);
-                }
-            }));
-            if let Err(payload) = res {
-                let mut slot = s.panic.lock().unwrap_or_else(PoisonError::into_inner);
-                if slot.is_none() {
-                    *slot = Some(payload);
-                }
-            }
-            let mut rem = s
-                .barrier
-                .remaining
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            *rem -= 1;
-            if *rem == 0 {
-                s.barrier.done.notify_one();
-            }
-        })
-    });
+    let spawned = pool.spawn_parallel(helpers, helper_entry::<F>, shared_ptr);
+    if spawned < helpers {
+        shared
+            .barrier
+            .remaining
+            .fetch_sub(helpers - spawned, Ordering::AcqRel);
+    }
+    let guard = JoinGuard {
+        pool: &pool,
+        barrier: &shared.barrier,
+        shared_ptr,
+    };
 
     loop {
         let i = shared.next.fetch_add(1, Ordering::Relaxed);

@@ -2277,7 +2277,7 @@ pub unsafe fn step_particles_batch_parallel(req: &NativeParticleStepBatchRequest
         total_work =
             total_work.saturating_add((job.count as usize).saturating_mul(work_per_particle(cfg)));
     }
-    if total_work < 1_024 {
+    if total_work < 4_096 {
         for j in 0..job_count {
             run_one(j, false);
         }
@@ -2300,7 +2300,8 @@ pub unsafe fn step_particles_batch_parallel(req: &NativeParticleStepBatchRequest
         wb.cmp(&wa)
     });
     let order_slice = order.as_slice();
-    unbound_jobs::parallel_for(job_count, |ord_idx| {
+    let max_helpers = (total_work / 4_096).max(1);
+    unbound_jobs::parallel_for_with_max_helpers(job_count, max_helpers, |ord_idx| {
         run_one(order_slice[ord_idx], false);
     });
     BATCH_SIM_ORDER.with(|cell| {
@@ -2760,14 +2761,15 @@ pub unsafe fn compute_particle_bounds_batch_parallel(
         }
     };
 
-    if job_count == 1 || total_particles < 512 {
+    if job_count == 1 || total_particles < 4_096 {
         for j in 0..job_count {
             run_one(j);
         }
         return 1;
     }
 
-    unbound_jobs::parallel_for(job_count, run_one);
+    let max_helpers = (total_particles / 4_096).max(1);
+    unbound_jobs::parallel_for_with_max_helpers(job_count, max_helpers, run_one);
     1
 }
 

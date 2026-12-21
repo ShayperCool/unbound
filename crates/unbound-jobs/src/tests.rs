@@ -622,5 +622,28 @@ fn parallel_for_visits_each_index_once_and_handles_edge_cases() {
             });
         });
         assert!(panicked.is_err());
+
+        // Capped helpers: max_helpers=0 runs inline on caller; max_helpers=1 visits every item once.
+        let inline_counts: [AtomicU32; 16] = std::array::from_fn(|_| AtomicU32::new(0));
+        parallel_for_with_max_helpers(16, 0, |i| {
+            assert_eq!(thread_index(), 0);
+            inline_counts[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(inline_counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+
+        let capped_counts: [AtomicU32; 64] = std::array::from_fn(|_| AtomicU32::new(0));
+        parallel_for_with_max_helpers(64, 1, |i| {
+            capped_counts[i].fetch_add(1, Ordering::Relaxed);
+        });
+        assert!(capped_counts.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+
+        // Repeated tiny batches stress unclaimed-helper cancellation without deadlock or missed items.
+        for _ in 0..200 {
+            let tiny: [AtomicU32; 8] = std::array::from_fn(|_| AtomicU32::new(0));
+            parallel_for(8, |i| {
+                tiny[i].fetch_add(1, Ordering::Relaxed);
+            });
+            assert!(tiny.iter().all(|c| c.load(Ordering::Relaxed) == 1));
+        }
     });
 }

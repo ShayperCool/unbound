@@ -6404,8 +6404,22 @@ pub unsafe fn build_batch_parallel_cached<T: Send>(
         }
     };
 
+    let mut total_verts: usize = 0;
+    let mut max_verts: usize = 0;
+    for job in jobs {
+        let v = job.needed_verts as usize;
+        total_verts = total_verts.saturating_add(v);
+        if v > max_verts {
+            max_verts = v;
+        }
+    }
+
     if job_count == 1 {
         run_one(0, true);
+    } else if total_verts < 4_096 {
+        for j in 0..job_count {
+            run_one(j, false);
+        }
     } else {
         // Schedule heaviest jobs (by needed vertex count) first so long mesh/trail jobs overlap
         // cleanly with smaller quad jobs across worker cores. Take the scratch `Vec` out before
@@ -6418,10 +6432,32 @@ pub unsafe fn build_batch_parallel_cached<T: Send>(
         order.clear();
         order.extend(0..job_count);
         order.sort_unstable_by(|&a, &b| jobs[b].needed_verts.cmp(&jobs[a].needed_verts));
-        let order_slice = order.as_slice();
-        unbound_jobs::parallel_for(job_count, |dispatch_idx| {
-            run_one(order_slice[dispatch_idx], false);
-        });
+        // If one dominant job accounts for a large share of total vertices (e.g., a large
+        // mesh-particle or rain system), run it with inner parallelism first so a single core
+        // never becomes the tail bottleneck while other cores sit idle.
+        let mut start_idx = 0;
+        if max_verts >= 16_384 && max_verts.saturating_mul(2) >= total_verts {
+            run_one(order[0], true);
+            start_idx = 1;
+            total_verts = total_verts.saturating_sub(max_verts);
+        }
+        let remaining_slice = &order[start_idx..];
+        if remaining_slice.len() == 1 {
+            run_one(remaining_slice[0], true);
+        } else if total_verts < 4_096 {
+            for &j in remaining_slice {
+                run_one(j, false);
+            }
+        } else if !remaining_slice.is_empty() {
+            let max_helpers = (total_verts / 4_096).max(1);
+            unbound_jobs::parallel_for_with_max_helpers(
+                remaining_slice.len(),
+                max_helpers,
+                |dispatch_idx| {
+                    run_one(remaining_slice[dispatch_idx], false);
+                },
+            );
+        }
         BATCH_DISPATCH_ORDER.with(|cell| {
             if let Ok(mut slot) = cell.try_borrow_mut()
                 && order.capacity() > slot.capacity()
