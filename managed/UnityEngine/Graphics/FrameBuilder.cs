@@ -549,6 +549,7 @@ namespace Unbound.Runtime
 
         internal static readonly List<IDrawSource> Sources = new List<IDrawSource>();
         static long s_Sequence;
+        static bool s_FlushingDeferredOffscreen;
         static readonly List<DrawItem> s_Items = new List<DrawItem>();
         /// <summary>The renderers the camera being rendered sees.</summary>
         static readonly List<Renderer> s_Visible = new List<Renderer>();
@@ -1485,34 +1486,43 @@ namespace Unbound.Runtime
                     GfxStream.GlobalVector("_SinTime", Vector4.zero);
                     GfxStream.GlobalVector("_CosTime", Vector4.one);
                 }
-                if (drawOverlayCanvases && PlayerLoopDriver.LastFrameSkippedRender)
+                if (!isSingleEditorCam && PlayerLoopDriver.LastFrameSkippedRender && !s_FlushingDeferredOffscreen)
                 {
                     // Flush offscreen render passes (custom render textures, realtime reflection
                     // probes, offscreen UI Toolkit panels, and offscreen RT cameras) that were
-                    // deferred during fast-sim ticks so the on-demand capture matches RenderMode.Always.
-                    CustomRenderTextureManager.FlushPendingForOnDemand();
-                    ReflectionProbe.UpdateRealtime();
-                    OverlayPanels?.RenderOffscreenPanels();
-                    var allActive = Camera.CollectActive();
-                    List<Camera> offscreenCams = null;
-                    for (int i = 0; i < allActive.Count; i++)
+                    // deferred during fast-sim ticks so both game_view and explicit camera
+                    // on-demand captures match RenderMode.Always.
+                    s_FlushingDeferredOffscreen = true;
+                    try
                     {
-                        var c = allActive[i];
-                        if (c != null && c.RendersOffscreen)
+                        CustomRenderTextureManager.FlushPendingForOnDemand();
+                        ReflectionProbe.UpdateRealtime();
+                        OverlayPanels?.RenderOffscreenPanels();
+                        var allActive = Camera.CollectActive();
+                        List<Camera> offscreenCams = null;
+                        for (int i = 0; i < allActive.Count; i++)
                         {
-                            offscreenCams ??= new List<Camera>();
-                            offscreenCams.Add(c);
+                            var c = allActive[i];
+                            if (c != null && c.RendersOffscreen)
+                            {
+                                offscreenCams ??= new List<Camera>();
+                                offscreenCams.Add(c);
+                            }
+                        }
+                        if (offscreenCams != null && offscreenCams.Count > 0)
+                        {
+                            offscreenCams.Sort((a, b) => a.depth.CompareTo(b.depth));
+                            bool srpOff = RenderPipelineCameras(offscreenCams);
+                            if (!srpOff)
+                            {
+                                for (int i = 0; i < offscreenCams.Count; i++)
+                                    RenderCamera(offscreenCams[i], automatic: true);
+                            }
                         }
                     }
-                    if (offscreenCams != null && offscreenCams.Count > 0)
+                    finally
                     {
-                        offscreenCams.Sort((a, b) => a.depth.CompareTo(b.depth));
-                        bool srpOff = RenderPipelineCameras(offscreenCams);
-                        if (!srpOff)
-                        {
-                            for (int i = 0; i < offscreenCams.Count; i++)
-                                RenderCamera(offscreenCams[i], automatic: true);
-                        }
+                        s_FlushingDeferredOffscreen = false;
                     }
                 }
 

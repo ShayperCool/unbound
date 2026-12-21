@@ -239,14 +239,63 @@ fn shader_settings(
     unbound_runtime::shader_declarations::shader_settings(project, target, cg_includes, cache_dir)
 }
 
+/// How [`choose_graphics_device`] probes and starts the graphics device for a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceStartMode {
+    /// Interactive windowed session: starts the GPU device upfront with windowing support.
+    Windowed,
+    /// Pure headless / no-GPU session (legacy `--headless` or `--render-mode none`): selects the
+    /// release/project device convention without touching the GPU, `$DISPLAY`, or `--software-gpu`.
+    HeadlessNoGpu,
+    /// Headless session that renders every frame upfront (`edit --headless --render-mode always`):
+    /// starts the headless GPU device immediately (with Linux Vulkan/software fallback).
+    HeadlessGpuUpfront,
+    /// Headless session that initializes its offscreen GPU renderer lazily (`on-demand` or
+    /// explicit `run --headless --render-mode always`): selects a matching device convention
+    /// without initializing a GPU yet, redirecting unforced Linux `OpenGLCore` to `Vulkan` when
+    /// `$DISPLAY` is unset or `--software-gpu` is active.
+    HeadlessGpuLazy,
+}
+
+fn select_graphics_device_for_mode(
+    request: &unbound_compat::DeviceRequest,
+    os: unbound_compat::HostOs,
+    mode: DeviceStartMode,
+    software_gpu: bool,
+    display_empty: bool,
+    mut try_start: impl FnMut(unbound_compat::GraphicsDevice, bool, bool) -> bool,
+) -> std::result::Result<unbound_compat::GraphicsDevice, String> {
+    let forced = request.forced;
+    let linux_gl_fallback = mode == DeviceStartMode::HeadlessGpuLazy
+        && os == unbound_compat::HostOs::Linux
+        && forced != Some(unbound_compat::GraphicsDevice::OpenGLCore)
+        && (software_gpu || display_empty);
+
+    match unbound_compat::select_device(request, os, |d| match mode {
+        DeviceStartMode::HeadlessNoGpu => true,
+        DeviceStartMode::HeadlessGpuLazy => {
+            !(linux_gl_fallback && d == unbound_compat::GraphicsDevice::OpenGLCore)
+        }
+        DeviceStartMode::Windowed => try_start(d, forced == Some(d), false),
+        DeviceStartMode::HeadlessGpuUpfront => try_start(d, forced == Some(d), true),
+    }) {
+        Ok(device) => Ok(device),
+        Err(_) if linux_gl_fallback => {
+            // A Linux project with a manual [OpenGLCore]-only graphics API list has no Vulkan
+            // entry in `select_device`'s candidate list, yet headless GPU fallback can still run
+            // Vulkan / software Vulkan offscreen without X11.
+            Ok(unbound_compat::GraphicsDevice::Vulkan)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Chooses the run's graphics device once, before anything compiles shaders or draws (see
-/// `unbound_compat::graphics`): the forced one, the project's list, the Editor's default. A
-/// windowed run tries each device's GPU backend; a headless one draws nothing and takes the
-/// first candidate.
+/// `unbound_compat::graphics`): the forced one, the project's list, the Editor's default.
 fn choose_graphics_device(
     project: &Project,
     forced: Option<unbound_compat::GraphicsDevice>,
-    windowed: bool,
+    mode: DeviceStartMode,
     force_gfx_mt: bool,
 ) -> Result<unbound_compat::GraphicsDevice> {
     let request = project.settings.device_request(forced);
@@ -257,41 +306,40 @@ fn choose_graphics_device(
             os.default_devices()[0]
         );
     }
-    let device = unbound_compat::select_device(&request, os, |d| {
-        if !windowed {
-            // Without initializing a GPU yet, match Linux's headless OpenGL/X11 and software-GPU
-            // rules so deferred Vulkan/Lavapipe initialization uses matching device conventions.
-            if os == unbound_compat::HostOs::Linux
-                && d == unbound_compat::GraphicsDevice::OpenGLCore
-                && forced != Some(d)
-                && (unbound_app::software_gpu()
-                    || std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()))
-            {
-                return false;
+    let display_empty = std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty());
+    let device = select_graphics_device_for_mode(
+        &request,
+        os,
+        mode,
+        unbound_app::software_gpu(),
+        display_empty,
+        |d, is_forced, headless| {
+            let starts = if headless {
+                unbound_app::start_headless_device_with_forced(d, is_forced)
+            } else {
+                unbound_app::start_device_with_forced(d, is_forced)
+            };
+            if !starts {
+                tracing::warn!("the {d} graphics device did not start; trying the next one");
             }
-            return true;
-        }
-        let starts = unbound_app::start_device_with_forced(d, forced == Some(d));
-        if !starts {
-            tracing::warn!("the {d} graphics device did not start; trying the next one");
-        }
-        starts
-    })
+            starts
+        },
+    )
     .map_err(anyhow::Error::msg)?;
     // `-force-gfx-mt`: what the measured Editor makes of it on this device, else a failure.
     let forced_threading = if force_gfx_mt {
-        let (mode, warning) = unbound_compat::forced_multithreading(project.version, device)
+        let (mt_mode, warning) = unbound_compat::forced_multithreading(project.version, device)
             .map_err(anyhow::Error::msg)?;
         if let Some(warning) = warning {
             tracing::warn!("{warning}");
         }
-        if windowed {
+        if mode == DeviceStartMode::Windowed {
             tracing::warn!(
                 "multithreaded rendering is measured for the batchmode Editor: this windowed run \
                  renders as it does"
             );
         }
-        Some(mode)
+        Some(mt_mode)
     } else {
         None
     };
@@ -1760,7 +1808,16 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         .command_line
         .iter()
         .any(|a| a.trim_start_matches('-') == "force-gfx-mt");
-    choose_graphics_device(&project, forced, test.graphics, force_gfx_mt)?;
+    choose_graphics_device(
+        &project,
+        forced,
+        if test.graphics {
+            DeviceStartMode::Windowed
+        } else {
+            DeviceStartMode::HeadlessNoGpu
+        },
+        force_gfx_mt,
+    )?;
     let exit = if test.graphics {
         // In a window, as a run: the renderer is installed before the session starts.
         unbound_app::initialize_display();
@@ -2119,10 +2176,19 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
         screen: Some((width, height)),
         virtual_players: run.virtual_players,
     };
+    let device_start_mode = if !is_headless_run {
+        DeviceStartMode::Windowed
+    } else if run.render_mode == unbound_runtime::RenderMode::None
+        || (!fast_sim_headless && !headless_offscreen_always)
+    {
+        DeviceStartMode::HeadlessNoGpu
+    } else {
+        DeviceStartMode::HeadlessGpuLazy
+    };
     choose_graphics_device(
         &project,
         run.forced_device,
-        !is_headless_run,
+        device_start_mode,
         run.force_gfx_mt,
     )?;
     let interactive_desktop_play = !is_headless_run
@@ -2907,13 +2973,22 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
 
     let start_gpu_upfront =
         !effective_headless || edit.render_mode == unbound_runtime::RenderMode::Always;
+    let edit_device_mode = if !effective_headless {
+        DeviceStartMode::Windowed
+    } else {
+        match edit.render_mode {
+            unbound_runtime::RenderMode::Always => DeviceStartMode::HeadlessGpuUpfront,
+            unbound_runtime::RenderMode::OnDemand => DeviceStartMode::HeadlessGpuLazy,
+            unbound_runtime::RenderMode::None => DeviceStartMode::HeadlessNoGpu,
+        }
+    };
     if start_gpu_upfront {
         unbound_project::launcher::report_status("Initialize graphics device");
     }
     let gpu_started = choose_graphics_device(
         &project,
         edit.forced_device,
-        start_gpu_upfront,
+        edit_device_mode,
         edit.force_gfx_mt,
     );
     configure_editor_mobile_texture_bypass();
@@ -3486,6 +3561,87 @@ mod stub_generation_tests {
             true,
             Some(60),
         ));
+    }
+
+    #[test]
+    fn headless_device_selection_preserves_no_gpu_conventions_and_handles_gl_only_projects() {
+        use unbound_compat::{DeviceRequest, GraphicsDevice, HostOs};
+
+        let auto = DeviceRequest {
+            forced: None,
+            project_list: None,
+        };
+        let gl_only = DeviceRequest {
+            forced: None,
+            project_list: Some(vec![17]), // GraphicsDeviceType.OpenGLCore
+        };
+
+        // HeadlessNoGpu (legacy `--headless` and `--render-mode none`) must never fail or flip
+        // conventions based on `$DISPLAY` or `--software-gpu`.
+        assert_eq!(
+            select_graphics_device_for_mode(
+                &auto,
+                HostOs::Linux,
+                DeviceStartMode::HeadlessNoGpu,
+                true,
+                true,
+                |_, _, _| unreachable!("HeadlessNoGpu must not probe GPU"),
+            )
+            .unwrap(),
+            GraphicsDevice::OpenGLCore
+        );
+        assert_eq!(
+            select_graphics_device_for_mode(
+                &gl_only,
+                HostOs::Linux,
+                DeviceStartMode::HeadlessNoGpu,
+                true,
+                true,
+                |_, _, _| unreachable!("HeadlessNoGpu must not probe GPU"),
+            )
+            .unwrap(),
+            GraphicsDevice::OpenGLCore
+        );
+
+        // HeadlessGpuLazy redirects Linux unforced OpenGLCore -> Vulkan when DISPLAY is empty or
+        // `--software-gpu` is enabled, including when the project list only names OpenGLCore.
+        assert_eq!(
+            select_graphics_device_for_mode(
+                &auto,
+                HostOs::Linux,
+                DeviceStartMode::HeadlessGpuLazy,
+                false,
+                true,
+                |_, _, _| unreachable!("HeadlessGpuLazy must not start GPU upfront"),
+            )
+            .unwrap(),
+            GraphicsDevice::Vulkan
+        );
+        assert_eq!(
+            select_graphics_device_for_mode(
+                &gl_only,
+                HostOs::Linux,
+                DeviceStartMode::HeadlessGpuLazy,
+                true,
+                true,
+                |_, _, _| unreachable!("HeadlessGpuLazy must not start GPU upfront"),
+            )
+            .unwrap(),
+            GraphicsDevice::Vulkan
+        );
+        // When DISPLAY is present and software_gpu is off, HeadlessGpuLazy keeps OpenGLCore.
+        assert_eq!(
+            select_graphics_device_for_mode(
+                &auto,
+                HostOs::Linux,
+                DeviceStartMode::HeadlessGpuLazy,
+                false,
+                false,
+                |_, _, _| unreachable!("HeadlessGpuLazy must not start GPU upfront"),
+            )
+            .unwrap(),
+            GraphicsDevice::OpenGLCore
+        );
     }
 }
 

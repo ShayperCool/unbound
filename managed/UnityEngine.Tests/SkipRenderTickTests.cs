@@ -148,5 +148,91 @@ namespace UnityEngine.Tests
                 PlayerLoopDriver.CurrentLoop = prevLoop;
             }
         }
+
+        [Fact]
+        public unsafe void SkipRenderFrameDrainsTransientStateInEditModeAndResetsFlagAfterLoopFault()
+        {
+            var prevLoop = PlayerLoopDriver.CurrentLoop;
+            bool prevPlaying = EditorSession.IsPlaying;
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", BindingFlags.Static | BindingFlags.NonPublic);
+            Assert.NotNull(bootedField);
+            bool prevBooted = (bool)bootedField.GetValue(null);
+
+            try
+            {
+                EditorSession.IsPlaying = true;
+                bootedField.SetValue(null, true);
+                bool observedInsideCallback = false;
+                PlayerLoopDriver.CurrentLoop = new UnityEngine.LowLevel.PlayerLoopSystem
+                {
+                    type = typeof(UnityEngine.LowLevel.PlayerLoopSystem),
+                    subSystemList = new[]
+                    {
+                        new UnityEngine.LowLevel.PlayerLoopSystem
+                        {
+                            type = typeof(UnityEngine.PlayerLoop.Update),
+                            updateDelegate = () =>
+                            {
+                                observedInsideCallback = PlayerLoopDriver.SkipRenderThisFrame;
+                                throw new InvalidOperationException("synthetic loop fault");
+                            },
+                        },
+                    },
+                };
+
+                byte[] keys = new byte[64];
+                fixed (byte* pKeys = keys)
+                {
+                    var input = new FrameInput
+                    {
+                        RealDeltaTime = 1.0 / 60.0,
+                        ScreenWidth = 320,
+                        ScreenHeight = 240,
+                        Focused = 1,
+                        Keys = pKeys,
+                        FixedStep = 1.0 / 60.0,
+                        EditorFlags = FrameInput.EditorFlagSkipRender,
+                    };
+                    PlayerLoopDriver.Tick(&input);
+                }
+
+                Assert.True(observedInsideCallback, "SkipRenderThisFrame must be true while inside a skipped tick");
+                Assert.False(PlayerLoopDriver.SkipRenderThisFrame, "SkipRenderThisFrame must reset after a faulting loop callback");
+
+                // EditModeFrame with EditorFlagSkipRender must drain Immediate.Queued via
+                // FrameBuilder.SkipRenderFrame() without opening a GPU stream.
+                EditorSession.IsPlaying = false;
+                EditorSession.InteractiveEditMode = true;
+                Immediate.Queued.Add(default(Immediate.QueuedMesh));
+                long flushesBefore = GfxStream.FlushCount;
+                fixed (byte* pKeys = keys)
+                {
+                    var editInput = new FrameInput
+                    {
+                        RealDeltaTime = 1.0 / 60.0,
+                        ScreenWidth = 320,
+                        ScreenHeight = 240,
+                        Focused = 1,
+                        Keys = pKeys,
+                        FixedStep = 1.0 / 60.0,
+                        EditorFlags = FrameInput.EditorFlagSkipRender,
+                    };
+                    PlayerLoopDriver.Tick(&editInput);
+                }
+                Assert.Empty(Immediate.Queued);
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                Assert.True(PlayerLoopDriver.LastFrameSkippedRender);
+                Assert.False(PlayerLoopDriver.SkipRenderThisFrame);
+            }
+            finally
+            {
+                Immediate.Queued.Clear();
+                EditorSession.InteractiveEditMode = prevInteractive;
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                PlayerLoopDriver.CurrentLoop = prevLoop;
+            }
+        }
     }
 }

@@ -681,6 +681,33 @@ def main() -> int:
             s_sec = c_none.call_tool("playmode", {"action": "step", "seconds": 2.5})
             assert s_sec["frames_stepped"] == 150
             assert s_sec["gpu_frames_rendered"] == 0
+            assert s_sec["isPaused"] is True
+
+            # Verify calling play_step from UNPAUSED Play mode pauses Play mode (preserving
+            # EditorApplication.Step() semantics) so subsequent idle time does not drift frames.
+            c_none.call_tool("play_resume")
+            s_unpaused = c_none.call_tool("play_step", {"frames": 5})
+            assert s_unpaused["frames_stepped"] == 5
+            assert s_unpaused["isPaused"] is True
+            stats_before = c_none.call_tool("runtime_stats")
+            unity_frame_after_step = stats_before["frameCount"]
+            time.sleep(0.15)
+            st_after_wait = c_none.call_tool("session_status")
+            stats_after = c_none.call_tool("runtime_stats")
+            assert st_after_wait["isPaused"] is True
+            assert stats_after["frameCount"] == unity_frame_after_step, (
+                f"Expected paused Unity Time.frameCount {unity_frame_after_step} to stay stable, got {stats_after}"
+            )
+
+            # Verify force_render=True allows a one-shot lazy screenshot even in render_mode=none.
+            shot_forced = c_none.call_tool(
+                "screenshot",
+                {"source": "game_view", "width": 320, "height": 240, "force_render": True},
+            )
+            assert shot_forced["render_mode"] == "none"
+            assert shot_forced["force_render"] is True
+            assert shot_forced["lazy_rendered"] is True
+            assert_non_black_png(base64.b64decode(shot_forced["imageBase64"]))
             print(
                 f"      render_mode=none: 600 frames in {s600['wall_ms']:.1f} ms "
                 f"({s600['effective_fps']:.0f} sim FPS, 0 GPU frames)"

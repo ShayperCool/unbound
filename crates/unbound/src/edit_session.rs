@@ -3279,12 +3279,37 @@ impl EditSession {
             1
         };
 
+        // Preserve Unity `EditorApplication.Step()` semantics: stepping from unpaused Play mode
+        // pauses Play mode first so the outer headless loop does not free-run extra frames after
+        // the deterministic batch finishes and before the next MCP command (e.g. `screenshot`).
+        if phase == SessionPhase::Play {
+            if let ToolOutput::Error {
+                code,
+                message,
+                stack_trace,
+                phase,
+                details,
+            } = self.exec_managed_tool("play_pause", &json!({}))
+            {
+                let _ = reply.send(ToolOutput::Error {
+                    code,
+                    message,
+                    stack_trace,
+                    phase,
+                    details,
+                });
+                return;
+            }
+            self.set_phase(SessionPhase::Paused);
+        }
+
         let started = Instant::now();
         let console_seq_before = self.mcp.shared().latest_console_seq();
         let gpu_frames_before = self.game.gpu_submitted_frames();
         let step_flags = self.current_skip_render_flags() | FrameInput::EDITOR_FLAG_FORCE_STEP;
 
         let mut frames_stepped: u32 = 0;
+        let mut exited_play_mode = false;
         for _ in 0..frames {
             if !self
                 .game
@@ -3294,6 +3319,10 @@ impl EditSession {
                 break;
             }
             frames_stepped = frames_stepped.saturating_add(1);
+            if (unbound_runtime::play_state_flags() & unbound_runtime::FRAME_STATUS_PLAYING) == 0 {
+                exited_play_mode = true;
+                break;
+            }
             if self.mcp.shared().is_shutdown_requested() {
                 break;
             }
@@ -3331,6 +3360,7 @@ impl EditSession {
             "stepped": true,
             "frameCount": self.game.frame_count(),
             "isPaused": self.mcp.shared().snapshot().is_paused,
+            "exitedPlayMode": exited_play_mode,
             "frames_stepped": frames_stepped,
             "simulated_seconds": simulated_seconds,
             "wall_ms": wall_ms,

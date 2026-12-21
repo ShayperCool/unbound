@@ -204,7 +204,6 @@ namespace Unbound.Mcp
             "play_stop" => HandlePlayStop(args),
             "play_pause" => HandlePlayPause(args),
             "play_resume" => HandlePlayResume(args),
-            "play_step" => HandlePlayStep(args),
 
             // Section 3 — Scenes
             "scene_new" => HandleSceneNew(args),

@@ -182,19 +182,6 @@ namespace Unbound.Mcp
             };
         }
 
-        static JsonNode HandlePlayStep(JsonElement args)
-        {
-            if (!EditorSession.IsPlaying)
-                throw new McpError("invalid_phase", "play_step requires Play mode.");
-            EditorApplication.Step();
-            return new JsonObject
-            {
-                ["isPlaying"] = EditorSession.IsPlaying,
-                ["isPaused"] = EditorApplication.isPaused,
-                ["stepped"] = true,
-            };
-        }
-
         // ── Section 3: Scenes ─────────────────────────────────────────────────────────────────
 
         static JsonNode HandleSceneNew(JsonElement args)

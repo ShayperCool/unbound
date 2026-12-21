@@ -917,39 +917,45 @@ namespace Unbound.Runtime
             }
             bool skipRender = (input->EditorFlags & FrameInput.EditorFlagSkipRender) != 0;
             s_SkipRenderThisFrame = skipRender;
-            if (EditorSession.InteractiveEditMode)
+            try
             {
-                if (IsSceneViewInputOwned(input))
-                    EditModeView.ProcessPlayModeInput(input);
-                else
-                    EditModeView.ResetPlayModeInputState();
-            }
-            var loop = CurrentLoop;
-            if (loop.subSystemList != null)
-            {
-                var phases = EnsureCompiledPhases(loop, out int planEngineVersion, out int planKeyVersion);
-                for (int i = 0; i < phases.Length; i++)
+                if (EditorSession.InteractiveEditMode)
                 {
-                    ref readonly var phase = ref phases[i];
-                    if (s_EngineKeyVersion != planKeyVersion)
-                    {
-                        if (phase.IsFixedUpdate) RunFixedSteps(phase.RawPhase);
-                        else RunSystem(phase.RawPhase);
-                    }
+                    if (IsSceneViewInputOwned(input))
+                        EditModeView.ProcessPlayModeInput(input);
                     else
-                    {
-                        if (phase.IsFixedUpdate) RunFixedStepsCompiled(in phase, planEngineVersion, planKeyVersion);
-                        else RunCompiledNodes(in phase, planEngineVersion, planKeyVersion);
-                    }
-                    // The engine hands the jobs scheduled in a phase to the workers.
-                    Jobs.JobSystem.Flush();
+                        EditModeView.ResetPlayModeInputState();
                 }
+                var loop = CurrentLoop;
+                if (loop.subSystemList != null)
+                {
+                    var phases = EnsureCompiledPhases(loop, out int planEngineVersion, out int planKeyVersion);
+                    for (int i = 0; i < phases.Length; i++)
+                    {
+                        ref readonly var phase = ref phases[i];
+                        if (s_EngineKeyVersion != planKeyVersion)
+                        {
+                            if (phase.IsFixedUpdate) RunFixedSteps(phase.RawPhase);
+                            else RunSystem(phase.RawPhase);
+                        }
+                        else
+                        {
+                            if (phase.IsFixedUpdate) RunFixedStepsCompiled(in phase, planEngineVersion, planKeyVersion);
+                            else RunCompiledNodes(in phase, planEngineVersion, planKeyVersion);
+                        }
+                        // The engine hands the jobs scheduled in a phase to the workers.
+                        Jobs.JobSystem.Flush();
+                    }
+                }
+                AfterLoop(skipRender);
+                if (!skipRender && EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
+                    EditModeView.RenderSceneViewOnly();
+                s_LastFrameSkippedRender = skipRender;
             }
-            AfterLoop(skipRender);
-            if (!skipRender && EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
-                EditModeView.RenderSceneViewOnly();
-            s_LastFrameSkippedRender = skipRender;
-            s_SkipRenderThisFrame = false;
+            finally
+            {
+                s_SkipRenderThisFrame = false;
+            }
             if (!s_EnteredPlayMode)
             {
                 AnimationSystem.EndPlayModeEntry();
@@ -1041,39 +1047,45 @@ namespace Unbound.Runtime
         {
             bool skipRender = (input->EditorFlags & FrameInput.EditorFlagSkipRender) != 0;
             s_SkipRenderThisFrame = skipRender;
-            EditorSession.BeginEditModeFrame();
-            Time.HostFrameOutsidePlay(input->FixedStep);
-            UpdateInput();
-            if (EditorSession.InteractiveEditMode)
-                EditModeView.ProcessInput(input);
-            MainThreadContext.Instance.RunPending();
-            if (!Application.IsPlayingRuntime)
+            try
             {
-                bool timed = Profiling.ProfilerCore.DetailedTimingActive;
-                long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                RunEditModeScriptUpdate();
-                EditorHooks.Current.RunEditorCallbacksNow();
-                if (timed)
-                {
-                    long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketScripts, t1 - t0);
-                    t0 = t1;
-                }
+                EditorSession.BeginEditModeFrame();
+                Time.HostFrameOutsidePlay(input->FixedStep);
+                UpdateInput();
                 if (EditorSession.InteractiveEditMode)
+                    EditModeView.ProcessInput(input);
+                MainThreadContext.Instance.RunPending();
+                if (!Application.IsPlayingRuntime)
                 {
-                    if (skipRender)
-                        Screen.BeginRendering();
-                    else
-                        EditModeView.RenderFrame();
+                    bool timed = Profiling.ProfilerCore.DetailedTimingActive;
+                    long t0 = timed ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+                    RunEditModeScriptUpdate();
+                    EditorHooks.Current.RunEditorCallbacksNow();
+                    if (timed)
+                    {
+                        long t1 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketScripts, t1 - t0);
+                        t0 = t1;
+                    }
+                    if (EditorSession.InteractiveEditMode)
+                    {
+                        if (skipRender)
+                            FrameBuilder.SkipRenderFrame();
+                        else
+                            EditModeView.RenderFrame();
+                    }
+                    if (timed)
+                    {
+                        long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
+                        Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, t2 - t0);
+                    }
                 }
-                if (timed)
-                {
-                    long t2 = System.Diagnostics.Stopwatch.GetTimestamp();
-                    Profiling.ProfilerCore.AddBucketTicks(Profiling.ProfilerCore.BucketRendering, t2 - t0);
-                }
+                s_LastFrameSkippedRender = skipRender;
             }
-            s_LastFrameSkippedRender = skipRender;
-            s_SkipRenderThisFrame = false;
+            finally
+            {
+                s_SkipRenderThisFrame = false;
+            }
             Jobs.JobSystem.Flush();
             Safety.EndFrame();
             Jobs.JobSystem.ReclaimFinishedRecords();

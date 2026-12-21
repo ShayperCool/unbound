@@ -468,13 +468,15 @@ fn start_internal(device: GraphicsDevice, forced: bool, headless: bool) -> bool 
     let Some(resources) = started else {
         return false;
     };
-    if used_backend == wgpu::Backends::GL {
+    if !headless && used_backend == wgpu::Backends::GL {
         // The OpenGL device draws into an X11 window, as the Linux Editor (an X11 application)
         // does: its EGL display is X11's (vendor/wgpu-sampler/PATCHES.md), and EGL presents to
         // windows of its display's window system only. winit takes Wayland where these name it.
-        // SAFETY: once, at startup, before the window, the game and its runtime exist. Rust's
-        // own reads of the environment are serialized with this; nothing else in the process
-        // reads it at this point.
+        // Headless runs never create a winit window (and may start lazily mid-session once worker
+        // threads are already running), so never mutate process env vars when `headless` is true.
+        // SAFETY: only reached on non-headless startup, before the window, the game and its
+        // runtime exist. Rust's own reads of the environment are serialized with this; nothing
+        // else in the process reads it at this point.
         unsafe {
             std::env::remove_var("WAYLAND_DISPLAY");
             std::env::remove_var("WAYLAND_SOCKET");
