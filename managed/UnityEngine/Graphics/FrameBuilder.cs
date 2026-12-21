@@ -3910,6 +3910,14 @@ namespace Unbound.Runtime
                 slotRanges: ReadOnlySpan<NativeObjectIndexRange>.Empty);
         }
 
+        struct CachedFallbackDrawTableMaterial
+        {
+            internal Material Material;
+            internal int Version;
+            internal int Queue;
+            internal bool HasPass;
+        }
+
         sealed class NativeDrawTableState
         {
             internal readonly uint TableId;
@@ -3921,6 +3929,9 @@ namespace Unbound.Runtime
             internal CachedDrawTableMaterial[] Materials = new CachedDrawTableMaterial[64];
             internal int MaterialCount;
             internal readonly Dictionary<Material, uint> MaterialMap = new Dictionary<Material, uint>(ReferenceEqualityComparer.Instance);
+            internal CachedFallbackDrawTableMaterial[] FallbackMaterials = Array.Empty<CachedFallbackDrawTableMaterial>();
+            internal int FallbackMaterialCount;
+            internal readonly Dictionary<Material, int> FallbackMaterialMap = new Dictionary<Material, int>(ReferenceEqualityComparer.Instance);
             internal int LodEpoch = -1;
             internal int PassGen = -1;
             internal int MeshVersion = -1;
@@ -4007,6 +4018,12 @@ namespace Unbound.Runtime
                     MaterialCount = 0;
                 }
                 MaterialMap.Clear();
+                if (FallbackMaterialCount > 0)
+                {
+                    Array.Clear(FallbackMaterials, 0, FallbackMaterialCount);
+                    FallbackMaterialCount = 0;
+                }
+                FallbackMaterialMap.Clear();
                 EntryCount = 0;
                 Populated = false;
                 Stamp++;
@@ -4131,6 +4148,14 @@ namespace Unbound.Runtime
                         if (m == null || m.m_Destroyed) { drop = true; break; }
                     }
                 }
+                if (!drop)
+                {
+                    for (int i = 0; i < table.FallbackMaterialCount; i++)
+                    {
+                        var m = table.FallbackMaterials[i].Material;
+                        if (m == null || m.m_Destroyed) { drop = true; break; }
+                    }
+                }
                 if (drop) table.Clear();
             }
         }
@@ -4245,6 +4270,37 @@ namespace Unbound.Runtime
                 }
                 if (reusable)
                 {
+                    for (int i = 0; i < table.FallbackMaterialCount; i++)
+                    {
+                        ref var fm = ref table.FallbackMaterials[i];
+                        var mat = fm.Material;
+                        if (mat == null || mat.m_Destroyed) { reusable = false; break; }
+                        mat.Inherit();
+                        if (mat.m_Version != fm.Version)
+                        {
+                            int q;
+                            bool hp;
+                            if (passMode == RenderWorldNative.PassModeBuiltinForward)
+                            {
+                                var sh = mat.shader;
+                                hp = sh == null || !sh.IsLodHidden;
+                                q = hp ? mat.QueueForDraw() : 0;
+                            }
+                            else
+                            {
+                                mat.GetTagListDrawInfo(passTags, out q, out _, out _, out _, out _, out _, out hp);
+                            }
+                            if (hp != fm.HasPass || q != fm.Queue)
+                            {
+                                reusable = false;
+                                break;
+                            }
+                            fm.Version = mat.m_Version;
+                        }
+                    }
+                }
+                if (reusable)
+                {
                     table.LastAnyMatVersion = anyMatVersion;
                     table.LastTexSync = texSync;
                 }
@@ -4258,6 +4314,12 @@ namespace Unbound.Runtime
                     table.MaterialCount = 0;
                 }
                 table.MaterialMap.Clear();
+                if (table.FallbackMaterialCount > 0)
+                {
+                    Array.Clear(table.FallbackMaterials, 0, table.FallbackMaterialCount);
+                    table.FallbackMaterialCount = 0;
+                }
+                table.FallbackMaterialMap.Clear();
                 table.EntryCount = 0;
                 table.Stamp++;
                 if (table.Stamp == 0)
@@ -6218,8 +6280,8 @@ namespace Unbound.Runtime
             }
         }
 
-        /// <summary>Reads a fallback material's render queue and pass-match status without triggering
-        /// shader instancing queries or material GPU syncs.</summary>
+        /// <summary>Reads and tracks a fallback material's render queue and pass-match status
+        /// without triggering shader instancing queries or material GPU syncs.</summary>
         static bool TryGetFallbackMaterialQueue(NativeDrawTableState table, Material mat, byte passMode, List<string> passTags,
             out int queue)
         {
@@ -6229,19 +6291,43 @@ namespace Unbound.Runtime
                 queue = cm.Queue;
                 return cm.HasPass;
             }
+            if (table.FallbackMaterialMap.TryGetValue(mat, out int fbSlot))
+            {
+                ref readonly var fm = ref table.FallbackMaterials[fbSlot];
+                queue = fm.Queue;
+                return fm.HasPass;
+            }
             mat.Inherit();
+            bool hasPass;
             if (passMode == RenderWorldNative.PassModeBuiltinForward)
             {
                 var sh = mat.shader;
                 if (sh != null && sh.IsLodHidden)
                 {
                     queue = 0;
-                    return false;
+                    hasPass = false;
                 }
-                queue = mat.QueueForDraw();
-                return true;
+                else
+                {
+                    queue = mat.QueueForDraw();
+                    hasPass = true;
+                }
             }
-            mat.GetTagListDrawInfo(passTags, out queue, out _, out _, out _, out _, out _, out bool hasPass);
+            else
+            {
+                mat.GetTagListDrawInfo(passTags, out queue, out _, out _, out _, out _, out _, out hasPass);
+            }
+            int idx = table.FallbackMaterialCount++;
+            if (idx >= table.FallbackMaterials.Length)
+                Array.Resize(ref table.FallbackMaterials, Math.Max(16, table.FallbackMaterials.Length * 2));
+            table.FallbackMaterials[idx] = new CachedFallbackDrawTableMaterial
+            {
+                Material = mat,
+                Version = mat.m_Version,
+                Queue = queue,
+                HasPass = hasPass,
+            };
+            table.FallbackMaterialMap[mat] = idx;
             return hasPass;
         }
 
@@ -6288,7 +6374,7 @@ namespace Unbound.Runtime
                     maxQ = 0;
                     return true;
                 }
-                return minQ >= 0 && maxQ >= minQ;
+                return minQ >= 0 && maxQ >= minQ && maxQ < int.MaxValue;
             }
             if (r is MeshRenderer || r is SkinnedMeshRenderer || r is SpriteRenderer)
             {
@@ -6322,7 +6408,7 @@ namespace Unbound.Runtime
                     maxQ = 0;
                     return true;
                 }
-                return minQ >= 0 && maxQ >= minQ;
+                return minQ >= 0 && maxQ >= minQ && maxQ < int.MaxValue;
             }
             minQ = 0;
             maxQ = 0;

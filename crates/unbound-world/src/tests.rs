@@ -2631,6 +2631,28 @@ fn bvh_dynamic_shadow_mode_mask_prunes_lightmapped_subtrees_and_tracks_toggle() 
         bc[0] + be[0]
     );
 
+    // Control: updating bounds inside an existing leaf for a lightmapped slot must take the
+    // early-out path instead of refitting up to the root (`dyn_shadow_bit == 0` must not look like
+    // a missing mask bit).
+    let untouched_lm = lm_slots[0];
+    let refits_before = rw.renderers.bvh.refit_count;
+    rw.renderers.bvh.update_slot_bounds(
+        untouched_lm,
+        0.0,
+        0.0,
+        0.0,
+        0.5,
+        0.5,
+        0.5,
+        0,
+        SHADOW_CASTING_ON,
+        true,
+    );
+    assert_eq!(
+        rw.renderers.bvh.refit_count, refits_before,
+        "lightmapped slot fitting inside its leaf must early-out without incrementing refit_count"
+    );
+
     // Control: clearing RENDERER_FLAG_LIGHTMAPPED on a lightmapped slot makes it immediately
     // visible under exclude_lightmapped = 1.
     let toggled = lm_slots[300];

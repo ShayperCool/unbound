@@ -94,7 +94,7 @@ pub struct RendererBvh {
     /// True whenever structural add/remove/compact or heavy churn requires a full rebuild.
     pub dirty_structure: bool,
     /// Number of incremental refits since the last full build.
-    refit_count: usize,
+    pub(crate) refit_count: usize,
     /// Number of active finite renderers stored in the current BVH.
     pub finite_count: usize,
 }
@@ -338,7 +338,7 @@ impl RendererBvh {
         let dyn_shadow_bit = if is_lightmapped { 0 } else { shadow_bit };
         let meta_expanded = (leaf.layer_mask & layer_bit) == 0
             || (leaf.shadow_mode_mask & shadow_bit) == 0
-            || (leaf.dynamic_shadow_mode_mask & dyn_shadow_bit) == 0;
+            || (leaf.dynamic_shadow_mode_mask & dyn_shadow_bit) != dyn_shadow_bit;
         let ax = ex.abs();
         let ay = ey.abs();
         let az = ez.abs();
@@ -433,7 +433,7 @@ impl RendererBvh {
             let node = &mut self.nodes[cur];
             let changed = (node.layer_mask & layer_bit) == 0
                 || (node.shadow_mode_mask & shadow_bit) == 0
-                || (node.dynamic_shadow_mode_mask & dyn_shadow_bit) == 0;
+                || (node.dynamic_shadow_mode_mask & dyn_shadow_bit) != dyn_shadow_bit;
             node.layer_mask |= layer_bit;
             node.shadow_mode_mask |= shadow_bit;
             node.dynamic_shadow_mode_mask |= dyn_shadow_bit;

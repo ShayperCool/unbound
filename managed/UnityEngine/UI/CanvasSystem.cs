@@ -722,6 +722,7 @@ namespace Unbound.Runtime
                 if (s_WalkAllRectTransforms)
                 {
                     int added = into.Count - first;
+                    int prevCount = canvas.m_CachedOverlayCount;
                     if (added > 0)
                     {
                         if (canvas.m_CachedOverlayItems == null || canvas.m_CachedOverlayItems.Length < added)
@@ -729,13 +730,19 @@ namespace Unbound.Runtime
                         for (int i = 0; i < added; i++)
                             canvas.m_CachedOverlayItems[i] = into[first + i];
                     }
+                    if (canvas.m_CachedOverlayItems != null && added < prevCount)
+                        Array.Clear(canvas.m_CachedOverlayItems, added, prevCount - added);
                     canvas.m_CachedOverlayCount = added;
+
+                    int prevMeshCount = canvas.m_CachedOverlayMeshCount;
                     if (s_WalkTrackedMeshCount > 0)
                     {
                         if (canvas.m_CachedOverlayMeshes == null || canvas.m_CachedOverlayMeshes.Length < s_WalkTrackedMeshCount)
                             canvas.m_CachedOverlayMeshes = new (Mesh, int)[s_WalkTrackedMeshCount];
                         Array.Copy(s_WalkTrackedMeshes, 0, canvas.m_CachedOverlayMeshes, 0, s_WalkTrackedMeshCount);
                     }
+                    if (canvas.m_CachedOverlayMeshes != null && s_WalkTrackedMeshCount < prevMeshCount)
+                        Array.Clear(canvas.m_CachedOverlayMeshes, s_WalkTrackedMeshCount, prevMeshCount - s_WalkTrackedMeshCount);
                     canvas.m_CachedOverlayMeshCount = s_WalkTrackedMeshCount;
                     canvas.m_CachedOverlayStructureVer = s_StructureVersion;
                     canvas.m_CachedOverlayHierarchyRev = SceneRegistry.HierarchyRevision;
@@ -755,8 +762,19 @@ namespace Unbound.Runtime
                 }
                 else
                 {
+                    if (canvas.m_CachedOverlayItems != null && canvas.m_CachedOverlayCount > 0)
+                        Array.Clear(canvas.m_CachedOverlayItems, 0, canvas.m_CachedOverlayCount);
+                    if (canvas.m_CachedOverlayMeshes != null && canvas.m_CachedOverlayMeshCount > 0)
+                        Array.Clear(canvas.m_CachedOverlayMeshes, 0, canvas.m_CachedOverlayMeshCount);
+                    canvas.m_CachedOverlayCount = 0;
+                    canvas.m_CachedOverlayMeshCount = 0;
                     canvas.m_CachedOverlayValid = false;
                 }
+            }
+            if (s_WalkTrackedMeshCount > 0)
+            {
+                Array.Clear(s_WalkTrackedMeshes, 0, s_WalkTrackedMeshCount);
+                s_WalkTrackedMeshCount = 0;
             }
             if (camera != null && !isSceneView)
             {

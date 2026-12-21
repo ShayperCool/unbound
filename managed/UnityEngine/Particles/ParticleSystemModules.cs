@@ -779,7 +779,18 @@ namespace UnityEngine
             /// <summary>The module's data for a write from script (see <see cref="ParticleSystem.ModifiedByScript"/>).</summary>
             TrailData W => m_ParticleSystem.ModifiedByScript().m_Trails;
 
-            public bool enabled { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.enabled; set => W.enabled = value; }
+            public bool enabled
+            {
+                get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.enabled;
+                set
+                {
+                    if (ModuleHasNoOwner(m_ParticleSystem)) return;
+                    bool prev = D.enabled;
+                    W.enabled = value;
+                    if (prev != value)
+                        m_ParticleSystem.GetComponent<ParticleSystemRenderer>()?.Dirty();
+                }
+            }
             public ParticleSystemTrailMode mode { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.mode; set => W.mode = value; }
             public float ratio { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.ratio; set => W.ratio = value; }
             public MinMaxCurve lifetime { get => ModuleHasNoOwner(m_ParticleSystem) ? default : D.lifetime.Get(); set => W.lifetime.Set(value); }

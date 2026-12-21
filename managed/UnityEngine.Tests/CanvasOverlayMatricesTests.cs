@@ -243,12 +243,15 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
                 Assert.Equal(2, s_Draws.FindAll(d => d.Material == m_Material.m_Handle).Count);
 
-                // Control 1: deactivating a child invalidates via HierarchyRevision.
+                // Control 1: deactivating a child invalidates via HierarchyRevision and clears shrunk cache tails.
                 childB.SetActive(false);
                 s_Draws.Clear();
                 FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
                 GfxStream.Flush();
                 Assert.Equal(1, s_Draws.FindAll(d => d.Material == m_Material.m_Handle).Count);
+                Assert.Equal(1, canvas.m_CachedOverlayCount);
+                Assert.Null(canvas.m_CachedOverlayItems[1].Material);
+                Assert.Null(canvas.m_CachedOverlayMeshes[1].Mesh);
 
                 // Control 2: CanvasGroup.alpha = 0 hides remaining draw via s_VisualVersion.
                 group.alpha = 0f;
@@ -257,18 +260,31 @@ namespace UnityEngine.Tests
                 GfxStream.Flush();
                 Assert.Empty(s_Draws.FindAll(d => d.Material == m_Material.m_Handle));
 
-                // Control 3: restoring alpha + mutating CanvasRenderer mesh in place invalidates via m_ContentVersion.
+                // Control 3: restoring alpha + mutating CanvasRenderer.clippingSoftness invalidates via s_VisualVersion.
                 group.alpha = 1f;
+                crA.EnableRectClipping(new Rect(0f, 0f, 100f, 100f));
+                crA.clippingSoftness = new Vector2(2f, 4f);
                 s_Draws.Clear();
                 FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
                 GfxStream.Flush();
-                Assert.Single(s_Draws.FindAll(d => d.Material == m_Material.m_Handle));
+                Assert.Single(s_Draws);
+                int visualVerBeforeSoftness = canvas.m_CachedOverlayVisualVer;
+                crA.clippingSoftness = new Vector2(8f, 12f);
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.Single(s_Draws);
+                Assert.NotEqual(visualVerBeforeSoftness, canvas.m_CachedOverlayVisualVer);
+                Assert.Equal(8f, (float)canvas.m_CachedOverlayItems[0].Properties[Shader.PropertyToID("_UIMaskSoftnessX")]);
+                Assert.Equal(12f, (float)canvas.m_CachedOverlayItems[0].Properties[Shader.PropertyToID("_UIMaskSoftnessY")]);
+
+                // Control 4: mutating CanvasRenderer mesh in place invalidates via m_ContentVersion.
                 int verBefore = canvas.m_CachedOverlayMeshes[0].ContentVer;
                 crA.m_Mesh.vertices = new[] { Vector3.zero, new Vector3(0, 20, 0), new Vector3(20, 20, 0), new Vector3(20, 0, 0) };
                 s_Draws.Clear();
                 FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
                 GfxStream.Flush();
-                Assert.Single(s_Draws.FindAll(d => d.Material == m_Material.m_Handle));
+                Assert.Single(s_Draws);
                 Assert.NotEqual(verBefore, canvas.m_CachedOverlayMeshes[0].ContentVer);
             }
             finally

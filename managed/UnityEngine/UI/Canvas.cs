@@ -637,7 +637,16 @@ namespace UnityEngine
                 CanvasSystem.MarkVisualDirty();
             }
         }
-        public Vector2 clippingSoftness { get => m_ClippingSoftness; set => m_ClippingSoftness = value; }
+        public Vector2 clippingSoftness
+        {
+            get => m_ClippingSoftness;
+            set
+            {
+                if (FloatBits.Same(m_ClippingSoftness, value)) return;
+                m_ClippingSoftness = value;
+                CanvasSystem.MarkVisualDirty();
+            }
+        }
 
         [Obsolete("isMask is no longer supported.See EnableClipping for vertex clipping configuration", false)]
         public bool isMask { get; set; }

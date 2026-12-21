@@ -23,6 +23,7 @@ namespace UnityEngine.Tests
 
         public NativeDrawTableTests()
         {
+            System.Runtime.CompilerServices.RuntimeHelpers.RunClassConstructor(typeof(CanvasSystem).TypeHandle);
             m_PrevSrpBatcher = GraphicsSettings.useScriptableRenderPipelineBatching;
             m_PrevPipelineAsset = GraphicsSettings.defaultRenderPipeline;
             m_PrevSources = FrameBuilder.Sources.ToArray();
@@ -1570,6 +1571,89 @@ namespace UnityEngine.Tests
                 }
             }
             return values;
+        }
+
+        [Fact]
+        public void FallbackMaterialQueueAndTrailMutationsInvalidateCachedDrawTableSlots()
+        {
+            Assert.True(RenderWorldNative.HasDrawTable, "libunbound_world DrawTable API should be loaded");
+            using var mock = MockStandardPasses();
+            GraphicsSettings.defaultRenderPipeline = Track(new DummyPipelineAsset());
+            GraphicsSettings.useScriptableRenderPipelineBatching = true;
+
+            var cam = MakeCamera();
+            var mesh = MakeQuadMesh("FallbackMpbQuad");
+            var shader = Track(UnityEditor.ShaderUtil.CreateShaderAsset(
+                "Shader \"Unbound/TestFallbackQueue\" { SubShader { Pass { Tags { \"LightMode\"=\"UniversalForward\" } } } }"));
+            var fallbackOnlyMat = Track(new Material(shader) { name = "FallbackOnlyMat", renderQueue = 3000 });
+            // Use a MaterialPropertyBlock with a non-batched custom property / or MeshRenderer with
+            // SpriteMaskInteraction or ParticleSystemRenderer so it routes through the fallback slot path.
+            var psGo = Track(new GameObject("FallbackParticles"));
+            psGo.transform.position = Vector3.zero;
+            var ps = psGo.AddComponent<ParticleSystem>();
+            var psr = psGo.GetComponent<ParticleSystemRenderer>();
+            psr.sharedMaterial = fallbackOnlyMat;
+            ps.Emit(1);
+
+            long DrawOpaquePass()
+            {
+                var ctx = new ScriptableRenderContext();
+                Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                var culling = ctx.Cull(ref cullParams);
+                var drawing = new DrawingSettings(new ShaderTagId("UniversalForward"), new SortingSettings(cam)
+                {
+                    criteria = SortingCriteria.CommonOpaque,
+                })
+                {
+                    enableInstancing = false,
+                    perObjectData = PerObjectData.None,
+                };
+                var filtering = new FilteringSettings(RenderQueueRange.opaque);
+                var rlp = new RendererListParams(culling, drawing, filtering);
+                var rl = ctx.CreateRendererList(ref rlp);
+                var cb = new CommandBuffer();
+                cb.DrawRendererList(rl);
+                RenderStats.EndFrame();
+                ctx.ExecuteCommandBuffer(cb);
+                ctx.Submit();
+                cb.Dispose();
+                RenderStats.EndFrame();
+                FrameBuilder.EndFrameShadowSlotCache();
+                return RenderStats.LastDraws;
+            }
+
+            // 1) Transparent fallback material (queue 3000) is skipped during opaque pass (0..2500).
+            Assert.Equal(0, DrawOpaquePass());
+
+            // 2) Mutating fallback-only material renderQueue from 3000 -> 2000 MUST invalidate the
+            //    cached DrawTable fallback envelope so the renderer draws in the opaque pass.
+            fallbackOnlyMat.renderQueue = 2000;
+            Assert.Equal(1, DrawOpaquePass());
+
+            // 3) Toggling shader pass disabled -> enabled MUST invalidate DrawSlotSkip cleanly.
+            fallbackOnlyMat.SetShaderPassEnabled("UniversalForward", false);
+            Assert.Equal(0, DrawOpaquePass());
+            fallbackOnlyMat.SetShaderPassEnabled("UniversalForward", true);
+            Assert.Equal(1, DrawOpaquePass());
+
+            // 4) int.MaxValue renderQueue must not overflow fbMaxEnc = fbMaxQ + 1.
+            fallbackOnlyMat.renderQueue = int.MaxValue;
+            Assert.Equal(0, DrawOpaquePass());
+
+            // 5) Assigning trailMaterial and enabling ParticleSystem.trails.enabled on a system
+            //    whose main material has no matching pass (cached as DrawSlotSkip) MUST invalidate
+            //    the cached DrawTable slot so the ribbon trail draw is emitted.
+            fallbackOnlyMat.renderQueue = 2000;
+            fallbackOnlyMat.SetShaderPassEnabled("UniversalForward", false);
+            Assert.Equal(0, DrawOpaquePass());
+            var trailMat = Track(new Material(shader) { name = "FallbackTrailMat", renderQueue = 2000 });
+            psr.trailMaterial = trailMat;
+            var trails = ps.trails;
+            trails.enabled = true;
+            trails.mode = ParticleSystemTrailMode.Ribbon;
+            ps.Emit(new ParticleSystem.EmitParams { position = Vector3.zero, startLifetime = 5f, startSize = 1f }, 1);
+            ps.Emit(new ParticleSystem.EmitParams { position = Vector3.right, startLifetime = 5f, startSize = 1f }, 1);
+            Assert.Equal(1, DrawOpaquePass());
         }
 
         [Fact]

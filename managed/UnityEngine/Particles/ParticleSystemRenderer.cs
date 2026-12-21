@@ -139,6 +139,7 @@ namespace UnityEngine
                     m_Materials = materials;
                 }
                 materials[1] = value;
+                Dirty();
             }
         }
 
