@@ -844,11 +844,26 @@ namespace UnityEngine.Tests
 
             Assert.Equal(expected, actual);
 
-            // Control: active scissor forces fallback.
-            GfxStream.Scissor(new Rect(0, 0, 10, 10));
+            // Active scissor rect is encoded byte-identically by the fast path too.
+            var scissor = new Rect(0, 0, 10, 10);
             try
             {
-                Assert.False(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
+                GfxStream.Flush();
+                GfxStream.Scissor(scissor);
+                GfxStream.Draw(11UL, 0, 21UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+                GfxStream.DotsDraw(header, 16u, 64u, 7u, null, 0);
+                GfxStream.DrawShape(MeshTopology.Triangles, 0);
+                GfxStream.DrawSetup(new Unbound.Runtime.DrawSetup { Instances = 1, Args = 99UL, Offset = 40u, Indexed = true });
+                GfxStream.Draw(12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+                byte[] expectedScissor = GfxStream.Recorded.ToArray();
+
+                GfxStream.Flush();
+                GfxStream.Scissor(scissor);
+                GfxStream.Draw(11UL, 0, 21UL, GfxStream.TaggedPasses, model, color, 0, null, propsA, immutableProperties: true);
+                Assert.True(GfxStream.TryDotsIndirectDrawFast(header, 16u, 64u, 7u, MeshTopology.Triangles, 99UL, 40u, 12UL, 1, 22UL, GfxStream.TaggedPasses, model, color, propsA));
+                byte[] actualScissor = GfxStream.Recorded.ToArray();
+
+                Assert.Equal(expectedScissor, actualScissor);
             }
             finally
             {
