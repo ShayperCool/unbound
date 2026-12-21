@@ -427,5 +427,42 @@ namespace UnityEngine.Tests
             Assert.True(src.isPlaying);
             Assert.False(src.isVirtual);
         }
+
+        [Fact]
+        public void GlobalListenerOptimization_RemainsActiveWithUnrelatedSceneRigidbody_AndTracksAttachedBody()
+        {
+            m_Backend.EnableGlobalListener = true;
+            var listenerGo = new GameObject("Listener");
+            listenerGo.AddComponent<AudioListener>();
+            // An unrelated Rigidbody elsewhere in the scene must not disable global-listener
+            // deduplication for static ambient sources.
+            var propGo = new GameObject("PhysicsProp");
+            propGo.AddComponent<Rigidbody>();
+
+            var srcGo = new GameObject("AmbientSource");
+            srcGo.transform.position = new Vector3(10f, 0f, 0f);
+            var src = srcGo.AddComponent<AudioSource>();
+            src.clip = AudioClip.Create("Amb", 48000, 1, 48000, false);
+            src.loop = true;
+            src.spatialBlend = 1f;
+            src.Play();
+
+            AudioSystem.Update();
+            int afterFirst = m_Backend.SourceUpdateCount;
+
+            // Moving the listener updates the frame packet, NOT the unchanged static source packet.
+            listenerGo.transform.position = new Vector3(1f, 0f, 0f);
+            AudioSystem.Update();
+            listenerGo.transform.position = new Vector3(2f, 0f, 0f);
+            AudioSystem.Update();
+            Assert.Equal(afterFirst, m_Backend.SourceUpdateCount);
+
+            // Control: attaching a Rigidbody to the source itself invalidates the cached body state
+            // and switches the Auto source onto the fixed-step motion path.
+            var rb = srcGo.AddComponent<Rigidbody>();
+            rb.linearVelocity = new Vector3(3f, 0f, 0f);
+            AudioSystem.FixedUpdate();
+            Assert.True(m_Backend.SourceUpdateCount > afterFirst);
+        }
     }
 }

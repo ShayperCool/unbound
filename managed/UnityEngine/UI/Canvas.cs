@@ -58,6 +58,37 @@ namespace UnityEngine
         internal bool m_CachedHasCullBounds;
         internal Bounds m_CachedCullBounds;
 
+        // Cached overlay draw list when the canvas hierarchy, visuals, meshes, materials, and
+        // transforms are unchanged between frames.
+        internal bool m_CachedOverlayValid;
+        internal int m_CachedOverlayStructureVer;
+        internal long m_CachedOverlayHierarchyRev;
+        internal int m_CachedOverlayVisualVer;
+        internal int m_CachedOverlayRectVer;
+        internal int m_CachedOverlayCanvasTransformVer;
+        internal int m_CachedOverlayRootTransformVer;
+        internal int m_CachedOverlayMatVer;
+        internal int m_CachedOverlayTexSync;
+        internal int m_CachedOverlayTexDestroyed;
+        internal bool m_CachedOverlayLinear;
+        internal int m_CachedOverlayAlphaTexCount;
+        internal int m_CachedOverlayLayer;
+        internal int m_CachedOverlayOrder;
+        internal float m_CachedOverlayParentAlpha;
+        internal int m_CachedOverlayCount;
+        internal Unbound.Runtime.FrameBuilder.DrawItem[] m_CachedOverlayItems;
+        internal int m_CachedOverlayMeshCount;
+        internal (Mesh Mesh, int ContentVer)[] m_CachedOverlayMeshes;
+
+        internal void ClearOverlayDrawCache()
+        {
+            m_CachedOverlayValid = false;
+            m_CachedOverlayCount = 0;
+            m_CachedOverlayMeshCount = 0;
+            m_CachedOverlayItems = null;
+            m_CachedOverlayMeshes = null;
+        }
+
         internal override void OnAttached() => m_AddedActive = m_GameObject.ActiveInHierarchyNoThrow;
 
         public Canvas() { }
@@ -83,6 +114,7 @@ namespace UnityEngine
 
         internal override void OnEngineDisable()
         {
+            ClearOverlayDrawCache();
             CanvasSystem.Unregister(this);
             if (m_GameObject != null) CanvasSystem.ReleaseDepths(m_GameObject.m_Transform);
             if (m_GameObject != null && !m_GameObject.m_Destroyed) SendHierarchyChanged(m_GameObject.m_Transform);
@@ -90,6 +122,7 @@ namespace UnityEngine
 
         internal override void OnEngineDestroy()
         {
+            ClearOverlayDrawCache();
             CanvasSystem.Unregister(this);
             // The canvas alone goes (its object stays): what was below it changed canvas.
             if (m_GameObject != null && !m_GameObject.m_Destroyed) CanvasSystem.ReleaseDepths(m_GameObject.m_Transform);

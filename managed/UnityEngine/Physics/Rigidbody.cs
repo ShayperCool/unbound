@@ -69,6 +69,7 @@ namespace UnityEngine
         internal bool m_InterpolationDisabled = true;
         /// <summary>The body's mass properties as applied: center (body frame) and inertia about it.</summary>
         internal static int s_LiveCount;
+        internal static int s_StateEpoch;
         bool m_TrackedLive;
         internal ulong m_ContactRequestStamp;
         internal int m_CachedContactRequest;
@@ -92,7 +93,7 @@ namespace UnityEngine
 
         internal override void OnAttached()
         {
-            if (!m_TrackedLive) { m_TrackedLive = true; s_LiveCount++; }
+            if (!m_TrackedLive) { m_TrackedLive = true; s_LiveCount++; s_StateEpoch++; }
             // Runtime AddComponent snapshots its existing Transform immediately. The loader
             // replaces this preliminary pose after all serialized fields and parents are read.
             if (m_GameObject.m_Transform != null) CaptureInactivePose();
@@ -111,7 +112,7 @@ namespace UnityEngine
         /// <summary>Destroying it removes it too (components without enabled state get no disable).</summary>
         internal override void OnEngineDestroy()
         {
-            if (m_TrackedLive) { m_TrackedLive = false; s_LiveCount = Math.Max(0, s_LiveCount - 1); }
+            if (m_TrackedLive) { m_TrackedLive = false; s_LiveCount = Math.Max(0, s_LiveCount - 1); s_StateEpoch++; }
             W.Remove(this);
         }
 

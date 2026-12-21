@@ -1224,12 +1224,74 @@ namespace UnityEngine
             return table;
         }
 
+        int m_CachedBodyEpoch = -1;
+        long m_CachedBodyHierarchyRev = -1;
+        AudioVelocityUpdateMode m_CachedBodyMode = (AudioVelocityUpdateMode)(-1);
+        bool m_CachedAutoFixed;
+        Rigidbody m_CachedOwnBody;
+        int m_LastMotionTransformVersion = -1;
+
+        void RefreshBodyCache()
+        {
+            long hRev = SceneRegistry.HierarchyRevision;
+            int rbEpoch = Rigidbody.s_StateEpoch;
+            if (m_CachedBodyEpoch == rbEpoch && m_CachedBodyHierarchyRev == hRev && m_CachedBodyMode == m_VelocityUpdateMode)
+                return;
+            m_CachedBodyEpoch = rbEpoch;
+            m_CachedBodyHierarchyRev = hRev;
+            m_CachedBodyMode = m_VelocityUpdateMode;
+            m_CachedAutoFixed = AudioSystem.UpdatesInFixedStep(m_VelocityUpdateMode, m_GameObject);
+            Rigidbody own = null;
+            if (m_GameObject != null && Rigidbody.s_LiveCount > 0)
+            {
+                var comps = m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is Rigidbody candidate && !candidate.m_Destroyed)
+                    {
+                        own = candidate;
+                        break;
+                    }
+                }
+            }
+            m_CachedOwnBody = own;
+        }
+
         /// <summary>The source's Rigidbody velocity, or its transform's motion since the last sample.</summary>
         internal void UpdateMotion(double deltaTime, AudioListenerPose? previousListenerPose = null)
         {
-            var position = transform.position;
-            AudioSystem.SampleMotion(m_GameObject, true, position, deltaTime,
-                ref m_LastPosition, ref m_HasLastPosition, ref m_Velocity);
+            RefreshBodyCache();
+            var body = Compat.AudioSpatialStereoMeasured ? m_CachedOwnBody : null;
+            if (body != null && !body.m_Destroyed)
+            {
+                m_Velocity = body.linearVelocity;
+                m_LastPosition = transform.position;
+                m_HasLastPosition = true;
+                m_LastMotionTransformVersion = -1;
+            }
+            else
+            {
+                var t = transform;
+                int tVer = t.SyncedVersion;
+                if (m_HasLastPosition && m_LastMotionTransformVersion == tVer
+                    && m_Velocity.x == 0f && m_Velocity.y == 0f && m_Velocity.z == 0f)
+                {
+                    // Static source with unchanged transform and zero velocity: position and velocity unchanged.
+                }
+                else
+                {
+                    var position = t.position;
+                    if (m_HasLastPosition && deltaTime > 0f)
+                    {
+                        m_Velocity = Compat.AudioSpatialStereoMeasured
+                            ? (position - m_LastPosition) * (float)(1.0 / deltaTime)
+                            : (position - m_LastPosition) / (float)deltaTime;
+                    }
+                    m_LastPosition = position;
+                    m_HasLastPosition = true;
+                    m_LastMotionTransformVersion = tVer;
+                }
+            }
             SampleListenerMotion(previousListenerPose);
         }
 
@@ -1239,12 +1301,14 @@ namespace UnityEngine
         /// is kept until then (Unbound's choice, unmeasured).</summary>
         internal bool SampleMotion(bool fixedStep, double deltaTime, AudioListenerPose? previousListenerPose = null)
         {
-            bool inFixedStep = AudioSystem.UpdatesInFixedStep(m_VelocityUpdateMode, m_GameObject);
+            RefreshBodyCache();
+            bool inFixedStep = m_CachedAutoFixed;
             if (inFixedStep != fixedStep) return inFixedStep;
             if (inFixedStep != m_MotionInFixedStep)
             {
                 m_MotionInFixedStep = inFixedStep;
                 m_HasLastPosition = false;
+                m_LastMotionTransformVersion = -1;
             }
             if (!fixedStep)
             {
@@ -1255,6 +1319,7 @@ namespace UnityEngine
             var position = AudioSystem.FixedStepPosition(transform);
             AudioSystem.SampleMotion(m_GameObject, true, position, deltaTime,
                 ref m_LastPosition, ref m_HasLastPosition, ref m_Velocity);
+            m_LastMotionTransformVersion = -1;
             SampleListenerMotion(previousListenerPose);
             return true;
         }
@@ -1290,6 +1355,8 @@ namespace UnityEngine
             m_HasSentPacket = false;
             AudioSystem.Add(this);
             m_HasLastPosition = false;
+            m_LastMotionTransformVersion = -1;
+            m_CachedBodyEpoch = -1;
             m_Velocity = Vector3.zero;
             m_Dirty = true;
             if (allowPlayOnAwake && m_PlayOnAwake && m_Resource != null) Play();

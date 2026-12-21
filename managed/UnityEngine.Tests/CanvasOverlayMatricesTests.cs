@@ -215,6 +215,69 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void OverlayCanvasDrawCacheReplaysSteadyFramesAndInvalidatesOnMutations()
+        {
+            var prevScreen = Screen.PushTemporarySize(1280, 720);
+            try
+            {
+                var canvas = CreateOverlayCanvas("OverlayCached", 1.0f, 0, "ChildA", "ChildB");
+                var childB = canvas.transform.GetChild(1).gameObject;
+                var crA = canvas.transform.GetChild(0).GetComponent<CanvasRenderer>();
+                var group = canvas.gameObject.AddComponent<CanvasGroup>();
+                CanvasSystem.DriveRootRects();
+                Canvas.ForceUpdateCanvases();
+                CanvasSystem.UpdateDepths();
+
+                // Frame 1 populates the overlay cache.
+                GfxStream.Flush();
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.True(canvas.m_CachedOverlayValid);
+                Assert.Equal(2, canvas.m_CachedOverlayCount);
+                Assert.Equal(2, s_Draws.FindAll(d => d.Material == m_Material.m_Handle).Count);
+
+                // Frame 2 replays the cached items identically.
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.Equal(2, s_Draws.FindAll(d => d.Material == m_Material.m_Handle).Count);
+
+                // Control 1: deactivating a child invalidates via HierarchyRevision.
+                childB.SetActive(false);
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.Equal(1, s_Draws.FindAll(d => d.Material == m_Material.m_Handle).Count);
+
+                // Control 2: CanvasGroup.alpha = 0 hides remaining draw via s_VisualVersion.
+                group.alpha = 0f;
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.Empty(s_Draws.FindAll(d => d.Material == m_Material.m_Handle));
+
+                // Control 3: restoring alpha + mutating CanvasRenderer mesh in place invalidates via m_ContentVersion.
+                group.alpha = 1f;
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.Single(s_Draws.FindAll(d => d.Material == m_Material.m_Handle));
+                int verBefore = canvas.m_CachedOverlayMeshes[0].ContentVer;
+                crA.m_Mesh.vertices = new[] { Vector3.zero, new Vector3(0, 20, 0), new Vector3(20, 20, 0), new Vector3(20, 0, 0) };
+                s_Draws.Clear();
+                FrameBuilder.DrawOverlayCanvases(null, UISubset.UIToolkit_UGUI);
+                GfxStream.Flush();
+                Assert.Single(s_Draws.FindAll(d => d.Material == m_Material.m_Handle));
+                Assert.NotEqual(verBefore, canvas.m_CachedOverlayMeshes[0].ContentVer);
+            }
+            finally
+            {
+                Screen.PopTemporarySize(prevScreen);
+            }
+        }
+
+        [Fact]
         public void ResizedOverlayTargetDrivesRootRectToTargetSizeAndRestoresAfterward()
         {
             var prevScreen = Screen.PushTemporarySize(1280, 720);

@@ -672,7 +672,7 @@ namespace Unbound.Runtime
             bool needPlayingCount = s_Listeners.Count == 0 && !s_WarnedNoListener;
             bool measuredSpatial = Compat.AudioSpatialStereoMeasured;
             bool canUseGlobalListener = measuredSpatial && !hearingInFixedStep
-                && Rigidbody.s_LiveCount == 0 && s_FixedModeSources == 0 && s_FixedModeListeners == 0
+                && s_FixedModeSources == 0 && s_FixedModeListeners == 0
                 && backend.SupportsGlobalListener;
             s_HasDynamicGlobalListenerSources = canUseGlobalListener && n > 0;
             bool lazyHandle = backend.SupportsLazySourceHandle;

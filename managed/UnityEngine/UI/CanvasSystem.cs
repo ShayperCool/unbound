@@ -644,21 +644,120 @@ namespace Unbound.Runtime
             var root = canvas.rootCanvas;
             int layer = canvas.cachedSortingLayerValue;
             int order = canvas.sortingOrder;
+            float parentAlpha = InheritedAlphaAbove(canvas.transform.m_Parent);
+            bool linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
+            int alphaTexCount = CanvasRenderer.s_AlphaTextureCount;
+
+            if (camera == null)
+            {
+                int structureVer = s_StructureVersion;
+                long hierarchyRev = SceneRegistry.HierarchyRevision;
+                int visualVer = s_VisualVersion;
+                int rectVer = RectTransform.s_TransformVersion;
+                int canvasTVer = canvas.transform.SyncedVersion;
+                int rootTVer = root.transform.SyncedVersion;
+                int matVer = Material.s_AnyVersion;
+                int texSync = Texture.s_SyncEpoch;
+                int texDestroyed = Texture.s_DestroyedEpoch;
+
+                if (canvas.m_CachedOverlayValid
+                    && canvas.m_CachedOverlayStructureVer == structureVer
+                    && canvas.m_CachedOverlayHierarchyRev == hierarchyRev
+                    && canvas.m_CachedOverlayVisualVer == visualVer
+                    && canvas.m_CachedOverlayRectVer == rectVer
+                    && canvas.m_CachedOverlayCanvasTransformVer == canvasTVer
+                    && canvas.m_CachedOverlayRootTransformVer == rootTVer
+                    && canvas.m_CachedOverlayMatVer == matVer
+                    && canvas.m_CachedOverlayTexSync == texSync
+                    && canvas.m_CachedOverlayTexDestroyed == texDestroyed
+                    && canvas.m_CachedOverlayLinear == linearColorSpace
+                    && canvas.m_CachedOverlayAlphaTexCount == alphaTexCount
+                    && canvas.m_CachedOverlayLayer == layer
+                    && canvas.m_CachedOverlayOrder == order
+                    && FloatBits.Same(canvas.m_CachedOverlayParentAlpha, parentAlpha))
+                {
+                    bool meshesValid = true;
+                    var tracked = canvas.m_CachedOverlayMeshes;
+                    int meshCount = canvas.m_CachedOverlayMeshCount;
+                    for (int i = 0; i < meshCount; i++)
+                    {
+                        var (m, ver) = tracked[i];
+                        if (m == null || m.m_Destroyed || m.m_ContentVersion != ver)
+                        {
+                            meshesValid = false;
+                            break;
+                        }
+                    }
+                    if (meshesValid)
+                    {
+                        var cached = canvas.m_CachedOverlayItems;
+                        int count = canvas.m_CachedOverlayCount;
+                        for (int i = 0; i < count; i++)
+                        {
+                            var item = cached[i];
+                            item.Sequence = FrameBuilder.NextSequence();
+                            into.Add(item);
+                        }
+                        return;
+                    }
+                }
+            }
+
             int first = into.Count;
             s_HasDrawnBounds = false;
             s_HasCullBounds = false;
             s_WalkMinQueue = int.MaxValue;
             s_WalkMaxQueue = int.MinValue;
             s_WalkAllRectTransforms = true;
+            s_WalkTrackedMeshCount = 0;
             // Nothing the walk does moves the root: its matrices once for the whole canvas.
             var placement = new RootPlacement(root.transform);
             if (m_Batches.HasEntries) m_Batches.Clear();
-            float parentAlpha = InheritedAlphaAbove(canvas.transform.m_Parent);
-            bool linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
-            bool useAlphaBatches = CanvasRenderer.s_AlphaTextureCount > 0;
+            bool useAlphaBatches = alphaTexCount > 0;
             bool isSceneView = camera != null && camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
             ulong camSceneMask = isSceneView ? camera.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask);
+            if (camera == null)
+            {
+                if (s_WalkAllRectTransforms)
+                {
+                    int added = into.Count - first;
+                    if (added > 0)
+                    {
+                        if (canvas.m_CachedOverlayItems == null || canvas.m_CachedOverlayItems.Length < added)
+                            canvas.m_CachedOverlayItems = new FrameBuilder.DrawItem[added];
+                        for (int i = 0; i < added; i++)
+                            canvas.m_CachedOverlayItems[i] = into[first + i];
+                    }
+                    canvas.m_CachedOverlayCount = added;
+                    if (s_WalkTrackedMeshCount > 0)
+                    {
+                        if (canvas.m_CachedOverlayMeshes == null || canvas.m_CachedOverlayMeshes.Length < s_WalkTrackedMeshCount)
+                            canvas.m_CachedOverlayMeshes = new (Mesh, int)[s_WalkTrackedMeshCount];
+                        Array.Copy(s_WalkTrackedMeshes, 0, canvas.m_CachedOverlayMeshes, 0, s_WalkTrackedMeshCount);
+                    }
+                    canvas.m_CachedOverlayMeshCount = s_WalkTrackedMeshCount;
+                    canvas.m_CachedOverlayStructureVer = s_StructureVersion;
+                    canvas.m_CachedOverlayHierarchyRev = SceneRegistry.HierarchyRevision;
+                    canvas.m_CachedOverlayVisualVer = s_VisualVersion;
+                    canvas.m_CachedOverlayRectVer = RectTransform.s_TransformVersion;
+                    canvas.m_CachedOverlayCanvasTransformVer = canvas.transform.SyncedVersion;
+                    canvas.m_CachedOverlayRootTransformVer = root.transform.SyncedVersion;
+                    canvas.m_CachedOverlayMatVer = Material.s_AnyVersion;
+                    canvas.m_CachedOverlayTexSync = Texture.s_SyncEpoch;
+                    canvas.m_CachedOverlayTexDestroyed = Texture.s_DestroyedEpoch;
+                    canvas.m_CachedOverlayLinear = linearColorSpace;
+                    canvas.m_CachedOverlayAlphaTexCount = alphaTexCount;
+                    canvas.m_CachedOverlayLayer = layer;
+                    canvas.m_CachedOverlayOrder = order;
+                    canvas.m_CachedOverlayParentAlpha = parentAlpha;
+                    canvas.m_CachedOverlayValid = true;
+                }
+                else
+                {
+                    canvas.m_CachedOverlayValid = false;
+                }
+            }
             if (camera != null && !isSceneView)
             {
                 canvas.m_CachedDrawStructureVer = s_StructureVersion;
@@ -693,6 +792,16 @@ namespace Unbound.Runtime
         static int s_WalkMinQueue;
         static int s_WalkMaxQueue;
         static bool s_WalkAllRectTransforms;
+        static (Mesh Mesh, int ContentVer)[] s_WalkTrackedMeshes = new (Mesh, int)[16];
+        static int s_WalkTrackedMeshCount;
+
+        static void TrackWalkMesh(Mesh m)
+        {
+            if (m == null) return;
+            if (s_WalkTrackedMeshCount >= s_WalkTrackedMeshes.Length)
+                Array.Resize(ref s_WalkTrackedMeshes, s_WalkTrackedMeshes.Length * 2);
+            s_WalkTrackedMeshes[s_WalkTrackedMeshCount++] = (m, m.m_ContentVersion);
+        }
 
         static void AddBoundsInto(ref Bounds accum, ref bool hasBounds, Bounds local, Matrix4x4 model)
         {
@@ -840,6 +949,7 @@ namespace Unbound.Runtime
             List<FrameBuilder.DrawItem> into, int layer, int order, float groupAlpha, bool linearColorSpace, bool useAlphaBatches)
         {
             if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) return;
+            if (camera == null) TrackWalkMesh(cr.m_Mesh);
             // A renderer whose alpha (its own times its groups') is zero or less is never drawn,
             // cullTransparentMesh or not; the flag adds the test for all-transparent vertices
             // (6000.0.71f1, tests/projects/uitransparentcull).

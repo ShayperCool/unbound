@@ -1715,8 +1715,10 @@ namespace UnityEngine
             if (!MaskShape(out var mesh, out var model, out var texture)) return;
             var secondary = m_Sprite.SecondaryProperties();
             // The renderer's color, in the project's color space (tests/projects/vertexcolors sprite.*).
-            var tint = VertexColors.InColorSpace(m_Color);
-            if (!AnyInstanced())
+            var tint = m_Color.r == 1f && m_Color.g == 1f && m_Color.b == 1f && m_Color.a == 1f
+                ? Color.white
+                : VertexColors.InColorSpace(m_Color);
+            if (GraphicsSettings.currentRenderPipeline != null || !AnyInstanced())
             {
                 FrameBuilder.AddMeshDraws(this, mesh, model, tint, camera, into, texture, RendererProperties(secondary), tint: DrawTint.Vertices);
                 return;
@@ -1803,7 +1805,9 @@ namespace UnityEngine
                 return false;
             }
             mesh = m_DrawMode == SpriteDrawMode.Simple ? DeformedMesh() ?? m_Sprite.RenderMesh() : SlicedMesh();
-            model = UnityEngine.U2D.PixelPerfectRendering.Snap(transform.localToWorldMatrix);
+            model = transform.LocalToWorldFast;
+            if (UnityEngine.U2D.PixelPerfectRendering.pixelSnapSpacing != 0f)
+                model = UnityEngine.U2D.PixelPerfectRendering.Snap(model);
             if (Unbound.Runtime.Compat.RenderingMeasured && (!float.IsFinite(model.m03) || !float.IsFinite(model.m13) || !float.IsFinite(model.m23))) return false;
             if (m_FlipX || m_FlipY) mesh = FlippedMesh(mesh);
             texture = m_Sprite.texture;

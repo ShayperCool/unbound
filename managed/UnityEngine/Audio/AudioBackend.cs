@@ -973,8 +973,13 @@ namespace Unbound.Runtime
                     || (!source.TwoDInput && ActiveSpeakerMode == AudioSpeakerMode.Prologic));
         }
 
+        internal override bool SupportsGlobalListener => EnableGlobalListener;
+        internal bool EnableGlobalListener;
+        internal int SourceUpdateCount;
+
         internal override void UpdateSource(ulong handle, ref AudioSourcePacket packet)
         {
+            SourceUpdateCount++;
             var copy = packet;
             var source = SourceOf(handle);
             unsafe
