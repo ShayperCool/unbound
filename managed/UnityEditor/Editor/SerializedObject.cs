@@ -1422,14 +1422,18 @@ namespace UnityEditor
             {
                 var n = N;
                 if (n.PropertyType == SerializedPropertyType.Boolean) return (bool)SerializedTree.GetValue(n);
-                Unsupported("bool");
+                // Matches Unity 6000.0.71f1: non-boolean properties delegate to integer reads/writes
+                // (e.g. TextureImporterSettings.m_IsReadable is serialized as an int 0/1 field).
+                if (IsIntegral(n)) return ToLong(SerializedTree.GetValue(n)) != 0;
+                Unsupported("int");
                 return false;
             }
             set
             {
                 var n = N;
                 if (n.PropertyType == SerializedPropertyType.Boolean) Write(n, value);
-                else Unsupported("bool");
+                else if (IsIntegral(n)) Write(n, FromLong(value ? 1 : 0, n.ClrType));
+                else Unsupported("int");
             }
         }
 
