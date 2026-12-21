@@ -592,6 +592,13 @@ namespace Unbound.Runtime
             if (!string.IsNullOrEmpty(info.File) && System.IO.File.Exists(info.File))
             {
                 source = System.IO.File.ReadAllText(info.File);
+                // Packed mobile raw files (e.g. Data/unbound/raw/<guid>.bin) carry hashed names
+                // instead of the Unity asset path used to index precompiled kernels in shaders.ushader.
+                if (!string.IsNullOrEmpty(info.Path)
+                    && !info.File.EndsWith(".compute", StringComparison.OrdinalIgnoreCase))
+                {
+                    fileKey = info.Path;
+                }
             }
             else
             {
