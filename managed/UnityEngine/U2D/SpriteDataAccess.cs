@@ -44,6 +44,7 @@ namespace UnityEngine.U2D
         internal int IndexCount;
         internal Matrix4x4* BindPoses;
         internal int BindPoseCount;
+        internal byte* MissingElement;
         internal AtomicSafetyHandle Safety = AtomicSafetyHandle.Create();
 
         internal static int ElementSize(VertexAttribute channel)
@@ -75,6 +76,18 @@ namespace UnityEngine.U2D
             UnsafeUtility.MemClear(data, bytes);
             Channels[channel] = (IntPtr)data;
             return data;
+        }
+
+        /// <summary>A zeroed element buffer returned with stride 0 when GetVertexAttribute is asked
+        /// for an absent channel so callers reading elements unconditionally before checking
+        /// HasVertexAttribute get default values without dereferencing null.</summary>
+        internal byte* EnsureMissingElement()
+        {
+            if (MissingElement != null) return MissingElement;
+            int bytes = sizeof(BoneWeight);
+            MissingElement = (byte*)UnsafeUtility.Malloc(bytes, 16, Allocator.Persistent);
+            UnsafeUtility.MemClear(MissingElement, bytes);
+            return MissingElement;
         }
 
         internal void Resize(int count)
@@ -114,8 +127,10 @@ namespace UnityEngine.U2D
             Channels.Clear();
             if (Indices != null) UnsafeUtility.Free(Indices, Allocator.Persistent);
             if (BindPoses != null) UnsafeUtility.Free(BindPoses, Allocator.Persistent);
+            if (MissingElement != null) UnsafeUtility.Free(MissingElement, Allocator.Persistent);
             Indices = null;
             BindPoses = null;
+            MissingElement = null;
             VertexCount = IndexCount = BindPoseCount = 0;
             AtomicSafetyHandle.Release(Safety);
         }
@@ -166,15 +181,18 @@ namespace UnityEngine.U2D
             if (!sprite) throw new ArgumentNullException(nameof(sprite));
         }
 
-        /// <summary>The channel's values (an empty slice when the sprite has no such channel).</summary>
+        /// <summary>The channel's values (when the sprite lacks the channel, a non-null zeroed
+        /// slice of length <see cref="GetVertexCount"/> matching the Unity 6000.0.71f1 Editor
+        /// without marking the channel present in <see cref="HasVertexAttribute"/>).</summary>
         public static NativeSlice<T> GetVertexAttribute<T>(this Sprite sprite, VertexAttribute channel) where T : struct
         {
             CheckAttributeTypeMatchesAndThrow<T>(channel);
             CheckSprite(sprite);
             var data = sprite.MeshData();
             var buffer = data.Channel(channel);
-            int size = SpriteMeshData.ElementSize(channel);
-            var slice = NativeSliceUnsafeUtility.ConvertExistingDataToNativeSlice<T>(buffer, size, buffer != null ? data.VertexCount : 0);
+            NativeSlice<T> slice = buffer != null
+                ? NativeSliceUnsafeUtility.ConvertExistingDataToNativeSlice<T>(buffer, SpriteMeshData.ElementSize(channel), data.VertexCount)
+                : NativeSliceUnsafeUtility.ConvertExistingDataToNativeSlice<T>(data.EnsureMissingElement(), 0, data.VertexCount);
             NativeSliceUnsafeUtility.SetAtomicSafetyHandle(ref slice, data.Safety);
             return slice;
         }
