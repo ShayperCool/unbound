@@ -487,13 +487,75 @@ pub fn resolve_font_guid(guid: &str) -> Option<PathBuf> {
     None
 }
 
+/// Percent-decodes UTF-8 `%XX` sequences in a Unity asset URL path (such as `%20` for spaces).
+fn percent_decode_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Resolves a packed iOS asset entry by Unity asset path, normalizing `project://database/`,
+/// `?query`, `#fragment`, leading `/`, backslashes, and `%XX` percent-encoding (e.g. `%20`).
+fn lookup_asset_by_path<'a>(
+    assets_by_path: &'a HashMap<String, PackedAsset>,
+    path: &str,
+) -> Option<&'a PackedAsset> {
+    let mut norm = path.replace('\\', "/");
+    const SCHEME: &str = "project://database/";
+    if norm
+        .get(..SCHEME.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
+    {
+        norm = norm[SCHEME.len()..].to_string();
+    }
+    if let Some(q) = norm.find('?') {
+        norm.truncate(q);
+    }
+    if let Some(h) = norm.find('#') {
+        norm.truncate(h);
+    }
+    let trimmed = norm.trim_start_matches('/');
+    let key = trimmed.to_ascii_lowercase();
+    if let Some(entry) = assets_by_path.get(&key) {
+        return Some(entry);
+    }
+    if key.contains('%') {
+        let decoded = percent_decode_path(trimmed).to_ascii_lowercase();
+        if let Some(entry) = assets_by_path.get(&decoded) {
+            return Some(entry);
+        }
+    }
+    None
+}
+
 /// Resolves a packed iOS font file by Unity asset path or relative bundle path.
 pub fn resolve_font_path(path: &str) -> Option<PathBuf> {
-    let norm = path.replace('\\', "/").to_ascii_lowercase();
     let idx = index()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = idx.assets_by_path.get(&norm)
+    if let Some(entry) = lookup_asset_by_path(&idx.assets_by_path, path)
         && !entry.raw_path.is_empty()
         && let Ok(p) = idx.resolve_unbound_file(&entry.raw_path)
         && p.is_file()
@@ -760,8 +822,7 @@ fn handle_asset_info(request: &str) -> Result<String> {
     }
 
     if let Some(p) = path_raw {
-        let p_lower = p.replace('\\', "/").to_ascii_lowercase();
-        if let Some(entry) = idx.assets_by_path.get(&p_lower) {
+        if let Some(entry) = lookup_asset_by_path(&idx.assets_by_path, p) {
             let file_on_disk = if !entry.raw_path.is_empty() {
                 idx.resolve_unbound_file(&entry.raw_path)
                     .map(|p| p.to_string_lossy().into_owned())
@@ -1264,6 +1325,111 @@ mod tests {
             .expect("handled")
             .is_err()
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn asset_info_and_font_path_normalize_project_database_urls_and_percent_encoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_asset_path_norm_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("unbound/raw")).unwrap();
+        std::fs::create_dir_all(dir.join("unbound/fonts")).unwrap();
+
+        let sprite_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let font_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let uss_guid = "cccccccccccccccccccccccccccccccc";
+        std::fs::write(dir.join(format!("unbound/fonts/{font_guid}.ttf")), b"TTF").unwrap();
+        std::fs::write(dir.join(format!("unbound/raw/{uss_guid}.bin")), b".x{}").unwrap();
+
+        let res_json = json!({
+            "assets": {
+                sprite_guid: {
+                    "guid": sprite_guid,
+                    "path": "Assets/UI/Icons/Sprite Target.png",
+                    "kind": "texture",
+                    "main_file_id": 21300000,
+                    "doc_path": "",
+                    "raw_path": "",
+                },
+                font_guid: {
+                    "guid": font_guid,
+                    "path": "Assets/Fonts/Custom Casual.ttf",
+                    "kind": "font",
+                    "main_file_id": 12800000,
+                    "doc_path": "",
+                    "raw_path": format!("fonts/{font_guid}.ttf"),
+                },
+                uss_guid: {
+                    "guid": uss_guid,
+                    "path": "Assets/UI/Styles/Theme.uss",
+                    "kind": "uss",
+                    "main_file_id": 0,
+                    "doc_path": "",
+                    "raw_path": format!("raw/{uss_guid}.bin"),
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("unbound/resources.json"),
+            serde_json::to_string_pretty(&res_json).unwrap(),
+        )
+        .unwrap();
+
+        let _guard = TEST_INDEX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        load_from_data_dir(&dir, "6000.0.71f1");
+
+        // 1. project://database/ URL with %20, ?query, and #fragment resolves via asset-info.
+        let reply: Value = serde_json::from_str(
+            &handle_native_call(
+                "asset-info",
+                &json!({
+                    "path": "project://database/Assets/UI/Icons/Sprite%20Target.png?fileID=21300000&guid=deadbeef#Sprite%20Target"
+                })
+                .to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(reply["guid"], sprite_guid);
+        assert_eq!(reply["path"], "Assets/UI/Icons/Sprite Target.png");
+
+        // 2. Leading slash path (e.g. /Assets/UI/Styles/Theme.uss from @import) resolves.
+        let uss_reply: Value = serde_json::from_str(
+            &handle_native_call(
+                "asset-info",
+                &json!({"path": "/Assets/UI/Styles/Theme.uss"}).to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(uss_reply["guid"], uss_guid);
+
+        // 3. Font path resolution normalizes project://database/, backslashes, and %20.
+        let font_path = resolve_font_path(
+            "project://database/Assets/Fonts/Custom%20Casual.ttf?fileID=12800000#Custom",
+        )
+        .expect("font resolved");
+        assert!(font_path.ends_with(format!("fonts/{font_guid}.ttf")));
+        let font_win = resolve_font_path(r"Assets\Fonts\Custom%20Casual.ttf")
+            .expect("backslash font resolved");
+        assert_eq!(font_win, font_path);
+
+        // Control: missing asset path must return an error / None.
+        assert!(
+            handle_native_call(
+                "asset-info",
+                &json!({"path": "project://database/Assets/UI/Missing.png"}).to_string(),
+            )
+            .expect("handled")
+            .is_err()
+        );
+        assert!(resolve_font_path("project://database/Assets/Fonts/Missing%20Font.ttf").is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

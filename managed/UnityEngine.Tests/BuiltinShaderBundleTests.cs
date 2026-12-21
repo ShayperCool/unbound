@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
 using Unbound.Runtime;
 using UnityEditor;
@@ -17,6 +18,8 @@ namespace UnityEngine.Tests
             (Dictionary<string, Shader>)typeof(BuiltinShaders).GetField("s_Shaders", PrivateStatic).GetValue(null);
         static readonly Dictionary<string, Shader> s_PublicCache =
             (Dictionary<string, Shader>)typeof(Shader).GetField("s_ByName", PrivateStatic).GetValue(null);
+        static readonly Dictionary<string, Shader> s_InternalCache =
+            (Dictionary<string, Shader>)typeof(BuiltinShaders).GetField("s_InternalShaders", PrivateStatic).GetValue(null);
 
         [Fact]
         public void ContentBuildInterfaceGetTypeForObjectUsesBuiltinClassTables()
@@ -126,6 +129,81 @@ namespace UnityEngine.Tests
                 else s_BuiltinCache.Remove(shaderName);
                 if (prevPublic != null) s_PublicCache[shaderName] = prevPublic;
                 else s_PublicCache.Remove(shaderName);
+            }
+        }
+
+        [Fact]
+        public void IosResourceLoaderWiresPackedShaderHeadersAndAppliesProperties()
+        {
+            // Verify the iOS standalone host wires BuiltinShaders.PackedSourceLookup and
+            // BuiltinShaders.ApplySource so packed built-in/project shader_headers populate
+            // Material property metadata (e.g. TextCore Distance Field SSD _GradientScale).
+            string dir = AppContext.BaseDirectory;
+            string repoRoot = null;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                if (File.Exists(Path.Combine(dir, "Cargo.toml"))
+                    && Directory.Exists(Path.Combine(dir, "managed")))
+                {
+                    repoRoot = dir;
+                    break;
+                }
+                dir = Path.GetDirectoryName(dir);
+            }
+            Assert.False(string.IsNullOrEmpty(repoRoot), "Could not locate repository root");
+            string iosLoaderSrc = File.ReadAllText(
+                Path.Combine(repoRoot, "managed", "Unbound.IosHost", "IosResourceLoader.cs"));
+            Assert.Contains("BuiltinShaders.ApplySource(shader, header)", iosLoaderSrc);
+            Assert.Contains("BuiltinShaders.PackedSourceLookup =", iosLoaderSrc);
+
+            // Runtime behavior + control: with PackedSourceLookup supplying the stripped header,
+            // Hidden/TextCore/Distance Field SSD exposes _GradientScale without error; without
+            // ApplySource/PackedSourceLookup a shader created without properties lacks it.
+            const string shaderName = "Hidden/TextCore/Distance Field SSD";
+            const string packedHeader =
+                "Shader \"Hidden/TextCore/Distance Field SSD\" {\n" +
+                "Properties {\n" +
+                "_GradientScale (\"Gradient Scale\", float) = 1\n" +
+                "_TextureWidth (\"Texture Width\", float) = 1024\n" +
+                "}\n" +
+                "SubShader { Pass { } }\n" +
+                "}\n";
+
+            var prevLookup = BuiltinShaders.PackedSourceLookup;
+            s_BuiltinCache.TryGetValue(shaderName, out var prevBuiltin);
+            s_PublicCache.TryGetValue(shaderName, out var prevPublic);
+            s_InternalCache.TryGetValue(shaderName, out var prevInternal);
+            try
+            {
+                s_BuiltinCache.Remove(shaderName);
+                s_PublicCache.Remove(shaderName);
+                s_InternalCache.Remove(shaderName);
+
+                // Control: a shader created without ApplySource has no _GradientScale property.
+                var bare = Shader.Create(shaderName, 3000);
+                Assert.False(new Material(bare).HasProperty("_GradientScale"));
+                BuiltinShaders.ApplySource(bare, packedHeader);
+                Assert.True(new Material(bare).HasProperty("_GradientScale"));
+
+                // PackedSourceLookup path for BuiltinShaders.Internal / Shader.Find.
+                BuiltinShaders.PackedSourceLookup = name =>
+                    name == shaderName ? packedHeader : null;
+                var internalShader = BuiltinShaders.Internal(shaderName);
+                Assert.NotNull(internalShader);
+                var mat = new Material(internalShader);
+                Assert.True(mat.HasProperty("_GradientScale"));
+                mat.SetFloat("_GradientScale", 10f);
+                Assert.Equal(10f, mat.GetFloat("_GradientScale"));
+            }
+            finally
+            {
+                BuiltinShaders.PackedSourceLookup = prevLookup;
+                if (prevBuiltin != null) s_BuiltinCache[shaderName] = prevBuiltin;
+                else s_BuiltinCache.Remove(shaderName);
+                if (prevPublic != null) s_PublicCache[shaderName] = prevPublic;
+                else s_PublicCache.Remove(shaderName);
+                if (prevInternal != null) s_InternalCache[shaderName] = prevInternal;
+                else s_InternalCache.Remove(shaderName);
             }
         }
     }

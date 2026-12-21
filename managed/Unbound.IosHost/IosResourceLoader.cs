@@ -45,6 +45,7 @@ namespace Unbound.IosHost
             s_ShaderNameByGuid.Clear();
             s_ShaderHeaders.Clear();
             s_ProjectShaders.Clear();
+            BuiltinShaders.PackedSourceLookup = null;
 
             // Register all AOT script GUIDs and precompiled plugin assemblies directly with GameDomain.
             RegisterStandaloneScripts(scriptMap, pluginDllByGuid);
@@ -214,6 +215,7 @@ namespace Unbound.IosHost
                 int q = ShaderLab.Queue(header);
                 if (q > 0) shader.m_RenderQueue = q;
                 shader.m_PassState = ShaderLab.ParsePassState(header);
+                BuiltinShaders.ApplySource(shader, header);
             }
         }
 
@@ -270,12 +272,15 @@ namespace Unbound.IosHost
                     {
                         string hdr = prop.Value.GetString() ?? "";
                         if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(hdr))
-                        {
                             s_ShaderHeaders[prop.Name] = hdr;
-                            var existing = Shader.Find(prop.Name);
-                            if (existing != null)
-                                ApplyShaderHeaderState(existing, prop.Name);
-                        }
+                    }
+                    BuiltinShaders.PackedSourceLookup = name =>
+                        !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
+                    foreach (var kv in s_ShaderHeaders)
+                    {
+                        var existing = Shader.Find(kv.Key);
+                        if (existing != null)
+                            ApplyShaderHeaderState(existing, kv.Key);
                     }
                 }
                 if (root.TryGetProperty("project_settings", out var psObj) && psObj.ValueKind == JsonValueKind.Object)
