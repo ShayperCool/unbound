@@ -2923,7 +2923,11 @@ namespace UnityEngine
                     changed = true;
                 }
             }
-            if (changed) m_State.m_TextureSyncEpoch = -1;
+            if (changed)
+            {
+                MarkChanged();
+                m_State.m_TextureSyncEpoch = -1;
+            }
         }
 
         /// <summary>

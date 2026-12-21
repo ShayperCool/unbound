@@ -846,11 +846,7 @@ namespace UnityEditor.Animations
                 sm.SyncToData();
             }
 
-            if (obj is AnimatorOverrideController overrideController)
-            {
-                overrideController.RemapOverrideReferences(map);
-            }
-            else if (obj is RuntimeAnimatorController controller)
+            if (obj is RuntimeAnimatorController controller && obj is not AnimatorOverrideController)
             {
                 foreach (var layer in controller.m_Layers)
                 {

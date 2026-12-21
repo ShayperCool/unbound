@@ -71,6 +71,12 @@ namespace UnityEngine.Tests
             [SerializeField] public List<Sprite> m_ExtraFrames = new List<Sprite>();
         }
 
+        sealed class CrossRootRefBehaviour : MonoBehaviour
+        {
+            [SerializeField] public GameObject m_TargetGo;
+            [SerializeField] public SpriteRenderer m_TargetRenderer;
+        }
+
         sealed class SimpleSaveAndReimportImporter : ScriptedImporter
         {
             [SerializeField] public int m_Revision = 1;
@@ -699,6 +705,315 @@ namespace UnityEngine.Tests
                 Assert.Equal(3, importCount);
                 Assert.Contains("  revision: 2\n", File.ReadAllText(Path.Combine(tempRoot, "Assets", "Rig.mockrig.meta")));
                 Assert.Same(initialRootA, AssetDatabase.LoadMainAssetAtPath(path));
+            }
+            finally
+            {
+                AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
+                if (hadPrevImporter) AssetDatabaseRuntime.Importers["scripted"] = prevImporter;
+                else AssetDatabaseRuntime.Importers.Remove("scripted");
+                AssetDatabaseRuntime.Invalidate(guid);
+                ProjectImports.ResetForTests();
+                ProjectInfo.ProjectPath = prevProjectPath;
+            }
+        }
+
+        [Fact]
+        public void ReimportScriptedInPlaceAdvancesAnimationClipVersionsAndRebindsLiveAnimator()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound_si_clipver_" + Guid.NewGuid().ToString("N"));
+            m_TempDirs.Add(tempRoot);
+            Directory.CreateDirectory(Path.Combine(tempRoot, "Assets"));
+            File.WriteAllText(Path.Combine(tempRoot, "Assets", "Anim.mockanim"), "v1");
+            File.WriteAllText(Path.Combine(tempRoot, "Assets", "Anim.mockanim.meta"),
+                "fileFormatVersion: 2\nguid: d1000000000000000000000000000003\n"
+                + "ScriptedImporter:\n  externalObjects: {}\n  userData: \n");
+
+            const string guid = "d1000000000000000000000000000003";
+            const string path = "Assets/Anim.mockanim";
+
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool hadPrevImporter = AssetDatabaseRuntime.Importers.TryGetValue("scripted", out var prevImporter);
+            var prevInfoOverride = AssetDatabaseRuntime.InfoOverride;
+
+            int versionPass = 1;
+            var texBacking = new Texture2D(4, 4);
+            m_Objects.Add(texBacking);
+
+            LoadedFile BuildImport(AssetDatabaseRuntime.AssetInfo info)
+            {
+                var file = new LoadedFile { Guid = guid, Path = path };
+
+                var sprite = Sprite.Create(texBacking, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f), 100f);
+                sprite.name = "FrameSprite";
+                sprite.IsPersistentAsset = true;
+                file.Objects[21300020] = sprite;
+
+                var floatClip = new AnimationClip { name = "FloatClip", IsPersistentAsset = true };
+                float posX = versionPass * 10f;
+                floatClip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Constant(0f, 1f, posX));
+                file.Objects[7400020] = floatClip;
+
+                var pptrClip = new AnimationClip { name = "PptrClip", IsPersistentAsset = true };
+                AnimationUtility.SetObjectReferenceCurve(
+                    pptrClip,
+                    EditorCurveBinding.PPtrCurve("", typeof(SpriteRenderer), "m_Sprite"),
+                    new[] { new ObjectReferenceKeyframe { time = 0f, value = sprite } });
+                pptrClip.SetCurve("", typeof(Transform), "localPosition.y", AnimationCurve.Constant(0f, 1f, versionPass * 5f));
+                file.Objects[7400021] = pptrClip;
+
+                file.MainObject = floatClip;
+                return file;
+            }
+
+            try
+            {
+                ProjectInfo.ProjectPath = tempRoot;
+                ProjectImports.ResetForTests();
+                AssetDatabaseRuntime.Importers["scripted"] = BuildImport;
+                AssetDatabaseRuntime.InfoOverride = g =>
+                    string.Equals(g, guid, StringComparison.OrdinalIgnoreCase)
+                        ? new AssetDatabaseRuntime.AssetInfo
+                        {
+                            Guid = guid,
+                            Path = path,
+                            File = Path.Combine(tempRoot, "Assets", "Anim.mockanim"),
+                            Kind = "scripted",
+                            ListedKind = "default",
+                        }
+                        : null;
+
+                using var listing = AssetDatabase.ListForTests(
+                    "[{\"guid\":\"" + guid + "\",\"path\":\"" + path + "\",\"kind\":\"scripted\"}]");
+
+                var all0 = AssetDatabase.LoadAllAssetsAtPath(path);
+                var sprite0 = all0.OfType<Sprite>().Single();
+                var floatClip0 = all0.OfType<AnimationClip>().Single(c => c.name == "FloatClip");
+                var pptrClip0 = all0.OfType<AnimationClip>().Single(c => c.name == "PptrClip");
+
+                int floatVer0 = floatClip0.m_Version;
+                int floatEvtVer0 = floatClip0.m_EventsVersion;
+                int pptrVer0 = pptrClip0.m_Version;
+                int pptrEvtVer0 = pptrClip0.m_EventsVersion;
+
+                // Bind a live Animator to floatClip0 before any reimport.
+                var ctrl = new AnimatorController { name = "LiveCtrl" };
+                m_Objects.Add(ctrl);
+                ctrl.AddLayer("Base Layer");
+                var state = ctrl.layers[0].stateMachine.AddState("Move");
+                state.motion = floatClip0;
+
+                var go = new GameObject("LiveRig");
+                m_Objects.Add(go);
+                var animator = go.AddComponent<Animator>();
+                animator.runtimeAnimatorController = ctrl;
+                animator.Update(0.1f);
+                Assert.Equal(10f, go.transform.localPosition.x, 3);
+
+                // 1st ForceUpdate: float-curve-only change + PPtr clip update.
+                versionPass = 2;
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+
+                Assert.Same(floatClip0, AssetDatabase.LoadMainAssetAtPath(path));
+                Assert.True(floatClip0.m_Version > floatVer0, $"Expected floatClip m_Version > {floatVer0}, got {floatClip0.m_Version}");
+                Assert.True(floatClip0.m_EventsVersion > floatEvtVer0);
+                Assert.True(pptrClip0.m_Version > pptrVer0, $"Expected pptrClip m_Version > {pptrVer0}, got {pptrClip0.m_Version}");
+                Assert.True(pptrClip0.m_EventsVersion > pptrEvtVer0);
+
+                int floatVer1 = floatClip0.m_Version;
+                int pptrVer1 = pptrClip0.m_Version;
+
+                animator.Update(0.1f);
+                Assert.Equal(20f, go.transform.localPosition.x, 3);
+
+                // 2nd ForceUpdate: both versions must strictly advance again (no collision with pass 1).
+                versionPass = 3;
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+
+                Assert.True(floatClip0.m_Version > floatVer1, $"Expected floatClip m_Version > {floatVer1}, got {floatClip0.m_Version}");
+                Assert.True(pptrClip0.m_Version > pptrVer1, $"Expected pptrClip m_Version > {pptrVer1}, got {pptrClip0.m_Version}");
+
+                animator.Update(0.1f);
+                Assert.Equal(30f, go.transform.localPosition.x, 3);
+
+                // Verify PPtr curve still points to surviving sprite0 after repeated swaps.
+                var pptrKeys = AnimationUtility.GetObjectReferenceCurve(
+                    pptrClip0,
+                    EditorCurveBinding.PPtrCurve("", typeof(SpriteRenderer), "m_Sprite"));
+                Assert.Single(pptrKeys);
+                Assert.Same(sprite0, pptrKeys[0].value);
+            }
+            finally
+            {
+                AssetDatabaseRuntime.InfoOverride = prevInfoOverride;
+                if (hadPrevImporter) AssetDatabaseRuntime.Importers["scripted"] = prevImporter;
+                else AssetDatabaseRuntime.Importers.Remove("scripted");
+                AssetDatabaseRuntime.Invalidate(guid);
+                ProjectImports.ResetForTests();
+                ProjectInfo.ProjectPath = prevProjectPath;
+            }
+        }
+
+        [Fact]
+        public void RemapObjectReferencesMarksMaterialChangedAndClearsSpriteSecondaryCache()
+        {
+            var shaderOld = Shader.Find("Hidden/InternalErrorShader");
+            var shaderNew = Shader.Find("Hidden/BlitCopy");
+            Assert.NotNull(shaderOld);
+            Assert.NotNull(shaderNew);
+            Assert.NotSame(shaderOld, shaderNew);
+            var texOld = new Texture2D(4, 4);
+            var texNew = new Texture2D(4, 4);
+            var texAtlasPage = new Texture2D(4, 4);
+            m_Objects.Add(texOld);
+            m_Objects.Add(texNew);
+            m_Objects.Add(texAtlasPage);
+
+            // 1. Textureless Material shader remap marks dirty & bumps version (needed for SyncFast & variants).
+            var matNoTex = new Material(shaderOld) { name = "ShaderOnlyMat" };
+            m_Objects.Add(matNoTex);
+            matNoTex.m_Dirty = false;
+            int verBeforeShader = matNoTex.m_Version;
+            matNoTex.RemapObjectReferences(o => ReferenceEquals(o, shaderOld) ? shaderNew : o);
+            Assert.Same(shaderNew, matNoTex.shader);
+            Assert.True(matNoTex.m_Dirty);
+            Assert.True(matNoTex.m_Version > verBeforeShader);
+
+            // 2. Material with texture remap marks dirty, bumps version, and invalidates MaterialVariant children.
+            var matWithTex = new Material(shaderOld) { name = "TexMat" };
+            matWithTex.mainTexture = texOld;
+            m_Objects.Add(matWithTex);
+            var variant = new Material(matWithTex) { name = "TexMatVariant" };
+            variant.parent = matWithTex;
+            m_Objects.Add(variant);
+            Assert.Same(texOld, variant.mainTexture);
+
+            matWithTex.m_Dirty = false;
+            int verBeforeTex = matWithTex.m_Version;
+            matWithTex.RemapObjectReferences(o => ReferenceEquals(o, texOld) ? texNew : o);
+            Assert.Same(texNew, matWithTex.mainTexture);
+            Assert.True(matWithTex.m_Dirty);
+            Assert.True(matWithTex.m_Version > verBeforeTex);
+            Assert.Same(texNew, variant.mainTexture);
+
+            // 3. Sprite.RemapSecondaryTextures clears cached SecondaryProperties and remaps m_OwnSecondaryTextures.
+            var sprite = Sprite.Create(texNew, new Rect(0, 0, 4, 4), new Vector2(0.5f, 0.5f), 100f);
+            m_Objects.Add(sprite);
+            sprite.SetSecondaryTextures(new[] { new SecondarySpriteTexture { name = "_MaskTex", texture = texOld } });
+            var propsBefore = sprite.SecondaryProperties();
+            int maskId = Shader.PropertyToID("_MaskTex");
+            Assert.NotNull(propsBefore);
+            Assert.Same(texOld, propsBefore[maskId]);
+
+            sprite.RemapSecondaryTextures(o => ReferenceEquals(o, texOld) ? texNew : o);
+            var propsAfter = sprite.SecondaryProperties();
+            Assert.NotNull(propsAfter);
+            Assert.NotSame(propsBefore, propsAfter);
+            Assert.Same(texNew, propsAfter[maskId]);
+
+            // Verify m_OwnSecondaryTextures is also remapped when atlas-bound secondary textures override m_SecondaryTextures.
+            sprite.SetSecondaryTextures(new[] { new SecondarySpriteTexture { name = "_MaskTex", texture = texOld } });
+            sprite.BindAtlasSecondary(new[] { "_MaskTex" }, _ => texAtlasPage);
+            Assert.Same(texAtlasPage, sprite.SecondaryProperties()[maskId]);
+            sprite.RemapSecondaryTextures(o => ReferenceEquals(o, texOld) ? texNew : o);
+            sprite.BindAtlasSecondary(Array.Empty<string>(), _ => null);
+            Assert.Same(texNew, sprite.SecondaryProperties()[maskId]);
+        }
+
+        [Fact]
+        public void ReimportScriptedInPlaceResolvesCrossRootReferencesToNewlyAddedChildren()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "unbound_si_xroot_" + Guid.NewGuid().ToString("N"));
+            m_TempDirs.Add(tempRoot);
+            Directory.CreateDirectory(Path.Combine(tempRoot, "Assets"));
+            File.WriteAllText(Path.Combine(tempRoot, "Assets", "Multi.mockmulti"), "v1");
+            File.WriteAllText(Path.Combine(tempRoot, "Assets", "Multi.mockmulti.meta"),
+                "fileFormatVersion: 2\nguid: d1000000000000000000000000000004\n"
+                + "ScriptedImporter:\n  externalObjects: {}\n  userData: \n");
+
+            const string guid = "d1000000000000000000000000000004";
+            const string path = "Assets/Multi.mockmulti";
+
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            bool hadPrevImporter = AssetDatabaseRuntime.Importers.TryGetValue("scripted", out var prevImporter);
+            var prevInfoOverride = AssetDatabaseRuntime.InfoOverride;
+
+            bool addCrossRootChild = false;
+
+            LoadedFile BuildImport(AssetDatabaseRuntime.AssetInfo info)
+            {
+                var file = new LoadedFile { Guid = guid, Path = path };
+                using (ScriptedImports.Scope())
+                using (ObjectRegistry.AsAssets())
+                {
+                    var rootA = new GameObject("RootA") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    var crossRef = rootA.AddComponent<CrossRootRefBehaviour>();
+                    crossRef.IsPersistentAsset = true;
+                    file.Objects[100030] = rootA;
+                    file.Objects[400030] = rootA.transform;
+                    file.Objects[11400030] = crossRef;
+
+                    var rootB = new GameObject("RootB") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                    file.Objects[100031] = rootB;
+                    file.Objects[400031] = rootB.transform;
+
+                    if (addCrossRootChild)
+                    {
+                        var childB = new GameObject("NewChildInB") { m_IsPrefabAsset = true, IsPersistentAsset = true };
+                        childB.transform.SetParent(rootB.transform, false);
+                        var srB = childB.AddComponent<SpriteRenderer>();
+                        srB.IsPersistentAsset = true;
+                        file.Objects[100032] = childB;
+                        file.Objects[400032] = childB.transform;
+                        file.Objects[21200032] = srB;
+
+                        // RootA (synced first) references newly added child & component in RootB (synced second).
+                        crossRef.m_TargetGo = childB;
+                        crossRef.m_TargetRenderer = srB;
+                    }
+
+                    file.MainObject = rootA;
+                }
+                return file;
+            }
+
+            try
+            {
+                ProjectInfo.ProjectPath = tempRoot;
+                ProjectImports.ResetForTests();
+                AssetDatabaseRuntime.Importers["scripted"] = BuildImport;
+                AssetDatabaseRuntime.InfoOverride = g =>
+                    string.Equals(g, guid, StringComparison.OrdinalIgnoreCase)
+                        ? new AssetDatabaseRuntime.AssetInfo
+                        {
+                            Guid = guid,
+                            Path = path,
+                            File = Path.Combine(tempRoot, "Assets", "Multi.mockmulti"),
+                            Kind = "scripted",
+                            ListedKind = "default",
+                        }
+                        : null;
+
+                using var listing = AssetDatabase.ListForTests(
+                    "[{\"guid\":\"" + guid + "\",\"path\":\"" + path + "\",\"kind\":\"scripted\"}]");
+
+                var rootA0 = AssetDatabase.LoadMainAssetAtPath(path) as GameObject;
+                Assert.NotNull(rootA0);
+                var rootB0 = AssetDatabase.LoadAllAssetsAtPath(path).OfType<GameObject>().Single(g => g.name == "RootB");
+
+                addCrossRootChild = true;
+                AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
+
+                Assert.Same(rootA0, AssetDatabase.LoadMainAssetAtPath(path));
+                Assert.Equal(1, rootB0.transform.childCount);
+                var persistentChildB = rootB0.transform.GetChild(0).gameObject;
+                var persistentSrB = persistentChildB.GetComponent<SpriteRenderer>();
+                Assert.NotNull(persistentSrB);
+                Assert.False(persistentChildB.m_Destroyed);
+                Assert.False(persistentSrB.m_Destroyed);
+
+                var crossRefAfter = rootA0.GetComponent<CrossRootRefBehaviour>();
+                Assert.Same(persistentChildB, crossRefAfter.m_TargetGo);
+                Assert.Same(persistentSrB, crossRefAfter.m_TargetRenderer);
             }
             finally
             {

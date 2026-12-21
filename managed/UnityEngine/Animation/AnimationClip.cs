@@ -188,6 +188,7 @@ namespace UnityEngine
         internal void RemapObjectReferences(Func<Object, Object> map)
         {
             bool changed = false;
+            bool eventsChanged = false;
             foreach (var curve in m_State.m_ObjectCurves)
             {
                 var values = curve?.Values;
@@ -209,10 +210,26 @@ namespace UnityEngine
                 if (!ReferenceEquals(mapped, evt.m_ObjectReferenceParameter))
                 {
                     evt.m_ObjectReferenceParameter = mapped;
-                    changed = true;
+                    eventsChanged = true;
                 }
             }
-            if (changed) m_State.m_Version++;
+            if (eventsChanged) m_State.m_EventsVersion++;
+            if (changed || eventsChanged) m_State.m_Version++;
+        }
+
+        /// <summary>Advances versions and clears cached mirrors/lengths after swapping a fresh
+        /// import's <see cref="ClipState"/> into an existing <see cref="AnimationClip"/> so live
+        /// <see cref="Animator"/> and <see cref="Animation"/> bindings detect the update.</summary>
+        internal void FinishInPlaceSwap(int minVersion, int minEventsVersion)
+        {
+            if (m_State.m_Version < minVersion) m_State.m_Version = minVersion;
+            if (m_State.m_EventsVersion < minEventsVersion) m_State.m_EventsVersion = minEventsVersion;
+            m_State.m_HeldLengthVersion = -1;
+            m_State.m_ComputedLengthVersion = -1;
+            m_State.m_ComputedLengthEventsVersion = -1;
+            m_State.m_StateMirrored = null;
+            m_State.m_StateMirroredVersion = 0;
+            m_State.m_StateMirrorSource = null;
         }
 
         internal void SetDeferredModelClip(string guid, int clipIndex, bool isEmpty, bool hasKeysAfterStart,

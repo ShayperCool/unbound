@@ -401,6 +401,8 @@ namespace UnityEditor
             EditorUtility.LoadCallbacks(objects as ICollection<Object> ?? new List<Object>(objects), action);
         public void SyncPrefabContents(GameObject freshRoot, GameObject oldRoot, Dictionary<Object, Object> map) =>
             PrefabContents.Sync(freshRoot, oldRoot, map, new ValueReferences());
+        public void SyncPrefabContentsBatch(IReadOnlyList<(GameObject FreshRoot, GameObject OldRoot)> roots, Dictionary<Object, Object> map) =>
+            PrefabContents.SyncMany(roots, map, new ValueReferences());
         public void RemapEditorObjectReferences(Object obj, Func<Object, Object> map) =>
             UnityEditor.Animations.AnimatorStateMachine.RemapAnimatorObjectReferences(obj, map);
         public bool IsPartOfPrefabInstance(Object obj) => PrefabUtility.IsPartOfPrefabInstance(obj);

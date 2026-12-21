@@ -1703,15 +1703,33 @@ namespace Unbound.Runtime
         /// <summary>Makes an asset hierarchy as another one is, objects matched by
         /// <paramref name="map"/> (which takes the new asset objects): matched objects take the
         /// values, unmatched ones are made in the asset, the asset's unmatched objects are destroyed.</summary>
-        internal static void Sync(GameObject from, GameObject asset, Dictionary<Object, Object> map, ValueReferences refs)
+        internal static void Sync(GameObject from, GameObject asset, Dictionary<Object, Object> map, ValueReferences refs) =>
+            SyncMany(new[] { (from, asset) }, map, refs);
+
+        /// <summary>Synchronizes one or more asset root hierarchies in two passes so every root's
+        /// structure and <paramref name="map"/> entries exist before any component values or
+        /// cross-root object references are written.</summary>
+        internal static void SyncMany(
+            IReadOnlyList<(GameObject FreshRoot, GameObject OldRoot)> roots,
+            Dictionary<Object, Object> map,
+            ValueReferences refs)
         {
+            if (roots == null || roots.Count == 0) return;
+
+            var perRootBefore = new List<GameObject>[roots.Count];
             var allBefore = new List<GameObject>();
-            void CollectExisting(Transform t)
+            static void CollectExisting(Transform t, List<GameObject> rootList, List<GameObject> combined)
             {
-                allBefore.Add(t.m_GameObject);
-                foreach (var child in t.m_Children) CollectExisting(child);
+                rootList.Add(t.m_GameObject);
+                combined.Add(t.m_GameObject);
+                foreach (var child in t.m_Children) CollectExisting(child, rootList, combined);
             }
-            CollectExisting(asset.transform);
+            for (int i = 0; i < roots.Count; i++)
+            {
+                var rootList = new List<GameObject>();
+                perRootBefore[i] = rootList;
+                CollectExisting(roots[i].OldRoot.transform, rootList, allBefore);
+            }
 
             var keptGos = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
             var synced = new List<(Object Src, Object Dst)>();
@@ -1770,8 +1788,10 @@ namespace Unbound.Runtime
                 target.m_Transform.m_Children.Clear();
                 target.m_Transform.m_Children.AddRange(children);
             }
-            Structure(from, asset);
-            asset.transform.root.RebuildNativeHierarchyWithUnkept(allBefore, keptGos);
+            for (int i = 0; i < roots.Count; i++)
+                Structure(roots[i].FreshRoot, roots[i].OldRoot);
+            for (int i = 0; i < roots.Count; i++)
+                roots[i].OldRoot.transform.root.RebuildNativeHierarchyWithUnkept(perRootBefore[i], keptGos);
             foreach (var oldGo in allBefore)
                 if (oldGo != null && !oldGo.m_Destroyed && !keptGos.Contains(oldGo))
                     Object.DestroyImmediate(oldGo, true);

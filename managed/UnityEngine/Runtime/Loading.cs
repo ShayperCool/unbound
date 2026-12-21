@@ -4579,13 +4579,13 @@ namespace Unbound.Runtime
                     }
                 }
 
-                // Sync matched GameObject hierarchies in place (updates children, components, and references via map).
+                // Sync matched GameObject hierarchies in place (two-pass across all roots so cross-root
+                // references to newly added children/components resolve against the complete map).
                 if (matchedRoots != null)
                 {
                     using (PrefabRecordTiming.QuietScope.Begin())
                     using (EditorHooks.BeginSuppressSetterDirty())
-                        for (int i = 0; i < matchedRoots.Count; i++)
-                            EditorHooks.Current.SyncPrefabContents(matchedRoots[i].FreshRoot, matchedRoots[i].OldRoot, map);
+                        EditorHooks.Current.SyncPrefabContentsBatch(matchedRoots, map);
                 }
 
                 Object Kept(Object o) => o != null && map.TryGetValue(o, out var mine) ? mine : o;
@@ -4648,6 +4648,14 @@ namespace Unbound.Runtime
                     else if (Compat.ImporterReimportMeasured && oldObj is ComputeShader oldCompute && freshObj is ComputeShader freshCompute)
                     {
                         oldCompute.TakeImport(freshCompute);
+                    }
+                    else if (oldObj is AnimationClip oldClip && freshObj is AnimationClip freshClip)
+                    {
+                        int nextVersion = Math.Max(oldClip.m_Version, freshClip.m_Version) + 1;
+                        int nextEventsVersion = Math.Max(oldClip.m_EventsVersion, freshClip.m_EventsVersion) + 1;
+                        SwapContent(freshClip, oldClip);
+                        RemapReferences(oldClip, Kept);
+                        oldClip.FinishInPlaceSwap(nextVersion, nextEventsVersion);
                     }
                     else
                     {
@@ -4909,6 +4917,14 @@ namespace Unbound.Runtime
                 else if (Compat.ImporterReimportMeasured && pair.Value is ComputeShader compute)
                 {
                     compute.TakeImport((ComputeShader)pair.Key);
+                }
+                else if (pair.Value is AnimationClip oldClip && pair.Key is AnimationClip freshClip)
+                {
+                    int nextVersion = Math.Max(oldClip.m_Version, freshClip.m_Version) + 1;
+                    int nextEventsVersion = Math.Max(oldClip.m_EventsVersion, freshClip.m_EventsVersion) + 1;
+                    SwapContent(freshClip, oldClip);
+                    RemapReferences(oldClip, Kept);
+                    oldClip.FinishInPlaceSwap(nextVersion, nextEventsVersion);
                 }
                 else
                 {
