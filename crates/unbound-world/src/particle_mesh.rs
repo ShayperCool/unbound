@@ -6433,10 +6433,13 @@ pub unsafe fn build_batch_parallel_cached<T: Send>(
         order.extend(0..job_count);
         order.sort_unstable_by(|&a, &b| jobs[b].needed_verts.cmp(&jobs[a].needed_verts));
         // If one dominant job accounts for a large share of total vertices (e.g., a large
-        // mesh-particle or rain system), run it with inner parallelism first so a single core
-        // never becomes the tail bottleneck while other cores sit idle.
+        // mesh-particle, rain, or ribbon trail system), run it with inner parallelism first so a
+        // single core never becomes the tail bottleneck while other cores sit idle. When only a
+        // handful of jobs exist, lower the threshold so multi-thousand-vertex trail/mesh systems
+        // still fan out across worker cores.
         let mut start_idx = 0;
-        if max_verts >= 16_384 && max_verts.saturating_mul(2) >= total_verts {
+        let dominant_min_verts = if job_count <= 4 { 2_048 } else { 16_384 };
+        if max_verts >= dominant_min_verts && max_verts.saturating_mul(2) >= total_verts {
             run_one(order[0], true);
             start_idx = 1;
             total_verts = total_verts.saturating_sub(max_verts);

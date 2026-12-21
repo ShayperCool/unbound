@@ -37,7 +37,11 @@ pub struct BvhNode {
     pub layer_mask: u32,
     /// Union of `(1u8 << shadow_casting_mode)` across all renderers in this subtree.
     pub shadow_mode_mask: u8,
-    pub _pad: [u8; 3],
+    /// Union of `(1u8 << shadow_casting_mode)` across all non-lightmapped renderers in this
+    /// subtree, allowing `exclude_lightmapped` shadow splits to prune static lightmapped subtrees
+    /// in O(1).
+    pub dynamic_shadow_mode_mask: u8,
+    pub _pad: [u8; 2],
 }
 
 impl Default for BvhNode {
@@ -53,7 +57,8 @@ impl Default for BvhNode {
             count: 0,
             layer_mask: 0,
             shadow_mode_mask: 0,
-            _pad: [0; 3],
+            dynamic_shadow_mode_mask: 0,
+            _pad: [0; 2],
         }
     }
 }
@@ -280,6 +285,7 @@ impl RendererBvh {
         ez: f32,
         layer: u8,
         shadow_mode: u8,
+        is_lightmapped: bool,
     ) {
         if self.dirty_structure || self.nodes.is_empty() {
             return;
@@ -329,8 +335,10 @@ impl RendererBvh {
         let leaf = &mut self.nodes[leaf_idx];
         let layer_bit = 1u32 << (layer & 31);
         let shadow_bit = 1u8 << (shadow_mode & 3);
-        let meta_expanded =
-            (leaf.layer_mask & layer_bit) == 0 || (leaf.shadow_mode_mask & shadow_bit) == 0;
+        let dyn_shadow_bit = if is_lightmapped { 0 } else { shadow_bit };
+        let meta_expanded = (leaf.layer_mask & layer_bit) == 0
+            || (leaf.shadow_mode_mask & shadow_bit) == 0
+            || (leaf.dynamic_shadow_mode_mask & dyn_shadow_bit) == 0;
         let ax = ex.abs();
         let ay = ey.abs();
         let az = ez.abs();
@@ -364,6 +372,7 @@ impl RendererBvh {
         leaf.ez = ne[2];
         leaf.layer_mask |= layer_bit;
         leaf.shadow_mode_mask |= shadow_bit;
+        leaf.dynamic_shadow_mode_mask |= dyn_shadow_bit;
 
         let mut cur = leaf_idx;
         while cur != 0 {
@@ -385,6 +394,8 @@ impl RendererBvh {
             pnode.ez = pe[2];
             pnode.layer_mask = l.layer_mask | r.layer_mask;
             pnode.shadow_mode_mask = l.shadow_mode_mask | r.shadow_mode_mask;
+            pnode.dynamic_shadow_mode_mask =
+                l.dynamic_shadow_mode_mask | r.dynamic_shadow_mode_mask;
             cur = parent_idx;
         }
 
@@ -396,7 +407,13 @@ impl RendererBvh {
 
     /// Updates layer/shadow metadata masks upward for a single slot when its layer or shadow mode
     /// changed without moving.
-    pub fn update_slot_metadata(&mut self, slot: u32, layer: u8, shadow_mode: u8) {
+    pub fn update_slot_metadata(
+        &mut self,
+        slot: u32,
+        layer: u8,
+        shadow_mode: u8,
+        is_lightmapped: bool,
+    ) {
         if self.dirty_structure || self.nodes.is_empty() {
             return;
         }
@@ -410,13 +427,16 @@ impl RendererBvh {
         }
         let layer_bit = 1u32 << (layer & 31);
         let shadow_bit = 1u8 << (shadow_mode & 3);
+        let dyn_shadow_bit = if is_lightmapped { 0 } else { shadow_bit };
         let mut cur = leaf_idx as usize;
         loop {
             let node = &mut self.nodes[cur];
-            let changed =
-                (node.layer_mask & layer_bit) == 0 || (node.shadow_mode_mask & shadow_bit) == 0;
+            let changed = (node.layer_mask & layer_bit) == 0
+                || (node.shadow_mode_mask & shadow_bit) == 0
+                || (node.dynamic_shadow_mode_mask & dyn_shadow_bit) == 0;
             node.layer_mask |= layer_bit;
             node.shadow_mode_mask |= shadow_bit;
+            node.dynamic_shadow_mode_mask |= dyn_shadow_bit;
             if !changed || cur == 0 {
                 break;
             }
@@ -432,6 +452,7 @@ impl RendererBvh {
         flags: &[u32],
         alive_mask: u32,
         exclude_mask: u32,
+        lightmapped_mask: u32,
         layers: &[u8],
         shadow_modes: &[u8],
         world_cx: &[f32],
@@ -517,6 +538,7 @@ impl RendererBvh {
             let mut centroid_bounds = Aabb::empty();
             let mut layer_mask = 0u32;
             let mut shadow_mask = 0u8;
+            let mut dyn_shadow_mask = 0u8;
 
             for &slot in &self.build_slots[start..end] {
                 let s = slot as usize;
@@ -526,7 +548,11 @@ impl RendererBvh {
                 bounds.expand_box(cx, cy, cz, world_ex[s], world_ey[s], world_ez[s]);
                 centroid_bounds.expand_point(cx, cy, cz);
                 layer_mask |= 1u32 << (layers[s] & 31);
-                shadow_mask |= 1u8 << (shadow_modes[s] & 3);
+                let sm_bit = 1u8 << (shadow_modes[s] & 3);
+                shadow_mask |= sm_bit;
+                if (flags[s] & lightmapped_mask) == 0 {
+                    dyn_shadow_mask |= sm_bit;
+                }
             }
 
             let (nc, ne) = bounds.to_center_extents();
@@ -539,6 +565,7 @@ impl RendererBvh {
             self.nodes[ni].ez = ne[2];
             self.nodes[ni].layer_mask = layer_mask;
             self.nodes[ni].shadow_mode_mask = shadow_mask;
+            self.nodes[ni].dynamic_shadow_mode_mask = dyn_shadow_mask;
 
             if count <= LEAF_SIZE {
                 let leaf_start = self.leaf_slots.len() as u32;

@@ -1744,9 +1744,12 @@ pub fn cull_shadow_split(
     while let Some((node_idx_u32, active_planes)) = r.bvh_stack.pop() {
         let node_idx = node_idx_u32 as usize;
         let node = r.bvh.nodes[node_idx];
-        if (node.layer_mask & combined_layer_mask) == 0
-            || (node.shadow_mode_mask & caster_shadow_mask) == 0
-        {
+        let shadow_mask = if exclude_lightmapped {
+            node.dynamic_shadow_mode_mask
+        } else {
+            node.shadow_mode_mask
+        };
+        if (node.layer_mask & combined_layer_mask) == 0 || (shadow_mask & caster_shadow_mask) == 0 {
             continue;
         }
         if is_point
@@ -2283,7 +2286,12 @@ pub fn compute_shadow_caster_bounds(
 
         while let Some((node_idx, packed_planes)) = r.bvh_stack.pop() {
             let node = r.bvh.nodes[node_idx as usize];
-            if (node.layer_mask & mask) == 0 || (node.shadow_mode_mask & caster_shadow_mask) == 0 {
+            let shadow_mask = if exclude_lightmapped {
+                node.dynamic_shadow_mode_mask
+            } else {
+                node.shadow_mode_mask
+            };
+            if (node.layer_mask & mask) == 0 || (shadow_mask & caster_shadow_mask) == 0 {
                 continue;
             }
             if any

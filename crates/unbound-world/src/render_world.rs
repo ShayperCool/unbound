@@ -781,6 +781,7 @@ impl RendererTable {
             extents[2],
             self.layers[s],
             self.shadow_modes[s],
+            (self.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0,
         );
     }
 
@@ -815,7 +816,8 @@ impl RendererTable {
             | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
             | RENDERER_FLAG_HAS_PROBE_ANCHOR
             | RENDERER_FLAG_NOTHING_TO_DRAW
-            | RENDERER_FLAG_ACTIVE;
+            | RENDERER_FLAG_ACTIVE
+            | RENDERER_FLAG_LIGHTMAPPED;
         if (prev & struct_mask) != (next & struct_mask) {
             self.bvh.mark_structure_dirty();
         }
@@ -836,7 +838,12 @@ impl RendererTable {
         if self.layers[s] != new_layer || self.shadow_modes[s] != new_shadow {
             self.layers[s] = new_layer;
             self.shadow_modes[s] = new_shadow;
-            self.bvh.update_slot_metadata(slot, new_layer, new_shadow);
+            self.bvh.update_slot_metadata(
+                slot,
+                new_layer,
+                new_shadow,
+                (self.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0,
+            );
         }
         self.rendering_layer_masks[s] = rendering_layer_mask;
         self.sorting_layer_values[s] = sorting_layer_value;
@@ -984,6 +991,7 @@ impl RendererTable {
                 we[2],
                 self.layers[s],
                 self.shadow_modes[s],
+                (self.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0,
             );
         }
         changed
@@ -1043,6 +1051,7 @@ impl RendererTable {
                     &self.flags,
                     RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE,
                     RENDERER_FLAG_FORCE_OFF | RENDERER_FLAG_GPU_DRIVEN,
+                    RENDERER_FLAG_LIGHTMAPPED,
                     &self.layers,
                     &self.shadow_modes,
                     &self.world_cx,
@@ -1069,6 +1078,7 @@ impl RendererTable {
             &self.flags,
             RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE,
             RENDERER_FLAG_FORCE_OFF | RENDERER_FLAG_GPU_DRIVEN,
+            RENDERER_FLAG_LIGHTMAPPED,
             &self.layers,
             &self.shadow_modes,
             &self.world_cx,

@@ -2464,3 +2464,185 @@ fn srp_culling_keeps_untrusted_bounds_renderers_in_both_linear_and_bvh_paths() {
         unsafe { hierarchy::destroy_header(h) };
     }
 }
+
+#[test]
+fn bvh_dynamic_shadow_mode_mask_prunes_lightmapped_subtrees_and_tracks_toggle() {
+    use crate::culling::{
+        NativePlane, ShadowCasterBoundsParams, ShadowSplitCullParams, compute_shadow_caster_bounds,
+        cull_shadow_split,
+    };
+    use crate::render_world::{
+        NativeLodParams, RENDERER_FLAG_ACTIVE, RENDERER_FLAG_LIGHTMAPPED,
+        RENDERER_FLAG_MESH_LIKE_SHADOW, RENDERER_FLAG_TRUSTS_BOUNDS,
+        RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS, RenderWorld, SHADOW_CASTING_ON,
+    };
+
+    let mut rw = RenderWorld::default();
+    let mut headers = Vec::new();
+    let mut lm_slots = Vec::new();
+    let base_flags = RENDERER_FLAG_ACTIVE
+        | RENDERER_FLAG_TRUSTS_BOUNDS
+        | RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
+        | RENDERER_FLAG_MESH_LIKE_SHADOW;
+    let id_q = [0.0, 0.0, 0.0, 1.0];
+
+    let mut add_box = |pos: [f32; 3], extra_flags: u32| -> u32 {
+        let h = hierarchy::create_root(false, (headers.len() + 1) as i32, 1);
+        headers.push(h);
+        unsafe {
+            *(*h).local_pos = pos;
+            *(*h).local_rot = id_q;
+            *(*h).local_scale = [1.0, 1.0, 1.0];
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+        }
+        rw.renderers.add(
+            base_flags | extra_flags,
+            0,
+            SHADOW_CASTING_ON,
+            1,
+            0,
+            -1,
+            0,
+            0,
+            h,
+            0,
+            [0.0, 0.0, 0.0],
+            [0.5, 0.5, 0.5],
+            [0.0; 3],
+            [0.0; 3],
+        )
+    };
+
+    // Cluster 600 lightmapped static renderers in x in [0, 60] and 16 dynamic renderers in x in [-30, -15].
+    for i in 0..600 {
+        lm_slots.push(add_box(
+            [(i % 60) as f32, 0.0, (i / 60) as f32 * 2.0],
+            RENDERER_FLAG_LIGHTMAPPED,
+        ));
+    }
+    for i in 0..16 {
+        add_box([-30.0 + i as f32, 0.0, 4.0], 0);
+    }
+
+    rw.renderers.sync_bounds_and_bvh(true, true);
+    assert!(rw.renderers.bvh.is_built(), "expected BVH to be built");
+
+    let pruned_nodes = rw
+        .renderers
+        .bvh
+        .nodes
+        .iter()
+        .filter(|n| n.shadow_mode_mask != 0 && n.dynamic_shadow_mode_mask == 0)
+        .count();
+    assert!(
+        pruned_nodes > 50,
+        "expected lightmapped-only BVH nodes with dynamic_shadow_mode_mask == 0, got {pruned_nodes}"
+    );
+
+    let make_split = |exclude_lightmapped: i32, force_brute: i32| ShadowSplitCullParams {
+        camera_culling_mask: u32::MAX,
+        filter_layer_mask: u32::MAX,
+        filter_rendering_layer_mask: u32::MAX,
+        sorting_layer_min: i16::MIN,
+        sorting_layer_max: i16::MAX,
+        all_sorting_layers: 1,
+        exclude_motion_object: 0,
+        lod: NativeLodParams::default(),
+        rendering_measured: 1,
+        split_excluded: 0,
+        plane_count: 0,
+        planes: [NativePlane::default(); 10],
+        check_cascade: 0,
+        cascade_split: 0,
+        cascade_exclusion_mask: 0,
+        cascade_right: [1.0, 0.0, 0.0],
+        cascade_up: [0.0, 1.0, 0.0],
+        cascade_along: [0.0, 0.0, 1.0],
+        shadow_frustum: [NativePlane::default(); 6],
+        cascade_spheres: [[0.0; 4]; 4],
+        cascade_projected: [[0.0; 3]; 4],
+        cascade_blend: [1.0; 4],
+        effective_layer_distances: [0.0; 32],
+        has_layer_distances: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        frame_count: 1,
+        mark_visible: 0,
+        transform_measured: 1,
+        bounds_measured: 1,
+        force_brute_force: force_brute,
+        hull_plane_count: 0,
+        hull_planes: [NativePlane::default(); 18],
+        is_point: 1,
+        is_spot: 0,
+        light_pos: [0.0, 0.0, 4.0],
+        range_sq: 200.0 * 200.0,
+        exclude_lightmapped,
+        scene_culling_mask: u64::MAX,
+    };
+
+    let n = rw.renderers.slot_count();
+    let mut vis_bvh = vec![0u32; n];
+    let mut vis_lin = vec![0u32; n];
+    let mut dummy = vec![0u32; n];
+
+    let c_bvh = cull_shadow_split(&mut rw, &make_split(1, 0), &mut vis_bvh, &mut dummy);
+    let c_lin = cull_shadow_split(&mut rw, &make_split(1, 1), &mut vis_lin, &mut dummy);
+    assert_eq!(c_bvh.visible_count, 16);
+    assert_eq!(c_bvh.visible_count, c_lin.visible_count);
+    assert_eq!(
+        &vis_bvh[..c_bvh.visible_count as usize],
+        &vis_lin[..c_lin.visible_count as usize]
+    );
+
+    let c_all_bvh = cull_shadow_split(&mut rw, &make_split(0, 0), &mut vis_bvh, &mut dummy);
+    let c_all_lin = cull_shadow_split(&mut rw, &make_split(0, 1), &mut vis_lin, &mut dummy);
+    assert_eq!(c_all_bvh.visible_count, 616);
+    assert_eq!(c_all_bvh.visible_count, c_all_lin.visible_count);
+
+    let bparams = ShadowCasterBoundsParams {
+        camera_culling_mask: u32::MAX,
+        light_culling_mask: u32::MAX,
+        lod: NativeLodParams::default(),
+        is_point: 1,
+        light_pos: [0.0, 0.0, 4.0],
+        range_sq: 200.0 * 200.0,
+        volume_plane_count: 0,
+        volume_planes: [NativePlane::default(); 5],
+        hull_plane_count: 0,
+        hull_planes: [NativePlane::default(); 18],
+        effective_layer_distances: [0.0; 32],
+        check_layer_distance: 0,
+        layer_cull_spherical: 0,
+        cam_pos: [0.0; 3],
+        cam_forward: [0.0, 0.0, 1.0],
+        transform_measured: 1,
+        bounds_measured: 1,
+        exclude_lightmapped: 1,
+        scene_culling_mask: u64::MAX,
+    };
+    let (bc, be) =
+        compute_shadow_caster_bounds(&mut rw, &bparams).expect("expected dynamic bounds");
+    assert!(
+        (bc[0] + be[0] - (-14.5)).abs() < 1e-3 && (bc[0] - be[0] - (-30.5)).abs() < 1e-3,
+        "expected dynamic x range [-30.5, -14.5], got [{}, {}]",
+        bc[0] - be[0],
+        bc[0] + be[0]
+    );
+
+    // Control: clearing RENDERER_FLAG_LIGHTMAPPED on a lightmapped slot makes it immediately
+    // visible under exclude_lightmapped = 1.
+    let toggled = lm_slots[300];
+    rw.renderers
+        .set_meta(toggled, base_flags, 0, SHADOW_CASTING_ON, 1, 0, -1, 0);
+    let c_after_bvh = cull_shadow_split(&mut rw, &make_split(1, 0), &mut vis_bvh, &mut dummy);
+    let c_after_lin = cull_shadow_split(&mut rw, &make_split(1, 1), &mut vis_lin, &mut dummy);
+    assert_eq!(c_after_bvh.visible_count, 17);
+    assert_eq!(c_after_bvh.visible_count, c_after_lin.visible_count);
+    assert!(vis_bvh[..c_after_bvh.visible_count as usize].contains(&toggled));
+
+    for h in headers {
+        unsafe { hierarchy::destroy_header(h) };
+    }
+}
