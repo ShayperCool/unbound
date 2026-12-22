@@ -431,5 +431,35 @@ namespace Unbound.Tests
                 Native.GpuShaderCapsOverride = prev;
             }
         }
+
+        [Fact]
+        public void LiveGpuShaderCapsPropagateIndirectExecutionToSystemInfoAndGpuDrivenMaterials()
+        {
+            var prev = Native.GpuShaderCapsOverride;
+            var mat = new Material();
+            try
+            {
+                // Unpopulated (no live renderer): preserves default true.
+                Native.GpuShaderCapsOverride = 0u;
+                Assert.True(SystemInfo.supportsIndirectArgumentsBuffer);
+                Assert.True(UnityEngine.Rendering.GPUDrivenProcessor.Packed(mat).isIndirectSupported);
+
+                // Ready bit set, bit 3 (INDIRECT_EXECUTION) clear (e.g., iOS Simulator Metal):
+                // SystemInfo and GPUDrivenProcessor must fall back to non-indirect direct draws.
+                Native.GpuShaderCapsOverride = 0x80000000u | (4u << 16);
+                Assert.False(SystemInfo.supportsIndirectArgumentsBuffer);
+                Assert.False(UnityEngine.Rendering.GPUDrivenProcessor.Packed(mat).isIndirectSupported);
+
+                // Ready bit set, bit 3 set (hardware supporting INDIRECT_EXECUTION):
+                Native.GpuShaderCapsOverride = 0x80000000u | (1u << 3) | (8u << 16);
+                Assert.True(SystemInfo.supportsIndirectArgumentsBuffer);
+                Assert.True(UnityEngine.Rendering.GPUDrivenProcessor.Packed(mat).isIndirectSupported);
+            }
+            finally
+            {
+                UnityEngine.Object.DestroyImmediate(mat);
+                Native.GpuShaderCapsOverride = prev;
+            }
+        }
     }
 }

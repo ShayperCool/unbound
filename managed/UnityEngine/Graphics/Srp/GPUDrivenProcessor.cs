@@ -379,7 +379,10 @@ namespace UnityEngine.Rendering
         const int LastOpaqueQueue = 2500;
 
         internal static GPUDrivenPackedMaterialData Packed(Material material) =>
-            new GPUDrivenPackedMaterialData(material.renderQueue > LastOpaqueQueue, material.GetShaderPassEnabled("MotionVectors"), true);
+            new GPUDrivenPackedMaterialData(
+                material.renderQueue > LastOpaqueQueue,
+                material.GetShaderPassEnabled("MotionVectors"),
+                SystemInfo.supportsIndirectArgumentsBuffer);
 
         public void DisableGPUDrivenRendering(ReadOnlySpan<int> renderersID)
         {

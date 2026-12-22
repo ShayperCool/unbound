@@ -8400,18 +8400,20 @@ pub fn gpu_bc7() -> bool {
 pub const GPU_CAP_GEOMETRY: u32 = 1 << 0;
 pub const GPU_CAP_TESSELLATION: u32 = 1 << 1;
 pub const GPU_CAP_CONSERVATIVE_RASTER: u32 = 1 << 2;
+pub const GPU_CAP_INDIRECT_EXECUTION: u32 = 1 << 3;
 /// Set once the renderer has published the live device's capabilities (unset in headless tests).
 pub const GPU_CAP_READY: u32 = 1 << 31;
 
 static GPU_SHADER_CAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// Publishes the live GPU's geometry shader, tessellation shader, conservative raster support,
-/// effective simultaneous color render target count (`1..=8`, packed in bits `16..=19`), and
-/// supported MSAA sample mask (`1 | 2 | 4 | 8`, packed in bits `20..=23`).
+/// Publishes the live GPU's geometry shader, tessellation shader, conservative raster, indirect
+/// execution support, effective simultaneous color render target count (`1..=8`, packed in bits
+/// `16..=19`), and supported MSAA sample mask (`1 | 2 | 4 | 8`, packed in bits `20..=23`).
 pub fn set_gpu_shader_caps(
     geometry: bool,
     tessellation: bool,
     conservative_raster: bool,
+    indirect_execution: bool,
     max_color_targets: u32,
     msaa_sample_mask: u8,
 ) {
@@ -8424,6 +8426,9 @@ pub fn set_gpu_shader_caps(
     }
     if conservative_raster {
         bits |= GPU_CAP_CONSERVATIVE_RASTER;
+    }
+    if indirect_execution {
+        bits |= GPU_CAP_INDIRECT_EXECUTION;
     }
     bits |= (max_color_targets.clamp(1, 8) & 0xF) << 16;
     bits |= u32::from(msaa_sample_mask & 0xF) << 20;

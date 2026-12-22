@@ -645,8 +645,8 @@ namespace UnityEngine
         public static bool supportsGpuRecorder { get { if (Device.EditorGpuRecorder) Unbound.Runtime.Stubs.Ignored("SystemInfo.supportsGpuRecorder", "answers false, what Unbound's renderer does (the Vulkan Editor answers true): games take their fallback path"); return false; } }
         [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe (the Editor's OpenGLCore device)")]
         public static bool supportsMultiview => false;
-        [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe; indirect draws run (Graphics.DrawMeshInstancedIndirect, DrawProceduralIndirect)")]
-        public static bool supportsIndirectArgumentsBuffer => true;
+        [Unbound.EditorFaithful("measured: tests/projects/urp CapsProbe; reflects live adapter INDIRECT_EXECUTION capability when a renderer is attached")]
+        public static bool supportsIndirectArgumentsBuffer => QueryGpuShaderCap(1u << 3, true);
         /// <summary>The Editor's answer on OpenGL Core, Vulkan and Metal (measured: cmdbuffers
         /// fence.supported, graphicsfences); async queue fences cannot be asked whether they
         /// passed while <see cref="supportsAsyncCompute"/> is false.</summary>

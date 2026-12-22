@@ -285,12 +285,13 @@ pub unsafe fn attach_metal_layer(
     );
     GPU_SHADER_CAPS.store(caps.encode_shader_caps(), Ordering::Relaxed);
     crate::ios_log_info(&format!(
-        "installed unified Metal renderer (max_color_targets={}, limits_bytes_per_sample={})",
+        "installed unified Metal renderer (max_color_targets={}, limits_bytes_per_sample={}, indirect_execution={})",
         caps.max_color_targets,
         resources
             .device
             .limits()
             .max_color_attachment_bytes_per_sample,
+        caps.indirect_execution,
     ));
 
     st.resources = Some(resources);
