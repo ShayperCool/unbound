@@ -373,16 +373,50 @@ namespace UnityEngine.UIElements
     internal readonly partial struct TypeConverterRegistry : IEqualityComparer<TypeConverterRegistry>
     {
         readonly Dictionary<(Type, Type), Delegate> m_Converters;
+        readonly Dictionary<(Type, Type), Delegate> m_BoxedConverters;
 
-        TypeConverterRegistry(Dictionary<(Type, Type), Delegate> converters) => m_Converters = converters;
+        TypeConverterRegistry(Dictionary<(Type, Type), Delegate> converters, Dictionary<(Type, Type), Delegate> boxedConverters)
+        {
+            m_Converters = converters;
+            m_BoxedConverters = boxedConverters;
+        }
 
-        public static TypeConverterRegistry Create() => new TypeConverterRegistry(new Dictionary<(Type, Type), Delegate>());
+        public static TypeConverterRegistry Create() => new TypeConverterRegistry(
+            new Dictionary<(Type, Type), Delegate>(),
+            new Dictionary<(Type, Type), Delegate>());
 
         public int ConverterCount => m_Converters?.Count ?? 0;
 
-        public void Register(Type source, Type destination, Delegate converter) => m_Converters[(source, destination)] = converter;
+        public void Register(Type source, Type destination, Delegate converter)
+        {
+            m_Converters[(source, destination)] = converter;
+            m_BoxedConverters?.Remove((source, destination));
+        }
 
-        public void Unregister(Type source, Type destination) => m_Converters.Remove((source, destination));
+        internal void RegisterTyped<TSource, TDestination>(TypeConverter<TSource, TDestination> converter)
+        {
+            var key = (typeof(TSource), typeof(TDestination));
+            m_Converters[key] = converter;
+            if (m_BoxedConverters == null) return;
+            if (converter != null && typeof(TSource) != typeof(object))
+            {
+                m_BoxedConverters[key] = (Func<object, TDestination>)(obj =>
+                {
+                    var typed = (TSource)obj;
+                    return converter(ref typed);
+                });
+            }
+            else
+            {
+                m_BoxedConverters.Remove(key);
+            }
+        }
+
+        public void Unregister(Type source, Type destination)
+        {
+            m_Converters.Remove((source, destination));
+            m_BoxedConverters?.Remove((source, destination));
+        }
 
         internal void RemoveDomainConverters(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
@@ -396,19 +430,41 @@ namespace UnityEngine.UIElements
                     (stale ??= new List<(Type, Type)>()).Add(pair.Key);
             }
             if (stale != null)
-                foreach (var key in stale) m_Converters.Remove(key);
+                foreach (var key in stale)
+                {
+                    m_Converters.Remove(key);
+                    m_BoxedConverters?.Remove(key);
+                }
         }
 
         internal bool IsEmpty => m_Converters == null || m_Converters.Count == 0;
 
         internal void Apply(TypeConverterRegistry registry)
         {
-            foreach (var entry in registry.m_Converters) m_Converters[entry.Key] = entry.Value;
+            foreach (var entry in registry.m_Converters)
+            {
+                m_Converters[entry.Key] = entry.Value;
+                if (m_BoxedConverters != null)
+                {
+                    if (registry.m_BoxedConverters != null && registry.m_BoxedConverters.TryGetValue(entry.Key, out var boxed))
+                        m_BoxedConverters[entry.Key] = boxed;
+                    else
+                        m_BoxedConverters.Remove(entry.Key);
+                }
+            }
         }
 
         public Delegate GetConverter(Type source, Type destination) => m_Converters.TryGetValue((source, destination), out var converter) ? converter : null;
 
         public bool TryGetConverter(Type source, Type destination, out Delegate converter) => m_Converters.TryGetValue((source, destination), out converter);
+
+        internal bool TryGetBoxedConverter(Type source, Type destination, out Delegate converter)
+        {
+            if (m_BoxedConverters != null)
+                return m_BoxedConverters.TryGetValue((source, destination), out converter);
+            converter = null;
+            return false;
+        }
 
         public void GetAllTypesConvertingToType(Type type, List<Type> result)
         {
@@ -449,7 +505,7 @@ namespace UnityEngine.UIElements
         }
 
         public void AddConverter<TSource, TDestination>(TypeConverter<TSource, TDestination> converter) =>
-            registry.Register(typeof(TSource), typeof(TDestination), converter);
+            registry.RegisterTyped(converter);
 
         /// <summary>Converts with this group's converter for the types, else the global
         /// conversion.</summary>
@@ -461,9 +517,9 @@ namespace UnityEngine.UIElements
                 return true;
             }
             if (typeof(TSource) == typeof(object) && source != null
-                && registry.TryGetConverter(source.GetType(), typeof(TDestination), out var boxedConverter))
+                && registry.TryGetBoxedConverter(source.GetType(), typeof(TDestination), out var boxedConverter))
             {
-                destination = (TDestination)boxedConverter.DynamicInvoke(new object[] { source });
+                destination = ((Func<object, TDestination>)boxedConverter)(source);
                 return true;
             }
             return ConverterGroups.TryConvert(ref source, out destination);
@@ -566,9 +622,9 @@ namespace UnityEngine.UIElements
                 return true;
             }
             if (typeof(TSource) == typeof(object) && source != null
-                && s_GlobalConverters.registry.TryGetConverter(source.GetType(), typeof(TDestination), out var boxedConverter))
+                && s_GlobalConverters.registry.TryGetBoxedConverter(source.GetType(), typeof(TDestination), out var boxedConverter))
             {
-                destination = (TDestination)boxedConverter.DynamicInvoke(new object[] { source });
+                destination = ((Func<object, TDestination>)boxedConverter)(source);
                 return true;
             }
             return TypeConversion.TryConvert(ref source, out destination);

@@ -216,5 +216,37 @@ namespace UnityEngine.Tests
                 PropertiesAot.ForceNoDynamicCodeForTests = prev;
             }
         }
+
+        readonly struct BoxedConverterProbe
+        {
+            public readonly int Code;
+            public BoxedConverterProbe(int code) => Code = code;
+        }
+
+        [Fact]
+        public void BoxedConverterDispatchUsesTypedAdapterWithoutDynamicInvokeWrapping()
+        {
+            var group = new ConverterGroup("boxed-adapter-test");
+            group.AddConverter((ref BoxedConverterProbe p) =>
+            {
+                if (p.Code < 0) throw new InvalidOperationException("negative-code");
+                return $"code:{p.Code}";
+            });
+
+            object ok = new BoxedConverterProbe(42);
+            Assert.True(group.TryConvert(ref ok, out string converted));
+            Assert.Equal("code:42", converted);
+
+            // Direct typed adapter throws InvalidOperationException directly instead of
+            // wrapping it in TargetInvocationException (as Delegate.DynamicInvoke would).
+            object bad = new BoxedConverterProbe(-1);
+            Assert.Throws<InvalidOperationException>(() => group.TryConvert(ref bad, out string _));
+
+            // TypeConversion.Register<TSource, TDestination> also supports boxed source lookup.
+            TypeConversion.Register((ref BoxedConverterProbe p) => p.Code * 10);
+            object boxedNum = new BoxedConverterProbe(7);
+            Assert.True(TypeConversion.TryConvert(ref boxedNum, out int scaled));
+            Assert.Equal(70, scaled);
+        }
     }
 }
