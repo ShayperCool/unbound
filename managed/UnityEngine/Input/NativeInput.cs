@@ -21,11 +21,15 @@ namespace Unbound.Runtime
         internal const int MouseId = 1;
         internal const int KeyboardId = 2;
         internal const int PenId = 3;
+        internal const int TouchscreenId = 4;
         // The descriptions it reports (the "Gtk" interface for Mouse/Keyboard as measured on Linux;
-        // the "OSX" interface for Pen as measured on macOS 6000.0.71f1).
+        // the "OSX" interface for Pen as measured on macOS 6000.0.71f1; iOS/Android Touchscreen on
+        // mobile platforms so `Touchscreen.current` is populated in com.unity.inputsystem).
         const string MouseDescription = "{\"interface\":\"Gtk\",\"type\":\"Mouse\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\",\"capabilities\":\"\"}";
         const string KeyboardDescription = "{\"interface\":\"Gtk\",\"type\":\"Keyboard\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\",\"capabilities\":\"\"}";
         const string PenDescription = "{\"interface\":\"OSX\",\"type\":\"Pen\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\"}";
+        const string IosTouchscreenDescription = "{\"interface\":\"iOS\",\"type\":\"Touchscreen\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\",\"capabilities\":\"\"}";
+        const string AndroidTouchscreenDescription = "{\"interface\":\"Android\",\"type\":\"Touchscreen\",\"product\":\"\",\"manufacturer\":\"\",\"serial\":\"\",\"version\":\"\",\"capabilities\":\"\"}";
         const string KeyboardLayout = "English (US)";
 
         // Event types and state formats (FourCCs, as the package reads them).
@@ -70,7 +74,13 @@ namespace Unbound.Runtime
         /// (Player Settings' active input handling is the Input System package or both).</summary>
         internal static bool Enabled = false;
 
-        static int FirstDynamicDeviceId => Compat.MacPenMeasured ? PenId + 1 : KeyboardId + 1;
+        static bool HasTouchscreen => Application.isMobilePlatform;
+        static string TouchscreenDescription => ProjectInfo.IsAndroidPlayer ? AndroidTouchscreenDescription : IosTouchscreenDescription;
+
+        static int FirstDynamicDeviceId =>
+            HasTouchscreen ? TouchscreenId + 1
+            : Compat.MacPenMeasured ? PenId + 1
+            : KeyboardId + 1;
         static int s_NextDeviceId;
         static bool s_DevicesReported;
         static bool s_KeyboardConfigurationRead;
@@ -257,6 +267,8 @@ namespace Unbound.Runtime
             NativeInputSystem.NotifyDeviceDiscovered(KeyboardId, KeyboardDescription);
             if (Compat.MacPenMeasured)
                 NativeInputSystem.NotifyDeviceDiscovered(PenId, PenDescription);
+            if (HasTouchscreen)
+                NativeInputSystem.NotifyDeviceDiscovered(TouchscreenId, TouchscreenDescription);
         }
 
         // ------------------------------------------------------------------ device commands
@@ -265,6 +277,7 @@ namespace Unbound.Runtime
         {
             if (!Enabled) return GenericFailure;
             if (deviceId == PenId && Compat.MacPenMeasured) return PenCommand(code);
+            if (deviceId == TouchscreenId && HasTouchscreen) return GenericFailure;
             if (data == IntPtr.Zero) return GenericFailure;
             if (deviceId == MouseId) return MouseCommand(code, (byte*)data, sizeInBytes);
             if (deviceId != KeyboardId) return GamepadCommand(deviceId, code, (byte*)data, sizeInBytes);
