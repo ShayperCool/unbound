@@ -155,6 +155,10 @@ pub struct Project {
     /// Informational `com.unity.*` manifest entries that resolved to strictly newer compatible
     /// `com.unbound.*` versions without modifying `Packages/manifest.json`.
     pub package_version_upgrades: Vec<packages::PackageVersionUpgrade>,
+    /// Aliased `com.unity.*` packages folded into another replaced package (e.g. Unity 6
+    /// `com.unity.textmeshpro` folded into `com.unity.ugui`), mapped to their effective version
+    /// for `.asmdef` `versionDefines`.
+    pub replaced_package_aliases: BTreeMap<String, String>,
     pub package_feature_lock: packages::FeatureLock,
 }
 
@@ -830,6 +834,7 @@ impl Project {
             package_policy,
             unreplaced_unity_packages: resolution.unreplaced_unity,
             package_version_upgrades: resolution.package_version_upgrades,
+            replaced_package_aliases: resolution.replaced_package_aliases,
             package_feature_lock: resolution.feature_lock,
         })
     }
@@ -1480,6 +1485,11 @@ impl Project {
                 }
             }
         }
+        for (alias_name, alias_version) in &self.replaced_package_aliases {
+            package_versions
+                .entry(alias_name.clone())
+                .or_insert_with(|| alias_version.clone());
+        }
         let guid_of = |file: &Path| {
             if let Some(db) = db
                 && let Some(virtual_path) = roots.iter().find_map(|root| {
@@ -2120,6 +2130,7 @@ mod tests {
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let file = root.join("ProjectSettings/ProjectVersion.txt");
@@ -2174,6 +2185,7 @@ mod tests {
                 package_policy: packages::PackagePolicy::default(),
                 unreplaced_unity_packages: Vec::new(),
                 package_version_upgrades: Vec::new(),
+                replaced_package_aliases: BTreeMap::new(),
                 package_feature_lock: packages::FeatureLock::default(),
             };
             let graph = project
@@ -2258,6 +2270,7 @@ mod tests {
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let paths: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
@@ -2319,6 +2332,7 @@ mod tests {
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let managed: Vec<String> = project.plugins().into_iter().map(|p| p.path).collect();
@@ -2379,6 +2393,7 @@ mod tests {
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
@@ -2460,6 +2475,7 @@ mod tests {
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let editor = project
@@ -2552,6 +2568,7 @@ mod tests {
             package_policy: packages::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
         let graph = project
@@ -2835,6 +2852,7 @@ mod tests {
             package_policy: Default::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: Default::default(),
         };
 
@@ -3073,6 +3091,7 @@ mod tests {
             },
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
             package_feature_lock: packages::FeatureLock::default(),
         };
 
@@ -3424,6 +3443,162 @@ mod tests {
         assert!(
             !runtime_err.contains("com.unity.ide.visualstudio"),
             "non-player package should not be reported as blocking: {runtime_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unity6_textmeshpro_alias_preserves_version_defines_without_duplicating_ugui_assemblies() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-tmp-version-defines-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project_root = root.join("proj");
+        let unbound_store = root.join("unbound-store");
+        let ugui_root = unbound_store.join("com.unbound.ugui@2.0");
+        let install_data = root.join("Unity6/Data");
+
+        std::fs::create_dir_all(project_root.join("Assets/Game")).unwrap();
+        std::fs::create_dir_all(project_root.join("Packages")).unwrap();
+        std::fs::create_dir_all(project_root.join("ProjectSettings")).unwrap();
+        std::fs::create_dir_all(ugui_root.join("Runtime/UI")).unwrap();
+        std::fs::create_dir_all(
+            install_data.join("Resources/PackageManager/BuiltInPackages/com.unity.textmeshpro"),
+        )
+        .unwrap();
+        std::fs::create_dir_all(
+            install_data.join("Resources/PackageManager/BuiltInPackages/com.unity.modules.ui"),
+        )
+        .unwrap();
+
+        std::fs::write(
+            project_root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.textmeshpro":"5.0.0","com.unity.ugui":"2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            install_data.join("Resources/PackageManager/BuiltInPackages/com.unity.textmeshpro/package.json"),
+            r#"{"name":"com.unity.textmeshpro","version":"5.0.0","type":"shim","dependencies":{"com.unity.ugui":"2.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            install_data
+                .join("Resources/PackageManager/BuiltInPackages/com.unity.modules.ui/package.json"),
+            r#"{"name":"com.unity.modules.ui","version":"1.0.0","dependencies":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ugui_root.join("package.json"),
+            r#"{"name":"com.unbound.ugui","version":"2.0.0","dependencies":{"com.unity.modules.ui":"1.0.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ugui_root.join("unbound-compat.json"),
+            r#"{"schemaVersion":1,"replaces":"com.unity.ugui","compatVersion":"2.0.0","supportedVersions":">=2.0.0 <3.0.0","virtualPathAlias":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ugui_root.join("Runtime/UI/UnityEngine.UI.asmdef"),
+            r#"{"name":"UnityEngine.UI"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ugui_root.join("Runtime/UI/Marker.cs"),
+            "namespace UnityEngine.UI { public class Marker {} }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join("Assets/Game/Game.asmdef"),
+            r#"{
+                "name": "Game",
+                "versionDefines": [
+                    {"name": "com.unity.textmeshpro", "expression": "1.0.0", "define": "HAS_TMP_SHIM"},
+                    {"name": "com.unity.textmeshpro", "expression": "[3.0.0,4.0.0)", "define": "IS_TMP_3"},
+                    {"name": "com.unity.ugui", "expression": "2.0.0", "define": "HAS_UGUI_2"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(project_root.join("Assets/Game/Game.cs"), "class Game {}\n").unwrap();
+
+        let version = UnityVersion::new(6000, 0, 71);
+        let install = UnityInstall {
+            data: install_data,
+            version,
+        };
+        let policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store],
+        };
+        let resolution = packages::resolve_with_policy(
+            &project_root,
+            &install,
+            unbound_compat::PackageResolutionRules::default(),
+            &policy,
+        )
+        .unwrap();
+        assert!(resolution.unreplaced_unity.is_empty());
+
+        let project = Project {
+            root: project_root.clone(),
+            assets: project_root.join("Assets"),
+            packages_root: project_root.clone(),
+            library_redirect: None,
+            open_options: OpenOptions::default(),
+            version,
+            profile: Profile::for_version(version).unwrap(),
+            install,
+            settings: Settings::default(),
+            packages: resolution.packages,
+            missing_packages: resolution.missing,
+            inexact_packages: resolution.inexact,
+            package_policy: policy,
+            unreplaced_unity_packages: resolution.unreplaced_unity,
+            package_version_upgrades: resolution.package_version_upgrades,
+            replaced_package_aliases: resolution.replaced_package_aliases,
+            package_feature_lock: resolution.feature_lock,
+        };
+
+        let graph = project
+            .script_graph(unbound_compat::CompileMode::Player, "Standalone")
+            .unwrap();
+        let ui_count = graph
+            .assemblies
+            .iter()
+            .filter(|a| a.name == "UnityEngine.UI")
+            .count();
+        assert_eq!(ui_count, 1, "UnityEngine.UI must not be duplicated");
+        let game = graph
+            .assemblies
+            .iter()
+            .find(|a| a.name == "Game")
+            .expect("Game assembly");
+        assert!(
+            game.defines.iter().any(|d| d == "HAS_TMP_SHIM"),
+            "com.unity.textmeshpro versionDefine must fire via replaced_package_aliases"
+        );
+        assert!(
+            !game.defines.iter().any(|d| d == "IS_TMP_3"),
+            "Unity 6 shim version 5.0.0 must not match [3.0.0,4.0.0)"
+        );
+        assert!(
+            game.defines.iter().any(|d| d == "HAS_UGUI_2"),
+            "com.unity.ugui versionDefine must fire"
+        );
+        assert!(
+            game.defines
+                .iter()
+                .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS"),
+            "Player compile mode must include ENABLE_UNITY_COLLECTIONS_CHECKS"
         );
 
         let _ = std::fs::remove_dir_all(&root);

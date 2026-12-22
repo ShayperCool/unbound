@@ -1382,6 +1382,7 @@ mod tests {
             package_policy: unbound_project::PackagePolicy::default(),
             unreplaced_unity_packages: Vec::new(),
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: Default::default(),
             package_feature_lock: Default::default(),
         };
 

@@ -74,6 +74,75 @@ fn is_commit(revision: &str) -> bool {
     revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Extracts a semver string from a git `#revision` tag (e.g. `#v1.5.2` -> `"1.5.2"`,
+/// `#1.5.2-pre.1` -> `"1.5.2-pre.1"`). Rejects commit hashes and non-semver refs.
+pub(crate) fn semver_tag(spec: &GitSpec) -> Option<String> {
+    let rev = spec.revision.as_deref()?.trim();
+    if rev.is_empty() || is_commit(rev) {
+        return None;
+    }
+    let candidate = rev
+        .strip_prefix('v')
+        .or_else(|| rev.strip_prefix('V'))
+        .unwrap_or(rev);
+    let base = candidate
+        .split_once('+')
+        .map_or(candidate, |(left, _)| left);
+    let core = base.split_once('-').map_or(base, |(left, _)| left);
+    let mut parts = core.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Some(patch) = parts.next() {
+        if patch.is_empty() || !patch.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        if parts.next().is_some() {
+            return None;
+        }
+    }
+    crate::semver::Version::parse(candidate)?;
+    Some(candidate.to_owned())
+}
+
+fn checkout_key(spec: &GitSpec, hash_lower: &str) -> String {
+    let hex = blake3::hash(
+        format!(
+            "{}\0{}\0{hash_lower}\0{}",
+            crate::packages::STORE_FORMAT,
+            spec.url,
+            spec.path
+        )
+        .as_bytes(),
+    )
+    .to_hex();
+    hex[..16].to_owned()
+}
+
+/// Returns the already-unpacked store checkout directory for `name` at locked commit `hash`,
+/// without touching the network.
+pub(crate) fn cached_checkout(
+    store: &Path,
+    name: &str,
+    spec: &GitSpec,
+    hash: &str,
+) -> Option<PathBuf> {
+    let hash_lower = hash.to_ascii_lowercase();
+    if !is_commit(&hash_lower) {
+        return None;
+    }
+    let root = store
+        .join("git")
+        .join(format!("{name}@{}", checkout_key(spec, &hash_lower)));
+    (crate::packages::package_name(&root).as_deref() == Some(name)).then_some(root)
+}
+
 fn git(dir: Option<&Path>, args: &[&str]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     if let Some(dir) = dir {
@@ -164,18 +233,9 @@ pub fn fetch(
         is_commit(&hash),
         "the lock file's hash `{hash}` is not a full commit hash"
     );
-    let key = blake3::hash(
-        format!(
-            "{}\0{}\0{hash}\0{}",
-            crate::packages::STORE_FORMAT,
-            spec.url,
-            spec.path
-        )
-        .as_bytes(),
-    )
-    .to_hex();
+    let key = checkout_key(spec, &hash);
     let folder = store.join("git");
-    let root = folder.join(format!("{name}@{}", &key[..16]));
+    let root = folder.join(format!("{name}@{key}"));
     if crate::packages::package_name(&root).as_deref() == Some(name) {
         return Ok(root);
     }
@@ -187,7 +247,7 @@ pub fn fetch(
     }
     tracing::info!("package {name}: fetching {} at {hash}", redacted(&spec.url));
     std::fs::create_dir_all(&folder)?;
-    let scratch = folder.join(format!(".{name}@{}.{}", &key[..16], std::process::id()));
+    let scratch = folder.join(format!(".{name}@{key}.{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     let repository = scratch.join("repository");
     let tree = scratch.join("tree");

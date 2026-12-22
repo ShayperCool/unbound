@@ -297,6 +297,13 @@ impl Project {
             feed(&mut hasher, replaces);
             feed(&mut hasher, root);
         }
+        if !self.replaced_package_aliases.is_empty() {
+            hasher.update(&(self.replaced_package_aliases.len() as u64).to_le_bytes());
+            for (alias_name, alias_ver) in &self.replaced_package_aliases {
+                feed(&mut hasher, alias_name);
+                feed(&mut hasher, alias_ver);
+            }
+        }
         hasher.finalize().to_hex().to_string()
     }
 

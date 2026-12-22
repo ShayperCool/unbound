@@ -96,7 +96,9 @@ pub fn audit_unbound_readiness(project: &Project) -> UnboundReadinessReport {
                 PackageBuildRole::Runtime => missing_runtime.push(entry),
                 PackageBuildRole::EditorOnly => missing_editor_only.push(entry),
             }
-        } else if let Err(reason) = unbound_index.find_replacement(&pkg.name, &pkg.version) {
+        } else if let Err(reason) =
+            unbound_index.find_replacement_for_release(&pkg.name, &pkg.version, project.version)
+        {
             let role = if is_well_known_non_player_unity_package(&pkg.name) {
                 PackageBuildRole::EditorOnly
             } else {
@@ -482,6 +484,7 @@ mod tests {
             package_policy: policy,
             unreplaced_unity_packages: unreplaced,
             package_version_upgrades: Vec::new(),
+            replaced_package_aliases: std::collections::BTreeMap::new(),
             package_feature_lock: FeatureLock::default(),
         }
     }

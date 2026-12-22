@@ -507,6 +507,11 @@ pub struct Resolution {
     /// Informational list of `Packages/manifest.json` `com.unity.*` entries that resolved to a
     /// strictly newer compatible `com.unbound.*` version without modifying `manifest.json`.
     pub package_version_upgrades: Vec<PackageVersionUpgrade>,
+    /// Aliased `com.unity.*` packages folded into another replaced package (for example Unity 6
+    /// `com.unity.textmeshpro` folded into `com.unity.ugui` -> `com.unbound.ugui@2.0`), mapped
+    /// to their effective Unity package version so `.asmdef` `versionDefines` keep working without
+    /// duplicating assemblies.
+    pub replaced_package_aliases: BTreeMap<String, String>,
     pub feature_lock: FeatureLock,
 }
 
@@ -944,9 +949,12 @@ impl UnboundPackageIndex {
     }
 
     /// Selects the best `com.unbound.*` replacement for `unity_name` at `requested_version`:
-    /// - Must match `replaces == unity_name`, `supportedVersions`, and the same `major` version.
-    /// - Prefers exact `major.minor` match, then highest matching `compatVersion` within the same
-    ///   `major`, then highest `package.json` version, then earlier directory priority.
+    /// - Must match `replaces == unity_name` and `compat.supported_versions` (which is
+    ///   authoritative, allowing ranges that explicitly span major versions such as
+    ///   `>=1.20.0 <3.0.0`, while rejecting out-of-range majors such as `>=2.0.0 <3.0.0`).
+    /// - Prefers pinned entries, then same `major`, then exact `major.minor` match, then highest
+    ///   matching `compatVersion`, then highest `package.json` version, then earlier directory
+    ///   priority.
     pub(crate) fn select_replacement(
         &self,
         unity_name: &str,
@@ -970,10 +978,6 @@ impl UnboundPackageIndex {
             let Some(cand_compat_ver) = &cand.compat_ver else {
                 continue;
             };
-            // Never match across different major versions.
-            if cand_compat_ver.major() != req_ver.major() {
-                continue;
-            }
             if !semver::matches_range(&compat.supported_versions, requested_version) {
                 continue;
             }
@@ -981,18 +985,22 @@ impl UnboundPackageIndex {
                 None => true,
                 Some(prev) => {
                     let prev_compat_ver = prev.compat_ver.as_ref().expect("checked");
-                    let cand_exact_mm = cand_compat_ver.major() == req_ver.major()
-                        && cand_compat_ver.minor() == req_ver.minor();
-                    let prev_exact_mm = prev_compat_ver.major() == req_ver.major()
-                        && prev_compat_ver.minor() == req_ver.minor();
+                    let cand_same_major = cand_compat_ver.major() == req_ver.major();
+                    let prev_same_major = prev_compat_ver.major() == req_ver.major();
+                    let cand_exact_mm =
+                        cand_same_major && cand_compat_ver.minor() == req_ver.minor();
+                    let prev_exact_mm =
+                        prev_same_major && prev_compat_ver.minor() == req_ver.minor();
                     (
                         cand.pinned,
+                        cand_same_major,
                         cand_exact_mm,
                         cand_compat_ver,
                         cand.pkg_ver.as_ref(),
                         Reverse(cand.dir_idx),
                     ) > (
                         prev.pinned,
+                        prev_same_major,
                         prev_exact_mm,
                         prev_compat_ver,
                         prev.pkg_ver.as_ref(),
@@ -1037,6 +1045,33 @@ impl UnboundPackageIndex {
                 compat_version: cand.compat_version.clone(),
                 root: cand.root.clone(),
             })
+    }
+
+    /// Like [`Self::find_replacement`], but also applies Unity release-specific merged package
+    /// aliases (such as Unity 6 folding `com.unity.textmeshpro` into `com.unity.ugui@2.0.0`).
+    pub fn find_replacement_for_release(
+        &self,
+        unity_name: &str,
+        requested_version: &str,
+        unity_version: UnityVersion,
+    ) -> std::result::Result<UnboundReplacementPreview, String> {
+        match self.find_replacement(unity_name, requested_version) {
+            Ok(found) => Ok(found),
+            Err(primary_err) => {
+                if let Some((alias_target, alias_version)) =
+                    merged_unity_package_alias(unity_name, unity_version)
+                {
+                    self.find_replacement(alias_target, alias_version)
+                        .map_err(|alias_err| {
+                            format!(
+                                "{primary_err}; merged alias {alias_target}@{alias_version}: {alias_err}"
+                            )
+                        })
+                } else {
+                    Err(primary_err)
+                }
+            }
+        }
     }
 
     /// Returns the `com.unity.*` package name replaced by `unbound_name`, if declared in its
@@ -1220,7 +1255,12 @@ fn resolve_inner(
                     "local-tarball"
                 } else if version.starts_with("file:") {
                     "local"
-                } else if version.contains(".git") || version.starts_with("git") {
+                } else if version.contains(".git")
+                    || version.starts_with("git")
+                    || version.starts_with("https://")
+                    || version.starts_with("http://")
+                    || version.starts_with("ssh://")
+                {
                     "git"
                 } else if name.starts_with("com.unity.modules.")
                     || install
@@ -1321,24 +1361,78 @@ fn resolve_inner(
      -> Result<Resolution> {
         let mut resolution = Resolution::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
-        let match_version_of = |source: &str, version: &str| -> String {
-            // For `local` dependencies (`file:../...`), read the package's `package.json`
-            // version so semver matching sees the actual version instead of the `file:` URL.
-            if source == "local" {
-                let root = local_path(&packages_dir, version);
-                read_package_json(&root)
-                    .map(|json| json.version)
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| version.to_owned())
-            } else if source == "git" && (planning.is_some() || grants.is_some()) {
-                crate::git_packages::redacted(version)
-            } else {
-                version.to_owned()
+        let mut tarball_versions: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut match_version_of = |name: &str,
+                                    source: &str,
+                                    version: &str,
+                                    hash: Option<&str>,
+                                    cache_index: &mut CacheDirIndex|
+         -> String {
+            match source {
+                // For `local` (`file:../dir`) dependencies, read `package.json` version so semver
+                // matching sees the actual package version instead of the `file:` URL.
+                "local" => {
+                    let root = local_path(&packages_dir, version);
+                    read_package_json(&root)
+                        .map(|json| json.version)
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| version.to_owned())
+                }
+                // For `local-tarball` (`file:../foo.tgz`), read `package/package.json` directly
+                // from the archive (read-only, memoized per pass).
+                "local-tarball" => {
+                    let tarball = local_path(&packages_dir, version);
+                    tarball_versions
+                        .entry(tarball.clone())
+                        .or_insert_with(|| {
+                            read_tarball_package_json(&tarball)
+                                .map(|json| json.version)
+                                .filter(|v| !v.is_empty())
+                        })
+                        .clone()
+                        .unwrap_or_else(|| version.to_owned())
+                }
+                // For `git` URLs, prefer the resolved package.json version from an existing local
+                // cache/store checkout, else a strict semver `#tag` (e.g. `#v1.5.2`), else the
+                // redacted URL so diagnostics never leak credentials or panic.
+                "git" => {
+                    let (locked, other) =
+                        cache_index.find_git(project_caches_len, user_dirs, name, hash);
+                    if let Some((_, pkg_ver)) = locked.filter(|(_, v)| !v.is_empty()) {
+                        return pkg_ver;
+                    }
+                    let spec = crate::git_packages::parse_spec(version);
+                    if let Some(h) = hash
+                        && let Some(root) =
+                            crate::git_packages::cached_checkout(&store, name, &spec, h)
+                        && let Some(pkg_ver) = read_package_json(&root)
+                            .map(|json| json.version)
+                            .filter(|v| !v.is_empty())
+                    {
+                        return pkg_ver;
+                    }
+                    if let Some(tag_ver) = crate::git_packages::semver_tag(&spec) {
+                        return tag_ver;
+                    }
+                    if grants.is_none()
+                        && let Some((_, pkg_ver)) = other.filter(|(_, v)| !v.is_empty())
+                    {
+                        return pkg_ver;
+                    }
+                    crate::git_packages::redacted(version)
+                }
+                _ => version.to_owned(),
             }
         };
         let root_names: BTreeSet<String> = queue
             .iter()
             .map(|(req_name, _, _)| req_name.clone())
+            .collect();
+        let root_versions: BTreeMap<String, String> = queue
+            .iter()
+            .filter_map(|(req_name, (req_version, _, _), req_indirect)| {
+                (!*req_indirect).then(|| (req_name.clone(), req_version.clone()))
+            })
             .collect();
         let configured_roots: BTreeSet<String> = queue
             .iter()
@@ -1366,7 +1460,7 @@ fn resolve_inner(
         // mismatch with any available `com.unbound.*` replacement). Precomputing them keeps
         // deduplication independent of `queue.pop()` order.
         let mut hybrid_unity_fallback_roots: BTreeSet<String> = BTreeSet::new();
-        for (req_name, (req_version, req_source, _), req_indirect) in &queue {
+        for (req_name, (req_version, req_source, req_hash), req_indirect) in &queue {
             if !*req_indirect
                 && is_replaceable_unity_package(req_name)
                 && !direct_unbound_replaces.contains(req_name)
@@ -1387,10 +1481,28 @@ fn resolve_inner(
                 {
                     effective_ver.clone_from(floor);
                 }
-                let match_ver = match_version_of(req_source, &effective_ver);
-                let has_replacement = unbound_index
-                    .as_ref()
-                    .is_some_and(|idx| idx.select_replacement(req_name, &match_ver).is_ok());
+                let match_ver = match_version_of(
+                    req_name,
+                    req_source,
+                    &effective_ver,
+                    req_hash.as_deref(),
+                    &mut cache_index,
+                );
+                let has_replacement = unbound_index.as_ref().is_some_and(|idx| {
+                    idx.select_replacement(req_name, &match_ver).is_ok()
+                        || merged_unity_package_alias(req_name, install.version).is_some_and(
+                            |(alias_target, alias_ver)| {
+                                let target_ver = root_versions
+                                    .get(alias_target)
+                                    .map(String::as_str)
+                                    .unwrap_or(alias_ver);
+                                direct_unbound_replaces.contains(alias_target)
+                                    || (policy.effective_provider(alias_target)
+                                        != PackageProvider::Unity
+                                        && idx.select_replacement(alias_target, target_ver).is_ok())
+                            },
+                        )
+                });
                 if !has_replacement {
                     hybrid_unity_fallback_roots.insert(req_name.clone());
                 }
@@ -1534,12 +1646,18 @@ fn resolve_inner(
                     effective,
                     PackageProvider::Hybrid | PackageProvider::Unbound
                 ) {
-                    let match_version = match_version_of(&source, &version);
-                    let replacement = match unbound_index.as_ref() {
+                    let match_version = match_version_of(
+                        &name,
+                        &source,
+                        &version,
+                        hash.as_deref(),
+                        &mut cache_index,
+                    );
+                    let direct_replacement = match unbound_index.as_ref() {
                         Some(index) => index.select_replacement(&name, &match_version),
                         None => Err(format!("no com.unbound.* replacement found for {name}")),
                     };
-                    match replacement {
+                    match direct_replacement {
                         Ok(chosen) => {
                             let resolved_name = chosen.name.clone();
                             let resolved_root = chosen.root.clone();
@@ -1565,47 +1683,166 @@ fn resolve_inner(
                             });
                             continue;
                         }
-                        Err(reason) if effective == PackageProvider::Unbound => {
-                            // Never silently fall back to Unity in strict mode or explicit
-                            // `=unbound` override; optionally locate any local Unity folder only
-                            // for read-only diagnostics (e.g. editor-only classification).
-                            let inspected_unity_root = match source.as_str() {
-                                "embedded" => embedded_roots.get(&name).cloned(),
-                                "local" => {
-                                    let root = local_path(&packages_dir, &version);
-                                    root.is_dir().then_some(root)
-                                }
-                                "builtin" => cache_index
-                                    .find_exact(project_caches_len, &name, &version)
-                                    .map(|(root, _)| root)
-                                    .or_else(|| {
-                                        let root = builtin.join(&name);
-                                        read_package_json(&root).map(|_| root)
-                                    }),
-                                _ => cache_index
-                                    .find_in_caches(&name, Some(&version))
-                                    .map(|(root, _)| root),
-                            };
-                            // Without a lock, a built-in feature bundle (`"type": "feature"`) only
-                            // declares member dependencies; keep expanding them so member
-                            // `com.unity.*` packages are still resolved, replaced, and audited.
-                            if expand
-                                && let Some(root) = inspected_unity_root.as_deref()
-                                && is_feature_package(root)
+                        Err(primary_reason) => {
+                            // Unity 6 (`Feature::UguiContainsTextMeshPro`) folded
+                            // `com.unity.textmeshpro` into `com.unity.ugui@2.0.0`. Map it cleanly
+                            // to `com.unbound.ugui@2.0` without duplicating assemblies when both
+                            // appear in `manifest.json`, while preserving its version for
+                            // `.asmdef` `versionDefines`.
+                            let mut effective_reason = primary_reason;
+                            if let Some((alias_target, alias_default_ver)) =
+                                merged_unity_package_alias(&name, install.version)
                             {
-                                queue.extend(dependency_requests(root, &builtin, planning));
+                                let alias_ver = read_package_json(&builtin.join(&name))
+                                    .map(|j| j.version)
+                                    .filter(|v| !v.is_empty())
+                                    .unwrap_or_else(|| match_version.clone());
+                                if direct_unbound_replaces.contains(alias_target) {
+                                    resolution.replaced_package_aliases.insert(name, alias_ver);
+                                    continue;
+                                }
+                                let alias_uses_unity = resolution.packages.iter().any(|p| {
+                                    p.name == alias_target && p.source != PackageSource::Unbound
+                                }) || hybrid_unity_fallback_roots
+                                    .contains(alias_target)
+                                    || (root_names.contains(alias_target)
+                                        && policy.effective_provider(alias_target)
+                                            == PackageProvider::Unity);
+                                if alias_uses_unity {
+                                    effective_reason = format!(
+                                        "{name} is folded into {alias_target}, which is resolved from Unity"
+                                    );
+                                } else {
+                                    let target_ver = root_versions
+                                        .get(alias_target)
+                                        .map(String::as_str)
+                                        .unwrap_or(alias_default_ver);
+                                    let alias_replacement = match unbound_index.as_ref() {
+                                        Some(index) => {
+                                            index.select_replacement(alias_target, target_ver)
+                                        }
+                                        None => Err(format!(
+                                            "no com.unbound.* replacement found for {alias_target}"
+                                        )),
+                                    };
+                                    match alias_replacement {
+                                        Ok(chosen) => {
+                                            let resolved_name = chosen.name.clone();
+                                            resolution
+                                                .replaced_package_aliases
+                                                .insert(name.clone(), alias_ver);
+                                            if let Some(existing) = resolution
+                                                .packages
+                                                .iter_mut()
+                                                .find(|p| p.name == resolved_name)
+                                            {
+                                                existing.testable |=
+                                                    manifest.testables.contains(&name);
+                                            } else {
+                                                let resolved_root = chosen.root.clone();
+                                                let resolved_version = chosen.version.clone();
+                                                let compat_version = chosen.compat_version.clone();
+                                                let compat = chosen.compat.clone();
+                                                queue.extend(dependency_requests(
+                                                    &resolved_root,
+                                                    &builtin,
+                                                    planning,
+                                                ));
+                                                seen.entry(alias_target.to_owned())
+                                                    .or_insert_with(|| target_ver.to_owned());
+                                                resolution.packages.push(Package {
+                                                    testable: manifest.testables.contains(&name)
+                                                        || manifest
+                                                            .testables
+                                                            .iter()
+                                                            .any(|t| t == alias_target)
+                                                        || manifest
+                                                            .testables
+                                                            .contains(&resolved_name),
+                                                    name: resolved_name,
+                                                    version: resolved_version,
+                                                    source: PackageSource::Unbound,
+                                                    root: resolved_root,
+                                                    replaces: Some(alias_target.to_owned()),
+                                                    replaced_requested_version: Some(
+                                                        target_ver.to_owned(),
+                                                    ),
+                                                    compat_version: Some(compat_version),
+                                                    compat,
+                                                });
+                                            }
+                                            continue;
+                                        }
+                                        Err(alias_reason) => {
+                                            effective_reason = format!(
+                                                "{effective_reason}; merged alias {alias_target}@{target_ver}: {alias_reason}"
+                                            );
+                                        }
+                                    }
+                                }
                             }
-                            resolution.unreplaced_unity.push(UnreplacedUnityPackage {
-                                requested_major_minor: major_minor_of(&match_version),
-                                name: name.clone(),
-                                requested_version: match_version,
-                                reason,
-                                explicit_override: policy.overrides.contains_key(&name),
-                                inspected_unity_root,
-                            });
-                            continue;
+                            if effective == PackageProvider::Unbound {
+                                // Never silently fall back to Unity in strict mode or explicit
+                                // `=unbound` override; optionally locate any local Unity folder
+                                // only for read-only diagnostics (e.g. editor-only classification).
+                                let inspected_unity_root = match source.as_str() {
+                                    "embedded" => embedded_roots.get(&name).cloned(),
+                                    "local" => {
+                                        let root = local_path(&packages_dir, &version);
+                                        root.is_dir().then_some(root)
+                                    }
+                                    "git" => {
+                                        let (locked, other) = cache_index.find_git(
+                                            project_caches_len,
+                                            user_dirs,
+                                            &name,
+                                            hash.as_deref(),
+                                        );
+                                        locked
+                                            .map(|(root, _)| root)
+                                            .or_else(|| {
+                                                let spec =
+                                                    crate::git_packages::parse_spec(&version);
+                                                hash.as_deref().and_then(|h| {
+                                                    crate::git_packages::cached_checkout(
+                                                        &store, &name, &spec, h,
+                                                    )
+                                                })
+                                            })
+                                            .or_else(|| other.map(|(root, _)| root))
+                                    }
+                                    "builtin" => cache_index
+                                        .find_exact(project_caches_len, &name, &version)
+                                        .map(|(root, _)| root)
+                                        .or_else(|| {
+                                            let root = builtin.join(&name);
+                                            read_package_json(&root).map(|_| root)
+                                        }),
+                                    _ => cache_index
+                                        .find_in_caches(&name, Some(&version))
+                                        .map(|(root, _)| root),
+                                };
+                                // Without a lock, a built-in feature bundle (`"type": "feature"`)
+                                // only declares member dependencies; keep expanding them so member
+                                // `com.unity.*` packages are still resolved, replaced, and audited.
+                                if expand
+                                    && let Some(root) = inspected_unity_root.as_deref()
+                                    && is_feature_package(root)
+                                {
+                                    queue.extend(dependency_requests(root, &builtin, planning));
+                                }
+                                resolution.unreplaced_unity.push(UnreplacedUnityPackage {
+                                    requested_major_minor: major_minor_of(&match_version),
+                                    name: name.clone(),
+                                    requested_version: match_version,
+                                    reason: effective_reason,
+                                    explicit_override: policy.overrides.contains_key(&name),
+                                    inspected_unity_root,
+                                });
+                                continue;
+                            }
+                            missing_reason = Some(effective_reason);
                         }
-                        Err(reason) => missing_reason = Some(reason),
                     }
                 }
                 if resolution.packages.iter().any(|p| {
@@ -1976,6 +2213,7 @@ fn resolve_inner(
                 &builtin,
                 planning,
                 unbound_index.as_ref(),
+                install.version,
             );
             if requests == previous {
                 break;
@@ -2277,6 +2515,7 @@ fn feature_graph_requests(
     builtin: &Path,
     planning: Option<&hub::Planning<'_>>,
     unbound_index: Option<&UnboundPackageIndex>,
+    unity_version: UnityVersion,
 ) -> Vec<PackageRequest> {
     let mut by_name: BTreeMap<&str, &Package> = BTreeMap::new();
     for package in &resolution.packages {
@@ -2297,11 +2536,18 @@ fn feature_graph_requests(
     let mut index = 0;
     while index < requests.len() {
         let name = requests[index].0.as_str();
-        let package = by_name.get(name).copied().or_else(|| {
-            unbound_index
-                .and_then(|idx| idx.replaced_unity_name(name))
-                .and_then(|unity_name| by_name.get(unity_name).copied())
-        });
+        let package = by_name
+            .get(name)
+            .copied()
+            .or_else(|| {
+                merged_unity_package_alias(name, unity_version)
+                    .and_then(|(alias_target, _)| by_name.get(alias_target).copied())
+            })
+            .or_else(|| {
+                unbound_index
+                    .and_then(|idx| idx.replaced_unity_name(name))
+                    .and_then(|unity_name| by_name.get(unity_name).copied())
+            });
         if let Some(package) = package
             && reachable.insert(package.name.clone())
         {
@@ -2592,6 +2838,47 @@ fn unpack_local_tarball(tarball: &Path, store: &Path, name: &str) -> Result<Path
         root.display()
     );
     Ok(root)
+}
+
+/// Unity 2023.2+ (Unity 6) folded `com.unity.textmeshpro` into `com.unity.ugui@2.0.0`, shipping
+/// `com.unity.textmeshpro@5.0.0` as an empty `"type": "shim"` package whose only dependency is
+/// `com.unity.ugui@2.0.0`. Returns `(target_unity_package, default_target_version)` when `name` is
+/// folded into another Unity package on `unity_version`.
+fn merged_unity_package_alias(
+    name: &str,
+    unity_version: UnityVersion,
+) -> Option<(&'static str, &'static str)> {
+    if name == "com.unity.textmeshpro"
+        && unity_version >= unbound_compat::Feature::UguiContainsTextMeshPro.since()
+    {
+        Some(("com.unity.ugui", "2.0.0"))
+    } else {
+        None
+    }
+}
+
+/// Reads `package/package.json` directly from a gzipped `.tgz` tarball without unpacking it to
+/// disk. Used to obtain the actual semver version of `local-tarball` dependencies.
+fn read_tarball_package_json(tarball: &Path) -> Option<PackageJson> {
+    let gzipped = std::fs::read(tarball).ok()?;
+    let mut data = Vec::new();
+    std::io::Read::read_to_end(
+        &mut flate2::read::GzDecoder::new(gzipped.as_slice()),
+        &mut data,
+    )
+    .ok()?;
+    let entries = tar_entries(&data).ok()?;
+    for (path, kind, contents) in entries {
+        if !matches!(kind, b'0' | 0 | b'7') {
+            continue;
+        }
+        let normalized = path.trim_start_matches("./");
+        if normalized == "package/package.json" {
+            let bytes = contents.strip_prefix(UTF8_BOM).unwrap_or(contents);
+            return serde_json::from_slice(bytes).ok();
+        }
+    }
+    None
 }
 
 /// The name in `root`'s package.json.
@@ -3100,8 +3387,14 @@ mod tests {
             direct("com.probe.member", "1.0.0"),
             direct("com.probe.other-root", "1.0.0"),
         ];
-        let requests =
-            feature_graph_requests(&resolution, &roots, &root.join("builtin"), None, None);
+        let requests = feature_graph_requests(
+            &resolution,
+            &roots,
+            &root.join("builtin"),
+            None,
+            None,
+            UnityVersion::new(6000, 0, 71),
+        );
         assert_eq!(
             requests
                 .iter()
@@ -5284,6 +5577,716 @@ provider = "hybrid"
             );
             assert!(!res.packages.iter().any(|p| p.name == "com.unbound.beta"));
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cross_major_supported_versions_range_matches_and_prefers_same_major() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-cross-major-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = root.join("store");
+        let project = root.join("project");
+        let install = UnityInstall {
+            data: root.join("UnityEditor/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+
+        // Cross-major replacement explicitly supporting >=1.20.0 <3.0.0.
+        write_unbound_pkg(
+            &store,
+            "com.unbound.addressables@2.9",
+            "com.unbound.addressables",
+            "2.9.1",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.addressables",
+                    "compatVersion": "2.9.1",
+                    "supportedVersions": ">=1.20.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        // Control: major-bounded replacement (>=2.0.0 <3.0.0) must still reject 1.24.0.
+        write_unbound_pkg(
+            &store,
+            "com.unbound.bounded@2.0",
+            "com.unbound.bounded",
+            "2.0.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.bounded",
+                    "compatVersion": "2.0.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+
+        let idx = UnboundPackageIndex::scan(std::slice::from_ref(&store));
+        assert_eq!(
+            idx.select_replacement("com.unity.addressables", "1.24.0")
+                .unwrap()
+                .compat_version,
+            "2.9.1"
+        );
+        assert_eq!(
+            idx.select_replacement("com.unity.addressables", "1.20.0")
+                .unwrap()
+                .compat_version,
+            "2.9.1"
+        );
+        assert!(
+            idx.select_replacement("com.unity.addressables", "1.19.9")
+                .is_err()
+        );
+        assert!(
+            idx.select_replacement("com.unity.addressables", "3.0.0")
+                .is_err()
+        );
+        assert!(
+            idx.select_replacement("com.unity.bounded", "1.24.0")
+                .is_err()
+        );
+
+        // Full resolve_with_policy in Unbound and Hybrid modes resolves addressables@1.24.0.
+        write(
+            &project.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.addressables":"1.24.0"}}"#,
+        );
+        for provider in [PackageProvider::Unbound, PackageProvider::Hybrid] {
+            let policy = PackagePolicy {
+                provider,
+                overrides: BTreeMap::new(),
+                unbound_package_dirs: vec![store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            assert!(
+                res.unreplaced_unity.is_empty(),
+                "{provider:?}: expected empty unreplaced_unity, got {:?}",
+                res.unreplaced_unity
+            );
+            let pkg = res
+                .packages
+                .iter()
+                .find(|p| p.name == "com.unbound.addressables")
+                .expect("com.unbound.addressables must resolve");
+            assert_eq!(pkg.replaces.as_deref(), Some("com.unity.addressables"));
+            assert_eq!(pkg.replaced_requested_version.as_deref(), Some("1.24.0"));
+            assert_eq!(pkg.version, "2.9.1");
+        }
+
+        // Control: when both a same-major 1.24.0 and cross-major 2.9.1 match 1.24.0, same-major wins.
+        write_unbound_pkg(
+            &store,
+            "com.unbound.addressables@1.24",
+            "com.unbound.addressables",
+            "1.24.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.addressables",
+                    "compatVersion": "1.24.0",
+                    "supportedVersions": ">=1.0.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        let idx2 = UnboundPackageIndex::scan(std::slice::from_ref(&store));
+        assert_eq!(
+            idx2.select_replacement("com.unity.addressables", "1.24.0")
+                .unwrap()
+                .compat_version,
+            "1.24.0"
+        );
+        assert_eq!(
+            idx2.select_replacement("com.unity.addressables", "2.7.6")
+                .unwrap()
+                .compat_version,
+            "2.9.1"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn non_semver_local_tarball_local_dir_and_git_specs_resolve_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-non-semver-specs-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("project");
+        let local_pkgs = root.join("LocalPackages");
+        let unbound_store = root.join("unbound-store");
+        let install = UnityInstall {
+            data: root.join("UnityEditor/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        std::fs::create_dir_all(&local_pkgs).unwrap();
+
+        // Unit-check git semver tag extraction (commit hashes and branch names must be rejected).
+        assert_eq!(
+            crate::git_packages::semver_tag(&crate::git_packages::parse_spec(
+                "https://example.com/pkg.git#v1.5.2"
+            ))
+            .as_deref(),
+            Some("1.5.2")
+        );
+        assert_eq!(
+            crate::git_packages::semver_tag(&crate::git_packages::parse_spec(
+                "https://example.com/pkg.git#1.5.2-pre.1"
+            ))
+            .as_deref(),
+            Some("1.5.2-pre.1")
+        );
+        assert_eq!(
+            crate::git_packages::semver_tag(&crate::git_packages::parse_spec(
+                "https://example.com/pkg.git#184244fa1721e8e5da6aff2aca29b92f0a1e5ec7"
+            )),
+            None
+        );
+        assert_eq!(
+            crate::git_packages::semver_tag(&crate::git_packages::parse_spec(
+                "https://example.com/pkg.git#main"
+            )),
+            None
+        );
+
+        // 1. Local .tgz for a replaceable com.unity.* package (with UTF-8 BOM in package.json).
+        let mut unity_tgz_pkg_json = String::from("\u{feff}");
+        unity_tgz_pkg_json
+            .push_str(r#"{"name":"com.unity.nuget.newtonsoft-json","version":"3.2.1"}"#);
+        std::fs::write(
+            local_pkgs.join("com.unity.nuget.newtonsoft-json-3.2.1.tgz"),
+            npm_tarball(&[("package.json", &unity_tgz_pkg_json)]),
+        )
+        .unwrap();
+
+        // 2. Local directory for a replaceable com.unity.* package.
+        package(
+            &local_pkgs.join("com.unity.localdir"),
+            "com.unity.localdir",
+            "2.4.0",
+            "",
+        );
+
+        // 3. Third-party .tgz, local dir, and cached git package (must stay untouched).
+        std::fs::write(
+            local_pkgs.join("com.thirdparty.foo-1.0.0.tgz"),
+            npm_tarball(&[(
+                "package.json",
+                r#"{"name":"com.thirdparty.foo","version":"1.0.0"}"#,
+            )]),
+        )
+        .unwrap();
+        package(
+            &local_pkgs.join("com.thirdparty.dir"),
+            "com.thirdparty.dir",
+            "1.1.0",
+            "",
+        );
+        let cache = project.join("Library/PackageCache");
+        package(
+            &cache.join("com.thirdparty.git@aaaaaaaaaaaa"),
+            "com.thirdparty.git",
+            "2.0.0",
+            "",
+        );
+        // 4. Cached git com.unity.gitstub with version 1.0.0 (out of >=1.5.0 <2.0.0 range).
+        package(
+            &cache.join("com.unity.gitstub@184244fa1721"),
+            "com.unity.gitstub",
+            "1.0.0",
+            "",
+        );
+
+        // Clean-room replacements in store.
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.newtonsoft-json@3.2",
+            "com.unbound.newtonsoft-json",
+            "3.2.1",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.nuget.newtonsoft-json",
+                    "compatVersion": "3.2.1",
+                    "supportedVersions": ">=3.0.0 <4.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.localdir@2.4",
+            "com.unbound.localdir",
+            "2.4.0",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.localdir",
+                    "compatVersion": "2.4.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.gittagged@1.5",
+            "com.unbound.gittagged",
+            "1.5.12",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.gittagged",
+                    "compatVersion": "1.5.12",
+                    "supportedVersions": ">=1.5.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.gitstub@1.5",
+            "com.unbound.gitstub",
+            "1.5.12",
+            "",
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.gitstub",
+                    "compatVersion": "1.5.12",
+                    "supportedVersions": ">=1.5.0 <2.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+
+        write(
+            &project.join("Packages/manifest.json"),
+            r#"{
+                "dependencies": {
+                    "com.unity.nuget.newtonsoft-json": "file:../../LocalPackages/com.unity.nuget.newtonsoft-json-3.2.1.tgz",
+                    "com.unity.localdir": "file:../../LocalPackages/com.unity.localdir",
+                    "com.unity.gittagged": "https://example.com/unity-pkg.git#v1.5.2",
+                    "com.unity.gitstub": "https://example.com/git-stub.git",
+                    "com.unity.gituncached": "https://user:topsecret@example.com/uncached.git",
+                    "com.thirdparty.foo": "file:../../LocalPackages/com.thirdparty.foo-1.0.0.tgz",
+                    "com.thirdparty.dir": "file:../../LocalPackages/com.thirdparty.dir",
+                    "com.thirdparty.git": "https://example.com/thirdparty.git#v2.0.0"
+                }
+            }"#,
+        );
+        write(
+            &project.join("Packages/packages-lock.json"),
+            r#"{
+                "dependencies": {
+                    "com.unity.nuget.newtonsoft-json": {"version": "file:../../LocalPackages/com.unity.nuget.newtonsoft-json-3.2.1.tgz", "source": "local-tarball"},
+                    "com.unity.localdir": {"version": "file:../../LocalPackages/com.unity.localdir", "source": "local"},
+                    "com.unity.gittagged": {"version": "https://example.com/unity-pkg.git#v1.5.2", "source": "git"},
+                    "com.unity.gitstub": {"version": "https://example.com/git-stub.git", "source": "git", "hash": "184244fa1721e8e5da6aff2aca29b92f0a1e5ec7"},
+                    "com.unity.gituncached": {"version": "https://user:topsecret@example.com/uncached.git", "source": "git"},
+                    "com.thirdparty.foo": {"version": "file:../../LocalPackages/com.thirdparty.foo-1.0.0.tgz", "source": "local-tarball"},
+                    "com.thirdparty.dir": {"version": "file:../../LocalPackages/com.thirdparty.dir", "source": "local"},
+                    "com.thirdparty.git": {"version": "https://example.com/thirdparty.git#v2.0.0", "source": "git", "hash": "aaaaaaaaaaaa1111111111111111111111111111"}
+                }
+            }"#,
+        );
+
+        // Strict Unbound mode: .tgz, file: dir, and #v1.5.2 git tag all resolve to com.unbound.*;
+        // third-party .tgz/dir/git stay intact; cached com.unity.gitstub reports its real version
+        // 1.0.0 (not a semver parse error); uncached git URL redacts credentials.
+        let strict_policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let strict = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &strict_policy,
+        )
+        .unwrap();
+        assert!(strict.packages.iter().any(|p| {
+            p.name == "com.unbound.newtonsoft-json"
+                && p.source == PackageSource::Unbound
+                && p.replaced_requested_version.as_deref() == Some("3.2.1")
+        }));
+        assert!(strict.packages.iter().any(|p| {
+            p.name == "com.unbound.localdir"
+                && p.source == PackageSource::Unbound
+                && p.replaced_requested_version.as_deref() == Some("2.4.0")
+        }));
+        assert!(strict.packages.iter().any(|p| {
+            p.name == "com.unbound.gittagged"
+                && p.source == PackageSource::Unbound
+                && p.replaced_requested_version.as_deref() == Some("1.5.2")
+        }));
+        assert!(
+            strict
+                .packages
+                .iter()
+                .any(|p| p.name == "com.thirdparty.foo" && p.source == PackageSource::LocalTarball)
+        );
+        assert!(
+            strict
+                .packages
+                .iter()
+                .any(|p| p.name == "com.thirdparty.dir" && p.source == PackageSource::Local)
+        );
+        assert!(
+            strict
+                .packages
+                .iter()
+                .any(|p| p.name == "com.thirdparty.git" && p.source == PackageSource::Git)
+        );
+        let gitstub_unrep = strict
+            .unreplaced_unity
+            .iter()
+            .find(|u| u.name == "com.unity.gitstub")
+            .expect("com.unity.gitstub 1.0.0 must be reported as version-incompatible");
+        assert_eq!(gitstub_unrep.requested_version, "1.0.0");
+        assert!(!gitstub_unrep.reason.contains("not a valid semver"));
+        assert!(gitstub_unrep.inspected_unity_root.is_some());
+        let gituncached_unrep = strict
+            .unreplaced_unity
+            .iter()
+            .find(|u| u.name == "com.unity.gituncached")
+            .expect("uncached untagged git package must be reported");
+        assert!(
+            !gituncached_unrep.requested_version.contains("topsecret")
+                && !gituncached_unrep.reason.contains("topsecret"),
+            "credentials must be redacted in diagnostics"
+        );
+
+        // Hybrid mode: .tgz, file: dir, and #v1.5.2 git tag replace to com.unbound.*;
+        // incompatible cached com.unity.gitstub falls back cleanly to PackageSource::Git.
+        write(
+            &project.join("Packages/packages-lock.json"),
+            r#"{
+                "dependencies": {
+                    "com.unity.nuget.newtonsoft-json": {"version": "file:../../LocalPackages/com.unity.nuget.newtonsoft-json-3.2.1.tgz", "source": "local-tarball"},
+                    "com.unity.localdir": {"version": "file:../../LocalPackages/com.unity.localdir", "source": "local"},
+                    "com.unity.gittagged": {"version": "https://example.com/unity-pkg.git#v1.5.2", "source": "git"},
+                    "com.unity.gitstub": {"version": "https://example.com/git-stub.git", "source": "git", "hash": "184244fa1721e8e5da6aff2aca29b92f0a1e5ec7"},
+                    "com.thirdparty.foo": {"version": "file:../../LocalPackages/com.thirdparty.foo-1.0.0.tgz", "source": "local-tarball"},
+                    "com.thirdparty.dir": {"version": "file:../../LocalPackages/com.thirdparty.dir", "source": "local"},
+                    "com.thirdparty.git": {"version": "https://example.com/thirdparty.git#v2.0.0", "source": "git", "hash": "aaaaaaaaaaaa1111111111111111111111111111"}
+                }
+            }"#,
+        );
+        let hybrid_policy = PackagePolicy {
+            provider: PackageProvider::Hybrid,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store],
+        };
+        let hybrid = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &hybrid_policy,
+        )
+        .unwrap();
+        assert!(hybrid.unreplaced_unity.is_empty());
+        assert!(
+            hybrid
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.newtonsoft-json")
+        );
+        assert!(
+            hybrid
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.localdir")
+        );
+        assert!(
+            hybrid
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.gittagged")
+        );
+        assert!(hybrid.packages.iter().any(|p| p.name == "com.unity.gitstub"
+            && p.source == PackageSource::Git
+            && p.version == "1.0.0"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unity6_textmeshpro_aliases_to_unbound_ugui_without_duplicates() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-tmp-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let unbound_store = root.join("unbound-store");
+        let install6 = UnityInstall {
+            data: root.join("Unity6/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        let builtin6 = install6.builtin_packages_dir();
+        package(
+            &builtin6.join("com.unity.modules.ui"),
+            "com.unity.modules.ui",
+            "1.0.0",
+            "",
+        );
+        package(
+            &builtin6.join("com.unity.modules.imgui"),
+            "com.unity.modules.imgui",
+            "1.0.0",
+            "",
+        );
+        package(
+            &builtin6.join("com.unity.ugui"),
+            "com.unity.ugui",
+            "2.0.0",
+            r#""com.unity.modules.ui":"1.0.0","com.unity.modules.imgui":"1.0.0""#,
+        );
+        write(
+            &builtin6.join("com.unity.textmeshpro/package.json"),
+            r#"{"name":"com.unity.textmeshpro","version":"5.0.0","type":"shim","dependencies":{"com.unity.ugui":"2.0.0"}}"#,
+        );
+        write_unbound_pkg(
+            &unbound_store,
+            "com.unbound.ugui@2.0",
+            "com.unbound.ugui",
+            "2.0.0",
+            r#""com.unity.modules.ui":"1.0.0","com.unity.modules.imgui":"1.0.0""#,
+            Some(
+                r#"{
+                    "schemaVersion": 1,
+                    "replaces": "com.unity.ugui",
+                    "compatVersion": "2.0.0",
+                    "supportedVersions": ">=2.0.0 <3.0.0",
+                    "virtualPathAlias": true
+                }"#,
+            ),
+        );
+
+        // 1. Alone (`com.unity.textmeshpro@5.0.0` and legacy `@3.0.6`) under Unbound & Hybrid.
+        for (idx, (ver, provider)) in [
+            ("5.0.0", PackageProvider::Unbound),
+            ("5.0.0", PackageProvider::Hybrid),
+            ("3.0.6", PackageProvider::Unbound),
+            ("3.0.6", PackageProvider::Hybrid),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let project = root.join(format!("alone-{idx}"));
+            write(
+                &project.join("Packages/manifest.json"),
+                &format!(r#"{{"dependencies":{{"com.unity.textmeshpro":"{ver}"}}}}"#),
+            );
+            let policy = PackagePolicy {
+                provider,
+                overrides: BTreeMap::new(),
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install6,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            assert!(
+                res.unreplaced_unity.is_empty(),
+                "alone-{idx}: expected no unreplaced_unity, got {:?}",
+                res.unreplaced_unity
+            );
+            let ugui_matches: Vec<_> = res
+                .packages
+                .iter()
+                .filter(|p| p.name == "com.unbound.ugui")
+                .collect();
+            assert_eq!(
+                ugui_matches.len(),
+                1,
+                "alone-{idx}: exactly one com.unbound.ugui"
+            );
+            assert_eq!(ugui_matches[0].replaces.as_deref(), Some("com.unity.ugui"));
+            assert!(
+                !res.packages
+                    .iter()
+                    .any(|p| p.name == "com.unity.textmeshpro")
+            );
+            assert!(!res.packages.iter().any(|p| p.name == "com.unity.ugui"));
+            assert!(
+                res.packages
+                    .iter()
+                    .any(|p| p.name == "com.unity.modules.ui"),
+                "alone-{idx}: com.unbound.ugui dependencies must be expanded"
+            );
+            assert_eq!(
+                res.replaced_package_aliases
+                    .get("com.unity.textmeshpro")
+                    .map(String::as_str),
+                Some("5.0.0")
+            );
+        }
+
+        // 2. Alongside `com.unity.ugui@2.0.0` (with and without lockfile) under Unbound & Hybrid:
+        //    must resolve EXACTLY ONE `com.unbound.ugui` with `replaces == Some("com.unity.ugui")`.
+        for (idx, (with_lock, provider)) in [
+            (false, PackageProvider::Unbound),
+            (true, PackageProvider::Unbound),
+            (false, PackageProvider::Hybrid),
+            (true, PackageProvider::Hybrid),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let project = root.join(format!("both-{idx}"));
+            write(
+                &project.join("Packages/manifest.json"),
+                r#"{"dependencies":{"com.unity.textmeshpro":"5.0.0","com.unity.ugui":"2.0.0"}}"#,
+            );
+            if with_lock {
+                write(
+                    &project.join("Packages/packages-lock.json"),
+                    r#"{
+                        "dependencies": {
+                            "com.unity.textmeshpro": {"version": "5.0.0", "source": "builtin"},
+                            "com.unity.ugui": {"version": "2.0.0", "source": "builtin"}
+                        }
+                    }"#,
+                );
+            }
+            let policy = PackagePolicy {
+                provider,
+                overrides: BTreeMap::new(),
+                unbound_package_dirs: vec![unbound_store.clone()],
+            };
+            let res = resolve_with_policy(
+                &project,
+                &install6,
+                PackageResolutionRules::default(),
+                &policy,
+            )
+            .unwrap();
+            assert!(res.unreplaced_unity.is_empty());
+            let ugui_matches: Vec<_> = res
+                .packages
+                .iter()
+                .filter(|p| p.name == "com.unbound.ugui")
+                .collect();
+            assert_eq!(
+                ugui_matches.len(),
+                1,
+                "both-{idx}: must not duplicate com.unbound.ugui"
+            );
+            assert_eq!(ugui_matches[0].replaces.as_deref(), Some("com.unity.ugui"));
+            assert!(
+                !res.packages
+                    .iter()
+                    .any(|p| p.name == "com.unity.textmeshpro")
+            );
+            assert!(!res.packages.iter().any(|p| p.name == "com.unity.ugui"));
+            assert_eq!(
+                res.replaced_package_aliases
+                    .get("com.unity.textmeshpro")
+                    .map(String::as_str),
+                Some("5.0.0")
+            );
+        }
+
+        // 3. Control: on Unity 2022.3 (< Feature::UguiContainsTextMeshPro), com.unity.textmeshpro
+        //    is a separate package and must NOT alias to com.unbound.ugui@2.0.
+        let install2022 = UnityInstall {
+            data: root.join("Unity2022/Data"),
+            version: UnityVersion::new(2022, 3, 10),
+        };
+        let proj2022 = root.join("unity2022");
+        write(
+            &proj2022.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.textmeshpro":"3.0.6"}}"#,
+        );
+        let strict_policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let res2022 = resolve_with_policy(
+            &proj2022,
+            &install2022,
+            PackageResolutionRules::default(),
+            &strict_policy,
+        )
+        .unwrap();
+        assert!(
+            res2022
+                .unreplaced_unity
+                .iter()
+                .any(|u| u.name == "com.unity.textmeshpro"),
+            "Unity 2022.3 must not alias com.unity.textmeshpro to com.unbound.ugui"
+        );
+        assert!(
+            !res2022
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.ugui")
+        );
+
+        // 4. Control: under Hybrid with explicit `com.unity.ugui=unity` override, aliasing
+        //    `com.unity.textmeshpro` must NOT inject a duplicate `com.unbound.ugui`.
+        let proj_override = root.join("ugui-unity-override");
+        write(
+            &proj_override.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.textmeshpro":"5.0.0","com.unity.ugui":"2.0.0"}}"#,
+        );
+        let mut overrides = BTreeMap::new();
+        overrides.insert("com.unity.ugui".into(), PackageProvider::Unity);
+        let hybrid_override = PackagePolicy {
+            provider: PackageProvider::Hybrid,
+            overrides,
+            unbound_package_dirs: vec![unbound_store],
+        };
+        let res_override = resolve_with_policy(
+            &proj_override,
+            &install6,
+            PackageResolutionRules::default(),
+            &hybrid_override,
+        )
+        .unwrap();
+        assert!(
+            res_override
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.ugui" && p.source == PackageSource::BuiltIn)
+        );
+        assert!(
+            !res_override
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unbound.ugui"),
+            "must not mix Unity com.unity.ugui with com.unbound.ugui"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
