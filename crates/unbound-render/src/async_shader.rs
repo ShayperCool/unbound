@@ -215,6 +215,7 @@ pub(crate) struct VariantJob {
     pub initial_pipeline_key: Option<PipelineKey>,
     pub pipeline_cache: Option<Arc<VulkanPipelineCache>>,
     pub create_gpu_on_worker: bool,
+    pub storage_caps: crate::resources::StorageTextureCaps,
 }
 
 pub(crate) struct PipelineJob {
@@ -665,6 +666,7 @@ fn run_variant_job(
         let mut native_placeholder = None;
         let mut gpu = match build_program_gpu(
             &job.device,
+            job.storage_caps,
             &job.shader,
             program,
             job.key.linear,

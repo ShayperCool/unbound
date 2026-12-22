@@ -570,6 +570,8 @@ pub struct CompiledPrograms {
     native_placeholder: Option<wgpu::ShaderModule>,
     /// Persistent Vulkan pipeline cache shared with the active device.
     pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
+    /// Per-format storage texture `WriteOnly` / `ReadWrite` capabilities of the active device.
+    storage_caps: crate::resources::StorageTextureCaps,
 }
 
 /// What a draw's uniform block is filled from.
@@ -802,6 +804,7 @@ impl CompiledPrograms {
             next_camera_id: 1,
             native_placeholder: None,
             pipeline_cache: None,
+            storage_caps: crate::resources::StorageTextureCaps::ALL,
         }
     }
 
@@ -811,6 +814,16 @@ impl CompiledPrograms {
     ) -> Self {
         self.pipeline_cache = pipeline_cache;
         self
+    }
+
+    /// Configures per-format storage texture capabilities for bind-group layout validation.
+    pub fn with_storage_caps(mut self, storage_caps: crate::resources::StorageTextureCaps) -> Self {
+        self.storage_caps = storage_caps;
+        self
+    }
+
+    pub fn set_storage_caps(&mut self, storage_caps: crate::resources::StorageTextureCaps) {
+        self.storage_caps = storage_caps;
     }
 
     /// Configures whether worker threads may create `wgpu::ShaderModule` / `wgpu::RenderPipeline`
