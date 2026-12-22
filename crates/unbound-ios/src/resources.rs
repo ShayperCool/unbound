@@ -487,63 +487,41 @@ pub fn resolve_font_guid(guid: &str) -> Option<PathBuf> {
     None
 }
 
-/// Percent-decodes UTF-8 `%XX` sequences in a Unity asset URL path (such as `%20` for spaces).
-fn percent_decode_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
-}
-
-fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Resolves a packed iOS asset entry by Unity asset path, normalizing `project://database/`,
 /// `?query`, `#fragment`, leading `/`, backslashes, and `%XX` percent-encoding (e.g. `%20`).
 fn lookup_asset_by_path<'a>(
     assets_by_path: &'a HashMap<String, PackedAsset>,
     path: &str,
 ) -> Option<&'a PackedAsset> {
-    let mut norm = path.replace('\\', "/");
+    let mut slice = path;
+    if let Some(q) = slice.find('?') {
+        slice = &slice[..q];
+    }
+    if let Some(h) = slice.find('#') {
+        slice = &slice[..h];
+    }
     const SCHEME: &str = "project://database/";
-    if norm
+    let normalized = if slice.contains('\\') {
+        std::borrow::Cow::Owned(slice.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(slice)
+    };
+    let without_scheme = if normalized
         .get(..SCHEME.len())
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(SCHEME))
     {
-        norm = norm[SCHEME.len()..].to_string();
-    }
-    if let Some(q) = norm.find('?') {
-        norm.truncate(q);
-    }
-    if let Some(h) = norm.find('#') {
-        norm.truncate(h);
-    }
-    let trimmed = norm.trim_start_matches('/');
+        &normalized[SCHEME.len()..]
+    } else {
+        normalized.as_ref()
+    };
+    let trimmed = without_scheme.trim_start_matches('/');
     let key = trimmed.to_ascii_lowercase();
     if let Some(entry) = assets_by_path.get(&key) {
         return Some(entry);
     }
-    if key.contains('%') {
-        let decoded = percent_decode_path(trimmed).to_ascii_lowercase();
-        if let Some(entry) = assets_by_path.get(&decoded) {
+    if let Some(decoded) = unbound_mobile_runtime::bundles::percent_decode(trimmed) {
+        let decoded_key = decoded.to_ascii_lowercase();
+        if let Some(entry) = assets_by_path.get(&decoded_key) {
             return Some(entry);
         }
     }
@@ -1062,8 +1040,7 @@ pub fn load_documents(path_or_guid: &str) -> Result<Vec<u8>> {
             .filter(|a| !a.doc_path.is_empty())
             .map(|a| a.doc_path.clone())
             .or_else(|| {
-                idx.assets_by_path
-                    .get(&normalized)
+                lookup_asset_by_path(&idx.assets_by_path, key)
                     .filter(|a| !a.doc_path.is_empty())
                     .map(|a| a.doc_path.clone())
             })
@@ -1340,6 +1317,8 @@ mod tests {
         std::fs::create_dir_all(dir.join("unbound/fonts")).unwrap();
 
         let sprite_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let utf8_guid = "dddddddddddddddddddddddddddddddd";
+        let malformed_guid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
         let font_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
         let uss_guid = "cccccccccccccccccccccccccccccccc";
         std::fs::write(dir.join(format!("unbound/fonts/{font_guid}.ttf")), b"TTF").unwrap();
@@ -1350,6 +1329,22 @@ mod tests {
                 sprite_guid: {
                     "guid": sprite_guid,
                     "path": "Assets/UI/Icons/Sprite Target.png",
+                    "kind": "texture",
+                    "main_file_id": 21300000,
+                    "doc_path": "",
+                    "raw_path": "",
+                },
+                utf8_guid: {
+                    "guid": utf8_guid,
+                    "path": "Assets/UI/Icons/Café.png",
+                    "kind": "texture",
+                    "main_file_id": 21300000,
+                    "doc_path": "",
+                    "raw_path": "",
+                },
+                malformed_guid: {
+                    "guid": malformed_guid,
+                    "path": "Assets/UI/Icons/100%ZZ.png",
                     "kind": "texture",
                     "main_file_id": 21300000,
                     "doc_path": "",
@@ -1397,6 +1392,30 @@ mod tests {
         .unwrap();
         assert_eq!(reply["guid"], sprite_guid);
         assert_eq!(reply["path"], "Assets/UI/Icons/Sprite Target.png");
+
+        // 1b. Multi-byte UTF-8 percent-encoded path (Caf%C3%A9.png) and malformed escape
+        // literal (100%ZZ.png) both resolve cleanly without panic.
+        let utf8_reply: Value = serde_json::from_str(
+            &handle_native_call(
+                "asset-info",
+                &json!({"path": "project://database/Assets/UI/Icons/Caf%C3%A9.png"}).to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(utf8_reply["guid"], utf8_guid);
+
+        let malformed_reply: Value = serde_json::from_str(
+            &handle_native_call(
+                "asset-info",
+                &json!({"path": "project://database/Assets/UI/Icons/100%ZZ.png"}).to_string(),
+            )
+            .expect("handled")
+            .expect("ok"),
+        )
+        .unwrap();
+        assert_eq!(malformed_reply["guid"], malformed_guid);
 
         // 2. Leading slash path (e.g. /Assets/UI/Styles/Theme.uss from @import) resolves.
         let uss_reply: Value = serde_json::from_str(

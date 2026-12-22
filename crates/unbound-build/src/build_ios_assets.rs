@@ -586,8 +586,13 @@ pub fn pack_ios_assets_with_options(
         unity_rel_to_path.insert(unity_path.to_ascii_lowercase(), disk_path.clone());
     }
     for asset in asset_db.iter() {
+        if asset.is_folder || !asset.file.is_file() {
+            continue;
+        }
         let norm_rel = asset.path.replace('\\', "/");
-        if crate::asset_discovery::has_test_segment(&norm_rel, false) {
+        if crate::asset_discovery::has_test_segment(&norm_rel, false)
+            || crate::asset_discovery::has_native_bundle_segment(&norm_rel)
+        {
             continue;
         }
         let ext = asset
@@ -729,7 +734,29 @@ pub fn pack_ios_assets_with_options(
         merged_preloaded.iter().map(|(g, _)| g.clone()).collect();
     if walk.reachable.is_none() {
         let mut scanned = Vec::new();
-        for p in files.iter().chain(discovered_scenes.iter().map(|(_, p)| p)) {
+        let mut ps_assets = Vec::new();
+        if let Ok(entries) = fs::read_dir(&project_settings_root) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let is_asset = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("asset"));
+                let skip_build_settings = !override_scenes.is_empty()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("EditorBuildSettings.asset"));
+                if is_asset && !skip_build_settings && p.is_file() {
+                    ps_assets.push(p);
+                }
+            }
+            ps_assets.sort();
+        }
+        for p in files
+            .iter()
+            .chain(discovered_scenes.iter().map(|(_, p)| p))
+            .chain(ps_assets.iter())
+        {
             let ext = p
                 .extension()
                 .and_then(|e| e.to_str())
@@ -4371,6 +4398,8 @@ InputManager:
         let icon_guid = "20000000000000000000000000000024";
         let font_guid = "20000000000000000000000000000025";
         let unused_icon_guid = "20000000000000000000000000000026";
+        let layout_uxml_guid = "20000000000000000000000000000027";
+        let uxml_uss_guid = "20000000000000000000000000000028";
 
         fs::write(
             dir.join("ProjectSettings/EditorBuildSettings.asset"),
@@ -4382,7 +4411,7 @@ InputManager:
         fs::write(
             dir.join("Assets/Scenes/Main.unity"),
             format!(
-                "%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  themeUss: {{fileID: -4733365628477956816, guid: {portrait_tss_guid}, type: 3}}\n"
+                "%YAML 1.1\n--- !u!114 &1\nMonoBehaviour:\n  themeUss: {{fileID: -4733365628477956816, guid: {portrait_tss_guid}, type: 3}}\n  sourceAsset: {{fileID: 9197481963319205126, guid: {layout_uxml_guid}, type: 3}}\n"
             ),
         )
         .unwrap();
@@ -4392,7 +4421,7 @@ InputManager:
         )
         .unwrap();
 
-        // Simulate Unity's ScriptedImporter .meta on .tss/.uss files.
+        // Simulate Unity's ScriptedImporter .meta on .tss/.uss/.uxml files.
         let tss_meta = |g: &str| {
             format!(
                 "fileFormatVersion: 2\nguid: {g}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa, type: 3}}\n"
@@ -4426,6 +4455,28 @@ InputManager:
         fs::write(
             dir.join("Assets/UI/Styles/Screen.uss.meta"),
             tss_meta(screen_uss_guid),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Styles/Layout.uxml"),
+            format!(
+                "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\">\n  <Style src=\"project://database/Assets/UI/Styles/Extra.uss?fileID=7433441132597879392&amp;guid={uxml_uss_guid}&amp;type=3#Extra\" />\n</ui:UXML>\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Styles/Layout.uxml.meta"),
+            tss_meta(layout_uxml_guid),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Styles/Extra.uss"),
+            ".extra { opacity: 1; }\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/UI/Styles/Extra.uss.meta"),
+            tss_meta(uxml_uss_guid),
         )
         .unwrap();
 
@@ -4466,6 +4517,8 @@ InputManager:
             ("RuntimeTheme-Portrait.tss", portrait_tss_guid),
             ("RuntimeTheme-Default.tss", base_tss_guid),
             ("Screen.uss", screen_uss_guid),
+            ("Layout.uxml", layout_uxml_guid),
+            ("Extra.uss (via UXML Style src)", uxml_uss_guid),
             ("Target Icon.png", icon_guid),
             ("Custom Font.ttf", font_guid),
         ] {
@@ -4621,8 +4674,17 @@ InputManager:
         let scene_guid = "40000000000000000000000000000001";
         let pkg_mat_guid = "40000000000000000000000000000002";
         let editor_shader_guid = "40000000000000000000000000000003";
+        let gfx_pkg_asset_guid = "40000000000000000000000000000004";
 
         // Intentionally NO ProjectSettings/EditorBuildSettings.asset.
+        // GraphicsSettings.asset references a runtime package asset not referenced by scenes.
+        fs::write(
+            dir.join("ProjectSettings/GraphicsSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!30 &1\nGraphicsSettings:\n  m_CustomRenderPipeline: {{fileID: 11400000, guid: {gfx_pkg_asset_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
         fs::write(
             dir.join("Assets/Scenes/Demo.unity"),
             format!(
@@ -4643,6 +4705,16 @@ InputManager:
         fs::write(
             dir.join("Packages/com.example.rp/Runtime/Materials/Default.mat.meta"),
             format!("fileFormatVersion: 2\nguid: {pkg_mat_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/com.example.rp/Runtime/Materials/PipelineSettings.asset"),
+            "%YAML 1.1\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: PipelineSettings\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Packages/com.example.rp/Runtime/Materials/PipelineSettings.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {gfx_pkg_asset_guid}\n"),
         )
         .unwrap();
         fs::write(
@@ -4669,6 +4741,10 @@ InputManager:
             "runtime package material referenced by scene must be packed even without EditorBuildSettings"
         );
         assert!(
+            res_json.assets.contains_key(gfx_pkg_asset_guid),
+            "runtime package asset referenced only by ProjectSettings/GraphicsSettings.asset must be packed even without EditorBuildSettings"
+        );
+        assert!(
             !res_json.assets.contains_key(editor_shader_guid),
             "Editor-only package shader control must remain excluded"
         );
@@ -4687,6 +4763,7 @@ InputManager:
         fs::create_dir_all(&dir).unwrap();
 
         let sg_guid = "50000000000000000000000000000001";
+        let regular_shader_guid = "50000000000000000000000000000002";
         let mut res = PackedIosResourcesIndex::default();
         res.assets.insert(
             sg_guid.to_string(),
@@ -4700,12 +4777,31 @@ InputManager:
                 raw_path: String::new(),
             },
         );
+        res.assets.insert(
+            regular_shader_guid.to_string(),
+            PackedIosAssetEntry {
+                guid: regular_shader_guid.to_string(),
+                path: "Assets/Shaders/CustomUnlit.shader".to_string(),
+                kind: "shader".to_string(),
+                main_file_id: 4_800_000,
+                main_name: Some("Custom/Unlit".to_string()),
+                doc_path: String::new(),
+                raw_path: String::new(),
+            },
+        );
         res.shader_names.push("Shader Graphs/Dissolve".to_string());
+        res.shader_names.push("Custom/Unlit".to_string());
         res.shader_guids
             .insert(sg_guid.to_string(), "Shader Graphs/Dissolve".to_string());
+        res.shader_guids
+            .insert(regular_shader_guid.to_string(), "Custom/Unlit".to_string());
         res.shader_headers.insert(
             "Shader Graphs/Dissolve".to_string(),
             "Shader \"Shader Graphs/Dissolve\" { SubShader { Pass {} } }".to_string(),
+        );
+        res.shader_headers.insert(
+            "Custom/Unlit".to_string(),
+            "Shader \"Custom/Unlit\" { Properties { _Color (\"Color\", Color) = (1,1,1,1) } SubShader { Pass {} } }".to_string(),
         );
         fs::write(
             dir.join("resources.json"),
@@ -4772,6 +4868,20 @@ InputManager:
                 .shader_names
                 .contains(&"Shader Graphs/Dissolve".to_string())
         );
+        // Control: regular `.shader` entries must remain intact and unhashed.
+        assert_eq!(
+            updated
+                .shader_guids
+                .get(regular_shader_guid)
+                .map(String::as_str),
+            Some("Custom/Unlit")
+        );
+        assert_eq!(
+            updated.assets[regular_shader_guid].main_name.as_deref(),
+            Some("Custom/Unlit")
+        );
+        assert!(updated.shader_headers.contains_key("Custom/Unlit"));
+        assert!(updated.shader_names.contains(&"Custom/Unlit".to_string()));
 
         let _ = fs::remove_dir_all(&dir);
     }
