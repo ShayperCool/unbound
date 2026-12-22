@@ -103,7 +103,11 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         internal static void RegisterSize(Type type, int size)
         {
-            if (type != null && size > 0) s_Sizes[type] = size;
+            if (type != null && size > 0)
+            {
+                s_Sizes[type] = size;
+                GpuBufferStorage.InvalidateBlittableElementSize(type);
+            }
         }
 
         static class SizeCache<T> where T : struct

@@ -146,6 +146,11 @@ namespace Unbound.Runtime
         /// so collectible game-domain types are not pinned across domain reloads.</summary>
         static readonly ConditionalWeakTable<Type, StrongBox<int>> s_BlittableElementSizes = new();
 
+        internal static void InvalidateBlittableElementSize(Type element)
+        {
+            if (element != null) s_BlittableElementSizes.Remove(element);
+        }
+
         static int ComputeBlittableElementSize(Type element)
         {
             if (element == typeof(bool)) return 1;

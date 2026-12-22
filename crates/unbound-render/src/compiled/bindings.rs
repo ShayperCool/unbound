@@ -868,8 +868,18 @@ pub(super) fn scan_wgsl_group_bindings(
             .ok()?
             .parse::<u32>()
             .ok()?;
+        // Accept optional WGSL integer literal suffix (`u`/`i`) and trailing comma.
+        if *pos < len && matches!(bytes[*pos], b'u' | b'i') {
+            *pos += 1;
+        }
         while *pos < len && bytes[*pos].is_ascii_whitespace() {
             *pos += 1;
+        }
+        if *pos < len && bytes[*pos] == b',' {
+            *pos += 1;
+            while *pos < len && bytes[*pos].is_ascii_whitespace() {
+                *pos += 1;
+            }
         }
         if *pos < len && bytes[*pos] == b')' {
             *pos += 1;
