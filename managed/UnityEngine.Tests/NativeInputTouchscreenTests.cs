@@ -10,7 +10,7 @@ namespace UnityEngine.Tests
     [Collection("Frames")]
     public sealed class NativeInputTouchscreenTests
     {
-        static List<(int Id, string Description)> DiscoverDevices(bool iosPlayer, bool androidPlayer)
+        static List<(int Id, string Description)> DiscoverDevices(bool iosPlayer, bool androidPlayer, bool enabled = true)
         {
             var discovered = new List<(int, string)>();
             var prevIos = ProjectInfo.IsIosPlayer;
@@ -21,7 +21,7 @@ namespace UnityEngine.Tests
             {
                 ProjectInfo.IsIosPlayer = iosPlayer;
                 ProjectInfo.IsAndroidPlayer = androidPlayer;
-                NativeInput.Enabled = true;
+                NativeInput.Enabled = enabled;
                 NativeInputSystem.onDeviceDiscovered = (id, desc) => discovered.Add((id, desc));
                 NativeInput.ResetForDomainReload();
                 NativeInput.Update(NativeInputUpdateType.Dynamic);
@@ -40,6 +40,11 @@ namespace UnityEngine.Tests
         [Fact]
         public void ReportsTouchscreenOnIosAndAndroidButNotDesktop()
         {
+            // Disabled control: when NativeInput.Enabled is false (activeInputHandler == 0),
+            // Update must not report any Input System devices including Touchscreen.
+            var disabled = DiscoverDevices(iosPlayer: true, androidPlayer: false, enabled: false);
+            Assert.Empty(disabled);
+
             // Desktop control: no Touchscreen reported.
             var desktop = DiscoverDevices(iosPlayer: false, androidPlayer: false);
             Assert.DoesNotContain(desktop, d => d.Id == NativeInput.TouchscreenId);
@@ -82,6 +87,28 @@ namespace UnityEngine.Tests
                 ProjectInfo.IsIosPlayer = prevIos;
                 NativeInput.ResetForDomainReload();
             }
+        }
+        [Fact]
+        public void IosResourceLoaderAppliesActiveInputHandlerSetting()
+        {
+            string dir = AppContext.BaseDirectory;
+            string repoRoot = null;
+            while (!string.IsNullOrEmpty(dir))
+            {
+                if (System.IO.File.Exists(System.IO.Path.Combine(dir, "Cargo.toml"))
+                    && System.IO.Directory.Exists(System.IO.Path.Combine(dir, "managed")))
+                {
+                    repoRoot = dir;
+                    break;
+                }
+                dir = System.IO.Path.GetDirectoryName(dir);
+            }
+            Assert.False(string.IsNullOrEmpty(repoRoot), "Could not locate repository root");
+            string src = System.IO.File.ReadAllText(
+                System.IO.Path.Combine(repoRoot, "managed", "Unbound.IosHost", "IosResourceLoader.cs"));
+            Assert.Contains("\"active_input_handler\"", src);
+            Assert.Contains("Input.s_InputManagerDisabled = aihv == 1;", src);
+            Assert.Contains("NativeInput.Enabled = aihv != 0;", src);
         }
     }
 }

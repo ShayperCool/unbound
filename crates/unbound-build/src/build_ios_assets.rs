@@ -258,6 +258,8 @@ pub struct PackedIosProjectSettings {
     pub transparency_sort_axis: [f32; 3],
     #[serde(default)]
     pub tier_use_hdr: [bool; 3],
+    #[serde(default)]
+    pub active_input_handler: i32,
 }
 
 impl Default for PackedIosProjectSettings {
@@ -274,6 +276,7 @@ impl Default for PackedIosProjectSettings {
             transparency_sort_mode: 0,
             transparency_sort_axis: [0.0, 0.0, 1.0],
             tier_use_hdr: [false; 3],
+            active_input_handler: 0,
         }
     }
 }
@@ -1786,6 +1789,11 @@ fn stage_ios_project_settings(
                 .tier_settings(i64::from(crate::execute_method::BUILD_TARGET_GROUP_IOS), 2)
                 .hdr,
         ],
+        active_input_handler: match project.settings.input_handling {
+            unbound_compat::InputHandling::InputManager => 0,
+            unbound_compat::InputHandling::InputSystem => 1,
+            unbound_compat::InputHandling::Both => 2,
+        },
         ..Default::default()
     };
 
@@ -5096,5 +5104,46 @@ InputManager:
         assert_eq!(fb.kind, "texture");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_ios_project_settings_propagates_active_input_handler() {
+        for (raw_val, expected) in [(0, 0), (1, 1), (2, 2)] {
+            let dir = std::env::temp_dir().join(format!(
+                "unbound_ios_input_handler_{}_{raw_val}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            let ps_dir = dir.join("ProjectSettings");
+            fs::create_dir_all(&ps_dir).unwrap();
+            fs::create_dir_all(dir.join("Assets")).unwrap();
+            fs::create_dir_all(dir.join("Packages")).unwrap();
+            fs::write(
+                dir.join("Packages/manifest.json"),
+                "{ \"dependencies\": {} }\n",
+            )
+            .unwrap();
+            fs::write(
+                ps_dir.join("ProjectVersion.txt"),
+                "m_EditorVersion: 6000.0.71f1\n",
+            )
+            .unwrap();
+            fs::write(
+                ps_dir.join("ProjectSettings.asset"),
+                format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  activeInputHandler: {raw_val}\n"
+                ),
+            )
+            .unwrap();
+            let project = Project::open(&dir).expect("open temp project");
+            let out_dir = dir.join("out");
+            let staged =
+                stage_ios_project_settings(&project, &out_dir).expect("stage iOS project settings");
+            assert_eq!(
+                staged.active_input_handler, expected,
+                "activeInputHandler={raw_val} must map to packed active_input_handler={expected}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

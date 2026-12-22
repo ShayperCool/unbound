@@ -342,6 +342,11 @@ namespace Unbound.IosHost
             {
                 UnityEngine.Rendering.GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
             }
+            if (ps.TryGetProperty("active_input_handler", out var aih) && aih.TryGetInt32(out var aihv))
+            {
+                Input.s_InputManagerDisabled = aihv == 1;
+                NativeInput.Enabled = aihv != 0;
+            }
             if (ps.TryGetProperty("input_axes", out var axesEl) && axesEl.ValueKind == JsonValueKind.Array)
             {
                 var axes = new List<Input.InputAxis>();
