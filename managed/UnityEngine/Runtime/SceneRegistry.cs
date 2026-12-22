@@ -404,11 +404,15 @@ namespace Unbound.Runtime
         {
             s_Scenes.Remove(scene.Handle.Value);
             Loaded.Remove(scene);
+            // Release scene-keyed RenderSettings (including any pending sun resolver pointing at
+            // scene.File) before clearing scene.File.
+            RenderSettings.SceneUnloaded(scene);
             scene.File = null;
             if (scene.IsPreview && scene.CullingMask != 0)
                 s_UsedPreviewMasks &= ~scene.CullingMask;
             LightProbes.SceneForgotten(scene.Handle.Value);
             // Also for scenes closed without an unload (leaving Play mode).
+            StaticBatchingUtility.SceneUnloaded(scene.Handle);
             SceneNavMesh.SceneUnloaded(scene.Handle.Value);
             BumpHierarchyRevision();
         }

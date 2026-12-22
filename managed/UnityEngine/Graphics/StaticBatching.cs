@@ -19,10 +19,21 @@ namespace UnityEngine
         const int MaxChunkVertices = 262144;
         const uint BatchingStaticFlag = 4u;
 
+        internal sealed class SceneCombinedEntry
+        {
+            internal Mesh Mesh;
+            internal SceneHandle Scene;
+            internal int LiveRenderers;
+            internal bool SceneUnloaded;
+        }
+
         static int s_LastSceneRendererCount = -1;
         static int s_LastSceneEpoch = -1;
         static readonly List<GameObject> s_SceneCandidates = new List<GameObject>();
-        static readonly List<Mesh> s_SceneCombinedMeshes = new List<Mesh>();
+        static readonly List<SceneCombinedEntry> s_SceneCombinedMeshes = new List<SceneCombinedEntry>();
+        static readonly Dictionary<SceneHandle, List<GameObject>> s_SceneCandidateBuckets = new Dictionary<SceneHandle, List<GameObject>>();
+
+        internal static int SceneCombinedMeshCount => s_SceneCombinedMeshes.Count;
 
         public StaticBatchingUtility() { }
 
@@ -37,7 +48,7 @@ namespace UnityEngine
         /// it is; measured: tests/projects/builtinfx static_batching_*).</summary>
         public static void Combine(GameObject[] gos, GameObject staticBatchRoot)
         {
-            CombineInternal(gos, staticBatchRoot, requireReadable: true, trackSceneCombined: false);
+            CombineInternal(gos, staticBatchRoot, requireReadable: true, trackSceneCombined: false, sceneHandle: default);
         }
 
         static bool? s_StandaloneStaticBatchingEnabled;
@@ -50,16 +61,85 @@ namespace UnityEngine
             s_LastSceneEpoch = -1;
             s_StandaloneStaticBatchingEnabled = null;
             s_SceneCandidates.Clear();
+            s_SceneCandidateBuckets.Clear();
             if (s_SceneCombinedMeshes.Count > 0)
             {
                 for (int i = 0; i < s_SceneCombinedMeshes.Count; i++)
                 {
-                    var mesh = s_SceneCombinedMeshes[i];
-                    if (mesh != null && !mesh.m_Destroyed)
+                    var entry = s_SceneCombinedMeshes[i];
+                    var mesh = entry.Mesh;
+                    entry.Mesh = null;
+                    entry.SceneUnloaded = true;
+                    entry.LiveRenderers = 0;
+                    if (mesh is not null && !mesh.m_Destroyed)
                         Object.DestroyImmediate(mesh);
                 }
                 s_SceneCombinedMeshes.Clear();
             }
+        }
+
+        /// <summary>Releases a destroyed <see cref="MeshRenderer"/>'s reference to any static-batch
+        /// combined mesh, immediately destroying an unloaded scene's combined mesh once its last
+        /// surviving (e.g. <c>DontDestroyOnLoad</c> or moved) renderer is destroyed.</summary>
+        internal static void OnRendererDestroyed(MeshRenderer renderer)
+        {
+            if (renderer is null) return;
+            renderer.m_StaticBatchCombinedMesh = null;
+            renderer.m_StaticBatchRoot = null;
+            renderer.m_StaticBatchSubMeshes = null;
+            var entry = renderer.m_StaticBatchSceneEntry;
+            if (entry == null) return;
+            renderer.m_StaticBatchSceneEntry = null;
+            if (entry.LiveRenderers > 0)
+                entry.LiveRenderers--;
+            if (entry.SceneUnloaded && entry.LiveRenderers <= 0)
+                DestroySceneCombinedEntry(entry);
+        }
+
+        /// <summary>Marks scene-owned automatic static-batch combined meshes for <paramref name="scene"/>
+        /// as unloaded and destroys every combined mesh whose renderers have all been destroyed.
+        /// Any combined mesh still referenced by a surviving renderer (for example moved to
+        /// <c>DontDestroyOnLoad</c> or another scene) stays alive until that renderer is destroyed.</summary>
+        internal static void SceneUnloaded(SceneHandle scene)
+        {
+            s_LastSceneRendererCount = -1;
+            s_LastSceneEpoch = -1;
+            if (s_SceneCombinedMeshes.Count == 0) return;
+            for (int i = 0; i < s_SceneCombinedMeshes.Count; i++)
+            {
+                var entry = s_SceneCombinedMeshes[i];
+                if (entry.Scene == scene)
+                    entry.SceneUnloaded = true;
+            }
+            PruneUnusedCombinedMeshes();
+        }
+
+        /// <summary>Destroys any already-unloaded scene combined meshes with no remaining live
+        /// renderers and drops entries whose meshes were manually destroyed.</summary>
+        internal static void PruneUnusedCombinedMeshes()
+        {
+            if (s_SceneCombinedMeshes.Count == 0) return;
+            for (int i = s_SceneCombinedMeshes.Count - 1; i >= 0; i--)
+            {
+                var entry = s_SceneCombinedMeshes[i];
+                var mesh = entry.Mesh;
+                if (mesh is null || mesh.m_Destroyed || (entry.SceneUnloaded && entry.LiveRenderers <= 0))
+                {
+                    s_SceneCombinedMeshes.RemoveAt(i);
+                    entry.Mesh = null;
+                    if (mesh is not null && !mesh.m_Destroyed)
+                        Object.DestroyImmediate(mesh);
+                }
+            }
+        }
+
+        static void DestroySceneCombinedEntry(SceneCombinedEntry entry)
+        {
+            var mesh = entry.Mesh;
+            entry.Mesh = null;
+            s_SceneCombinedMeshes.Remove(entry);
+            if (mesh is not null && !mesh.m_Destroyed)
+                Object.DestroyImmediate(mesh);
         }
 
         static bool IsStandaloneStaticBatchingEnabled()
@@ -142,6 +222,8 @@ namespace UnityEngine
             s_SceneCandidates.Clear();
             var renderers = RenderRegistry.Renderers;
             int cap = renderers.SlotCapacity;
+            bool multiScene = false;
+            SceneHandle singleScene = default;
             for (int i = 0; i < cap; i++)
             {
                 var r = renderers.SlotAt(i);
@@ -151,6 +233,8 @@ namespace UnityEngine
                 if (go == null || !go.activeInHierarchy) continue;
                 if ((go.m_StaticEditorFlags & BatchingStaticFlag) == 0) continue;
                 mr.m_StaticBatchChecked = true;
+                if (s_SceneCandidates.Count == 0) singleScene = go.m_Scene;
+                else if (go.m_Scene != singleScene) multiScene = true;
                 s_SceneCandidates.Add(go);
             }
             if (s_SceneCandidates.Count < 2)
@@ -158,12 +242,42 @@ namespace UnityEngine
                 s_SceneCandidates.Clear();
                 return;
             }
-            var arr = s_SceneCandidates.ToArray();
-            s_SceneCandidates.Clear();
             long t0 = EditorSession.PlayPerfNow();
-            CombineInternal(arr, staticBatchRoot: null, requireReadable: false, trackSceneCombined: true);
+            int totalCandidates = s_SceneCandidates.Count;
+            if (!multiScene)
+            {
+                var arr = s_SceneCandidates.ToArray();
+                s_SceneCandidates.Clear();
+                CombineInternal(arr, staticBatchRoot: null, requireReadable: false, trackSceneCombined: true, sceneHandle: singleScene);
+            }
+            else
+            {
+                // Partition automatic scene static batches by owning scene so unloading one
+                // additive scene releases its combined meshes without disturbing other scenes.
+                s_SceneCandidateBuckets.Clear();
+                try
+                {
+                    for (int i = 0; i < s_SceneCandidates.Count; i++)
+                    {
+                        var go = s_SceneCandidates[i];
+                        if (!s_SceneCandidateBuckets.TryGetValue(go.m_Scene, out var bucket))
+                            s_SceneCandidateBuckets[go.m_Scene] = bucket = new List<GameObject>();
+                        bucket.Add(go);
+                    }
+                    s_SceneCandidates.Clear();
+                    foreach (var kv in s_SceneCandidateBuckets)
+                    {
+                        if (kv.Value.Count >= 2)
+                            CombineInternal(kv.Value.ToArray(), staticBatchRoot: null, requireReadable: false, trackSceneCombined: true, sceneHandle: kv.Key);
+                    }
+                }
+                finally
+                {
+                    s_SceneCandidateBuckets.Clear();
+                }
+            }
             if (EditorSession.PlayPerfEnabled)
-                EditorSession.PlayPerfLog($"StaticBatching combined={arr.Length} meshes={s_SceneCombinedMeshes.Count} ms={EditorSession.PlayPerfMs(t0):F1}ms");
+                EditorSession.PlayPerfLog($"StaticBatching combined={totalCandidates} meshes={s_SceneCombinedMeshes.Count} ms={EditorSession.PlayPerfMs(t0):F1}ms");
         }
 
         struct Candidate
@@ -186,7 +300,7 @@ namespace UnityEngine
             public override int GetHashCode() => HashCode.Combine(Channels, BakeLightmapUV);
         }
 
-        static void CombineInternal(GameObject[] gos, GameObject staticBatchRoot, bool requireReadable, bool trackSceneCombined)
+        static void CombineInternal(GameObject[] gos, GameObject staticBatchRoot, bool requireReadable, bool trackSceneCombined, SceneHandle sceneHandle)
         {
             if (gos == null || gos.Length < 2) return;
             var root = staticBatchRoot != null ? staticBatchRoot.transform : null;
@@ -280,14 +394,14 @@ namespace UnityEngine
                     }
                     int chunkCount = end - start;
                     if (chunkCount >= 2)
-                        BuildChunk(list, start, end, chunkVerts, kv.Key, root, in toRoot, combinedName, trackSceneCombined);
+                        BuildChunk(list, start, end, chunkVerts, kv.Key, root, in toRoot, combinedName, trackSceneCombined, sceneHandle);
                     start = end;
                 }
             }
         }
 
         static void BuildChunk(List<Candidate> list, int start, int end, int totalVertices,
-            GroupKey key, Transform root, in Matrix4x4 toRoot, string combinedName, bool trackSceneCombined)
+            GroupKey key, Transform root, in Matrix4x4 toRoot, string combinedName, bool trackSceneCombined, SceneHandle sceneHandle)
         {
             int channels = key.Channels;
             bool hasNormals = (channels & 1) != 0;
@@ -311,12 +425,11 @@ namespace UnityEngine
                 }
             }
 
+            var count = end - start;
             var combined = new Mesh { name = combinedName };
-            if (trackSceneCombined) s_SceneCombinedMeshes.Add(combined);
             combined.indexFormat = totalVertices > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
             combined.m_SubMeshes.Clear();
 
-            var count = end - start;
             var localMatrices = new Matrix4x4[count];
             var submeshEntries = new List<SubmeshEntry>(count * 2);
 
@@ -500,6 +613,18 @@ namespace UnityEngine
             combined.m_Dirty = true;
             combined.UpdateBounds();
 
+            SceneCombinedEntry sceneEntry = null;
+            if (trackSceneCombined)
+            {
+                sceneEntry = new SceneCombinedEntry
+                {
+                    Mesh = combined,
+                    Scene = sceneHandle,
+                    LiveRenderers = 0,
+                };
+                s_SceneCombinedMeshes.Add(sceneEntry);
+            }
+
             for (int cIdx = 0; cIdx < count; cIdx++)
             {
                 var cand = list[start + cIdx];
@@ -508,6 +633,8 @@ namespace UnityEngine
                 mr.m_StaticBatchLocal = localMatrices[cIdx];
                 mr.m_StaticBatchRoot = root;
                 mr.m_StaticBatchCombinedMesh = combined;
+                mr.m_StaticBatchSceneEntry = sceneEntry;
+                if (sceneEntry != null) sceneEntry.LiveRenderers++;
                 mr.m_StaticBatchFirstSubMesh = firstSubMeshes[cIdx];
                 mr.m_StaticBatchSubMeshCount = subMeshCounts[cIdx];
                 mr.m_StaticBatchSubMeshes = subMeshMaps[cIdx];

@@ -54,11 +54,14 @@ namespace Unbound.Runtime
 
         static void PurgeReplacementMaterials()
         {
-            var dead = new List<(Material, Shader)>();
+            List<(Material, Shader)> dead = null;
             foreach (var pair in s_ReplacementMaterials)
-                if (!pair.Key.Item1) dead.Add(pair.Key);
-            foreach (var key in dead)
+                if (!pair.Key.Item1 || !pair.Key.Item2 || !pair.Value.Copy)
+                    (dead ??= new List<(Material, Shader)>()).Add(pair.Key);
+            if (dead == null) return;
+            for (int i = 0; i < dead.Count; i++)
             {
+                var key = dead[i];
                 if (s_ReplacementMaterials[key].Copy) UnityEngine.Object.DestroyImmediate(s_ReplacementMaterials[key].Copy);
                 s_ReplacementMaterials.Remove(key);
             }
@@ -647,13 +650,62 @@ namespace Unbound.Runtime
             }
         }
 
+        /// <summary>Purges destroyed cameras, replacement materials, and stale motion-tracking
+        /// references across scene unloads and <see cref="Resources.UnloadUnusedAssets"/> without
+        /// waiting for steady-state cap thresholds.</summary>
+        internal static void PurgeDestroyedCaches()
+        {
+            if (s_MotionTextures.Count > 0) PurgeMotionTextures();
+            if (s_ReplacementMaterials.Count > 0) PurgeReplacementMaterials();
+            if (s_MotionDynamic.Count > 0)
+            {
+                for (int i = s_MotionDynamic.Count - 1; i >= 0; i--)
+                {
+                    var r = s_MotionDynamic[i];
+                    if (r is null || !r.m_Registered || r.m_Destroyed)
+                    {
+                        if (r is not null) r.m_InMotionDynamic = false;
+                        s_MotionDynamic.RemoveAt(i);
+                    }
+                }
+            }
+            if (s_MotionPendingRenderers.Count > 0)
+            {
+                for (int i = s_MotionPendingRenderers.Count - 1; i >= 0; i--)
+                {
+                    var r = s_MotionPendingRenderers[i];
+                    if (r is null || r.m_Destroyed)
+                    {
+                        if (r is not null) r.m_MotionPending = false;
+                        s_MotionPendingRenderers.RemoveAt(i);
+                    }
+                }
+            }
+            lock (s_MotionDirtyLock)
+            {
+                for (int i = s_MotionDirtyTransforms.Count - 1; i >= 0; i--)
+                {
+                    var t = s_MotionDirtyTransforms[i];
+                    if (t is null || t.m_Destroyed)
+                    {
+                        if (t is not null) t.m_MotionDirty = false;
+                        s_MotionDirtyTransforms.RemoveAt(i);
+                    }
+                }
+            }
+        }
+
         static void PurgeMotionTextures()
         {
-            var dead = new List<Camera>();
-            foreach (var pair in s_MotionTextures) if (!pair.Key) dead.Add(pair.Key);
-            foreach (var camera in dead)
+            List<Camera> dead = null;
+            foreach (var pair in s_MotionTextures) if (!pair.Key) (dead ??= new List<Camera>()).Add(pair.Key);
+            if (dead == null) return;
+            for (int i = 0; i < dead.Count; i++)
             {
-                if (s_MotionTextures[camera]) UnityEngine.Object.DestroyImmediate(s_MotionTextures[camera]);
+                var camera = dead[i];
+                var tex = s_MotionTextures[camera];
+                if (ReferenceEquals(s_CameraMotionVectors, tex)) s_CameraMotionVectors = null;
+                if (tex) UnityEngine.Object.DestroyImmediate(tex);
                 s_MotionTextures.Remove(camera);
             }
         }
