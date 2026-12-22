@@ -1345,3 +1345,9 @@ retires all three remaining `UnityEngine.WebCamTexture` entries from `debt.json`
 `string:no camera available.`), measured against Unity 6000.0.71f1 in
 `tests/projects/webcamdefaults` (`r2-a` and `r2-b`, 45/45 exact values) with no
 inventory or reference row changes.
+
+Assigning positive asset instance IDs to built-in shaders returned by `Shader.Find`
+(`ac35b37404`) removes four negative runtime instance ID allocations prior to the
+`TextCore.Text` rows, shifting the two queued `TextCore.Text` `instanceID` entries
+in `debt.json` by `+8` (`-25374 -> -25366` for `FontAsset` and `-25400 -> -25392`
+for `SpriteAsset`) with no inventory or reference row changes.
