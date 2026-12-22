@@ -1830,9 +1830,10 @@ fn main() {
                             .filter(|t| texture_dimension(t) == *dim);
                         let (source, view) = if let Some(texture) = actual.filter(|_| wanted == has)
                         {
-                            let tex_format = texture.texture.format();
+                            let view = self.sampled_texture_view(texture, space);
+                            let view_format = view.texture().format();
                             if gpu.filterable_textures[resource_index]
-                                && tex_format.sample_type(None, Some(self.gpu.device.features()))
+                                && view_format.sample_type(None, Some(self.gpu.device.features()))
                                     == Some(wgpu::TextureSampleType::Float { filterable: false })
                             {
                                 self.warn_once(
@@ -1843,17 +1844,14 @@ fn main() {
                                         handle,
                                     ),
                                     || format!(
-                                        "kernel `{}`: texture `{}` expects a filterable float texture, but render texture {handle} has unfilterable format {tex_format:?} on this device: the dispatch is skipped",
+                                        "kernel `{}`: texture `{}` expects a filterable float texture, but render texture {handle} has unfilterable format {view_format:?} on this device: the dispatch is skipped",
                                         d.kernel,
                                         r.name,
                                     ),
                                 );
                                 return None;
                             }
-                            (
-                                Some(texture.texture.clone()),
-                                self.sampled_texture_view(texture, space),
-                            )
+                            (Some(texture.texture.clone()), view)
                         } else {
                             if handle != 0 && (wanted.is_some() || has.is_some()) {
                                 self.warn_once(
@@ -2684,7 +2682,7 @@ fn find_top_level_binding_vars<'a>(tokens: &[WgslTok<'a>]) -> FxHashMap<u32, (&'
                 }
                 if depth == 0 && j - 1 == arg_start + 1 {
                     if let WgslTokKind::Number(num) = tokens[arg_start].kind {
-                        let parsed = num.trim_end_matches(['u', 'i']).parse::<u32>().ok();
+                        let parsed = parse_wgsl_u32(num);
                         if attr == "group" {
                             group = parsed;
                         } else if attr == "binding" {
@@ -2832,7 +2830,18 @@ fn analyze_non_filtering_bindings(compiled: &CompiledKernel) -> (Vec<bool>, Vec<
                 comparison: false,
                 unfiltered,
             } => {
-                let inline_point = texture.is_none()
+                // `unbound-shaders` populates `texture = Some(...)` whenever a sampler name
+                // starts with `sampler_` / `sampler` (including Unity's inline samplers such as
+                // `sampler_PointClamp`). Treat it as an inline point sampler only when no texture
+                // resource in this kernel matches that name so a bound texture's runtime sampler
+                // state can never be overridden.
+                let has_matching_texture = texture.as_deref().is_some_and(|t| {
+                    compiled.resources.iter().any(|res| {
+                        matches!(res.kind, ResourceKind::Texture { .. })
+                            && (res.name == t || res.name.strip_prefix('_') == Some(t))
+                    })
+                });
+                let inline_point = !has_matching_texture
                     && matches!(
                         unbound_shaders::InlineSampler::parse(&r.name),
                         Ok(Some(state)) if state.filter == 0
@@ -4438,6 +4447,118 @@ fn main() {
             "_LoadOnly is non-filterable while _Depth/_Color stay filterable due to shared linear sampler"
         );
         assert_eq!(non_filt_samp, vec![false, false, false, false]);
+
+        // 1b. Inline point sampler (`sampler_PointClamp` with `texture: Some("PointClamp")` as
+        // reflected by `unbound-shaders`) lowers `textureSampleLevel` to non-filterable, while a
+        // negative control with a matching `_PointClamp` texture resource keeps both filtering.
+        let inline_point_wgsl = r#"
+@group(0) @binding(0) var _Src: texture_2d<f32>;
+@group(0) @binding(1) var sampler_PointClamp: sampler;
+@group(0) @binding(2) var _Mixed: texture_2d<f32>;
+@group(0) @binding(3) var sampler_LinearClamp: sampler;
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let a = textureSampleLevel(_Src, sampler_PointClamp, vec2<f32>(0.5, 0.5), 0.0);
+    let b = textureSampleLevel(_Mixed, sampler_PointClamp, vec2<f32>(0.5, 0.5), 0.0);
+    let c = textureSampleLevel(_Mixed, sampler_LinearClamp, vec2<f32>(0.5, 0.5), 0.0);
+    _ = a + b + c;
+}
+"#;
+        let inline_point_compiled = CompiledKernel {
+            wgsl: inline_point_wgsl.into(),
+            entry: "main".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: Vec::new(),
+            resources: vec![
+                unbound_shaders::compute::KernelResource {
+                    name: "_Src".into(),
+                    binding: 0,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "sampler_PointClamp".into(),
+                    binding: 1,
+                    kind: ResourceKind::Sampler {
+                        texture: Some("PointClamp".into()),
+                        comparison: false,
+                        unfiltered: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_Mixed".into(),
+                    binding: 2,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "sampler_LinearClamp".into(),
+                    binding: 3,
+                    kind: ResourceKind::Sampler {
+                        texture: Some("LinearClamp".into()),
+                        comparison: false,
+                        unfiltered: false,
+                    },
+                },
+            ],
+            keywords: Vec::new(),
+        };
+        let (pt_filt, pt_non_filt_samp) = analyze_non_filtering_bindings(&inline_point_compiled);
+        assert_eq!(
+            pt_filt,
+            vec![false, false, true, false],
+            "_Src sampled only with inline sampler_PointClamp lowers to non-filterable; _Mixed stays filterable"
+        );
+        assert_eq!(pt_non_filt_samp, vec![false, true, false, false]);
+
+        // Negative control: if a texture named `_PointClamp` exists in the kernel, `sampler_PointClamp`
+        // pairs with that texture's runtime sampler state and must NOT be treated as inline point.
+        let paired_point_wgsl = r#"
+@group(0) @binding(0) var _PointClamp: texture_2d<f32>;
+@group(0) @binding(1) var sampler_PointClamp: sampler;
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let a = textureSampleLevel(_PointClamp, sampler_PointClamp, vec2<f32>(0.5, 0.5), 0.0);
+    _ = a;
+}
+"#;
+        let paired_point_compiled = CompiledKernel {
+            wgsl: paired_point_wgsl.into(),
+            entry: "main".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: Vec::new(),
+            resources: vec![
+                unbound_shaders::compute::KernelResource {
+                    name: "_PointClamp".into(),
+                    binding: 0,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "sampler_PointClamp".into(),
+                    binding: 1,
+                    kind: ResourceKind::Sampler {
+                        texture: Some("PointClamp".into()),
+                        comparison: false,
+                        unfiltered: false,
+                    },
+                },
+            ],
+            keywords: Vec::new(),
+        };
+        let (paired_filt, paired_non_filt_samp) =
+            analyze_non_filtering_bindings(&paired_point_compiled);
+        assert_eq!(paired_filt, vec![true, false]);
+        assert_eq!(paired_non_filt_samp, vec![false, false]);
 
         // 2. Real GPU test on a device WITHOUT FLOAT32_FILTERABLE: gather + load R32Float.
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
