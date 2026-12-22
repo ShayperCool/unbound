@@ -4867,6 +4867,17 @@ pub(crate) fn generate_ios_xcode_project(
             }
         }
     }
+    let baked_rp_globals = if !args.skip_scripts {
+        bake_ios_rp_global_settings(
+            &project,
+            sdk,
+            &unbound_data_dir,
+            &mut managed_runtime,
+            &mut editor_domain_prepared,
+        )?
+    } else {
+        BTreeMap::new()
+    };
     let asset_summary = if !args.skip_scripts {
         let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<
             BTreeMap<String, crate::build_ios_assets::ScriptedIosAssetOutput>,
@@ -4874,23 +4885,13 @@ pub(crate) fn generate_ios_xcode_project(
             if reqs.is_empty() {
                 return Ok(BTreeMap::new());
             }
-            if !editor_domain_prepared
-                && let crate::execute_method::RuntimeHandle::Owned(owned_slot) =
-                    &mut managed_runtime
-            {
-                let prep = crate::build_callbacks::prepare_editor_build_callbacks(
-                    &project,
-                    "iOS",
-                    Some(sdk.unity_sdk_version()),
-                    &[],
-                    true,
-                    false,
-                    false,
-                    owned_slot,
-                )?;
-                editor_domain_prepared = prep.editor_domain_loaded;
-            }
-            let Some(runtime) = managed_runtime.as_ref().filter(|_| editor_domain_prepared) else {
+            let Some(runtime) = ensure_ios_editor_domain(
+                &project,
+                sdk,
+                &mut managed_runtime,
+                &mut editor_domain_prepared,
+            )?
+            else {
                 return Ok(BTreeMap::new());
             };
             #[derive(Deserialize)]
@@ -4943,11 +4944,12 @@ pub(crate) fn generate_ios_xcode_project(
             }
             Ok(out)
         };
-        crate::build_ios_assets::pack_ios_assets_with_options(
+        crate::build_ios_assets::pack_ios_assets_with_rp_globals(
             &project,
             &unbound_data_dir,
             &args.scenes,
             &post_preprocess_preloaded_assets,
+            &baked_rp_globals,
             Some(&mut import_scripted),
         )?
     } else {
@@ -8677,6 +8679,101 @@ fn prepare_ios_build_callbacks(
             )
         }
     }
+}
+
+fn ensure_ios_editor_domain<'a>(
+    project: &Project,
+    sdk: IosSdk,
+    managed_runtime: &'a mut crate::execute_method::RuntimeHandle<'_>,
+    editor_domain_prepared: &mut bool,
+) -> Result<Option<&'a unbound_host::ManagedRuntime>> {
+    if !*editor_domain_prepared
+        && let crate::execute_method::RuntimeHandle::Owned(owned_slot) = managed_runtime
+    {
+        let prep = crate::build_callbacks::prepare_editor_build_callbacks(
+            project,
+            "iOS",
+            Some(sdk.unity_sdk_version()),
+            &[],
+            true,
+            false,
+            false,
+            owned_slot,
+        )?;
+        *editor_domain_prepared = prep.editor_domain_loaded;
+    }
+    Ok(managed_runtime.as_ref().filter(|_| *editor_domain_prepared))
+}
+
+/// Populates missing `IRenderPipelineGraphicsSettings` containers (such as URP's
+/// `ScreenSpaceAmbientOcclusionPersistentResources` shader and BlueNoise textures) on each
+/// `RenderPipelineGlobalSettings` asset registered in `ProjectSettings/GraphicsSettings.asset`,
+/// returning `guid -> populated Unity YAML` for `pack_ios_assets_with_rp_globals`.
+fn bake_ios_rp_global_settings(
+    project: &Project,
+    sdk: IosSdk,
+    unbound_data_dir: &Path,
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
+    editor_domain_prepared: &mut bool,
+) -> Result<BTreeMap<String, String>> {
+    let global_guids = crate::desktop_pack_helpers::collect_rp_global_settings_guids(project);
+    if global_guids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(runtime) =
+        ensure_ios_editor_domain(project, sdk, managed_runtime, editor_domain_prepared)?
+    else {
+        return Ok(BTreeMap::new());
+    };
+
+    let bake_dir = unbound_data_dir.join(".rp_global_bake");
+    fs::create_dir_all(&bake_dir)?;
+    let mut items = Vec::with_capacity(global_guids.len());
+    let mut expected_paths: Vec<(String, PathBuf)> = Vec::with_capacity(global_guids.len());
+    for guid in &global_guids {
+        let out_path = bake_dir.join(format!("{guid}.asset"));
+        items.push(json!({
+            "guid": guid,
+            "outputPath": out_path.to_string_lossy(),
+        }));
+        expected_paths.push((guid.clone(), out_path));
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct BakeRpGlobalsResp {
+        #[serde(default)]
+        baked_guids: Vec<String>,
+    }
+    let call_res: Result<BakeRpGlobalsResp> = runtime
+        .call("bake-rp-global-settings", &json!({ "assets": items }))
+        .context("populating RenderPipelineGlobalSettings assets for iOS player");
+
+    let mut out = BTreeMap::new();
+    if let Ok(resp) = &call_res {
+        let baked_set: BTreeSet<String> = resp
+            .baked_guids
+            .iter()
+            .map(|g| g.to_ascii_lowercase())
+            .collect();
+        for (guid, path) in &expected_paths {
+            if baked_set.contains(guid)
+                && let Ok(yaml) = fs::read_to_string(path)
+                && !yaml.is_empty()
+            {
+                out.insert(guid.clone(), yaml);
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(&bake_dir);
+    call_res?;
+    if !out.is_empty() {
+        println!(
+            "Populated {} RenderPipelineGlobalSettings asset(s) for iOS",
+            out.len()
+        );
+    }
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]

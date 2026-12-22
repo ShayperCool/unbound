@@ -51,6 +51,35 @@ pub(crate) struct SynthesizedRpGlobal {
     pub(crate) output_path: String,
 }
 
+/// Returns all `RenderPipelineGlobalSettings` asset GUIDs registered in
+/// `ProjectSettings/GraphicsSettings.asset` (`m_RenderPipelineGlobalSettingsMap`).
+pub(crate) fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
+    let graphics_path = project.root.join("ProjectSettings/GraphicsSettings.asset");
+    let Ok(docs) = unbound_scene::read_documents(&graphics_path) else {
+        return BTreeSet::new();
+    };
+    let mut global_guids: BTreeSet<String> = BTreeSet::new();
+    for doc in &docs {
+        if let Some(map) = doc
+            .body
+            .get("m_RenderPipelineGlobalSettingsMap")
+            .and_then(unbound_yaml::Value::as_map)
+        {
+            for (_, val) in map.iter() {
+                if let Some(g) = val
+                    .get("guid")
+                    .and_then(unbound_yaml::Value::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    global_guids.insert(g);
+                }
+            }
+        }
+    }
+    global_guids
+}
+
 /// Returns all custom `RenderPipelineAsset` GUIDs configured in `GraphicsSettings.asset`
 /// (`m_CustomRenderPipeline`) and `QualitySettings.asset` (`m_QualitySettings[*].customRenderPipeline`).
 pub(crate) fn collect_custom_render_pipeline_guids(project: &Project) -> Vec<String> {

@@ -918,9 +918,14 @@ pub(crate) fn build_desktop_with_runtime(
         std::env::temp_dir().join(format!("unbound-desktop-sico-hier-{}", std::process::id())),
     );
     if !args.skip_scripts {
-        let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
-            || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
-            || has_desktop_scripted_importer_assets(&asset_db, &project_root, &pack_result.assets);
+        let needs_editor_bake =
+            !crate::desktop_pack_helpers::collect_rp_global_settings_guids(&project).is_empty()
+                || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
+                || has_desktop_scripted_importer_assets(
+                    &asset_db,
+                    &project_root,
+                    &pack_result.assets,
+                );
         if needs_editor_bake && !editor_domain_prepared {
             if let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime {
                 let prep = crate::build_callbacks::prepare_editor_build_callbacks(
@@ -1903,33 +1908,6 @@ fn stage_vfx_package_runtime_shaders(
     Ok(())
 }
 
-fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
-    let graphics_path = project.root.join("ProjectSettings/GraphicsSettings.asset");
-    let Ok(docs) = unbound_scene::read_documents(&graphics_path) else {
-        return BTreeSet::new();
-    };
-    let mut global_guids: BTreeSet<String> = BTreeSet::new();
-    for doc in &docs {
-        if let Some(map) = doc
-            .body
-            .get("m_RenderPipelineGlobalSettingsMap")
-            .and_then(unbound_yaml::Value::as_map)
-        {
-            for (_, val) in map.iter() {
-                if let Some(g) = val
-                    .get("guid")
-                    .and_then(unbound_yaml::Value::as_str)
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| s.len() == 32)
-                {
-                    global_guids.insert(g);
-                }
-            }
-        }
-    }
-    global_guids
-}
-
 /// Populates missing `IRenderPipelineGraphicsSettings` containers on every
 /// `RenderPipelineGlobalSettings` asset registered in `ProjectSettings/GraphicsSettings.asset`
 /// (matching the Editor's build pipeline) and stages any newly referenced resources (such as
@@ -1943,7 +1921,7 @@ fn bake_desktop_rp_global_settings(
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
 ) -> Result<Vec<(String, String, i64)>> {
-    let global_guids = collect_rp_global_settings_guids(project);
+    let global_guids = crate::desktop_pack_helpers::collect_rp_global_settings_guids(project);
     let custom_rp_guids =
         crate::desktop_pack_helpers::collect_custom_render_pipeline_guids(project);
     let uses_custom_rp = !custom_rp_guids.is_empty();

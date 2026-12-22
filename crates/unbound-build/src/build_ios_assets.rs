@@ -555,6 +555,25 @@ pub fn pack_ios_assets_with_options(
     post_preprocess_preloaded_assets: &[(String, i64)],
     scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
+    let empty_rp_globals = BTreeMap::new();
+    pack_ios_assets_with_rp_globals(
+        project,
+        unbound_data_dir,
+        override_scenes,
+        post_preprocess_preloaded_assets,
+        &empty_rp_globals,
+        scripted_importer,
+    )
+}
+
+pub fn pack_ios_assets_with_rp_globals(
+    project: &Project,
+    unbound_data_dir: &Path,
+    override_scenes: &[String],
+    post_preprocess_preloaded_assets: &[(String, i64)],
+    baked_rp_globals: &BTreeMap<String, String>,
+    scripted_importer: Option<ScriptedImporterFn<'_>>,
+) -> Result<IosAssetPackSummary> {
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
     let models_out = assets_out.join("models");
@@ -836,6 +855,57 @@ pub fn pack_ios_assets_with_options(
 
     let mut worklist: VecDeque<PathBuf> = files.into_iter().collect();
     let mut seen_files: BTreeSet<PathBuf> = worklist.iter().cloned().collect();
+
+    // Enqueue any RenderPipelineGlobalSettings assets populated by `bake-rp-global-settings`
+    // along with all transitive YAML/asset GUIDs they newly reference (e.g. URP SSAO shader and
+    // BlueNoise textures), so they are packed into `.utex`/`.udoc` and preserved under NativeAOT.
+    if !baked_rp_globals.is_empty() {
+        let mut ref_queue: VecDeque<String> = VecDeque::new();
+        let mut visited_refs: BTreeSet<String> = BTreeSet::new();
+        for (guid, yaml) in baked_rp_globals {
+            let lower = guid.to_ascii_lowercase();
+            if visited_refs.insert(lower.clone()) {
+                ref_queue.push_back(lower);
+            }
+            for ref_guid in crate::build_desktop::scan_yaml_guid_references(yaml) {
+                if visited_refs.insert(ref_guid.clone()) {
+                    ref_queue.push_back(ref_guid);
+                }
+            }
+        }
+        let mut extra_rp_guids: Vec<String> = Vec::new();
+        while let Some(ref_guid) = ref_queue.pop_front() {
+            extra_rp_guids.push(ref_guid.clone());
+            if let Some(target_path) = guid_map.get(&ref_guid)
+                && target_path.is_file()
+                && !target_path.starts_with(&project_settings_root)
+                && let Some(ext) = target_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_ascii_lowercase())
+                && is_guid_scannable_ext(&ext)
+                && let Ok(text) = fs::read_to_string(target_path)
+            {
+                for nested in crate::build_desktop::scan_yaml_guid_references(&text) {
+                    if visited_refs.insert(nested.clone()) {
+                        ref_queue.push_back(nested);
+                    }
+                }
+            }
+        }
+        if !extra_rp_guids.is_empty() {
+            enqueue_discovered_model_guids(
+                &extra_rp_guids,
+                &guid_map,
+                &project_settings_root,
+                &mut summary.reachable_guids,
+                &mut seen_files,
+                &mut worklist,
+                &mut discovered_shaders,
+                &mut discovered_shaders_set,
+            );
+        }
+    }
 
     struct PendingScriptedEntry {
         req: ScriptedIosAssetRequest,
@@ -1146,7 +1216,12 @@ pub fn pack_ios_assets_with_options(
                 packed_kind = Some("prefab");
             }
         } else if is_yaml_doc_asset_ext(&ext) {
-            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
+            let parsed_docs = if let Some(baked_yaml) = baked_rp_globals.get(&guid) {
+                unbound_yaml::parse_documents(baked_yaml).ok()
+            } else {
+                load_or_parse_yaml_docs(&doc_loader, path).ok()
+            };
+            if let Some(docs) = parsed_docs
                 && !docs.is_empty()
             {
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
@@ -5145,5 +5220,142 @@ InputManager:
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn pack_ios_assets_applies_baked_rp_global_settings_and_transitive_refs() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_baked_rp_globals_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets_dir = dir.join("Assets");
+        let ps_dir = dir.join("ProjectSettings");
+        fs::create_dir_all(&assets_dir).unwrap();
+        fs::create_dir_all(&ps_dir).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(
+            dir.join("Packages/manifest.json"),
+            "{ \"dependencies\": {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            ps_dir.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let rp_global_guid = "1111111111111111111111111111111a";
+        let noise_guid = "2222222222222222222222222222222b";
+        let shader_guid = "3333333333333333333333333333333c";
+
+        fs::write(
+            ps_dir.join("GraphicsSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!30 &1\nGraphicsSettings:\n  m_RenderPipelineGlobalSettingsMap:\n    UnityEngine.Rendering.Universal.UniversalRenderPipeline: {{fileID: 11400000, guid: {rp_global_guid}, type: 2}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Unpopulated global settings on disk (lacks SSAO persistent resources).
+        fs::write(
+            assets_dir.join("URPGlobalSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: URPGlobalSettings\n  m_Settings:\n    m_SettingsList:\n      m_List: []\n",
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("URPGlobalSettings.asset.meta"),
+            format!("fileFormatVersion: 2\nguid: {rp_global_guid}\n"),
+        )
+        .unwrap();
+
+        // Texture and shader only referenced AFTER bake-rp-global-settings populates resources.
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([64, 128, 192, 255]));
+        img.save(assets_dir.join("BlueNoise.png")).unwrap();
+        fs::write(
+            assets_dir.join("BlueNoise.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {noise_guid}\nTextureImporter:\n  textureType: 0\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("MockSSAO.shader"),
+            "Shader \"Hidden/Mock/SSAO\" { SubShader { Pass {} } }\n",
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("MockSSAO.shader.meta"),
+            format!("fileFormatVersion: 2\nguid: {shader_guid}\n"),
+        )
+        .unwrap();
+
+        // Minimal scene so reachability walk is active (non-empty build scene list).
+        let scene_guid = "4444444444444444444444444444444d";
+        fs::write(
+            assets_dir.join("Main.unity"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: Root\n",
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            ps_dir.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        let populated_yaml = format!(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: URPGlobalSettings\n  m_Settings:\n    m_SettingsList:\n      m_List:\n      - rid: 1001\n  references:\n    version: 2\n    RefIds:\n    - rid: 1001\n      type: {{class: ScreenSpaceAmbientOcclusionPersistentResources, ns: UnityEngine.Rendering.Universal, asm: Unity.RenderPipelines.Universal.Runtime}}\n      data:\n        m_Shader: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n        m_BlueNoise256Textures:\n        - {{fileID: 2800000, guid: {noise_guid}, type: 3}}\n"
+        );
+        let mut baked = BTreeMap::new();
+        baked.insert(rp_global_guid.to_string(), populated_yaml);
+
+        let out_baked = dir.join("out_baked");
+        let summary = pack_ios_assets_with_rp_globals(&project, &out_baked, &[], &[], &baked, None)
+            .expect("pack iOS assets with baked RP globals");
+
+        assert!(
+            summary.reachable_guids.contains(noise_guid),
+            "BlueNoise texture referenced by baked RP global settings must be reachable"
+        );
+        assert!(
+            summary.serialize_reference_types.contains(&(
+                "Unity.RenderPipelines.Universal.Runtime".to_string(),
+                "UnityEngine.Rendering.Universal.ScreenSpaceAmbientOcclusionPersistentResources"
+                    .to_string()
+            )),
+            "populated [SerializeReference] types must be preserved for NativeAOT trimming"
+        );
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_baked.join("resources.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            res_json.assets.get(noise_guid).map(|a| a.kind.as_str()),
+            Some("texture"),
+            "transitive BlueNoise texture must be packed"
+        );
+        assert_eq!(
+            res_json.shader_guids.get(shader_guid).map(String::as_str),
+            Some("Hidden/Mock/SSAO"),
+            "transitive shader must be registered in shader_guids"
+        );
+
+        // Control: without baked RP globals, unreferenced BlueNoise texture is not packed.
+        let out_ctrl = dir.join("out_ctrl");
+        let ctrl_summary =
+            pack_ios_assets_with_options(&project, &out_ctrl, &[], &[], None).expect("control");
+        assert!(
+            !ctrl_summary.reachable_guids.contains(noise_guid),
+            "control: unbaked RP global settings should not reference BlueNoise"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
