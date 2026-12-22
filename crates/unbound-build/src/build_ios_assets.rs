@@ -489,12 +489,30 @@ pub struct ScriptedIosAssetRequest {
     pub file: String,
     pub importer_guid: String,
     pub importer_file_id: i64,
+    pub sico_output_path: String,
+}
+
+/// Output produced by evaluating a `ScriptedImporter` asset for iOS packaging.
+#[derive(Debug, Clone)]
+pub enum ScriptedIosAssetOutput {
+    /// Unity YAML documents (`docs/<guid>.udoc`, `kind = "yaml"`).
+    Yaml { main_file_id: i64, yaml: String },
+    /// Compressed binary `SICZ`/`SICO` artifact (`raw/<guid>.sico`, `kind = "sico"`), used for
+    /// scripted assets producing `Texture2D`, `Sprite`, `Mesh`, or `GameObject` hierarchies (such
+    /// as `PSDImporter` sprite atlases).
+    Sico {
+        main_file_id: i64,
+        sico_path: PathBuf,
+        external_guids: Vec<String>,
+    },
 }
 
 /// Callback invoked by `pack_ios_assets_with_scripted` to evaluate `ScriptedImporter` assets in the
-/// Editor managed runtime and return `guid -> (main_file_id, unity_yaml)`.
+/// Editor managed runtime and return `guid -> ScriptedIosAssetOutput`.
 pub type ScriptedImporterFn<'a> =
-    &'a mut dyn FnMut(&[ScriptedIosAssetRequest]) -> Result<BTreeMap<String, (i64, String)>>;
+    &'a mut dyn FnMut(
+        &[ScriptedIosAssetRequest],
+    ) -> Result<BTreeMap<String, ScriptedIosAssetOutput>>;
 
 /// Scans the Unity project (`Assets/` and resolved `Packages/`) via `Project::asset_db()` and
 /// packs textures (canonical `unbound_bundle::utex` ASTC/RGBA8), models (canonical
@@ -821,6 +839,7 @@ pub fn pack_ios_assets_with_options(
         resource_path: Option<String>,
         ext: String,
         src_path: PathBuf,
+        meta_val: unbound_yaml::Value,
     }
     fn queue_shadergraph_scripted_entry(
         guid: &str,
@@ -848,10 +867,12 @@ pub fn pack_ios_assets_with_options(
                     .map(|r| r.guid.to_string().to_ascii_lowercase())
                     .unwrap_or_default(),
                 importer_file_id: script_ref.map(|r| r.file_id).unwrap_or(0),
+                sico_output_path: String::new(),
             },
             resource_path: None,
             ext: ext.to_string(),
             src_path: path.to_path_buf(),
+            meta_val: meta_val.clone(),
         });
     }
     let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
@@ -996,10 +1017,11 @@ pub fn pack_ios_assets_with_options(
         }
 
         // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
-        // certificate/key or data importers producing ScriptableObjects). UI Toolkit text assets
-        // (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at runtime by `UiImporters`.
-        if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
-            && !is_model_asset_ext(&ext)
+        // certificate/key importers, data importers producing ScriptableObjects, or `PSDImporter`
+        // sprite atlases whose `.meta` uses `ScriptedImporter:` instead of `TextureImporter:`).
+        // UI Toolkit text assets (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at
+        // runtime by `UiImporters`.
+        if !is_model_asset_ext(&ext)
             && ext != "mat"
             && ext != "prefab"
             && !is_yaml_doc_asset_ext(&ext)
@@ -1013,6 +1035,10 @@ pub fn pack_ios_assets_with_options(
             && !script_ref.guid.is_zero()
         {
             if seen_scripted_guids.insert(guid.clone()) {
+                let sico_output_path = raw_out
+                    .join(format!("{guid}.sico"))
+                    .to_string_lossy()
+                    .into_owned();
                 pending_scripted.push(PendingScriptedEntry {
                     req: ScriptedIosAssetRequest {
                         guid,
@@ -1020,10 +1046,12 @@ pub fn pack_ios_assets_with_options(
                         file: path.to_string_lossy().into_owned(),
                         importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
                         importer_file_id: script_ref.file_id,
+                        sico_output_path,
                     },
                     resource_path,
                     ext,
                     src_path: path.clone(),
+                    meta_val: meta_val.clone(),
                 });
             }
             continue;
@@ -1313,30 +1341,79 @@ pub fn pack_ios_assets_with_options(
             let mut raw_rel = String::new();
             let mut main_file_id = 0i64;
 
-            if let Some((fid, yaml)) = imported_map.get(&guid)
-                && let Ok(docs) = unbound_yaml::parse_documents(yaml)
-                && !docs.is_empty()
-            {
-                extra_guids.clear();
-                crate::asset_discovery::scan_guid_references(yaml.as_bytes(), &mut extra_guids);
-                for eg in &extra_guids {
-                    summary
-                        .reachable_guids
-                        .insert(eg.to_string().to_ascii_lowercase());
+            match imported_map.get(&guid) {
+                Some(ScriptedIosAssetOutput::Sico {
+                    main_file_id: fid,
+                    sico_path,
+                    external_guids,
+                }) if sico_path.is_file() => {
+                    let target_path = raw_out.join(format!("{guid}.sico"));
+                    if sico_path != &target_path {
+                        fs::copy(sico_path, &target_path)?;
+                    }
+                    for eg in external_guids {
+                        let lower = eg.to_ascii_lowercase();
+                        if !lower.is_empty() {
+                            summary.reachable_guids.insert(lower);
+                        }
+                    }
+                    raw_rel = format!("raw/{guid}.sico");
+                    main_file_id = *fid;
+                    packed_kind = Some("sico");
                 }
-                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
-                doc_rel = format!("docs/{guid}.udoc");
-                main_file_id = *fid;
-                summary.packed_doc_count += 1;
-                packed_kind = Some("yaml");
-            } else if is_text_asset_ext(&item.ext)
-                && let Ok(bytes) = fs::read(&item.src_path)
-            {
-                fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
-                raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some(text_asset_kind(&item.ext));
+                Some(ScriptedIosAssetOutput::Yaml {
+                    main_file_id: fid,
+                    yaml,
+                }) => {
+                    if let Ok(docs) = unbound_yaml::parse_documents(yaml)
+                        && !docs.is_empty()
+                    {
+                        extra_guids.clear();
+                        crate::asset_discovery::scan_guid_references(
+                            yaml.as_bytes(),
+                            &mut extra_guids,
+                        );
+                        for eg in &extra_guids {
+                            summary
+                                .reachable_guids
+                                .insert(eg.to_string().to_ascii_lowercase());
+                        }
+                        collect_serialize_reference_types(
+                            &docs,
+                            &mut summary.serialize_reference_types,
+                        );
+                        let bin =
+                            unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+                        fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
+                        doc_rel = format!("docs/{guid}.udoc");
+                        main_file_id = *fid;
+                        summary.packed_doc_count += 1;
+                        packed_kind = Some("yaml");
+                    }
+                }
+                _ => {
+                    if unbound_assets::texture::EXTENSIONS.contains(&item.ext.as_str()) {
+                        if let Err(err) = pack_single_texture(
+                            &item.src_path,
+                            &guid,
+                            &item.meta_val,
+                            &tex_out,
+                            Some(&tex_cache_dir),
+                            &mut index,
+                            &mut summary,
+                        ) {
+                            tracing::warn!("skipping fallback iOS texture {}: {err:#}", rel_str);
+                        } else {
+                            packed_kind = Some("texture");
+                        }
+                    } else if is_text_asset_ext(&item.ext)
+                        && let Ok(bytes) = fs::read(&item.src_path)
+                    {
+                        fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
+                        raw_rel = format!("raw/{guid}.bin");
+                        packed_kind = Some(text_asset_kind(&item.ext));
+                    }
+                }
             }
 
             if let Some(kind) = packed_kind {
@@ -4007,12 +4084,13 @@ InputManager:
         let project = Project::open(&dir).expect("open temp project");
         let out_dir = dir.join("out");
         let mut seen_scripted: Vec<String> = Vec::new();
-        let mut cb = |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
-            for r in reqs {
-                seen_scripted.push(r.path.clone());
-            }
-            Ok(BTreeMap::new())
-        };
+        let mut cb =
+            |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, ScriptedIosAssetOutput>> {
+                for r in reqs {
+                    seen_scripted.push(r.path.clone());
+                }
+                Ok(BTreeMap::new())
+            };
         let summary = pack_ios_assets_with_scripted(&project, &out_dir, Some(&mut cb))
             .expect("pack iOS assets");
         assert!(summary.resource_count >= 1);
@@ -4138,12 +4216,13 @@ InputManager:
         let project = Project::open(&dir).expect("open temp project");
         let out_dir = dir.join("out");
         let mut seen_scripted: Vec<String> = Vec::new();
-        let mut cb = |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
-            for r in reqs {
-                seen_scripted.push(r.path.clone());
-            }
-            Ok(BTreeMap::new())
-        };
+        let mut cb =
+            |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, ScriptedIosAssetOutput>> {
+                for r in reqs {
+                    seen_scripted.push(r.path.clone());
+                }
+                Ok(BTreeMap::new())
+            };
         pack_ios_assets_with_scripted(&project, &out_dir, Some(&mut cb)).expect("pack iOS assets");
 
         assert!(
@@ -4882,6 +4961,139 @@ InputManager:
         );
         assert!(updated.shader_headers.contains_key("Custom/Unlit"));
         assert!(updated.shader_names.contains(&"Custom/Unlit".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_packs_scripted_importer_psd_as_sico_and_falls_back_without_callback() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_scripted_psd_sico_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets_dir = dir.join("Assets/UI");
+        fs::create_dir_all(&assets_dir).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(dir.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let psd_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1";
+        let png_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb2";
+        let ext_guid = "ccccccccccccccccccccccccccccccc3";
+        // Minimal 4x4 PNG for the TextureImporter control and fallback test.
+        let mut img = image::RgbaImage::new(4, 4);
+        for p in img.pixels_mut() {
+            *p = image::Rgba([200, 100, 50, 255]);
+        }
+        let png_path = assets_dir.join("Plain.png");
+        img.save(&png_path).unwrap();
+        fs::write(
+            assets_dir.join("Plain.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {png_guid}\nTextureImporter:\n  spriteMode: 1\n"),
+        )
+        .unwrap();
+
+        // PSD backed by a ScriptedImporter (e.g. PSDImporter sprite atlas).
+        let psd_path = assets_dir.join("Atlas.psd");
+        fs::write(&psd_path, b"8BPS_dummy").unwrap();
+        fs::write(
+            assets_dir.join("Atlas.psd.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {psd_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: ddddddddddddddddddddddddddddddd4, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        let out_dir = dir.join("out_sico");
+        let mut seen_scripted: Vec<String> = Vec::new();
+        let mut cb =
+            |reqs: &[ScriptedIosAssetRequest]| -> Result<BTreeMap<String, ScriptedIosAssetOutput>> {
+                let mut out = BTreeMap::new();
+                for r in reqs {
+                    seen_scripted.push(r.path.clone());
+                    if r.guid == psd_guid {
+                        assert!(
+                            !r.sico_output_path.is_empty(),
+                            "sico_output_path must be set for ScriptedImporter assets"
+                        );
+                        let p = PathBuf::from(&r.sico_output_path);
+                        if let Some(parent) = p.parent() {
+                            fs::create_dir_all(parent)?;
+                        }
+                        fs::write(&p, b"SICZ_TEST_PAYLOAD")?;
+                        out.insert(
+                            r.guid.clone(),
+                            ScriptedIosAssetOutput::Sico {
+                                main_file_id: 2800000,
+                                sico_path: p,
+                                external_guids: vec![ext_guid.to_string()],
+                            },
+                        );
+                    }
+                }
+                Ok(out)
+            };
+
+        let summary = pack_ios_assets_with_scripted(&project, &out_dir, Some(&mut cb))
+            .expect("pack iOS assets with scripted callback");
+        assert!(
+            seen_scripted.iter().any(|p| p.ends_with("Atlas.psd")),
+            "ScriptedImporter .psd must be routed to scripted importer callback: {seen_scripted:?}"
+        );
+        assert!(
+            !seen_scripted.iter().any(|p| p.ends_with("Plain.png")),
+            "TextureImporter .png control must not be routed to scripted importer: {seen_scripted:?}"
+        );
+        assert!(
+            summary.reachable_guids.contains(ext_guid),
+            "SICO external GUIDs must be recorded as reachable"
+        );
+
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_dir.join("resources.json")).unwrap())
+                .unwrap();
+        let atlas = res_json.assets.get(psd_guid).expect("sico atlas entry");
+        assert_eq!(atlas.kind, "sico");
+        assert_eq!(atlas.main_file_id, 2800000);
+        assert_eq!(atlas.raw_path, format!("raw/{psd_guid}.sico"));
+        assert_eq!(
+            fs::read(out_dir.join(&atlas.raw_path)).unwrap(),
+            b"SICZ_TEST_PAYLOAD"
+        );
+
+        let plain = res_json.assets.get(png_guid).expect("plain png entry");
+        assert_eq!(plain.kind, "texture");
+
+        // Fallback control: a valid PNG whose .meta declares ScriptedImporter falls back to
+        // texture packing when no scripted_importer callback is supplied.
+        let fallback_guid = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeee5";
+        img.save(assets_dir.join("Fallback.png")).unwrap();
+        fs::write(
+            assets_dir.join("Fallback.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {fallback_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: ddddddddddddddddddddddddddddddd4, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        let project2 = Project::open(&dir).expect("reopen temp project");
+        let out_fallback = dir.join("out_fallback");
+        pack_ios_assets_with_scripted(&project2, &out_fallback, None)
+            .expect("pack iOS assets without callback");
+        let res_fb: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out_fallback.join("resources.json")).unwrap())
+                .unwrap();
+        let fb = res_fb
+            .assets
+            .get(fallback_guid)
+            .expect("fallback texture entry");
+        assert_eq!(fb.kind, "texture");
 
         let _ = fs::remove_dir_all(&dir);
     }

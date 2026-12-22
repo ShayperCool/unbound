@@ -108,6 +108,7 @@ internal sealed class ImportScriptedAssetItem
     public string File { get; set; } = "";
     public string ImporterGuid { get; set; } = "";
     public long ImporterFileId { get; set; } = 11500000;
+    public string SicoOutputPath { get; set; } = "";
 }
 
 internal sealed class ImportScriptedAssetsRequest
@@ -120,6 +121,8 @@ internal sealed class ImportedScriptedAssetResult
     public string Guid { get; set; } = "";
     public long MainFileId { get; set; }
     public string Yaml { get; set; } = "";
+    public string SicoPath { get; set; } = "";
+    public List<string> ExternalGuids { get; set; } = new();
 }
 
 internal sealed class ImportScriptedAssetsResponse
@@ -1477,28 +1480,76 @@ public static class BuildCallbacksHost
                         AssetDatabaseRuntime.LoadFile(item.Guid);
                         continue;
                     }
-                    string assetPath = !string.IsNullOrEmpty(item.Path) && File.Exists(item.Path)
-                        ? item.Path
-                        : item.File;
-                    var info = new AssetDatabaseRuntime.AssetInfo
+                    var loaded = AssetDatabaseRuntime.LoadFile(item.Guid);
+                    if (loaded == null || loaded.Objects.Count == 0)
                     {
-                        Guid = item.Guid,
-                        Path = assetPath,
-                        File = item.File,
-                        Kind = "scripted",
-                        Importer = item.ImporterGuid,
-                        ImporterFileId = item.ImporterFileId != 0 ? item.ImporterFileId : 11500000,
-                    };
-                    var loaded = ScriptedImports.Import(info);
+                        string assetPath = !string.IsNullOrEmpty(item.Path) && File.Exists(item.Path)
+                            ? item.Path
+                            : item.File;
+                        var info = new AssetDatabaseRuntime.AssetInfo
+                        {
+                            Guid = item.Guid,
+                            Path = assetPath,
+                            File = item.File,
+                            Kind = "scripted",
+                            Importer = item.ImporterGuid,
+                            ImporterFileId = item.ImporterFileId != 0 ? item.ImporterFileId : 11500000,
+                        };
+                        loaded = ScriptedImports.Import(info);
+                    }
                     if (loaded == null || loaded.Objects.Count == 0)
                         continue;
 
-                    if (EditorYamlWriter.TryWriteScriptedObjects(loaded.Objects, loaded.MainObject, null, out long mainFileId, out string yaml))
+                    bool needsSico = !string.IsNullOrEmpty(item.SicoOutputPath)
+                        && loaded.Objects.Values.Any(o =>
+                            o is UnityEngine.GameObject
+                            || o is UnityEngine.Sprite
+                            || o is UnityEngine.Texture2D
+                            || o is UnityEngine.Mesh
+                            || o is UnityEngine.SpeedTreeWindAsset
+                            || o is UnityEngine.VFX.VisualEffectAsset);
+
+                    if (needsSico)
+                    {
+                        if (ScriptedArtifactObjectCodec.TrySerialize(
+                            loaded, loaded.Path, item.Guid, out var payload, out var externalGuids, out var skipReason))
+                        {
+                            var compressed = ScriptedArtifactReader.CompressPayload(payload);
+                            string? sicoParent = Path.GetDirectoryName(item.SicoOutputPath);
+                            if (!string.IsNullOrEmpty(sicoParent)) Directory.CreateDirectory(sicoParent);
+                            File.WriteAllBytes(item.SicoOutputPath, compressed);
+
+                            long mainFileId = 0;
+                            if (loaded.MainObject != null)
+                            {
+                                foreach (var kv in loaded.Objects)
+                                {
+                                    if (ReferenceEquals(kv.Value, loaded.MainObject))
+                                    {
+                                        mainFileId = kv.Key;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            response.Assets.Add(new ImportedScriptedAssetResult
+                            {
+                                Guid = item.Guid,
+                                MainFileId = mainFileId,
+                                SicoPath = item.SicoOutputPath,
+                                ExternalGuids = externalGuids?.ToList() ?? new List<string>(),
+                            });
+                            continue;
+                        }
+                        Debug.LogWarning($"Unbound iOS: SICO serialization for '{item.Path}' ({item.Guid}) skipped: {skipReason}");
+                    }
+
+                    if (EditorYamlWriter.TryWriteScriptedObjects(loaded.Objects, loaded.MainObject, null, out long yamlMainFileId, out string yaml))
                     {
                         response.Assets.Add(new ImportedScriptedAssetResult
                         {
                             Guid = item.Guid,
-                            MainFileId = mainFileId,
+                            MainFileId = yamlMainFileId,
                             Yaml = yaml,
                         });
                     }

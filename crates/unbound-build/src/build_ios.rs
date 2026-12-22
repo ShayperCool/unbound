@@ -4868,12 +4868,15 @@ pub(crate) fn generate_ios_xcode_project(
         }
     }
     let asset_summary = if !args.skip_scripts {
-        let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
+        let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<
+            BTreeMap<String, crate::build_ios_assets::ScriptedIosAssetOutput>,
+        > {
             if reqs.is_empty() {
                 return Ok(BTreeMap::new());
             }
             if !editor_domain_prepared
-                && let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime
+                && let crate::execute_method::RuntimeHandle::Owned(owned_slot) =
+                    &mut managed_runtime
             {
                 let prep = crate::build_callbacks::prepare_editor_build_callbacks(
                     &project,
@@ -4895,7 +4898,12 @@ pub(crate) fn generate_ios_xcode_project(
             struct ImportedItem {
                 guid: String,
                 main_file_id: i64,
+                #[serde(default)]
                 yaml: String,
+                #[serde(default)]
+                sico_path: String,
+                #[serde(default)]
+                external_guids: Vec<String>,
             }
             #[derive(Deserialize)]
             struct Resp {
@@ -4904,11 +4912,34 @@ pub(crate) fn generate_ios_xcode_project(
             }
             let resp: Resp = runtime.call("import-scripted-assets", &json!({ "assets": reqs }))?;
             let mut out = BTreeMap::new();
+            let mut sico_count = 0usize;
             for item in resp.assets {
-                out.insert(item.guid.to_ascii_lowercase(), (item.main_file_id, item.yaml));
+                let guid = item.guid.to_ascii_lowercase();
+                if !item.sico_path.is_empty() {
+                    sico_count += 1;
+                    out.insert(
+                        guid,
+                        crate::build_ios_assets::ScriptedIosAssetOutput::Sico {
+                            main_file_id: item.main_file_id,
+                            sico_path: PathBuf::from(item.sico_path),
+                            external_guids: item.external_guids,
+                        },
+                    );
+                } else if !item.yaml.is_empty() {
+                    out.insert(
+                        guid,
+                        crate::build_ios_assets::ScriptedIosAssetOutput::Yaml {
+                            main_file_id: item.main_file_id,
+                            yaml: item.yaml,
+                        },
+                    );
+                }
             }
             if !out.is_empty() {
-                println!("Imported {} ScriptedImporter asset(s) for iOS", out.len());
+                println!(
+                    "Imported {} ScriptedImporter asset(s) for iOS ({sico_count} binary SICO)",
+                    out.len()
+                );
             }
             Ok(out)
         };
