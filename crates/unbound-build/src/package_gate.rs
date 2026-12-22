@@ -1128,4 +1128,130 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn audit_unbound_readiness_recognizes_unity6_textmeshpro_alias_only_on_unity6() {
+        let dir = scratch_dir("tmp-alias-readiness");
+        let ugui_store = dir.join("ugui-store");
+        let ugui_dir = ugui_store.join("com.unbound.ugui@2.0");
+        std::fs::create_dir_all(&ugui_dir).unwrap();
+        std::fs::write(
+            ugui_dir.join("package.json"),
+            r#"{"name":"com.unbound.ugui","version":"2.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ugui_dir.join("unbound-compat.json"),
+            r#"{"schemaVersion":1,"replaces":"com.unity.ugui","compatVersion":"2.0.0","supportedVersions":">=2.0.0 <3.0.0","virtualPathAlias":true}"#,
+        )
+        .unwrap();
+
+        let tmp3_store = dir.join("tmp3-store");
+        let tmp3_dir = tmp3_store.join("com.unbound.textmeshpro@3.0");
+        std::fs::create_dir_all(&tmp3_dir).unwrap();
+        std::fs::write(
+            tmp3_dir.join("package.json"),
+            r#"{"name":"com.unbound.textmeshpro","version":"3.0.6"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp3_dir.join("unbound-compat.json"),
+            r#"{"schemaVersion":1,"replaces":"com.unity.textmeshpro","compatVersion":"3.0.6","supportedVersions":">=3.0.0 <4.0.0","virtualPathAlias":true}"#,
+        )
+        .unwrap();
+
+        let tmp_pkg_root = dir.join("unity-tmp");
+        std::fs::create_dir_all(&tmp_pkg_root).unwrap();
+        std::fs::write(
+            tmp_pkg_root.join("package.json"),
+            r#"{"name":"com.unity.textmeshpro","version":"5.0.0"}"#,
+        )
+        .unwrap();
+
+        let make_policy = |dirs: Vec<PathBuf>| PackagePolicy {
+            provider: PackageProvider::Unity,
+            overrides: std::collections::BTreeMap::new(),
+            unbound_package_dirs: dirs,
+        };
+        let make_tmp_pkg = |ver: &str| Package {
+            name: "com.unity.textmeshpro".into(),
+            version: ver.into(),
+            source: PackageSource::BuiltIn,
+            root: tmp_pkg_root.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        };
+
+        // 1. Unity 6 (6000.0.71f1): com.unity.textmeshpro@5.0.0 and legacy @3.0.6 are covered
+        //    by com.unbound.ugui@2.0.
+        for ver in ["5.0.0", "3.0.6"] {
+            let proj6 = make_project(
+                &dir,
+                make_policy(vec![ugui_store.clone()]),
+                vec![make_tmp_pkg(ver)],
+                Vec::new(),
+            );
+            let report6 = audit_unbound_readiness(&proj6);
+            assert!(
+                report6.missing_runtime.is_empty() && report6.missing_editor_only.is_empty(),
+                "Unity 6 audit should recognize com.unity.textmeshpro@{ver} via com.unbound.ugui@2.0: {report6:?}"
+            );
+        }
+
+        // 2. Unity 6 with ONLY legacy com.unbound.textmeshpro@3.0 (no com.unbound.ugui@2.0) must
+        //    still flag com.unity.textmeshpro@3.0.6 as missing because Unity 6 folded TMP into ugui.
+        let proj6_only_tmp3 = make_project(
+            &dir,
+            make_policy(vec![tmp3_store.clone()]),
+            vec![make_tmp_pkg("3.0.6")],
+            Vec::new(),
+        );
+        let report6_only_tmp3 = audit_unbound_readiness(&proj6_only_tmp3);
+        assert!(
+            report6_only_tmp3
+                .missing_runtime
+                .iter()
+                .chain(report6_only_tmp3.missing_editor_only.iter())
+                .any(|p| p.name == "com.unity.textmeshpro"),
+            "Unity 6 must require com.unbound.ugui@2.0, not legacy com.unbound.textmeshpro@3.0: {report6_only_tmp3:?}"
+        );
+
+        // 3. Control: Unity 2022.3.10f1 (< Feature::UguiContainsTextMeshPro) must NOT accept
+        //    com.unbound.ugui@2.0, and MUST accept com.unbound.textmeshpro@3.0.
+        let mut proj2022_ugui = make_project(
+            &dir,
+            make_policy(vec![ugui_store]),
+            vec![make_tmp_pkg("3.0.6")],
+            Vec::new(),
+        );
+        proj2022_ugui.version = unbound_compat::UnityVersion::new(2022, 3, 10);
+        let report2022_ugui = audit_unbound_readiness(&proj2022_ugui);
+        assert!(
+            report2022_ugui
+                .missing_runtime
+                .iter()
+                .chain(report2022_ugui.missing_editor_only.iter())
+                .any(|p| p.name == "com.unity.textmeshpro"),
+            "Unity 2022.3 audit must still flag com.unity.textmeshpro when only com.unbound.ugui@2.0 exists"
+        );
+
+        let mut proj2022_tmp3 = make_project(
+            &dir,
+            make_policy(vec![tmp3_store]),
+            vec![make_tmp_pkg("3.0.6")],
+            Vec::new(),
+        );
+        proj2022_tmp3.version = unbound_compat::UnityVersion::new(2022, 3, 10);
+        let report2022_tmp3 = audit_unbound_readiness(&proj2022_tmp3);
+        assert!(
+            report2022_tmp3.missing_runtime.is_empty()
+                && report2022_tmp3.missing_editor_only.is_empty(),
+            "Unity 2022.3 audit should accept com.unbound.textmeshpro@3.0: {report2022_tmp3:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
