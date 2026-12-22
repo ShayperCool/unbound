@@ -949,6 +949,7 @@ pub(super) fn scan_wgsl_group_bindings(
 /// Why a device cannot bind a program's textures: checks the worst-case per-stage sampled-texture,
 /// storage-texture, and sampler counts against `limits`, accounting for exact per-stage WGSL
 /// visibility and omitting inline-sampler-only slots whose texture binding is absent.
+#[cfg(test)]
 pub(super) fn texture_bindings_refused(
     program: &Compiled,
     limits: &wgpu::Limits,
