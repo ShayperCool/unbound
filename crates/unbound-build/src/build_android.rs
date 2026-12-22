@@ -7170,9 +7170,16 @@ mod tests {
         )
         .unwrap();
 
+        let assets_dir = root.join("Assets");
         let db = unbound_project::AssetDb::scan(&[
-            (root.join("Assets"), "Assets".to_string()),
-            (pkg_dir.clone(), "Packages/com.test.pkg".to_string()),
+            unbound_project::assetdb::Root {
+                dir: &assets_dir,
+                virtual_path: "Assets".to_string(),
+            },
+            unbound_project::assetdb::Root {
+                dir: &pkg_dir,
+                virtual_path: "Packages/com.test.pkg".to_string(),
+            },
         ]);
 
         let make_entry = |guid: &str, path: &str, kind: &str| PackedAssetEntry {
@@ -7181,11 +7188,9 @@ mod tests {
             pack_path: format!("assets/{path}"),
             kind: kind.to_string(),
             main_file_id: 0,
-            sprite_rects: Vec::new(),
-            texture_meta: None,
-            audio_meta: None,
-            font_meta: None,
-            alias_of: None,
+            main_name: None,
+            shader_name: None,
+            texture: None,
         };
 
         let sg_entry = make_entry(sg_guid, "Assets/Shaders/Effect.shadergraph", "shader");
@@ -7198,7 +7203,10 @@ mod tests {
         assert!(has_android_scripted_importer_assets(
             &db,
             &root,
-            &[png_entry.clone(), sg_entry]
+            &[
+                make_entry(png_guid, "Assets/Shaders/Tex.png", "texture"),
+                sg_entry
+            ]
         ));
         assert!(!has_android_scripted_importer_assets(
             &db,

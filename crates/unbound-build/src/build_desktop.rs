@@ -6494,23 +6494,29 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             audio: None,
         };
 
+        let empty_db = unbound_project::AssetDb::default();
         assert!(is_desktop_scripted_importer_entry(
+            &empty_db,
             &dir,
             &make("Assets/VFX/Flame.vfx", "vfx")
         ));
         assert!(is_desktop_scripted_importer_entry(
+            &empty_db,
             &dir,
             &make("Assets/Shaders/Lit2D.shadergraph", "shader")
         ));
         assert!(!is_desktop_scripted_importer_entry(
+            &empty_db,
             &dir,
             &make("Assets/Textures/Wall.png", "texture")
         ));
         assert!(!is_desktop_scripted_importer_entry(
+            &empty_db,
             &dir,
             &make("Assets/Materials/Wall.mat", "yaml")
         ));
         assert!(!is_desktop_scripted_importer_entry(
+            &empty_db,
             &dir,
             &make("Assets/Prefabs/Prop.prefab", "prefab")
         ));
