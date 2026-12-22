@@ -708,20 +708,261 @@ pub(super) fn main_texture_bindings(program: &Compiled) -> u32 {
     }
 }
 
-/// Why a device cannot bind a program's textures: each texture slot, each further variable of a
-/// texture (`texture_aliases`), each sampler the program samples through (one per sampler state
-/// it uses, however many textures share it: `TextureSlot::sampler`) and the main texture group
-/// of a program that reads it are bindings of both stages, over the device's sampled textures
-/// or samplers of a stage. A program reads the main group only where it samples the main
-/// texture through its own sampler (else the main texture is a slot of its own).
+/// Exact per-stage visibility of a program's group-1 texture, sampler, and alias bindings.
+///
+/// Computed once when compiling a [`Compiled`] program into a [`ProgramGpu`] by scanning WGSL
+/// `@group(1) @binding(N)` declarations in `program.vertex` and `program.fragment`. This serves
+/// two purposes:
+/// 1. Inline-sampler-only slots (`_LinearClamp`, `s_linear_clamp_sampler`, ...) have a sampler
+///    binding (`2*k + 1`) in WGSL but no texture binding (`2*k`); omitting the absent texture
+///    binding avoids wasting a sampled-texture slot against tight per-stage hardware limits.
+/// 2. Vertex-only textures (e.g. terrain heightmaps) and fragment-only textures (e.g. splat/shadow
+///    maps) get exact `VERTEX` / `FRAGMENT` visibility instead of `VERTEX_FRAGMENT`, so neither
+///    stage's per-stage texture/sampler limit is charged for resources only used by the other.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct TextureBindingPlan {
+    pub(crate) texture_vis: Vec<wgpu::ShaderStages>,
+    pub(crate) sampler_vis: Vec<wgpu::ShaderStages>,
+    pub(crate) alias_vis: Vec<wgpu::ShaderStages>,
+}
+
+impl TextureBindingPlan {
+    pub(crate) fn for_program(program: &Compiled) -> Self {
+        let slot_count = program.textures.len();
+        let alias_count = program.texture_aliases.len();
+        let max_binding = 2 * slot_count + alias_count;
+
+        let use_wgsl_scan = program.native_stages.is_none()
+            && (!program.vertex.is_empty() || !program.fragment.is_empty());
+
+        if !use_wgsl_scan {
+            let texture_vis = vec![wgpu::ShaderStages::VERTEX_FRAGMENT; slot_count];
+            let sampler_vis = (0..slot_count)
+                .map(|k| {
+                    let has_sampler = program
+                        .texture_slots
+                        .get(k)
+                        .copied()
+                        .unwrap_or_default()
+                        .sampler;
+                    if has_sampler {
+                        wgpu::ShaderStages::VERTEX_FRAGMENT
+                    } else {
+                        wgpu::ShaderStages::empty()
+                    }
+                })
+                .collect();
+            let alias_vis = vec![wgpu::ShaderStages::VERTEX_FRAGMENT; alias_count];
+            return Self {
+                texture_vis,
+                sampler_vis,
+                alias_vis,
+            };
+        }
+
+        let vs_used = scan_wgsl_group_bindings(&program.vertex, 1, max_binding);
+        let fs_used = scan_wgsl_group_bindings(&program.fragment, 1, max_binding);
+        let stage_of = |binding: usize| -> wgpu::ShaderStages {
+            let mut vis = wgpu::ShaderStages::empty();
+            if vs_used.get(binding).copied().unwrap_or(false) {
+                vis |= wgpu::ShaderStages::VERTEX;
+            }
+            if fs_used.get(binding).copied().unwrap_or(false) {
+                vis |= wgpu::ShaderStages::FRAGMENT;
+            }
+            vis
+        };
+
+        let mut texture_vis = Vec::with_capacity(slot_count);
+        let mut sampler_vis = Vec::with_capacity(slot_count);
+        for k in 0..slot_count {
+            texture_vis.push(stage_of(2 * k));
+            let has_sampler = program
+                .texture_slots
+                .get(k)
+                .copied()
+                .unwrap_or_default()
+                .sampler;
+            sampler_vis.push(if has_sampler {
+                stage_of(2 * k + 1)
+            } else {
+                wgpu::ShaderStages::empty()
+            });
+        }
+        let mut alias_vis = Vec::with_capacity(alias_count);
+        for j in 0..alias_count {
+            alias_vis.push(stage_of(2 * slot_count + j));
+        }
+
+        Self {
+            texture_vis,
+            sampler_vis,
+            alias_vis,
+        }
+    }
+
+    /// Returns `(max_stage_sampled_textures, max_stage_samplers)` including `main_texture_layout`
+    /// (`VERTEX_FRAGMENT` when `program.main_texture` is true).
+    pub(crate) fn max_stage_counts(&self, program: &Compiled) -> (u32, u32) {
+        let main = main_texture_bindings(program);
+        let mut vs_textures = main;
+        let mut fs_textures = main;
+        for &vis in self.texture_vis.iter().chain(self.alias_vis.iter()) {
+            if vis.contains(wgpu::ShaderStages::VERTEX) {
+                vs_textures += 1;
+            }
+            if vis.contains(wgpu::ShaderStages::FRAGMENT) {
+                fs_textures += 1;
+            }
+        }
+        let mut vs_samplers = main;
+        let mut fs_samplers = main;
+        for &vis in &self.sampler_vis {
+            if vis.contains(wgpu::ShaderStages::VERTEX) {
+                vs_samplers += 1;
+            }
+            if vis.contains(wgpu::ShaderStages::FRAGMENT) {
+                fs_samplers += 1;
+            }
+        }
+        (vs_textures.max(fs_textures), vs_samplers.max(fs_samplers))
+    }
+}
+
+/// Scans WGSL source for `@group(target_group)` + `@binding(N)` module-scope resource attributes
+/// (in either order, skipping line/block comments) and marks `used[N] = true` for `N < max_binding`.
+pub(super) fn scan_wgsl_group_bindings(
+    wgsl: &str,
+    target_group: u32,
+    max_binding: usize,
+) -> Vec<bool> {
+    let mut used = vec![false; max_binding];
+    if max_binding == 0 || wgsl.is_empty() {
+        return used;
+    }
+    let bytes = wgsl.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut cur_group: Option<u32> = None;
+    let mut cur_binding: Option<u32> = None;
+
+    let parse_attr_u32 = |pos: &mut usize| -> Option<u32> {
+        while *pos < len && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos >= len || bytes[*pos] != b'(' {
+            return None;
+        }
+        *pos += 1;
+        while *pos < len && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        let start = *pos;
+        while *pos < len && bytes[*pos].is_ascii_digit() {
+            *pos += 1;
+        }
+        if *pos == start {
+            return None;
+        }
+        let val = std::str::from_utf8(&bytes[start..*pos])
+            .ok()?
+            .parse::<u32>()
+            .ok()?;
+        while *pos < len && bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        }
+        if *pos < len && bytes[*pos] == b')' {
+            *pos += 1;
+            Some(val)
+        } else {
+            None
+        }
+    };
+
+    while i < len {
+        // Skip `//` line comments.
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip `/* ... */` block comments (WGSL supports nested block comments).
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i + 1 < len && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        match bytes[i] {
+            b';' | b'{' | b'}' => {
+                cur_group = None;
+                cur_binding = None;
+                i += 1;
+            }
+            b'@' => {
+                i += 1;
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let start = i;
+                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let attr = &bytes[start..i];
+                if attr == b"group" {
+                    if let Some(g) = parse_attr_u32(&mut i) {
+                        cur_group = Some(g);
+                    }
+                } else if attr == b"binding" {
+                    if let Some(b) = parse_attr_u32(&mut i) {
+                        cur_binding = Some(b);
+                    }
+                }
+                if let (Some(g), Some(b)) = (cur_group, cur_binding) {
+                    if g == target_group && (b as usize) < max_binding {
+                        used[b as usize] = true;
+                    }
+                    cur_group = None;
+                    cur_binding = None;
+                }
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    used
+}
+
+/// Why a device cannot bind a program's textures: checks the worst-case per-stage sampled-texture,
+/// storage-texture, and sampler counts against `limits`, accounting for exact per-stage WGSL
+/// visibility and omitting inline-sampler-only slots whose texture binding is absent.
 pub(super) fn texture_bindings_refused(
     program: &Compiled,
     limits: &wgpu::Limits,
 ) -> Option<String> {
-    let textures = (program.textures.len() + program.texture_aliases.len()) as u32
-        + main_texture_bindings(program);
-    let samplers = program.texture_slots.iter().filter(|s| s.sampler).count() as u32
-        + main_texture_bindings(program);
+    let plan = TextureBindingPlan::for_program(program);
+    texture_bindings_refused_with_plan(program, &plan, limits)
+}
+
+pub(super) fn texture_bindings_refused_with_plan(
+    program: &Compiled,
+    plan: &TextureBindingPlan,
+    limits: &wgpu::Limits,
+) -> Option<String> {
+    let (textures, samplers) = plan.max_stage_counts(program);
     if textures > limits.max_sampled_textures_per_shader_stage {
         return Some(format!(
             "it binds {textures} textures, over the {} the device binds in a stage",

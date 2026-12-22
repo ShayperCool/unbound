@@ -188,6 +188,145 @@ fn uniform_bindings_over_the_device_limits_are_refused_by_name() {
     assert!(why.contains("2 storage textures, over the 1"), "{why}");
 }
 
+#[test]
+fn per_stage_texture_binding_plan_prunes_sampler_only_slots_and_separates_stages() {
+    let sampled = unbound_shaders::TextureSlot {
+        sampler: true,
+        ..unbound_shaders::TextureSlot::default()
+    };
+    let shared = unbound_shaders::TextureSlot::default();
+    let ios_sim_limits = wgpu::Limits {
+        max_sampled_textures_per_shader_stage: 23,
+        max_samplers_per_shader_stage: 16,
+        ..wgpu::Limits::default()
+    };
+
+    // Build a 25-slot WGSL program modeled after multi-layer lit shaders:
+    // - slot 0: vertex-only texture (e.g. heightmap)
+    // - slots 1..=3: inline-sampler-only slots (sampler binding 2*k+1 in fragment, NO 2*k texture)
+    // - slots 4..=24 (21 slots): fragment-only textures (first 6 also bind samplers)
+    // Total slots = 25 (> 23), but per-stage active textures are: vertex = 1, fragment = 21 (<= 23).
+    let mut vertex_wgsl = String::from(
+        "// @group(1) @binding(99) commented out\n\
+         /* @group(1) @binding(2) block comment */\n\
+         @group(1) @binding(0) var _Heightmap: texture_2d<f32>;\n\
+         @vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n",
+    );
+    let mut fragment_wgsl = String::new();
+    for k in 1..=3 {
+        // Reversed attribute order on slot 2 to exercise attribute-order independence.
+        if k == 2 {
+            fragment_wgsl.push_str(&format!(
+                "@binding({}) @group(1) var _InlineSampler{k}: sampler;\n",
+                2 * k + 1
+            ));
+        } else {
+            fragment_wgsl.push_str(&format!(
+                "@group(1) @binding({}) var _InlineSampler{k}: sampler;\n",
+                2 * k + 1
+            ));
+        }
+    }
+    for k in 4..25 {
+        fragment_wgsl.push_str(&format!(
+            "@group(1) @binding({}) var _Tex{k}: texture_2d<f32>;\n",
+            2 * k
+        ));
+        if k < 10 {
+            fragment_wgsl.push_str(&format!(
+                "@group(1) @binding({}) var _Tex{k}_samp: sampler;\n",
+                2 * k + 1
+            ));
+        }
+    }
+    fragment_wgsl
+        .push_str("@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }\n");
+
+    let mut program = Compiled {
+        vertex: vertex_wgsl.clone(),
+        fragment: fragment_wgsl.clone(),
+        vertex_entry: "vs".into(),
+        fragment_entry: "fs".into(),
+        uniforms: Vec::new(),
+        instanced_properties: Vec::new(),
+        mesh_instance_stride: Some(0),
+        mesh_instance_uniform_scaling: false,
+        mesh_instance_max_count: None,
+        uniform_size: 0,
+        uniform_bindings: Vec::new(),
+        textures: (0..25).map(|k| format!("_Slot{k}")).collect(),
+        texture_dims: Vec::new(),
+        main_texture: false,
+        keywords: Vec::new(),
+        texture_slots: (0..25)
+            .map(|k| {
+                if (1..=3).contains(&k) || (4..10).contains(&k) {
+                    sampled
+                } else {
+                    shared
+                }
+            })
+            .collect(),
+        texture_aliases: Vec::new(),
+        blocks: Vec::new(),
+        buffers: Vec::new(),
+        storage_textures: Vec::new(),
+        extra_vertex_inputs: false,
+        vertex_inputs: false,
+        framebuffer_fetch: 0,
+        native_stages: None,
+        native_fragment_outputs: 0,
+        native_fragment_output_kinds: Vec::new(),
+        fragment_without_depth: None,
+    };
+
+    let plan = TextureBindingPlan::for_program(&program);
+    assert_eq!(plan.texture_vis[0], wgpu::ShaderStages::VERTEX);
+    for k in 1..=3 {
+        assert_eq!(
+            plan.texture_vis[k],
+            wgpu::ShaderStages::empty(),
+            "inline-sampler-only slot {k} must omit absent texture binding"
+        );
+        assert_eq!(plan.sampler_vis[k], wgpu::ShaderStages::FRAGMENT);
+    }
+    for k in 4..25 {
+        assert_eq!(plan.texture_vis[k], wgpu::ShaderStages::FRAGMENT);
+    }
+    assert_eq!(plan.max_stage_counts(&program), (21, 9));
+    assert_eq!(texture_bindings_refused(&program, &ios_sim_limits), None);
+
+    // Push fragment textures up to the exact 23-texture stage limit (total slots = 27:
+    // 1 vertex-only + 3 sampler-only + 23 fragment-only -> still passes 23 limit).
+    for k in 25..27 {
+        program.textures.push(format!("_Slot{k}"));
+        program.texture_slots.push(shared);
+        program.fragment.push_str(&format!(
+            "@group(1) @binding({}) var _Tex{k}: texture_2d<f32>;\n",
+            2 * k
+        ));
+    }
+    assert_eq!(texture_bindings_refused(&program, &ios_sim_limits), None);
+
+    // Negative control: adding a 24th fragment texture must be refused against limit 23.
+    program.textures.push("_Slot27".into());
+    program.texture_slots.push(shared);
+    program
+        .fragment
+        .push_str("@group(1) @binding(54) var _Tex27: texture_2d<f32>;\n");
+    let why = texture_bindings_refused(&program, &ios_sim_limits).unwrap();
+    assert!(why.contains("24 textures, over the 23"), "{why}");
+
+    // Control: sharing slot 0 in both vertex and fragment yields VERTEX_FRAGMENT visibility.
+    vertex_wgsl.push_str("@group(1) @binding(8) var _Shared: texture_2d<f32>;\n");
+    program.vertex = vertex_wgsl;
+    let shared_plan = TextureBindingPlan::for_program(&program);
+    assert_eq!(
+        shared_plan.texture_vis[4],
+        wgpu::ShaderStages::VERTEX_FRAGMENT
+    );
+}
+
 pub(super) fn uniform(name: &str, offset: u32, rows: u32, columns: u32) -> Uniform {
     Uniform {
         name: name.into(),

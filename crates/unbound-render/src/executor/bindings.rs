@@ -2502,28 +2502,39 @@ impl UnityRenderer {
                 }
             }
         }
+        let binding_plan = self.shaders.compiled.texture_binding_plan(id);
         let mut entries = Vec::with_capacity(2 * count + program.texture_aliases.len());
         for (k, (view, sampler)) in views.iter().zip(&samplers).enumerate() {
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2 * k as u32,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-            // Only the samplers the program samples through are bindings of its layout.
-            let slot = program.texture_slots.get(k).copied().unwrap_or_default();
-            if !slot.sampler {
-                continue;
+            if binding_plan
+                .texture_vis
+                .get(k)
+                .is_some_and(|v| !v.is_empty())
+            {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2 * k as u32,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
             }
-            entries.push(wgpu::BindGroupEntry {
-                binding: 2 * k as u32 + 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            });
+            // Only the samplers the program samples through are bindings of its layout.
+            if binding_plan
+                .sampler_vis
+                .get(k)
+                .is_some_and(|v| !v.is_empty())
+            {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: 2 * k as u32 + 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                });
+            }
         }
         // A further variable of a texture shows what its slot does.
         for (j, &slot) in program.texture_aliases.iter().enumerate() {
-            entries.push(wgpu::BindGroupEntry {
-                binding: (2 * views.len() + j) as u32,
-                resource: wgpu::BindingResource::TextureView(&views[slot as usize]),
-            });
+            if binding_plan.alias_vis.get(j).is_some_and(|v| !v.is_empty()) {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: (2 * views.len() + j) as u32,
+                    resource: wgpu::BindingResource::TextureView(&views[slot as usize]),
+                });
+            }
         }
         if crate::stage_profile::is_enabled() {
             self.frame.perf.bg_creates += 1;

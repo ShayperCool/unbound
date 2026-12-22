@@ -3,9 +3,17 @@
 use super::*;
 
 pub(super) fn layout_entry(binding: u32, ty: wgpu::BindingType) -> wgpu::BindGroupLayoutEntry {
+    layout_entry_with_visibility(binding, wgpu::ShaderStages::VERTEX_FRAGMENT, ty)
+}
+
+pub(super) fn layout_entry_with_visibility(
+    binding: u32,
+    visibility: wgpu::ShaderStages,
+    ty: wgpu::BindingType,
+) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+        visibility,
         ty,
         count: None,
     }
@@ -49,8 +57,9 @@ pub(crate) fn build_program_gpu(
     native_placeholder: &mut Option<wgpu::ShaderModule>,
 ) -> Result<ProgramGpu, String> {
     let limits = device.limits();
+    let texture_binding_plan = TextureBindingPlan::for_program(&program);
     if let Some(why) = uniform_bindings_refused(&program, &limits)
-        .or_else(|| texture_bindings_refused(&program, &limits))
+        .or_else(|| texture_bindings_refused_with_plan(&program, &texture_binding_plan, &limits))
     {
         return Err(why);
     }
@@ -118,8 +127,14 @@ pub(crate) fn build_program_gpu(
             .get(k as usize)
             .copied()
             .unwrap_or_default();
-        let texture = layout_entry(
+        let tex_vis = texture_binding_plan
+            .texture_vis
+            .get(k as usize)
+            .copied()
+            .unwrap_or(wgpu::ShaderStages::VERTEX_FRAGMENT);
+        let texture = layout_entry_with_visibility(
             2 * k,
+            tex_vis,
             wgpu::BindingType::Texture {
                 sample_type: if slot.multisampled
                     && slot.sample == unbound_shaders::SampleKind::Float
@@ -132,13 +147,21 @@ pub(crate) fn build_program_gpu(
                 multisampled: slot.multisampled,
             },
         );
-        texture_entries.push(texture);
+        if !tex_vis.is_empty() {
+            texture_entries.push(texture);
+        }
         slot_textures.push(texture);
-        if !slot.sampler {
+        let samp_vis = texture_binding_plan
+            .sampler_vis
+            .get(k as usize)
+            .copied()
+            .unwrap_or(wgpu::ShaderStages::empty());
+        if samp_vis.is_empty() {
             continue;
         }
-        texture_entries.push(layout_entry(
+        texture_entries.push(layout_entry_with_visibility(
             2 * k + 1,
+            samp_vis,
             wgpu::BindingType::Sampler(if slot.comparison {
                 wgpu::SamplerBindingType::Comparison
             } else if slot.integer() || slot.multisampled {
@@ -150,8 +173,17 @@ pub(crate) fn build_program_gpu(
     }
     let slots = program.textures.len() as u32;
     for (j, &slot) in program.texture_aliases.iter().enumerate() {
+        let alias_vis = texture_binding_plan
+            .alias_vis
+            .get(j)
+            .copied()
+            .unwrap_or(wgpu::ShaderStages::VERTEX_FRAGMENT);
+        if alias_vis.is_empty() {
+            continue;
+        }
         texture_entries.push(wgpu::BindGroupLayoutEntry {
             binding: 2 * slots + j as u32,
+            visibility: alias_vis,
             ..slot_textures[slot as usize]
         });
     }
@@ -284,6 +316,7 @@ pub(crate) fn build_program_gpu(
         uniform_layout,
         uniform_group: None,
         texture_layout,
+        texture_binding_plan,
         buffer_layout,
         layout,
         pipelines: HashMap::default(),
@@ -1109,6 +1142,7 @@ impl CompiledPrograms {
             uniform_layout,
             uniform_group: None,
             texture_layout,
+            texture_binding_plan: TextureBindingPlan::default(),
             buffer_layout: None,
             layout,
             pipelines: HashMap::default(),

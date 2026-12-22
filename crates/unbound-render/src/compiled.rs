@@ -72,6 +72,7 @@ pub(crate) struct ProgramGpu {
     /// reuse the bind group without recreating it every submission.
     uniform_group: Option<(u64, u64, wgpu::BindGroup)>,
     pub texture_layout: wgpu::BindGroupLayout,
+    pub(crate) texture_binding_plan: TextureBindingPlan,
     /// Group 3: the program's buffers (none without any).
     buffer_layout: Option<wgpu::BindGroupLayout>,
     pub(crate) layout: wgpu::PipelineLayout,
@@ -981,6 +982,10 @@ impl CompiledPrograms {
 
     pub fn texture_layout(&self, id: u32) -> &wgpu::BindGroupLayout {
         &self.programs[id as usize].texture_layout
+    }
+
+    pub(crate) fn texture_binding_plan(&self, id: u32) -> &TextureBindingPlan {
+        &self.programs[id as usize].texture_binding_plan
     }
 
     /// The layout of a program's buffers (group 3), when it has any.
