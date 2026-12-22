@@ -4741,6 +4741,14 @@ fn is_android_scripted_importer_entry(
     project_root: &Path,
     entry: &PackedAssetEntry,
 ) -> bool {
+    // UI Toolkit text assets (`.uxml`, `.uss`, `.tss`) carry built-in `ScriptedImporter:` `.meta`
+    // sections in Unity, but runtime `UiImporters` parses them directly from their raw XML/USS
+    // text. Never bake them into YAML stubs.
+    if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&entry.unity_path)
+        || matches!(entry.kind.as_str(), "uxml" | "uss" | "tss")
+    {
+        return false;
+    }
     let lower_path = entry.unity_path.to_ascii_lowercase();
     let is_known_scripted_ext = matches!(
         Path::new(&lower_path).extension().and_then(|e| e.to_str()),
@@ -7212,6 +7220,99 @@ mod tests {
             &db,
             &root,
             &[png_entry]
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn is_android_scripted_importer_entry_excludes_ui_toolkit_text_assets_with_scripted_meta() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_uitk_scripted_check_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ui_dir = root.join("Assets/UI");
+        fs::create_dir_all(&ui_dir).unwrap();
+
+        let uxml_guid = "22222222222222222222222222222201";
+        let uss_guid = "22222222222222222222222222222202";
+        let tss_guid = "22222222222222222222222222222203";
+        let input_guid = "22222222222222222222222222222204";
+
+        fs::write(
+            ui_dir.join("Main.uxml"),
+            "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\"></ui:UXML>\n",
+        )
+        .unwrap();
+        fs::write(
+            ui_dir.join("Main.uxml.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {uxml_guid}\nScriptedImporter:\n  script: {{fileID: 13804, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(ui_dir.join("Main.uss"), ".a { color: red; }\n").unwrap();
+        fs::write(
+            ui_dir.join("Main.uss.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {uss_guid}\nScriptedImporter:\n  script: {{fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(ui_dir.join("Main.tss"), "@import url(\"Main.uss\");\n").unwrap();
+        fs::write(
+            ui_dir.join("Main.tss.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {tss_guid}\nScriptedImporter:\n  script: {{fileID: 12388, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(ui_dir.join("Actions.inputactions"), "{}").unwrap();
+        fs::write(
+            ui_dir.join("Actions.inputactions.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {input_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: 8404be70184654265930450def6a9037, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        let assets_dir = root.join("Assets");
+        let db = unbound_project::AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets_dir,
+            virtual_path: "Assets".to_string(),
+        }]);
+
+        let make = |guid: &str, path: &str, kind: &str| PackedAssetEntry {
+            guid: guid.to_string(),
+            unity_path: path.to_string(),
+            pack_path: format!("assets/{path}"),
+            kind: kind.to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+        };
+
+        assert!(!is_android_scripted_importer_entry(
+            &db,
+            &root,
+            &make(uxml_guid, "Assets/UI/Main.uxml", "uxml")
+        ));
+        assert!(!is_android_scripted_importer_entry(
+            &db,
+            &root,
+            &make(uss_guid, "Assets/UI/Main.uss", "uss")
+        ));
+        assert!(!is_android_scripted_importer_entry(
+            &db,
+            &root,
+            &make(tss_guid, "Assets/UI/Main.tss", "tss")
+        ));
+        assert!(is_android_scripted_importer_entry(
+            &db,
+            &root,
+            &make(input_guid, "Assets/UI/Actions.inputactions", "text")
         ));
 
         let _ = fs::remove_dir_all(&root);

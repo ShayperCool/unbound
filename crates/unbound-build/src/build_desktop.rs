@@ -1689,6 +1689,15 @@ fn is_desktop_scripted_importer_entry(
     project_root: &Path,
     entry: &DesktopPackedAsset,
 ) -> bool {
+    // UI Toolkit text assets (`.uxml`, `.uss`, `.tss`) carry built-in `ScriptedImporter:` `.meta`
+    // sections in Unity, but runtime `UiImporters` parses them directly from their raw XML/USS
+    // text. Sending them through `bake-scripted-assets` would overwrite the staged source with a
+    // bare YAML stub and change their kind to `"yaml"`, breaking `UIDocument` loading.
+    if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&entry.unity_path)
+        || matches!(entry.kind.as_str(), "uxml" | "uss" | "tss")
+    {
+        return false;
+    }
     let lower_path = entry.unity_path.to_ascii_lowercase();
     let is_shadergraph =
         lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
@@ -6519,6 +6528,122 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             &empty_db,
             &dir,
             &make("Assets/Prefabs/Prop.prefab", "prefab")
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn is_desktop_scripted_importer_entry_excludes_ui_toolkit_text_assets_with_scripted_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_desktop_uitk_scripted_check_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let ui_dir = dir.join("Assets/UI");
+        let input_dir = dir.join("Assets/Settings");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::create_dir_all(&input_dir).unwrap();
+
+        let uxml_guid = "11111111111111111111111111111101";
+        let uss_guid = "11111111111111111111111111111102";
+        let tss_guid = "11111111111111111111111111111103";
+        let input_guid = "11111111111111111111111111111104";
+        let st9_guid = "11111111111111111111111111111105";
+
+        // Unity writes built-in ScriptedImporter blocks into .uxml/.uss/.tss .meta files.
+        fs::write(
+            ui_dir.join("Demo_MainUI.uxml"),
+            "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\"><ui:Label name=\"Demo_TimerLabel\" /></ui:UXML>\n",
+        )
+        .unwrap();
+        fs::write(
+            ui_dir.join("Demo_MainUI.uxml.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {uxml_guid}\nScriptedImporter:\n  script: {{fileID: 13804, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(ui_dir.join("Theme.uss"), ".root { color: white; }\n").unwrap();
+        fs::write(
+            ui_dir.join("Theme.uss.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {uss_guid}\nScriptedImporter:\n  script: {{fileID: 12385, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(ui_dir.join("Default.tss"), "@import url(\"Theme.uss\");\n").unwrap();
+        fs::write(
+            ui_dir.join("Default.tss.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {tss_guid}\nScriptedImporter:\n  script: {{fileID: 12388, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+
+        // Controls: real ScriptedImporter assets (.inputactions and .st9) MUST still be baked.
+        fs::write(input_dir.join("Player.inputactions"), "{}").unwrap();
+        fs::write(
+            input_dir.join("Player.inputactions.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {input_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: 8404be70184654265930450def6a9037, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(input_dir.join("Tree.st9"), b"st9").unwrap();
+        fs::write(
+            input_dir.join("Tree.st9.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {st9_guid}\nScriptedImporter:\n  script: {{fileID: 12405, guid: 0000000000000000e000000000000000, type: 0}}\n"
+            ),
+        )
+        .unwrap();
+
+        let assets_dir = dir.join("Assets");
+        let db = unbound_project::AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets_dir,
+            virtual_path: "Assets".to_string(),
+        }]);
+
+        let make = |guid: &str, unity_path: &str, kind: &str| DesktopPackedAsset {
+            guid: guid.to_string(),
+            unity_path: unity_path.to_string(),
+            pack_path: format!("assets/{unity_path}"),
+            kind: kind.to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+            audio: None,
+        };
+
+        assert!(!is_desktop_scripted_importer_entry(
+            &db,
+            &dir,
+            &make(uxml_guid, "Assets/UI/Demo_MainUI.uxml", "uxml")
+        ));
+        assert!(!is_desktop_scripted_importer_entry(
+            &db,
+            &dir,
+            &make(uss_guid, "Assets/UI/Theme.uss", "uss")
+        ));
+        assert!(!is_desktop_scripted_importer_entry(
+            &db,
+            &dir,
+            &make(tss_guid, "Assets/UI/Default.tss", "tss")
+        ));
+        assert!(is_desktop_scripted_importer_entry(
+            &db,
+            &dir,
+            &make(input_guid, "Assets/Settings/Player.inputactions", "text")
+        ));
+        assert!(is_desktop_scripted_importer_entry(
+            &db,
+            &dir,
+            &make(st9_guid, "Assets/Settings/Tree.st9", "text")
         ));
 
         let _ = fs::remove_dir_all(&dir);

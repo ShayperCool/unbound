@@ -521,5 +521,99 @@ namespace UnityEngine.Tests
                 if (System.IO.Directory.Exists(tempDir)) System.IO.Directory.Delete(tempDir, true);
             }
         }
+
+        sealed class BakeControlAsset : ScriptableObject
+        {
+            public string label = "preserved";
+        }
+
+        [Fact]
+        public void BakeScriptedAssets_SkipsUiToolkitTextAssetsAndBakesControlScriptableObject()
+        {
+            const string uxmlGuid = "f1000000000000000000000000000001";
+            const string ussGuid = "f1000000000000000000000000000002";
+            const string tssGuid = "f1000000000000000000000000000003";
+            const string controlGuid = "f1000000000000000000000000000004";
+
+            string tempDir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "unbound-bake-uitk-" + Guid.NewGuid().ToString("N"));
+            System.IO.Directory.CreateDirectory(tempDir);
+
+            VisualTreeAsset vta = null;
+            StyleSheet uss = null;
+            ThemeStyleSheet tss = null;
+            BakeControlAsset control = null;
+            try
+            {
+                const string rawUxml = "<ui:UXML xmlns:ui=\"UnityEngine.UIElements\"><ui:Label name=\"Demo_TimerLabel\" text=\"0.00\" /></ui:UXML>\n";
+                const string rawUss = ".timer { color: white; }\n";
+                const string rawTss = "@import url(\"Theme.uss\");\n";
+
+                string uxmlOut = System.IO.Path.Combine(tempDir, "Demo_MainUI.uxml");
+                string ussOut = System.IO.Path.Combine(tempDir, "Theme.uss");
+                string tssOut = System.IO.Path.Combine(tempDir, "Default.tss");
+                string controlOut = System.IO.Path.Combine(tempDir, "Control.asset");
+                System.IO.File.WriteAllText(uxmlOut, rawUxml);
+                System.IO.File.WriteAllText(ussOut, rawUss);
+                System.IO.File.WriteAllText(tssOut, rawTss);
+
+                vta = ScriptableObject.CreateInstance<VisualTreeAsset>();
+                vta.name = "Demo_MainUI";
+                UxmlImporter.Import("Assets/UI/Demo_MainUI.uxml", rawUxml, vta);
+                var vtaFile = new LoadedFile { Guid = uxmlGuid, Path = "Assets/UI/Demo_MainUI.uxml", MainObject = vta };
+                vtaFile.Objects[UxmlImporter.VisualTreeAssetFileId] = vta;
+                AssetDatabaseRuntime.RegisterFileForTests(uxmlGuid, vtaFile);
+
+                uss = ScriptableObject.CreateInstance<StyleSheet>();
+                uss.name = "Theme";
+                var ussFile = new LoadedFile { Guid = ussGuid, Path = "Assets/UI/Theme.uss", MainObject = uss };
+                ussFile.Objects[UiImporters.StyleSheetFileId] = uss;
+                AssetDatabaseRuntime.RegisterFileForTests(ussGuid, ussFile);
+
+                tss = ScriptableObject.CreateInstance<ThemeStyleSheet>();
+                tss.name = "Default";
+                var tssFile = new LoadedFile { Guid = tssGuid, Path = "Assets/UI/Default.tss", MainObject = tss };
+                tssFile.Objects[UiImporters.ThemeStyleSheetFileId] = tss;
+                AssetDatabaseRuntime.RegisterFileForTests(tssGuid, tssFile);
+
+                control = ScriptableObject.CreateInstance<BakeControlAsset>();
+                control.name = "Control";
+                var controlFile = new LoadedFile { Guid = controlGuid, Path = "Assets/Data/Control.custom", MainObject = control };
+                controlFile.Objects[11400000] = control;
+                AssetDatabaseRuntime.RegisterFileForTests(controlGuid, controlFile);
+
+                var resp = Unbound.Host.BuildCallbacksHost.BakeScriptedAssets(new Unbound.Host.BakeScriptedAssetsRequest
+                {
+                    Assets = new List<Unbound.Host.BakeScriptedAssetItem>
+                    {
+                        new Unbound.Host.BakeScriptedAssetItem { Guid = uxmlGuid, OutputPath = uxmlOut },
+                        new Unbound.Host.BakeScriptedAssetItem { Guid = ussGuid, OutputPath = ussOut },
+                        new Unbound.Host.BakeScriptedAssetItem { Guid = tssGuid, OutputPath = tssOut },
+                        new Unbound.Host.BakeScriptedAssetItem { Guid = controlGuid, OutputPath = controlOut },
+                    }
+                });
+
+                Assert.DoesNotContain(uxmlGuid, resp.BakedGuids);
+                Assert.DoesNotContain(ussGuid, resp.BakedGuids);
+                Assert.DoesNotContain(tssGuid, resp.BakedGuids);
+                Assert.Contains(controlGuid, resp.BakedGuids);
+                Assert.Equal(rawUxml, System.IO.File.ReadAllText(uxmlOut));
+                Assert.Equal(rawUss, System.IO.File.ReadAllText(ussOut));
+                Assert.Equal(rawTss, System.IO.File.ReadAllText(tssOut));
+                Assert.True(System.IO.File.Exists(controlOut));
+                Assert.Contains("MonoBehaviour:", System.IO.File.ReadAllText(controlOut));
+            }
+            finally
+            {
+                AssetDatabaseRuntime.EvictForDomainReload(uxmlGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(ussGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(tssGuid);
+                AssetDatabaseRuntime.EvictForDomainReload(controlGuid);
+                if (vta != null) Object.DestroyImmediate(vta, true);
+                if (uss != null) Object.DestroyImmediate(uss, true);
+                if (tss != null) Object.DestroyImmediate(tss, true);
+                if (control != null) Object.DestroyImmediate(control, true);
+                if (System.IO.Directory.Exists(tempDir)) System.IO.Directory.Delete(tempDir, true);
+            }
+        }
     }
 }

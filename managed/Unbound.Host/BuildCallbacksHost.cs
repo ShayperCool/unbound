@@ -674,6 +674,14 @@ public static class BuildCallbacksHost
                     var file = AssetDatabaseRuntime.LoadFile(item.Guid);
                     if (file == null || file.Objects.Count == 0) continue;
 
+                    // UI Toolkit text assets (`.uxml`, `.uss`, `.tss`) are parsed directly from
+                    // raw text at runtime by `UiImporters`; never overwrite them with bare YAML
+                    // stubs (VisualTreeAsset / StyleSheet / ThemeStyleSheet do not serialize
+                    // their parsed element/style trees into Unity YAML fields).
+                    if (file.MainObject is UnityEngine.UIElements.VisualTreeAsset
+                        || file.MainObject is UnityEngine.UIElements.StyleSheet)
+                        continue;
+
                     bool needsSico = !string.IsNullOrEmpty(item.SicoOutputPath)
                         && file.Objects.Values.Any(o =>
                             o is UnityEngine.GameObject
