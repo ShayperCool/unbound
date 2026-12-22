@@ -47,10 +47,17 @@ exact values, exact compressed blocks and visually close values are separate mea
 |---|---:|---:|
 | Gamma | 8600 / 8663 | 63 |
 | Linear | 8582 / 8663 | 81 |
-| AndroidGamma | 7971 / 8663 | 692 |
-| AndroidLinear | 7958 / 8663 | 705 |
-| AndroidETC2 | 7926 / 8663 | 737 |
-| AndroidASTC | 8316 / 8663 | 347 |
+| AndroidGamma | 7980 / 8663 | 683 |
+| AndroidLinear | 8018 / 8663 | 645 |
+| AndroidETC2 | 8002 / 8663 | 661 |
+| AndroidASTC | 8321 / 8663 | 342 |
+
+Encoding ETC2 Planar, T, and H RGB modes in Unbound's Android ETC2 encoder (`441405d32d`)
+resolves 218 previously listed Android residuals while introducing 68 new ETC2-mode differences
+(mostly small mips and `Texture2D.Compress` / raw-copied ETC2 blocks where Unbound's encoder
+selects a different valid ETC2 mode than the Editor's encoder), for a net reduction of 150
+listed residuals across the four Android profiles (`AndroidGamma` -9, `AndroidLinear` -60,
+`AndroidETC2` -76, `AndroidASTC` -5). Desktop `Gamma` and `Linear` profiles are unchanged.
 
 Cache v63 closes 55 further residuals across all six profiles: Android HDR RGBM encoding uses
 round-to-nearest-even (closing all 24 `HdrBC6HQ100`/`HdrBC6HQ49` residuals across the four Android
