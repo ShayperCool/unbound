@@ -166,6 +166,9 @@ impl EditSession {
         mut overlay: Option<Box<dyn unbound_app::overlay::EditorOverlay>>,
     ) -> Result<()> {
         if screenshot.is_some() && self.headless_renderer.is_none() {
+            if let Some(mut ov) = overlay {
+                ov.shutdown();
+            }
             self.finish_shutdown();
             anyhow::bail!(
                 "headless edit --screenshot requires an initialized offscreen GPU renderer"
@@ -246,25 +249,34 @@ impl EditSession {
             }
         }
 
-        if overlay.is_some() {
+        if overlay.is_some() && stepped_frames > 0 {
             // Drain any final native GUI reads requested by the last UI frame before capture.
             self.drain_commands();
         }
 
         let capture_result = if let Some(path) = screenshot.as_deref() {
-            match (self.headless_renderer.as_ref(), overlay.as_deref_mut()) {
-                (Some(renderer), Some(ov)) => renderer.capture_overlay_png(
-                    ov,
-                    self.width.max(1) as u32,
-                    self.height.max(1) as u32,
-                    path,
+            match (
+                select_headless_screenshot_action(
+                    stepped_frames,
+                    self.headless_renderer.is_some(),
+                    overlay.is_some(),
                 ),
-                (Some(renderer), None) => {
+                self.headless_renderer.as_ref(),
+                overlay.as_deref_mut(),
+            ) {
+                (Ok(HeadlessScreenshotAction::CaptureOverlay), Some(renderer), Some(ov)) => {
+                    renderer.capture_overlay_png(
+                        ov,
+                        self.width.max(1) as u32,
+                        self.height.max(1) as u32,
+                        path,
+                    )
+                }
+                (Ok(HeadlessScreenshotAction::CaptureViewport), Some(renderer), None) => {
                     renderer.capture_png(self.width.max(1) as u32, self.height.max(1) as u32, path)
                 }
-                (None, _) => Err(anyhow::anyhow!(
-                    "headless edit --screenshot requires an initialized offscreen GPU renderer"
-                )),
+                (Err(err), _, _) => Err(err),
+                _ => unreachable!("renderer and overlay presence validated above"),
             }
         } else {
             Ok(())
@@ -5443,6 +5455,32 @@ pub(crate) fn resolve_edit_frame_limit(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadlessScreenshotAction {
+    CaptureOverlay,
+    CaptureViewport,
+}
+
+fn select_headless_screenshot_action(
+    stepped_frames: u32,
+    has_renderer: bool,
+    has_overlay: bool,
+) -> Result<HeadlessScreenshotAction> {
+    if !has_renderer {
+        anyhow::bail!("headless edit --screenshot requires an initialized offscreen GPU renderer");
+    }
+    if stepped_frames == 0 {
+        anyhow::bail!(
+            "no rendered frame available for headless screenshot (step at least 1 frame)"
+        );
+    }
+    Ok(if has_overlay {
+        HeadlessScreenshotAction::CaptureOverlay
+    } else {
+        HeadlessScreenshotAction::CaptureViewport
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5710,5 +5748,37 @@ mod tests {
         assert_eq!(resolve_edit_frame_limit(Some(20), Some(shot)), Some(20));
         assert_eq!(resolve_edit_frame_limit(Some(10), None), Some(10));
         assert_eq!(resolve_edit_frame_limit(Some(0), Some(shot)), Some(0));
+    }
+
+    #[test]
+    fn select_headless_screenshot_action_rejects_zero_frames_for_overlay_and_viewport() {
+        for has_overlay in [true, false] {
+            let err = select_headless_screenshot_action(0, true, has_overlay)
+                .expect_err("zero stepped frames must fail screenshot capture");
+            assert!(
+                err.to_string()
+                    .to_ascii_lowercase()
+                    .contains("no rendered frame"),
+                "unexpected error for has_overlay={has_overlay}: {err}"
+            );
+        }
+
+        assert_eq!(
+            select_headless_screenshot_action(1, true, true).unwrap(),
+            HeadlessScreenshotAction::CaptureOverlay
+        );
+        assert_eq!(
+            select_headless_screenshot_action(5, true, false).unwrap(),
+            HeadlessScreenshotAction::CaptureViewport
+        );
+
+        let no_renderer = select_headless_screenshot_action(1, false, true)
+            .expect_err("missing renderer must fail screenshot capture");
+        assert!(
+            no_renderer
+                .to_string()
+                .contains("initialized offscreen GPU renderer"),
+            "unexpected missing-renderer error: {no_renderer}"
+        );
     }
 }
