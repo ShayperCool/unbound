@@ -901,40 +901,58 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         )
         assert isinstance(build_targets.get("hostOs"), str) and build_targets["hostOs"]
         targets_by_name = {t["target"]: t for t in build_targets.get("targets", [])}
-        for expected_target in ("macos", "linux", "windows", "ios", "ios-sim", "ios-xcode", "android"):
-            assert expected_target in targets_by_name, f"Missing build target '{expected_target}': {targets_by_name}"
+        expected_targets = {
+            "macos": ("desktop", ".app"),
+            "linux": ("desktop", "directory"),
+            "windows": ("desktop", "directory"),
+            "ios": ("mobile", ".ipa"),
+            "ios-sim": ("mobile", ".app"),
+            "ios-xcode": ("mobile", "xcodeproj"),
+            "android": ("mobile", ".apk"),
+        }
+        assert set(targets_by_name.keys()) == set(expected_targets.keys()), (
+            f"Unexpected build target set: {sorted(targets_by_name.keys())}"
+        )
+        for expected_target, (expected_kind, expected_artifact) in expected_targets.items():
             entry = targets_by_name[expected_target]
-            assert isinstance(entry.get("available"), bool)
-            assert isinstance(entry.get("artifactKind"), str) and entry["artifactKind"]
-            if not entry["available"]:
-                assert isinstance(entry.get("unavailableReason"), str) and entry["unavailableReason"]
-        assert targets_by_name["ios-xcode"]["available"] is True
-        assert targets_by_name["ios-xcode"]["artifactKind"] == "xcodeproj"
-        if sys.platform == "darwin":
-            assert targets_by_name["macos"]["available"] is True
-            assert targets_by_name["macos"]["artifactKind"] == ".app"
-            assert targets_by_name["linux"]["available"] is False
-            assert targets_by_name["windows"]["available"] is False
-            # Exercise `build(action="run")` negative path: unsupported cross-host target returns structured ok=False.
-            cross_res = client.call_tool(
-                "tool_call",
-                {"name": "build", "arguments": {"action": "run", "target": "linux"}},
+            assert entry.get("kind") == expected_kind, f"Unexpected kind for '{expected_target}': {entry}"
+            assert entry.get("artifactKind") == expected_artifact, (
+                f"Unexpected artifactKind for '{expected_target}': {entry}"
             )
-            assert cross_res["ok"] is False and cross_res["target"] == "linux"
-            assert cross_res["exitCode"] != 0 and isinstance(cross_res.get("error"), str) and cross_res["error"]
-        elif sys.platform.startswith("linux"):
-            assert targets_by_name["linux"]["available"] is True
-            assert targets_by_name["macos"]["available"] is False
+            assert isinstance(entry.get("available"), bool)
+            if entry["available"]:
+                assert entry.get("unavailableReason") is None, (
+                    f"Available target '{expected_target}' must not set unavailableReason: {entry}"
+                )
+            else:
+                assert isinstance(entry.get("unavailableReason"), str) and entry["unavailableReason"]
+        # Cross-OS desktop standalone builds (PlaybackEngine templates) and Xcode export are
+        # available on every host OS.
+        for cross_os_target in ("macos", "linux", "windows", "ios-xcode"):
+            assert targets_by_name[cross_os_target]["available"] is True, (
+                f"Expected '{cross_os_target}' to be available on {build_targets['hostOs']}: "
+                f"{targets_by_name[cross_os_target]}"
+            )
+        if sys.platform.startswith("linux") or sys.platform == "win32":
             assert targets_by_name["ios"]["available"] is False
             assert "ios-xcode" in targets_by_name["ios"]["unavailableReason"]
+            assert targets_by_name["ios-sim"]["available"] is False
+            assert "ios-xcode" in targets_by_name["ios-sim"]["unavailableReason"]
+            # Exercise `build(action="run")` negative path: unsupported non-macOS iOS compile returns structured ok=False.
             cross_res = client.call_tool(
                 "tool_call",
-                {"name": "build", "arguments": {"action": "run", "target": "macos"}},
+                {"name": "build", "arguments": {"action": "run", "target": "ios"}},
             )
-            assert cross_res["ok"] is False and cross_res["target"] == "macos"
+            assert cross_res["ok"] is False and cross_res["target"] == "ios"
             assert cross_res["exitCode"] != 0 and isinstance(cross_res.get("error"), str) and cross_res["error"]
 
-        # Output path inside project Assets/ must be rejected before spawning a build.
+        # Unknown target and output path inside project Assets/ must be rejected before spawning a build.
+        bad_target_err = client.call_tool(
+            "tool_call",
+            {"name": "build", "arguments": {"action": "run", "target": "webgl"}},
+            expect_error=True,
+        )
+        assert bad_target_err["code"] == "invalid_argument"
         bad_out_err = client.call_tool(
             "tool_call",
             {"name": "build", "arguments": {"action": "run", "target": "macos", "outputPath": "Assets/Bad.app"}},
