@@ -629,7 +629,13 @@ namespace Unbound.Runtime
         static string s_LastRegistrationProject;
         static string s_LastRegistrationPayload;
         static string s_LastRegistrationReply;
+        static string s_LastSentPayload;
         static HashSet<string> s_AffectedExtensions = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>The JSON payload last sent to native <c>scripted-importers</c> during Editor
+        /// registration, captured by the isolated <c>--player</c> import phase so the player
+        /// process can apply the same extension registry without loading Editor assemblies.</summary>
+        internal static string LastRegisteredPayload => s_LastSentPayload;
 
         internal static bool MayAffectAsset(string path, string importer, string importerGuid, bool importerOverride)
         {
@@ -744,6 +750,9 @@ namespace Unbound.Runtime
         internal static void RegisterExtensions(bool rewriteStale, IReadOnlyList<Type> scannedGameImporters = null)
         {
             if (!Compat.ScriptedImporterSelectionMeasured) return;
+            // In `unbound run --player`, Editor assemblies are intentionally absent from
+            // GameDomain; preserve the extension registry populated by the isolated import phase.
+            if (ProjectInfo.IsPlayerRunMode) return;
             List<Type> types;
             if (scannedGameImporters != null)
             {
@@ -782,6 +791,7 @@ namespace Unbound.Runtime
             foreach (var (ext, type) in byExtension)
                 if (GameDomain.ScriptOf(type) is { } own) scripts[ext] = new { guid = own.Guid, fileId = own.FileId };
             var payload = System.Text.Json.JsonSerializer.Serialize(new { extensions = scripts, unsupported, rejected = selection.Rejected, loaded, overrides = hashes });
+            s_LastSentPayload = payload;
             string reply;
             bool reusedReply = false;
             if (!rewriteStale
@@ -1089,10 +1099,17 @@ namespace Unbound.Runtime
         internal static LoadedFile Import(AssetDatabaseRuntime.AssetInfo info)
         {
             var importerType = string.IsNullOrEmpty(info.Importer) ? null : GameDomain.ResolveScript(info.Importer, info.ImporterFileId);
-            if (importerType != null && typeof(ScriptedImporter).IsAssignableFrom(importerType) && !importerType.IsAbstract
-                && ScriptedImporterArtifactCache.TryLoad(info, importerType, out var cached))
+            bool validImporter = importerType != null && typeof(ScriptedImporter).IsAssignableFrom(importerType) && !importerType.IsAbstract;
+            if (validImporter && ScriptedImporterArtifactCache.TryLoad(info, importerType, out var cached))
             {
                 return cached;
+            }
+            if (!validImporter && ProjectInfo.IsPlayerRunMode)
+            {
+                if (ScriptedImporterArtifactCache.TryLoadPreimported(info, out var preimported))
+                    return preimported;
+                if (TryImportOnDemandForPlayer(info, out var onDemand))
+                    return onDemand;
             }
 
             var settings = Native.LoadDocuments("meta:" + info.Guid);
@@ -1167,6 +1184,39 @@ namespace Unbound.Runtime
             else
                 ScriptedImporterArtifactCache.InvalidateAsset(info.Guid);
             return file;
+        }
+
+        static bool TryImportOnDemandForPlayer(AssetDatabaseRuntime.AssetInfo info, out LoadedFile file)
+        {
+            file = null;
+            if (!Native.IsReady || info == null || string.IsNullOrEmpty(info.Guid)) return false;
+            try
+            {
+                var req = System.Text.Json.JsonSerializer.Serialize(new { guid = info.Guid });
+                var reply = Native.Call("player-import-scripted-asset", req);
+                if (string.IsNullOrEmpty(reply)) return false;
+                using var doc = System.Text.Json.JsonDocument.Parse(reply);
+                var root = doc.RootElement;
+                if (!root.TryGetProperty("ok", out var okProp) || !okProp.GetBoolean())
+                    return false;
+                if (!root.TryGetProperty("entry", out var entryEl) || entryEl.ValueKind != System.Text.Json.JsonValueKind.Object)
+                    return false;
+                var entry = new ScriptedImporterArtifactCache.PreimportedEntry
+                {
+                    Guid = entryEl.TryGetProperty("guid", out var g) ? g.GetString() ?? info.Guid : info.Guid,
+                    Path = entryEl.TryGetProperty("path", out var p) ? p.GetString() ?? info.Path : info.Path,
+                    CachePath = entryEl.TryGetProperty("cachePath", out var c) ? c.GetString() ?? "" : "",
+                    FallbackYamlPath = entryEl.TryGetProperty("fallbackYamlPath", out var y) ? y.GetString() ?? "" : "",
+                    MainFileId = entryEl.TryGetProperty("mainFileId", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.Number ? m.GetInt64() : 0,
+                };
+                ScriptedImporterArtifactCache.RegisterPreimported(entry);
+                return ScriptedImporterArtifactCache.TryLoadPreimported(info, out file);
+            }
+            catch (Exception e)
+            {
+                Debug.LogWarning($"Unbound: on-demand player import for '{info.Path}' ({info.Guid}) failed: {e.Message}");
+                return false;
+            }
         }
 
         /// <summary>The flags an imported object has once its importer returns (not while it runs):

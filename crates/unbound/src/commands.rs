@@ -800,6 +800,7 @@ pub fn compile(args: &ProjectArgs, editor_assemblies: bool, repeat: u32) -> Resu
         editor_assemblies,
         unbound_project::CodeOptimization::at_startup(&[]),
     );
+    unbound_runtime::config::apply_player_compile_defines(&mut request, mode(args));
     request.path_map = unbound_runtime::view::compile_path_map(&project);
     let prepared = start.elapsed();
     let runtime = unbound_host::ManagedRuntime::start()?;
@@ -1973,6 +1974,43 @@ fn relaunch_with(env: &[(&str, String)]) -> Result<()> {
         let status = status?;
         std::process::exit(status.code().unwrap_or(1));
     }
+}
+
+pub fn import_player_scripted_assets(
+    project_root: &Path,
+    target: &str,
+    graphics_device_name: &str,
+    code_optimization_name: &str,
+    scene: Option<String>,
+    guids: &[String],
+    manifest: Option<&Path>,
+) -> Result<()> {
+    let open_options = unbound_project::OpenOptions {
+        read_only: true,
+        ..Default::default()
+    };
+    let project = Project::open_with_options(project_root, &open_options)?;
+    let device = unbound_runtime::player_import::parse_graphics_device(graphics_device_name);
+    unbound_runtime::graphics_device::set(device);
+    let options = unbound_runtime::GameOptions {
+        target: target.to_string(),
+        mode: CompileMode::EditorPlayMode,
+        scene,
+        simulate_touch: false,
+        edit_mode: true,
+        interactive_edit_mode: false,
+        play_mode_ram_cache: false,
+        code_optimization: unbound_runtime::player_import::parse_code_optimization(
+            code_optimization_name,
+        ),
+        command_line: Vec::new(),
+        player_prefs: None,
+        persistent_data_path: None,
+        screen: None,
+        virtual_players: Vec::new(),
+    };
+    unbound_runtime::player_import::run_import_phase(&project, &options, guids, manifest)?;
+    Ok(())
 }
 
 fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {

@@ -175,6 +175,25 @@ pub(crate) fn resolve_project_target(project_root: &Path, explicit: Option<&str>
 enum Command {
     /// Validate and transcode a complete Crunch archive into ordinary GPU blocks.
     CrunchBlocks { input: PathBuf, output: PathBuf },
+    /// Internal isolated import phase for `unbound run --player`: runs Editor `ScriptedImporter`s
+    /// in a short-lived child process so Editor assemblies never enter the Player runtime process.
+    #[command(hide = true, name = "__import-player-scripted-assets")]
+    ImportPlayerScriptedAssets {
+        #[arg(long)]
+        project: PathBuf,
+        #[arg(long, default_value = "Standalone")]
+        target: String,
+        #[arg(long = "graphics-device", default_value = "OpenGLCore")]
+        graphics_device: String,
+        #[arg(long = "code-optimization", default_value = "release")]
+        code_optimization: String,
+        #[arg(long)]
+        scene: Option<String>,
+        #[arg(long = "guid")]
+        guids: Vec<String>,
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
     /// Show the project: release, profile, packages, assets.
     Info {
         #[command(flatten)]
@@ -1237,6 +1256,23 @@ fn main() -> anyhow::Result<()> {
             );
             Ok(())
         }
+        Command::ImportPlayerScriptedAssets {
+            project,
+            target,
+            graphics_device,
+            code_optimization,
+            scene,
+            guids,
+            manifest,
+        } => commands::import_player_scripted_assets(
+            &project,
+            &target,
+            &graphics_device,
+            &code_optimization,
+            scene,
+            &guids,
+            manifest.as_deref(),
+        ),
         Command::Info { project } => commands::info(&project),
         Command::Shaders { project, builtin } => commands::shaders(&project, builtin),
         Command::Graph {

@@ -443,6 +443,11 @@ namespace UnityEngine
         /// <summary>True when running inside the standalone desktop player (`unbound-player`).</summary>
         internal static bool IsDesktopPlayer;
         internal static bool IsStandalonePlayer => IsAndroidPlayer || IsIosPlayer || IsDesktopPlayer || OperatingSystem.IsIOS();
+        /// <summary>True when running a Unity project from source with <c>unbound run --player</c>:
+        /// runtime scripts compile without <c>UNITY_EDITOR</c> and no Editor assemblies load in
+        /// <c>GameDomain</c>, while raw <c>ScriptedImporter</c> assets load from pre-imported
+        /// artifacts produced by an isolated import phase.</summary>
+        internal static bool IsPlayerRunMode;
 
         /// <summary>Opened with <c>-readonly</c> (e.g. a Multiplayer Play Mode virtual project
         /// clone): never write back into <c>Assets/</c>, <c>Packages/</c>, or

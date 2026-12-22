@@ -394,6 +394,7 @@ const CACHES_OF_FORMER: &[&str] = &[
     "GeneratedShaders",
     "ImportArtifacts",
     "ScriptedImporterCache",
+    "PlayerScriptedImports",
     "VfxCompiledCache",
     "shader-declarations",
     "ProjectView",

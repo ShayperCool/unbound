@@ -271,7 +271,7 @@ fn take_inherited_session_state_from(
 
 /// Applies the run's scripting defines (those of the session this one relaunched included) to the
 /// project's settings.
-fn apply_define_overrides(settings: &mut unbound_project::Settings) {
+pub(crate) fn apply_define_overrides(settings: &mut unbound_project::Settings) {
     let mut overrides = DEFINE_OVERRIDES.lock().unwrap();
     if let Ok(inherited) = std::env::var(DEFINES_VARIABLE) {
         match serde_json::from_str::<BTreeMap<String, Vec<String>>>(&inherited) {
@@ -633,6 +633,13 @@ impl Game {
         let asset_watcher = state::start_asset_watcher(&project);
         let (mut plugins, db, scripts) = crate::prepare_plugins_and_scan(&project);
         let scan_dur_ms = scan_start.map_or(0.0, |s| s.elapsed().as_secs_f64() * 1000.0);
+        let player_manifest = if options.mode == unbound_compat::CompileMode::Player {
+            crate::player_import::ensure_player_imports_with_scan(
+                &project, options, &plugins, &db, &scripts,
+            )?
+        } else {
+            None
+        };
         let runtime_start = crate::stage_profile::is_enabled().then(Instant::now);
         unbound_project::launcher::report_status("Start .NET runtime");
         let runtime = ManagedRuntime::start()?;
@@ -668,7 +675,7 @@ impl Game {
         }
         let db = runtime_state.db();
         let pre_start_dll_stamp = plugin_dll_stamp(&db);
-        let config = crate::config::prepare_with_scan(
+        let mut config = crate::config::prepare_with_scan(
             &project,
             &runtime,
             options,
@@ -676,6 +683,32 @@ impl Game {
             Some(&db),
             Some(&scripts),
         )?;
+        drop(db);
+        if options.mode == unbound_compat::CompileMode::Player {
+            let manifest_file = crate::player_import::manifest_path(&project, &options.target);
+            state::set_player_import_context(Some(crate::player_import::OnDemandImportContext {
+                project_root: project.root.clone(),
+                unbound_dir: project.unbound_dir(),
+                unity_data: project.install.data.clone(),
+                target: options.target.clone(),
+                graphics_device: crate::graphics_device::get(),
+                code_optimization: options.code_optimization,
+                manifest_path: manifest_file,
+            }));
+            if let Some(manifest) = player_manifest {
+                if !manifest.scripted_extensions_payload.is_empty()
+                    && let Err(err) = state::apply_scripted_importers_payload(
+                        &manifest.scripted_extensions_payload,
+                    )
+                {
+                    tracing::warn!("applying pre-imported scripted-importers registry: {err:#}");
+                }
+                config["preimportedScriptedAssets"] =
+                    serde_json::json!(crate::player_import::preimported_assets_json(&manifest));
+            }
+        } else {
+            state::set_player_import_context(None);
+        }
         let runtime_bind_start = crate::stage_profile::is_enabled().then(Instant::now);
         let (start, frame, shutdown) = unsafe {
             (
@@ -814,6 +847,7 @@ impl Game {
                 editor,
                 self.options.code_optimization,
             );
+            crate::config::apply_player_compile_defines(&mut request, self.options.mode);
             request.path_map = crate::view::compile_path_map(&self.project);
             let response: Json = self.runtime.call(
                 "hot-reload",

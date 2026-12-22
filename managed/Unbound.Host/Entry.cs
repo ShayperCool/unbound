@@ -230,6 +230,10 @@ public static unsafe class Entry
                 var siReq = JsonSerializer.Deserialize<ImportScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty import-scripted-assets request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.ImportScriptedAssets(siReq), Json);
+            case "import-player-scripted-assets":
+                var piReq = JsonSerializer.Deserialize<PlayerImportRequest>(body, Json)
+                    ?? throw new ArgumentException("empty import-player-scripted-assets request");
+                return JsonSerializer.Serialize(PlayerImportHost.Import(piReq), Json);
             case "scan-plugin-types":
                 var spReq = JsonSerializer.Deserialize<ScanPluginTypesRequest>(body, Json)
                     ?? throw new ArgumentException("empty scan-plugin-types request");

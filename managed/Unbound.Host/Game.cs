@@ -37,6 +37,12 @@ public sealed class GameConfig
     public string FacadeDir { get; set; } = "";
     public string FirstScene { get; set; } = "";
     public bool EditMode { get; set; }
+    /// <summary>True when running from source with <c>unbound run --player</c>: no
+    /// <c>UNITY_EDITOR</c> define and no Editor assemblies loaded into <c>GameDomain</c>.</summary>
+    public bool PlayerMode { get; set; }
+    /// <summary>Pre-imported <c>ScriptedImporter</c> artifacts validated by the isolated
+    /// <c>--player</c> import phase before Player startup.</summary>
+    public List<PreimportedScriptedAssetConfig> PreimportedScriptedAssets { get; set; } = new();
     /// <summary>Interactive <c>unbound edit</c> MCP session: keeps a collectible domain for
     /// in-process reloads, snapshots Edit scenes across Play mode, and renders the Edit view.</summary>
     public bool InteractiveEditMode { get; set; }
@@ -113,6 +119,15 @@ public sealed class GameConfig
     public List<AssetRefConfig> PreloadedAssets { get; set; } = new();
     /// <summary>Serialized <c>UnityEditor.SessionState</c> inherited across a script-reload relaunch.</summary>
     public string? SessionState { get; set; }
+}
+
+public sealed class PreimportedScriptedAssetConfig
+{
+    public string Guid { get; set; } = "";
+    public string Path { get; set; } = "";
+    public string CachePath { get; set; } = "";
+    public string FallbackYamlPath { get; set; } = "";
+    public long MainFileId { get; set; }
 }
 
 public sealed class EditorSceneConfig
@@ -360,6 +375,7 @@ public static unsafe class Game
             AccessChecks.SetSearchDirectories(searchDirectories.Distinct(), assemblies.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
             bool collectibleStart = settings.InteractiveEditMode
                 || (!settings.EditMode
+                    && !settings.PlayerMode
                     && Unbound.Runtime.Compat.StartupImportDomainReloadMeasured
                     && (UnityEditor.EditorSettings.ActiveEnterPlayModeOptions & UnityEditor.EnterPlayModeOptions.DisableDomainReload) == 0
                     && !UnityEditor.EditorInitialization.ContinuesScriptReload());
@@ -510,7 +526,7 @@ public static unsafe class Game
         catch (Exception) { return path; }
     }
 
-    static void Configure(GameConfig c)
+    internal static void Configure(GameConfig c)
     {
         string projectPath = ResolveHostPath(c.ProjectPath);
         string projectRoot = ResolveHostPath(c.ProjectRoot);
@@ -520,6 +536,23 @@ public static unsafe class Game
         ProjectInfo.ProjectRootPath = projectRoot;
         ProjectInfo.UnboundDirectoryPath = projectData;
         ProjectInfo.ReadOnly = c.ReadOnly;
+        ProjectInfo.IsPlayerRunMode = c.PlayerMode;
+        if (c.PlayerMode && c.PreimportedScriptedAssets != null && c.PreimportedScriptedAssets.Count > 0)
+        {
+            ScriptedImporterArtifactCache.SetPreimported(c.PreimportedScriptedAssets.Select(a =>
+                new ScriptedImporterArtifactCache.PreimportedEntry
+                {
+                    Guid = a.Guid ?? "",
+                    Path = a.Path ?? "",
+                    CachePath = a.CachePath ?? "",
+                    FallbackYamlPath = a.FallbackYamlPath ?? "",
+                    MainFileId = a.MainFileId,
+                }));
+        }
+        else
+        {
+            ScriptedImporterArtifactCache.ClearPreimported();
+        }
         Unbound.EditorProcess.s_CommandLine = c.CommandLine.Count > 0 ? c.CommandLine.ToArray() : null;
         Application.s_BatchMode = c.CommandLine.Any(a => string.Equals(a, "-batchmode", StringComparison.OrdinalIgnoreCase));
         Entry.InstallPlayerScriptCompiler();

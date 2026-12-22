@@ -118,6 +118,8 @@ pub struct RuntimeState {
     /// The project's ScriptedImporters by the extensions they declare (lowercase, no dot): their
     /// script `(guid, file id)`, known once the editor domain loaded ([`effective_scripted_importer`]).
     scripted_extensions: RwLock<Option<ScriptedExtensions>>,
+    /// Context for on-demand isolated child-process imports during `unbound run --player`.
+    player_import_ctx: RwLock<Option<crate::player_import::OnDemandImportContext>>,
     /// The project's release (for what is measured in another one).
     release: String,
     /// Asset paths whose `.meta` was created as the project opened (before managed code loaded):
@@ -1787,6 +1789,7 @@ pub(crate) fn initialize_with_db_and_watcher(
         new_meta_measured: unbound_compat::MeasuredFamily::of(project.version).is_some(),
         guid_only_cubes: Default::default(),
         scripted_extensions: RwLock::new(None),
+        player_import_ctx: RwLock::new(None),
         release: project.version.to_string(),
         startup_new_metas: std::sync::Mutex::new(startup_new_metas),
         font_colr_native_hinting: project.version.measured_family()
@@ -1929,6 +1932,7 @@ pub fn initialize_standalone(
         new_meta_measured: false,
         guid_only_cubes: Default::default(),
         scripted_extensions: RwLock::new(None),
+        player_import_ctx: RwLock::new(None),
         release: version.to_string(),
         startup_new_metas: std::sync::Mutex::new(Vec::new()),
         font_colr_native_hinting: version.measured_family()
@@ -4222,6 +4226,8 @@ pub fn dispatch(method: &str, request: &str) -> Result<String> {
         // writes the file again (its labels set); "" where that is not measured.
         "label-meta-section" => label_meta_section(request),
         "scripted-importers" => set_scripted_importers(request),
+        "scripted-asset-candidates" => scripted_asset_candidates(request),
+        "player-import-scripted-asset" => player_import_scripted_asset(request),
         // The importer the Editor gives an asset's extension (its native importer, the
         // DefaultImporter for an extension none declares), and that importer's section of a new
         // asset where it is measured ("" where not): what a `.meta` naming another importer is
@@ -6871,6 +6877,174 @@ fn apply_effective_importer_meta(
         DropBuiltin::None
     };
     with_effective_importer(meta, effective, drop_builtin);
+}
+
+/// Stores the on-demand import context for `unbound run --player` sessions (or `None` otherwise).
+pub fn set_player_import_context(ctx: Option<crate::player_import::OnDemandImportContext>) {
+    if let Some(s) = STATE.get() {
+        *s.player_import_ctx.write_or_recover() = ctx;
+    }
+}
+
+/// Applies a pre-computed `scripted-importers` JSON payload from the isolated `--player` import
+/// phase directly into `RuntimeState::scripted_extensions` without touching project `.meta` files.
+pub fn apply_scripted_importers_payload(request: &str) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Script {
+        guid: String,
+        #[serde(rename = "fileId")]
+        file_id: i64,
+    }
+    #[derive(Deserialize)]
+    struct Override {
+        guid: String,
+        #[serde(rename = "fileId")]
+        file_id: i64,
+        #[serde(default)]
+        scripts: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct Request {
+        extensions: HashMap<String, Script>,
+        #[serde(default)]
+        unsupported: Vec<String>,
+        #[serde(default)]
+        rejected: Vec<String>,
+        #[serde(default)]
+        loaded: Vec<String>,
+        #[serde(default)]
+        overrides: HashMap<String, Override>,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let (mut registry, _native) = scripted_registry(
+        r.extensions
+            .into_iter()
+            .map(|(ext, s)| (ext, (s.guid, s.file_id))),
+        &r.unsupported,
+        &r.rejected,
+        &r.loaded,
+    );
+    registry.overrides = r
+        .overrides
+        .into_iter()
+        .map(|(hash, o)| {
+            let scripts = o.scripts.iter().map(|g| g.to_ascii_lowercase()).collect();
+            (
+                hash.to_ascii_lowercase(),
+                ((o.guid.to_ascii_lowercase(), o.file_id), scripts),
+            )
+        })
+        .collect();
+    let s = state();
+    *s.scripted_extensions.write_or_recover() = Some(registry);
+    s.scene_prefetch.lock_or_recover().clear(0);
+    s.session_yaml_epoch.fetch_add(1, Ordering::AcqRel);
+    Ok(())
+}
+
+/// Filters candidate asset GUIDs (after Editor `ScriptedImports.RegisterExtensions`) to those
+/// whose effective importer is a non-built-in project `ScriptedImporter` outside `Editor/` / `Tests/`.
+fn scripted_asset_candidates(request: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Request {
+        #[serde(default)]
+        guids: Vec<String>,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let s = state();
+    let db = s.db();
+    let mut out = Vec::new();
+    let builtin = unbound_assets::meta::BUILTIN_SCRIPT_GUID;
+    let is_runtime_path = |path: &str| {
+        !path.split('/').any(|seg| {
+            seg.eq_ignore_ascii_case("Editor")
+                || seg.eq_ignore_ascii_case("Tests")
+                || seg.eq_ignore_ascii_case("Samples~")
+        })
+    };
+    let mut consider = |asset: &unbound_project::assetdb::Asset| {
+        if asset.is_folder || !is_runtime_path(&asset.path) {
+            return;
+        }
+        if let ("scripted", Some((imp_guid, _))) = effective_kind(s, asset)
+            && !imp_guid.eq_ignore_ascii_case(builtin)
+        {
+            out.push(asset.guid.to_string().to_ascii_lowercase());
+        }
+    };
+    if r.guids.is_empty() {
+        for asset in db.iter() {
+            consider(asset);
+        }
+    } else {
+        for raw in &r.guids {
+            if let Some(guid) = Guid::parse(raw)
+                && let Some(asset) = db.by_guid(guid)
+            {
+                consider(asset);
+            }
+        }
+    }
+    Ok(json!({ "guids": out }).to_string())
+}
+
+/// On-demand isolated child-process import for a scripted asset loaded dynamically during
+/// `unbound run --player` (e.g. from a non-build scene or dynamic `Shader.Find`).
+fn player_import_scripted_asset(request: &str) -> Result<String> {
+    #[derive(Deserialize)]
+    struct Request {
+        guid: String,
+    }
+    let r: Request = serde_json::from_str(request)?;
+    let guid = r.guid.trim().to_ascii_lowercase();
+    if guid.is_empty() {
+        return Ok(json!({ "ok": false }).to_string());
+    }
+    let s = state();
+    let ctx = s.player_import_ctx.read_or_recover().clone();
+    let Some(ctx) = ctx else {
+        return Ok(json!({ "ok": false }).to_string());
+    };
+    let _import_guard = crate::player_import::manifest_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::player_import::spawn_import_subprocess(
+        &ctx.project_root,
+        Some(&ctx.unbound_dir),
+        Some(&ctx.unity_data),
+        &ctx.target,
+        ctx.graphics_device,
+        ctx.code_optimization,
+        None,
+        std::slice::from_ref(&guid),
+        &ctx.manifest_path,
+    )?;
+    if let Some(decls) = s.shader_declarations.read_or_recover().as_ref() {
+        decls.invalidate();
+    }
+    if let Some(manifest) = crate::player_import::load_manifest(&ctx.manifest_path) {
+        if s.scripted_extensions.read_or_recover().is_none()
+            && !manifest.scripted_extensions_payload.is_empty()
+            && let Err(err) =
+                apply_scripted_importers_payload(&manifest.scripted_extensions_payload)
+        {
+            tracing::warn!("applying on-demand scripted-importers registry: {err:#}");
+        }
+        if let Some(entry) = manifest.assets.get(&guid) {
+            return Ok(json!({
+                "ok": true,
+                "entry": {
+                    "guid": entry.guid,
+                    "path": entry.path,
+                    "cachePath": entry.cache_path,
+                    "fallbackYamlPath": entry.fallback_yaml_path,
+                    "mainFileId": entry.main_file_id,
+                }
+            })
+            .to_string());
+        }
+    }
+    Ok(json!({ "ok": false }).to_string())
 }
 
 /// The project's ScriptedImporters by their extensions, from the editor domain
@@ -11258,6 +11432,7 @@ mod tests {
             new_meta_measured: true,
             guid_only_cubes: Default::default(),
             scripted_extensions: RwLock::new(None),
+            player_import_ctx: RwLock::new(None),
             release: "6000.0.71f1".to_string(),
             startup_new_metas: Default::default(),
             font_colr_native_hinting: true,
@@ -12824,6 +12999,7 @@ mod tests {
             new_meta_measured: false,
             guid_only_cubes: Default::default(),
             scripted_extensions: RwLock::new(None),
+            player_import_ctx: RwLock::new(None),
             release: "6000.0.71f1".into(),
             startup_new_metas: Mutex::new(Vec::new()),
             font_colr_native_hinting: false,
@@ -13892,6 +14068,7 @@ mod tests {
             new_meta_measured: true,
             guid_only_cubes: Default::default(),
             scripted_extensions: RwLock::new(None),
+            player_import_ctx: RwLock::new(None),
             release: "6000.0.71f1".to_string(),
             startup_new_metas: Default::default(),
             font_colr_native_hinting: true,
@@ -14291,6 +14468,7 @@ mod tests {
             new_meta_measured: true,
             guid_only_cubes: Default::default(),
             scripted_extensions: RwLock::new(None),
+            player_import_ctx: RwLock::new(None),
             release: "6000.0.71f1".to_string(),
             startup_new_metas: Default::default(),
             font_colr_native_hinting: true,

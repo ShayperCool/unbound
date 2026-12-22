@@ -1458,5 +1458,199 @@ namespace UnityEngine.Tests
             Assert.False(string.IsNullOrEmpty(vfxDefault));
             Assert.NotEqual(vfxDefault, vfxBumped);
         }
+
+        [Fact]
+        public void PreimportedPlayerArtifactLoadsWithoutImporterTypeAndSkipsUnresolvedEditorSubAssets()
+        {
+            string assetGuid = "99887766554433221100ffeeddccbbaa";
+            string assetPath = Path.Combine(m_AssetsDir, "PlayerTint.myshader");
+            File.WriteAllText(assetPath, "tint=1");
+            File.WriteAllText(assetPath + ".meta", $"fileFormatVersion: 2\nguid: {assetGuid}\n");
+
+            var info = new AssetDatabaseRuntime.AssetInfo
+            {
+                Guid = assetGuid,
+                Path = "Assets/PlayerTint.myshader",
+                File = assetPath,
+                Kind = "scripted",
+                Importer = "1234567890abcdef1234567890abcdef",
+                ImporterFileId = 11500000,
+            };
+
+            string shaderSource = "Shader \"Custom/PlayerCachedTint\" { Properties { _Color (\"Color\", Color) = (1,1,1,1) } SubShader { Pass {} } }";
+            var genFile = GeneratedShaders.Write(info.Path, shaderSource, ".shader", out var sourceKey);
+            Shader mainShader;
+            using (ObjectRegistry.AsAssets())
+            {
+                mainShader = Shader.Create("Custom/PlayerCachedTint", 2000);
+                mainShader.m_SourceKey = sourceKey;
+                mainShader.IsPersistentAsset = true;
+            }
+            GeneratedShaders.RememberFile(mainShader, genFile);
+
+            var file = new LoadedFile { Guid = assetGuid, Path = info.Path, MainObject = mainShader };
+            file.Objects[4800000] = mainShader;
+
+            using (var scope = ScriptedImporterArtifactCache.BeginRecording(assetGuid, info.Path))
+            {
+                ScriptedImporterArtifactCache.TrySave(info, typeof(TestImporterV1), null, file, scope.Recorder);
+            }
+
+            string cachePath = ScriptedImporterArtifactCache.CacheFilePath(assetGuid);
+            Assert.True(File.Exists(cachePath));
+
+            // 1. Preimported SICO Shader loads without the importer type in PlayerRunMode.
+            var prevPlayerRunMode = ProjectInfo.IsPlayerRunMode;
+            try
+            {
+                ProjectInfo.IsPlayerRunMode = true;
+                ScriptedImporterArtifactCache.SetPreimported(new[]
+                {
+                    new ScriptedImporterArtifactCache.PreimportedEntry
+                    {
+                        Guid = assetGuid,
+                        Path = info.Path,
+                        CachePath = cachePath,
+                        MainFileId = 4800000,
+                    },
+                });
+
+                Assert.True(ScriptedImporterArtifactCache.TryLoadPreimported(info, out var loaded));
+                Assert.NotNull(loaded);
+                var restoredShader = Assert.IsType<Shader>(loaded.MainObject);
+                Assert.Equal("Custom/PlayerCachedTint", restoredShader.name);
+                Assert.Equal(genFile, GeneratedShaders.FileOf(restoredShader));
+
+                // Control: missing entry returns false.
+                var unknownInfo = new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = "00001111222233334444555566667777",
+                    Path = "Assets/Unknown.myshader",
+                    File = assetPath,
+                };
+                Assert.False(ScriptedImporterArtifactCache.TryLoadPreimported(unknownInfo, out _));
+
+                // Dependency collector succeeds on saved cache entries without unresolved deps.
+                Assert.True(ScriptedImporterArtifactCache.TryCollectDependenciesForPlayerManifest(
+                    assetGuid, cachePath, out var deps, out var missingGuids, out bool hasCustom));
+                Assert.NotNull(deps);
+                Assert.Empty(missingGuids);
+                Assert.False(hasCustom);
+
+                // 2. Real SICO payload with a TextAsset main object + an unresolved Editor-only
+                //    ScriptableObject sub-asset (mirroring ShaderGraphMetadata in --player):
+                //    rejected when IsPlayerRunMode=false (control), skipped when IsPlayerRunMode=true.
+                byte[] bodyBytes;
+                using (var bodyMs = new MemoryStream())
+                using (var bw = new BinaryWriter(bodyMs, Encoding.UTF8, leaveOpen: true))
+                {
+                    bw.Write(2); // standaloneCount
+                    // Main object: TextAsset (fileId 4900000)
+                    bw.Write((byte)ScriptedArtifactReader.ObjectKind.TextAsset);
+                    bw.Write(4900000L);
+                    bw.Write("MainPayload");
+                    bw.Write((uint)HideFlags.None);
+                    byte[] txt = Encoding.UTF8.GetBytes("hello-player");
+                    bw.Write(txt.Length);
+                    bw.Write(txt);
+                    // Sub-asset: unresolved Editor-only ScriptableObject (fileId 11400000)
+                    bw.Write((byte)ScriptedArtifactReader.ObjectKind.ScriptableObject);
+                    bw.Write(11400000L);
+                    bw.Write("EditorMeta");
+                    bw.Write((uint)HideFlags.None);
+                    bw.Write("Fake.Editor.ShaderGraphMetadata");
+                    bw.Write("NonExistent.ShaderGraph.Editor");
+                    bw.Write("");
+                    // Empty hierarchy YAML + zero hierarchy flags
+                    bw.Write("");
+                    bw.Write(0);
+                    bw.Flush();
+                    bodyBytes = bodyMs.ToArray();
+                }
+
+                byte[] sicoPayload;
+                using (var outerMs = new MemoryStream())
+                using (var fw = new BinaryWriter(outerMs, Encoding.UTF8, leaveOpen: true))
+                {
+                    fw.Write(ScriptedArtifactReader.PayloadMagic);
+                    fw.Write(ScriptedArtifactReader.PayloadVersion);
+                    fw.Write(4900000L);
+                    fw.Write("MainPayload");
+                    fw.Write(0); // builtinCount
+                    fw.Write(bodyBytes.Length);
+                    fw.Write(bodyBytes);
+                    fw.Flush();
+                    sicoPayload = outerMs.ToArray();
+                }
+
+                // Control (Editor mode): unresolved sub-asset type must fail deserialization.
+                ProjectInfo.IsPlayerRunMode = false;
+                Assert.False(ScriptedArtifactReader.TryDeserialize(
+                    sicoPayload, info.Path, assetGuid, out _, out var editorErr));
+                Assert.Contains("could not resolve ScriptableObject type", editorErr);
+
+                // Player run mode: unresolved Editor-only sub-asset is skipped cleanly.
+                ProjectInfo.IsPlayerRunMode = true;
+                Assert.True(ScriptedArtifactReader.TryDeserialize(
+                    sicoPayload, info.Path, assetGuid, out var playerFile, out var playerErr), playerErr);
+                Assert.NotNull(playerFile);
+                Assert.Single(playerFile.Objects);
+                var mainText = Assert.IsType<TextAsset>(playerFile.MainObject);
+                Assert.Equal("hello-player", mainText.text);
+
+                // 3. YAML fallback entry loads cleanly when CachePath is empty.
+                string yamlGuid = "7766554433221100ffeeddccbbaa9988";
+                string yamlFallbackPath = Path.Combine(m_TempRoot, "fallback_text.yaml");
+                File.WriteAllText(
+                    yamlFallbackPath,
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!49 &4900001\nTextAsset:\n  m_ObjectHideFlags: 0\n  m_Name: YamlFallbackAsset\n  m_Script: from-yaml-fallback\n");
+                var yamlInfo = new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = yamlGuid,
+                    Path = "Assets/Fallback.custom",
+                    File = assetPath,
+                };
+                ScriptedImporterArtifactCache.RegisterPreimported(new ScriptedImporterArtifactCache.PreimportedEntry
+                {
+                    Guid = yamlGuid,
+                    Path = yamlInfo.Path,
+                    FallbackYamlPath = yamlFallbackPath,
+                    MainFileId = 4900001,
+                });
+                Assert.True(ScriptedImporterArtifactCache.TryLoadPreimported(yamlInfo, out var yamlLoaded));
+                var fallbackText = Assert.IsType<TextAsset>(yamlLoaded.MainObject);
+                Assert.Equal("YamlFallbackAsset", fallbackText.name);
+                Assert.Equal("from-yaml-fallback", fallbackText.text);
+                Assert.True(fallbackText.IsPersistentAsset);
+
+                // 4. Recorded missing-GUID dependency is exported in missingGuids so Rust
+                //    validates against AssetDb (and fails closed if that GUID later appears).
+                string missingGuidDepAsset = "554433221100ffeeddccbbaa99887766";
+                var missingDepInfo = new AssetDatabaseRuntime.AssetInfo
+                {
+                    Guid = missingGuidDepAsset,
+                    Path = "Assets/WithMissingDep.myshader",
+                    File = assetPath,
+                    Kind = "scripted",
+                    Importer = info.Importer,
+                    ImporterFileId = info.ImporterFileId,
+                };
+                using (var scope = ScriptedImporterArtifactCache.BeginRecording(missingGuidDepAsset, missingDepInfo.Path))
+                {
+                    scope.Recorder.SourceGuids.Add("deadbeefdeadbeefdeadbeefdeadbeef");
+                    ScriptedImporterArtifactCache.TrySave(missingDepInfo, typeof(TestImporterV1), null, file, scope.Recorder);
+                }
+                string missingDepCache = ScriptedImporterArtifactCache.CacheFilePath(missingGuidDepAsset);
+                Assert.True(File.Exists(missingDepCache));
+                Assert.True(ScriptedImporterArtifactCache.TryCollectDependenciesForPlayerManifest(
+                    missingGuidDepAsset, missingDepCache, out _, out var collectedMissing, out _));
+                Assert.Contains("deadbeefdeadbeefdeadbeefdeadbeef", collectedMissing);
+            }
+            finally
+            {
+                ProjectInfo.IsPlayerRunMode = prevPlayerRunMode;
+                ScriptedImporterArtifactCache.ClearPreimported();
+            }
+        }
     }
 }

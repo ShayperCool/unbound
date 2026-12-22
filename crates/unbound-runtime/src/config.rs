@@ -529,6 +529,27 @@ pub(crate) fn assembly_configs<'a>(
     Ok(assemblies)
 }
 
+/// Injects `ENABLE_UNITY_COLLECTIONS_CHECKS` for `CompileMode::Player` requests because Player
+/// compiles reference the Editor's `UnityEngine.CoreModule.dll` (and run on Unbound's
+/// `UnityEngine.CoreModule.dll`), both of which expose safety-handle constructors guarded by it.
+pub fn apply_player_compile_defines(
+    request: &mut unbound_project::compile::CompileRequest,
+    mode: CompileMode,
+) {
+    if mode != CompileMode::Player {
+        return;
+    }
+    for asm in &mut request.assemblies {
+        if !asm
+            .defines
+            .iter()
+            .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS")
+        {
+            asm.defines.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
+        }
+    }
+}
+
 /// Compiles the game and builds the configuration the managed engine starts from.
 pub fn prepare(
     project: &Project,
@@ -562,6 +583,7 @@ pub fn prepare_with_scan(
     let editor = options.mode == CompileMode::EditorPlayMode;
     let mut request =
         project.compile_request(&graph, options.mode, editor, options.code_optimization);
+    apply_player_compile_defines(&mut request, options.mode);
     request.path_map = crate::view::compile_path_map(project);
     unbound_project::launcher::report_status("Compile C# scripts");
     let compiled: CompileResponse = runtime.call("compile", &request)?;
@@ -724,6 +746,7 @@ pub fn prepare_with_scan(
         config["playerPrefsPath"] = json!(prefs);
     }
     // Outside the literal above, which is at json!'s recursion limit.
+    config["playerMode"] = json!(options.mode == CompileMode::Player);
     config["interactiveEditMode"] = json!(options.interactive_edit_mode);
     config["playModeRamCache"] = json!(options.play_mode_ram_cache);
     // The release's build revision (InternalEditorUtility.GetFullUnityVersion), "" unknown.

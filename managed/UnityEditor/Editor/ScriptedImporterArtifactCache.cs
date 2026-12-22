@@ -65,7 +65,273 @@ namespace Unbound.Runtime
             CorruptRecoveries = 0;
             DeleteFileForTests = null;
             s_ForcedReimportGuids.Clear();
+            s_Preimported.Clear();
             ClearSessionMemo();
+        }
+
+        /// <summary>Pre-imported artifact location produced by the isolated <c>--player</c> import
+        /// phase so player runtime sessions can load <c>ScriptedImporter</c> outputs without
+        /// loading Editor assemblies into <see cref="GameDomain"/>.</summary>
+        internal sealed class PreimportedEntry
+        {
+            internal string Guid = "";
+            internal string Path = "";
+            internal string CachePath = "";
+            internal string FallbackYamlPath = "";
+            internal long MainFileId;
+        }
+
+        static readonly Dictionary<string, PreimportedEntry> s_Preimported = new(StringComparer.OrdinalIgnoreCase);
+
+        internal static void SetPreimported(IEnumerable<PreimportedEntry> entries)
+        {
+            s_Preimported.Clear();
+            if (entries == null) return;
+            foreach (var entry in entries)
+            {
+                if (entry != null && !string.IsNullOrEmpty(entry.Guid))
+                    s_Preimported[entry.Guid] = entry;
+            }
+        }
+
+        internal static void RegisterPreimported(PreimportedEntry entry)
+        {
+            if (entry != null && !string.IsNullOrEmpty(entry.Guid))
+                s_Preimported[entry.Guid] = entry;
+        }
+
+        internal static void ClearPreimported() => s_Preimported.Clear();
+
+        /// <summary>Loads a pre-imported <c>ScriptedImporter</c> artifact (SICO cache file or
+        /// YAML fallback) validated by the isolated <c>--player</c> import phase without requiring
+        /// the importer's Editor assembly to be loaded.</summary>
+        internal static bool TryLoadPreimported(AssetDatabaseRuntime.AssetInfo info, out LoadedFile file)
+        {
+            file = null;
+            if (info == null || string.IsNullOrEmpty(info.Guid)) return false;
+            if (!s_Preimported.TryGetValue(info.Guid, out var entry)) return false;
+
+            if (!string.IsNullOrEmpty(entry.CachePath) && File.Exists(entry.CachePath))
+            {
+                if (TryReadPreimportedSico(entry.CachePath, out var warnings, out var payload)
+                    && ScriptedArtifactObjectCodec.TryDeserialize(payload, info.Path, info.Guid, out file, out var err))
+                {
+                    if (warnings != null && warnings.Count > 0)
+                    {
+                        foreach (var (msg, targetFileId) in warnings)
+                        {
+                            Object ctxObj = targetFileId != 0 && file.Objects.TryGetValue(targetFileId, out var o) ? o : null;
+                            Debug.LogWarning($"{info.Path}: {msg}", ctxObj);
+                        }
+                    }
+                    Hits++;
+                    return true;
+                }
+            }
+
+            if (!string.IsNullOrEmpty(entry.FallbackYamlPath) && File.Exists(entry.FallbackYamlPath))
+            {
+                try
+                {
+                    var yaml = File.ReadAllText(entry.FallbackYamlPath, Encoding.UTF8);
+                    var docs = ScriptedArtifactReader.ParseYamlDocuments(yaml);
+                    if (docs.Count > 0)
+                    {
+                        file = ObjectGraphBuilder.Build(docs, info.Path, info.Guid, ObjectGraphBuilder.Kind.Asset, null, null, deferScriptableCallbacks: false);
+                        if (entry.MainFileId != 0 && file.Objects.TryGetValue(entry.MainFileId, out var mainObj))
+                            file.MainObject = mainObj;
+                        else if (file.MainObject == null)
+                        {
+                            foreach (var obj in file.Objects.Values)
+                            {
+                                if (obj != null) { file.MainObject = obj; break; }
+                            }
+                        }
+                        foreach (var obj in file.Objects.Values)
+                            if (obj != null) obj.IsPersistentAsset = true;
+                        Hits++;
+                        return true;
+                    }
+                }
+                catch (Exception e)
+                {
+                    Debug.LogWarning($"Unbound: loading pre-imported YAML fallback for '{info.Path}': {e.Message}");
+                }
+            }
+
+            return false;
+        }
+
+        static bool TryReadPreimportedSico(
+            string cachePath,
+            out List<(string Message, long TargetFileId)> warnings,
+            out byte[] payload)
+        {
+            warnings = null;
+            payload = null;
+            try
+            {
+                using var fs = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536);
+                using var br = new BinaryReader(fs, Encoding.UTF8);
+                if (fs.Length < 20) return false;
+                if (br.ReadUInt32() != FileMagic) return false;
+                if (br.ReadInt32() != FormatVersion) return false;
+                _ = br.ReadString(); // compositeKey
+                _ = br.ReadString(); // stamp
+                int manifestLen = br.ReadInt32();
+                if (manifestLen < 0 || manifestLen > fs.Length - fs.Position) return false;
+                var manifestBytes = br.ReadBytes(manifestLen);
+                if (manifestBytes.Length != manifestLen) return false;
+                int payloadLen = br.ReadInt32();
+                if (payloadLen < 0 || payloadLen > fs.Length - fs.Position) return false;
+                if (fs.Position + payloadLen != fs.Length) return false;
+
+                using (var ms = new MemoryStream(manifestBytes, writable: false))
+                using (var mr = new BinaryReader(ms, Encoding.UTF8))
+                {
+                    var manifest = ReadManifest(mr);
+                    warnings = manifest.Warnings;
+                }
+                payload = br.ReadBytes(payloadLen);
+                return payload.Length == payloadLen;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Extracts the resolved physical file dependencies (including transitive scripted
+        /// cache entries), any recorded non-existent GUID dependencies (validated against
+        /// <c>AssetDb</c> in Rust), and whether any custom dependencies were recorded for a cached
+        /// SIAC entry.</summary>
+        internal static bool TryCollectDependenciesForPlayerManifest(
+            string selfGuid,
+            string cachePath,
+            out List<(string PhysicalPath, bool Exists, bool IncludeMeta)> fileDeps,
+            out List<string> missingGuids,
+            out bool hasCustomDeps)
+        {
+            fileDeps = new List<(string, bool, bool)>();
+            missingGuids = new List<string>();
+            hasCustomDeps = false;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var seenMissingGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var visitedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            return CollectManifestDepsRecursive(selfGuid, cachePath, fileDeps, missingGuids, seen, seenMissingGuids, visitedGuids, ref hasCustomDeps);
+        }
+
+        static bool CollectManifestDepsRecursive(
+            string selfGuid,
+            string cachePath,
+            List<(string PhysicalPath, bool Exists, bool IncludeMeta)> fileDeps,
+            List<string> missingGuids,
+            HashSet<string> seen,
+            HashSet<string> seenMissingGuids,
+            HashSet<string> visitedGuids,
+            ref bool hasCustomDeps)
+        {
+            if (string.IsNullOrEmpty(cachePath) || !File.Exists(cachePath)) return false;
+            if (!string.IsNullOrEmpty(selfGuid) && !visitedGuids.Add(selfGuid)) return true;
+            try
+            {
+                DependencyManifest manifest;
+                using (var fs = new FileStream(cachePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 65536))
+                using (var br = new BinaryReader(fs, Encoding.UTF8))
+                {
+                    if (fs.Length < 20) return false;
+                    if (br.ReadUInt32() != FileMagic) return false;
+                    if (br.ReadInt32() != FormatVersion) return false;
+                    _ = br.ReadString();
+                    _ = br.ReadString();
+                    int manifestLen = br.ReadInt32();
+                    if (manifestLen < 0 || manifestLen > fs.Length - fs.Position) return false;
+                    var manifestBytes = br.ReadBytes(manifestLen);
+                    if (manifestBytes.Length != manifestLen) return false;
+                    using var ms = new MemoryStream(manifestBytes, writable: false);
+                    using var mr = new BinaryReader(ms, Encoding.UTF8);
+                    manifest = ReadManifest(mr);
+                }
+
+                if (manifest.CustomDeps.Count > 0) hasCustomDeps = true;
+
+                bool AddDep(string phys, bool exists, bool includeMeta)
+                {
+                    if (string.IsNullOrEmpty(phys)) return false;
+                    string key = (exists ? "1|" : "0|") + (includeMeta ? "1|" : "0|") + phys;
+                    if (seen.Add(key))
+                        fileDeps.Add((phys, exists, includeMeta));
+                    return true;
+                }
+
+                bool AddMissingGuid(string guid)
+                {
+                    if (string.IsNullOrEmpty(guid)) return false;
+                    string lower = guid.Trim().ToLowerInvariant();
+                    if (lower.Length != 32) return false;
+                    if (seenMissingGuids.Add(lower))
+                        missingGuids.Add(lower);
+                    return true;
+                }
+
+                foreach (var (path, exists, _, _) in manifest.SourcePaths)
+                {
+                    if (!AddDep(ResolvePhysicalFileByPath(path), exists, includeMeta: true))
+                        return false;
+                }
+
+                foreach (var (guid, _, exists, _, _) in manifest.SourceGuids)
+                {
+                    if (!exists)
+                    {
+                        if (!AddMissingGuid(guid)) return false;
+                        continue;
+                    }
+                    if (!AddDep(ResolvePhysicalFileByGuid(guid, out _), exists: true, includeMeta: true))
+                        return false;
+                }
+
+                foreach (var (depGuid, depPath, exists, _, _, isScripted, _) in manifest.ArtifactDeps)
+                {
+                    string phys = !string.IsNullOrEmpty(depGuid)
+                        ? ResolvePhysicalFileByGuid(depGuid, out _)
+                        : ResolvePhysicalFileByPath(depPath);
+                    if (string.IsNullOrEmpty(phys) && !string.IsNullOrEmpty(depPath))
+                        phys = ResolvePhysicalFileByPath(depPath);
+                    if (!exists && string.IsNullOrEmpty(phys))
+                    {
+                        if (!AddMissingGuid(depGuid)) return false;
+                        continue;
+                    }
+                    if (!AddDep(phys, exists, includeMeta: true))
+                        return false;
+                    if (exists && isScripted)
+                    {
+                        if (string.IsNullOrEmpty(depGuid)) return false;
+                        var depCache = CacheFilePath(depGuid);
+                        if (string.IsNullOrEmpty(depCache) || !File.Exists(depCache))
+                            return false;
+                        if (!CollectManifestDepsRecursive(depGuid, depCache, fileDeps, missingGuids, seen, seenMissingGuids, visitedGuids, ref hasCustomDeps))
+                            return false;
+                    }
+                }
+
+                if (manifest.OutputFiles.Count > 0)
+                {
+                    if (string.IsNullOrEmpty(selfGuid)) return false;
+                    var outDir = ProjectInfo.UnboundPath("ImportArtifacts", selfGuid);
+                    foreach (var (rel, _) in manifest.OutputFiles)
+                    {
+                        if (!AddDep(Path.Combine(outDir, rel), exists: true, includeMeta: false))
+                            return false;
+                    }
+                }
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         [ThreadStatic] static Stack<DependencyRecorder> s_Recorders;
