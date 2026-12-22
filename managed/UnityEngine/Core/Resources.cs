@@ -268,6 +268,8 @@ namespace UnityEngine
         internal static void UnloadUnusedAssetsInternal()
         {
             Unbound.Runtime.FrameBuilder.ClearShadowSlotCache();
+            Unbound.Runtime.FrameBuilder.PurgeDestroyedCaches();
+            StaticBatchingUtility.PruneUnusedCombinedMeshes();
             ObjectRegistry.Compact();
         }
 

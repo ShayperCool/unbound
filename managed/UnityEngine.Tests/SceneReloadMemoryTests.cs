@@ -1,0 +1,460 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using Unbound.Runtime;
+using UnityEditor;
+using UnityEngine.SceneManagement;
+using Xunit;
+using Object = UnityEngine.Object;
+
+namespace UnityEngine.Tests
+{
+    [Collection("Frames")]
+    public sealed class SceneReloadMemoryTests
+    {
+        const uint BatchingStaticFlag = 4u;
+
+        static Mesh MakeTriangleMesh(string name, int triangles = 4)
+        {
+            var mesh = new Mesh { name = name };
+            var verts = new Vector3[triangles * 3];
+            var norms = new Vector3[triangles * 3];
+            var uvs = new Vector2[triangles * 3];
+            var idx = new int[triangles * 3];
+            for (int t = 0; t < triangles; t++)
+            {
+                int b = t * 3;
+                verts[b] = new Vector3(t, 0f, 0f);
+                verts[b + 1] = new Vector3(t + 1f, 0f, 0f);
+                verts[b + 2] = new Vector3(t, 1f, 0f);
+                norms[b] = norms[b + 1] = norms[b + 2] = Vector3.back;
+                uvs[b] = Vector2.zero;
+                uvs[b + 1] = Vector2.right;
+                uvs[b + 2] = Vector2.up;
+                idx[b] = b;
+                idx[b + 1] = b + 1;
+                idx[b + 2] = b + 2;
+            }
+            mesh.vertices = verts;
+            mesh.normals = norms;
+            mesh.uv = uvs;
+            mesh.triangles = idx;
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        static (GameObject Go, MeshFilter Filter, MeshRenderer Renderer) MakeStaticObject(string name, Mesh mesh, Scene scene)
+        {
+            var go = new GameObject(name) { m_StaticEditorFlags = BatchingStaticFlag };
+            if (scene.IsValid())
+                SceneManager.MoveGameObjectToScene(go, scene);
+            var mf = go.AddComponent<MeshFilter>();
+            var mr = go.AddComponent<MeshRenderer>();
+            mf.sharedMesh = mesh;
+            go.SetActive(true);
+            return (go, mf, mr);
+        }
+
+        static int CountLiveCombinedMeshes()
+        {
+            int count = 0;
+            foreach (var m in Resources.FindObjectsOfTypeAll<Mesh>())
+                if (m is not null && !m.m_Destroyed && m.name == "Combined Mesh (root: scene)")
+                    count++;
+            return count;
+        }
+
+        [Fact]
+        public void SingleSceneReload_DestroysAutomaticStaticBatchCombinedMeshesAcrossRepeatedReloads()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            string prevProjectPath = ProjectInfo.ProjectPath;
+            string prevProjectRoot = ProjectInfo.ProjectRootPath;
+            var prevReader = SceneLoader.DocumentReader;
+            var prevBuildScenes = new List<(string Path, string Guid)>(ProjectInfo.BuildScenes);
+            string tempDir = Path.Combine(Path.GetTempPath(), "unbound-reload-leak-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(Path.Combine(tempDir, "Assets", "Scenes"));
+            const string scenePath = "Assets/Scenes/ReloadTest.unity";
+            File.WriteAllText(Path.Combine(tempDir, scenePath), "%YAML 1.1\n");
+
+            Mesh srcA = null;
+            Mesh srcB = null;
+            var seenCombined = new List<Mesh>();
+            try
+            {
+                ProjectInfo.ProjectPath = tempDir;
+                ProjectInfo.ProjectRootPath = tempDir;
+                ProjectInfo.BuildScenes.Clear();
+                ProjectInfo.BuildScenes.Add((scenePath, "0123456789abcdef0123456789abcdef"));
+                SceneLoader.DocumentReader = _ => new List<YDocument>();
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = true;
+                StaticBatchingUtility.ResetDomainState();
+                SceneManagerInternal.ClearLoadedForSetup();
+
+                srcA = MakeTriangleMesh("ReloadSrcA", triangles: 8);
+                srcB = MakeTriangleMesh("ReloadSrcB", triangles: 8);
+
+                int baselineCombined = CountLiveCombinedMeshes();
+                int expectedPerScene = -1;
+
+                for (int reload = 0; reload < 12; reload++)
+                {
+                    SceneManager.LoadScene("ReloadTest", LoadSceneMode.Single);
+                    Time.BeginFrame(1.0 / 60.0);
+                    SceneManagerInternal.PreparePending();
+                    SceneManagerInternal.ProcessPending();
+                    Time.BeginFrame(1.0 / 60.0);
+                    SceneManagerInternal.PreparePending();
+                    SceneManagerInternal.ProcessPending();
+
+                    // All combined meshes from prior reloads must already be destroyed.
+                    for (int i = 0; i < seenCombined.Count; i++)
+                    {
+                        var old = seenCombined[i];
+                        Assert.True(old.m_Destroyed, $"Reload {reload}: previous combined mesh #{i} leaked across SceneManager.LoadScene");
+                        Assert.Empty(old.m_Vertices);
+                    }
+
+                    var active = SceneManager.GetActiveScene();
+                    Assert.True(active.IsValid());
+                    var (_, mf1, mr1) = MakeStaticObject($"StaticA_{reload}", srcA, active);
+                    var (_, mf2, mr2) = MakeStaticObject($"StaticB_{reload}", srcB, active);
+
+                    StaticBatchingUtility.CombineSceneStaticIfNeeded();
+
+                    Assert.True(mr1.m_StaticBatched);
+                    Assert.True(mr2.m_StaticBatched);
+                    var combined = mr1.m_StaticBatchCombinedMesh;
+                    Assert.NotNull(combined);
+                    Assert.Same(combined, mf1.sharedMesh);
+                    Assert.Same(combined, mf2.sharedMesh);
+                    Assert.Equal("Combined Mesh (root: scene)", combined.name);
+                    Assert.False(combined.m_Destroyed);
+                    Assert.Equal(48, combined.vertexCount);
+
+                    seenCombined.Add(combined);
+                    int liveCombined = CountLiveCombinedMeshes() - baselineCombined;
+                    if (expectedPerScene < 0) expectedPerScene = liveCombined;
+                    Assert.Equal(expectedPerScene, liveCombined);
+                    Assert.Equal(1, StaticBatchingUtility.SceneCombinedMeshCount);
+                }
+
+                Assert.False(srcA.m_Destroyed);
+                Assert.False(srcB.m_Destroyed);
+            }
+            finally
+            {
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                StaticBatchingUtility.ResetDomainState();
+                if (srcA is not null && !srcA.m_Destroyed) Object.DestroyImmediate(srcA);
+                if (srcB is not null && !srcB.m_Destroyed) Object.DestroyImmediate(srcB);
+                ProjectInfo.BuildScenes.Clear();
+                ProjectInfo.BuildScenes.AddRange(prevBuildScenes);
+                SceneLoader.DocumentReader = prevReader;
+                ProjectInfo.ProjectPath = prevProjectPath;
+                ProjectInfo.ProjectRootPath = prevProjectRoot;
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); } catch { }
+            }
+        }
+
+        [Fact]
+        public void AdditiveSceneUnload_DestroysOnlyUnloadedSceneCombinedMeshes()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            Mesh src = null;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = true;
+                StaticBatchingUtility.ResetDomainState();
+                SceneManagerInternal.ClearLoadedForSetup();
+
+                var sceneA = SceneManager.CreateScene("AdditiveBatchA");
+                var sceneB = SceneManager.CreateScene("AdditiveBatchB");
+                src = MakeTriangleMesh("AdditiveSrc", triangles: 4);
+
+                var (_, mfA1, mrA1) = MakeStaticObject("A1", src, sceneA);
+                var (_, _, mrA2) = MakeStaticObject("A2", src, sceneA);
+                var (_, _, mrB1) = MakeStaticObject("B1", src, sceneB);
+                var (_, _, mrB2) = MakeStaticObject("B2", src, sceneB);
+
+                // Both scenes batch in the same pass: must partition into per-scene combined meshes.
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                var combinedA = mrA1.m_StaticBatchCombinedMesh;
+                var combinedB = mrB1.m_StaticBatchCombinedMesh;
+                Assert.NotNull(combinedA);
+                Assert.NotNull(combinedB);
+                Assert.NotSame(combinedA, combinedB);
+                Assert.Same(combinedA, mrA2.m_StaticBatchCombinedMesh);
+                Assert.Same(combinedB, mrB2.m_StaticBatchCombinedMesh);
+                Assert.Equal(2, StaticBatchingUtility.SceneCombinedMeshCount);
+
+                // Unload scene B only: B's combined mesh must be destroyed while A's survives.
+                var unload = SceneManager.UnloadSceneAsync(sceneB);
+                Assert.NotNull(unload);
+                for (int step = 0; step < 4 && !unload.isDone; step++)
+                {
+                    Time.BeginFrame(1.0 / 60.0);
+                    SceneManagerInternal.PreparePending();
+                    SceneManagerInternal.ProcessPending();
+                }
+                Assert.True(unload.isDone);
+
+                Assert.True(combinedB.m_Destroyed);
+                Assert.False(combinedA.m_Destroyed);
+                Assert.Same(combinedA, mfA1.sharedMesh);
+                Assert.Equal(1, StaticBatchingUtility.SceneCombinedMeshCount);
+            }
+            finally
+            {
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                StaticBatchingUtility.ResetDomainState();
+                if (src is not null && !src.m_Destroyed) Object.DestroyImmediate(src);
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void SurvivingDontDestroyOnLoadRenderer_KeepsCombinedMeshUntilDestroyed()
+        {
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            bool prevPlaying = EditorSession.IsPlaying;
+            Mesh src = null;
+            GameObject survivingGo = null;
+            try
+            {
+                EditorSession.InteractiveEditMode = true;
+                EditorSession.IsPlaying = true;
+                StaticBatchingUtility.ResetDomainState();
+                SceneManagerInternal.ClearLoadedForSetup();
+
+                var sceneA = SceneManager.CreateScene("SurvivingBatchA");
+                var sceneNext = SceneManager.CreateScene("SurvivingBatchNext");
+                src = MakeTriangleMesh("SurvivingSrc", triangles: 4);
+
+                var (go1, mf1, mr1) = MakeStaticObject("KeepMe", src, sceneA);
+                var (_, _, mr2) = MakeStaticObject("DestroyMe", src, sceneA);
+                survivingGo = go1;
+
+                StaticBatchingUtility.CombineSceneStaticIfNeeded();
+                var combined = mr1.m_StaticBatchCombinedMesh;
+                Assert.NotNull(combined);
+                Assert.Same(combined, mr2.m_StaticBatchCombinedMesh);
+
+                // Move go1 to DontDestroyOnLoad before sceneA unloads.
+                Object.DontDestroyOnLoad(go1);
+
+                var unload = SceneManager.UnloadSceneAsync(sceneA);
+                Assert.NotNull(unload);
+                for (int step = 0; step < 4 && !unload.isDone; step++)
+                {
+                    Time.BeginFrame(1.0 / 60.0);
+                    SceneManagerInternal.PreparePending();
+                    SceneManagerInternal.ProcessPending();
+                }
+                Assert.True(unload.isDone);
+
+                // go2 is gone, but go1 still renders from combined -> combined mesh must stay alive.
+                Assert.True(mr2.m_Destroyed);
+                Assert.False(mr1.m_Destroyed);
+                Assert.False(combined.m_Destroyed);
+                Assert.Same(combined, mf1.sharedMesh);
+                Assert.Equal(1, StaticBatchingUtility.SceneCombinedMeshCount);
+
+                // Once the last surviving renderer is destroyed, the unloaded scene's combined
+                // mesh must be destroyed immediately.
+                Object.DestroyImmediate(go1);
+                survivingGo = null;
+                Assert.True(combined.m_Destroyed);
+                Assert.Equal(0, StaticBatchingUtility.SceneCombinedMeshCount);
+            }
+            finally
+            {
+                if (survivingGo is not null && !survivingGo.m_Destroyed) Object.DestroyImmediate(survivingGo);
+                SceneManagerInternal.ResetPending();
+                SceneManagerInternal.ClearLoadedForSetup();
+                StaticBatchingUtility.ResetDomainState();
+                if (src is not null && !src.m_Destroyed) Object.DestroyImmediate(src);
+                EditorSession.IsPlaying = prevPlaying;
+                EditorSession.InteractiveEditMode = prevInteractive;
+            }
+        }
+
+        [Fact]
+        public void SceneForget_ClearsRenderSettingsAndFrameBuilderDestroyedCaches()
+        {
+            const BindingFlags StaticNonPublic = BindingFlags.Static | BindingFlags.NonPublic;
+            var sceneSettingsField = typeof(RenderSettings).GetField("s_SceneSettings", StaticNonPublic);
+            var settingsSceneField = typeof(RenderSettings).GetField("s_SettingsScene", StaticNonPublic);
+            var pendingSunField = typeof(RenderSettings).GetField("s_PendingSun", StaticNonPublic);
+            var unownedBaselinesField = typeof(RenderSettings).GetField("s_UnownedBaselines", StaticNonPublic);
+            var motionSeededField = typeof(FrameBuilder).GetField("s_MotionSeeded", StaticNonPublic);
+            var motionTexturesField = typeof(FrameBuilder).GetField("s_MotionTextures", StaticNonPublic);
+            var cameraMotionVectorsField = typeof(FrameBuilder).GetField("s_CameraMotionVectors", StaticNonPublic);
+            var replacementMaterialsField = typeof(FrameBuilder).GetField("s_ReplacementMaterials", StaticNonPublic);
+            var motionPendingField = typeof(FrameBuilder).GetField("s_MotionPendingRenderers", StaticNonPublic);
+            var motionDirtyField = typeof(FrameBuilder).GetField("s_MotionDirtyTransforms", StaticNonPublic);
+
+            Assert.NotNull(sceneSettingsField);
+            Assert.NotNull(settingsSceneField);
+            Assert.NotNull(pendingSunField);
+            Assert.NotNull(unownedBaselinesField);
+            Assert.NotNull(motionSeededField);
+            Assert.NotNull(motionTexturesField);
+            Assert.NotNull(cameraMotionVectorsField);
+            Assert.NotNull(replacementMaterialsField);
+            Assert.NotNull(motionPendingField);
+            Assert.NotNull(motionDirtyField);
+
+            var sceneData = SceneRegistry.Create("ForgetRenderSettingsScene", "", -1);
+            var unownedScene = SceneRegistry.Create("ForgetUnownedScene", "", -1);
+            sceneData.IsLoaded = true;
+            unownedScene.IsLoaded = true;
+            var sceneFile = new LoadedFile { Path = "Assets/ForgetPendingSun.unity" };
+            unownedScene.File = sceneFile;
+            SceneRegistry.Loaded.Add(sceneData);
+            SceneRegistry.Loaded.Add(unownedScene);
+
+            var prevActive = SceneRegistry.Active;
+            bool prevMotionSeeded = (bool)motionSeededField.GetValue(null);
+            var prevCameraMotionVectors = (RenderTexture)cameraMotionVectorsField.GetValue(null);
+
+            GameObject motionGo = null;
+            GameObject camGo = null;
+            RenderTexture motionRt = null;
+            Material srcMat = null;
+            Material copyMat = null;
+            Shader shader = null;
+            try
+            {
+                // 1. RenderSettings: active scene settings + non-active scene's unowned baseline & pending sun resolver.
+                SceneRegistry.Active = sceneData;
+                RenderSettings.SceneLoaded(sceneData, new YNode(), resolver: null);
+                RenderSettings.RefreshBaseline(unownedScene);
+                pendingSunField.SetValue(null, ((ObjectRef, IReferenceResolver)?)(new ObjectRef(12345, null, 2), sceneFile));
+
+                var settingsMap = (System.Collections.IDictionary)sceneSettingsField.GetValue(null);
+                var unownedTable = unownedBaselinesField.GetValue(null);
+                var unownedTryGet = unownedTable.GetType().GetMethod("TryGetValue");
+                bool HasUnownedBaseline(SceneData s)
+                {
+                    var args = new object[] { s, null };
+                    return (bool)unownedTryGet.Invoke(unownedTable, args);
+                }
+                Assert.True(settingsMap.Contains(sceneData));
+                Assert.Same(sceneData, settingsSceneField.GetValue(null));
+                Assert.True(HasUnownedBaseline(unownedScene));
+                Assert.NotNull(pendingSunField.GetValue(null));
+
+                // Forgetting the non-active scene must clear its unowned baseline and pending sun resolver
+                // BEFORE scene.File is nulled.
+                SceneRegistry.Forget(unownedScene);
+                Assert.False(HasUnownedBaseline(unownedScene));
+                Assert.Null(pendingSunField.GetValue(null));
+
+                // Forgetting the active scene must clear s_SceneSettings and active slot pointers.
+                SceneRegistry.Forget(sceneData);
+                Assert.False(settingsMap.Contains(sceneData));
+                Assert.Null(settingsSceneField.GetValue(null));
+
+                // 2. FrameBuilder destroyed caches: verify preconditions BEFORE UnloadUnusedAssetsInternal().
+                motionSeededField.SetValue(null, true);
+                motionGo = new GameObject("MotionCacheCleanupObj");
+                var mr = motionGo.AddComponent<MeshRenderer>();
+                var tr = motionGo.transform;
+                FrameBuilder.RegisterMotionRenderer(mr);
+                FrameBuilder.MarkMotionTransformDirty(tr);
+
+                camGo = new GameObject("MotionCamCleanupObj");
+                var cam = camGo.AddComponent<Camera>();
+                motionRt = new RenderTexture(16, 16, 0);
+                var motionTextures = (Dictionary<Camera, RenderTexture>)motionTexturesField.GetValue(null);
+                motionTextures[cam] = motionRt;
+                cameraMotionVectorsField.SetValue(null, motionRt);
+
+                shader = Shader.Create("TempReplacementShader", 2000);
+                srcMat = new Material(shader) { name = "TempSrcMat" };
+                copyMat = new Material(shader) { name = "TempCopyMat" };
+                var replacementMaterials = (Dictionary<(Material, Shader), (Material Copy, int Version)>)replacementMaterialsField.GetValue(null);
+                replacementMaterials[(srcMat, shader)] = (copyMat, srcMat.m_Version);
+
+                // Destroy the owners while the caches still hold them.
+                Object.DestroyImmediate(motionGo);
+                motionGo = null;
+                Object.DestroyImmediate(camGo);
+                camGo = null;
+                Object.DestroyImmediate(srcMat);
+
+                var pend = (List<Renderer>)motionPendingField.GetValue(null);
+                var dirty = (List<Transform>)motionDirtyField.GetValue(null);
+                Assert.Contains(mr, pend);
+                Assert.Contains(tr, dirty);
+                Assert.True(motionTextures.ContainsKey(cam));
+                Assert.False(motionRt.m_Destroyed);
+                Assert.Same(motionRt, cameraMotionVectorsField.GetValue(null));
+                Assert.True(replacementMaterials.ContainsKey((srcMat, shader)));
+                Assert.False(copyMat.m_Destroyed);
+
+                // Now UnloadUnusedAssetsInternal() must purge every destroyed cache entry immediately.
+                Resources.UnloadUnusedAssetsInternal();
+
+                Assert.DoesNotContain(mr, pend);
+                Assert.DoesNotContain(tr, dirty);
+                Assert.False(motionTextures.ContainsKey(cam));
+                Assert.True(motionRt.m_Destroyed);
+                Assert.Null(cameraMotionVectorsField.GetValue(null));
+                Assert.False(replacementMaterials.ContainsKey((srcMat, shader)));
+                Assert.True(copyMat.m_Destroyed);
+            }
+            finally
+            {
+                motionSeededField.SetValue(null, prevMotionSeeded);
+                if (prevCameraMotionVectors is not null && !prevCameraMotionVectors.m_Destroyed)
+                    cameraMotionVectorsField.SetValue(null, prevCameraMotionVectors);
+                if (motionGo is not null && !motionGo.m_Destroyed) Object.DestroyImmediate(motionGo);
+                if (camGo is not null && !camGo.m_Destroyed) Object.DestroyImmediate(camGo);
+                if (motionRt is not null && !motionRt.m_Destroyed) Object.DestroyImmediate(motionRt);
+                if (srcMat is not null && !srcMat.m_Destroyed) Object.DestroyImmediate(srcMat);
+                if (copyMat is not null && !copyMat.m_Destroyed) Object.DestroyImmediate(copyMat);
+                if (shader is not null && shader.name == "TempReplacementShader" && !shader.m_Destroyed) Object.DestroyImmediate(shader);
+                if (SceneRegistry.Get(unownedScene.Handle) != null) SceneRegistry.Forget(unownedScene);
+                if (SceneRegistry.Get(sceneData.Handle) != null) SceneRegistry.Forget(sceneData);
+                SceneRegistry.Active = prevActive;
+                RenderSettings.ClearDomainState();
+                FrameBuilder.PurgeDestroyedCaches();
+            }
+        }
+
+        [Fact]
+        public void StandaloneEditorHooks_ForceAssetUnloadAndGCOnSceneLoad_FollowsStandaloneFlag()
+        {
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            try
+            {
+                ProjectInfo.IsDesktopPlayer = false;
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.False(StandaloneEditorHooks.Instance.ForceAssetUnloadAndGCOnSceneLoad);
+                ProjectInfo.IsDesktopPlayer = true;
+                Assert.True(StandaloneEditorHooks.Instance.ForceAssetUnloadAndGCOnSceneLoad);
+            }
+            finally
+            {
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
+    }
+}

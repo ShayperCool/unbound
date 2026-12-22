@@ -473,6 +473,43 @@ namespace UnityEngine
             PruneUnreferencedAutoSkyboxReflections();
         }
 
+        static void ClearActiveSceneLightingSlots()
+        {
+            s_SettingsScene = null;
+            s_SettingsOwner = null;
+            s_PendingSun = null;
+            s_BakedProbe = null;
+            s_BakedReflection = null;
+            s_EnvironmentProbe = null;
+            s_CustomProbe = null;
+            s_SerializedProbe = null;
+            s_SerializedReflection = null;
+            s_PendingAutoSkyboxProbe = false;
+            s_PendingAutoSkyboxReflection = false;
+            s_AutoSkyboxProbeKey = null;
+            s_AutoSkyboxReflectionKey = null;
+            s_AutoSkyboxReflectionCached = null;
+        }
+
+        internal static void SceneUnloaded(SceneData scene)
+        {
+            if (scene == null) return;
+            s_SceneSettings.Remove(scene);
+            s_UnownedBaselines.Remove(scene);
+            if (s_SettingsScene == scene)
+                ClearActiveSceneLightingSlots();
+            else if (s_PendingSun is { } pending && scene.File != null && ReferenceEquals(pending.Resolver, scene.File))
+                s_PendingSun = null;
+            if (s_AutoSkyboxReflectionCached is not null && s_AutoSkyboxReflectionCached.m_Destroyed)
+            {
+                s_AutoSkyboxReflectionCached = null;
+                s_AutoSkyboxReflectionKey = null;
+            }
+            PruneUnreferencedAutoSkyboxReflections();
+            if (s_Sun is not null && s_Sun.m_Destroyed) s_Sun = null;
+            if (s_Skybox is not null && s_Skybox.m_Destroyed) s_Skybox = null;
+        }
+
         internal static void ClearDomainState()
         {
             if (s_SceneSettings.Count > 0)
@@ -489,19 +526,8 @@ namespace UnityEngine
                         s_SceneSettings.Remove(stale[i]);
                 }
             }
-            if (s_SettingsScene != null && (!s_SettingsScene.IsLoaded || !SceneRegistry.Loaded.Contains(s_SettingsScene)))
-            {
-                s_SettingsScene = null;
-                s_SettingsOwner = null;
-                s_PendingSun = null;
-                s_BakedReflection = null;
-                s_SerializedReflection = null;
-                s_PendingAutoSkyboxProbe = false;
-                s_PendingAutoSkyboxReflection = false;
-                s_AutoSkyboxProbeKey = null;
-                s_AutoSkyboxReflectionKey = null;
-                s_AutoSkyboxReflectionCached = null;
-            }
+            if (s_SettingsScene == null || !s_SettingsScene.IsLoaded || !SceneRegistry.Loaded.Contains(s_SettingsScene))
+                ClearActiveSceneLightingSlots();
             if (s_AutoSkyboxReflectionCached is not null && s_AutoSkyboxReflectionCached.m_Destroyed)
             {
                 s_AutoSkyboxReflectionCached = null;

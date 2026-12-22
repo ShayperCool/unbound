@@ -163,7 +163,11 @@ namespace UnityEngine
             if (m_BlockMaterials != null)
                 foreach (var b in m_BlockMaterials) if (b.Drawn) Destroy(b.Drawn);
             m_BlockMaterials = null;
-            if (this is MeshRenderer && !RenderWorldNative.HasDrawTable) s_AnyStateVersion++;
+            if (this is MeshRenderer mr)
+            {
+                StaticBatchingUtility.OnRendererDestroyed(mr);
+                if (!RenderWorldNative.HasDrawTable) s_AnyStateVersion++;
+            }
         }
 
         internal static int s_AnyStateVersion;
@@ -269,6 +273,7 @@ namespace UnityEngine
         internal Transform m_StaticBatchRoot;
         internal Matrix4x4 m_StaticBatchLocal;
         internal Mesh m_StaticBatchCombinedMesh;
+        internal StaticBatchingUtility.SceneCombinedEntry m_StaticBatchSceneEntry;
         internal int m_StaticBatchFirstSubMesh;
         internal int m_StaticBatchSubMeshCount;
         internal int[] m_StaticBatchSubMeshes;

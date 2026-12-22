@@ -1331,6 +1331,10 @@ namespace UnityEngine.SceneManagement
                 if (keepDontSave && KeptBySingleLoad(root)) SceneRegistry.MoveToScene(root, SceneRegistry.Detached);
                 else Destruction.DestroyImmediate(root);
             }
+            // Destroy scene-owned automatic static-batch combined meshes whose renderers are now
+            // gone before the incoming scene allocates its own geometry (surviving renderers moved
+            // to DontDestroyOnLoad or another scene keep their combined mesh alive).
+            StaticBatchingUtility.SceneUnloaded(data.Handle);
             // Its local physics scene goes with it, once its objects have gone (when within the
             // unload is not documented or measured).
             // A scene loaded from a scene asset keeps them, valid and empty, in the measured

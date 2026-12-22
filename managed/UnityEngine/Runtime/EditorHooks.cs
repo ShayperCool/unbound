@@ -514,7 +514,7 @@ namespace Unbound.Runtime
         public void NotifyEditorSceneClosed(Scene scene) { }
         public void DirtyEditorScene(Scene scene) { }
         public void ProcessLoadedPlayModeScene(Scene scene) { }
-        public bool ForceAssetUnloadAndGCOnSceneLoad => false;
+        public bool ForceAssetUnloadAndGCOnSceneLoad => ProjectInfo.IsStandalonePlayer;
         public bool ShadowmaskStitching => false;
         public bool IsPlayModeAtlasPackingActive => false;
         public int ActiveBuildTarget => 0;
