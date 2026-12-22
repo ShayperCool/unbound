@@ -155,6 +155,7 @@ namespace UnityEngine.Tests
                 Path.Combine(repoRoot, "managed", "Unbound.IosHost", "IosResourceLoader.cs"));
             Assert.Contains("BuiltinShaders.ApplySource(shader, header)", iosLoaderSrc);
             Assert.Contains("BuiltinShaders.PackedSourceLookup =", iosLoaderSrc);
+            Assert.DoesNotContain("Shader.Find(", iosLoaderSrc);
 
             // Runtime behavior + control: with PackedSourceLookup supplying the stripped header,
             // Hidden/TextCore/Distance Field SSD exposes _GradientScale without error; without

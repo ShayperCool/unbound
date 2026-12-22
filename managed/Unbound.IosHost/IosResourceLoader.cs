@@ -276,12 +276,6 @@ namespace Unbound.IosHost
                     }
                     BuiltinShaders.PackedSourceLookup = name =>
                         !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
-                    foreach (var kv in s_ShaderHeaders)
-                    {
-                        var existing = Shader.Find(kv.Key);
-                        if (existing != null)
-                            ApplyShaderHeaderState(existing, kv.Key);
-                    }
                 }
                 if (root.TryGetProperty("project_settings", out var psObj) && psObj.ValueKind == JsonValueKind.Object)
                 {
