@@ -131,6 +131,8 @@ const ESSENTIAL_URP_SHADERS: &[&str] = &[
     "Hidden/Universal/BlitHDROverlay",
     "Hidden/Universal/FallbackError",
     "Hidden/Universal Render Pipeline/Blit",
+    "Hidden/Universal Render Pipeline/CameraMotionVectors",
+    "Hidden/Universal Render Pipeline/ObjectMotionVectorFallback",
     "Hidden/Universal Render Pipeline/CopyColor",
     "Hidden/Universal Render Pipeline/CopyDepth",
     "Hidden/Universal Render Pipeline/Sampling",
@@ -187,7 +189,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 29;
+const PRECOMPILE_CACHE_VERSION: u32 = 30;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -4701,5 +4703,18 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                 "[{section}] must set opt-level = 2 or 3 (got {opt:?}) so standalone runtime shader/compute compilation does not stall frame loops"
             );
         }
+    }
+
+    #[test]
+    fn essential_urp_shaders_include_motion_vector_shaders() {
+        assert!(
+            ESSENTIAL_URP_SHADERS.contains(&"Hidden/Universal Render Pipeline/CameraMotionVectors"),
+            "ESSENTIAL_URP_SHADERS must include CameraMotionVectors so STP/TAA motion vectors do not draw with InternalErrorShader"
+        );
+        assert!(
+            ESSENTIAL_URP_SHADERS
+                .contains(&"Hidden/Universal Render Pipeline/ObjectMotionVectorFallback"),
+            "ESSENTIAL_URP_SHADERS must include ObjectMotionVectorFallback"
+        );
     }
 }
