@@ -9028,13 +9028,6 @@ fn compile_ios_scripts(
             asm.defines
                 .retain(|d| d != "DEVELOPMENT_BUILD" && d != "DEBUG");
         }
-        if !asm
-            .defines
-            .iter()
-            .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS")
-        {
-            asm.defines.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
-        }
         for define in extra_scripting_defines {
             let trimmed = define.trim();
             if !trimmed.is_empty() && !asm.defines.iter().any(|d| d == trimmed) {

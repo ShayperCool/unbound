@@ -345,6 +345,10 @@ impl Profile {
             }));
         } else {
             out.push("DEVELOPMENT_BUILD".into());
+            // Player compiles reference the Editor's `UnityEngine.CoreModule.dll` (and run on
+            // Unbound's `UnityEngine.CoreModule.dll`), both of which are compiled with
+            // `ENABLE_UNITY_COLLECTIONS_CHECKS` (`NativeArray<T>.ReadOnly(..., ref AtomicSafetyHandle)`).
+            out.push("ENABLE_UNITY_COLLECTIONS_CHECKS".into());
         }
         for module in &d.modules {
             if module == "ENABLE_LEGACY_INPUT_MANAGER" {
@@ -639,6 +643,36 @@ mod tests {
         assert!(ios.iter().any(|d| d == "UNITY_IOS"));
         assert!(ios.iter().any(|d| d == "UNITY_IPHONE"));
         assert!(ios.iter().any(|d| d == "PLATFORM_IOS"));
+        assert!(ios.iter().any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS"));
         assert!(!ios.iter().any(|d| d == "UNITY_EDITOR"));
+
+        // Android and Standalone Player compiles must also define ENABLE_UNITY_COLLECTIONS_CHECKS
+        // because they compile against the Editor's UnityEngine.CoreModule.dll (which exposes the
+        // 3-arg NativeArray<T>.ReadOnly(..., ref AtomicSafetyHandle) constructor).
+        for target in [
+            "Android",
+            "Standalone",
+            "StandaloneLinux64",
+            "StandaloneWindows64",
+        ] {
+            let defines = profile.engine_defines(
+                CompileMode::Player,
+                target,
+                false,
+                false,
+                InputHandling::InputManager,
+                &|_| true,
+            );
+            assert!(
+                defines
+                    .iter()
+                    .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS"),
+                "{target} player defines must include ENABLE_UNITY_COLLECTIONS_CHECKS"
+            );
+            assert!(
+                !defines.iter().any(|d| d == "UNITY_EDITOR"),
+                "{target} player defines must exclude UNITY_EDITOR"
+            );
+        }
     }
 }

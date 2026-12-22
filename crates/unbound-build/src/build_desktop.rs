@@ -3315,10 +3315,6 @@ fn compile_and_stage_desktop_managed(
                 development,
                 extra_scripting_defines,
             );
-            // Player compiles reference the Editor's `UnityEngine.CoreModule.dll` (and run on
-            // Unbound's `UnityEngine.CoreModule.dll`), both of which define
-            // `ENABLE_UNITY_COLLECTIONS_CHECKS` (`NativeArray<T>.ReadOnly(..., ref AtomicSafetyHandle)`).
-            ensure_define(&mut asm.defines, "ENABLE_UNITY_COLLECTIONS_CHECKS");
         }
 
         if !request.assemblies.is_empty() {

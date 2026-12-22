@@ -101,6 +101,48 @@ namespace UnityEngine.Tests
             Assert.Throws<NullReferenceException>(() => AtomicSafetyHandle.IsHandleValid(def));
         }
 
+        [Fact]
+        public void ReadOnlySafetyHandleAndNonChecksConstructorsMatchUnity6000()
+        {
+            int* raw = stackalloc int[4];
+            raw[0] = 10;
+            raw[1] = 20;
+            raw[2] = 30;
+            raw[3] = 40;
+
+            var safety = AtomicSafetyHandle.Create();
+            bool released = false;
+            try
+            {
+                var ro = new NativeArray<int>.ReadOnly(raw, 4, ref safety);
+                Assert.True(ro.IsCreated);
+                Assert.Equal(4, ro.Length);
+                Assert.Equal(10, ro[0]);
+                Assert.Equal(40, ro[3]);
+                Assert.Equal(new[] { 10, 20, 30, 40 }, ro.ToArray());
+                Assert.Equal(30, ro.AsReadOnlySpan()[2]);
+                Assert.Equal(20u, ro.Reinterpret<uint>()[1]);
+                Assert.Throws<IndexOutOfRangeException>(() => ro[4]);
+
+                // Non-checks 2-arg constructor control for precompiled assemblies.
+                var nonChecks = new NativeArray<int>.ReadOnly(raw, 4);
+                Assert.Equal(4, nonChecks.Length);
+                Assert.Equal(20, nonChecks[1]);
+
+                AtomicSafetyHandle.Release(safety);
+                released = true;
+
+                // Control: releasing the AtomicSafetyHandle invalidates the 3-arg ReadOnly view.
+                Assert.Throws<ObjectDisposedException>(() => ro[0]);
+                Assert.Throws<ObjectDisposedException>(() => ro.AsReadOnlySpan());
+            }
+            finally
+            {
+                if (!released)
+                    AtomicSafetyHandle.Release(safety);
+            }
+        }
+
         struct Wrapper { public string s; }
     }
 }
