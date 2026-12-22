@@ -460,6 +460,12 @@ namespace UnityEngine.UIElements
                 destination = ((TypeConverter<TSource, TDestination>)converter)(ref source);
                 return true;
             }
+            if (typeof(TSource) == typeof(object) && source != null
+                && registry.TryGetConverter(source.GetType(), typeof(TDestination), out var boxedConverter))
+            {
+                destination = (TDestination)boxedConverter.DynamicInvoke(new object[] { source });
+                return true;
+            }
             return ConverterGroups.TryConvert(ref source, out destination);
         }
 
@@ -557,6 +563,12 @@ namespace UnityEngine.UIElements
             if (s_GlobalConverters.registry.TryGetConverter(typeof(TSource), typeof(TDestination), out var converter))
             {
                 destination = ((TypeConverter<TSource, TDestination>)converter)(ref source);
+                return true;
+            }
+            if (typeof(TSource) == typeof(object) && source != null
+                && s_GlobalConverters.registry.TryGetConverter(source.GetType(), typeof(TDestination), out var boxedConverter))
+            {
+                destination = (TDestination)boxedConverter.DynamicInvoke(new object[] { source });
                 return true;
             }
             return TypeConversion.TryConvert(ref source, out destination);

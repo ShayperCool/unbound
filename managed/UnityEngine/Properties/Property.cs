@@ -1,10 +1,21 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Unity.Properties.Internal;
 
 namespace Unity.Properties
 {
+    /// <summary>AOT/dynamic-code capability helper shared by reflection-based property bags and
+    /// UI data bindings so tests can exercise the NativeAOT path under CoreCLR.</summary>
+    internal static class PropertiesAot
+    {
+        internal static bool ForceNoDynamicCodeForTests;
+
+        internal static bool IsDynamicCodeSupported =>
+            !ForceNoDynamicCodeForTests && RuntimeFeature.IsDynamicCodeSupported;
+    }
     /// <summary>
     /// A property of a container: reads and writes one value of type <typeparamref name="TValue"/>
     /// on a <typeparamref name="TContainer"/>, carries the attributes of its member, and dispatches
@@ -182,6 +193,7 @@ namespace Unity.Properties
         {
             if (m_Info is FieldMember field)
             {
+                if (!PropertiesAot.IsDynamicCodeSupported) return;
                 var f = field.m_FieldInfo;
                 var owner = m_IsStruct ? f.ReflectedType.MakeByRefType() : f.ReflectedType;
                 var get = new System.Reflection.Emit.DynamicMethod("get_" + f.Name, f.FieldType, new[] { owner }, typeof(ReflectedMemberProperty<TContainer, TValue>).Module, true);
@@ -203,17 +215,18 @@ namespace Unity.Properties
             }
             else if (m_Info is PropertyMember property)
             {
+                if (!PropertiesAot.IsDynamicCodeSupported && m_IsStruct) return;
                 var p = property.m_PropertyInfo;
                 var getter = p.GetGetMethod(true);
                 var setter = readOnly ? null : p.GetSetMethod(true);
                 if (m_IsStruct)
                 {
-                    m_StructGet = (StructGetter)Delegate.CreateDelegate(typeof(StructGetter), getter);
+                    if (getter != null) m_StructGet = (StructGetter)Delegate.CreateDelegate(typeof(StructGetter), getter);
                     if (setter != null) m_StructSet = (StructSetter)Delegate.CreateDelegate(typeof(StructSetter), setter);
                 }
                 else
                 {
-                    m_ClassGet = (ClassGetter)Delegate.CreateDelegate(typeof(ClassGetter), getter);
+                    if (getter != null) m_ClassGet = (ClassGetter)Delegate.CreateDelegate(typeof(ClassGetter), getter);
                     if (setter != null) m_ClassSet = (ClassSetter)Delegate.CreateDelegate(typeof(ClassSetter), setter);
                 }
             }
@@ -247,6 +260,75 @@ namespace Unity.Properties
             }
             if (m_ClassSet != null) m_ClassSet(container, value);
             else m_Info.SetValue(container, value);
+        }
+    }
+
+    /// <summary>
+    /// AOT-safe reflected member property used when dynamic generic instantiation of
+    /// <see cref="ReflectedMemberProperty{TContainer, TValue}"/> over an uninstantiated value type
+    /// is unavailable (NativeAOT). Reads and writes directly through <see cref="IMemberInfo"/>.
+    /// </summary>
+    internal sealed class UntypedReflectedMemberProperty<TContainer> : Property<TContainer, object>, IProperty
+    {
+        readonly IMemberInfo m_Info;
+        readonly Type m_ValueType;
+        readonly bool m_IsStruct;
+
+        internal UntypedReflectedMemberProperty(IMemberInfo info, string name)
+        {
+            Name = name;
+            m_Info = info;
+            m_ValueType = info.ValueType;
+            m_IsStruct = typeof(TContainer).IsValueType;
+            AddAttributes(info.GetCustomAttributes());
+            bool readOnly = info.IsReadOnly;
+            var create = GetAttribute<CreatePropertyAttribute>();
+            if (create != null) readOnly |= create.ReadOnly;
+            IsReadOnly = readOnly;
+        }
+
+        public override string Name { get; }
+
+        public override bool IsReadOnly { get; }
+
+        Type IProperty.DeclaredValueType() => m_ValueType;
+
+        public override object GetValue(ref TContainer container) => m_Info.GetValue(container);
+
+        public override void SetValue(ref TContainer container, object value)
+        {
+            if (IsReadOnly) throw new InvalidOperationException("Property is ReadOnly.");
+            object coerced = CoerceValue(value, m_ValueType);
+            if (m_IsStruct)
+            {
+                object boxed = container;
+                m_Info.SetValue(boxed, coerced);
+                container = (TContainer)boxed;
+                return;
+            }
+            m_Info.SetValue(container, coerced);
+        }
+
+        static object CoerceValue(object value, Type targetType)
+        {
+            if (value == null)
+            {
+                if (!targetType.IsValueType || Nullable.GetUnderlyingType(targetType) != null)
+                    return null;
+                return Activator.CreateInstance(targetType);
+            }
+            if (targetType.IsInstanceOfType(value))
+                return value;
+            var underlying = Nullable.GetUnderlyingType(targetType) ?? targetType;
+            if (underlying.IsEnum)
+            {
+                if (value is string s)
+                    return Enum.Parse(underlying, s, ignoreCase: true);
+                return Enum.ToObject(underlying, Convert.ChangeType(value, Enum.GetUnderlyingType(underlying), CultureInfo.InvariantCulture));
+            }
+            if (value is IConvertible && typeof(IConvertible).IsAssignableFrom(underlying))
+                return Convert.ChangeType(value, underlying, CultureInfo.InvariantCulture);
+            return value;
         }
     }
 

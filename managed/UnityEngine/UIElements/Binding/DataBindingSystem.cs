@@ -806,12 +806,59 @@ namespace UnityEngine.UIElements
                     case Angle v: return binding.UpdateUI(context, ref v);
                     case TimeValue v: return binding.UpdateUI(context, ref v);
                     case StyleKeyword v: return binding.UpdateUI(context, ref v);
+                    case DisplayStyle v: return binding.UpdateUI(context, ref v);
+                    case Visibility v: return binding.UpdateUI(context, ref v);
+                    case Align v: return binding.UpdateUI(context, ref v);
+                    case FlexDirection v: return binding.UpdateUI(context, ref v);
+                    case Wrap v: return binding.UpdateUI(context, ref v);
+                    case Justify v: return binding.UpdateUI(context, ref v);
+                    case Overflow v: return binding.UpdateUI(context, ref v);
+                    case Position v: return binding.UpdateUI(context, ref v);
+                    case TextOverflow v: return binding.UpdateUI(context, ref v);
+                    case FontStyle v: return binding.UpdateUI(context, ref v);
+                    case WhiteSpace v: return binding.UpdateUI(context, ref v);
+                    case ScaleMode v: return binding.UpdateUI(context, ref v);
+                    case TextAnchor v: return binding.UpdateUI(context, ref v);
+                    case SliceType v: return binding.UpdateUI(context, ref v);
+                    case OverflowClipBox v: return binding.UpdateUI(context, ref v);
+                    case TextOverflowPosition v: return binding.UpdateUI(context, ref v);
+                    case PickingMode v: return binding.UpdateUI(context, ref v);
+                    case UsageHints v: return binding.UpdateUI(context, ref v);
+                    case Background v: return binding.UpdateUI(context, ref v);
+                    case BackgroundPosition v: return binding.UpdateUI(context, ref v);
+                    case BackgroundRepeat v: return binding.UpdateUI(context, ref v);
+                    case BackgroundSize v: return binding.UpdateUI(context, ref v);
+                    case Translate v: return binding.UpdateUI(context, ref v);
+                    case Rotate v: return binding.UpdateUI(context, ref v);
+                    case Scale v: return binding.UpdateUI(context, ref v);
+                    case TransformOrigin v: return binding.UpdateUI(context, ref v);
+                    case TextShadow v: return binding.UpdateUI(context, ref v);
+                    case FontDefinition v: return binding.UpdateUI(context, ref v);
+                    case EasingFunction v: return binding.UpdateUI(context, ref v);
+                    case UnityEngine.UIElements.Cursor v: return binding.UpdateUI(context, ref v);
+                    case StylePropertyName v: return binding.UpdateUI(context, ref v);
+                    case StyleColor v: return binding.UpdateUI(context, ref v);
+                    case StyleLength v: return binding.UpdateUI(context, ref v);
+                    case StyleFloat v: return binding.UpdateUI(context, ref v);
+                    case StyleInt v: return binding.UpdateUI(context, ref v);
+                    case StyleBackground v: return binding.UpdateUI(context, ref v);
+                    case StyleEnum<DisplayStyle> v: return binding.UpdateUI(context, ref v);
+                    case StyleEnum<Visibility> v: return binding.UpdateUI(context, ref v);
                 }
                 var type = value.GetType();
+                if (!PropertiesAot.IsDynamicCodeSupported && type.IsValueType)
+                    return binding.UpdateUI(context, ref value);
                 if (!s_Invokers.TryGetValue(type, out var invoker))
                 {
-                    invoker = (Invoker)Delegate.CreateDelegate(typeof(Invoker), s_Typed.MakeGenericMethod(type));
-                    s_Invokers[type] = invoker;
+                    try
+                    {
+                        invoker = (Invoker)Delegate.CreateDelegate(typeof(Invoker), s_Typed.MakeGenericMethod(type));
+                        s_Invokers[type] = invoker;
+                    }
+                    catch (NotSupportedException)
+                    {
+                        return binding.UpdateUI(context, ref value);
+                    }
                 }
                 return invoker(binding, context, value);
             }

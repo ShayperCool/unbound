@@ -7,6 +7,7 @@ using System.Reflection;
 using System.Runtime.CompilerServices;
 using Unity.Properties.Internal;
 using UnityEngine;
+using UnityEngine.UIElements;
 
 namespace Unity.Properties
 {
@@ -141,6 +142,12 @@ namespace Unity.Properties
         protected ContainerPropertyBag() { }
 
         protected void AddProperty<TValue>(Property<TContainer, TValue> property)
+        {
+            m_List.Add(property);
+            m_ByName.Add(property.Name, property);
+        }
+
+        internal void AddPropertyInternal(IProperty<TContainer> property)
         {
             m_List.Add(property);
             m_ByName.Add(property.Name, property);
@@ -831,12 +838,153 @@ namespace Unity.Properties.Internal
             {
                 IMemberInfo info = member is FieldInfo field ? new FieldMember(field) : new PropertyMember((PropertyInfo)member);
                 if (info.ValueType.IsPointer) continue;
-                var property = (IProperty<TContainer>)Activator.CreateInstance(
-                    typeof(ReflectedMemberProperty<,>).MakeGenericType(type, info.ValueType),
-                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new object[] { info, info.Name }, null);
+                var property = CreateMemberProperty<TContainer>(info);
                 bag.AddPropertyObject(property);
             }
             return bag;
+        }
+
+        /// <summary>Creates a reflected property for <paramref name="info"/> without relying on
+        /// runtime <c>MakeGenericType</c> over value types, which NativeAOT rejects unless the exact
+        /// generic instantiation was statically compiled.</summary>
+        static IProperty<TContainer> CreateMemberProperty<TContainer>(IMemberInfo info)
+        {
+            var vt = info.ValueType;
+            var name = info.Name;
+
+            // Static generic instantiations cover primitives, common Unity math/geometry structs,
+            // and UI Toolkit structs/enums so NativeAOT shares canonical code for TContainer with
+            // zero MakeGenericType codegen.
+            if (vt == typeof(bool)) return new ReflectedMemberProperty<TContainer, bool>(info, name);
+            if (vt == typeof(byte)) return new ReflectedMemberProperty<TContainer, byte>(info, name);
+            if (vt == typeof(sbyte)) return new ReflectedMemberProperty<TContainer, sbyte>(info, name);
+            if (vt == typeof(short)) return new ReflectedMemberProperty<TContainer, short>(info, name);
+            if (vt == typeof(ushort)) return new ReflectedMemberProperty<TContainer, ushort>(info, name);
+            if (vt == typeof(int)) return new ReflectedMemberProperty<TContainer, int>(info, name);
+            if (vt == typeof(uint)) return new ReflectedMemberProperty<TContainer, uint>(info, name);
+            if (vt == typeof(long)) return new ReflectedMemberProperty<TContainer, long>(info, name);
+            if (vt == typeof(ulong)) return new ReflectedMemberProperty<TContainer, ulong>(info, name);
+            if (vt == typeof(float)) return new ReflectedMemberProperty<TContainer, float>(info, name);
+            if (vt == typeof(double)) return new ReflectedMemberProperty<TContainer, double>(info, name);
+            if (vt == typeof(decimal)) return new ReflectedMemberProperty<TContainer, decimal>(info, name);
+            if (vt == typeof(char)) return new ReflectedMemberProperty<TContainer, char>(info, name);
+            if (vt == typeof(string)) return new ReflectedMemberProperty<TContainer, string>(info, name);
+            if (vt == typeof(object)) return new ReflectedMemberProperty<TContainer, object>(info, name);
+            if (vt == typeof(IntPtr)) return new ReflectedMemberProperty<TContainer, IntPtr>(info, name);
+            if (vt == typeof(UIntPtr)) return new ReflectedMemberProperty<TContainer, UIntPtr>(info, name);
+            if (vt == typeof(Guid)) return new ReflectedMemberProperty<TContainer, Guid>(info, name);
+            if (vt == typeof(DateTime)) return new ReflectedMemberProperty<TContainer, DateTime>(info, name);
+            if (vt == typeof(TimeSpan)) return new ReflectedMemberProperty<TContainer, TimeSpan>(info, name);
+
+            if (vt == typeof(Vector2)) return new ReflectedMemberProperty<TContainer, Vector2>(info, name);
+            if (vt == typeof(Vector3)) return new ReflectedMemberProperty<TContainer, Vector3>(info, name);
+            if (vt == typeof(Vector4)) return new ReflectedMemberProperty<TContainer, Vector4>(info, name);
+            if (vt == typeof(Vector2Int)) return new ReflectedMemberProperty<TContainer, Vector2Int>(info, name);
+            if (vt == typeof(Vector3Int)) return new ReflectedMemberProperty<TContainer, Vector3Int>(info, name);
+            if (vt == typeof(Color)) return new ReflectedMemberProperty<TContainer, Color>(info, name);
+            if (vt == typeof(Color32)) return new ReflectedMemberProperty<TContainer, Color32>(info, name);
+            if (vt == typeof(Rect)) return new ReflectedMemberProperty<TContainer, Rect>(info, name);
+            if (vt == typeof(RectInt)) return new ReflectedMemberProperty<TContainer, RectInt>(info, name);
+            if (vt == typeof(Bounds)) return new ReflectedMemberProperty<TContainer, Bounds>(info, name);
+            if (vt == typeof(BoundsInt)) return new ReflectedMemberProperty<TContainer, BoundsInt>(info, name);
+            if (vt == typeof(Quaternion)) return new ReflectedMemberProperty<TContainer, Quaternion>(info, name);
+            if (vt == typeof(Matrix4x4)) return new ReflectedMemberProperty<TContainer, Matrix4x4>(info, name);
+            if (vt == typeof(Ray)) return new ReflectedMemberProperty<TContainer, Ray>(info, name);
+            if (vt == typeof(Ray2D)) return new ReflectedMemberProperty<TContainer, Ray2D>(info, name);
+            if (vt == typeof(Plane)) return new ReflectedMemberProperty<TContainer, Plane>(info, name);
+            if (vt == typeof(LayerMask)) return new ReflectedMemberProperty<TContainer, LayerMask>(info, name);
+            if (vt == typeof(Hash128)) return new ReflectedMemberProperty<TContainer, Hash128>(info, name);
+            if (vt == typeof(RangeInt)) return new ReflectedMemberProperty<TContainer, RangeInt>(info, name);
+
+            if (vt == typeof(Length)) return new ReflectedMemberProperty<TContainer, Length>(info, name);
+            if (vt == typeof(Angle)) return new ReflectedMemberProperty<TContainer, Angle>(info, name);
+            if (vt == typeof(TimeValue)) return new ReflectedMemberProperty<TContainer, TimeValue>(info, name);
+            if (vt == typeof(Translate)) return new ReflectedMemberProperty<TContainer, Translate>(info, name);
+            if (vt == typeof(Rotate)) return new ReflectedMemberProperty<TContainer, Rotate>(info, name);
+            if (vt == typeof(Scale)) return new ReflectedMemberProperty<TContainer, Scale>(info, name);
+            if (vt == typeof(TransformOrigin)) return new ReflectedMemberProperty<TContainer, TransformOrigin>(info, name);
+            if (vt == typeof(Background)) return new ReflectedMemberProperty<TContainer, Background>(info, name);
+            if (vt == typeof(BackgroundPosition)) return new ReflectedMemberProperty<TContainer, BackgroundPosition>(info, name);
+            if (vt == typeof(BackgroundRepeat)) return new ReflectedMemberProperty<TContainer, BackgroundRepeat>(info, name);
+            if (vt == typeof(BackgroundSize)) return new ReflectedMemberProperty<TContainer, BackgroundSize>(info, name);
+            if (vt == typeof(TextShadow)) return new ReflectedMemberProperty<TContainer, TextShadow>(info, name);
+            if (vt == typeof(FontDefinition)) return new ReflectedMemberProperty<TContainer, FontDefinition>(info, name);
+            if (vt == typeof(EasingFunction)) return new ReflectedMemberProperty<TContainer, EasingFunction>(info, name);
+            if (vt == typeof(UnityEngine.UIElements.Cursor)) return new ReflectedMemberProperty<TContainer, UnityEngine.UIElements.Cursor>(info, name);
+            if (vt == typeof(StylePropertyName)) return new ReflectedMemberProperty<TContainer, StylePropertyName>(info, name);
+            if (vt == typeof(StyleKeyword)) return new ReflectedMemberProperty<TContainer, StyleKeyword>(info, name);
+            if (vt == typeof(DisplayStyle)) return new ReflectedMemberProperty<TContainer, DisplayStyle>(info, name);
+            if (vt == typeof(Visibility)) return new ReflectedMemberProperty<TContainer, Visibility>(info, name);
+            if (vt == typeof(Align)) return new ReflectedMemberProperty<TContainer, Align>(info, name);
+            if (vt == typeof(FlexDirection)) return new ReflectedMemberProperty<TContainer, FlexDirection>(info, name);
+            if (vt == typeof(Wrap)) return new ReflectedMemberProperty<TContainer, Wrap>(info, name);
+            if (vt == typeof(Justify)) return new ReflectedMemberProperty<TContainer, Justify>(info, name);
+            if (vt == typeof(Overflow)) return new ReflectedMemberProperty<TContainer, Overflow>(info, name);
+            if (vt == typeof(Position)) return new ReflectedMemberProperty<TContainer, Position>(info, name);
+            if (vt == typeof(TextOverflow)) return new ReflectedMemberProperty<TContainer, TextOverflow>(info, name);
+            if (vt == typeof(FontStyle)) return new ReflectedMemberProperty<TContainer, FontStyle>(info, name);
+            if (vt == typeof(WhiteSpace)) return new ReflectedMemberProperty<TContainer, WhiteSpace>(info, name);
+            if (vt == typeof(ScaleMode)) return new ReflectedMemberProperty<TContainer, ScaleMode>(info, name);
+            if (vt == typeof(TextAnchor)) return new ReflectedMemberProperty<TContainer, TextAnchor>(info, name);
+            if (vt == typeof(SliceType)) return new ReflectedMemberProperty<TContainer, SliceType>(info, name);
+            if (vt == typeof(OverflowClipBox)) return new ReflectedMemberProperty<TContainer, OverflowClipBox>(info, name);
+            if (vt == typeof(TextOverflowPosition)) return new ReflectedMemberProperty<TContainer, TextOverflowPosition>(info, name);
+            if (vt == typeof(EditorTextRenderingMode)) return new ReflectedMemberProperty<TContainer, EditorTextRenderingMode>(info, name);
+            if (vt == typeof(TextGeneratorType)) return new ReflectedMemberProperty<TContainer, TextGeneratorType>(info, name);
+            if (vt == typeof(UsageHints)) return new ReflectedMemberProperty<TContainer, UsageHints>(info, name);
+            if (vt == typeof(PickingMode)) return new ReflectedMemberProperty<TContainer, PickingMode>(info, name);
+            if (vt == typeof(LanguageDirection)) return new ReflectedMemberProperty<TContainer, LanguageDirection>(info, name);
+            if (vt == typeof(SelectionType)) return new ReflectedMemberProperty<TContainer, SelectionType>(info, name);
+            if (vt == typeof(AlternatingRowBackground)) return new ReflectedMemberProperty<TContainer, AlternatingRowBackground>(info, name);
+            if (vt == typeof(ScrollViewMode)) return new ReflectedMemberProperty<TContainer, ScrollViewMode>(info, name);
+            if (vt == typeof(ScrollerVisibility)) return new ReflectedMemberProperty<TContainer, ScrollerVisibility>(info, name);
+            if (vt == typeof(SliderDirection)) return new ReflectedMemberProperty<TContainer, SliderDirection>(info, name);
+            if (vt == typeof(StyleColor)) return new ReflectedMemberProperty<TContainer, StyleColor>(info, name);
+            if (vt == typeof(StyleLength)) return new ReflectedMemberProperty<TContainer, StyleLength>(info, name);
+            if (vt == typeof(StyleFloat)) return new ReflectedMemberProperty<TContainer, StyleFloat>(info, name);
+            if (vt == typeof(StyleInt)) return new ReflectedMemberProperty<TContainer, StyleInt>(info, name);
+            if (vt == typeof(StyleBackground)) return new ReflectedMemberProperty<TContainer, StyleBackground>(info, name);
+            if (vt == typeof(StyleBackgroundPosition)) return new ReflectedMemberProperty<TContainer, StyleBackgroundPosition>(info, name);
+            if (vt == typeof(StyleBackgroundRepeat)) return new ReflectedMemberProperty<TContainer, StyleBackgroundRepeat>(info, name);
+            if (vt == typeof(StyleBackgroundSize)) return new ReflectedMemberProperty<TContainer, StyleBackgroundSize>(info, name);
+            if (vt == typeof(StyleRotate)) return new ReflectedMemberProperty<TContainer, StyleRotate>(info, name);
+            if (vt == typeof(StyleScale)) return new ReflectedMemberProperty<TContainer, StyleScale>(info, name);
+            if (vt == typeof(StyleTranslate)) return new ReflectedMemberProperty<TContainer, StyleTranslate>(info, name);
+            if (vt == typeof(StyleTransformOrigin)) return new ReflectedMemberProperty<TContainer, StyleTransformOrigin>(info, name);
+            if (vt == typeof(StyleTextShadow)) return new ReflectedMemberProperty<TContainer, StyleTextShadow>(info, name);
+            if (vt == typeof(StyleFont)) return new ReflectedMemberProperty<TContainer, StyleFont>(info, name);
+            if (vt == typeof(StyleFontDefinition)) return new ReflectedMemberProperty<TContainer, StyleFontDefinition>(info, name);
+            if (vt == typeof(StyleCursor)) return new ReflectedMemberProperty<TContainer, StyleCursor>(info, name);
+            if (vt == typeof(StyleEnum<DisplayStyle>)) return new ReflectedMemberProperty<TContainer, StyleEnum<DisplayStyle>>(info, name);
+            if (vt == typeof(StyleEnum<Visibility>)) return new ReflectedMemberProperty<TContainer, StyleEnum<Visibility>>(info, name);
+            if (vt == typeof(StyleEnum<Align>)) return new ReflectedMemberProperty<TContainer, StyleEnum<Align>>(info, name);
+            if (vt == typeof(StyleEnum<FlexDirection>)) return new ReflectedMemberProperty<TContainer, StyleEnum<FlexDirection>>(info, name);
+            if (vt == typeof(StyleEnum<Wrap>)) return new ReflectedMemberProperty<TContainer, StyleEnum<Wrap>>(info, name);
+            if (vt == typeof(StyleEnum<Justify>)) return new ReflectedMemberProperty<TContainer, StyleEnum<Justify>>(info, name);
+            if (vt == typeof(StyleEnum<Overflow>)) return new ReflectedMemberProperty<TContainer, StyleEnum<Overflow>>(info, name);
+            if (vt == typeof(StyleEnum<Position>)) return new ReflectedMemberProperty<TContainer, StyleEnum<Position>>(info, name);
+            if (vt == typeof(StyleEnum<TextOverflow>)) return new ReflectedMemberProperty<TContainer, StyleEnum<TextOverflow>>(info, name);
+            if (vt == typeof(StyleEnum<FontStyle>)) return new ReflectedMemberProperty<TContainer, StyleEnum<FontStyle>>(info, name);
+            if (vt == typeof(StyleEnum<WhiteSpace>)) return new ReflectedMemberProperty<TContainer, StyleEnum<WhiteSpace>>(info, name);
+            if (vt == typeof(StyleEnum<ScaleMode>)) return new ReflectedMemberProperty<TContainer, StyleEnum<ScaleMode>>(info, name);
+            if (vt == typeof(StyleEnum<TextAnchor>)) return new ReflectedMemberProperty<TContainer, StyleEnum<TextAnchor>>(info, name);
+            if (vt == typeof(StyleEnum<SliceType>)) return new ReflectedMemberProperty<TContainer, StyleEnum<SliceType>>(info, name);
+            if (vt == typeof(StyleEnum<OverflowClipBox>)) return new ReflectedMemberProperty<TContainer, StyleEnum<OverflowClipBox>>(info, name);
+            if (vt == typeof(StyleEnum<TextOverflowPosition>)) return new ReflectedMemberProperty<TContainer, StyleEnum<TextOverflowPosition>>(info, name);
+
+            if (!PropertiesAot.IsDynamicCodeSupported && vt.IsValueType)
+                return new UntypedReflectedMemberProperty<TContainer>(info, name);
+
+            try
+            {
+                return (IProperty<TContainer>)Activator.CreateInstance(
+                    typeof(ReflectedMemberProperty<,>).MakeGenericType(typeof(TContainer), vt),
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public, null, new object[] { info, name }, null);
+            }
+            catch (NotSupportedException)
+            {
+                return new UntypedReflectedMemberProperty<TContainer>(info, name);
+            }
         }
 
         static IPropertyBag<TContainer> Make<TContainer>(Type bag, params Type[] arguments) =>
@@ -889,11 +1037,18 @@ namespace Unity.Properties.Internal
             base.AddProperty(property);
         }
 
-        static readonly MethodInfo s_AddProperty = typeof(ReflectedPropertyBag<TContainer>).GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
-            .First(m => m.Name == nameof(AddProperty) && m.IsGenericMethodDefinition && m.DeclaringType == typeof(ReflectedPropertyBag<TContainer>));
-
-        internal void AddPropertyObject(IProperty<TContainer> property) =>
-            s_AddProperty.MakeGenericMethod(property.DeclaredValueType()).Invoke(this, new object[] { property });
+        internal void AddPropertyObject(IProperty<TContainer> property)
+        {
+            // A derived type's member hides its base type's of the same name.
+            TContainer container = default;
+            if (TryGetProperty(ref container, property.Name, out var existing))
+            {
+                if (existing.DeclaredValueType() != property.DeclaredValueType())
+                    Debug.LogWarning($"Detected multiple return types for PropertyBag=[{TypeUtility.GetTypeDisplayName(typeof(TContainer))}] Property=[{property.Name}]. The property will use the most derived Type=[{TypeUtility.GetTypeDisplayName(existing.DeclaredValueType())}] and IgnoreType=[{TypeUtility.GetTypeDisplayName(property.DeclaredValueType())}].");
+                return;
+            }
+            AddPropertyInternal(property);
+        }
     }
 
     // Built-in Unity types.
