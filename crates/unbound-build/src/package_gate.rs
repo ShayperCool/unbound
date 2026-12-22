@@ -271,6 +271,18 @@ pub fn collect_graph_source_paths(graph: &unbound_project::Graph) -> Vec<PathBuf
         for analyzer in &asm.analyzers {
             out.push(analyzer.clone());
         }
+        for add in &asm.additional_files {
+            out.push(add.file.clone());
+        }
+        if let Some(rsp) = &asm.response_file {
+            out.push(rsp.path.clone());
+            for reference in &rsp.references {
+                out.push(reference.clone());
+            }
+            for (_, reference) in &rsp.aliased {
+                out.push(reference.clone());
+            }
+        }
     }
     out
 }
@@ -1056,10 +1068,16 @@ mod tests {
             "com.unity.recorder"
         );
 
-        // 7. `collect_graph_source_paths` includes Roslyn analyzers so `verify_player_outputs`
-        //    blocks Unity-cached analyzer DLLs from entering player compilation.
+        // 7. `collect_graph_source_paths` includes Roslyn analyzers, additional files, and
+        //    response-file paths/references so `verify_player_outputs` blocks Unity-cached inputs.
         let unity_analyzer =
             dir.join("Library/PackageCache/com.unity.burst@1.8.0/Runtime/Burst.Analyzer.dll");
+        let unity_additional =
+            dir.join("Library/PackageCache/com.unity.burst@1.8.0/Editor/Data.Gen.additionalfile");
+        let unity_rsp_ref =
+            dir.join("Library/PackageCache/com.unity.ugui@2.0.0/Runtime/UnityEngine.UI.dll");
+        let unity_rsp_aliased =
+            dir.join("Library/PackageCache/com.unity.timeline@1.8.0/Runtime/Timeline.dll");
         let graph = unbound_project::Graph {
             assemblies: vec![unbound_project::ScriptAssembly {
                 name: "Assembly-CSharp".into(),
@@ -1070,13 +1088,23 @@ mod tests {
                 references: Vec::new(),
                 plugins: Vec::new(),
                 analyzers: vec![unity_analyzer.clone()],
-                additional_files: Vec::new(),
+                additional_files: vec![unbound_project::assemblies::Source {
+                    file: unity_additional.clone(),
+                    path: "Packages/com.unity.burst/Editor/Data.Gen.additionalfile".into(),
+                }],
                 allow_unsafe: false,
                 no_engine_references: false,
                 editor_only: false,
                 net_standard: false,
                 root_namespace: String::new(),
-                response_file: None,
+                response_file: Some(unbound_project::response_files::ResponseFile {
+                    path: dir.join("Assets/csc.rsp"),
+                    defines: Vec::new(),
+                    references: vec![unity_rsp_ref.clone()],
+                    aliased: vec![("tl".into(), unity_rsp_aliased.clone())],
+                    arguments: Vec::new(),
+                    errors: Vec::new(),
+                }),
             }],
             warnings: Vec::new(),
             excluded_modules: BTreeSet::new(),
@@ -1084,7 +1112,16 @@ mod tests {
         };
         let collected = collect_graph_source_paths(&graph);
         assert!(collected.contains(&unity_analyzer));
-        assert!(verify_player_outputs(&active_recorder_leak, &collected).is_err());
+        assert!(collected.contains(&unity_additional));
+        assert!(collected.contains(&unity_rsp_ref));
+        assert!(collected.contains(&unity_rsp_aliased));
+        let out_err = verify_player_outputs(&active_recorder_leak, &collected)
+            .unwrap_err()
+            .to_string();
+        assert!(out_err.contains("Burst.Analyzer.dll"), "{out_err}");
+        assert!(out_err.contains("Data.Gen.additionalfile"), "{out_err}");
+        assert!(out_err.contains("UnityEngine.UI.dll"), "{out_err}");
+        assert!(out_err.contains("Timeline.dll"), "{out_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
