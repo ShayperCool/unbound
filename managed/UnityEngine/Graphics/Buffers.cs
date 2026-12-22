@@ -198,6 +198,8 @@ namespace Unbound.Runtime
 
             static int ComputeSize()
             {
+                if (!RuntimeFeature.IsDynamicCodeSupported)
+                    UnsafeUtility.RegisterSize(typeof(T), Unsafe.SizeOf<T>());
                 int size = ComputeBlittableElementSize(typeof(T));
                 return size >= 0 && size == Unsafe.SizeOf<T>() ? size : -1;
             }

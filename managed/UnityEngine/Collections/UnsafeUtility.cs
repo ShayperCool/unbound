@@ -103,8 +103,22 @@ namespace Unity.Collections.LowLevel.Unsafe
 
         internal static void RegisterSize(Type type, int size)
         {
-            if (type != null && size > 0) s_Sizes.TryAdd(type, size);
+            if (type != null && size > 0) s_Sizes[type] = size;
         }
+
+        static class SizeCache<T> where T : struct
+        {
+            internal static readonly int Size = Init();
+
+            static int Init()
+            {
+                int size = SysUnsafe.SizeOf<T>();
+                RegisterSize(typeof(T), size);
+                return size;
+            }
+        }
+
+        internal static int SizeOfAndRegister<T>() where T : struct => SizeCache<T>.Size;
 
         static int ComputeSizeOf(Type type)
         {
@@ -166,9 +180,13 @@ namespace Unity.Collections.LowLevel.Unsafe
             foreach (var field in fields)
             {
                 int fieldOffset = ComputeFieldOffsetNoDynamicCode(field);
-                int fieldSize = ComputeSizeOfNoDynamicCode(field.FieldType);
-                int fieldAlign = ComputeAlignmentNoDynamicCode(field.FieldType);
-                if (pack > 0 && field.FieldType.IsValueType && !field.FieldType.IsPointer && !field.FieldType.IsFunctionPointer && fieldAlign > pack)
+                var fixedBuf = field.GetCustomAttribute<FixedBufferAttribute>();
+                var layoutType = fixedBuf != null ? fixedBuf.ElementType : field.FieldType;
+                int fieldSize = fixedBuf != null
+                    ? checked(ComputeSizeOfNoDynamicCode(fixedBuf.ElementType) * fixedBuf.Length)
+                    : ComputeSizeOfNoDynamicCode(field.FieldType);
+                int fieldAlign = ComputeAlignmentNoDynamicCode(layoutType);
+                if (pack > 0 && layoutType.IsValueType && !layoutType.IsPointer && !layoutType.IsFunctionPointer && fieldAlign > pack)
                     fieldAlign = pack;
                 if (fieldAlign > maxAlign) maxAlign = fieldAlign;
                 int end = fieldOffset + fieldSize;
@@ -199,15 +217,18 @@ namespace Unity.Collections.LowLevel.Unsafe
             int maxAlign = 1;
             foreach (var field in type.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic))
             {
-                int fieldAlign = ComputeAlignmentNoDynamicCode(field.FieldType);
-                if (pack > 0 && field.FieldType.IsValueType && !field.FieldType.IsPointer && !field.FieldType.IsFunctionPointer && fieldAlign > pack)
+                var fixedBuf = field.GetCustomAttribute<FixedBufferAttribute>();
+                var layoutType = fixedBuf != null ? fixedBuf.ElementType : field.FieldType;
+                int fieldAlign = ComputeAlignmentNoDynamicCode(layoutType);
+                if (pack > 0 && layoutType.IsValueType && !layoutType.IsPointer && !layoutType.IsFunctionPointer && fieldAlign > pack)
                     fieldAlign = pack;
                 if (fieldAlign > maxAlign) maxAlign = fieldAlign;
             }
             return maxAlign;
         }
 
-        public static int SizeOf<T>() where T : struct => SysUnsafe.SizeOf<T>();
+        public static int SizeOf<T>() where T : struct =>
+            RuntimeFeature.IsDynamicCodeSupported ? SysUnsafe.SizeOf<T>() : SizeCache<T>.Size;
 
         public static int AlignOf<T>() where T : struct => SizeOf<AlignOfHelper<T>>() - SizeOf<T>();
 

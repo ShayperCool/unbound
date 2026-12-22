@@ -1386,6 +1386,17 @@ namespace UnityEngine.Tests
                         public struct ContactItem { public float4 Normal; public int BodyA; }
                         public struct GridHeader { public int Count; }
                         public struct UnusedPlainStruct { public int Ignored; }
+                        public struct ShaderSubBlock { public float4 ScaleBias; }
+
+                        [System.AttributeUsage(System.AttributeTargets.Struct)]
+                        public sealed class GenerateHLSL : System.Attribute { }
+
+                        [GenerateHLSL]
+                        public struct ShaderConstantBlock
+                        {
+                            public ShaderSubBlock Sub;
+                            public float4 Params;
+                        }
 
                         public class SolverHost
                         {
@@ -1414,6 +1425,8 @@ namespace UnityEngine.Tests
                 Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.SolverHost/CustomDeferJob");
                 Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.GridHeader");
                 Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.ContactItem");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.ShaderConstantBlock");
+                Assert.Contains(resp.SerializableTypes, t => t.Assembly == "SampleSolver" && t.FullName == "SampleSolver.ShaderSubBlock");
                 Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Collections" && t.FullName == "Unity.Collections.NativeQueue`1/ParallelWriter");
                 Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Collections" && t.FullName == "Unity.Collections.UnsafeQueue`1/ParallelWriter");
                 Assert.Contains(resp.SerializableTypes, t => t.Assembly == "Unity.Collections" && t.FullName == "Unity.Collections.AllocHandle");

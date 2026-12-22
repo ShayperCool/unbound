@@ -2004,11 +2004,12 @@ public static class BuildCallbacksHost
 
         // Preserve fields of Unity Job structs (`IJob`, `IJobParallelFor`, `IJobFor`,
         // `IJobParallelForTransform`, and any `[JobProducerType]` interface), `[NativeContainer]`
-        // structs (e.g. `NativeQueue<T>.ParallelWriter`), structs with Job/NativeContainer field
+        // structs (e.g. `NativeQueue<T>.ParallelWriter`), `[GenerateHLSL]` shader constant/structured
+        // buffer structs (e.g. `STP.StpConstantBufferData`), structs with Job/NativeContainer field
         // attributes (`[NativeSetThreadIndex]`, `[DeallocateOnJobCompletion]`, etc.), and all
         // transitively embedded plain value-type structs across staged assemblies (including
-        // `Unity.Collections`, `Unity.Mathematics`, and `Unity.Jobs`). Under NativeAOT, both
-        // `JobLayout.Scan` (thread-index patching, min/max range restriction, deferred buffers,
+        // `Unity.Collections`, `Unity.Mathematics`, `Unity.Jobs`, and SRP assemblies). Under NativeAOT,
+        // both `JobLayout.Scan` (thread-index patching, min/max range restriction, deferred buffers,
         // deallocation on completion) and `UnsafeUtility.ComputeSizeOfNoDynamicCode` require
         // complete instance-field reflection metadata on these structs.
         CollectJobAndNativeContainerStructs(
@@ -3912,7 +3913,9 @@ public static class BuildCallbacksHost
                     foreach (var attrHandle in td.GetCustomAttributes())
                     {
                         GetCustomAttributeNameAndNamespace(reader, attrHandle, out _, out string? attrName);
-                        if (attrName == "NativeContainerAttribute")
+                        if (attrName == "NativeContainerAttribute"
+                            || attrName == "GenerateHLSL"
+                            || attrName == "GenerateHLSLAttribute")
                         {
                             isSeed = true;
                             break;

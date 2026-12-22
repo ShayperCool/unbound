@@ -551,6 +551,30 @@ namespace UnityEngine.Tests
         [System.Runtime.CompilerServices.InlineArray(5)]
         struct AotInlineArray5 { private int _elem; }
 
+        unsafe struct AotFixedBufferConstantStruct
+        {
+            public Vector4 Head;
+            public fixed float Coefficients[64];
+            public Vector4 Tail0;
+            public Vector4 Tail1;
+            public Vector4 Tail2;
+            public Vector4 Tail3;
+            public Vector4 Tail4;
+            public Vector4 Tail5;
+            public Vector4 Tail6;
+            public Vector4 Tail7;
+            public Vector4 Tail8;
+            public Vector4 Tail9;
+            public Vector4 Tail10;
+        }
+
+        struct AotRegisteredSizeControlStruct
+        {
+            public Vector4 A;
+            public Vector4 B;
+            public long C;
+        }
+
         sealed class AotLayoutClass { public byte A; public long B; public string C; }
 
         struct AotJobData { public int Seed; public int Result; }
@@ -589,19 +613,29 @@ namespace UnityEngine.Tests
             Assert.Equal(UnsafeUtility.SizeOf<AotSizedStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotSizedStruct)));
             Assert.Equal(UnsafeUtility.SizeOf<AotExplicitStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotExplicitStruct)));
             Assert.Equal(UnsafeUtility.SizeOf<AotInlineArray5>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotInlineArray5)));
+            Assert.Equal(448, UnsafeUtility.SizeOf<AotFixedBufferConstantStruct>());
+            Assert.Equal(UnsafeUtility.SizeOf<AotFixedBufferConstantStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotFixedBufferConstantStruct)));
             Assert.Equal(UnsafeUtility.SizeOf<NativeArray<int>>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(NativeArray<int>)));
             Assert.Equal(UnsafeUtility.SizeOf<AotNestedStruct>(), UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotNestedStruct)));
             Assert.Equal(IntPtr.Size, UnsafeUtility.ComputeSizeOfNoDynamicCode(typeof(AotLayoutClass)));
 
             const System.Reflection.BindingFlags Flags =
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
-            foreach (var type in new[] { typeof(NativeArray<int>), typeof(AotNestedStruct), typeof(AotPackedStruct), typeof(AotExplicitStruct), typeof(AotNullableStruct) })
+            foreach (var type in new[] { typeof(NativeArray<int>), typeof(AotNestedStruct), typeof(AotPackedStruct), typeof(AotExplicitStruct), typeof(AotNullableStruct), typeof(AotFixedBufferConstantStruct) })
             {
                 foreach (var field in type.GetFields(Flags))
                     Assert.Equal(UnsafeUtility.GetFieldOffset(field), UnsafeUtility.ComputeFieldOffsetNoDynamicCode(field));
             }
             foreach (var field in typeof(AotLayoutClass).GetFields(Flags))
                 Assert.Equal(UnsafeUtility.GetFieldOffset(field), IntPtr.Size + UnsafeUtility.ComputeFieldOffsetNoDynamicCode(field));
+
+            // Control: simulate a trimmed struct whose non-generic fallback previously cached size=1,
+            // then verify SizeOfAndRegister<T>() supersedes the stale cached size with the exact size.
+            UnsafeUtility.RegisterSize(typeof(AotRegisteredSizeControlStruct), 1);
+            Assert.Equal(1, UnsafeUtility.SizeOf(typeof(AotRegisteredSizeControlStruct)));
+            int exactSize = UnsafeUtility.SizeOfAndRegister<AotRegisteredSizeControlStruct>();
+            Assert.Equal(40, exactSize);
+            Assert.Equal(exactSize, UnsafeUtility.SizeOf(typeof(AotRegisteredSizeControlStruct)));
         }
 
         [Fact]

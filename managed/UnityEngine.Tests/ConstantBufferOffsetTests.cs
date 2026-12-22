@@ -1,12 +1,75 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
+using Unity.Collections.LowLevel.Unsafe;
 using Xunit;
 
 namespace UnityEngine.Tests
 {
     public class ConstantBufferOffsetTests
     {
+        unsafe struct FixedBufferConstantData
+        {
+            public Vector4 Header;
+            public fixed float Table[64];
+            public Vector4 Tail0;
+            public Vector4 Tail1;
+            public Vector4 Tail2;
+            public Vector4 Tail3;
+            public Vector4 Tail4;
+            public Vector4 Tail5;
+            public Vector4 Tail6;
+            public Vector4 Tail7;
+            public Vector4 Tail8;
+            public Vector4 Tail9;
+            public Vector4 Tail10;
+        }
+
+        [Fact]
+        public unsafe void PrepareIntoCopiesFullFixedBufferConstantStructForArrayAndList()
+        {
+            int expectedSize = UnsafeUtility.SizeOfAndRegister<FixedBufferConstantData>();
+            Assert.Equal(448, expectedSize);
+            Assert.Equal(expectedSize, UnsafeUtility.SizeOf(typeof(FixedBufferConstantData)));
+
+            var sample = new FixedBufferConstantData
+            {
+                Header = new Vector4(1.5f, 2.5f, 3.5f, 4.5f),
+                Tail0 = new Vector4(10f, 20f, 30f, 40f),
+                Tail10 = new Vector4(101f, 202f, 303f, 404f),
+            };
+            sample.Table[0] = 7.25f;
+            sample.Table[63] = 99.75f;
+
+            using var cb = new ComputeBuffer(1, expectedSize, ComputeBufferType.Constant);
+            byte[] slab = Array.Empty<byte>();
+            int slabLen = 0;
+
+            // Array path (used by ConstantBuffer<T>.UpdateData -> CommandBuffer.SetBufferData(cb, T[])).
+            long offset = cb.Storage.PrepareInto(
+                new[] { sample }, 0, 0, 1, GpuBufferStorage.Compute,
+                ref slab, ref slabLen, out int sliceStart, out int sliceLength);
+            Assert.Equal(0L, offset);
+            Assert.Equal(expectedSize, sliceLength);
+            var roundTrip = MemoryMarshal.Read<FixedBufferConstantData>(slab.AsSpan(sliceStart, sliceLength));
+            Assert.Equal(sample.Header, roundTrip.Header);
+            Assert.Equal(7.25f, roundTrip.Table[0]);
+            Assert.Equal(99.75f, roundTrip.Table[63]);
+            Assert.Equal(sample.Tail0, roundTrip.Tail0);
+            Assert.Equal(sample.Tail10, roundTrip.Tail10);
+
+            // List<T> path.
+            slabLen = 0;
+            long listOffset = cb.Storage.PrepareInto(
+                new List<FixedBufferConstantData> { sample }, 0, 0, 1, GpuBufferStorage.Compute,
+                ref slab, ref slabLen, out int listStart, out int listLength);
+            Assert.Equal(0L, listOffset);
+            Assert.Equal(expectedSize, listLength);
+            var listRoundTrip = MemoryMarshal.Read<FixedBufferConstantData>(slab.AsSpan(listStart, listLength));
+            Assert.Equal(sample.Tail10, listRoundTrip.Tail10);
+        }
+
         [Fact]
         public void MaterialAndShaderSetConstantBufferWithNonZeroOffsetEmitNoUnsupportedWarning()
         {
