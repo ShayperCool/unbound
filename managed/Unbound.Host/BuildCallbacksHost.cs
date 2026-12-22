@@ -677,97 +677,13 @@ public static class BuildCallbacksHost
                     var file = AssetDatabaseRuntime.LoadFile(item.Guid);
                     if (file == null || file.Objects.Count == 0) continue;
 
-                    bool needsSico = !string.IsNullOrEmpty(item.SicoOutputPath)
-                        && file.Objects.Values.Any(o =>
-                            o is UnityEngine.GameObject
-                            || o is UnityEngine.Sprite
-                            || o is UnityEngine.Texture2D
-                            || o is UnityEngine.Mesh
-                            || o is UnityEngine.SpeedTreeWindAsset
-                            || o is UnityEngine.VFX.VisualEffectAsset);
-
-                    if (needsSico)
+                    if (!string.IsNullOrEmpty(item.SicoOutputPath) && NeedsSicoSerialization(file))
                     {
-                        var serializeFile = file;
-                        if (file.MainObject is UnityEngine.VFX.VisualEffectAsset vfxAsset)
+                        var serializeFile = PrepareFileForSicoSerialization(file);
+                        if (TryWriteSicoFile(
+                            serializeFile, item.Guid, item.SicoOutputPath,
+                            out long mainFileId, out var externalGuids, out var skipReason))
                         {
-                            // Exclude Editor-only VisualEffectResource/VFXGraph source models and
-                            // pack only the compiled VisualEffectAsset, its imported sub-assets
-                            // (Shaders/ComputeShaders/Materials), and any ScriptableObject processors.
-                            var clean = new LoadedFile
-                            {
-                                Guid = file.Guid,
-                                Path = file.Path,
-                                MainObject = vfxAsset,
-                            };
-                            var objToId = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
-                            foreach (var kv in file.Objects)
-                                if (kv.Value != null) objToId[kv.Value] = kv.Key;
-                            long assetFid = objToId.TryGetValue(vfxAsset, out var existingFid)
-                                ? existingFid
-                                : VisualEffectImports.AssetFileId;
-                            clean.Objects[assetFid] = vfxAsset;
-                            var usedIds = new HashSet<long> { assetFid };
-                            var included = new HashSet<UnityEngine.Object>(ReferenceEqualityComparer.Instance) { vfxAsset };
-                            if (vfxAsset.m_Imported != null)
-                            {
-                                foreach (var imp in vfxAsset.m_Imported)
-                                {
-                                    if (imp != null && objToId.TryGetValue(imp, out var impFid))
-                                    {
-                                        clean.Objects[impFid] = imp;
-                                        usedIds.Add(impFid);
-                                        included.Add(imp);
-                                    }
-                                }
-                            }
-                            long nextExtProcId = -500000L;
-                            var processors = vfxAsset.m_Data?.Processors;
-                            if (processors != null)
-                            {
-                                for (int s = 0; s < processors.Length; s++)
-                                {
-                                    var row = processors[s];
-                                    if (row == null) continue;
-                                    for (int t = 0; t < row.Length; t++)
-                                    {
-                                        var proc = row[t];
-                                        if (proc == null || included.Contains(proc)) continue;
-                                        if (proc is UnityEngine.ScriptableObject)
-                                        {
-                                            while (usedIds.Contains(nextExtProcId)) nextExtProcId--;
-                                            long sid = nextExtProcId--;
-                                            usedIds.Add(sid);
-                                            clean.Objects[sid] = proc;
-                                            included.Add(proc);
-                                        }
-                                    }
-                                }
-                            }
-                            serializeFile = clean;
-                        }
-
-                        if (ScriptedArtifactObjectCodec.TrySerialize(
-                            serializeFile, serializeFile.Path, item.Guid, out var payload, out var externalGuids, out var skipReason))
-                        {
-                            var compressed = ScriptedArtifactReader.CompressPayload(payload);
-                            string? sicoParent = Path.GetDirectoryName(item.SicoOutputPath);
-                            if (!string.IsNullOrEmpty(sicoParent)) Directory.CreateDirectory(sicoParent);
-                            File.WriteAllBytes(item.SicoOutputPath, compressed);
-
-                            long mainFileId = 0;
-                            if (serializeFile.MainObject != null)
-                            {
-                                foreach (var kv in serializeFile.Objects)
-                                {
-                                    if (ReferenceEquals(kv.Value, serializeFile.MainObject))
-                                    {
-                                        mainFileId = kv.Key;
-                                        break;
-                                    }
-                                }
-                            }
-
                             string writtenHierarchy = "";
                             if (file.MainObject is UnityEngine.GameObject root && !string.IsNullOrEmpty(item.HierarchyOutputPath))
                             {
@@ -791,7 +707,7 @@ public static class BuildCallbacksHost
                                 SicoPath = item.SicoOutputPath,
                                 HierarchyPath = writtenHierarchy,
                                 MainFileId = mainFileId,
-                                ExternalGuids = externalGuids?.ToList() ?? new List<string>(),
+                                ExternalGuids = externalGuids,
                             });
                             continue;
                         }
@@ -1500,44 +1416,19 @@ public static class BuildCallbacksHost
                     if (loaded == null || loaded.Objects.Count == 0)
                         continue;
 
-                    bool needsSico = !string.IsNullOrEmpty(item.SicoOutputPath)
-                        && loaded.Objects.Values.Any(o =>
-                            o is UnityEngine.GameObject
-                            || o is UnityEngine.Sprite
-                            || o is UnityEngine.Texture2D
-                            || o is UnityEngine.Mesh
-                            || o is UnityEngine.SpeedTreeWindAsset
-                            || o is UnityEngine.VFX.VisualEffectAsset);
-
-                    if (needsSico)
+                    if (!string.IsNullOrEmpty(item.SicoOutputPath) && NeedsSicoSerialization(loaded))
                     {
-                        if (ScriptedArtifactObjectCodec.TrySerialize(
-                            loaded, loaded.Path, item.Guid, out var payload, out var externalGuids, out var skipReason))
+                        var serializeFile = PrepareFileForSicoSerialization(loaded);
+                        if (TryWriteSicoFile(
+                            serializeFile, item.Guid, item.SicoOutputPath,
+                            out long mainFileId, out var externalGuids, out var skipReason))
                         {
-                            var compressed = ScriptedArtifactReader.CompressPayload(payload);
-                            string? sicoParent = Path.GetDirectoryName(item.SicoOutputPath);
-                            if (!string.IsNullOrEmpty(sicoParent)) Directory.CreateDirectory(sicoParent);
-                            File.WriteAllBytes(item.SicoOutputPath, compressed);
-
-                            long mainFileId = 0;
-                            if (loaded.MainObject != null)
-                            {
-                                foreach (var kv in loaded.Objects)
-                                {
-                                    if (ReferenceEquals(kv.Value, loaded.MainObject))
-                                    {
-                                        mainFileId = kv.Key;
-                                        break;
-                                    }
-                                }
-                            }
-
                             response.Assets.Add(new ImportedScriptedAssetResult
                             {
                                 Guid = item.Guid,
                                 MainFileId = mainFileId,
                                 SicoPath = item.SicoOutputPath,
-                                ExternalGuids = externalGuids?.ToList() ?? new List<string>(),
+                                ExternalGuids = externalGuids,
                             });
                             continue;
                         }
@@ -1565,6 +1456,112 @@ public static class BuildCallbacksHost
             if (changedCwd) Environment.CurrentDirectory = prevCwd;
         }
         return response;
+    }
+
+    static bool NeedsSicoSerialization(LoadedFile file) =>
+        file.Objects.Values.Any(o =>
+            o is UnityEngine.GameObject
+            || o is UnityEngine.Sprite
+            || o is UnityEngine.Texture2D
+            || o is UnityEngine.Mesh
+            || o is UnityEngine.SpeedTreeWindAsset
+            || o is UnityEngine.VFX.VisualEffectAsset);
+
+    static LoadedFile PrepareFileForSicoSerialization(LoadedFile file)
+    {
+        if (file.MainObject is not UnityEngine.VFX.VisualEffectAsset vfxAsset)
+            return file;
+
+        // Exclude Editor-only VisualEffectResource/VFXGraph source models and pack only the
+        // compiled VisualEffectAsset, its imported sub-assets (Shaders/ComputeShaders/Materials),
+        // and any ScriptableObject processors.
+        var clean = new LoadedFile
+        {
+            Guid = file.Guid,
+            Path = file.Path,
+            MainObject = vfxAsset,
+        };
+        var objToId = new Dictionary<UnityEngine.Object, long>(ReferenceEqualityComparer.Instance);
+        foreach (var kv in file.Objects)
+            if (kv.Value != null) objToId[kv.Value] = kv.Key;
+        long assetFid = objToId.TryGetValue(vfxAsset, out var existingFid)
+            ? existingFid
+            : VisualEffectImports.AssetFileId;
+        clean.Objects[assetFid] = vfxAsset;
+        var usedIds = new HashSet<long> { assetFid };
+        var included = new HashSet<UnityEngine.Object>(ReferenceEqualityComparer.Instance) { vfxAsset };
+        if (vfxAsset.m_Imported != null)
+        {
+            foreach (var imp in vfxAsset.m_Imported)
+            {
+                if (imp != null && objToId.TryGetValue(imp, out var impFid))
+                {
+                    clean.Objects[impFid] = imp;
+                    usedIds.Add(impFid);
+                    included.Add(imp);
+                }
+            }
+        }
+        long nextExtProcId = -500000L;
+        var processors = vfxAsset.m_Data?.Processors;
+        if (processors != null)
+        {
+            for (int s = 0; s < processors.Length; s++)
+            {
+                var row = processors[s];
+                if (row == null) continue;
+                for (int t = 0; t < row.Length; t++)
+                {
+                    var proc = row[t];
+                    if (proc == null || included.Contains(proc)) continue;
+                    if (proc is UnityEngine.ScriptableObject)
+                    {
+                        while (usedIds.Contains(nextExtProcId)) nextExtProcId--;
+                        long sid = nextExtProcId--;
+                        usedIds.Add(sid);
+                        clean.Objects[sid] = proc;
+                        included.Add(proc);
+                    }
+                }
+            }
+        }
+        return clean;
+    }
+
+    static bool TryWriteSicoFile(
+        LoadedFile serializeFile,
+        string guid,
+        string sicoOutputPath,
+        out long mainFileId,
+        out List<string> externalGuids,
+        out string skipReason)
+    {
+        mainFileId = 0;
+        externalGuids = new List<string>();
+        if (!ScriptedArtifactObjectCodec.TrySerialize(
+            serializeFile, serializeFile.Path, guid, out var payload, out var rawExternalGuids, out skipReason))
+        {
+            return false;
+        }
+        var compressed = ScriptedArtifactReader.CompressPayload(payload);
+        string? sicoParent = Path.GetDirectoryName(sicoOutputPath);
+        if (!string.IsNullOrEmpty(sicoParent)) Directory.CreateDirectory(sicoParent);
+        File.WriteAllBytes(sicoOutputPath, compressed);
+
+        if (serializeFile.MainObject != null)
+        {
+            foreach (var kv in serializeFile.Objects)
+            {
+                if (ReferenceEquals(kv.Value, serializeFile.MainObject))
+                {
+                    mainFileId = kv.Key;
+                    break;
+                }
+            }
+        }
+        if (rawExternalGuids != null)
+            externalGuids = rawExternalGuids.ToList();
+        return true;
     }
 
     /// <summary>

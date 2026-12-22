@@ -572,7 +572,7 @@ pub fn pack_ios_assets_with_rp_globals(
     override_scenes: &[String],
     post_preprocess_preloaded_assets: &[(String, i64)],
     baked_rp_globals: &BTreeMap<String, String>,
-    scripted_importer: Option<ScriptedImporterFn<'_>>,
+    mut scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
@@ -856,16 +856,22 @@ pub fn pack_ios_assets_with_rp_globals(
     let mut worklist: VecDeque<PathBuf> = files.into_iter().collect();
     let mut seen_files: BTreeSet<PathBuf> = worklist.iter().cloned().collect();
 
+    // Normalize caller-provided baked RenderPipelineGlobalSettings GUID keys once so lookups
+    // always match canonical lowercase hex GUIDs.
+    let baked_rp_globals: BTreeMap<String, String> = baked_rp_globals
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+        .collect();
+
     // Enqueue any RenderPipelineGlobalSettings assets populated by `bake-rp-global-settings`
     // along with all transitive YAML/asset GUIDs they newly reference (e.g. URP SSAO shader and
     // BlueNoise textures), so they are packed into `.utex`/`.udoc` and preserved under NativeAOT.
     if !baked_rp_globals.is_empty() {
         let mut ref_queue: VecDeque<String> = VecDeque::new();
         let mut visited_refs: BTreeSet<String> = BTreeSet::new();
-        for (guid, yaml) in baked_rp_globals {
-            let lower = guid.to_ascii_lowercase();
+        for (lower, yaml) in &baked_rp_globals {
             if visited_refs.insert(lower.clone()) {
-                ref_queue.push_back(lower);
+                ref_queue.push_back(lower.clone());
             }
             for ref_guid in crate::build_desktop::scan_yaml_guid_references(yaml) {
                 if visited_refs.insert(ref_guid.clone()) {
@@ -951,223 +957,104 @@ pub fn pack_ios_assets_with_rp_globals(
     let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
     let mut seen_scripted_guids: BTreeSet<String> = BTreeSet::new();
 
-    while let Some(path) = worklist.pop_front() {
-        let path = &path;
-        let rel_str = path_to_unity_rel
-            .get(path)
-            .cloned()
-            .or_else(|| {
-                path.strip_prefix(&project.root)
-                    .ok()
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-            })
-            .unwrap_or_default();
-        if rel_str.is_empty() || crate::asset_discovery::has_test_segment(&rel_str, false) {
-            continue;
-        }
-        let Some(ext) = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-        else {
-            continue;
-        };
-        if ext == "meta" || ext == "cs" || ext == "unity" || ext == "dll" {
-            continue;
-        }
-        // Match `asset_discovery.rs`: keep explicitly referenced non-shader data assets under
-        // `Editor/` (such as built-in 2D default sprites), while excluding Editor-only shaders,
-        // compute/raytracing shaders, and scripts.
-        if crate::asset_discovery::has_editor_segment(&rel_str)
-            && matches!(
-                ext.as_str(),
-                "shader" | "shadergraph" | "shadersubgraph" | "compute" | "urtshader" | "raytrace"
-            )
-        {
-            continue;
-        }
-
-        if crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&rel_str) {
-            summary.has_ui_toolkit_assets = true;
-        }
-
-        // Scan `.tss`, `.uss`, and `.uxml` text files for `@import`, `url(...)`, and `src="..."`
-        // asset references (including `project://database/...`, `/Assets/...`, relative paths, and
-        // percent-encoded names) and transitively enqueue targets BEFORE checking ScriptedImporter
-        // `.meta` entries so UI Toolkit theme/style/sprite dependencies are never dropped.
-        if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
-            && let Ok(text) = fs::read_to_string(path)
-        {
-            let mut ui_ref_guids: Vec<String> = Vec::new();
-            let mut fallback_paths: Vec<PathBuf> = Vec::new();
-            for target in
-                crate::desktop_pack_helpers::scan_ui_toolkit_text_references(&text, &rel_str)
-            {
-                let mut resolved: Option<PathBuf> = None;
-                if let Some(ref g) = target.guid {
-                    if let Some(p) = guid_map.get(g) {
-                        resolved = Some(p.clone());
-                    }
-                }
-                if resolved.is_none()
-                    && let Some(ref upath) = target.unity_path
-                {
-                    resolved = unity_rel_to_path.get(&upath.to_ascii_lowercase()).cloned();
-                }
-                let Some(disk_path) = resolved else {
-                    continue;
-                };
-                if !disk_path.is_file() || disk_path.starts_with(&project_settings_root) {
-                    continue;
-                }
-                let ref_rel = path_to_unity_rel
-                    .get(&disk_path)
-                    .cloned()
-                    .or_else(|| {
-                        disk_path
-                            .strip_prefix(&project.root)
-                            .ok()
-                            .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    })
-                    .unwrap_or_default();
-                if !ref_rel.is_empty() {
-                    let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel);
-                    summary.reachable_guids.insert(ref_guid.clone());
-                    if guid_map.contains_key(&ref_guid) {
-                        ui_ref_guids.push(ref_guid);
-                        continue;
-                    }
-                }
-                fallback_paths.push(disk_path);
-            }
-            if !ui_ref_guids.is_empty() {
-                enqueue_discovered_model_guids(
-                    &ui_ref_guids,
-                    &guid_map,
-                    &project_settings_root,
-                    &mut summary.reachable_guids,
-                    &mut seen_files,
-                    &mut worklist,
-                    &mut discovered_shaders,
-                    &mut discovered_shaders_set,
-                );
-            }
-            for disk_path in fallback_paths {
-                if seen_files.insert(disk_path.clone()) {
-                    worklist.push_back(disk_path);
-                }
-            }
-        }
-
-        let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
-        let mut main_file_id = meta_val
-            .get("mainObjectFileID")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let mut main_name: Option<String> = None;
-        let resource_path = extract_resources_subpath(&rel_str);
-        let mut packed_kind: Option<&'static str> = None;
-        let mut doc_rel = String::new();
-        let mut raw_rel = String::new();
-
-        // Bake reachable `.shadergraph` / `.shadersubgraph` assets through the Editor
-        // `ScriptedImporter` (regardless of whether `.meta` uses `ScriptedImporter` or legacy
-        // `DefaultImporter`) so `ShaderGraphImporter` writes compiled `.shader` sources into
-        // `generated-shaders/` before `precompile_project_shaders` runs.
-        if is_shadergraph_ext(&ext) {
-            queue_shadergraph_scripted_entry(
-                &guid,
-                &rel_str,
-                &path,
-                &ext,
-                &meta_val,
-                &mut seen_scripted_guids,
-                &mut pending_scripted,
-            );
-            if ext == "shadersubgraph" {
+    loop {
+        while let Some(path) = worklist.pop_front() {
+            let path = &path;
+            let rel_str = path_to_unity_rel
+                .get(path)
+                .cloned()
+                .or_else(|| {
+                    path.strip_prefix(&project.root)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                })
+                .unwrap_or_default();
+            if rel_str.is_empty() || crate::asset_discovery::has_test_segment(&rel_str, false) {
                 continue;
             }
-        }
-
-        // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
-        // certificate/key importers, data importers producing ScriptableObjects, or `PSDImporter`
-        // sprite atlases whose `.meta` uses `ScriptedImporter:` instead of `TextureImporter:`).
-        // UI Toolkit text assets (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at
-        // runtime by `UiImporters`.
-        if !is_model_asset_ext(&ext)
-            && ext != "mat"
-            && ext != "prefab"
-            && !is_yaml_doc_asset_ext(&ext)
-            && !is_font_asset_ext(&ext)
-            && !is_audio_asset_ext(&ext)
-            && !is_shader_asset_ext(&ext)
-            && !is_compute_asset_ext(&ext)
-            && !crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
-            && let Some(si) = meta_val.get("ScriptedImporter")
-            && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
-            && !script_ref.guid.is_zero()
-        {
-            if seen_scripted_guids.insert(guid.clone()) {
-                let sico_output_path = raw_out
-                    .join(format!("{guid}.sico"))
-                    .to_string_lossy()
-                    .into_owned();
-                pending_scripted.push(PendingScriptedEntry {
-                    req: ScriptedIosAssetRequest {
-                        guid,
-                        path: rel_str,
-                        file: path.to_string_lossy().into_owned(),
-                        importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
-                        importer_file_id: script_ref.file_id,
-                        sico_output_path,
-                    },
-                    resource_path,
-                    ext,
-                    src_path: path.clone(),
-                    meta_val: meta_val.clone(),
-                });
+            let Some(ext) = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if ext == "meta" || ext == "cs" || ext == "unity" || ext == "dll" {
+                continue;
             }
-            continue;
-        }
-
-        if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
-            if let Err(err) = pack_single_texture(
-                path,
-                &guid,
-                &meta_val,
-                &tex_out,
-                Some(&tex_cache_dir),
-                &mut index,
-                &mut summary,
-            ) {
-                tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
-            } else {
-                packed_kind = Some("texture");
+            // Match `asset_discovery.rs`: keep explicitly referenced non-shader data assets under
+            // `Editor/` (such as built-in 2D default sprites), while excluding Editor-only shaders,
+            // compute/raytracing shaders, and scripts.
+            if crate::asset_discovery::has_editor_segment(&rel_str)
+                && matches!(
+                    ext.as_str(),
+                    "shader"
+                        | "shadergraph"
+                        | "shadersubgraph"
+                        | "compute"
+                        | "urtshader"
+                        | "raytrace"
+                )
+            {
+                continue;
             }
-        } else if is_model_asset_ext(&ext) {
-            match pack_single_model(
-                path,
-                &guid,
-                &rel_str,
-                &meta_val,
-                &project.version,
-                &asset_db,
-                &db_fingerprint,
-                &models_out,
-                Some(&model_cache_dir),
-                &mut summary,
-            ) {
-                Err(err) => {
-                    tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
-                }
-                Ok((model_main_fid, model_doc_rel, model_ref_guids)) => {
-                    if model_main_fid != 0 {
-                        main_file_id = model_main_fid;
+
+            if crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&rel_str) {
+                summary.has_ui_toolkit_assets = true;
+            }
+
+            // Scan `.tss`, `.uss`, and `.uxml` text files for `@import`, `url(...)`, and `src="..."`
+            // asset references (including `project://database/...`, `/Assets/...`, relative paths, and
+            // percent-encoded names) and transitively enqueue targets BEFORE checking ScriptedImporter
+            // `.meta` entries so UI Toolkit theme/style/sprite dependencies are never dropped.
+            if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
+                && let Ok(text) = fs::read_to_string(path)
+            {
+                let mut ui_ref_guids: Vec<String> = Vec::new();
+                let mut fallback_paths: Vec<PathBuf> = Vec::new();
+                for target in
+                    crate::desktop_pack_helpers::scan_ui_toolkit_text_references(&text, &rel_str)
+                {
+                    let mut resolved: Option<PathBuf> = None;
+                    if let Some(ref g) = target.guid {
+                        if let Some(p) = guid_map.get(g) {
+                            resolved = Some(p.clone());
+                        }
                     }
-                    doc_rel = model_doc_rel;
-                    packed_kind = Some("model");
+                    if resolved.is_none()
+                        && let Some(ref upath) = target.unity_path
+                    {
+                        resolved = unity_rel_to_path.get(&upath.to_ascii_lowercase()).cloned();
+                    }
+                    let Some(disk_path) = resolved else {
+                        continue;
+                    };
+                    if !disk_path.is_file() || disk_path.starts_with(&project_settings_root) {
+                        continue;
+                    }
+                    let ref_rel = path_to_unity_rel
+                        .get(&disk_path)
+                        .cloned()
+                        .or_else(|| {
+                            disk_path
+                                .strip_prefix(&project.root)
+                                .ok()
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        })
+                        .unwrap_or_default();
+                    if !ref_rel.is_empty() {
+                        let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel);
+                        summary.reachable_guids.insert(ref_guid.clone());
+                        if guid_map.contains_key(&ref_guid) {
+                            ui_ref_guids.push(ref_guid);
+                            continue;
+                        }
+                    }
+                    fallback_paths.push(disk_path);
+                }
+                if !ui_ref_guids.is_empty() {
                     enqueue_discovered_model_guids(
-                        &model_ref_guids,
+                        &ui_ref_guids,
                         &guid_map,
                         &project_settings_root,
                         &mut summary.reachable_guids,
@@ -1177,236 +1064,379 @@ pub fn pack_ios_assets_with_rp_globals(
                         &mut discovered_shaders_set,
                     );
                 }
-            }
-        } else if ext == "mat" {
-            if let Ok(mat) = parse_unity_material(path) {
-                index.materials.insert(guid.clone(), mat);
-                summary.material_count += 1;
-            }
-            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
-                && !docs.is_empty()
-            {
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                let out_file = docs_out.join(format!("{guid}.udoc"));
-                fs::write(&out_file, bin)?;
-                doc_rel = format!("docs/{guid}.udoc");
-                summary.packed_doc_count += 1;
-                packed_kind = Some("yaml");
-            }
-        } else if ext == "prefab" {
-            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
-                && !docs.is_empty()
-            {
-                if let Some((root_fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
-                    main_file_id = root_fid;
-                    let stem = Path::new(&rel_str)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if !root_name.is_empty() && root_name != stem {
-                        main_name = Some(root_name.to_string());
+                for disk_path in fallback_paths {
+                    if seen_files.insert(disk_path.clone()) {
+                        worklist.push_back(disk_path);
                     }
                 }
-                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                let out_file = docs_out.join(format!("{guid}.udoc"));
-                fs::write(&out_file, bin)?;
-                doc_rel = format!("docs/{guid}.udoc");
-                summary.packed_doc_count += 1;
-                packed_kind = Some("prefab");
             }
-        } else if is_yaml_doc_asset_ext(&ext) {
-            let parsed_docs = if let Some(baked_yaml) = baked_rp_globals.get(&guid) {
-                unbound_yaml::parse_documents(baked_yaml).ok()
-            } else {
-                load_or_parse_yaml_docs(&doc_loader, path).ok()
-            };
-            if let Some(docs) = parsed_docs
-                && !docs.is_empty()
+
+            let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
+            let mut main_file_id = meta_val
+                .get("mainObjectFileID")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let mut main_name: Option<String> = None;
+            let resource_path = extract_resources_subpath(&rel_str);
+            let mut packed_kind: Option<&'static str> = None;
+            let mut doc_rel = String::new();
+            let mut raw_rel = String::new();
+
+            // Bake reachable `.shadergraph` / `.shadersubgraph` assets through the Editor
+            // `ScriptedImporter` (regardless of whether `.meta` uses `ScriptedImporter` or legacy
+            // `DefaultImporter`) so `ShaderGraphImporter` writes compiled `.shader` sources into
+            // `generated-shaders/` before `precompile_project_shaders` runs.
+            if is_shadergraph_ext(&ext) {
+                queue_shadergraph_scripted_entry(
+                    &guid,
+                    &rel_str,
+                    &path,
+                    &ext,
+                    &meta_val,
+                    &mut seen_scripted_guids,
+                    &mut pending_scripted,
+                );
+                if ext == "shadersubgraph" {
+                    continue;
+                }
+            }
+
+            // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
+            // certificate/key importers, data importers producing ScriptableObjects, or `PSDImporter`
+            // sprite atlases whose `.meta` uses `ScriptedImporter:` instead of `TextureImporter:`).
+            // UI Toolkit text assets (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at
+            // runtime by `UiImporters`.
+            if !is_model_asset_ext(&ext)
+                && ext != "mat"
+                && ext != "prefab"
+                && !is_yaml_doc_asset_ext(&ext)
+                && !is_font_asset_ext(&ext)
+                && !is_audio_asset_ext(&ext)
+                && !is_shader_asset_ext(&ext)
+                && !is_compute_asset_ext(&ext)
+                && !crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
+                && let Some(si) = meta_val.get("ScriptedImporter")
+                && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
+                && !script_ref.guid.is_zero()
             {
-                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                let out_file = docs_out.join(format!("{guid}.udoc"));
-                fs::write(&out_file, bin)?;
-                doc_rel = format!("docs/{guid}.udoc");
-                summary.packed_doc_count += 1;
-                packed_kind = Some("yaml");
-                // Keep raw bytes for YAML LightingDataAsset / LightProbes so iOS `lighting-data`
-                // can decode them through the shared parser too.
-                if ext == "asset"
-                    && docs.iter().any(|d| {
-                        d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
-                            || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
-                    })
-                    && let Ok(bytes) = fs::read(path)
+                if seen_scripted_guids.insert(guid.clone()) {
+                    let sico_output_path = raw_out
+                        .join(format!("{guid}.sico"))
+                        .to_string_lossy()
+                        .into_owned();
+                    pending_scripted.push(PendingScriptedEntry {
+                        req: ScriptedIosAssetRequest {
+                            guid,
+                            path: rel_str,
+                            file: path.to_string_lossy().into_owned(),
+                            importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
+                            importer_file_id: script_ref.file_id,
+                            sico_output_path,
+                        },
+                        resource_path,
+                        ext,
+                        src_path: path.clone(),
+                        meta_val: meta_val.clone(),
+                    });
+                }
+                continue;
+            }
+
+            if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
+                if let Err(err) = pack_single_texture(
+                    path,
+                    &guid,
+                    &meta_val,
+                    &tex_out,
+                    Some(&tex_cache_dir),
+                    &mut index,
+                    &mut summary,
+                ) {
+                    tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
+                } else {
+                    packed_kind = Some("texture");
+                }
+            } else if is_model_asset_ext(&ext) {
+                match pack_single_model(
+                    path,
+                    &guid,
+                    &rel_str,
+                    &meta_val,
+                    &project.version,
+                    &asset_db,
+                    &db_fingerprint,
+                    &models_out,
+                    Some(&model_cache_dir),
+                    &mut summary,
+                ) {
+                    Err(err) => {
+                        tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
+                    }
+                    Ok((model_main_fid, model_doc_rel, model_ref_guids)) => {
+                        if model_main_fid != 0 {
+                            main_file_id = model_main_fid;
+                        }
+                        doc_rel = model_doc_rel;
+                        packed_kind = Some("model");
+                        enqueue_discovered_model_guids(
+                            &model_ref_guids,
+                            &guid_map,
+                            &project_settings_root,
+                            &mut summary.reachable_guids,
+                            &mut seen_files,
+                            &mut worklist,
+                            &mut discovered_shaders,
+                            &mut discovered_shaders_set,
+                        );
+                    }
+                }
+            } else if ext == "mat" {
+                if let Ok(mat) = parse_unity_material(path) {
+                    index.materials.insert(guid.clone(), mat);
+                    summary.material_count += 1;
+                }
+                if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
+                    && !docs.is_empty()
                 {
+                    let bin =
+                        unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+                    let out_file = docs_out.join(format!("{guid}.udoc"));
+                    fs::write(&out_file, bin)?;
+                    doc_rel = format!("docs/{guid}.udoc");
+                    summary.packed_doc_count += 1;
+                    packed_kind = Some("yaml");
+                }
+            } else if ext == "prefab" {
+                if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
+                    && !docs.is_empty()
+                {
+                    if let Some((root_fid, root_name)) =
+                        unbound_scene::prefab_root_game_object(&docs)
+                    {
+                        main_file_id = root_fid;
+                        let stem = Path::new(&rel_str)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("");
+                        if !root_name.is_empty() && root_name != stem {
+                            main_name = Some(root_name.to_string());
+                        }
+                    }
+                    collect_serialize_reference_types(
+                        &docs,
+                        &mut summary.serialize_reference_types,
+                    );
+                    let bin =
+                        unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+                    let out_file = docs_out.join(format!("{guid}.udoc"));
+                    fs::write(&out_file, bin)?;
+                    doc_rel = format!("docs/{guid}.udoc");
+                    summary.packed_doc_count += 1;
+                    packed_kind = Some("prefab");
+                }
+            } else if is_yaml_doc_asset_ext(&ext) {
+                let parsed_docs = if let Some(baked_yaml) = baked_rp_globals.get(&guid) {
+                    unbound_yaml::parse_documents(baked_yaml).ok()
+                } else {
+                    load_or_parse_yaml_docs(&doc_loader, path).ok()
+                };
+                if let Some(docs) = parsed_docs
+                    && !docs.is_empty()
+                {
+                    collect_serialize_reference_types(
+                        &docs,
+                        &mut summary.serialize_reference_types,
+                    );
+                    let bin =
+                        unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+                    let out_file = docs_out.join(format!("{guid}.udoc"));
+                    fs::write(&out_file, bin)?;
+                    doc_rel = format!("docs/{guid}.udoc");
+                    summary.packed_doc_count += 1;
+                    packed_kind = Some("yaml");
+                    // Keep raw bytes for YAML LightingDataAsset / LightProbes so iOS `lighting-data`
+                    // can decode them through the shared parser too.
+                    if ext == "asset"
+                        && docs.iter().any(|d| {
+                            d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
+                                || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
+                        })
+                        && let Ok(bytes) = fs::read(path)
+                    {
+                        let raw_file = raw_out.join(format!("{guid}.bin"));
+                        fs::write(&raw_file, bytes)?;
+                        raw_rel = format!("raw/{guid}.bin");
+                    }
+                } else if ext == "asset"
+                    && let Ok(bytes) = fs::read(path)
+                    && unbound_bundle::serialized::looks_like_binary_header(
+                        &bytes,
+                        bytes.len() as u64,
+                    )
+                    && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
+                {
+                    // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary `LightProbes`)
+                    // cannot parse as YAML; pack raw bytes so iOS `lighting-data` decodes them at runtime.
                     let raw_file = raw_out.join(format!("{guid}.bin"));
                     fs::write(&raw_file, bytes)?;
                     raw_rel = format!("raw/{guid}.bin");
+                    packed_kind = Some("binary-asset");
                 }
-            } else if ext == "asset"
-                && let Ok(bytes) = fs::read(path)
-                && unbound_bundle::serialized::looks_like_binary_header(&bytes, bytes.len() as u64)
-                && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
-            {
-                // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary `LightProbes`)
-                // cannot parse as YAML; pack raw bytes so iOS `lighting-data` decodes them at runtime.
-                let raw_file = raw_out.join(format!("{guid}.bin"));
-                fs::write(&raw_file, bytes)?;
-                raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some("binary-asset");
-            }
-        } else if is_text_asset_ext(&ext) {
-            if let Ok(bytes) = fs::read(path) {
-                let out_file = raw_out.join(format!("{guid}.bin"));
-                fs::write(&out_file, bytes)?;
-                raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some(text_asset_kind(&ext));
-            }
-        } else if is_font_asset_ext(&ext) {
-            if let Ok(bytes) = fs::read(path) {
-                let out_file = fonts_out.join(format!("{guid}.{ext}"));
-                fs::write(&out_file, bytes)?;
-                raw_rel = format!("fonts/{guid}.{ext}");
-                packed_kind = Some("font");
-            }
-        } else if is_audio_asset_ext(&ext) {
-            if let Ok(meta) = fs::metadata(path) {
-                if should_pack_audio_bytes(
-                    walk.reachable.is_some(),
-                    resource_path.is_some(),
-                    meta.len(),
-                ) && let Ok(bytes) = fs::read(path)
-                {
-                    let out_file = audio_out.join(format!("{guid}.{ext}"));
+            } else if is_text_asset_ext(&ext) {
+                if let Ok(bytes) = fs::read(path) {
+                    let out_file = raw_out.join(format!("{guid}.bin"));
                     fs::write(&out_file, bytes)?;
-                    raw_rel = format!("audio/{guid}.{ext}");
+                    raw_rel = format!("raw/{guid}.bin");
+                    packed_kind = Some(text_asset_kind(&ext));
                 }
-                packed_kind = Some("audio");
+            } else if is_font_asset_ext(&ext) {
+                if let Ok(bytes) = fs::read(path) {
+                    let out_file = fonts_out.join(format!("{guid}.{ext}"));
+                    fs::write(&out_file, bytes)?;
+                    raw_rel = format!("fonts/{guid}.{ext}");
+                    packed_kind = Some("font");
+                }
+            } else if is_audio_asset_ext(&ext) {
+                if let Ok(meta) = fs::metadata(path) {
+                    if should_pack_audio_bytes(
+                        walk.reachable.is_some(),
+                        resource_path.is_some(),
+                        meta.len(),
+                    ) && let Ok(bytes) = fs::read(path)
+                    {
+                        let out_file = audio_out.join(format!("{guid}.{ext}"));
+                        fs::write(&out_file, bytes)?;
+                        raw_rel = format!("audio/{guid}.{ext}");
+                    }
+                    packed_kind = Some("audio");
+                }
+            } else if is_shader_asset_ext(&ext) {
+                main_file_id = 4_800_000;
+                packed_kind = Some("shader");
+            } else if is_compute_asset_ext(&ext) {
+                if let Ok(bytes) = fs::read(path) {
+                    let out_file = raw_out.join(format!("{guid}.bin"));
+                    fs::write(&out_file, bytes)?;
+                    raw_rel = format!("raw/{guid}.bin");
+                    main_file_id = 7_200_000;
+                    packed_kind = Some("compute");
+                }
             }
-        } else if is_shader_asset_ext(&ext) {
-            main_file_id = 4_800_000;
-            packed_kind = Some("shader");
-        } else if is_compute_asset_ext(&ext) {
-            if let Ok(bytes) = fs::read(path) {
-                let out_file = raw_out.join(format!("{guid}.bin"));
-                fs::write(&out_file, bytes)?;
-                raw_rel = format!("raw/{guid}.bin");
-                main_file_id = 7_200_000;
-                packed_kind = Some("compute");
+
+            if let Some(kind) = packed_kind {
+                res_index.assets.insert(
+                    guid.clone(),
+                    PackedIosAssetEntry {
+                        guid: guid.clone(),
+                        path: rel_str.clone(),
+                        kind: kind.to_string(),
+                        main_file_id,
+                        main_name,
+                        doc_path: doc_rel,
+                        raw_path: raw_rel,
+                    },
+                );
+                if let Some(res_path) = resource_path {
+                    res_index.resources.push(PackedIosResourceEntry {
+                        resource_path: res_path,
+                        guid,
+                        asset_path: rel_str,
+                        kind: kind.to_string(),
+                    });
+                    summary.resource_count += 1;
+                }
             }
         }
 
-        if let Some(kind) = packed_kind {
-            res_index.assets.insert(
-                guid.clone(),
-                PackedIosAssetEntry {
-                    guid: guid.clone(),
-                    path: rel_str.clone(),
-                    kind: kind.to_string(),
-                    main_file_id,
-                    main_name,
-                    doc_path: doc_rel,
-                    raw_path: raw_rel,
-                },
+        // Ensure every non-Editor/non-Tests `.shadergraph` and `.shadersubgraph` asset across the
+        // project and packages is baked into `generated-shaders/` before `precompile_project_shaders`
+        // runs — even when referenced solely from Addressables bundles rather than `EditorBuildSettings`
+        // scenes (which are the only roots in `walk.reachable`).
+        let mut extra_shadergraphs: BTreeSet<PathBuf> = BTreeSet::new();
+        for p in &discovered_shaders {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| is_shadergraph_ext(&e.to_ascii_lowercase()))
+            {
+                extra_shadergraphs.insert(p.clone());
+            }
+        }
+        for p in guid_map.values() {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| is_shadergraph_ext(&e.to_ascii_lowercase()))
+            {
+                extra_shadergraphs.insert(p.clone());
+            }
+        }
+        for sg_path in extra_shadergraphs {
+            if !sg_path.is_file() {
+                continue;
+            }
+            let rel_str = path_to_unity_rel
+                .get(&sg_path)
+                .cloned()
+                .or_else(|| {
+                    sg_path
+                        .strip_prefix(&project.root)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                })
+                .unwrap_or_default();
+            if rel_str.is_empty()
+                || crate::asset_discovery::has_editor_segment(&rel_str)
+                || crate::asset_discovery::has_test_segment(&rel_str, false)
+                || rel_str.split('/').any(|seg| seg.ends_with('~'))
+            {
+                continue;
+            }
+            let Some(ext) = sg_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            let (guid, meta_val) = read_asset_guid_and_meta(&sg_path, &rel_str);
+            queue_shadergraph_scripted_entry(
+                &guid,
+                &rel_str,
+                &sg_path,
+                &ext,
+                &meta_val,
+                &mut seen_scripted_guids,
+                &mut pending_scripted,
             );
-            if let Some(res_path) = resource_path {
-                res_index.resources.push(PackedIosResourceEntry {
-                    resource_path: res_path,
-                    guid,
-                    asset_path: rel_str,
-                    kind: kind.to_string(),
-                });
-                summary.resource_count += 1;
+            if ext == "shadergraph" && !res_index.assets.contains_key(&guid) {
+                res_index.assets.insert(
+                    guid.clone(),
+                    PackedIosAssetEntry {
+                        guid,
+                        path: rel_str,
+                        kind: "shader".to_string(),
+                        main_file_id: 4_800_000,
+                        main_name: None,
+                        doc_path: String::new(),
+                        raw_path: String::new(),
+                    },
+                );
             }
         }
-    }
 
-    // Ensure every non-Editor/non-Tests `.shadergraph` and `.shadersubgraph` asset across the
-    // project and packages is baked into `generated-shaders/` before `precompile_project_shaders`
-    // runs — even when referenced solely from Addressables bundles rather than `EditorBuildSettings`
-    // scenes (which are the only roots in `walk.reachable`).
-    let mut extra_shadergraphs: BTreeSet<PathBuf> = BTreeSet::new();
-    for p in &discovered_shaders {
-        if p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| is_shadergraph_ext(&e.to_ascii_lowercase()))
-        {
-            extra_shadergraphs.insert(p.clone());
+        if pending_scripted.is_empty() {
+            break;
         }
-    }
-    for p in guid_map.values() {
-        if p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| is_shadergraph_ext(&e.to_ascii_lowercase()))
-        {
-            extra_shadergraphs.insert(p.clone());
-        }
-    }
-    for sg_path in extra_shadergraphs {
-        if !sg_path.is_file() {
-            continue;
-        }
-        let rel_str = path_to_unity_rel
-            .get(&sg_path)
-            .cloned()
-            .or_else(|| {
-                sg_path
-                    .strip_prefix(&project.root)
-                    .ok()
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-            })
-            .unwrap_or_default();
-        if rel_str.is_empty()
-            || crate::asset_discovery::has_editor_segment(&rel_str)
-            || crate::asset_discovery::has_test_segment(&rel_str, false)
-            || rel_str.split('/').any(|seg| seg.ends_with('~'))
-        {
-            continue;
-        }
-        let Some(ext) = sg_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-        else {
-            continue;
-        };
-        let (guid, meta_val) = read_asset_guid_and_meta(&sg_path, &rel_str);
-        queue_shadergraph_scripted_entry(
-            &guid,
-            &rel_str,
-            &sg_path,
-            &ext,
-            &meta_val,
-            &mut seen_scripted_guids,
-            &mut pending_scripted,
-        );
-        if ext == "shadergraph" && !res_index.assets.contains_key(&guid) {
-            res_index.assets.insert(
-                guid.clone(),
-                PackedIosAssetEntry {
-                    guid,
-                    path: rel_str,
-                    kind: "shader".to_string(),
-                    main_file_id: 4_800_000,
-                    main_name: None,
-                    doc_path: String::new(),
-                    raw_path: String::new(),
-                },
-            );
-        }
-    }
-
-    if !pending_scripted.is_empty() {
-        let imported_map = if let Some(import_fn) = scripted_importer {
+        let scripted_batch = std::mem::take(&mut pending_scripted);
+        let imported_map = if let Some(import_fn) = scripted_importer.as_deref_mut() {
             let reqs: Vec<ScriptedIosAssetRequest> =
-                pending_scripted.iter().map(|p| p.req.clone()).collect();
+                scripted_batch.iter().map(|p| p.req.clone()).collect();
             import_fn(&reqs).unwrap_or_default()
         } else {
             BTreeMap::new()
         };
         let mut extra_guids: Vec<unbound_yaml::Guid> = Vec::new();
-        for item in pending_scripted {
+        let mut scripted_discovered_guids: Vec<String> = Vec::new();
+        for item in scripted_batch {
             if is_shadergraph_ext(&item.ext) {
                 // `.shadergraph` entries are already registered as `kind = "shader"` above;
                 // importing them via the scripted callback only populates `generated-shaders/`.
@@ -1432,7 +1462,7 @@ pub fn pack_ios_assets_with_rp_globals(
                     for eg in external_guids {
                         let lower = eg.to_ascii_lowercase();
                         if !lower.is_empty() {
-                            summary.reachable_guids.insert(lower);
+                            scripted_discovered_guids.push(lower);
                         }
                     }
                     raw_rel = format!("raw/{guid}.sico");
@@ -1452,9 +1482,7 @@ pub fn pack_ios_assets_with_rp_globals(
                             &mut extra_guids,
                         );
                         for eg in &extra_guids {
-                            summary
-                                .reachable_guids
-                                .insert(eg.to_string().to_ascii_lowercase());
+                            scripted_discovered_guids.push(eg.to_string().to_ascii_lowercase());
                         }
                         collect_serialize_reference_types(
                             &docs,
@@ -1469,28 +1497,30 @@ pub fn pack_ios_assets_with_rp_globals(
                         packed_kind = Some("yaml");
                     }
                 }
-                _ => {
-                    if unbound_assets::texture::EXTENSIONS.contains(&item.ext.as_str()) {
-                        if let Err(err) = pack_single_texture(
-                            &item.src_path,
-                            &guid,
-                            &item.meta_val,
-                            &tex_out,
-                            Some(&tex_cache_dir),
-                            &mut index,
-                            &mut summary,
-                        ) {
-                            tracing::warn!("skipping fallback iOS texture {}: {err:#}", rel_str);
-                        } else {
-                            packed_kind = Some("texture");
-                        }
-                    } else if is_text_asset_ext(&item.ext)
-                        && let Ok(bytes) = fs::read(&item.src_path)
-                    {
-                        fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
-                        raw_rel = format!("raw/{guid}.bin");
-                        packed_kind = Some(text_asset_kind(&item.ext));
+                _ => {}
+            }
+
+            if packed_kind.is_none() {
+                if unbound_assets::texture::EXTENSIONS.contains(&item.ext.as_str()) {
+                    if let Err(err) = pack_single_texture(
+                        &item.src_path,
+                        &guid,
+                        &item.meta_val,
+                        &tex_out,
+                        Some(&tex_cache_dir),
+                        &mut index,
+                        &mut summary,
+                    ) {
+                        tracing::warn!("skipping fallback iOS texture {}: {err:#}", rel_str);
+                    } else {
+                        packed_kind = Some("texture");
                     }
+                } else if is_text_asset_ext(&item.ext)
+                    && let Ok(bytes) = fs::read(&item.src_path)
+                {
+                    fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
+                    raw_rel = format!("raw/{guid}.bin");
+                    packed_kind = Some(text_asset_kind(&item.ext));
                 }
             }
 
@@ -1517,6 +1547,21 @@ pub fn pack_ios_assets_with_rp_globals(
                     summary.resource_count += 1;
                 }
             }
+        }
+        if !scripted_discovered_guids.is_empty() {
+            enqueue_discovered_model_guids(
+                &scripted_discovered_guids,
+                &guid_map,
+                &project_settings_root,
+                &mut summary.reachable_guids,
+                &mut seen_files,
+                &mut worklist,
+                &mut discovered_shaders,
+                &mut discovered_shaders_set,
+            );
+        }
+        if worklist.is_empty() {
+            break;
         }
     }
 
@@ -5315,7 +5360,8 @@ InputManager:
             "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: URPGlobalSettings\n  m_Settings:\n    m_SettingsList:\n      m_List:\n      - rid: 1001\n  references:\n    version: 2\n    RefIds:\n    - rid: 1001\n      type: {{class: ScreenSpaceAmbientOcclusionPersistentResources, ns: UnityEngine.Rendering.Universal, asm: Unity.RenderPipelines.Universal.Runtime}}\n      data:\n        m_Shader: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n        m_BlueNoise256Textures:\n        - {{fileID: 2800000, guid: {noise_guid}, type: 3}}\n"
         );
         let mut baked = BTreeMap::new();
-        baked.insert(rp_global_guid.to_string(), populated_yaml);
+        // Deliberately pass uppercase hex to confirm key normalization.
+        baked.insert(rp_global_guid.to_ascii_uppercase(), populated_yaml);
 
         let out_baked = dir.join("out_baked");
         let summary = pack_ios_assets_with_rp_globals(&project, &out_baked, &[], &[], &baked, None)
@@ -5354,6 +5400,135 @@ InputManager:
         assert!(
             !ctrl_summary.reachable_guids.contains(noise_guid),
             "control: unbaked RP global settings should not reference BlueNoise"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_packs_transitive_external_guids_from_sico_scripted_assets() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_sico_external_guids_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets_dir = dir.join("Assets");
+        let ps_dir = dir.join("ProjectSettings");
+        fs::create_dir_all(&assets_dir).unwrap();
+        fs::create_dir_all(&ps_dir).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::write(
+            dir.join("Packages/manifest.json"),
+            "{ \"dependencies\": {} }\n",
+        )
+        .unwrap();
+        fs::write(
+            ps_dir.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scripted_guid = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+        let ext_tex_guid = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+        let unused_tex_guid = "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3";
+        let scene_guid = "d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4d4";
+
+        // ScriptedImporter asset referenced by the build scene.
+        fs::write(assets_dir.join("Hero.psb"), b"mock-psb").unwrap();
+        fs::write(
+            assets_dir.join("Hero.psb.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {scripted_guid}\nScriptedImporter:\n  script: {{fileID: 11500000, guid: e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        // External texture ONLY referenced by Hero.psb's SICO external_guids.
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 128, 64, 255]));
+        img.save(assets_dir.join("ReferencedBySico.png")).unwrap();
+        fs::write(
+            assets_dir.join("ReferencedBySico.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {ext_tex_guid}\nTextureImporter:\n  textureType: 0\n"
+            ),
+        )
+        .unwrap();
+
+        // Control: unreferenced texture that must NOT be packed.
+        img.save(assets_dir.join("UnreferencedControl.png"))
+            .unwrap();
+        fs::write(
+            assets_dir.join("UnreferencedControl.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {unused_tex_guid}\nTextureImporter:\n  textureType: 0\n"
+            ),
+        )
+        .unwrap();
+
+        // Build scene referencing Hero.psb (not ReferencedBySico.png).
+        fs::write(
+            assets_dir.join("Main.unity"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &100\nMonoBehaviour:\n  m_Asset: {{fileID: 21300000, guid: {scripted_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            assets_dir.join("Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            ps_dir.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open(&dir).expect("open temp project");
+        let out = dir.join("out");
+        let mut importer = |reqs: &[ScriptedIosAssetRequest]| {
+            let mut out_map = BTreeMap::new();
+            for req in reqs {
+                if req.guid == scripted_guid {
+                    let sico_path = PathBuf::from(&req.sico_output_path);
+                    if let Some(parent) = sico_path.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&sico_path, b"SICO-MOCK")?;
+                    out_map.insert(
+                        req.guid.clone(),
+                        ScriptedIosAssetOutput::Sico {
+                            main_file_id: 21300000,
+                            sico_path,
+                            external_guids: vec![ext_tex_guid.to_ascii_uppercase()],
+                        },
+                    );
+                }
+            }
+            Ok(out_map)
+        };
+
+        let summary =
+            pack_ios_assets_with_options(&project, &out, &[], &[], Some(&mut importer)).unwrap();
+        assert!(summary.reachable_guids.contains(ext_tex_guid));
+        assert!(!summary.reachable_guids.contains(unused_tex_guid));
+
+        let res_json: PackedIosResourcesIndex =
+            serde_json::from_str(&fs::read_to_string(out.join("resources.json")).unwrap()).unwrap();
+        assert_eq!(
+            res_json.assets.get(scripted_guid).map(|a| a.kind.as_str()),
+            Some("sico")
+        );
+        assert_eq!(
+            res_json.assets.get(ext_tex_guid).map(|a| a.kind.as_str()),
+            Some("texture"),
+            "external texture referenced by SICO external_guids must be packed into iOS assets"
+        );
+        assert!(
+            !res_json.assets.contains_key(unused_tex_guid),
+            "control: unreferenced texture must not be packed"
         );
 
         let _ = fs::remove_dir_all(&dir);
