@@ -1646,6 +1646,174 @@ fn storage_read_write(f: wgpu::TextureFormatFeatures) -> bool {
         )
 }
 
+/// All storage texture formats supported by `compute::wgpu_storage_format` (plus `Bgra8Unorm`),
+/// indexed by bit position in [`StorageTextureCaps`].
+const STORAGE_TEXTURE_FORMATS: [wgpu::TextureFormat; 40] = {
+    use wgpu::TextureFormat as F;
+    [
+        F::R8Unorm,
+        F::Rg8Unorm,
+        F::R16Unorm,
+        F::R16Float,
+        F::R32Float,
+        F::R32Uint,
+        F::R32Sint,
+        F::Rg16Unorm,
+        F::Rg16Float,
+        F::Rg32Float,
+        F::Rgba8Unorm,
+        F::Bgra8Unorm,
+        F::R8Snorm,
+        F::Rg8Snorm,
+        F::Rgba8Snorm,
+        F::R16Snorm,
+        F::Rg16Snorm,
+        F::Rgba16Snorm,
+        F::Rgb10a2Uint,
+        F::Rgba16Unorm,
+        F::Rgba16Float,
+        F::Rgba32Float,
+        F::Rgb10a2Unorm,
+        F::Rg11b10Ufloat,
+        F::Rgba32Uint,
+        F::Rgba32Sint,
+        F::R8Uint,
+        F::R8Sint,
+        F::R16Uint,
+        F::R16Sint,
+        F::Rg8Uint,
+        F::Rg8Sint,
+        F::Rg16Uint,
+        F::Rg16Sint,
+        F::Rg32Uint,
+        F::Rg32Sint,
+        F::Rgba8Uint,
+        F::Rgba8Sint,
+        F::Rgba16Uint,
+        F::Rgba16Sint,
+    ]
+};
+
+const ALL_STORAGE_BITS: u64 = (1u64 << STORAGE_TEXTURE_FORMATS.len()) - 1;
+
+/// Per-format storage-texture access capabilities queried from `(adapter, device)` using the same
+/// adapter-specific vs. WebGPU-guaranteed feature rules that `wgpu` enforces in
+/// `Device::create_bind_group_layout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StorageTextureCaps {
+    write_only_bits: u64,
+    read_write_bits: u64,
+}
+
+impl StorageTextureCaps {
+    /// No storage texture access supported for any format.
+    pub const NONE: Self = Self {
+        write_only_bits: 0,
+        read_write_bits: 0,
+    };
+
+    /// Both `WriteOnly` and `ReadWrite` supported for every tracked storage format.
+    pub const ALL: Self = Self {
+        write_only_bits: ALL_STORAGE_BITS,
+        read_write_bits: ALL_STORAGE_BITS,
+    };
+
+    /// `WriteOnly` supported for every tracked storage format, `ReadWrite` supported for none
+    /// (matches Metal `MTLReadWriteTextureTier::TierNone`, e.g. Apple iOS Simulator GPU).
+    pub const WRITE_ONLY_ALL: Self = Self {
+        write_only_bits: ALL_STORAGE_BITS,
+        read_write_bits: 0,
+    };
+
+    #[inline]
+    fn bit(format: wgpu::TextureFormat) -> Option<u64> {
+        STORAGE_TEXTURE_FORMATS
+            .iter()
+            .position(|&f| f == format)
+            .map(|idx| 1u64 << idx)
+    }
+
+    /// Queries the device's storage-texture capabilities from `adapter` and `device`, matching
+    /// `wgpu-core`'s `Device::describe_format_features` logic.
+    pub fn query(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Self {
+        let device_features = device.features();
+        let using_adapter =
+            device_features.contains(wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES);
+        let downlevel = !adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(wgpu::DownlevelFlags::WEBGPU_TEXTURE_FORMAT_SUPPORT);
+        let mut write_only_bits = 0u64;
+        let mut read_write_bits = 0u64;
+        for (i, &format) in STORAGE_TEXTURE_FORMATS.iter().enumerate() {
+            if !device_features.contains(format.required_features()) {
+                continue;
+            }
+            let ff = if using_adapter || downlevel {
+                adapter.get_texture_format_features(format)
+            } else {
+                format.guaranteed_format_features(device_features)
+            };
+            if !ff
+                .allowed_usages
+                .contains(wgpu::TextureUsages::STORAGE_BINDING)
+            {
+                continue;
+            }
+            if ff
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::STORAGE_WRITE_ONLY)
+            {
+                write_only_bits |= 1u64 << i;
+            }
+            if ff
+                .flags
+                .contains(wgpu::TextureFormatFeatureFlags::STORAGE_READ_WRITE)
+            {
+                read_write_bits |= 1u64 << i;
+            }
+        }
+        Self {
+            write_only_bits,
+            read_write_bits,
+        }
+    }
+
+    #[inline]
+    pub fn supports_write_only(self, format: wgpu::TextureFormat) -> bool {
+        Self::bit(format).is_some_and(|bit| (self.write_only_bits & bit) != 0)
+    }
+
+    #[inline]
+    pub fn supports_read_write(self, format: wgpu::TextureFormat) -> bool {
+        Self::bit(format).is_some_and(|bit| (self.read_write_bits & bit) != 0)
+    }
+
+    #[cfg(test)]
+    pub fn with_read_write(mut self, format: wgpu::TextureFormat, supported: bool) -> Self {
+        if let Some(bit) = Self::bit(format) {
+            if supported {
+                self.read_write_bits |= bit;
+            } else {
+                self.read_write_bits &= !bit;
+            }
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_write_only(mut self, format: wgpu::TextureFormat, supported: bool) -> Self {
+        if let Some(bit) = Self::bit(format) {
+            if supported {
+                self.write_only_bits |= bit;
+            } else {
+                self.write_only_bits &= !bit;
+            }
+        }
+        self
+    }
+}
+
 impl NormFormatCaps {
     /// Nothing known: every such texture falls back.
     pub const NONE: Self = Self {

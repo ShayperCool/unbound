@@ -284,7 +284,11 @@ pub fn install_unity_renderer_with_editor_slots(
     let rendering_measured = backend.rendering_measured();
     let mut programs = compiled::CompiledPrograms::new(shader_compiler)
         .with_pipeline_cache(resources.pipeline_cache.clone())
-        .with_worker_gpu_create(resources.adapter.get_info().backend != wgpu::Backend::Gl);
+        .with_worker_gpu_create(resources.adapter.get_info().backend != wgpu::Backend::Gl)
+        .with_storage_caps(resources::StorageTextureCaps::query(
+            &resources.adapter,
+            &resources.device,
+        ));
     if let Some(bundle) = precompiled {
         programs = programs.with_precompiled(bundle);
     }

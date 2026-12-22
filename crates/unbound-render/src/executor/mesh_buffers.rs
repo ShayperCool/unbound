@@ -493,6 +493,7 @@ impl UnityRenderer {
                     bind_group: conversion.group.clone(),
                     groups: [conversion.count.div_ceil(64), 1, 1],
                     indirect: None,
+                    pre_copies: Vec::new(),
                 }));
                 changed = true;
             }

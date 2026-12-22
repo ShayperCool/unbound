@@ -7,7 +7,7 @@ use crate::protocol::{
     commands::{self, buffer},
     owned::PropertyValue,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{collections::BTreeMap, sync::Arc};
 #[cfg(feature = "runtime-shader-compile")]
 use unbound_shaders::compute::ComputeProgram;
@@ -33,12 +33,25 @@ pub struct GpuBuffer {
     pub counter_used: bool,
 }
 
+/// A pre-dispatch texture copy populating a synthetic read-only snapshot texture for a compute
+/// kernel whose `read_write` storage texture format lacks native `STORAGE_READ_WRITE` support on
+/// the active device (e.g. Metal `MTLReadWriteTextureTier::TierNone` on iOS Simulator).
+pub(super) struct RwReadCopyOp {
+    pub(super) source: wgpu::Texture,
+    pub(super) source_mip: u32,
+    pub(super) destination: wgpu::Texture,
+    pub(super) extent: wgpu::Extent3d,
+}
+
 pub struct DispatchOp {
     pub(super) pipeline: wgpu::ComputePipeline,
     pub(super) bind_group: wgpu::BindGroup,
     pub(super) groups: [u32; 3],
     /// Group counts read on the GPU: the arguments buffer and a byte offset.
     pub(super) indirect: Option<(wgpu::Buffer, u64)>,
+    /// Pre-dispatch snapshot copies for emulated `read_write` storage textures (empty on devices
+    /// with native `STORAGE_READ_WRITE` support).
+    pub(super) pre_copies: Vec<RwReadCopyOp>,
 }
 
 /// A copy between buffers (or from a buffer's counter), encoded in order with the passes.
@@ -57,10 +70,31 @@ const CONSTANT_OFFSET_SUFFIX: &str = "@offset";
 /// The suffix glslang gives the block holding a buffer's hidden counter.
 pub(super) const COUNTER_SUFFIX: &str = "@count";
 
+/// Metadata for a `read_write` storage texture rewritten into a `write`-only storage binding plus
+/// a synthetic read-only sampled texture binding fed by a pre-dispatch GPU copy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EmulatedRwBinding {
+    /// Index into `CompiledKernel::resources` of the original storage texture resource.
+    pub resource_index: usize,
+    /// Original binding index (now `StorageTextureAccess::WriteOnly`).
+    pub write_binding: u32,
+    /// Newly allocated binding index (`BindingType::Texture`, non-filterable).
+    pub read_binding: u32,
+    pub dim: TextureDim,
+    pub format: wgpu::TextureFormat,
+}
+
 pub struct KernelGpu {
     kernel: Arc<CompiledKernel>,
     layout: wgpu::BindGroupLayout,
     pipeline: wgpu::ComputePipeline,
+    emulated_rw: Vec<EmulatedRwBinding>,
+    /// Per-resource flag: true when a `ResourceKind::Texture` slot's bind group layout expects
+    /// `TextureSampleType::Float { filterable: true }`.
+    filterable_textures: Vec<bool>,
+    /// Per-resource flag: true when a `ResourceKind::Sampler` slot's bind group layout uses
+    /// `SamplerBindingType::NonFiltering` (either integer-unfiltered or gather/point-only).
+    non_filtering_samplers: Vec<bool>,
     sampler_defaults: Vec<Option<super::SamplerKey>>,
     /// Pre-interned names for each block and its uniforms (`blocks[i].name` and `uniforms[j].name`).
     block_names: Vec<PropName>,
@@ -142,6 +176,17 @@ struct DispatchSlot {
     group: wgpu::BindGroup,
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RwScratchKey {
+    source: wgpu::Texture,
+    mip: u32,
+    width: u32,
+    height: u32,
+    depth_or_layers: u32,
+    format: wgpu::TextureFormat,
+    dim: TextureDim,
+}
+
 /// A resource combination owns its uniform slots, independent of dispatch ordering. Repeated
 /// dispatches within one submission need distinct contents; later submissions reuse those slots.
 #[derive(Default)]
@@ -152,6 +197,9 @@ pub(super) struct BindingCache {
         wgpu::BindGroupLayout,
         hashbrown::HashMap<Vec<(u32, Bound)>, ReuseSlots<DispatchSlot>, rustc_hash::FxBuildHasher>,
     >,
+    /// Reusable read-only snapshot textures for emulated `read_write` storage textures, keyed by
+    /// source texture and mip geometry so repeated dispatches and frames allocate zero textures.
+    rw_scratch: FxHashMap<RwScratchKey, (u64, wgpu::Texture, wgpu::TextureView)>,
     scratch: Vec<(u32, Bound)>,
     pub(super) formats: Vec<(usize, &'static str)>,
 }
@@ -168,6 +216,65 @@ impl BindingCache {
             groups.retain(|_, slots| slots.retire(cutoff));
             !groups.is_empty()
         });
+        self.rw_scratch.retain(|_, (last, _, _)| *last >= cutoff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn acquire_rw_scratch(
+        &mut self,
+        device: &wgpu::Device,
+        source: &wgpu::Texture,
+        mip: u32,
+        width: u32,
+        height: u32,
+        depth_or_layers: u32,
+        format: wgpu::TextureFormat,
+        dim: TextureDim,
+    ) -> (wgpu::Texture, wgpu::TextureView) {
+        let key = RwScratchKey {
+            source: source.clone(),
+            mip,
+            width,
+            height,
+            depth_or_layers,
+            format,
+            dim,
+        };
+        let frame = self.frame;
+        let entry = self.rw_scratch.entry(key).or_insert_with(|| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("unbound rw storage read copy"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: depth_or_layers,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: if dim == TextureDim::D3 {
+                    wgpu::TextureDimension::D3
+                } else {
+                    wgpu::TextureDimension::D2
+                },
+                format,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&wgpu::TextureViewDescriptor {
+                label: Some("unbound rw storage read copy"),
+                format: Some(format),
+                dimension: Some(view_dimension(dim)),
+                usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                base_array_layer: 0,
+                array_layer_count: None,
+                ..Default::default()
+            });
+            (frame, texture, view)
+        });
+        entry.0 = frame;
+        (entry.1.clone(), entry.2.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -291,8 +398,25 @@ impl BindingCache {
     }
 
     pub(super) fn release_texture(&mut self, texture: &wgpu::Texture) {
+        let mut evicted_scratch: Vec<wgpu::Texture> = Vec::new();
+        self.rw_scratch.retain(|k, (_, scratch, _)| {
+            if &k.source == texture {
+                evicted_scratch.push(scratch.clone());
+                false
+            } else {
+                true
+            }
+        });
         for groups in self.groups.values_mut() {
-            groups.retain(|bindings, _| !bindings.iter().any(|(_, binding)| matches!(binding, Bound::View(Some(source), _) | Bound::Sampler(Some(source), _) if source == texture)));
+            groups.retain(|bindings, _| {
+                !bindings.iter().any(|(_, binding)| match binding {
+                    Bound::View(Some(source), _) => {
+                        source == texture || evicted_scratch.iter().any(|s| s == source)
+                    }
+                    Bound::Sampler(Some(source), _) => source == texture,
+                    _ => false,
+                })
+            });
         }
     }
 
@@ -909,6 +1033,7 @@ impl UnityRenderer {
             bind_group,
             groups: [1, 1, 1],
             indirect: None,
+            pre_copies: Vec::new(),
         }))
     }
 
@@ -1312,13 +1437,14 @@ fn main() {
                 ));
             }
         };
-        Ok(build_kernel_gpu(
+        build_kernel_gpu(
             &self.gpu.device,
+            self.gpu.storage_caps,
             self.gpu.pipeline_cache.as_deref(),
             file,
             kernel,
             compiled,
-        ))
+        )
     }
 
     /// A property of a dispatch: its own, else the global one (via O(1) `globals_index`).
@@ -1363,6 +1489,7 @@ fn main() {
         let space = self.targets.color_space;
         let mut bound = std::mem::take(&mut self.shaders.compute_bindings.scratch);
         bound.clear();
+        let mut pre_copies: Vec<RwReadCopyOp> = Vec::new();
         let result = (|| {
             for ((block, &block_name), &(offset_name, size_name)) in gpu
                 .kernel
@@ -1703,6 +1830,26 @@ fn main() {
                             .filter(|t| texture_dimension(t) == *dim);
                         let (source, view) = if let Some(texture) = actual.filter(|_| wanted == has)
                         {
+                            let tex_format = texture.texture.format();
+                            if gpu.filterable_textures[resource_index]
+                                && tex_format.sample_type(None, Some(self.gpu.device.features()))
+                                    == Some(wgpu::TextureSampleType::Float { filterable: false })
+                            {
+                                self.warn_once(
+                                    super::WarnKey::NamedTwoHandle(
+                                        super::WarnKind::KernelUnfilterableTexture,
+                                        d.kernel,
+                                        gpu.resource_names[resource_index],
+                                        handle,
+                                    ),
+                                    || format!(
+                                        "kernel `{}`: texture `{}` expects a filterable float texture, but render texture {handle} has unfilterable format {tex_format:?} on this device: the dispatch is skipped",
+                                        d.kernel,
+                                        r.name,
+                                    ),
+                                );
+                                return None;
+                            }
                             (
                                 Some(texture.texture.clone()),
                                 self.sampled_texture_view(texture, space),
@@ -1812,13 +1959,70 @@ fn main() {
                             );
                             return None;
                         }
+                        let src_texture = t.texture.clone();
+                        let src_size = t.texture.size();
+                        let src_usage = t.texture.usage();
+                        let storage_view = t.storage_views[mip as usize].clone();
                         bound.push((
                             r.binding,
-                            Bound::View(
-                                Some(t.texture.clone()),
-                                t.storage_views[mip as usize].clone(),
-                            ),
+                            Bound::View(Some(src_texture.clone()), storage_view),
                         ));
+                        if let Some(em) = gpu
+                            .emulated_rw
+                            .iter()
+                            .find(|e| e.resource_index == resource_index)
+                        {
+                            if !src_usage.contains(wgpu::TextureUsages::COPY_SRC) {
+                                self.warn_once(
+                                    super::WarnKey::NamedTwoHandle(
+                                        super::WarnKind::KernelUavDim,
+                                        d.kernel,
+                                        gpu.resource_names[resource_index],
+                                        handle,
+                                    ),
+                                    || {
+                                        format!(
+                                            "kernel `{}`: RW texture `{}` lacks COPY_SRC needed to emulate read_write storage access on this device: the dispatch is skipped",
+                                            d.kernel, r.name,
+                                        )
+                                    },
+                                );
+                                return None;
+                            }
+                            let mip_u32 = mip as u32;
+                            let mip_w = (src_size.width >> mip_u32).max(1);
+                            let mip_h = (src_size.height >> mip_u32).max(1);
+                            let mip_d = if *dim == TextureDim::D3 {
+                                (src_size.depth_or_array_layers >> mip_u32).max(1)
+                            } else {
+                                src_size.depth_or_array_layers
+                            };
+                            let (scratch_tex, scratch_view) =
+                                self.shaders.compute_bindings.acquire_rw_scratch(
+                                    &self.gpu.device,
+                                    &src_texture,
+                                    mip_u32,
+                                    mip_w,
+                                    mip_h,
+                                    mip_d,
+                                    em.format,
+                                    *dim,
+                                );
+                            bound.push((
+                                em.read_binding,
+                                Bound::View(Some(scratch_tex.clone()), scratch_view),
+                            ));
+                            pre_copies.push(RwReadCopyOp {
+                                source: src_texture,
+                                source_mip: mip_u32,
+                                destination: scratch_tex,
+                                extent: wgpu::Extent3d {
+                                    width: mip_w,
+                                    height: mip_h,
+                                    depth_or_array_layers: mip_d,
+                                },
+                            });
+                        }
                     }
                     ResourceKind::Sampler {
                         comparison,
@@ -1882,8 +2086,10 @@ fn main() {
                         } else {
                             key
                         };
-                        // One sampling an integer texture reads texels unfiltered.
-                        let key = if *unfiltered {
+                        // One sampling an integer texture or bound as a non-filtering sampler
+                        // (e.g. gather-only / point-only with an unfilterable float texture)
+                        // reads texels unfiltered.
+                        let key = if *unfiltered || gpu.non_filtering_samplers[resource_index] {
                             super::SamplerKey {
                                 filter: 0,
                                 aniso: 1,
@@ -1949,6 +2155,7 @@ fn main() {
                 bind_group,
                 groups: d.groups,
                 indirect,
+                pre_copies,
             }))
         })();
         self.shaders.compute_bindings.scratch = bound;
@@ -1979,16 +2186,804 @@ pub(super) fn collect_dispatch_formats(
     }
 }
 
+fn storage_read_sample_type(
+    format: wgpu::TextureFormat,
+) -> Option<(wgpu::TextureSampleType, &'static str)> {
+    match format.sample_type(None, Some(wgpu::Features::empty()))? {
+        wgpu::TextureSampleType::Float { .. } => {
+            Some((wgpu::TextureSampleType::Float { filterable: false }, "f32"))
+        }
+        wgpu::TextureSampleType::Sint => Some((wgpu::TextureSampleType::Sint, "i32")),
+        wgpu::TextureSampleType::Uint => Some((wgpu::TextureSampleType::Uint, "u32")),
+        wgpu::TextureSampleType::Depth => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WgslTokKind<'a> {
+    Ident(&'a str),
+    Number(&'a str),
+    Punct(u8),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WgslTok<'a> {
+    start: usize,
+    end: usize,
+    kind: WgslTokKind<'a>,
+}
+
+/// Tokenizes WGSL source into identifiers, numeric literals, and ASCII punctuation while skipping
+/// whitespace, `//` line comments, and nested `/* ... */` block comments.
+fn tokenize_wgsl(src: &str) -> Vec<WgslTok<'_>> {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1u32;
+            while i + 1 < len && depth > 0 {
+                if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                i = len;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' || !b.is_ascii() {
+            let start = i;
+            i += 1;
+            while i < len
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || !bytes[i].is_ascii())
+            {
+                i += 1;
+            }
+            out.push(WgslTok {
+                start,
+                end: i,
+                kind: WgslTokKind::Ident(&src[start..i]),
+            });
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(WgslTok {
+                start,
+                end: i,
+                kind: WgslTokKind::Number(&src[start..i]),
+            });
+            continue;
+        }
+        out.push(WgslTok {
+            start: i,
+            end: i + 1,
+            kind: WgslTokKind::Punct(b),
+        });
+        i += 1;
+    }
+    out
+}
+
+fn parse_wgsl_u32(literal: &str) -> Option<u32> {
+    let trimmed = literal.trim_end_matches(['u', 'U', 'i', 'I']);
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u32>().ok()
+    }
+}
+
+struct RwStorageDecl<'a> {
+    var_ident_tok: usize,
+    var_ident: &'a str,
+    dim_suffix: &'a str,
+    access_start: usize,
+    access_end: usize,
+    semi_end: usize,
+}
+
+/// Locates the top-level `@group(0) @binding(target_binding) var <ident>: texture_storage_<dim><fmt, read_write>;`
+/// declaration in `tokens`.
+fn find_rw_storage_decl<'a>(
+    tokens: &[WgslTok<'a>],
+    target_binding: u32,
+) -> Option<RwStorageDecl<'a>> {
+    let mut brace_depth = 0u32;
+    let mut paren_depth = 0u32;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.kind {
+            WgslTokKind::Punct(b'{') => brace_depth += 1,
+            WgslTokKind::Punct(b'}') => brace_depth = brace_depth.saturating_sub(1),
+            WgslTokKind::Punct(b'(') => paren_depth += 1,
+            WgslTokKind::Punct(b')') => paren_depth = paren_depth.saturating_sub(1),
+            WgslTokKind::Ident("var") if brace_depth == 0 && paren_depth == 0 => {
+                // Scan backwards across preceding `@attr(...)` attributes.
+                let mut attr_end = idx;
+                let mut found_binding: Option<u32> = None;
+                let mut found_group: Option<u32> = None;
+                while attr_end >= 4 && tokens[attr_end - 1].kind == WgslTokKind::Punct(b')') {
+                    let mut depth = 1u32;
+                    let mut j = attr_end - 1;
+                    while j > 0 && depth > 0 {
+                        j -= 1;
+                        match tokens[j].kind {
+                            WgslTokKind::Punct(b')') => depth += 1,
+                            WgslTokKind::Punct(b'(') => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    if depth != 0 || j < 2 {
+                        break;
+                    }
+                    let (WgslTokKind::Punct(b'@'), WgslTokKind::Ident(attr_name)) =
+                        (tokens[j - 2].kind, tokens[j - 1].kind)
+                    else {
+                        break;
+                    };
+                    if attr_end - j == 3
+                        && let WgslTokKind::Number(num) = tokens[j + 1].kind
+                        && let Some(val) = parse_wgsl_u32(num)
+                    {
+                        if attr_name == "binding" {
+                            found_binding = Some(val);
+                        } else if attr_name == "group" {
+                            found_group = Some(val);
+                        }
+                    }
+                    attr_end = j - 2;
+                }
+                if found_binding != Some(target_binding) || found_group.unwrap_or(0) != 0 {
+                    continue;
+                }
+                // Match: var <ident> : texture_storage_<dim> < <fmt> , read_write > ;
+                let WgslTokKind::Ident(var_ident) = tokens.get(idx + 1)?.kind else {
+                    continue;
+                };
+                if tokens.get(idx + 2)?.kind != WgslTokKind::Punct(b':') {
+                    continue;
+                }
+                let WgslTokKind::Ident(tex_type) = tokens.get(idx + 3)?.kind else {
+                    continue;
+                };
+                let dim_suffix = match tex_type {
+                    "texture_storage_1d" => "1d",
+                    "texture_storage_2d" => "2d",
+                    "texture_storage_2d_array" => "2d_array",
+                    "texture_storage_3d" => "3d",
+                    _ => continue,
+                };
+                if tokens.get(idx + 4)?.kind != WgslTokKind::Punct(b'<') {
+                    continue;
+                }
+                let WgslTokKind::Ident(_) = tokens.get(idx + 5)?.kind else {
+                    continue;
+                };
+                if tokens.get(idx + 6)?.kind != WgslTokKind::Punct(b',') {
+                    continue;
+                }
+                let access_tok = *tokens.get(idx + 7)?;
+                if access_tok.kind != WgslTokKind::Ident("read_write") {
+                    continue;
+                }
+                if tokens.get(idx + 8)?.kind != WgslTokKind::Punct(b'>') {
+                    continue;
+                }
+                let semi_tok = *tokens.get(idx + 9)?;
+                if semi_tok.kind != WgslTokKind::Punct(b';') {
+                    continue;
+                }
+                return Some(RwStorageDecl {
+                    var_ident_tok: idx + 1,
+                    var_ident,
+                    dim_suffix,
+                    access_start: access_tok.start,
+                    access_end: access_tok.end,
+                    semi_end: semi_tok.end,
+                });
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Validates storage texture access against `storage_caps` and rewrites any `read_write` storage
+/// texture whose format lacks `STORAGE_READ_WRITE` on this device:
+/// - If the shader never calls `textureLoad` on the variable, it is downgraded in place to `write`
+///   with zero extra bindings or copies.
+/// - If the shader calls `textureLoad`, the binding is split into a `write`-only storage binding
+///   at its original slot plus a synthetic read-only `texture_*` binding populated by a
+///   pre-dispatch snapshot copy of the bound mip.
+/// - Returns `Err` cleanly (never panicking in `wgpu`) when a format lacks even `WriteOnly` support
+///   or when the variable is referenced in an unsupported pattern (e.g. passed to a helper function).
+pub(crate) fn emulate_unsupported_rw_storage_textures(
+    kernel: &str,
+    compiled: Arc<CompiledKernel>,
+    storage_caps: crate::resources::StorageTextureCaps,
+) -> Result<(Arc<CompiledKernel>, Vec<EmulatedRwBinding>), String> {
+    let mut needs_rw_emulation = false;
+    for r in &compiled.resources {
+        let ResourceKind::StorageTexture {
+            format, write_only, ..
+        } = &r.kind
+        else {
+            continue;
+        };
+        let wgpu_fmt = wgpu_storage_format(format);
+        if !storage_caps.supports_write_only(wgpu_fmt) {
+            return Err(format!(
+                "compute kernel `{kernel}`: storage texture `{}` ({wgpu_fmt:?}) does not support storage write access on this device",
+                r.name,
+            ));
+        }
+        if !*write_only && !storage_caps.supports_read_write(wgpu_fmt) {
+            needs_rw_emulation = true;
+        }
+    }
+    if !needs_rw_emulation {
+        return Ok((compiled, Vec::new()));
+    }
+
+    let tokens = tokenize_wgsl(&compiled.wgsl);
+    let mut next_free_binding = compiled
+        .blocks
+        .iter()
+        .map(|b| b.binding)
+        .chain(compiled.resources.iter().map(|r| r.binding))
+        .max()
+        .map_or(0, |m| m.saturating_add(1));
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut emulated: Vec<EmulatedRwBinding> = Vec::new();
+    let mut downgraded_indices: Vec<usize> = Vec::new();
+
+    for (resource_index, r) in compiled.resources.iter().enumerate() {
+        let ResourceKind::StorageTexture {
+            dim,
+            format,
+            write_only,
+        } = &r.kind
+        else {
+            continue;
+        };
+        if *write_only {
+            continue;
+        }
+        let wgpu_fmt = wgpu_storage_format(format);
+        if storage_caps.supports_read_write(wgpu_fmt) {
+            continue;
+        }
+        let Some(decl) = find_rw_storage_decl(&tokens, r.binding) else {
+            return Err(format!(
+                "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}) at binding {}: declaration not found in WGSL",
+                r.name, r.binding,
+            ));
+        };
+
+        // Scan every non-declaration reference to `decl.var_ident` in the shader.
+        let mut load_sites: Vec<(usize, usize, usize, bool)> = Vec::new();
+        for (k, tok) in tokens.iter().enumerate() {
+            if k == decl.var_ident_tok {
+                continue;
+            }
+            let WgslTokKind::Ident(name) = tok.kind else {
+                continue;
+            };
+            if name != decl.var_ident {
+                continue;
+            }
+            // Ignore struct member accesses like `foo._DstDepth`.
+            if k > 0 && tokens[k - 1].kind == WgslTokKind::Punct(b'.') {
+                continue;
+            }
+            let callee = if k >= 2
+                && tokens[k - 1].kind == WgslTokKind::Punct(b'(')
+                && let WgslTokKind::Ident(c) = tokens[k - 2].kind
+            {
+                c
+            } else {
+                return Err(format!(
+                    "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}): WGSL variable `{}` is referenced outside supported texture built-ins",
+                    r.name, decl.var_ident,
+                ));
+            };
+            match callee {
+                "textureStore" | "textureDimensions" | "textureNumLayers" => {
+                    let next_ok = matches!(
+                        tokens.get(k + 1).map(|t| t.kind),
+                        Some(WgslTokKind::Punct(b',' | b')'))
+                    );
+                    if !next_ok {
+                        return Err(format!(
+                            "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}): unexpected `{callee}` call syntax",
+                            r.name,
+                        ));
+                    }
+                }
+                "textureLoad" => {
+                    if tokens.get(k + 1).map(|t| t.kind) != Some(WgslTokKind::Punct(b',')) {
+                        return Err(format!(
+                            "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}): unexpected `textureLoad` call syntax",
+                            r.name,
+                        ));
+                    }
+                    let mut depth = 1u32;
+                    let mut close_idx = k;
+                    while close_idx + 1 < tokens.len() && depth > 0 {
+                        close_idx += 1;
+                        match tokens[close_idx].kind {
+                            WgslTokKind::Punct(b'(') => depth += 1,
+                            WgslTokKind::Punct(b')') => depth -= 1,
+                            _ => {}
+                        }
+                    }
+                    if depth != 0 {
+                        return Err(format!(
+                            "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}): unbalanced `textureLoad` call",
+                            r.name,
+                        ));
+                    }
+                    let trailing_comma = tokens[close_idx - 1].kind == WgslTokKind::Punct(b',');
+                    load_sites.push((tok.start, tok.end, tokens[close_idx].start, trailing_comma));
+                }
+                _ => {
+                    return Err(format!(
+                        "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}): WGSL variable `{}` is passed to unsupported function `{callee}`",
+                        r.name, decl.var_ident,
+                    ));
+                }
+            }
+        }
+
+        // Always downgrade the storage declaration access from `read_write` to `write`.
+        edits.push((decl.access_start, decl.access_end, "write".to_string()));
+        downgraded_indices.push(resource_index);
+
+        if !load_sites.is_empty() {
+            let Some((_, wgsl_scalar)) = storage_read_sample_type(wgpu_fmt) else {
+                return Err(format!(
+                    "compute kernel `{kernel}`: cannot emulate unsupported read_write storage texture `{}` ({wgpu_fmt:?}): format has no sampled read type",
+                    r.name,
+                ));
+            };
+            let read_binding = next_free_binding;
+            next_free_binding = next_free_binding.saturating_add(1);
+            let mut read_ident = format!("unbound_rw_read_{read_binding}");
+            let mut disambig = 0u32;
+            while compiled.wgsl.contains(&read_ident) {
+                disambig += 1;
+                read_ident = format!("unbound_rw_read_{read_binding}_{disambig}");
+            }
+            let read_decl = format!(
+                "\n@group(0) @binding({read_binding})\nvar {read_ident}: texture_{}<{wgsl_scalar}>;",
+                decl.dim_suffix,
+            );
+            edits.push((decl.semi_end, decl.semi_end, read_decl));
+            for (id_start, id_end, close_pos, trailing_comma) in load_sites {
+                edits.push((id_start, id_end, read_ident.clone()));
+                edits.push((
+                    close_pos,
+                    close_pos,
+                    if trailing_comma { " 0" } else { ", 0" }.to_string(),
+                ));
+            }
+            emulated.push(EmulatedRwBinding {
+                resource_index,
+                write_binding: r.binding,
+                read_binding,
+                dim: *dim,
+                format: wgpu_fmt,
+            });
+        }
+    }
+
+    // Apply all disjoint text edits from highest offset to lowest so earlier indices stay valid.
+    edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut prev_start = usize::MAX;
+    let mut cloned = (*compiled).clone();
+    for (start, end, replacement) in edits {
+        if end > prev_start {
+            return Err(format!(
+                "compute kernel `{kernel}`: overlapping WGSL rewrite while emulating read_write storage texture"
+            ));
+        }
+        cloned.wgsl.replace_range(start..end, &replacement);
+        prev_start = start;
+    }
+    for idx in downgraded_indices {
+        if let ResourceKind::StorageTexture { write_only, .. } = &mut cloned.resources[idx].kind {
+            *write_only = true;
+        }
+    }
+    Ok((Arc::new(cloned), emulated))
+}
+
+/// Maps every top-level `@group(0) @binding(b) var <ident>: ...;` declaration to `(ident, tok_idx)`.
+fn find_top_level_binding_vars<'a>(tokens: &[WgslTok<'a>]) -> FxHashMap<u32, (&'a str, usize)> {
+    let mut out = FxHashMap::default();
+    let mut brace_depth = 0u32;
+    let mut paren_depth = 0u32;
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens[i].kind {
+            WgslTokKind::Punct(b'{') => {
+                brace_depth += 1;
+                i += 1;
+                continue;
+            }
+            WgslTokKind::Punct(b'}') => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            WgslTokKind::Punct(b'(') => {
+                paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            WgslTokKind::Punct(b')') => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if brace_depth != 0 || paren_depth != 0 || tokens[i].kind != WgslTokKind::Punct(b'@') {
+            i += 1;
+            continue;
+        }
+        let mut group: Option<u32> = None;
+        let mut binding: Option<u32> = None;
+        let mut j = i;
+        while j < tokens.len() && tokens[j].kind == WgslTokKind::Punct(b'@') {
+            j += 1;
+            let Some(WgslTokKind::Ident(attr)) = tokens.get(j).map(|t| t.kind) else {
+                break;
+            };
+            j += 1;
+            if tokens.get(j).map(|t| t.kind) == Some(WgslTokKind::Punct(b'(')) {
+                let mut depth = 1u32;
+                let arg_start = j + 1;
+                j += 1;
+                while j < tokens.len() && depth > 0 {
+                    match tokens[j].kind {
+                        WgslTokKind::Punct(b'(') => depth += 1,
+                        WgslTokKind::Punct(b')') => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth == 0 && j - 1 == arg_start + 1 {
+                    if let WgslTokKind::Number(num) = tokens[arg_start].kind {
+                        let parsed = num.trim_end_matches(['u', 'i']).parse::<u32>().ok();
+                        if attr == "group" {
+                            group = parsed;
+                        } else if attr == "binding" {
+                            binding = parsed;
+                        }
+                    }
+                }
+            }
+        }
+        if group == Some(0)
+            && let Some(b) = binding
+            && tokens.get(j).map(|t| t.kind) == Some(WgslTokKind::Ident("var"))
+        {
+            let mut k = j + 1;
+            if tokens.get(k).map(|t| t.kind) == Some(WgslTokKind::Punct(b'<')) {
+                let mut depth = 1u32;
+                k += 1;
+                while k < tokens.len() && depth > 0 {
+                    match tokens[k].kind {
+                        WgslTokKind::Punct(b'<') => depth += 1,
+                        WgslTokKind::Punct(b'>') => depth -= 1,
+                        _ => {}
+                    }
+                    k += 1;
+                }
+            }
+            if let Some(WgslTokKind::Ident(ident)) = tokens.get(k).map(|t| t.kind)
+                && tokens.get(k + 1).map(|t| t.kind) == Some(WgslTokKind::Punct(b':'))
+            {
+                out.insert(b, (ident, k));
+                i = k + 2;
+                continue;
+            }
+        }
+        i = j.max(i + 1);
+    }
+    out
+}
+
+/// Splits the top-level comma-separated argument token slices of a call starting at `lparen_idx`.
+fn call_arg_ranges(tokens: &[WgslTok<'_>], lparen_idx: usize) -> Option<Vec<(usize, usize)>> {
+    if tokens.get(lparen_idx).map(|t| t.kind) != Some(WgslTokKind::Punct(b'(')) {
+        return None;
+    }
+    let mut args = Vec::new();
+    let mut depth = 1u32;
+    let mut bracket = 0u32;
+    let mut start = lparen_idx + 1;
+    let mut i = lparen_idx + 1;
+    while i < tokens.len() && depth > 0 {
+        match tokens[i].kind {
+            WgslTokKind::Punct(b'(') => depth += 1,
+            WgslTokKind::Punct(b')') => {
+                depth -= 1;
+                if depth == 0 {
+                    if i > start {
+                        args.push((start, i));
+                    }
+                    return Some(args);
+                }
+            }
+            WgslTokKind::Punct(b'[') => bracket += 1,
+            WgslTokKind::Punct(b']') => bracket = bracket.saturating_sub(1),
+            WgslTokKind::Punct(b',') if depth == 1 && bracket == 0 => {
+                args.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Determines which float `ResourceKind::Texture` bindings do not require filtering
+/// (`Float { filterable: false }`) and which non-comparison `ResourceKind::Sampler` bindings can
+/// safely use `SamplerBindingType::NonFiltering` without changing results.
+///
+/// Specifically:
+/// - Float textures read only via `textureLoad` / `textureDimensions` / `textureNumLevels` /
+///   `textureNumLayers` / `textureNumSamples` never filter and accept non-filterable float formats
+///   (e.g. `R32Float` on devices without `FLOAT32_FILTERABLE`).
+/// - Float textures read only via `textureGather` (which ignores sampler filter mode on all GPUs)
+///   with samplers used solely in `textureGather` (or explicit inline point samplers) bind with
+///   `Float { filterable: false }` and `SamplerBindingType::NonFiltering`.
+/// - Float textures sampled only via explicit inline point samplers (`filter == 0`, no texture
+///   override) likewise bind with `Float { filterable: false }` and `NonFiltering`.
+fn analyze_non_filtering_bindings(compiled: &CompiledKernel) -> (Vec<bool>, Vec<bool>) {
+    let n = compiled.resources.len();
+    let mut filterable_textures = vec![false; n];
+    let mut non_filtering_samplers = vec![false; n];
+
+    let mut has_float_tex = false;
+    for (i, r) in compiled.resources.iter().enumerate() {
+        match &r.kind {
+            ResourceKind::Texture {
+                sample,
+                multisampled,
+                ..
+            } if !matches!(sample.as_str(), "sint" | "uint" | "depth") && !*multisampled => {
+                filterable_textures[i] = true;
+                has_float_tex = true;
+            }
+            ResourceKind::Sampler {
+                comparison: false,
+                unfiltered: true,
+                ..
+            } => {
+                non_filtering_samplers[i] = true;
+            }
+            _ => {}
+        }
+    }
+    if !has_float_tex {
+        return (filterable_textures, non_filtering_samplers);
+    }
+
+    let tokens = tokenize_wgsl(&compiled.wgsl);
+    let binding_vars = find_top_level_binding_vars(&tokens);
+
+    let mut float_tex_by_ident: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut sampler_by_ident: FxHashMap<&str, usize> = FxHashMap::default();
+    let mut decl_toks: FxHashSet<usize> = FxHashSet::default();
+    let mut tex_requires_filtering = vec![false; n];
+    let mut tex_paired_samplers: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut sampler_can_be_non_filtering = vec![false; n];
+    let mut sampler_is_inline_point = vec![false; n];
+
+    for (i, r) in compiled.resources.iter().enumerate() {
+        match &r.kind {
+            ResourceKind::Texture {
+                sample,
+                multisampled,
+                ..
+            } if !matches!(sample.as_str(), "sint" | "uint" | "depth") && !*multisampled => {
+                if let Some(&(ident, tok_idx)) = binding_vars.get(&r.binding) {
+                    float_tex_by_ident.insert(ident, i);
+                    decl_toks.insert(tok_idx);
+                } else {
+                    tex_requires_filtering[i] = true;
+                }
+            }
+            ResourceKind::Sampler {
+                texture,
+                comparison: false,
+                unfiltered,
+            } => {
+                let inline_point = texture.is_none()
+                    && matches!(
+                        unbound_shaders::InlineSampler::parse(&r.name),
+                        Ok(Some(state)) if state.filter == 0
+                    );
+                sampler_is_inline_point[i] = inline_point;
+                if *unfiltered || inline_point {
+                    sampler_can_be_non_filtering[i] = true;
+                }
+                if let Some(&(ident, tok_idx)) = binding_vars.get(&r.binding) {
+                    sampler_by_ident.insert(ident, i);
+                    decl_toks.insert(tok_idx);
+                    sampler_can_be_non_filtering[i] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let single_ident = |range: (usize, usize)| -> Option<(&str, usize)> {
+        if range.1 == range.0 + 1
+            && let WgslTokKind::Ident(id) = tokens[range.0].kind
+        {
+            Some((id, range.0))
+        } else {
+            None
+        }
+    };
+
+    let mut accounted_tokens: FxHashSet<usize> = FxHashSet::default();
+    for i in 0..tokens.len() {
+        let WgslTokKind::Ident(callee) = tokens[i].kind else {
+            continue;
+        };
+        if i > 0 && tokens[i - 1].kind == WgslTokKind::Punct(b'.') {
+            continue;
+        }
+        if tokens.get(i + 1).map(|t| t.kind) != Some(WgslTokKind::Punct(b'(')) {
+            continue;
+        }
+        match callee {
+            "textureLoad" | "textureDimensions" | "textureNumLevels" | "textureNumLayers"
+            | "textureNumSamples" => {
+                if let Some(args) = call_arg_ranges(&tokens, i + 1)
+                    && let Some(&first) = args.first()
+                    && let Some((tex_id, tok_idx)) = single_ident(first)
+                    && float_tex_by_ident.contains_key(tex_id)
+                {
+                    accounted_tokens.insert(tok_idx);
+                }
+            }
+            "textureGather" => {
+                if let Some(args) = call_arg_ranges(&tokens, i + 1) {
+                    if args.len() >= 4
+                        && let Some((tex_id, tex_tok)) = single_ident(args[1])
+                        && let Some(&tex_idx) = float_tex_by_ident.get(tex_id)
+                        && let Some((samp_id, samp_tok)) = single_ident(args[2])
+                        && let Some(&samp_idx) = sampler_by_ident.get(samp_id)
+                    {
+                        accounted_tokens.insert(tex_tok);
+                        accounted_tokens.insert(samp_tok);
+                        if !tex_paired_samplers[tex_idx].contains(&samp_idx) {
+                            tex_paired_samplers[tex_idx].push(samp_idx);
+                        }
+                    } else if args.len() >= 3
+                        && single_ident(args[0]).is_some()
+                        && let Some((samp_id, samp_tok)) = single_ident(args[1])
+                        && sampler_by_ident.contains_key(samp_id)
+                    {
+                        // Depth `textureGather(depth_tex, samp, coords, ...)` also never filters.
+                        accounted_tokens.insert(samp_tok);
+                    }
+                }
+            }
+            "textureSample"
+            | "textureSampleLevel"
+            | "textureSampleGrad"
+            | "textureSampleBias"
+            | "textureSampleBaseClampToEdge" => {
+                if let Some(args) = call_arg_ranges(&tokens, i + 1)
+                    && args.len() >= 2
+                    && let Some((tex_id, tex_tok)) = single_ident(args[0])
+                    && let Some(&tex_idx) = float_tex_by_ident.get(tex_id)
+                    && let Some((samp_id, samp_tok)) = single_ident(args[1])
+                    && let Some(&samp_idx) = sampler_by_ident.get(samp_id)
+                    && sampler_is_inline_point[samp_idx]
+                {
+                    accounted_tokens.insert(tex_tok);
+                    accounted_tokens.insert(samp_tok);
+                    if !tex_paired_samplers[tex_idx].contains(&samp_idx) {
+                        tex_paired_samplers[tex_idx].push(samp_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for (i, tok) in tokens.iter().enumerate() {
+        let WgslTokKind::Ident(ident) = tok.kind else {
+            continue;
+        };
+        if decl_toks.contains(&i) || accounted_tokens.contains(&i) {
+            continue;
+        }
+        if i > 0 && tokens[i - 1].kind == WgslTokKind::Punct(b'.') {
+            continue;
+        }
+        if let Some(&tex_idx) = float_tex_by_ident.get(ident) {
+            tex_requires_filtering[tex_idx] = true;
+        }
+        if let Some(&samp_idx) = sampler_by_ident.get(ident)
+            && !non_filtering_samplers[samp_idx]
+            && !sampler_is_inline_point[samp_idx]
+        {
+            sampler_can_be_non_filtering[samp_idx] = false;
+        }
+    }
+
+    for i in 0..n {
+        if !filterable_textures[i] {
+            continue;
+        }
+        if !tex_requires_filtering[i]
+            && tex_paired_samplers[i]
+                .iter()
+                .all(|&s| sampler_can_be_non_filtering[s])
+        {
+            filterable_textures[i] = false;
+            for &s in &tex_paired_samplers[i] {
+                non_filtering_samplers[s] = true;
+            }
+        }
+    }
+
+    (filterable_textures, non_filtering_samplers)
+}
+
 /// Builds a [`KernelGpu`] (bind group layout, shader module, compute pipeline, and interned
 /// resource names) from a compiled compute kernel. Shared by synchronous dispatch execution and
 /// parallel batch pre-compilation.
 pub(super) fn build_kernel_gpu(
     device: &wgpu::Device,
+    storage_caps: crate::resources::StorageTextureCaps,
     pipeline_cache: Option<&crate::vulkan_pipeline_cache::VulkanPipelineCache>,
     file: &str,
     kernel: &str,
     compiled: Arc<CompiledKernel>,
-) -> Arc<KernelGpu> {
+) -> Result<Arc<KernelGpu>, String> {
+    let (compiled, emulated_rw) =
+        emulate_unsupported_rw_storage_textures(kernel, compiled, storage_caps)?;
+    let (filterable_textures, non_filtering_samplers) = analyze_non_filtering_bindings(&compiled);
     let mut entries: Vec<wgpu::BindGroupLayoutEntry> = Vec::new();
     let entry = |binding: u32, ty: wgpu::BindingType| wgpu::BindGroupLayoutEntry {
         binding,
@@ -1996,6 +2991,8 @@ pub(super) fn build_kernel_gpu(
         ty,
         count: None,
     };
+    let mut sampled_textures = 0u32;
+    let mut storage_textures = 0u32;
     for block in &compiled.blocks {
         entries.push(entry(
             block.binding,
@@ -2006,7 +3003,7 @@ pub(super) fn build_kernel_gpu(
             },
         ));
     }
-    for r in &compiled.resources {
+    for (resource_index, r) in compiled.resources.iter().enumerate() {
         let ty = match &r.kind {
             ResourceKind::Buffer { read_only } => wgpu::BindingType::Buffer {
                 ty: wgpu::BufferBindingType::Storage {
@@ -2019,44 +3016,87 @@ pub(super) fn build_kernel_gpu(
                 dim,
                 sample,
                 multisampled,
-            } => wgpu::BindingType::Texture {
-                sample_type: match sample.as_str() {
-                    "sint" => wgpu::TextureSampleType::Sint,
-                    "uint" => wgpu::TextureSampleType::Uint,
-                    "depth" => wgpu::TextureSampleType::Depth,
-                    _ => wgpu::TextureSampleType::Float {
-                        filterable: !multisampled,
+            } => {
+                sampled_textures += 1;
+                wgpu::BindingType::Texture {
+                    sample_type: match sample.as_str() {
+                        "sint" => wgpu::TextureSampleType::Sint,
+                        "uint" => wgpu::TextureSampleType::Uint,
+                        "depth" => wgpu::TextureSampleType::Depth,
+                        _ => wgpu::TextureSampleType::Float {
+                            filterable: filterable_textures[resource_index],
+                        },
                     },
-                },
-                view_dimension: view_dimension(*dim),
-                multisampled: *multisampled,
-            },
+                    view_dimension: view_dimension(*dim),
+                    multisampled: *multisampled,
+                }
+            }
             ResourceKind::StorageTexture {
                 dim,
                 format,
                 write_only,
-            } => wgpu::BindingType::StorageTexture {
-                access: if *write_only {
-                    wgpu::StorageTextureAccess::WriteOnly
-                } else {
-                    wgpu::StorageTextureAccess::ReadWrite
-                },
-                format: wgpu_storage_format(format),
-                view_dimension: view_dimension(*dim),
-            },
+            } => {
+                storage_textures += 1;
+                wgpu::BindingType::StorageTexture {
+                    access: if *write_only {
+                        wgpu::StorageTextureAccess::WriteOnly
+                    } else {
+                        wgpu::StorageTextureAccess::ReadWrite
+                    },
+                    format: wgpu_storage_format(format),
+                    view_dimension: view_dimension(*dim),
+                }
+            }
             ResourceKind::Sampler {
                 comparison,
                 unfiltered,
                 ..
             } => wgpu::BindingType::Sampler(if *comparison {
                 wgpu::SamplerBindingType::Comparison
-            } else if *unfiltered {
+            } else if *unfiltered || non_filtering_samplers[resource_index] {
                 wgpu::SamplerBindingType::NonFiltering
             } else {
                 wgpu::SamplerBindingType::Filtering
             }),
         };
         entries.push(entry(r.binding, ty));
+    }
+    for em in &emulated_rw {
+        let Some((sample_type, _)) = storage_read_sample_type(em.format) else {
+            return Err(format!(
+                "compute kernel `{kernel}` of {file}: emulated read_write format {:?} has no sampled read type",
+                em.format,
+            ));
+        };
+        sampled_textures += 1;
+        entries.push(entry(
+            em.read_binding,
+            wgpu::BindingType::Texture {
+                sample_type,
+                view_dimension: view_dimension(em.dim),
+                multisampled: false,
+            },
+        ));
+    }
+    let limits = device.limits();
+    if entries.len() as u32 > limits.max_bindings_per_bind_group {
+        return Err(format!(
+            "compute kernel `{kernel}` of {file}: {} bindings exceed device limit {}",
+            entries.len(),
+            limits.max_bindings_per_bind_group,
+        ));
+    }
+    if sampled_textures > limits.max_sampled_textures_per_shader_stage {
+        return Err(format!(
+            "compute kernel `{kernel}` of {file}: {sampled_textures} sampled textures exceed device limit {}",
+            limits.max_sampled_textures_per_shader_stage,
+        ));
+    }
+    if storage_textures > limits.max_storage_textures_per_shader_stage {
+        return Err(format!(
+            "compute kernel `{kernel}` of {file}: {storage_textures} storage textures exceed device limit {}",
+            limits.max_storage_textures_per_shader_stage,
+        ));
     }
     entries.sort_by_key(|e| e.binding);
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -2090,6 +3130,12 @@ pub(super) fn build_kernel_gpu(
             .map(crate::vulkan_pipeline_cache::VulkanPipelineCache::wgpu_cache_for_create),
     });
     drop(_pso_scope);
+    if !emulated_rw.is_empty() {
+        tracing::info!(
+            "compute kernel `{kernel}` of {file}: emulating {} read_write storage texture binding(s) via write-only + read snapshot copy",
+            emulated_rw.len(),
+        );
+    }
     tracing::info!(
         "compute kernel `{kernel}` of {file}: compiled ({})",
         if compiled.keywords.is_empty() {
@@ -2170,7 +3216,10 @@ pub(super) fn build_kernel_gpu(
             _ => None,
         })
         .collect();
-    Arc::new(KernelGpu {
+    Ok(Arc::new(KernelGpu {
+        emulated_rw,
+        filterable_textures,
+        non_filtering_samplers,
         sampler_defaults,
         block_names,
         block_uniform_names,
@@ -2181,7 +3230,7 @@ pub(super) fn build_kernel_gpu(
         kernel: compiled,
         layout,
         pipeline,
-    })
+    }))
 }
 
 fn texture_dimension(texture: &super::super::resources::GpuTexture) -> TextureDim {
@@ -2198,33 +3247,64 @@ fn texture_dimension(texture: &super::super::resources::GpuTexture) -> TextureDi
     }
 }
 
-/// Encodes a contiguous run of planned dispatches into a single compute pass, skipping redundant
-/// pipeline and bind-group switches while preserving wgpu's per-dispatch resource barriers.
+/// Encodes a contiguous run of planned dispatches, batching consecutive dispatches without
+/// pre-dispatch copies into a single compute pass while inserting blit copies immediately before
+/// any dispatch that emulates an unsupported `read_write` storage texture.
 pub(super) fn encode_batch<'a>(
     encoder: &mut wgpu::CommandEncoder,
     dispatches: impl IntoIterator<Item = &'a DispatchOp>,
-    timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    mut timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
 ) {
-    let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-        label: Some("unbound dispatch"),
-        timestamp_writes,
-    });
-    let mut current_pipeline: Option<&wgpu::ComputePipeline> = None;
-    let mut current_group: Option<&wgpu::BindGroup> = None;
-    for d in dispatches {
-        if current_pipeline != Some(&d.pipeline) {
-            pass.set_pipeline(&d.pipeline);
-            current_pipeline = Some(&d.pipeline);
+    let mut iter = dispatches.into_iter().peekable();
+    while iter.peek().is_some() {
+        if let Some(first) = iter.peek()
+            && !first.pre_copies.is_empty()
+        {
+            for copy in &first.pre_copies {
+                encoder.copy_texture_to_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &copy.source,
+                        mip_level: copy.source_mip,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &copy.destination,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    copy.extent,
+                );
+            }
         }
-        if current_group != Some(&d.bind_group) {
-            pass.set_bind_group(0, &d.bind_group, &[]);
-            current_group = Some(&d.bind_group);
-        }
-        match &d.indirect {
-            Some((buffer, offset)) => pass.dispatch_workgroups_indirect(buffer, *offset),
-            None => {
-                let [x, y, z] = d.groups;
-                pass.dispatch_workgroups(x, y, z);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("unbound dispatch"),
+            timestamp_writes: timestamp_writes.take(),
+        });
+        let mut current_pipeline: Option<&wgpu::ComputePipeline> = None;
+        let mut current_group: Option<&wgpu::BindGroup> = None;
+        let mut first_in_pass = true;
+        while let Some(&d) = iter.peek() {
+            if !first_in_pass && !d.pre_copies.is_empty() {
+                break;
+            }
+            first_in_pass = false;
+            let _ = iter.next();
+            if current_pipeline != Some(&d.pipeline) {
+                pass.set_pipeline(&d.pipeline);
+                current_pipeline = Some(&d.pipeline);
+            }
+            if current_group != Some(&d.bind_group) {
+                pass.set_bind_group(0, &d.bind_group, &[]);
+                current_group = Some(&d.bind_group);
+            }
+            match &d.indirect {
+                Some((buffer, offset)) => pass.dispatch_workgroups_indirect(buffer, *offset),
+                None => {
+                    let [x, y, z] = d.groups;
+                    pass.dispatch_workgroups(x, y, z);
+                }
             }
         }
     }
@@ -2683,5 +3763,894 @@ mod tests {
             lookup_precompiled_compute_kernel(&bundle, &sim_path, "NonExistentKernel", &[],)
                 .is_none()
         );
+    }
+
+    fn validate_wgsl(source: &str) {
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|e| panic!("WGSL parse failed:\n{source}\nerror: {e}"));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("WGSL validation failed:\n{source}\nerror: {e:#}"));
+    }
+
+    #[test]
+    fn emulate_rw_r32float_splits_binding_and_validates_with_naga() {
+        // Matches Naga-emitted WGSL (`<r32float,read_write>` without spaces, helper function
+        // referencing global `_DstDepth`, nested parens and comments).
+        let wgsl = r#"
+// Comment mentioning _DstDepth and @binding(0)
+/* Nested /* comment _DstDepth */ */
+@group(0) @binding(0)
+var _DstDepth: texture_storage_2d<r32float,read_write>;
+
+fn load_depth(coord: vec2<i32>) -> f32 {
+    let p = textureLoad(_DstDepth, (coord + vec2<i32>(1, 0)));
+    return p.x;
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn OccluderDepthDownscale(@builtin(global_invocation_id) id: vec3<u32>) {
+    let dim = textureDimensions(_DstDepth);
+    let c = vec2<i32>(i32(id.x), i32(id.y));
+    let a = load_depth(c);
+    let b = textureLoad(_DstDepth, vec2<i32>(c.x, c.y + 1),).x;
+    if (u32(c.x) < dim.x) {
+        textureStore(_DstDepth, c + vec2<i32>(4, 0), vec4<f32>(min(a, b), 0.0, 0.0, 0.0));
+    }
+}
+"#;
+        let kernel = Arc::new(CompiledKernel {
+            wgsl: wgsl.into(),
+            entry: "OccluderDepthDownscale".into(),
+            workgroup_size: [8, 8, 1],
+            blocks: Vec::new(),
+            resources: vec![unbound_shaders::compute::KernelResource {
+                name: "_DstDepth".into(),
+                binding: 0,
+                kind: ResourceKind::StorageTexture {
+                    dim: TextureDim::D2,
+                    format: "R32Float".into(),
+                    write_only: false,
+                },
+            }],
+            keywords: Vec::new(),
+        });
+
+        // Control: when ReadWrite is supported, kernel is untouched and no emulation is recorded.
+        let (native, native_em) = emulate_unsupported_rw_storage_textures(
+            "OccluderDepthDownscale",
+            kernel.clone(),
+            crate::resources::StorageTextureCaps::ALL,
+        )
+        .expect("native ReadWrite should succeed");
+        assert!(native_em.is_empty());
+        assert_eq!(native.wgsl, wgsl);
+
+        // Emulated path (TierNone: WriteOnly supported, ReadWrite unsupported).
+        let (rewritten, emulated) = emulate_unsupported_rw_storage_textures(
+            "OccluderDepthDownscale",
+            kernel,
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+        )
+        .expect("R32Float ReadWrite emulation should succeed");
+        assert_eq!(emulated.len(), 1);
+        assert_eq!(emulated[0].resource_index, 0);
+        assert_eq!(emulated[0].write_binding, 0);
+        assert_eq!(emulated[0].read_binding, 1);
+        assert_eq!(emulated[0].format, wgpu::TextureFormat::R32Float);
+        assert_eq!(emulated[0].dim, TextureDim::D2);
+        match &rewritten.resources[0].kind {
+            ResourceKind::StorageTexture { write_only, .. } => assert!(*write_only),
+            other => panic!("unexpected kind: {other:?}"),
+        }
+        assert!(
+            rewritten
+                .wgsl
+                .contains("texture_storage_2d<r32float,write>")
+        );
+        assert!(rewritten.wgsl.contains("@binding(1)"));
+        assert!(rewritten.wgsl.contains("texture_2d<f32>"));
+        assert!(!rewritten.wgsl.contains("read_write"));
+        validate_wgsl(&rewritten.wgsl);
+    }
+
+    #[test]
+    fn emulate_rw_downgrades_write_only_when_no_loads_and_handles_array_3d_and_int() {
+        // 1. Unused-load read_write downgrades cleanly to write without allocating a read binding.
+        let write_only_wgsl = r#"
+@binding(2) @group(0)
+var _Out: texture_storage_2d<r32float, read_write>;
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let dims = textureDimensions(_Out);
+    textureStore(_Out, vec2<i32>(0, 0), vec4<f32>(f32(dims.x), 0.0, 0.0, 1.0));
+}
+"#;
+        let wo_kernel = Arc::new(CompiledKernel {
+            wgsl: write_only_wgsl.into(),
+            entry: "main".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: Vec::new(),
+            resources: vec![unbound_shaders::compute::KernelResource {
+                name: "_Out".into(),
+                binding: 2,
+                kind: ResourceKind::StorageTexture {
+                    dim: TextureDim::D2,
+                    format: "R32Float".into(),
+                    write_only: false,
+                },
+            }],
+            keywords: Vec::new(),
+        });
+        let (downgraded, em) = emulate_unsupported_rw_storage_textures(
+            "main",
+            wo_kernel,
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+        )
+        .expect("unused-load read_write should downgrade to write");
+        assert!(em.is_empty(), "no synthetic read binding needed");
+        assert!(
+            downgraded
+                .wgsl
+                .contains("texture_storage_2d<r32float, write>")
+        );
+        validate_wgsl(&downgraded.wgsl);
+
+        // 2. 2DArray R32Uint + 3D R32Sint in one shader with existing block binding 3.
+        let multi_wgsl = r#"
+@group(0) @binding(0) var _Arr: texture_storage_2d_array<r32uint, read_write>;
+@group(0) @binding(1) var _Vol: texture_storage_3d<r32sint, read_write>;
+struct Params { offset: u32 }
+@group(0) @binding(3) var<uniform> params: Params;
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let u = textureLoad(_Arr, vec2<i32>(0, 0), 1);
+    let s = textureLoad(_Vol, vec3<i32>(0, 0, 0));
+    let layers = textureNumLayers(_Arr);
+    textureStore(_Arr, vec2<i32>(0, 0), 1, u + vec4<u32>(params.offset + layers));
+    textureStore(_Vol, vec3<i32>(0, 0, 0), s + vec4<i32>(1));
+}
+"#;
+        let multi_kernel = Arc::new(CompiledKernel {
+            wgsl: multi_wgsl.into(),
+            entry: "main".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: vec![unbound_shaders::compute::UniformBlock {
+                name: "Params".into(),
+                binding: 3,
+                size: 16,
+                uniforms: Vec::new(),
+            }],
+            resources: vec![
+                unbound_shaders::compute::KernelResource {
+                    name: "_Arr".into(),
+                    binding: 0,
+                    kind: ResourceKind::StorageTexture {
+                        dim: TextureDim::D2Array,
+                        format: "R32Uint".into(),
+                        write_only: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_Vol".into(),
+                    binding: 1,
+                    kind: ResourceKind::StorageTexture {
+                        dim: TextureDim::D3,
+                        format: "R32Sint".into(),
+                        write_only: false,
+                    },
+                },
+            ],
+            keywords: Vec::new(),
+        });
+        let (multi_out, multi_em) = emulate_unsupported_rw_storage_textures(
+            "main",
+            multi_kernel,
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+        )
+        .expect("multi-resource emulation should succeed");
+        assert_eq!(multi_em.len(), 2);
+        assert_eq!(multi_em[0].read_binding, 4);
+        assert_eq!(multi_em[1].read_binding, 5);
+        assert!(multi_out.wgsl.contains("texture_2d_array<u32>"));
+        assert!(multi_out.wgsl.contains("texture_3d<i32>"));
+        validate_wgsl(&multi_out.wgsl);
+    }
+
+    #[test]
+    fn emulate_rw_rejects_unsupported_write_format_and_helper_param_reference() {
+        let helper_wgsl = r#"
+@group(0) @binding(0) var _Tex: texture_storage_2d<r32float, read_write>;
+fn helper(t: texture_storage_2d<r32float, read_write>) -> f32 {
+    return textureLoad(t, vec2<i32>(0, 0)).x;
+}
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let v = helper(_Tex);
+    textureStore(_Tex, vec2<i32>(0, 0), vec4<f32>(v, 0.0, 0.0, 1.0));
+}
+"#;
+        let kernel = Arc::new(CompiledKernel {
+            wgsl: helper_wgsl.into(),
+            entry: "main".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: Vec::new(),
+            resources: vec![unbound_shaders::compute::KernelResource {
+                name: "_Tex".into(),
+                binding: 0,
+                kind: ResourceKind::StorageTexture {
+                    dim: TextureDim::D2,
+                    format: "R32Float".into(),
+                    write_only: false,
+                },
+            }],
+            keywords: Vec::new(),
+        });
+        let err = emulate_unsupported_rw_storage_textures(
+            "main",
+            kernel.clone(),
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+        )
+        .expect_err("passing storage texture to user function must fail cleanly");
+        assert!(err.contains("helper"), "unexpected error: {err}");
+
+        let err_wo = emulate_unsupported_rw_storage_textures(
+            "main",
+            kernel,
+            crate::resources::StorageTextureCaps::NONE,
+        )
+        .expect_err("format lacking write-only support must fail cleanly");
+        assert!(
+            err_wo.contains("does not support storage write access"),
+            "unexpected error: {err_wo}"
+        );
+    }
+
+    #[test]
+    fn storage_texture_caps_and_r32float_rw_emulation_gpu_roundtrip() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+        else {
+            return;
+        };
+        let features =
+            adapter.features() & wgpu::Features::TEXTURE_ADAPTER_SPECIFIC_FORMAT_FEATURES;
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("rw storage emulation test"),
+                required_features: features,
+                required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+            }))
+        else {
+            return;
+        };
+
+        // 1. StorageTextureCaps::query must match wgpu's R32Float WriteOnly capability.
+        let queried = crate::resources::StorageTextureCaps::query(&adapter, &device);
+        assert!(
+            queried.supports_write_only(wgpu::TextureFormat::R32Float),
+            "adapter must report WriteOnly storage support for R32Float"
+        );
+        assert!(
+            !queried.supports_write_only(wgpu::TextureFormat::Rgba8UnormSrgb),
+            "sRGB format must never report storage support"
+        );
+
+        // 2. Build a multi-pass R32Float depth-pyramid-like kernel under simulated TierNone
+        // (WriteOnly supported, ReadWrite unsupported) and verify bit-exact GPU execution across
+        // two back-to-back dispatches in one `encode_batch`!
+        // Layout: 8x1 R32Float texture:
+        //   Input texels [0..4] = [0.25, 0.75, 0.50, 0.125]
+        //   Pass 1 (step=0): reads [0,1] -> writes min=0.25 to [4]; reads [2,3] -> writes min=0.125 to [5]
+        //   Pass 2 (step=1): reads [4,5] -> writes min=0.125 to [6]
+        let wgsl = r#"
+@group(0) @binding(0) var _DstDepth: texture_storage_2d<r32float,read_write>;
+struct Params { src_x: u32, dst_x: u32, count: u32, _pad: u32 }
+@group(0) @binding(1) var<uniform> params: Params;
+
+@compute @workgroup_size(4, 1, 1)
+fn Downscale(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= params.count) {
+        return;
+    }
+    let sx = i32(params.src_x + id.x * 2u);
+    let a = textureLoad(_DstDepth, vec2<i32>(sx, 0)).x;
+    let b = textureLoad(_DstDepth, vec2<i32>(sx + 1, 0)).x;
+    textureStore(_DstDepth, vec2<i32>(i32(params.dst_x + id.x), 0), vec4<f32>(min(a, b), 0.0, 0.0, 1.0));
+}
+"#;
+        let compiled = Arc::new(CompiledKernel {
+            wgsl: wgsl.into(),
+            entry: "Downscale".into(),
+            workgroup_size: [4, 1, 1],
+            blocks: vec![unbound_shaders::compute::UniformBlock {
+                name: "Params".into(),
+                binding: 1,
+                size: 16,
+                uniforms: Vec::new(),
+            }],
+            resources: vec![unbound_shaders::compute::KernelResource {
+                name: "_DstDepth".into(),
+                binding: 0,
+                kind: ResourceKind::StorageTexture {
+                    dim: TextureDim::D2,
+                    format: "R32Float".into(),
+                    write_only: false,
+                },
+            }],
+            keywords: Vec::new(),
+        });
+
+        let gpu = build_kernel_gpu(
+            &device,
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+            None,
+            "DepthPyramid.compute",
+            "Downscale",
+            compiled.clone(),
+        )
+        .expect("emulated R32Float ReadWrite kernel must build cleanly under TierNone caps");
+        assert_eq!(gpu.emulated_rw.len(), 1);
+        assert_eq!(gpu.emulated_rw[0].read_binding, 2);
+
+        // Negative control: build_kernel_gpu returns Err cleanly (no wgpu panic) when WriteOnly is absent.
+        let err = build_kernel_gpu(
+            &device,
+            crate::resources::StorageTextureCaps::NONE,
+            None,
+            "DepthPyramid.compute",
+            "Downscale",
+            compiled,
+        )
+        .err()
+        .expect("missing WriteOnly support must return Err cleanly");
+        assert!(err.contains("does not support storage write access"));
+
+        // Upload initial R32Float data and run two chained emulated dispatches in one `encode_batch`.
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("r32f rw test target"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let initial: [f32; 8] = [0.25, 0.75, 0.50, 0.125, 9.0, 9.0, 9.0, 9.0];
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::cast_slice(&initial),
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(32),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let storage_view = tex.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(wgpu::TextureFormat::R32Float),
+            usage: Some(wgpu::TextureUsages::STORAGE_BINDING),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+
+        let mut cache = BindingCache::default();
+        let (scratch_tex, scratch_view) = cache.acquire_rw_scratch(
+            &device,
+            &tex,
+            0,
+            8,
+            1,
+            1,
+            wgpu::TextureFormat::R32Float,
+            TextureDim::D2,
+        );
+        // Second acquire for the same key must reuse the exact same scratch texture (zero allocs).
+        let (scratch_tex_2, _) = cache.acquire_rw_scratch(
+            &device,
+            &tex,
+            0,
+            8,
+            1,
+            1,
+            wgpu::TextureFormat::R32Float,
+            TextureDim::D2,
+        );
+        assert_eq!(scratch_tex, scratch_tex_2);
+
+        let make_dispatch = |src_x: u32, dst_x: u32, count: u32| {
+            let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("params"),
+                contents: bytemuck::cast_slice(&[src_x, dst_x, count, 0u32]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("emulated rw bg"),
+                layout: &gpu.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&storage_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: params_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&scratch_view),
+                    },
+                ],
+            });
+            DispatchOp {
+                pipeline: gpu.pipeline.clone(),
+                bind_group: bg,
+                groups: [1, 1, 1],
+                indirect: None,
+                pre_copies: vec![RwReadCopyOp {
+                    source: tex.clone(),
+                    source_mip: 0,
+                    destination: scratch_tex.clone(),
+                    extent: wgpu::Extent3d {
+                        width: 8,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                }],
+            }
+        };
+
+        let ops = [make_dispatch(0, 4, 2), make_dispatch(4, 6, 1)];
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("r32f readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("r32f rw test"),
+        });
+        encode_batch(&mut encoder, ops.iter(), None);
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..32);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let validation_err = crate::device::block_on(scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error: {validation_err:?}"
+        );
+        let data = slice.get_mapped_range().unwrap();
+        let floats: &[f32] = bytemuck::cast_slice(&data);
+        assert_eq!(floats[4], 0.25, "pass 1 min(0.25, 0.75)");
+        assert_eq!(floats[5], 0.125, "pass 1 min(0.50, 0.125)");
+        assert_eq!(
+            floats[6], 0.125,
+            "pass 2 chained min(pass1[4], pass1[5]) must see updated pass 1 results"
+        );
+        drop(data);
+        readback.unmap();
+
+        // Release texture evicts the cached scratch texture cleanly.
+        cache.release_texture(&tex);
+        assert!(cache.rw_scratch.is_empty());
+    }
+
+    #[test]
+    fn build_program_gpu_rejects_unsupported_rw_storage_texture_without_panic() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+        else {
+            return;
+        };
+        let Ok((device, _queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let main_tex_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("main tex"),
+            entries: &[],
+        });
+        let program = unbound_shaders::Compiled {
+            vertex: "@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }"
+                .into(),
+            fragment: "@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                .into(),
+            vertex_entry: "vs".into(),
+            fragment_entry: "fs".into(),
+            uniforms: Vec::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 0,
+            uniform_bindings: Vec::new(),
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            blocks: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: vec![unbound_shaders::StorageTextureSlot {
+                name: "_RwTex".into(),
+                dim: TextureDim::D2,
+                format: "R32Float".into(),
+                write_only: false,
+                register: 0,
+            }],
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 1,
+            native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: None,
+        };
+        let mut placeholder = None;
+        let err = crate::compiled::build_program_gpu(
+            &device,
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+            "Test/RwFrag",
+            Arc::new(program),
+            true,
+            &main_tex_layout,
+            &mut placeholder,
+        )
+        .err()
+        .expect(
+            "fragment shader requiring unsupported ReadWrite storage texture must fail cleanly",
+        );
+        assert!(err.contains("_RwTex"), "unexpected error: {err}");
+        assert!(err.contains("read-write"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn non_filtering_bindings_analysis_and_r32float_gather_gpu_roundtrip() {
+        // 1. Control: a sampler shared between textureGather and textureSampleLevel must remain
+        // Filtering, keeping both textures filterable so wgpu never rejects the pipeline layout.
+        let shared_wgsl = r#"
+@group(0) @binding(0) var _Depth: texture_2d<f32>;
+@group(0) @binding(1) var _Color: texture_2d<f32>;
+@group(0) @binding(2) var s_linear_clamp: sampler;
+@group(0) @binding(3) var _LoadOnly: texture_2d<f32>;
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let g = textureGather(0, _Depth, s_linear_clamp, vec2<f32>(0.5, 0.5));
+    let c = textureSampleLevel(_Color, s_linear_clamp, vec2<f32>(0.5, 0.5), 0.0);
+    let l = textureLoad(_LoadOnly, vec2<i32>(0, 0), 0);
+    _ = g + c + l;
+}
+"#;
+        let shared_compiled = CompiledKernel {
+            wgsl: shared_wgsl.into(),
+            entry: "main".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: Vec::new(),
+            resources: vec![
+                unbound_shaders::compute::KernelResource {
+                    name: "_Depth".into(),
+                    binding: 0,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_Color".into(),
+                    binding: 1,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "s_linear_clamp".into(),
+                    binding: 2,
+                    kind: ResourceKind::Sampler {
+                        texture: None,
+                        comparison: false,
+                        unfiltered: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_LoadOnly".into(),
+                    binding: 3,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+            ],
+            keywords: Vec::new(),
+        };
+        let (filt, non_filt_samp) = analyze_non_filtering_bindings(&shared_compiled);
+        assert_eq!(
+            filt,
+            vec![true, true, false, false],
+            "_LoadOnly is non-filterable while _Depth/_Color stay filterable due to shared linear sampler"
+        );
+        assert_eq!(non_filt_samp, vec![false, false, false, false]);
+
+        // 2. Real GPU test on a device WITHOUT FLOAT32_FILTERABLE: gather + load R32Float.
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                apply_limit_buckets: false,
+            }))
+        else {
+            return;
+        };
+        // Deliberately request NO FLOAT32_FILTERABLE to replicate iOS Simulator / baseline Metal.
+        let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("non-filterable r32f gather test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                trace: wgpu::Trace::Off,
+            }))
+        else {
+            return;
+        };
+        assert!(
+            !device
+                .features()
+                .contains(wgpu::Features::FLOAT32_FILTERABLE)
+        );
+
+        let wgsl = r#"
+@group(0) @binding(0) var _SrcDepth: texture_2d<f32>;
+@group(0) @binding(1) var _DepthPyramid: texture_2d<f32>;
+@group(0) @binding(2) var s_linear_clamp_sampler: sampler;
+@group(0) @binding(3) var<storage, read_write> _Out: array<f32, 5>;
+
+@compute @workgroup_size(1, 1, 1)
+fn GatherTest() {
+    let g = textureGather(0, _DepthPyramid, s_linear_clamp_sampler, vec2<f32>(0.5, 0.5));
+    let l = textureLoad(_SrcDepth, vec2<i32>(1, 0), 0).x;
+    _Out[0] = g.x;
+    _Out[1] = g.y;
+    _Out[2] = g.z;
+    _Out[3] = g.w;
+    _Out[4] = l;
+}
+"#;
+        let compiled = Arc::new(CompiledKernel {
+            wgsl: wgsl.into(),
+            entry: "GatherTest".into(),
+            workgroup_size: [1, 1, 1],
+            blocks: Vec::new(),
+            resources: vec![
+                unbound_shaders::compute::KernelResource {
+                    name: "_SrcDepth".into(),
+                    binding: 0,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_DepthPyramid".into(),
+                    binding: 1,
+                    kind: ResourceKind::Texture {
+                        dim: TextureDim::D2,
+                        sample: "float".into(),
+                        multisampled: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "s_linear_clamp_sampler".into(),
+                    binding: 2,
+                    kind: ResourceKind::Sampler {
+                        texture: None,
+                        comparison: false,
+                        unfiltered: false,
+                    },
+                },
+                unbound_shaders::compute::KernelResource {
+                    name: "_Out".into(),
+                    binding: 3,
+                    kind: ResourceKind::Buffer { read_only: false },
+                },
+            ],
+            keywords: Vec::new(),
+        });
+
+        let gpu = build_kernel_gpu(
+            &device,
+            crate::resources::StorageTextureCaps::WRITE_ONLY_ALL,
+            None,
+            "OcclusionTest.compute",
+            "GatherTest",
+            compiled,
+        )
+        .expect("gather-only + load-only R32Float kernel must build without FLOAT32_FILTERABLE");
+        assert_eq!(gpu.filterable_textures, vec![false, false, false, false]);
+        assert_eq!(gpu.non_filtering_samplers, vec![false, false, true, false]);
+
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("r32f gather source"),
+            size: wgpu::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::R32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        // Row 0: [0.25, 0.50], Row 1: [0.75, 1.00]
+        let mut row_bytes = vec![0u8; 256 * 2];
+        row_bytes[0..8].copy_from_slice(bytemuck::cast_slice(&[0.25f32, 0.50f32]));
+        row_bytes[256..264].copy_from_slice(bytemuck::cast_slice(&[0.75f32, 1.00f32]));
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &row_bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(256),
+                rows_per_image: Some(2),
+            },
+            wgpu::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("non-filtering gather sampler"),
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gather out"),
+            size: 20,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gather readback"),
+            size: 20,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("r32f gather bg"),
+            layout: &gpu.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: out_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
+            pass.set_pipeline(&gpu.pipeline);
+            pass.set_bind_group(0, &bg, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        encoder.copy_buffer_to_buffer(&out_buf, 0, &readback, 0, 20);
+        queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let validation_err = crate::device::block_on(scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "unexpected wgpu validation error: {validation_err:?}"
+        );
+        let data = slice.get_mapped_range().unwrap();
+        let floats: &[f32] = bytemuck::cast_slice(&data);
+        let mut gathered = [floats[0], floats[1], floats[2], floats[3]];
+        gathered.sort_by(|a, b| a.total_cmp(b));
+        assert_eq!(gathered, [0.25, 0.50, 0.75, 1.00]);
+        assert_eq!(floats[4], 0.50, "textureLoad at (1, 0)");
+        drop(data);
+        readback.unmap();
     }
 }

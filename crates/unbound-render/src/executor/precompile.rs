@@ -192,6 +192,7 @@ impl UnityRenderer {
         let worker_count = jobs.len().min(max_workers);
         let next_idx = AtomicUsize::new(0);
         let device = self.gpu.device.clone();
+        let storage_caps = self.gpu.storage_caps;
         let main_texture_layout = self.shaders.pipelines.texture_layout.clone();
         let pipeline_cache = self.gpu.pipeline_cache.as_deref();
 
@@ -227,9 +228,10 @@ impl UnityRenderer {
                                         )
                                         .map_err(|e| format!("{e:#}"))
                                 })
-                                .map(|compiled| {
+                                .and_then(|compiled| {
                                     compute::build_kernel_gpu(
                                         &device,
+                                        storage_caps,
                                         pipeline_cache,
                                         &key.file,
                                         &key.kernel,
@@ -260,6 +262,7 @@ impl UnityRenderer {
                                 .and_then(|program| {
                                     let mut gpu = compiled::build_program_gpu(
                                         &device,
+                                        storage_caps,
                                         &vjob.shader,
                                         program,
                                         vjob.key.linear,

@@ -313,7 +313,9 @@ impl UnityRenderer {
         pipeline_cache: Option<Arc<crate::vulkan_pipeline_cache::VulkanPipelineCache>>,
     ) -> Self {
         let adapter_info = adapter.get_info();
+        let storage_caps = resources::StorageTextureCaps::query(&adapter, &device);
         compiled.set_worker_gpu_create_allowed(adapter_info.backend != wgpu::Backend::Gl);
+        compiled.set_storage_caps(storage_caps);
         let vulkan_timing = vulkan_timing::VulkanFrameTiming::new(&device, &queue, &adapter_info);
         let pipelines = Pipelines::new(&device, pipeline_cache.clone());
         let mipmaps = mipmaps::Mipmaps::with_pipeline_cache(pipeline_cache.clone());
@@ -355,6 +357,7 @@ impl UnityRenderer {
                 indirect_execution,
                 indirect_first_instance,
                 view_formats_supported,
+                storage_caps,
                 vulkan_strict_shadow_compare: rendering_measured
                     && unbound_graphics::current_device() == unbound_compat::GraphicsDevice::Vulkan,
                 plugins: Default::default(),

@@ -562,6 +562,8 @@ struct GpuContext {
     indirect_first_instance: bool,
     /// True when the adapter supports `wgpu::DownlevelFlags::VIEW_FORMATS` (alternate sRGB views).
     view_formats_supported: bool,
+    /// Per-format storage texture `WriteOnly` / `ReadWrite` capabilities queried from `(adapter, device)`.
+    storage_caps: crate::resources::StorageTextureCaps,
     /// Unity 6000.0 measured Vulkan comparison samplers use strict `Greater` rather than
     /// `GreaterEqual`; measured Metal (tests/projects/lighting `shadow_compare_eq`), OpenGL Core,
     /// and unmeasured release families keep `mirror_compare`.
@@ -1084,6 +1086,7 @@ pub(super) enum WarnKind {
     KernelDepth,
     KernelInt,
     KernelIntDim,
+    KernelUnfilterableTexture,
     KernelTex,
     KernelUav,
     KernelUavDim,

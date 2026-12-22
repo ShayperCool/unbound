@@ -41,6 +41,7 @@ pub(super) fn dynamic_uniform() -> wgpu::BindingType {
 /// and background async shader worker threads.
 pub(crate) fn build_program_gpu(
     device: &wgpu::Device,
+    storage_caps: crate::resources::StorageTextureCaps,
     shader: &str,
     program: Arc<Compiled>,
     linear: bool,
@@ -52,6 +53,25 @@ pub(crate) fn build_program_gpu(
         .or_else(|| texture_bindings_refused(&program, &limits))
     {
         return Err(why);
+    }
+    for st in &program.storage_textures {
+        let format = crate::executor::compute::wgpu_storage_format(&st.format);
+        let supported = if st.write_only {
+            storage_caps.supports_write_only(format)
+        } else {
+            storage_caps.supports_read_write(format)
+        };
+        if !supported {
+            return Err(format!(
+                "storage texture `{}` ({format:?}, {}) is not supported on this device",
+                st.name,
+                if st.write_only {
+                    "write-only"
+                } else {
+                    "read-write"
+                },
+            ));
+        }
     }
     tracing::info!(
         "shader `{shader}`: compiled its program ({}{})",
@@ -562,6 +582,7 @@ impl CompiledPrograms {
         }
         let gpu = match build_program_gpu(
             device,
+            self.storage_caps,
             shader,
             program,
             linear,
@@ -684,6 +705,7 @@ impl CompiledPrograms {
                     .flatten(),
                 pipeline_cache: self.pipeline_cache.clone(),
                 create_gpu_on_worker,
+                storage_caps: self.storage_caps,
             });
             VariantLookup::Pending
         }
@@ -763,6 +785,7 @@ impl CompiledPrograms {
                     }
                     match build_program_gpu(
                         &device,
+                        self.storage_caps,
                         &shader,
                         program,
                         key.linear,
@@ -1004,6 +1027,7 @@ impl CompiledPrograms {
         ));
         let gpu = build_program_gpu(
             device,
+            self.storage_caps,
             crate::async_shader::CYAN_PLACEHOLDER_SHADER_NAME,
             program,
             false,
