@@ -4622,6 +4622,7 @@ pub(crate) fn generate_ios_xcode_project(
                     post_generate_gradle_count: 0,
                     postprocess_count,
                     excluded_plugins: Vec::new(),
+                    editor_domain_loaded: true,
                 });
             }
             crate::execute_method::BuildHandlerCheck::NotPresent => {}
@@ -4711,6 +4712,11 @@ pub(crate) fn generate_ios_xcode_project(
     } else {
         prepare_ios_build_callbacks(&project, args, sdk, &mut managed_runtime)?
     };
+    let mut editor_domain_prepared = callbacks.editor_domain_loaded
+        || matches!(
+            managed_runtime,
+            crate::execute_method::RuntimeHandle::Shared(_)
+        );
     let mut additional_streaming_assets = Vec::new();
     let mut excluded_plugins = callbacks.excluded_plugins.clone();
     if callbacks.has_preprocess() {
@@ -4855,8 +4861,29 @@ pub(crate) fn generate_ios_xcode_project(
             }
         }
     }
-    let asset_summary = if let Some(runtime) = managed_runtime.as_ref() {
+    let asset_summary = if !args.skip_scripts {
         let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
+            if reqs.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            if !editor_domain_prepared
+                && let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime
+            {
+                let prep = crate::build_callbacks::prepare_editor_build_callbacks(
+                    &project,
+                    "iOS",
+                    Some(sdk.unity_sdk_version()),
+                    &[],
+                    true,
+                    false,
+                    false,
+                    owned_slot,
+                )?;
+                editor_domain_prepared = prep.editor_domain_loaded;
+            }
+            let Some(runtime) = managed_runtime.as_ref().filter(|_| editor_domain_prepared) else {
+                return Ok(BTreeMap::new());
+            };
             #[derive(Deserialize)]
             #[serde(rename_all = "camelCase")]
             struct ImportedItem {
@@ -8586,6 +8613,7 @@ fn prepare_ios_build_callbacks(
                 post_generate_gradle_count: 0,
                 postprocess_count: 1,
                 excluded_plugins: Vec::new(),
+                editor_domain_loaded: true,
             })
         }
         crate::execute_method::RuntimeHandle::Owned(owned_slot) => {

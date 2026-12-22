@@ -626,6 +626,7 @@ pub(crate) fn build_desktop_with_runtime(
                     post_generate_gradle_count: 0,
                     postprocess_count,
                     excluded_plugins: Vec::new(),
+                    editor_domain_loaded: true,
                 });
             }
             crate::execute_method::BuildHandlerCheck::NotPresent => {}
@@ -706,6 +707,7 @@ pub(crate) fn build_desktop_with_runtime(
                     post_generate_gradle_count: 0,
                     postprocess_count: 1,
                     excluded_plugins: Vec::new(),
+                    editor_domain_loaded: true,
                 }
             }
             crate::execute_method::RuntimeHandle::Owned(owned_slot) => {
@@ -719,10 +721,7 @@ pub(crate) fn build_desktop_with_runtime(
                     args.skip_scripts,
                     owned_slot,
                 )?;
-                if prepared.has_preprocess()
-                    || prepared.has_postprocess()
-                    || args.run_build_callbacks
-                {
+                if prepared.editor_domain_loaded {
                     editor_domain_prepared = true;
                 }
                 prepared
@@ -921,10 +920,10 @@ pub(crate) fn build_desktop_with_runtime(
     if !args.skip_scripts {
         let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
             || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
-            || has_desktop_scripted_importer_assets(&project_root, &pack_result.assets);
+            || has_desktop_scripted_importer_assets(&asset_db, &project_root, &pack_result.assets);
         if needs_editor_bake && !editor_domain_prepared {
             if let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime {
-                let _ = crate::build_callbacks::prepare_editor_build_callbacks(
+                let prep = crate::build_callbacks::prepare_editor_build_callbacks(
                     &project,
                     callback_platform,
                     None,
@@ -934,7 +933,7 @@ pub(crate) fn build_desktop_with_runtime(
                     false,
                     owned_slot,
                 )?;
-                editor_domain_prepared = true;
+                editor_domain_prepared = prep.editor_domain_loaded;
             }
         }
         if editor_domain_prepared && let Some(rt) = managed_runtime.as_ref() {
@@ -1685,12 +1684,28 @@ struct DesktopBakeScriptedAssetsResponse {
     synthesized_rp_globals: Vec<crate::desktop_pack_helpers::SynthesizedRpGlobal>,
 }
 
-fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPackedAsset) -> bool {
+fn is_desktop_scripted_importer_entry(
+    asset_db: &unbound_project::AssetDb,
+    project_root: &Path,
+    entry: &DesktopPackedAsset,
+) -> bool {
     let lower_path = entry.unity_path.to_ascii_lowercase();
     let is_shadergraph =
         lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
     if is_shadergraph || entry.kind == "vfx" || lower_path.ends_with(".vfx") {
         return true;
+    }
+    if let Some(guid) = Guid::parse(&entry.guid)
+        && let Some(asset) = asset_db.by_guid(guid)
+    {
+        if let Some((ref imp_guid, _)) = asset.info.scripted_importer
+            && !imp_guid.eq_ignore_ascii_case(unbound_assets::meta::BUILTIN_SCRIPT_GUID)
+        {
+            return true;
+        }
+        if is_scripted_importer_meta(&asset.file) {
+            return true;
+        }
     }
     if !matches!(entry.kind.as_str(), "text" | "unknown" | "texture") {
         return false;
@@ -1713,12 +1728,13 @@ fn is_desktop_scripted_importer_entry(project_root: &Path, entry: &DesktopPacked
 }
 
 fn has_desktop_scripted_importer_assets(
+    asset_db: &unbound_project::AssetDb,
     project_root: &Path,
     assets: &[DesktopPackedAsset],
 ) -> bool {
     assets
         .iter()
-        .any(|entry| is_desktop_scripted_importer_entry(project_root, entry))
+        .any(|entry| is_desktop_scripted_importer_entry(asset_db, project_root, entry))
 }
 
 /// Runs Editor `ScriptedImporter`s (`.shadergraph`, `.inputactions`, custom `ScriptedImporter`
@@ -1742,7 +1758,7 @@ fn bake_desktop_scripted_importer_assets(
     let mut created_scratch = false;
 
     for entry in pack_result.assets.iter() {
-        if !is_desktop_scripted_importer_entry(&project.root, entry) {
+        if !is_desktop_scripted_importer_entry(asset_db, &project.root, entry) {
             continue;
         }
         let lower_path = entry.unity_path.to_ascii_lowercase();

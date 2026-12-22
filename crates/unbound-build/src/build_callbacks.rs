@@ -36,6 +36,9 @@ pub struct PreparedBuildCallbacks {
     pub post_generate_gradle_count: usize,
     pub postprocess_count: usize,
     pub excluded_plugins: Vec<String>,
+    /// True when the Editor domain (`prepare-build-callbacks`) is loaded in the build runtime
+    /// and ready to execute Editor `ScriptedImporter`s and callbacks.
+    pub editor_domain_loaded: bool,
 }
 
 impl PreparedBuildCallbacks {
@@ -608,6 +611,7 @@ pub fn prepare_editor_build_callbacks(
         post_generate_gradle_count: prep.post_generate_gradle_count,
         postprocess_count: prep.postprocess_count,
         excluded_plugins: prep.excluded_plugins,
+        editor_domain_loaded: true,
     })
 }
 
