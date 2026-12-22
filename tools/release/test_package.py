@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import sys
 import tarfile
 import tempfile
@@ -652,6 +653,152 @@ class PackageHelperTests(unittest.TestCase):
             with self.assertRaises(ValueError) as vctx:
                 package.read_playback_abi_marker(sim_lib)
             self.assertIn('conflicting UNBOUND_PLAYBACK_ABI_V1 markers', str(vctx.exception))
+
+    def test_stage_managed_dir_skips_pdb_prunes_foreign_runtimes_and_strips_native_libs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / 'managed-src'
+            src.mkdir()
+            (src / 'UnityEngine.CoreModule.dll').write_bytes(b'CORE')
+            (src / 'UnityEngine.CoreModule.pdb').write_bytes(b'PDB_BLOAT')
+            (src / 'Unbound.PlayerHost.dbg').write_bytes(b'DBG_BLOAT')
+            (src / 'Mono.Cecil.Pdb.dll').write_bytes(b'CECIL_PDB_DLL')
+            (src / 'libunbound_physx.so').write_bytes(b'ELF_PHYSX')
+            (src / 'libunbound_physx.dylib').write_bytes(b'MACHO_PHYSX')
+            for rid, fname in (
+                ('win', 'System.Diagnostics.EventLog.dll'),
+                ('win-x64', 'win_native.dll'),
+                ('osx', 'osx_managed.dll'),
+                ('osx-arm64', 'osx_native.dylib'),
+                ('linux-x64', 'linux_native.so'),
+                ('unix', 'unix_managed.dll'),
+            ):
+                d = src / 'runtimes' / rid / 'lib' / 'net10.0'
+                d.mkdir(parents=True)
+                (d / fname).write_bytes(b'RT')
+                (d / 'nested.pdb').write_bytes(b'NESTED_PDB')
+
+            # 1. Linux staging on Linux host: drops .pdb/.dbg and win/osx runtimes, keeps
+            #    Mono.Cecil.Pdb.dll + linux/unix runtimes, strips libunbound_physx.so.
+            lin_dest = root / 'staged-linux'
+            calls = []
+
+            def record_run(cmd, **kwargs):
+                calls.append(([str(c) for c in cmd], kwargs.get('check')))
+                return mock.Mock(returncode=0, stdout='')
+
+            with mock.patch.object(package.host, 'system', return_value='Linux'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+                package.stage_managed_dir(src, lin_dest, 'linux-x86_64')
+
+            self.assertTrue((lin_dest / 'UnityEngine.CoreModule.dll').is_file())
+            self.assertTrue((lin_dest / 'Mono.Cecil.Pdb.dll').is_file())
+            self.assertFalse((lin_dest / 'UnityEngine.CoreModule.pdb').exists())
+            self.assertFalse((lin_dest / 'Unbound.PlayerHost.dbg').exists())
+            self.assertFalse((lin_dest / 'runtimes' / 'win').exists())
+            self.assertFalse((lin_dest / 'runtimes' / 'win-x64').exists())
+            self.assertFalse((lin_dest / 'runtimes' / 'osx').exists())
+            self.assertFalse((lin_dest / 'runtimes' / 'osx-arm64').exists())
+            self.assertTrue((lin_dest / 'runtimes' / 'linux-x64' / 'lib' / 'net10.0' / 'linux_native.so').is_file())
+            self.assertTrue((lin_dest / 'runtimes' / 'unix' / 'lib' / 'net10.0' / 'unix_managed.dll').is_file())
+            self.assertFalse((lin_dest / 'runtimes' / 'unix' / 'lib' / 'net10.0' / 'nested.pdb').exists())
+            self.assertEqual(
+                calls,
+                [(['strip', '--strip-unneeded', str(lin_dest / 'libunbound_physx.so')], True)],
+            )
+
+            # Control: executable stripping on Linux uses --strip-debug (retains function names for panics).
+            calls.clear()
+            exe_path = root / 'unbound-player'
+            with mock.patch.object(package.host, 'system', return_value='Linux'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+                package._strip_binary_for_host(exe_path, 'linux-x86_64', shared=False)
+            self.assertEqual(
+                calls,
+                [(['strip', '--strip-debug', str(exe_path)], True)],
+            )
+
+            # 2. Windows staging on Linux host: keeps win/win-x64, drops unix/linux/osx, no strip.
+            win_dest = root / 'staged-win'
+            calls.clear()
+            with mock.patch.object(package.host, 'system', return_value='Linux'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+                package.stage_managed_dir(src, win_dest, 'windows-x86_64')
+
+            self.assertTrue((win_dest / 'runtimes' / 'win' / 'lib' / 'net10.0' / 'System.Diagnostics.EventLog.dll').is_file())
+            self.assertTrue((win_dest / 'runtimes' / 'win-x64' / 'lib' / 'net10.0' / 'win_native.dll').is_file())
+            self.assertFalse((win_dest / 'runtimes' / 'linux-x64').exists())
+            self.assertFalse((win_dest / 'runtimes' / 'unix').exists())
+            self.assertFalse((win_dest / 'runtimes' / 'osx').exists())
+            self.assertEqual(calls, [])
+
+            # 3. Empty runtimes/ directory is removed when only foreign RIDs existed.
+            win_only_src = root / 'managed-win-only'
+            (win_only_src / 'runtimes' / 'win' / 'lib' / 'net10.0').mkdir(parents=True)
+            (win_only_src / 'runtimes' / 'win' / 'lib' / 'net10.0' / 'EventLog.dll').write_bytes(b'W')
+            lin_clean_dest = root / 'staged-lin-clean'
+            with mock.patch.object(package.host, 'system', return_value='Linux'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+                package.stage_managed_dir(win_only_src, lin_clean_dest, 'linux-x86_64')
+            self.assertFalse((lin_clean_dest / 'runtimes').exists())
+
+            # 4. macOS staging on Darwin host: strips and ad-hoc re-signs libunbound_physx.dylib.
+            mac_dest = root / 'staged-macos'
+            calls.clear()
+            with mock.patch.object(package.host, 'system', return_value='Darwin'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=record_run):
+                package.stage_managed_dir(src, mac_dest, 'macos-arm64')
+
+            self.assertTrue((mac_dest / 'runtimes' / 'osx-arm64' / 'lib' / 'net10.0' / 'osx_native.dylib').is_file())
+            self.assertTrue((mac_dest / 'runtimes' / 'unix' / 'lib' / 'net10.0' / 'unix_managed.dll').is_file())
+            self.assertFalse((mac_dest / 'runtimes' / 'win').exists())
+            self.assertFalse((mac_dest / 'runtimes' / 'linux-x64').exists())
+            dylib_str = str(mac_dest / 'libunbound_physx.dylib')
+            self.assertEqual(
+                calls,
+                [
+                    (['strip', '-S', dylib_str], True),
+                    (['codesign', '--force', '--sign', '-', dylib_str], True),
+                    (['codesign', '--verify', '--strict', dylib_str], True),
+                ],
+            )
+
+    def test_playback_engine_excludes_pdb_and_normalizes_unix_bin_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = _make_fake_target(root, 'linux-x86_64')
+            dotnet = _make_fake_dotnet(root, 'linux-x86_64', '10.0.12')
+            # Give source player binary group-writable 0o775 (on POSIX) and add stray .pdb + win runtime.
+            if os.name == 'posix':
+                (target / 'release' / 'unbound-player').chmod(0o775)
+            (target / 'managed' / 'UnityEngine.CoreModule.pdb').write_bytes(b'STR_PDB')
+            (target / 'managed' / 'runtimes' / 'win' / 'lib' / 'net10.0').mkdir(parents=True)
+            (target / 'managed' / 'runtimes' / 'win' / 'lib' / 'net10.0' / 'EventLog.dll').write_bytes(b'WIN')
+            (dotnet / 'shared' / 'Microsoft.NETCore.App' / '10.0.12' / 'System.Private.CoreLib.pdb').write_bytes(b'DOTNET_PDB')
+            out = root / 'dist'
+
+            def fake_run(cmd, **_kwargs):
+                if len(cmd) >= 4 and str(cmd[1]).endswith('notices.py'):
+                    Path(cmd[3]).write_text('notices\n', encoding='utf-8')
+                return mock.Mock(returncode=0, stdout='')
+
+            with mock.patch.object(package.host, 'system', return_value='Linux'), \
+                    mock.patch.object(package.subprocess, 'run', side_effect=fake_run):
+                archive = package.package_playback_engine(
+                    platform_name='linux-x86_64',
+                    out=out,
+                    target=target,
+                    version='6.0.7',
+                    dotnet_root_override=dotnet,
+                )
+
+            with tarfile.open(archive, 'r:gz') as tf:
+                names = set(tf.getnames())
+                self.assertFalse(any(n.lower().endswith(('.pdb', '.dbg')) for n in names), names)
+                self.assertFalse(any('/runtimes/win' in n for n in names), names)
+                if os.name == 'posix':
+                    player_member = tf.getmember('unbound-player-linux-x86_64/bin/unbound-player')
+                    self.assertEqual(player_member.mode & 0o777, 0o755)
 
 
 if __name__ == '__main__':

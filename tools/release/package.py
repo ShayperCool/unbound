@@ -287,6 +287,63 @@ def find_dotnet_runtime_root(platform_name, explicit_root=None, major=DOTNET_MAJ
     )
 
 
+SKIPPED_DEBUG_FILE_EXTENSIONS = ('.pdb', '.dbg')
+
+
+def _ignore_debug_files(directory, entries):
+    """`shutil.copytree` ignore callback skipping managed/native debug info files (.pdb/.dbg)."""
+    base = Path(directory)
+    ignored = set()
+    for name in entries:
+        if name.lower().endswith(SKIPPED_DEBUG_FILE_EXTENSIONS) and not (base / name).is_dir():
+            ignored.add(name)
+    return ignored
+
+
+def runtime_rid_matches_platform(rid, platform_name):
+    """Return True if a NuGet `runtimes/<rid>` subtree belongs to `platform_name`."""
+    lower = rid.lower()
+    if lower == 'win' or lower.startswith('win-'):
+        return is_windows_platform(platform_name)
+    if lower == 'osx' or lower.startswith('osx-'):
+        return platform_name.startswith('macos-')
+    if lower == 'linux' or lower.startswith('linux-'):
+        return platform_name.startswith('linux-')
+    if lower == 'unix' or lower.startswith('unix-'):
+        return not is_windows_platform(platform_name)
+    return True
+
+
+def _prune_mismatched_managed_runtimes(managed_dir, platform_name):
+    """Remove NuGet `runtimes/<rid>` subtrees for other operating systems."""
+    runtimes_dir = managed_dir / 'runtimes'
+    if not runtimes_dir.is_dir():
+        return
+    for entry in sorted(runtimes_dir.iterdir()):
+        if not runtime_rid_matches_platform(entry.name, platform_name):
+            if entry.is_dir() and not entry.is_symlink():
+                shutil.rmtree(entry)
+            else:
+                entry.unlink()
+    if not any(runtimes_dir.iterdir()):
+        runtimes_dir.rmdir()
+
+
+def stage_managed_dir(src, dest, platform_name):
+    """Copy `src` into `dest` without debug info files or cross-OS runtimes, stripping native libs."""
+    # Dereference symlinks so release and PlaybackEngine archives unpack cleanly on every host OS.
+    shutil.copytree(src, dest, symlinks=False, ignore=_ignore_debug_files)
+    _prune_mismatched_managed_runtimes(dest, platform_name)
+    if platform_name.startswith('linux-'):
+        for lib in sorted(dest.glob('libunbound_*.so')):
+            if lib.is_file():
+                _strip_binary_for_host(lib, platform_name, shared=True)
+    elif platform_name.startswith('macos-'):
+        for lib in sorted(dest.glob('libunbound_*.dylib')):
+            if lib.is_file():
+                _strip_binary_for_host(lib, platform_name, shared=True)
+
+
 def stage_dotnet_runtime(dotnet_root, dest_dir, platform_name, major=DOTNET_MAJOR):
     """Copy a minimal self-contained .NET `<major>` runtime into `dest_dir` and return its version."""
     fxr_info = latest_dotnet_version_dir(dotnet_root / 'host' / 'fxr', major=major)
@@ -318,11 +375,13 @@ def stage_dotnet_runtime(dotnet_root, dest_dir, platform_name, major=DOTNET_MAJO
         fxr_src,
         dest_dir / 'host' / 'fxr' / fxr_ver,
         symlinks=False,
+        ignore=_ignore_debug_files,
     )
     shutil.copytree(
         app_src,
         dest_dir / 'shared' / 'Microsoft.NETCore.App' / app_ver,
         symlinks=False,
+        ignore=_ignore_debug_files,
     )
     return app_ver
 
@@ -401,7 +460,7 @@ def hub_archive_filename(platform_name, version):
     return f'unbound-hub-{version}-{platform_name}.{ext}'
 
 
-def _strip_binary_for_host(packed_binary, platform_name):
+def _strip_binary_for_host(packed_binary, platform_name, shared=False):
     if is_windows_platform(platform_name):
         return
     if host.system() == 'Darwin' and platform_name.startswith('macos-'):
@@ -409,7 +468,8 @@ def _strip_binary_for_host(packed_binary, platform_name):
         subprocess.run(['codesign', '--force', '--sign', '-', packed_binary], check=True)
         subprocess.run(['codesign', '--verify', '--strict', packed_binary], check=True)
     elif host.system() == 'Linux' and platform_name.startswith('linux-'):
-        subprocess.run(['strip', '--strip-debug', packed_binary], check=True)
+        flag = '--strip-unneeded' if shared else '--strip-debug'
+        subprocess.run(['strip', flag, packed_binary], check=True)
 
 
 def _write_archive(package, archive, platform_name):
@@ -448,6 +508,8 @@ def package_hub(platform_name, out, target):
     (package / 'bin').mkdir(parents=True)
     packed = package / 'bin' / binary.name
     shutil.copy2(binary, packed)
+    if not is_windows_platform(platform_name):
+        packed.chmod(0o755)
     _strip_binary_for_host(packed, platform_name)
     _verify_version(packed, 'unbound-hub', version)
     shutil.copy2(ROOT / 'LICENSE', package / 'LICENSE')
@@ -546,9 +608,10 @@ def package_playback_engine(
     (package / 'bin').mkdir(parents=True)
     packed_binary = package / 'bin' / bin_name
     shutil.copy2(binary, packed_binary)
+    if not is_windows_platform(platform_name):
+        packed_binary.chmod(0o755)
     _strip_binary_for_host(packed_binary, platform_name)
-    # Dereference symlinks so PlaybackEngine templates unpack cleanly on every host OS.
-    shutil.copytree(managed, package / 'managed', symlinks=False)
+    stage_managed_dir(managed, package / 'managed', platform_name)
     if host.system() == 'Darwin' and platform_name.startswith('macos-'):
         dylib_errors = verify_macos_dylib_install_names(package / 'managed')
         if dylib_errors:
@@ -747,7 +810,7 @@ def package_android_playback_engine(
             name = src.name
             if name in SKIPPED_ANDROID_DOTNET_NATIVE_LIBS:
                 continue
-            if name.endswith(('.pdb', '.dbg')):
+            if name.lower().endswith(SKIPPED_DEBUG_FILE_EXTENSIONS):
                 continue
             if name.endswith(('.so', '.dll', '.jar')):
                 shutil.copy2(src, dotnet_dest / name)
@@ -1142,9 +1205,11 @@ def main():
     (package / 'bin').mkdir(parents=True)
     packed_binary = package / 'bin' / bin_name
     shutil.copy2(binary, packed_binary)
+    if not is_windows_platform(args.platform):
+        packed_binary.chmod(0o755)
     _strip_binary_for_host(packed_binary, args.platform)
     include_hub(args.platform, package, args.hub_archive or package_hub(args.platform, out, target))
-    shutil.copytree(managed, package / 'managed', symlinks=False)
+    stage_managed_dir(managed, package / 'managed', args.platform)
     if host.system() == 'Darwin':
         dylib_errors = verify_macos_dylib_install_names(package / 'managed')
         if dylib_errors:
