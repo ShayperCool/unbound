@@ -481,8 +481,10 @@ def recipes(release):
         R['urp'] += [gated_image(str(png), out+'/'+png.name, '{probe}/image-residuals.json')
                      for png in sorted(paths.glob('*.png'))]
         R['urp'].append(py('compare_constants.py', str(paths/'modes.jsonl'), out+'/modes.jsonl'))
-    R['terrain'] = classic('TERRAIN_PROBE_OUT', 'out', ['--frames', '300', '--size', '320x180', '--no-watch'], images=True,
-                           image_gate='{probe}/image-residuals.json', residuals='{probe}/residuals.json')
+    R['terrain'] = classic('TERRAIN_PROBE_OUT', 'out',
+                           ['--frames', '300', '--fixed-fps', '60', '--size', '320x180', '--no-watch'],
+                           images=True, image_gate='{probe}/image-residuals.json',
+                           residuals='{probe}/residuals.json')
     R['lod'] = classic('LOD_PROBE_OUT', 'out', ['--frames', '20000', '--size', '320x180', '--no-watch'])
     R['assetbundles'] = classic('BUNDLE_PROBE_OUT', 'out', ['--frames', '600', '--size', '320x180', '--no-watch'],
                                 images=True, image_gate=True)

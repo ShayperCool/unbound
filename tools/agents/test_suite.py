@@ -1545,5 +1545,18 @@ class CheckoutGuardTests(unittest.TestCase):
         self.assertTrue(failed['summary'].startswith('wrote into the checkout: ?? tests/projects/a/Assets/Kept.cs.meta || 3/3 match'))
 
 
+class TerrainRecipeTimingTest(unittest.TestCase):
+    def test_terrain_recipe_fixes_fps_so_fixed_updates_complete_within_frame_budget(self):
+        # TerrainProbe.cs yields 150 WaitForFixedUpdate() steps (3.0s game time at 0.02s/step).
+        # Pinning --fixed-fps keeps virtual game time >= 3.0s within --frames regardless of GPU speed.
+        steps = suite.recipes('6000.0.71f1')['terrain']
+        argv = steps[0].argv
+        self.assertIn('--fixed-fps', argv)
+        fps = int(argv[argv.index('--fixed-fps') + 1])
+        frames = int(argv[argv.index('--frames') + 1])
+        self.assertGreater(fps, 0)
+        self.assertGreaterEqual(frames / fps, 3.5)
+
+
 if __name__ == '__main__':
     unittest.main()
