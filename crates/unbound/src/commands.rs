@@ -1630,6 +1630,10 @@ pub struct RunArgs {
     pub render_mode_explicit: bool,
     /// Force wgpu CPU software adapter fallback (`--software-gpu`).
     pub software_gpu: bool,
+    /// Opt-in virtual wall clock (`--virtual-wall-clock`).
+    pub virtual_wall_clock: bool,
+    /// Optional starting UTC timestamp for `--virtual-wall-clock` (`--virtual-clock-start`).
+    pub virtual_clock_start: Option<String>,
     /// `--virtual-player`: Multiplayer Play Mode virtual players to activate at startup (1-based
     /// index or player name).
     pub virtual_players: Vec<String>,
@@ -1796,6 +1800,8 @@ pub fn test(args: &ProjectArgs, test: TestArgs) -> Result<()> {
         persistent_data_path: None,
         screen: None,
         virtual_players: Vec::new(),
+        virtual_wall_clock: false,
+        virtual_clock_start_utc_ticks: None,
     };
     let (width, height) = project.settings.default_screen_for(&target);
     // The Editor's own `-force-vulkan` / `-force-glcore` among the test arguments.
@@ -2084,6 +2090,8 @@ pub fn import_player_scripted_assets(
         persistent_data_path: None,
         screen: None,
         virtual_players: Vec::new(),
+        virtual_wall_clock: false,
+        virtual_clock_start_utc_ticks: None,
     };
     unbound_runtime::player_import::run_import_phase(&project, &options, guids, manifest)?;
     Ok(())
@@ -2098,6 +2106,18 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
     {
         anyhow::bail!("--fixed-fps {fps}: expected a positive number of frames per second");
     }
+    let virtual_clock_start_utc_ticks = match run.virtual_clock_start.as_deref() {
+        Some(raw) => {
+            if !run.virtual_wall_clock {
+                anyhow::bail!("--virtual-clock-start requires --virtual-wall-clock");
+            }
+            Some(
+                unbound_mcp::parse_virtual_clock_start_str(raw)
+                    .map_err(|msg| anyhow::anyhow!("--virtual-clock-start: {msg}"))?,
+            )
+        }
+        None => None,
+    };
     let effective_fixed_fps = run
         .fixed_fps
         .or_else(|| (run.render_mode != unbound_runtime::RenderMode::Always).then_some(60.0));
@@ -2175,6 +2195,8 @@ fn run_session(args: &ProjectArgs, run: RunArgs) -> Result<()> {
             .transpose()?,
         screen: Some((width, height)),
         virtual_players: run.virtual_players,
+        virtual_wall_clock: run.virtual_wall_clock,
+        virtual_clock_start_utc_ticks,
     };
     let device_start_mode = if !is_headless_run {
         DeviceStartMode::Windowed
@@ -2498,6 +2520,8 @@ pub struct EditArgs {
     pub no_prewarm: bool,
     pub render_mode: unbound_runtime::RenderMode,
     pub software_gpu: bool,
+    pub virtual_wall_clock: bool,
+    pub virtual_clock_start: Option<String>,
 }
 
 pub struct PrewarmArgs {
@@ -2888,6 +2912,20 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         unbound_runtime::RenderMode::OnDemand => unbound_mcp::RenderMode::OnDemand,
         unbound_runtime::RenderMode::None => unbound_mcp::RenderMode::None,
     };
+    let virtual_clock_start_utc_ticks = match edit.virtual_clock_start.as_deref() {
+        Some(raw) => {
+            if !edit.virtual_wall_clock {
+                anyhow::bail!("--virtual-clock-start requires --virtual-wall-clock");
+            }
+            Some(
+                unbound_mcp::parse_virtual_clock_start_str(raw)
+                    .map_err(|msg| anyhow::anyhow!("--virtual-clock-start: {msg}"))?,
+            )
+        }
+        None => None,
+    };
+    let initial_virtual_clock_start =
+        virtual_clock_start_utc_ticks.map(unbound_mcp::format_utc_ticks_iso8601);
     let initial_snapshot = unbound_mcp::StatusSnapshot {
         phase: unbound_mcp::SessionPhase::Starting,
         mode: "Starting".into(),
@@ -2904,6 +2942,9 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         renderer_initialized: false,
         renderer_backend: None,
         gpu_frames_rendered: 0,
+        virtual_wall_clock: edit.virtual_wall_clock,
+        virtual_clock_start: initial_virtual_clock_start,
+        virtual_clock_utc: None,
         ..Default::default()
     };
 
@@ -2969,6 +3010,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             .transpose()?,
         screen: Some((width, height)),
         virtual_players: Vec::new(),
+        virtual_wall_clock: edit.virtual_wall_clock,
+        virtual_clock_start_utc_ticks,
     };
 
     let start_gpu_upfront =
@@ -3104,7 +3147,8 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
             headless_renderer,
             headless_bridge,
         )
-        .with_render_mode(edit.render_mode);
+        .with_render_mode(edit.render_mode)
+        .with_virtual_wall_clock(edit.virtual_wall_clock, virtual_clock_start_utc_ticks);
         if !start_gpu_upfront {
             session = session.with_lazy_renderer(crate::edit_session::LazyRendererConfig {
                 backend: backend.clone(),
@@ -3184,6 +3228,7 @@ pub fn edit(args: &ProjectArgs, edit: EditArgs) -> Result<()> {
         None,
         Some(gui_bridge),
     )
+    .with_virtual_wall_clock(edit.virtual_wall_clock, virtual_clock_start_utc_ticks)
     .with_prewarm_progress(bg_prewarm.as_ref().map(|bg| bg.progress.clone()));
     unbound_project::launcher::report_status("Create editor window");
     unbound_app::run_with_overlay(

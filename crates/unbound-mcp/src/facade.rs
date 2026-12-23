@@ -835,6 +835,18 @@ fn build_domain_tools() -> Vec<ToolDefinition> {
                     "exclusiveMinimum": 0,
                     "description": "Deterministic simulation FPS for 'enter' or 'set_render_mode' (defaults to 60 in on_demand/none)."
                 },
+                "virtual_wall_clock": {
+                    "type": "boolean",
+                    "description": "Opt-in virtual wall clock emulation for DateTime/DateTimeOffset (never alters Stopwatch; default false)."
+                },
+                "virtual_clock_start": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "number" },
+                        { "type": "null" }
+                    ],
+                    "description": "Optional starting UTC timestamp (ISO-8601 UTC string or Unix seconds) for virtual_wall_clock; null resets to dynamic real UTC anchor."
+                },
                 "frames": {
                     "type": "integer",
                     "minimum": 1,
@@ -1493,6 +1505,10 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
         "renderMode",
         "fixed_fps",
         "fixedFps",
+        "virtual_wall_clock",
+        "virtualWallClock",
+        "virtual_clock_start",
+        "virtualClockStart",
         "frames",
         "seconds",
         "disableDomainReload",
@@ -1506,6 +1522,10 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
         "renderMode",
         "fixed_fps",
         "fixedFps",
+        "virtual_wall_clock",
+        "virtualWallClock",
+        "virtual_clock_start",
+        "virtualClockStart",
         "frames",
         "seconds",
         "disableDomainReload",
@@ -1544,7 +1564,8 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
                         "Unexpected parameter '{k}' inside 'params' for domain tool 'playmode'."
                     ));
                 }
-                if !v.is_null() {
+                if !v.is_null() || matches!(k.as_str(), "virtual_clock_start" | "virtualClockStart")
+                {
                     merged.insert(k.clone(), v.clone());
                 }
             }
@@ -1556,7 +1577,7 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
     }
     for key in PARAM_KEYS {
         if let Some(val) = obj.get(*key) {
-            if val.is_null() {
+            if val.is_null() && !matches!(*key, "virtual_clock_start" | "virtualClockStart") {
                 merged.remove(*key);
             } else {
                 merged.insert((*key).to_string(), val.clone());
@@ -1586,6 +1607,30 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
         }
     }
 
+    let vwc_opt = match merged
+        .get("virtual_wall_clock")
+        .or_else(|| merged.get("virtualWallClock"))
+    {
+        Some(vwc_val) => Some(vwc_val.as_bool().ok_or_else(|| {
+            "Parameter 'virtual_wall_clock' for 'playmode' must be a boolean.".to_string()
+        })?),
+        None => None,
+    };
+
+    if let Some(start_val) = merged
+        .get("virtual_clock_start")
+        .or_else(|| merged.get("virtualClockStart"))
+        && !start_val.is_null()
+    {
+        if vwc_opt == Some(false) {
+            return Err(
+                "Parameter 'virtual_clock_start' cannot be set when 'virtual_wall_clock' is false."
+                    .to_string(),
+            );
+        }
+        crate::virtual_clock::parse_virtual_clock_start_json(start_val)?;
+    }
+
     match action {
         "enter" => Ok(("play_enter", Value::Object(merged))),
         "stop" => Ok(("play_stop", Value::Object(merged))),
@@ -1594,9 +1639,15 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
         "step" => Ok(("play_step", Value::Object(merged))),
         "status" => Ok(("session_status", Value::Object(merged))),
         "set_render_mode" => {
-            if merged.get("render_mode").is_none() && merged.get("renderMode").is_none() {
+            let has_render_mode =
+                merged.get("render_mode").is_some() || merged.get("renderMode").is_some();
+            let has_virtual_clock = merged.get("virtual_wall_clock").is_some()
+                || merged.get("virtualWallClock").is_some()
+                || merged.get("virtual_clock_start").is_some()
+                || merged.get("virtualClockStart").is_some();
+            if !has_render_mode && !has_virtual_clock {
                 return Err(
-                    "playmode action 'set_render_mode' requires 'render_mode' ('always', 'on_demand', or 'none')."
+                    "playmode action 'set_render_mode' requires 'render_mode' ('always', 'on_demand', or 'none') or 'virtual_wall_clock'/'virtual_clock_start'."
                         .into(),
                 );
             }
@@ -2642,6 +2693,80 @@ mod tests {
             translate_batch_execute_arguments(json!({
                 "operations": [{ "tool": "playmode", "arguments": { "action": "enter" } }]
             }))
+            .is_err()
+        );
+
+        // Virtual wall clock params on playmode enter & set_render_mode.
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "enter",
+                "render_mode": "none",
+                "fixed_fps": 60,
+                "virtual_wall_clock": true,
+                "virtual_clock_start": "2026-01-01T23:59:55Z"
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "play_enter");
+        assert_eq!(args["virtual_wall_clock"], true);
+        assert_eq!(args["virtual_clock_start"], "2026-01-01T23:59:55Z");
+
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "set_render_mode",
+                "virtual_wall_clock": true,
+                "virtual_clock_start": null
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "playmode");
+        assert_eq!(args["virtual_wall_clock"], true);
+        assert!(args["virtual_clock_start"].is_null());
+
+        let (tool, args) = resolve_domain_call(
+            "playmode",
+            json!({
+                "action": "set_render_mode",
+                "virtual_wall_clock": true,
+                "virtual_clock_start": 1767225600
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "playmode");
+        assert_eq!(args["virtual_clock_start"], 1767225600);
+
+        assert!(
+            resolve_domain_call(
+                "playmode",
+                json!({
+                    "action": "enter",
+                    "virtual_wall_clock": "yes"
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_domain_call(
+                "playmode",
+                json!({
+                    "action": "enter",
+                    "virtual_wall_clock": true,
+                    "virtual_clock_start": "not-a-timestamp"
+                })
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_domain_call(
+                "playmode",
+                json!({
+                    "action": "enter",
+                    "virtual_wall_clock": false,
+                    "virtual_clock_start": "2026-01-01T00:00:00Z"
+                })
+            )
             .is_err()
         );
     }

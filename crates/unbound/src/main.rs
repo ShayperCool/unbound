@@ -331,6 +331,14 @@ enum Command {
         /// rendering. Same as `UNBOUND_SOFTWARE_GPU=1`.
         #[arg(long)]
         software_gpu: bool,
+        /// Emulate System.DateTime (.Now/.UtcNow/.Today) and System.DateTimeOffset (.Now/.UtcNow)
+        /// from Unbound's virtual frame clock (disabled by default; never alters Stopwatch).
+        #[arg(long)]
+        virtual_wall_clock: bool,
+        /// Optional starting UTC timestamp for `--virtual-wall-clock` (ISO-8601 UTC string like
+        /// `2026-01-01T23:59:55Z` or Unix epoch seconds). Defaults to real UTC now at startup.
+        #[arg(long, value_name = "TIMESTAMP", requires = "virtual_wall_clock")]
+        virtual_clock_start: Option<String>,
         /// Activate a Multiplayer Play Mode virtual player at startup (stands for clicking its
         /// Activate toggle in the Multiplayer Play Mode window): a 1-based player index (`2`..`4`)
         /// or player name (`Player 2`), repeatable. Calls the package's own `UnityPlayer.Activate`
@@ -430,6 +438,14 @@ enum Command {
         /// rendering. Same as `UNBOUND_SOFTWARE_GPU=1`.
         #[arg(long)]
         software_gpu: bool,
+        /// Emulate System.DateTime (.Now/.UtcNow/.Today) and System.DateTimeOffset (.Now/.UtcNow)
+        /// from Unbound's virtual frame clock (disabled by default; never alters Stopwatch).
+        #[arg(long)]
+        virtual_wall_clock: bool,
+        /// Optional starting UTC timestamp for `--virtual-wall-clock` (ISO-8601 UTC string like
+        /// `2026-01-01T23:59:55Z` or Unix epoch seconds). Defaults to real UTC now at Play start.
+        #[arg(long, value_name = "TIMESTAMP", requires = "virtual_wall_clock")]
+        virtual_clock_start: Option<String>,
     },
     /// Pre-warm the project's import and YAML document caches in parallel before interactive editing.
     Prewarm {
@@ -1397,6 +1413,8 @@ fn main() -> anyhow::Result<()> {
             no_render,
             render_on_demand,
             software_gpu,
+            virtual_wall_clock,
+            virtual_clock_start,
             virtual_players,
             editor_args,
         } => {
@@ -1452,6 +1470,8 @@ fn main() -> anyhow::Result<()> {
                     render_mode: effective_render_mode,
                     render_mode_explicit: parsed_render_mode.is_some(),
                     software_gpu,
+                    virtual_wall_clock,
+                    virtual_clock_start,
                     virtual_players,
                     editor_args,
                 },
@@ -1484,6 +1504,8 @@ fn main() -> anyhow::Result<()> {
             no_render,
             render_on_demand,
             software_gpu,
+            virtual_wall_clock,
+            virtual_clock_start,
         } => {
             let parsed_render_mode =
                 resolve_render_mode_arg(render_mode.as_deref(), no_render, render_on_demand)?;
@@ -1519,6 +1541,8 @@ fn main() -> anyhow::Result<()> {
                     no_prewarm,
                     render_mode: effective_render_mode,
                     software_gpu,
+                    virtual_wall_clock,
+                    virtual_clock_start,
                 },
             ))
         }
@@ -3355,5 +3379,94 @@ mod cli_tests {
             }
             _ => panic!("expected Command::Edit --render-on-demand"),
         }
+    }
+
+    #[test]
+    fn cli_parses_virtual_wall_clock_flags() {
+        let run_vwc = Cli::try_parse_from([
+            "unbound",
+            "run",
+            "-p",
+            "/proj",
+            "--no-render",
+            "--fixed-fps",
+            "60",
+            "--virtual-wall-clock",
+            "--virtual-clock-start",
+            "2026-01-01T23:59:55Z",
+        ])
+        .unwrap();
+        match run_vwc.command {
+            Some(Command::Run {
+                virtual_wall_clock,
+                virtual_clock_start,
+                ..
+            }) => {
+                assert!(virtual_wall_clock);
+                assert_eq!(virtual_clock_start.as_deref(), Some("2026-01-01T23:59:55Z"));
+            }
+            _ => panic!("expected Command::Run --virtual-wall-clock"),
+        }
+
+        let edit_vwc = Cli::try_parse_from([
+            "unbound",
+            "edit",
+            "-p",
+            "/proj",
+            "--headless",
+            "--virtual-wall-clock",
+            "--virtual-clock-start",
+            "1767225600",
+        ])
+        .unwrap();
+        match edit_vwc.command {
+            Some(Command::Edit {
+                virtual_wall_clock,
+                virtual_clock_start,
+                ..
+            }) => {
+                assert!(virtual_wall_clock);
+                assert_eq!(virtual_clock_start.as_deref(), Some("1767225600"));
+            }
+            _ => panic!("expected Command::Edit --virtual-wall-clock"),
+        }
+
+        // Default is disabled.
+        let run_default = Cli::try_parse_from(["unbound", "run", "-p", "/proj"]).unwrap();
+        match run_default.command {
+            Some(Command::Run {
+                virtual_wall_clock,
+                virtual_clock_start,
+                ..
+            }) => {
+                assert!(!virtual_wall_clock);
+                assert!(virtual_clock_start.is_none());
+            }
+            _ => panic!("expected Command::Run default"),
+        }
+
+        // --virtual-clock-start requires --virtual-wall-clock.
+        assert!(
+            Cli::try_parse_from([
+                "unbound",
+                "run",
+                "-p",
+                "/proj",
+                "--virtual-clock-start",
+                "2026-01-01T00:00:00Z",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "unbound",
+                "edit",
+                "-p",
+                "/proj",
+                "--virtual-clock-start",
+                "2026-01-01T00:00:00Z",
+            ])
+            .is_err()
+        );
     }
 }

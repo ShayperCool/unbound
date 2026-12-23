@@ -5,6 +5,7 @@ pub mod protocol;
 pub mod state;
 pub mod stdio;
 pub mod tools;
+pub mod virtual_clock;
 
 pub use facade::{
     EAGER_CORE_TOOL_NAMES, META_TOOL_CALL, META_TOOL_SEARCH, McpToolsMode, compact_tools,
@@ -20,6 +21,10 @@ pub use state::{
 };
 pub use stdio::StdioTransport;
 pub use tools::{ToolDefinition, all_tools};
+pub use virtual_clock::{
+    DOTNET_MAX_TICKS, DOTNET_TICKS_PER_DAY, DOTNET_TICKS_PER_SECOND, DOTNET_UNIX_EPOCH_TICKS,
+    format_utc_ticks_iso8601, parse_virtual_clock_start_json, parse_virtual_clock_start_str,
+};
 
 use anyhow::Result;
 use std::{

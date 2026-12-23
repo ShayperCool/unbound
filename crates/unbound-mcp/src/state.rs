@@ -478,6 +478,12 @@ pub struct StatusSnapshot {
     pub renderer_backend: Option<String>,
     #[serde(default)]
     pub gpu_frames_rendered: u64,
+    #[serde(default)]
+    pub virtual_wall_clock: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_clock_start: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_clock_utc: Option<String>,
     pub compile: CompileState,
     pub console: ConsoleCounts,
     pub open_scenes: serde_json::Value,
@@ -523,6 +529,9 @@ impl Default for StatusSnapshot {
             renderer_initialized: false,
             renderer_backend: None,
             gpu_frames_rendered: 0,
+            virtual_wall_clock: false,
+            virtual_clock_start: None,
+            virtual_clock_utc: None,
             compile: CompileState::default(),
             console: ConsoleCounts::default(),
             open_scenes: serde_json::Value::Array(Vec::new()),

@@ -776,6 +776,18 @@ fn build_all_tools() -> Vec<ToolDefinition> {
                     "type": "number",
                     "exclusiveMinimum": 0,
                     "description": "Optional deterministic simulation step rate in FPS (defaults to 60 in on_demand/none)."
+                },
+                "virtual_wall_clock": {
+                    "type": "boolean",
+                    "description": "Opt-in virtual wall clock emulation for DateTime/DateTimeOffset (never alters Stopwatch; default false)."
+                },
+                "virtual_clock_start": {
+                    "oneOf": [
+                        { "type": "string" },
+                        { "type": "number" },
+                        { "type": "null" }
+                    ],
+                    "description": "Optional starting UTC timestamp (ISO-8601 UTC string or Unix seconds) for virtual_wall_clock; null resets to dynamic real UTC anchor."
                 }
             }),
             &[],

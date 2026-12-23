@@ -108,6 +108,8 @@ pub struct EditSession {
     headless_renderer: Option<unbound_app::HeadlessRenderer>,
     lazy_renderer: Option<LazyRendererConfig>,
     render_mode: RenderMode,
+    virtual_wall_clock: bool,
+    virtual_clock_start_ticks: Option<i64>,
     is_windowed: bool,
     windowed_backend_kind: &'static str,
 }
@@ -153,6 +155,8 @@ impl EditSession {
             headless_renderer,
             lazy_renderer: None,
             render_mode: RenderMode::Always,
+            virtual_wall_clock: false,
+            virtual_clock_start_ticks: None,
             is_windowed,
             windowed_backend_kind,
         };
@@ -165,6 +169,15 @@ impl EditSession {
     /// Configures the session's initial [`RenderMode`] (`Always`, `OnDemand`, or `None`).
     pub fn with_render_mode(mut self, mode: RenderMode) -> Self {
         self.render_mode = mode;
+        self.sync_render_status_snapshot();
+        self
+    }
+
+    /// Records the session's initial opt-in virtual wall clock configuration (already applied at
+    /// startup via [`unbound_runtime::GameOptions`]) and refreshes the MCP status snapshot.
+    pub fn with_virtual_wall_clock(mut self, enabled: bool, start_utc_ticks: Option<i64>) -> Self {
+        self.virtual_wall_clock = enabled;
+        self.virtual_clock_start_ticks = start_utc_ticks;
         self.sync_render_status_snapshot();
         self
     }
@@ -204,12 +217,23 @@ impl EditSession {
         let renderer_initialized = self.renderer_initialized();
         let renderer_backend = self.renderer_backend_kind().map(str::to_string);
         let gpu_frames_rendered = self.game.gpu_submitted_frames();
+        let virtual_wall_clock = self.virtual_wall_clock;
+        let virtual_clock_start = self
+            .virtual_clock_start_ticks
+            .map(unbound_mcp::format_utc_ticks_iso8601);
+        let virtual_clock_utc = self
+            .game
+            .virtual_wall_clock_utc_ticks()
+            .map(unbound_mcp::format_utc_ticks_iso8601);
         self.mcp.shared().update_snapshot(|snap| {
             snap.render_mode = render_mode;
             snap.fixed_fps = fixed_fps;
             snap.renderer_initialized = renderer_initialized;
             snap.renderer_backend = renderer_backend;
             snap.gpu_frames_rendered = gpu_frames_rendered;
+            snap.virtual_wall_clock = virtual_wall_clock;
+            snap.virtual_clock_start = virtual_clock_start;
+            snap.virtual_clock_utc = virtual_clock_utc;
         });
     }
 
@@ -3126,11 +3150,20 @@ impl EditSession {
             snap.renderer_initialized = self.renderer_initialized();
             snap.renderer_backend = self.renderer_backend_kind().map(str::to_string);
             snap.gpu_frames_rendered = self.game.gpu_submitted_frames();
+            snap.virtual_wall_clock = self.virtual_wall_clock;
+            snap.virtual_clock_start = self
+                .virtual_clock_start_ticks
+                .map(unbound_mcp::format_utc_ticks_iso8601);
+            snap.virtual_clock_utc = self
+                .game
+                .virtual_wall_clock_utc_ticks()
+                .map(unbound_mcp::format_utc_ticks_iso8601);
         });
     }
 
     fn apply_optional_sim_config(&mut self, args: &Value) -> std::result::Result<bool, ToolOutput> {
         let mut just_initialized = false;
+        let mut snapshot_dirty = false;
         if let Some(mode_val) = args.get("render_mode").or_else(|| args.get("renderMode")) {
             let Some(mode_str) = mode_val.as_str() else {
                 return Err(self.error_out(
@@ -3158,6 +3191,50 @@ impl EditSession {
                 ));
             }
             self.game.fix_frame_rate(fps);
+            snapshot_dirty = true;
+        }
+        let vwc_arg = args
+            .get("virtual_wall_clock")
+            .or_else(|| args.get("virtualWallClock"));
+        let start_arg = args
+            .get("virtual_clock_start")
+            .or_else(|| args.get("virtualClockStart"));
+        if vwc_arg.is_some() || start_arg.is_some() {
+            let next_enabled = match vwc_arg {
+                Some(val) => val.as_bool().ok_or_else(|| {
+                    self.error_out(
+                        "invalid_argument",
+                        "Parameter 'virtual_wall_clock' must be a boolean.",
+                    )
+                })?,
+                None => self.virtual_wall_clock,
+            };
+            let start_update: Option<Option<i64>> = match start_arg {
+                Some(val) if val.is_null() => Some(None),
+                Some(val) => {
+                    if !next_enabled {
+                        return Err(self.error_out(
+                            "invalid_argument",
+                            "Parameter 'virtual_clock_start' requires virtual_wall_clock=true.",
+                        ));
+                    }
+                    let ticks = unbound_mcp::parse_virtual_clock_start_json(val)
+                        .map_err(|msg| self.error_out("invalid_argument", &msg))?;
+                    Some(Some(ticks))
+                }
+                None => None,
+            };
+            if let Some(new_start) = start_update {
+                self.virtual_clock_start_ticks = new_start;
+            }
+            if next_enabled != self.virtual_wall_clock || start_update.is_some() {
+                self.virtual_wall_clock = next_enabled;
+                self.game
+                    .set_virtual_wall_clock(next_enabled, start_update, false);
+                snapshot_dirty = true;
+            }
+        }
+        if snapshot_dirty {
             self.sync_render_status_snapshot();
         }
         Ok(just_initialized)
@@ -3199,6 +3276,23 @@ impl EditSession {
                 "gpu_lazy_initialized".to_string(),
                 Value::Bool(just_initialized),
             );
+            map.insert(
+                "virtual_wall_clock".to_string(),
+                Value::Bool(self.virtual_wall_clock),
+            );
+            map.insert(
+                "virtual_clock_start".to_string(),
+                self.virtual_clock_start_ticks
+                    .map(unbound_mcp::format_utc_ticks_iso8601)
+                    .map_or(Value::Null, Value::String),
+            );
+            map.insert(
+                "virtual_clock_utc".to_string(),
+                self.game
+                    .virtual_wall_clock_utc_ticks()
+                    .map(unbound_mcp::format_utc_ticks_iso8601)
+                    .map_or(Value::Null, Value::String),
+            );
         }
         let _ = reply.send(out);
     }
@@ -3220,6 +3314,9 @@ impl EditSession {
             "renderer_backend": self.renderer_backend_kind(),
             "gpu_frames_rendered": self.game.gpu_submitted_frames(),
             "gpu_lazy_initialized": just_initialized,
+            "virtual_wall_clock": self.virtual_wall_clock,
+            "virtual_clock_start": self.virtual_clock_start_ticks.map(unbound_mcp::format_utc_ticks_iso8601),
+            "virtual_clock_utc": self.game.virtual_wall_clock_utc_ticks().map(unbound_mcp::format_utc_ticks_iso8601),
             "phase": self.mcp.shared().phase().as_str(),
         })));
     }
@@ -3367,6 +3464,8 @@ impl EditSession {
             "effective_fps": effective_fps,
             "render_mode": self.render_mode.as_str(),
             "gpu_frames_rendered": gpu_frames_rendered,
+            "virtual_wall_clock": self.virtual_wall_clock,
+            "virtual_clock_utc": self.game.virtual_wall_clock_utc_ticks().map(unbound_mcp::format_utc_ticks_iso8601),
             "new_error_count": new_errors.len(),
             "new_errors": new_errors,
         })));
