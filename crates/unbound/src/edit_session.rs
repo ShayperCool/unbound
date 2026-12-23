@@ -3162,68 +3162,93 @@ impl EditSession {
     }
 
     fn apply_optional_sim_config(&mut self, args: &Value) -> std::result::Result<bool, ToolOutput> {
-        let mut just_initialized = false;
-        let mut snapshot_dirty = false;
-        if let Some(mode_val) = args.get("render_mode").or_else(|| args.get("renderMode")) {
-            let Some(mode_str) = mode_val.as_str() else {
-                return Err(self.error_out(
+        // Phase 1: parse and validate every parameter before mutating any session state or lazily
+        // initializing the offscreen renderer, so an invalid argument never leaves partial state.
+        let parsed_mode =
+            if let Some(mode_val) = args.get("render_mode").or_else(|| args.get("renderMode")) {
+                let Some(mode_str) = mode_val.as_str() else {
+                    return Err(self.error_out(
                     "invalid_argument",
                     "Parameter 'render_mode' must be a string ('always', 'on_demand', or 'none').",
                 ));
+                };
+                Some(
+                    RenderMode::parse(mode_str)
+                        .map_err(|msg| self.error_out("invalid_argument", &msg))?,
+                )
+            } else {
+                None
             };
-            let mode = RenderMode::parse(mode_str)
-                .map_err(|msg| self.error_out("invalid_argument", &msg))?;
-            just_initialized = self
-                .set_render_mode(mode)
-                .map_err(|err| self.error_out("renderer_init_failed", &format!("{err:#}")))?;
-        }
-        if let Some(fps_val) = args.get("fixed_fps").or_else(|| args.get("fixedFps")) {
-            let Some(fps) = fps_val.as_f64() else {
-                return Err(self.error_out(
-                    "invalid_argument",
-                    "Parameter 'fixed_fps' must be a positive finite number.",
-                ));
+
+        let parsed_fps =
+            if let Some(fps_val) = args.get("fixed_fps").or_else(|| args.get("fixedFps")) {
+                let Some(fps) = fps_val.as_f64() else {
+                    return Err(self.error_out(
+                        "invalid_argument",
+                        "Parameter 'fixed_fps' must be a positive finite number.",
+                    ));
+                };
+                if !(fps.is_finite() && fps > 0.0) {
+                    return Err(self.error_out(
+                        "invalid_argument",
+                        &format!("Invalid fixed_fps '{fps}': expected a positive finite number."),
+                    ));
+                }
+                Some(fps)
+            } else {
+                None
             };
-            if !(fps.is_finite() && fps > 0.0) {
-                return Err(self.error_out(
-                    "invalid_argument",
-                    &format!("Invalid fixed_fps '{fps}': expected a positive finite number."),
-                ));
-            }
-            self.game.fix_frame_rate(fps);
-            snapshot_dirty = true;
-        }
+
         let vwc_arg = args
             .get("virtual_wall_clock")
             .or_else(|| args.get("virtualWallClock"));
         let start_arg = args
             .get("virtual_clock_start")
             .or_else(|| args.get("virtualClockStart"));
-        if vwc_arg.is_some() || start_arg.is_some() {
-            let next_enabled = match vwc_arg {
-                Some(val) => val.as_bool().ok_or_else(|| {
-                    self.error_out(
-                        "invalid_argument",
-                        "Parameter 'virtual_wall_clock' must be a boolean.",
-                    )
-                })?,
-                None => self.virtual_wall_clock,
-            };
-            let start_update: Option<Option<i64>> = match start_arg {
-                Some(val) if val.is_null() => Some(None),
-                Some(val) => {
-                    if !next_enabled {
-                        return Err(self.error_out(
+        let parsed_vwc: Option<(bool, Option<Option<i64>>)> =
+            if vwc_arg.is_some() || start_arg.is_some() {
+                let next_enabled = match vwc_arg {
+                    Some(val) => val.as_bool().ok_or_else(|| {
+                        self.error_out(
                             "invalid_argument",
-                            "Parameter 'virtual_clock_start' requires virtual_wall_clock=true.",
-                        ));
+                            "Parameter 'virtual_wall_clock' must be a boolean.",
+                        )
+                    })?,
+                    None => self.virtual_wall_clock,
+                };
+                let start_update: Option<Option<i64>> = match start_arg {
+                    Some(val) if val.is_null() => Some(None),
+                    Some(val) => {
+                        if !next_enabled {
+                            return Err(self.error_out(
+                                "invalid_argument",
+                                "Parameter 'virtual_clock_start' requires virtual_wall_clock=true.",
+                            ));
+                        }
+                        let ticks = unbound_mcp::parse_virtual_clock_start_json(val)
+                            .map_err(|msg| self.error_out("invalid_argument", &msg))?;
+                        Some(Some(ticks))
                     }
-                    let ticks = unbound_mcp::parse_virtual_clock_start_json(val)
-                        .map_err(|msg| self.error_out("invalid_argument", &msg))?;
-                    Some(Some(ticks))
-                }
-                None => None,
+                    None => None,
+                };
+                Some((next_enabled, start_update))
+            } else {
+                None
             };
+
+        // Phase 2: apply validated updates atomically.
+        let mut just_initialized = false;
+        let mut snapshot_dirty = false;
+        if let Some(mode) = parsed_mode {
+            just_initialized = self
+                .set_render_mode(mode)
+                .map_err(|err| self.error_out("renderer_init_failed", &format!("{err:#}")))?;
+        }
+        if let Some(fps) = parsed_fps {
+            self.game.fix_frame_rate(fps);
+            snapshot_dirty = true;
+        }
+        if let Some((next_enabled, start_update)) = parsed_vwc {
             if let Some(new_start) = start_update {
                 self.virtual_clock_start_ticks = new_start;
             }

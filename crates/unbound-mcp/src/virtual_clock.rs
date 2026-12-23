@@ -103,6 +103,11 @@ pub fn parse_virtual_clock_start_str(raw: &str) -> Result<i64, String> {
                 .into(),
         );
     }
+    if !s.is_ascii() {
+        return Err(format!(
+            "Invalid virtual_clock_start '{raw}': expected ASCII ISO-8601 UTC timestamp or Unix seconds."
+        ));
+    }
 
     // Numeric Unix seconds (integer or decimal, optional leading +/-).
     let looks_numeric = !s.contains('T')
@@ -382,9 +387,13 @@ mod tests {
         let half = parse_virtual_clock_start_json(&json!(1.5)).unwrap();
         assert_eq!(format_utc_ticks_iso8601(half), "1970-01-01T00:00:01.5Z");
 
-        // Reject ambiguous local-only timestamps (no Z/offset) and garbage.
+        // Reject ambiguous local-only timestamps (no Z/offset), garbage, and non-ASCII UTF-8
+        // inputs at fixed-offset slice boundaries without panicking.
         assert!(parse_virtual_clock_start_str("2026-01-01T23:59:55").is_err());
         assert!(parse_virtual_clock_start_str("not-a-date").is_err());
+        assert!(parse_virtual_clock_start_str("2026-01-0é").is_err());
+        assert!(parse_virtual_clock_start_str("2026-01-01T12:34:5é").is_err());
+        assert!(parse_virtual_clock_start_str("2026-01-01T12:34:56+0é0").is_err());
         assert!(parse_virtual_clock_start_json(&json!(true)).is_err());
     }
 }

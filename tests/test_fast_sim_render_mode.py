@@ -1381,10 +1381,27 @@ def main() -> int:
             mcp_metrics = compare_png_metrics(vc_always_png.read_bytes(), base64.b64decode(shot_mcp["imageBase64"]))
             assert mcp_metrics["mae"] <= 1.0 and mcp_metrics["max_block32"] <= 3.0, mcp_metrics
 
-            # Disable mid-session, then re-enable with null anchor (dynamic real UTC).
+            # Disable mid-session, then verify atomic validation: an invalid virtual_clock_start
+            # alongside render_mode='always' must fail without mutating render_mode or fixed_fps.
             off = c_vc.call_tool("playmode", {"action": "set_render_mode", "virtual_wall_clock": False})
             assert off["virtual_wall_clock"] is False
             assert off.get("virtual_clock_utc") is None
+
+            bad = c_vc.call_tool(
+                "playmode",
+                {
+                    "action": "set_render_mode",
+                    "render_mode": "always",
+                    "fixed_fps": 120,
+                    "virtual_clock_start": "2026-01-01T00:00:00Z",
+                },
+                expect_error=True,
+            )
+            assert bad.get("code") == "invalid_argument", bad
+            st_after_bad = c_vc.call_tool("session_status")
+            assert st_after_bad["renderMode"] == "on_demand", st_after_bad
+            assert st_after_bad["fixedFps"] == 60.0, st_after_bad
+            assert st_after_bad["virtualWallClock"] is False, st_after_bad
 
             dyn = c_vc.call_tool(
                 "playmode",

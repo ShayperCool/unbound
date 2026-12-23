@@ -31,8 +31,12 @@ namespace UnityEngine.Tests
                 Assert.Equal(DateTimeKind.Utc, vwcUtc.Kind);
 
                 var vwcNow = VirtualWallClock.get_Now();
+                var vwcToday = VirtualWallClock.get_Today();
+                var realAfterLocal = DateTime.Now;
                 Assert.Equal(DateTimeKind.Local, vwcNow.Kind);
-                Assert.Equal(DateTime.Today, VirtualWallClock.get_Today());
+                Assert.True(
+                    vwcToday == realBefore.ToLocalTime().Date || vwcToday == realAfterLocal.Date,
+                    $"Expected disabled Today ({vwcToday:O}) to match host local date");
 
                 var dtoUtc = VirtualWallClock.get_DateTimeOffsetUtcNow();
                 Assert.Equal(TimeSpan.Zero, dtoUtc.Offset);
@@ -131,6 +135,16 @@ namespace UnityEngine.Tests
                 VirtualWallClock.Advance(double.NaN);
                 VirtualWallClock.Advance(double.PositiveInfinity);
                 Assert.Equal(anchorUtc, VirtualWallClock.get_UtcNow());
+
+                // Boundary clamping: DateTime.MinValue and DateTime.MaxValue never throw or overflow.
+                VirtualWallClock.Configure(true, hasStartUtcTicks: true, startUtcTicks: 0L, resetClock: true);
+                Assert.Equal(DateTime.MinValue.Ticks, VirtualWallClock.get_UtcNow().Ticks);
+                _ = VirtualWallClock.get_DateTimeOffsetNow();
+
+                VirtualWallClock.Configure(true, hasStartUtcTicks: true, startUtcTicks: DateTime.MaxValue.Ticks - TimeSpan.TicksPerSecond, resetClock: true);
+                VirtualWallClock.Advance(10.0);
+                Assert.Equal(DateTime.MaxValue.Ticks, VirtualWallClock.get_UtcNow().Ticks);
+                _ = VirtualWallClock.get_DateTimeOffsetNow();
             }
             finally
             {
@@ -218,7 +232,9 @@ namespace UnityEngine.Tests
                         sampleMethod.Invoke(null, null);
                     var realAfter = DateTime.UtcNow;
                     Assert.InRange(disabled.Utc.Ticks, realBefore.Ticks - TimeSpan.TicksPerSecond, realAfter.Ticks + TimeSpan.TicksPerSecond);
-                    Assert.Equal(DateTime.Today, disabled.Today);
+                    Assert.True(
+                        disabled.Today == realBefore.ToLocalTime().Date || disabled.Today == realAfter.ToLocalTime().Date,
+                        $"Expected disabled Today ({disabled.Today:O}) to match host local date");
 
                     // Control 2: Enabled with explicit UTC anchor + 10s virtual advance -> all 5 getters
                     // observe virtual time while Stopwatch remains on real time.
