@@ -1066,21 +1066,20 @@ namespace Unbound.Runtime
 
         internal static bool Update(ulong key, GameObject go)
         {
-            if (s_Filters.IsEmpty)
+            // IsEmpty takes every dictionary lock on an empty table. The mixer only
+            // needs the scripts for this voice, even when other voices have filters.
+            if (s_Filters.TryGetValue(key, out var current))
             {
-                if (!HasAnyActiveFilterScript(go)) return false;
-            }
-            else if (go != null && s_Filters.TryGetValue(key, out var current))
-            {
+                if (go == null)
+                {
+                    s_Filters.TryRemove(key, out _);
+                    return false;
+                }
                 int index = 0;
                 if (SameScripts(current, go, ref index) && index == current.Length)
                     return true;
             }
-            else if (!HasAnyActiveFilterScript(go))
-            {
-                s_Filters.TryRemove(key, out _);
-                return false;
-            }
+            else if (!HasAnyActiveFilterScript(go)) return false;
             List<Action<float[], int>> list = null;
             AppendScripts(go, ref list);
             return Publish(key, list);

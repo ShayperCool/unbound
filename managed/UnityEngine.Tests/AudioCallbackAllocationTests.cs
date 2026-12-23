@@ -22,6 +22,46 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void UnfilteredVoiceAllocatesNothingAndClearsOnlyItsOwnCallbacks()
+        {
+            const ulong key = 900003;
+            var source = new GameObject("source");
+            try
+            {
+                var filter = source.AddComponent<Filter>();
+                filter.enabled = false;
+                Assert.False(AudioFilters.Update(key, source));
+                EmptyAllocationContext();
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                bool active = false;
+                for (int i = 0; i < 256; i++) active |= AudioFilters.Update(key, source);
+                long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+                Assert.False(active);
+                Assert.Equal(0, allocated);
+
+                filter.enabled = true;
+                Assert.True(AudioFilters.Update(key, source));
+                Assert.True(AudioFilters.Update(key + 1, source));
+                Assert.False(AudioFilters.Update(key, null));
+                float sample = 0;
+                AudioFilters.Dispatch(AudioCallbackKind.SourceFilter, key, &sample, 1, 1, 0);
+                Assert.Equal(0, filter.Calls);
+                AudioFilters.Dispatch(AudioCallbackKind.SourceFilter, key + 1, &sample, 1, 1, 0);
+                Assert.Equal(1, filter.Calls);
+                filter.enabled = false;
+                Assert.False(AudioFilters.Update(key + 1, source));
+                AudioFilters.Dispatch(AudioCallbackKind.SourceFilter, key + 1, &sample, 1, 1, 0);
+                Assert.Equal(1, filter.Calls);
+            }
+            finally
+            {
+                AudioFilters.Forget(key);
+                AudioFilters.Forget(key + 1);
+                Object.DestroyImmediate(source);
+            }
+        }
+
+        [Fact]
         public void PreparationFailureReportsNoSuccessAndCanBeRetried()
         {
             const ulong token = 900002;
