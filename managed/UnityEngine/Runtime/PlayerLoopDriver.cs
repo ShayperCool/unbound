@@ -409,7 +409,9 @@ namespace Unbound.Runtime
             }
         }
 
-        static void AfterLoop(bool skipRender)
+        static void AfterLoop() => AfterLoopCore(false);
+
+        static void AfterLoopCore(bool skipRender)
         {
             bool endOfFrame = s_EndOfFrameAfterLoop;
             bool advance = s_AdvanceAfterLoop;
@@ -579,7 +581,7 @@ namespace Unbound.Runtime
                     Jobs.JobSystem.Flush();
                 }
             }
-            AfterLoop(skipRender: false);
+            AfterLoopCore(skipRender: false);
             if (EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
                 EditModeView.RenderSceneViewOnly();
             if (!s_EnteredPlayMode)
@@ -947,7 +949,7 @@ namespace Unbound.Runtime
                         Jobs.JobSystem.Flush();
                     }
                 }
-                AfterLoop(skipRender);
+                AfterLoopCore(skipRender);
                 if (!skipRender && EditorSession.InteractiveEditMode && EditModeView.RenderSceneInPlayMode)
                     EditModeView.RenderSceneViewOnly();
                 s_LastFrameSkippedRender = skipRender;

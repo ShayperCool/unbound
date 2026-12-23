@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
@@ -16,6 +17,25 @@ namespace UnityEngine.Tests
     {
         static byte[] Compile(string source, string assemblyName = "VirtualWallClockProbe") =>
             WideFloatsTests.Emit(WideFloatsTests.Compilation(source, OptimizationLevel.Release, assemblyName)).Image;
+
+        static void WithSavedTimeState(Action body)
+        {
+            var saved = new Dictionary<FieldInfo, object>();
+            foreach (var field in typeof(Time).GetFields(BindingFlags.Static | BindingFlags.NonPublic))
+                if (!field.IsInitOnly && !field.IsLiteral && field.FieldType.IsPrimitive)
+                    saved[field] = field.GetValue(null);
+            bool prevInteractive = EditorSession.InteractiveEditMode;
+            try
+            {
+                body();
+            }
+            finally
+            {
+                foreach (var pair in saved) pair.Key.SetValue(null, pair.Value);
+                EditorSession.InteractiveEditMode = prevInteractive;
+                VirtualWallClock.Configure(false, hasStartUtcTicks: true, startUtcTicks: -1L, resetClock: true);
+            }
+        }
 
         [Fact]
         public void DisabledByDefaultPassesThroughRealWallClockAndLeavesStopwatchUntouched()
@@ -52,9 +72,7 @@ namespace UnityEngine.Tests
         [Fact]
         public void AdvancesDeterministicallyWithMidnightRolloverAndTimeScaleZeroIndependence()
         {
-            bool prevInteractive = EditorSession.InteractiveEditMode;
-            float prevTimeScale = Time.timeScale;
-            try
+            WithSavedTimeState(() =>
             {
                 // Pick a UTC anchor exactly 5 seconds before the host local timezone's midnight on
                 // 2026-06-15 so local DateTime.Today rollover works identically in every timezone.
@@ -62,8 +80,11 @@ namespace UnityEngine.Tests
                 TimeSpan localOffset = TimeZoneInfo.Local.GetUtcOffset(localMidnight);
                 var anchorUtc = new DateTime(localMidnight.Ticks - localOffset.Ticks - 5 * TimeSpan.TicksPerSecond, DateTimeKind.Utc);
 
+                Time.captureDeltaTime = 0f;
+                Time.timeScale = 1f;
                 VirtualWallClock.Configure(true, hasStartUtcTicks: true, startUtcTicks: anchorUtc.Ticks, resetClock: true);
-                Time.PlayStarting();
+                Time.ResetForPlayMode();
+                Assert.Equal(0, Time.frameCount);
 
                 var sw = Stopwatch.StartNew();
                 Assert.Equal(anchorUtc, VirtualWallClock.get_UtcNow());
@@ -145,13 +166,41 @@ namespace UnityEngine.Tests
                 VirtualWallClock.Advance(10.0);
                 Assert.Equal(DateTime.MaxValue.Ticks, VirtualWallClock.get_UtcNow().Ticks);
                 _ = VirtualWallClock.get_DateTimeOffsetNow();
-            }
-            finally
+            });
+        }
+
+        [Fact]
+        public void ResetForPlayModeStartsFrameZeroAtAnchorEvenAfterPriorFramesRan()
+        {
+            WithSavedTimeState(() =>
             {
-                Time.timeScale = prevTimeScale;
-                EditorSession.InteractiveEditMode = prevInteractive;
-                VirtualWallClock.Configure(false, hasStartUtcTicks: true, startUtcTicks: -1L, resetClock: true);
-            }
+                const double step = 1.0 / 60.0;
+                var anchorUtc = new DateTime(2026, 6, 14, 23, 59, 55, DateTimeKind.Utc);
+
+                // Simulate a prior play session or Frames-collection test leaving Time.s_FrameCount > 0.
+                Time.captureDeltaTime = 0f;
+                Time.timeScale = 1f;
+                VirtualWallClock.Configure(true, hasStartUtcTicks: true, startUtcTicks: anchorUtc.Ticks, resetClock: true);
+                Time.s_FrameCount = 17;
+                Time.BeginFrame(realDelta: 0.001, fixedStep: step);
+                Assert.True(Time.frameCount > 0);
+                Assert.True(VirtualWallClock.get_UtcNow() > anchorUtc);
+
+                // Play mode entry via ResetForPlayMode resets both Time.s_FrameCount and VirtualWallClock.
+                Time.ResetForPlayMode();
+                Assert.Equal(0, Time.frameCount);
+                Assert.Equal(anchorUtc, VirtualWallClock.get_UtcNow());
+
+                // Frame 0 stays at anchor (+0.0s); Frame 1 advances by one fixed step (+1/60s).
+                Time.BeginFrame(realDelta: 0.001, fixedStep: step);
+                Assert.Equal(1, Time.frameCount);
+                Assert.Equal(anchorUtc, VirtualWallClock.get_UtcNow());
+
+                Time.BeginFrame(realDelta: 0.001, fixedStep: step);
+                Assert.Equal(2, Time.frameCount);
+                long expectedStepTicks = (long)Math.Round(step * TimeSpan.TicksPerSecond, MidpointRounding.AwayFromZero);
+                Assert.Equal(anchorUtc.AddTicks(expectedStepTicks), VirtualWallClock.get_UtcNow());
+            });
         }
 
         [Fact]
