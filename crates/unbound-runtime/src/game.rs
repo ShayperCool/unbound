@@ -503,6 +503,8 @@ type StartFn = unsafe extern "system" fn(*const native_api::NativeApi, *const u8
 /// rendering pixels before its readers).
 type FrameFn = unsafe extern "system" fn(*mut FrameInput) -> i32;
 type ShutdownFn = unsafe extern "system" fn();
+type SetVirtualWallClockFn = unsafe extern "system" fn(i32, i32, i64, i32);
+type GetVirtualWallClockUtcTicksFn = unsafe extern "system" fn() -> i64;
 
 pub struct Game {
     pub runtime: ManagedRuntime,
@@ -511,6 +513,8 @@ pub struct Game {
     watcher: Option<ProjectWatcher>,
     frame: FrameFn,
     shutdown: ShutdownFn,
+    set_virtual_wall_clock: SetVirtualWallClockFn,
+    get_virtual_wall_clock_utc_ticks: GetVirtualWallClockUtcTicksFn,
     editor_gui_ffi: OnceLock<crate::editor_gui_ffi::EditorGuiFfi>,
     /// The API table must stay where the managed side saw it.
     _api: Box<native_api::NativeApi>,
@@ -777,11 +781,19 @@ impl Game {
             state::set_player_import_context(None);
         }
         let runtime_bind_start = crate::stage_profile::is_enabled().then(Instant::now);
-        let (start, frame, shutdown) = unsafe {
+        let (start, frame, shutdown, set_virtual_wall_clock, get_virtual_wall_clock_utc_ticks) = unsafe {
             (
                 runtime.function::<StartFn>("Unbound.Host.Game, Unbound.Host", "Start")?,
                 runtime.function::<FrameFn>("Unbound.Host.Game, Unbound.Host", "Frame")?,
                 runtime.function::<ShutdownFn>("Unbound.Host.Game, Unbound.Host", "Shutdown")?,
+                runtime.function::<SetVirtualWallClockFn>(
+                    "Unbound.Host.Game, Unbound.Host",
+                    "SetVirtualWallClock",
+                )?,
+                runtime.function::<GetVirtualWallClockUtcTicksFn>(
+                    "Unbound.Host.Game, Unbound.Host",
+                    "GetVirtualWallClockUtcTicks",
+                )?,
             )
         };
         if let Some(s) = runtime_bind_start {
@@ -818,6 +830,8 @@ impl Game {
             watcher: None,
             frame,
             shutdown,
+            set_virtual_wall_clock,
+            get_virtual_wall_clock_utc_ticks,
             editor_gui_ffi: OnceLock::new(),
             _api: api,
             keys: [0; 64],
@@ -1450,6 +1464,39 @@ impl Game {
     /// pacing.
     pub fn has_fixed_delta(&self) -> bool {
         self.fixed_delta.is_some()
+    }
+
+    /// Configures or re-anchors the opt-in virtual wall clock (`DateTime` / `DateTimeOffset`,
+    /// leaving `Stopwatch` untouched) via zero-JSON typed CoreCLR FFI.
+    ///
+    /// Pass `start_utc_ticks = Some(Some(ticks))` to set an explicit UTC anchor,
+    /// `Some(None)` to clear an explicit anchor back to real UTC now, or `None` to keep the
+    /// current configured anchor.
+    pub fn set_virtual_wall_clock(
+        &self,
+        enabled: bool,
+        start_utc_ticks: Option<Option<i64>>,
+        reset_clock: bool,
+    ) {
+        let (has_start, ticks) = match start_utc_ticks {
+            Some(Some(t)) => (1, t),
+            Some(None) => (1, -1),
+            None => (0, -1),
+        };
+        unsafe {
+            (self.set_virtual_wall_clock)(
+                i32::from(enabled),
+                has_start,
+                ticks,
+                i32::from(reset_clock),
+            );
+        }
+    }
+
+    /// Returns the active virtual wall clock UTC ticks, or `None` when virtual wall clock is disabled.
+    pub fn virtual_wall_clock_utc_ticks(&self) -> Option<i64> {
+        let ticks = unsafe { (self.get_virtual_wall_clock_utc_ticks)() };
+        (ticks >= 0).then_some(ticks)
     }
 
     pub fn shutdown(&mut self) {

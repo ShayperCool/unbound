@@ -73,6 +73,13 @@ static class FrameworkShims
         [("System.Diagnostics.Process", "Start")] = typeof(Unbound.MonoProcess).GetMethod(nameof(Unbound.MonoProcess.Start), new[] { typeof(System.Diagnostics.Process) })!,
         // Restore phantom cross-generic-parameter constraints relaxed by GenericConstraints for CoreCLR MakeGenericType parity.
         [("System.Type", "GetGenericParameterConstraints")] = typeof(Unbound.MonoGenericConstraints).GetMethod(nameof(Unbound.MonoGenericConstraints.GetGenericParameterConstraints), new[] { typeof(Type) })!,
+        // Opt-in virtual wall clock for fast-sim determinism (disabled by default: falls straight
+        // through to real DateTime/DateTimeOffset; explicitly leaves Stopwatch on real wall time).
+        [("System.DateTime", "get_Now")] = typeof(Unbound.Runtime.VirtualWallClock).GetMethod(nameof(Unbound.Runtime.VirtualWallClock.get_Now))!,
+        [("System.DateTime", "get_UtcNow")] = typeof(Unbound.Runtime.VirtualWallClock).GetMethod(nameof(Unbound.Runtime.VirtualWallClock.get_UtcNow))!,
+        [("System.DateTime", "get_Today")] = typeof(Unbound.Runtime.VirtualWallClock).GetMethod(nameof(Unbound.Runtime.VirtualWallClock.get_Today))!,
+        [("System.DateTimeOffset", "get_Now")] = typeof(Unbound.Runtime.VirtualWallClock).GetMethod(nameof(Unbound.Runtime.VirtualWallClock.get_DateTimeOffsetNow))!,
+        [("System.DateTimeOffset", "get_UtcNow")] = typeof(Unbound.Runtime.VirtualWallClock).GetMethod(nameof(Unbound.Runtime.VirtualWallClock.get_DateTimeOffsetUtcNow))!,
     };
 
     /// <summary>Virtual members of <see cref="s_Replaced"/>: only their virtual calls are redirected; a
@@ -172,6 +179,11 @@ static class FrameworkShims
         ("System.Reflection.Module", "get_FullyQualifiedName"),
         ("System.Reflection.Module", "get_Name"),
         ("System.Diagnostics.Process", "Start"),
+        ("System.DateTime", "get_Now"),
+        ("System.DateTime", "get_UtcNow"),
+        ("System.DateTime", "get_Today"),
+        ("System.DateTimeOffset", "get_Now"),
+        ("System.DateTimeOffset", "get_UtcNow"),
     };
 
     internal static byte[] Redirect(byte[] image) => Redirect(image, playerOnly: false);

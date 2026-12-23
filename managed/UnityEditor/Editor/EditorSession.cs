@@ -2221,6 +2221,7 @@ namespace Unbound.Editor
                 Cursor.lockState = CursorLockMode.None;
                 Cursor.visible = true;
                 Time.timeScale = 1f;
+                VirtualWallClock.ResetOnExitPlayMode();
                 AudioListener.pause = false;
                 EndLeavingPlayMode();
                 var snapshot = s_InteractivePlaySnapshot;
@@ -2255,6 +2256,7 @@ namespace Unbound.Editor
             Lifecycle.Broadcast(m => m.OnApplicationQuit, null);
             if (Compat.QuitCallbacksMeasured) Application.Internal_PlayModeQuitting();
             DestroyPlayModeObjects();
+            VirtualWallClock.ResetOnExitPlayMode();
             EndLeavingPlayMode();
             s_VirtualPlayerEditScenes = null;
             s_VirtualPlayerRestoreProblem = null;

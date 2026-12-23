@@ -50,6 +50,11 @@ pub struct GameOptions {
     /// Multiplayer Play Mode virtual players requested via `--virtual-player` (names or 1-based
     /// indices) to activate via the package's own `UnityPlayer.Activate` path at startup.
     pub virtual_players: Vec<String>,
+    /// Opt-in deterministic virtual wall clock for `DateTime` / `DateTimeOffset` (default `false`;
+    /// never alters `System.Diagnostics.Stopwatch`).
+    pub virtual_wall_clock: bool,
+    /// Optional explicit UTC start timestamp (in .NET 100 ns ticks) for `virtual_wall_clock`.
+    pub virtual_clock_start_utc_ticks: Option<i64>,
 }
 
 /// Where a Unity release's module facades are kept: they depend on the release alone, so they
@@ -749,6 +754,10 @@ pub fn prepare_with_scan(
     config["playerMode"] = json!(options.mode == CompileMode::Player);
     config["interactiveEditMode"] = json!(options.interactive_edit_mode);
     config["playModeRamCache"] = json!(options.play_mode_ram_cache);
+    config["virtualWallClock"] = json!(options.virtual_wall_clock);
+    if let Some(ticks) = options.virtual_clock_start_utc_ticks {
+        config["virtualClockStartUtcTicks"] = json!(ticks);
+    }
     // The release's build revision (InternalEditorUtility.GetFullUnityVersion), "" unknown.
     config["unityRevision"] = json!(project.revision().unwrap_or_default());
     // SystemInfo.renderingThreadingMode where -force-gfx-mt set it (else the device's own).

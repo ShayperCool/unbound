@@ -48,6 +48,11 @@ public sealed class GameConfig
     public bool InteractiveEditMode { get; set; }
     /// Opt-in in-memory RAM cache of decoded scene documents across Edit/Play transitions (OFF by default).
     public bool PlayModeRamCache { get; set; }
+    /// <summary>Opt-in deterministic virtual wall clock for <c>DateTime</c> / <c>DateTimeOffset</c>
+    /// (OFF by default; never alters <c>System.Diagnostics.Stopwatch</c>).</summary>
+    public bool VirtualWallClock { get; set; }
+    /// <summary>Optional UTC start timestamp in .NET ticks for <see cref="VirtualWallClock"/>.</summary>
+    public long? VirtualClockStartUtcTicks { get; set; }
     public List<string> CommandLine { get; set; } = new();
     public List<string> VirtualPlayers { get; set; } = new();
     public bool ReadOnly { get; set; }
@@ -513,7 +518,8 @@ public static unsafe class Game
             + typeof(UnityEngine.Object).Assembly.ManifestModule.ModuleVersionId + "|"
             + typeof(UnityEditor.Editor).Assembly.ManifestModule.ModuleVersionId
             + (Unbound.Runtime.Compat.ScriptFloatsWide ? "|wide-floats" : "")
-            + "|lifetime-" + LifetimeChecks.Identity;
+            + "|lifetime-" + LifetimeChecks.Identity
+            + "|vwc-1";
         // Converted game assemblies call the converted math in this generated assembly.
         GameDomain.GeneratedAssemblies.Clear();
         if (Unbound.Runtime.Compat.ScriptFloatsWide) GameDomain.GeneratedAssemblies[WideFloats.EngineMathAssembly] = WideFloats.EngineMathImage;
@@ -537,6 +543,11 @@ public static unsafe class Game
         ProjectInfo.UnboundDirectoryPath = projectData;
         ProjectInfo.ReadOnly = c.ReadOnly;
         ProjectInfo.IsPlayerRunMode = c.PlayerMode;
+        Unbound.Runtime.VirtualWallClock.Configure(
+            c.VirtualWallClock,
+            hasStartUtcTicks: true,
+            startUtcTicks: c.VirtualClockStartUtcTicks ?? -1L,
+            resetClock: true);
         if (c.PlayerMode && c.PreimportedScriptedAssets != null && c.PreimportedScriptedAssets.Count > 0)
         {
             ScriptedImporterArtifactCache.SetPreimported(c.PreimportedScriptedAssets.Select(a =>
@@ -734,6 +745,23 @@ public static unsafe class Game
             flags |= 1 << 5;
         return flags;
     }
+
+    /// <summary>Zero-JSON typed FFI for enabling/disabling or re-anchoring the opt-in virtual wall
+    /// clock at runtime (used by CLI and MCP <c>playmode</c>/<c>play_enter</c>/<c>set_render_mode</c>).</summary>
+    [UnmanagedCallersOnly]
+    public static void SetVirtualWallClock(int enabled, int hasStartTicks, long startUtcTicks, int resetClock)
+    {
+        Unbound.Runtime.VirtualWallClock.Configure(
+            enabled != 0,
+            hasStartUtcTicks: hasStartTicks != 0,
+            startUtcTicks: startUtcTicks,
+            resetClock: resetClock != 0);
+    }
+
+    /// <summary>Returns the active virtual wall clock UTC ticks, or <c>-1</c> when disabled.</summary>
+    [UnmanagedCallersOnly]
+    public static long GetVirtualWallClockUtcTicks() =>
+        Unbound.Runtime.VirtualWallClock.Enabled ? Unbound.Runtime.VirtualWallClock.CurrentUtcTicks : -1L;
 
     /// <summary>The window is closing: OnApplicationQuit and the quitting events.</summary>
     [UnmanagedCallersOnly]

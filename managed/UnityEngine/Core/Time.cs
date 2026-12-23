@@ -326,6 +326,7 @@ namespace UnityEngine
                 // load, time 10 s behind).
                 s_UnscaledDeltaTime = (float)realDelta;
                 s_UnscaledTime += realDelta;
+                VirtualWallClock.Advance(fixedStep > 0 ? fixedStep : realDelta);
                 if (s_CaptureDeltaTime > 0f)
                     AdvanceCaptureTime();
                 else
@@ -356,6 +357,8 @@ namespace UnityEngine
             s_LastRealtime = s_FrameRealtime;
             s_OverrunReads = 0;
             s_FrameClock.Restart();
+            if (!EditorSession.InteractiveEditMode)
+                VirtualWallClock.Advance(fixedStep);
         }
 
         /// <summary>Play mode starts its clocks from zero (the first frame has no delta).</summary>
@@ -381,6 +384,7 @@ namespace UnityEngine
             s_FrameClock.Restart();
             s_DeltaTime = s_UnscaledDeltaTime = Compat.PlayStartDeltaMeasured ? (float)PlayStartDelta : 0f;
             s_SmoothDeltaTime = 0f;
+            VirtualWallClock.ResetForPlayMode();
         }
 
         internal static void ResetForPlayMode()
