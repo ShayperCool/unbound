@@ -375,6 +375,52 @@ fn parallel_world_propagation_across_many_roots() {
 }
 
 #[test]
+fn interleaved_bone_edits_leave_unread_branches_dirty_until_batch() {
+    unsafe {
+        let h = hierarchy::create_root(false, 1, 32);
+        let rotation = math::normalize_parenting_rotation([0.3, -0.2, 0.1, 0.9]);
+        for i in 1..32 {
+            hierarchy::append_node(
+                &mut *h,
+                (i - 1) / 2,
+                [0.3, -0.4, 0.1],
+                rotation,
+                [-1.1, 0.9, 1.0],
+                0,
+                0,
+                0,
+                i + 1,
+            );
+        }
+        for measured in [true, false] {
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+            for x in [1.0, 2.0, 0.0] {
+                (*(*h).local_scale.add(3))[0] = x;
+                hierarchy::mark_subtree_dirty(&mut *h, 3, true);
+                hierarchy::ensure_world(&mut *h, 15, measured);
+                assert_ne!(*(*h).node_flags.add(30) & NODE_FLAG_WORLD_DIRTY, 0);
+                let sparse = *(*h).local_to_world.add(15);
+                let pos = *(*h).world_pos.add(15);
+                let rot = *(*h).world_rot.add(15);
+                hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+                hierarchy::propagate_hierarchy(&mut *h, measured);
+                assert_eq!(
+                    matrix_hex(&sparse),
+                    matrix_hex(&*(*h).local_to_world.add(15))
+                );
+                assert_eq!(vec3_hex(pos), vec3_hex(*(*h).world_pos.add(15)));
+                assert_eq!(quat_hex(rot), quat_hex(*(*h).world_rot.add(15)));
+                hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+            }
+            hierarchy::ensure_world(&mut *h, 15, measured);
+            hierarchy::ensure_world(&mut *h, 30, measured);
+            assert_eq!((*h).flags & HIERARCHY_FLAG_DIRTY, 0);
+        }
+        hierarchy::destroy_header(h);
+    }
+}
+
+#[test]
 fn large_hierarchy_partial_read_then_full_propagation() {
     unsafe {
         let h = hierarchy::create_root(false, 1, 600);

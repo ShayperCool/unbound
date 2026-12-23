@@ -842,7 +842,10 @@ pub unsafe fn ensure_world(header: &mut TransformHierarchyHeader, slot: u32, mea
         return;
     }
 
-    if header.live_count <= 512 || (header.flags & HIERARCHY_FLAG_PARTIAL_READ) != 0 {
+    // IK alternates local writes and individual bone reads even on small rigs.
+    // Read just the requested path until a second dirty read without a write
+    // indicates a batch. With only a root and its child there is no other branch.
+    if header.live_count <= 2 || (header.flags & HIERARCHY_FLAG_PARTIAL_READ) != 0 {
         unsafe { propagate_hierarchy(header, measured) };
         return;
     }
