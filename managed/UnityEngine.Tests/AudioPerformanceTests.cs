@@ -63,6 +63,40 @@ namespace UnityEngine.Tests
             return (mixer, master, sfx, music, sfxAtten);
         }
 
+        [Theory]
+        [InlineData(30)]
+        [InlineData(60)]
+        public void VirtualDeviceAdvancesUnfilteredPlaybackInWholeBuffers(int fps)
+        {
+            var go = new GameObject("virtual playback");
+            var clip = AudioClip.Create("clock", 96000, 1, 48000, false);
+            try
+            {
+                go.AddComponent<AudioListener>();
+                var source = go.AddComponent<AudioSource>();
+                source.clip = clip;
+                source.Play();
+                Time.s_RealDeltaTime = Time.s_FrameDeltaTime = 1.0 / fps;
+                for (int i = 0; i < fps; i++)
+                {
+                    AudioSystem.AdvanceClock();
+                    AudioSystem.Update();
+                }
+                Assert.True(source.isPlaying);
+                Assert.Equal(48000 / 1024 * 1024, source.timeSamples);
+                source.Pause();
+                int paused = source.timeSamples;
+                AudioSystem.AdvanceClock();
+                AudioSystem.Update();
+                Assert.Equal(paused, source.timeSamples);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
         [Fact]
         public void UpdateAudio_SteadyState_ZeroManagedAllocations_WithMixersSourcesAndFilters()
         {

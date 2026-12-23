@@ -295,7 +295,7 @@ def assert_non_black_png(png: bytes) -> None:
 
 
 def create_fixture_project(root: Path) -> None:
-    """Creates a minimal Unity 6000.0.71f1 project exercising physics, coroutines, Camera, Canvas, and rendering."""
+    """Creates a Unity 6000.0.71f1 project with a moving rig, UI, audio, physics and callbacks."""
     (root / "Assets" / "Scenes").mkdir(parents=True)
     (root / "Assets" / "Scripts").mkdir(parents=True)
     (root / "Packages").mkdir(parents=True)
@@ -305,7 +305,13 @@ def create_fixture_project(root: Path) -> None:
         "m_EditorVersion: 6000.0.71f1\n", encoding="utf-8"
     )
     (root / "Packages" / "manifest.json").write_text(
-        json.dumps({"dependencies": {"com.unity.modules.physics": "1.0.0", "com.unity.modules.ui": "1.0.0"}}, indent=2),
+        json.dumps({"dependencies": {
+            "com.unity.modules.physics": "1.0.0",
+            "com.unity.modules.ui": "1.0.0",
+            "com.unity.modules.audio": "1.0.0",
+            "com.unity.modules.animation": "1.0.0",
+            "com.unity.ugui": "2.0.0",
+        }}, indent=2),
         encoding="utf-8",
     )
     (root / "ProjectSettings" / "EditorBuildSettings.asset").write_text(
@@ -343,6 +349,18 @@ using System.Globalization;
 using UnityEngine;
 using UnityEngine.Rendering;
 
+using UnityEngine.Animations;
+using UnityEngine.Playables;
+using UnityEngine.UI;
+
+public class SimEvents : MonoBehaviour
+{
+    public int collisions, triggers, animationEvents;
+    void OnCollisionEnter(Collision collision) => collisions++;
+    void OnTriggerEnter(Collider other) => triggers++;
+    void OnProbeEvent() => animationEvents++;
+}
+
 public class SimProbe : MonoBehaviour
 {
     public int fixedUpdateCount;
@@ -356,6 +374,13 @@ public class SimProbe : MonoBehaviour
     public float canvasHeight;
     public bool gpuObjectsSafe;
 
+    private SimEvents _contacts, _events;
+    private PlayableGraph _graph;
+    private AudioSource _audio;
+    private SkinnedMeshRenderer _skin;
+    private Transform _bone;
+    private Image _image;
+    private Mesh _baked;
     private GameObject _sphere;
     private GameObject _cube;
     private RectTransform _panelRect;
@@ -387,6 +412,16 @@ public class SimProbe : MonoBehaviour
         _sphere.transform.position = new Vector3(-1.2f, 2.5f, 0f);
         var rb = _sphere.AddComponent<Rigidbody>();
         rb.mass = 1.0f;
+        _contacts = _sphere.AddComponent<SimEvents>();
+        var trigger = new GameObject("Trigger").AddComponent<BoxCollider>();
+        trigger.isTrigger = true;
+        trigger.transform.position = new Vector3(-1.2f, 1f, 0f);
+
+        gameObject.AddComponent<AudioListener>();
+        _audio = gameObject.AddComponent<AudioSource>();
+        _audio.clip = AudioClip.Create("Clock", 96000, 1, 48000, false);
+        _audio.loop = true;
+        _audio.Play();
         var sphereMat = new Material(Shader.Find("Standard"));
         sphereMat.color = new Color(0.90f, 0.25f, 0.20f, 1f);
         _sphere.GetComponent<Renderer>().sharedMaterial = sphereMat;
@@ -408,6 +443,38 @@ public class SimProbe : MonoBehaviour
         _panelRect.anchorMax = new Vector2(1f, 1f);
         _panelRect.offsetMin = Vector2.zero;
         _panelRect.offsetMax = Vector2.zero;
+
+        _image = new GameObject("Indicator", typeof(RectTransform)).AddComponent<Image>();
+        _image.transform.SetParent(_panelRect, false);
+        _image.rectTransform.sizeDelta = new Vector2(48f, 16f);
+        _image.rectTransform.anchoredPosition = new Vector2(0f, 90f);
+
+        var rig = new GameObject("Rig");
+        _events = rig.AddComponent<SimEvents>();
+        var animator = rig.AddComponent<Animator>();
+        animator.cullingMode = AnimatorCullingMode.AlwaysAnimate;
+        _bone = new GameObject("Bone").transform;
+        _bone.SetParent(rig.transform, false);
+        _skin = rig.AddComponent<SkinnedMeshRenderer>();
+        var weight = new BoneWeight { boneIndex0 = 0, weight0 = 1f };
+        _skin.sharedMesh = new Mesh {
+            vertices = new[] { Vector3.zero, Vector3.up, Vector3.right },
+            triangles = new[] { 0, 1, 2 },
+            boneWeights = new[] { weight, weight, weight },
+            bindposes = new[] { Matrix4x4.identity },
+        };
+        _skin.sharedMesh.RecalculateNormals();
+        _skin.sharedMesh.RecalculateBounds();
+        _skin.bones = new[] { _bone };
+        _skin.sharedMaterial = cubeMat;
+        _baked = new Mesh();
+        var clip = new AnimationClip();
+        clip.SetCurve("Bone", typeof(Transform), "localPosition.y", AnimationCurve.Linear(0f, 0f, 2f, 2f));
+        clip.AddEvent(new AnimationEvent { time = 0.25f, functionName = "OnProbeEvent" });
+        _graph = PlayableGraph.Create("BoneAnimation");
+        var output = AnimationPlayableOutput.Create(_graph, "Bone", animator);
+        output.SetSourcePlayable(AnimationClipPlayable.Create(_graph, clip));
+        _graph.Play();
 
         // Verify GPU/rendering script objects allocate safely even before lazy GPU init.
         var sh = Shader.Find("Standard");
@@ -444,6 +511,7 @@ public class SimProbe : MonoBehaviour
     void Update()
     {
         updateCount++;
+        _image.color = (updateCount & 1) == 0 ? Color.cyan : Color.yellow;
         _cube.transform.Rotate(0f, 90f * Time.deltaTime, 45f * Time.deltaTime);
     }
 
@@ -465,16 +533,25 @@ public class SimProbe : MonoBehaviour
         }
         if (updateCount == 60)
         {
+            _skin.BakeMesh(_baked);
+            var point = new Vector2(Screen.width * 0.5f, Screen.height * 0.5f + 90f);
+            bool hit = RectTransformUtility.RectangleContainsScreenPoint(_image.rectTransform, point)
+                && _image.Raycast(point, null)
+                && !RectTransformUtility.RectangleContainsScreenPoint(_image.rectTransform, Vector2.zero);
             Debug.Log(string.Format(
                 CultureInfo.InvariantCulture,
-                "SIMPROBE_F60 fixed={0} upd={1} late={2} eof={3} t={4:F4} y={5:F5} sx={6:F3} sy={7:F3} cw={8:F1} ch={9:F1} safe={10}",
+                "SIMPROBE_F60 fixed={0} upd={1} late={2} eof={3} t={4:F4} y={5:F5} sx={6:F3} sy={7:F3} cw={8:F1} ch={9:F1} safe={10} " +
+                "coll={11} trig={12} anim={13} bone={14:F5} baked={15:F5} samples={16} hit={17} verts={18}",
                 fixedUpdateCount, updateCount, lateUpdateCount, endOfFrameCount,
-                Time.time, sphereY, screenX, screenY, canvasWidth, canvasHeight, gpuObjectsSafe));
+                Time.time, sphereY, screenX, screenY, canvasWidth, canvasHeight, gpuObjectsSafe,
+                _contacts.collisions, _contacts.triggers, _events.animationEvents, _bone.localPosition.y,
+                _baked.vertices[0].y, _audio.timeSamples, hit, _image.canvasRenderer.GetMesh().vertexCount));
         }
     }
 
     void OnDestroy()
     {
+        if (_graph.IsValid()) _graph.Destroy();
         if (_rt != null) _rt.Release();
         if (_cb != null) _cb.Release();
     }
@@ -964,6 +1041,10 @@ def main() -> int:
             shot_always = c_always.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
             png_always = base64.b64decode(shot_always["imageBase64"])
             assert_non_black_png(png_always)
+            # The changing indicator must actually reach the captured overlay.
+            width, _, pixels = decode_png_rgba(png_always)
+            center = 4 * (30 * width + width // 2)
+            assert pixels[center:center + 3] == bytes((0, 255, 255))
             assert shot_always["lazy_rendered"] is False
             assert shot_always["render_mode"] == "always"
             print(f"      render_mode=always: 60 frames in {step_a['wall_ms']:.1f} ms ({step_a['gpu_frames_rendered']} GPU frames)")
@@ -996,6 +1077,11 @@ def main() -> int:
             assert probe_od == probe_always, f"on_demand != always:\n  od={probe_od}\n  al={probe_always}"
             assert probe_none == probe_always, f"none != always:\n  none={probe_none}\n  al={probe_always}"
             assert probe_od["safe"] == "True"
+            assert int(probe_od["coll"]) > 0 and int(probe_od["trig"]) > 0, probe_od
+            assert int(probe_od["anim"]) == 1, probe_od
+            assert float(probe_od["bone"]) > 0.5 and probe_od["bone"] == probe_od["baked"], probe_od
+            assert 40000 < int(probe_od["samples"]) < 50000, probe_od
+            assert probe_od["hit"] == "True" and int(probe_od["verts"]) == 4, probe_od
             assert int(probe_od["fixed"]) > 0
             assert int(probe_od["upd"]) == 60
             assert int(probe_od["late"]) == 60
@@ -1018,8 +1104,7 @@ def main() -> int:
                 f"MAE={metrics['mae']:.4f}, median_block32={metrics['median_block32']:.4f}, "
                 f"max_block32={metrics['max_block32']:.4f} (backend={shot_od['renderer_backend']})"
             )
-            assert metrics["mae"] <= 1.0, f"Visual MAE too high: {metrics}"
-            assert metrics["max_block32"] <= 3.0, f"Localized max_block32 too high: {metrics}"
+            assert metrics["mae"] == metrics["median_block32"] == metrics["max_block32"] == 0, metrics
 
             # Immediately returns to zero-render fast stepping after screenshot!
             step_after = c_od.call_tool("play_step", {"frames": 600})
@@ -1083,7 +1168,7 @@ def main() -> int:
             f"      CLI `unbound run` frame-60 parity: MAE={run_metrics['mae']:.4f}, "
             f"median_block32={run_metrics['median_block32']:.4f}, max_block32={run_metrics['max_block32']:.4f}"
         )
-        assert run_metrics["mae"] <= 1.0 and run_metrics["max_block32"] <= 3.0, run_metrics
+        assert run_metrics["mae"] == run_metrics["median_block32"] == run_metrics["max_block32"] == 0, run_metrics
 
         # Explicit `--headless N --render-mode always` without captures must still initialize the
         # offscreen GPU renderer and submit all N GPU frames (unlike legacy `--headless N`).

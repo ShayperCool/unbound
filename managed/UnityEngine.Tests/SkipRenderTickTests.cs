@@ -97,6 +97,58 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SkippedFramesKeepScriptMeshesCurrentWithoutPreparingDrawGeometry()
+        {
+            var root = new GameObject("rig");
+            var bone = new GameObject("bone").transform;
+            bone.SetParent(root.transform, false);
+            var weight = new BoneWeight { weight0 = 1f };
+            var source = new Mesh
+            {
+                vertices = new[] { Vector3.zero, Vector3.up, Vector3.right },
+                triangles = new[] { 0, 1, 2 },
+                boneWeights = new[] { weight, weight, weight },
+                bindposes = new[] { Matrix4x4.identity },
+            };
+            var baked = new Mesh();
+            var skin = root.AddComponent<SkinnedMeshRenderer>();
+            skin.sharedMesh = source;
+            skin.bones = new[] { bone };
+            var image = new GameObject("image", typeof(RectTransform)).AddComponent<CanvasRenderer>();
+            int frame = Time.s_FrameCount;
+            try
+            {
+                image.SetMesh(source);
+                var draw = image.PrepareCanvasMesh(Color.white, false, Matrix4x4.identity);
+                for (int i = 1; i <= 3; i++)
+                {
+                    Time.s_FrameCount++;
+                    bone.localPosition = Vector3.up * i;
+                    SkinnedMeshRenderer.SkinningPass();
+                    skin.BakeMesh(baked);
+                    image.SetMesh(baked);
+                    FrameBuilder.SkipRenderFrame();
+                    Assert.Null(skin.m_Skinned);
+                    Assert.Equal(bone.localPosition, image.GetMesh().vertices[0]);
+                    Assert.Equal(Vector3.zero, draw.vertices[0]);
+                }
+                Assert.Same(draw, image.PrepareCanvasMesh(Color.white, false, Matrix4x4.identity));
+                var drawnSkin = skin.DrawGeometry(out _);
+                drawnSkin.EnsureNativeSkinReadback();
+                Assert.Equal(bone.localPosition, draw.vertices[0]);
+                Assert.Equal(bone.localPosition, drawnSkin.vertices[0]);
+            }
+            finally
+            {
+                Time.s_FrameCount = frame;
+                Object.DestroyImmediate(image.gameObject);
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(source);
+                Object.DestroyImmediate(baked);
+            }
+        }
+
+        [Fact]
         public unsafe void SkipRenderTickPreservesLifecycleEndOfFrameCameraAndCanvasWithoutGpuDraw()
         {
             var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);
