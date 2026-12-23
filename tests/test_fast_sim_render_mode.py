@@ -19,6 +19,12 @@ Verifies:
      device (`DISPLAY=""` and `VK_ICD_FILENAMES="/nonexistent"`), and
      `--render-mode=on-demand --software-gpu` renders a valid non-black PNG via CPU fallback
      when a software Vulkan/wgpu adapter (e.g. Mesa Lavapipe) is present.
+  5. Opt-in virtual wall clock (`--virtual-wall-clock`, `--virtual-clock-start`, MCP
+     `playmode`/`play_enter`/`set_render_mode`): advances `DateTime.Now`/`UtcNow`/`Today`
+     and `DateTimeOffset.Now`/`UtcNow` synchronously with virtual frame time (including
+     midnight `Today` rollover and `Time.timeScale = 0`), leaves `Stopwatch` strictly on real
+     time, preserves disabled-by-default behavior on a shared `--project-data` cache, and
+     maintains `always` vs `on_demand` visual + state parity.
 
 Usage:
     python3 tests/test_fast_sim_render_mode.py [--unbound /path/to/unbound]
@@ -618,6 +624,230 @@ def start_mcp_session(
     return client
 
 
+def parse_kv_line(text: str, marker: str) -> dict[str, str]:
+    for line in text.splitlines():
+        if marker in line:
+            out: dict[str, str] = {}
+            for tok in line.split():
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    out[k] = v
+            return out
+    raise AssertionError(f"{marker} line not found in output:\n{text[-2000:]}")
+
+
+def create_virtual_clock_fixture_project(root: Path) -> None:
+    """Creates a minimal Unity 6000.0.71f1 project probing DateTime/DateTimeOffset vs Stopwatch."""
+    (root / "Assets" / "Scenes").mkdir(parents=True)
+    (root / "Assets" / "Scripts").mkdir(parents=True)
+    (root / "Packages").mkdir(parents=True)
+    (root / "ProjectSettings").mkdir(parents=True)
+
+    (root / "ProjectSettings" / "ProjectVersion.txt").write_text(
+        "m_EditorVersion: 6000.0.71f1\n", encoding="utf-8"
+    )
+    (root / "Packages" / "manifest.json").write_text(
+        json.dumps({"dependencies": {}}, indent=2),
+        encoding="utf-8",
+    )
+    (root / "ProjectSettings" / "EditorBuildSettings.asset").write_text(
+        """%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1045 &1
+EditorBuildSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+  m_Scenes:
+  - enabled: 1
+    path: Assets/Scenes/Main.unity
+    guid: 33333333333333333333333333333333
+""",
+        encoding="utf-8",
+    )
+    (root / "ProjectSettings" / "TimeManager.asset").write_text(
+        """%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!5 &1
+TimeManager:
+  m_ObjectHideFlags: 0
+  Fixed Timestep: 0.02
+  Maximum Allowed Timestep: 0.33333334
+  m_TimeScale: 1
+  Maximum Particle Timestep: 0.03
+""",
+        encoding="utf-8",
+    )
+
+    script_guid = "44444444444444444444444444444444"
+    (root / "Assets" / "Scripts" / "VirtualClockProbe.cs").write_text(
+        """using System;
+using System.Diagnostics;
+using System.Globalization;
+using UnityEngine;
+using Debug = UnityEngine.Debug;
+
+public class VirtualClockProbe : MonoBehaviour
+{
+    private int _frame;
+    private DateTime _startUtc;
+    private Stopwatch _sw;
+    private DateTime _ts0StartUtc;
+    private float _ts0StartTime;
+    private double _ts0UtcDelta = -1.0;
+    private float _ts0TimeDelta = -1.0f;
+    private GameObject _cube;
+    private Material _cubeMat;
+
+    void Awake()
+    {
+        var lightGo = new GameObject("Sun");
+        var light = lightGo.AddComponent<Light>();
+        light.type = LightType.Directional;
+        light.intensity = 1.2f;
+        lightGo.transform.rotation = Quaternion.Euler(40f, -25f, 0f);
+
+        _cube = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        _cube.name = "ClockCube";
+        _cube.transform.position = new Vector3(0f, 0f, 0f);
+        _cube.transform.localScale = new Vector3(2.2f, 2.2f, 2.2f);
+        _cubeMat = new Material(Shader.Find("Standard"));
+        _cubeMat.color = new Color(0.25f, 0.70f, 0.90f, 1f);
+        _cube.GetComponent<Renderer>().sharedMaterial = _cubeMat;
+    }
+
+    void Update()
+    {
+        _frame++;
+        var utc = DateTime.UtcNow;
+        var now = DateTime.Now;
+        var today = DateTime.Today;
+        var dtoUtc = DateTimeOffset.UtcNow;
+        var dtoNow = DateTimeOffset.Now;
+
+        if (_frame == 1)
+        {
+            _startUtc = utc;
+            _sw = Stopwatch.StartNew();
+            Debug.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "VCLOCK_START utc={0:O} today={1:yyyy-MM-dd} now={2:yyyy-MM-ddTHH:mm:ss.fffffff} dto_utc={3:O} dto_now_utc={4:O}",
+                utc, today, now, dtoUtc.UtcDateTime, dtoNow.UtcDateTime));
+        }
+
+        // Freeze Time.timeScale = 0 for 60 frames (frames 121..180 = 1.0s @ 60 FPS) to prove
+        // VirtualWallClock advances independently of Time.timeScale.
+        if (_frame == 121)
+        {
+            _ts0StartUtc = utc;
+            _ts0StartTime = Time.time;
+            Time.timeScale = 0f;
+        }
+        else if (_frame == 181)
+        {
+            _ts0UtcDelta = (utc - _ts0StartUtc).TotalSeconds;
+            _ts0TimeDelta = Time.time - _ts0StartTime;
+            Time.timeScale = 1f;
+        }
+
+        double elapsedSec = (utc - _startUtc).TotalSeconds;
+        _cube.transform.rotation = Quaternion.Euler((float)(elapsedSec * 18.0), (float)(elapsedSec * 36.0), 0f);
+        float pulse = (float)(0.2 + 0.7 * Math.Abs(Math.Sin(elapsedSec * 0.5)));
+        _cubeMat.color = new Color(pulse, 0.45f, 1.0f - pulse * 0.5f, 1f);
+
+        if (_frame == 601)
+        {
+            Debug.Log(string.Format(
+                CultureInfo.InvariantCulture,
+                "VCLOCK_F600 utc={0:O} today={1:yyyy-MM-dd} now={2:yyyy-MM-ddTHH:mm:ss.fffffff} dto_utc={3:O} dto_now_utc={4:O} utc_delta={5:F3} ts0_utc_delta={6:F3} ts0_time_delta={7:F3} sw_ms={8:F2}",
+                utc, today, now, dtoUtc.UtcDateTime, dtoNow.UtcDateTime,
+                elapsedSec, _ts0UtcDelta, _ts0TimeDelta, _sw.Elapsed.TotalMilliseconds));
+        }
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    (root / "Assets" / "Scripts" / "VirtualClockProbe.cs.meta").write_text(
+        f"fileFormatVersion: 2\nguid: {script_guid}\nMonoImporter:\n  serializedVersion: 2\n",
+        encoding="utf-8",
+    )
+
+    scene_yaml = f"""%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!29 &1
+OcclusionCullingSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 2
+--- !u!104 &2
+RenderSettings:
+  m_ObjectHideFlags: 0
+  serializedVersion: 10
+  m_AmbientMode: 3
+  m_AmbientSkyColor: {{r: 0.35, g: 0.38, b: 0.45, a: 1}}
+--- !u!1 &100
+GameObject:
+  m_ObjectHideFlags: 0
+  serializedVersion: 6
+  m_Component:
+  - component: {{fileID: 101}}
+  - component: {{fileID: 102}}
+  - component: {{fileID: 103}}
+  m_Layer: 0
+  m_Name: Main Camera
+  m_TagString: MainCamera
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  serializedVersion: 2
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalPosition: {{x: 0, y: 0, z: -6}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!20 &102
+Camera:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  serializedVersion: 2
+  m_ClearFlags: 2
+  m_BackGroundColor: {{r: 0.12, g: 0.16, b: 0.24, a: 1}}
+  m_projectionMatrixMode: 1
+  m_FOVAxisMode: 0
+  field of view: 60
+  near clip plane: 0.3
+  far clip plane: 1000
+  m_NormalizedViewPortRect:
+    serializedVersion: 2
+    x: 0
+    y: 0
+    width: 1
+    height: 1
+  m_Depth: -1
+  m_CullingMask:
+    serializedVersion: 2
+    m_Bits: 4294967295
+  m_RenderingPath: -1
+  m_TargetTexture: {{fileID: 0}}
+  m_TargetDisplay: 0
+--- !u!114 &103
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_Script: {{fileID: 11500000, guid: {script_guid}, type: 3}}
+  m_Name: 
+  m_EditorClassIdentifier: 
+"""
+    (root / "Assets" / "Scenes" / "Main.unity").write_text(scene_yaml, encoding="utf-8")
+    (root / "Assets" / "Scenes" / "Main.unity.meta").write_text(
+        "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nDefaultImporter:\n",
+        encoding="utf-8",
+    )
+
+
 def parse_simprobe_line(entries: list[dict]) -> dict[str, str]:
     for entry in entries:
         msg = entry.get("message", "")
@@ -643,7 +873,7 @@ def main() -> int:
         project_data = tmp / "pdata"
         create_fixture_project(project)
 
-        print(f"[1/4] Fast-sim throughput & render_mode=none checks ({unbound_bin})...")
+        print(f"[1/5] Fast-sim throughput & render_mode=none checks ({unbound_bin})...")
         c_none = start_mcp_session(unbound_bin, project, project_data, "none")
         try:
             st = c_none.call_tool("session_status")
@@ -651,11 +881,12 @@ def main() -> int:
             assert st["rendererInitialized"] is False, st
             assert st["gpuFramesRendered"] == 0, st
 
-            # Enter play mode and pause so play_step controls exact frame count deterministically.
+            # Pause before entering Play mode (Unity Editor's Pause+Play semantics) so zero
+            # free-running frames execute before deterministic `play_step` calls.
+            c_none.call_tool("play_pause")
             enter = c_none.call_tool("play_enter", {"render_mode": "none", "fixed_fps": 60})
             assert enter["render_mode"] == "none"
             assert enter["renderer_initialized"] is False
-            c_none.call_tool("play_pause")
 
             # Screenshot in render_mode=none must fail cleanly with render_disabled.
             err = c_none.call_tool("screenshot", {}, expect_error=True)
@@ -715,14 +946,14 @@ def main() -> int:
         finally:
             c_none.close()
 
-        print("[2/4] Baseline render_mode=always (60 frames + screenshot)...")
+        print("[2/5] Baseline render_mode=always (60 frames + screenshot)...")
         c_always = start_mcp_session(unbound_bin, project, project_data, "always")
         try:
             st = c_always.call_tool("session_status")
             assert st["renderMode"] == "always"
             assert st["rendererInitialized"] is True
-            c_always.call_tool("play_enter", {"render_mode": "always", "fixed_fps": 60})
             c_always.call_tool("play_pause")
+            c_always.call_tool("play_enter", {"render_mode": "always", "fixed_fps": 60})
             step_a = c_always.call_tool("play_step", {"frames": 60})
             assert step_a["frames_stepped"] == 60
             assert step_a["gpu_frames_rendered"] >= 60, step_a
@@ -739,7 +970,7 @@ def main() -> int:
         finally:
             c_always.close()
 
-        print("[3/4] Lazy render_mode=on_demand parity + mid-session switching...")
+        print("[3/5] Lazy render_mode=on_demand parity + mid-session switching...")
         c_od = start_mcp_session(unbound_bin, project, project_data, "on-demand")
         try:
             st0 = c_od.call_tool("session_status")
@@ -747,8 +978,8 @@ def main() -> int:
             assert st0["rendererInitialized"] is False
             assert st0["gpuFramesRendered"] == 0
 
-            c_od.call_tool("play_enter", {"render_mode": "on_demand", "fixed_fps": 60})
             c_od.call_tool("play_pause")
+            c_od.call_tool("play_enter", {"render_mode": "on_demand", "fixed_fps": 60})
             step_od = c_od.call_tool("play_step", {"frames": 60})
             assert step_od["frames_stepped"] == 60
             assert step_od["gpu_frames_rendered"] == 0
@@ -819,7 +1050,7 @@ def main() -> int:
         finally:
             c_od.close()
 
-        print("[4/4] CLI `unbound run` parity, GPU-less resilience, and --software-gpu fallback...")
+        print("[4/5] CLI `unbound run` parity, GPU-less resilience, and --software-gpu fallback...")
         run_always_png = tmp / "run_always_f60.png"
         run_od_png = tmp / "run_od_f60.png"
         for mode_args, out_png in (
@@ -963,8 +1194,8 @@ def main() -> int:
                 env_override={"DISPLAY": ""},
             )
             try:
-                c_sw.call_tool("play_enter", {"render_mode": "on_demand", "fixed_fps": 60})
                 c_sw.call_tool("play_pause")
+                c_sw.call_tool("play_enter", {"render_mode": "on_demand", "fixed_fps": 60})
                 c_sw.call_tool("play_step", {"frames": 5})
                 shot_sw = c_sw.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
                 assert shot_sw["renderer_backend"] == "software", shot_sw
@@ -976,7 +1207,201 @@ def main() -> int:
         else:
             print("      (Skipping Lavapipe software-GPU test: no software Vulkan ICD found on host)")
 
-    print("ALL FAST-SIM / ON-DEMAND RENDER E2E CHECKS PASSED!")
+        print("[5/5] Opt-in --virtual-wall-clock, midnight rollover, Stopwatch isolation & MCP toggling...")
+        vc_project = tmp / "vc_proj"
+        vc_pdata = tmp / "vc_pdata"
+        create_virtual_clock_fixture_project(vc_project)
+        utc_env = os.environ.copy()
+        utc_env["TZ"] = "UTC"
+
+        # 5A: CLI --render-mode none --virtual-wall-clock --virtual-clock-start 2026-01-01T23:59:55Z
+        t0 = time.monotonic()
+        r_vc = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(vc_pdata),
+                "run",
+                "--project",
+                str(vc_project),
+                "--render-mode",
+                "none",
+                "--frames",
+                "601",
+                "--fixed-fps",
+                "60",
+                "--virtual-wall-clock",
+                "--virtual-clock-start",
+                "2026-01-01T23:59:55Z",
+                "--no-watch",
+            ],
+            capture_output=True,
+            text=True,
+            env=utc_env,
+            timeout=120,
+        )
+        vc_wall = time.monotonic() - t0
+        assert r_vc.returncode == 0, f"virtual-wall-clock run failed:\n{r_vc.stderr}"
+        vc_out = r_vc.stdout + "\n" + r_vc.stderr
+        vc_start = parse_kv_line(vc_out, "VCLOCK_START")
+        vc_end = parse_kv_line(vc_out, "VCLOCK_F600")
+        assert vc_start["utc"] == "2026-01-01T23:59:55.0000000Z", vc_start
+        assert vc_start["today"] == "2026-01-01", vc_start
+        assert vc_end["utc"] == "2026-01-02T00:00:05.0000000Z", vc_end
+        assert vc_end["today"] == "2026-01-02", vc_end
+        assert vc_end["now"] == "2026-01-02T00:00:05.0000000", vc_end
+        assert vc_end["dto_utc"] == "2026-01-02T00:00:05.0000000Z", vc_end
+        assert vc_end["dto_now_utc"] == "2026-01-02T00:00:05.0000000Z", vc_end
+        assert abs(float(vc_end["utc_delta"]) - 10.0) < 1e-3, vc_end
+        assert abs(float(vc_end["ts0_utc_delta"]) - 1.0) < 1e-3, vc_end
+        assert abs(float(vc_end["ts0_time_delta"])) < 1e-6, vc_end
+        assert float(vc_end["sw_ms"]) < 2000.0, f"Stopwatch must stay on real time, got {vc_end}"
+        print(
+            f"      CLI --virtual-wall-clock: +10.000s virtual (midnight rollover 2026-01-01 -> 2026-01-02), "
+            f"Time.timeScale=0 delta=+1.000s, Stopwatch={vc_end['sw_ms']}ms, total wall={vc_wall:.2f}s"
+        )
+
+        # 5B: Same project & shared --project-data WITHOUT --virtual-wall-clock -> real wall clock
+        r_real = subprocess.run(
+            [
+                str(unbound_bin),
+                "--project-data",
+                str(vc_pdata),
+                "run",
+                "--project",
+                str(vc_project),
+                "--render-mode",
+                "none",
+                "--frames",
+                "601",
+                "--fixed-fps",
+                "60",
+                "--no-watch",
+            ],
+            capture_output=True,
+            text=True,
+            env=utc_env,
+            timeout=120,
+        )
+        assert r_real.returncode == 0, f"disabled virtual-wall-clock control run failed:\n{r_real.stderr}"
+        real_out = r_real.stdout + "\n" + r_real.stderr
+        real_start = parse_kv_line(real_out, "VCLOCK_START")
+        real_end = parse_kv_line(real_out, "VCLOCK_F600")
+        assert real_start["utc"] != "2026-01-01T23:59:55.0000000Z", real_start
+        assert float(real_end["utc_delta"]) < 3.0, f"Disabled mode must use real wall clock, got {real_end}"
+        print(
+            f"      Shared-cache disabled control: real DateTime delta={real_end['utc_delta']}s "
+            f"(Stopwatch={real_end['sw_ms']}ms)"
+        )
+
+        # 5C: always vs on-demand pixel + state parity with --virtual-wall-clock
+        vc_always_png = tmp / "vc_always_f601.png"
+        vc_od_png = tmp / "vc_od_f601.png"
+        vc_states: list[dict[str, str]] = []
+        for mode_args, out_png in (
+            (["--headless", "601", "--render-mode", "always", "--screenshot", str(vc_always_png)], vc_always_png),
+            (["--render-mode", "on-demand", "--frames", "601", "--screenshot", str(vc_od_png)], vc_od_png),
+        ):
+            r = subprocess.run(
+                [
+                    str(unbound_bin),
+                    "--project-data",
+                    str(vc_pdata),
+                    "run",
+                    "--project",
+                    str(vc_project),
+                    "--size",
+                    "320x240",
+                    "--fixed-fps",
+                    "60",
+                    "--virtual-wall-clock",
+                    "--virtual-clock-start",
+                    "2026-01-01T23:59:55Z",
+                    "--no-watch",
+                    *mode_args,
+                ],
+                capture_output=True,
+                text=True,
+                env=utc_env,
+                timeout=120,
+            )
+            assert r.returncode == 0, f"virtual-wall-clock {mode_args} failed:\n{r.stderr}"
+            st_line = parse_kv_line(r.stdout + "\n" + r.stderr, "VCLOCK_F600")
+            st_line.pop("sw_ms", None)
+            vc_states.append(st_line)
+        assert vc_states[0] == vc_states[1], f"always vs on-demand state mismatch: {vc_states}"
+        vc_metrics = compare_png_metrics(vc_always_png.read_bytes(), vc_od_png.read_bytes())
+        assert vc_metrics["mae"] <= 1.0 and vc_metrics["max_block32"] <= 3.0, vc_metrics
+        print(
+            f"      Virtual-clock always vs on-demand parity: MAE={vc_metrics['mae']:.4f}, "
+            f"max_block32={vc_metrics['max_block32']:.4f}"
+        )
+
+        # 5D: MCP live toggling via playmode(action='enter') & playmode(action='set_render_mode')
+        c_vc = start_mcp_session(
+            unbound_bin,
+            vc_project,
+            vc_pdata,
+            "on-demand",
+            env_override={"TZ": "UTC"},
+        )
+        try:
+            st0 = c_vc.call_tool("session_status")
+            assert st0["virtualWallClock"] is False, st0
+            assert st0.get("virtualClockUtc") is None, st0
+
+            c_vc.call_tool("play_pause")
+            ent = c_vc.call_tool(
+                "playmode",
+                {
+                    "action": "enter",
+                    "render_mode": "on_demand",
+                    "fixed_fps": 60,
+                    "virtual_wall_clock": True,
+                    "virtual_clock_start": "2026-01-01T23:59:55Z",
+                },
+            )
+            assert ent["virtual_wall_clock"] is True, ent
+            assert ent["virtual_clock_start"] == "2026-01-01T23:59:55Z", ent
+
+            step_res = c_vc.call_tool("play_step", {"frames": 601})
+            assert step_res["frames_stepped"] == 601
+            assert step_res["gpu_frames_rendered"] == 0
+            assert step_res["virtual_wall_clock"] is True
+            assert str(step_res["virtual_clock_utc"]).startswith("2026-01-02T00:00:05"), step_res
+
+            logs_vc = c_vc.call_tool("console_read", {"search": "VCLOCK_F600", "limit": 10})
+            mcp_end = parse_kv_line("\n".join(e.get("message", "") for e in logs_vc["entries"]), "VCLOCK_F600")
+            assert mcp_end["utc"] == "2026-01-02T00:00:05.0000000Z", mcp_end
+            assert mcp_end["today"] == "2026-01-02", mcp_end
+            assert float(mcp_end["sw_ms"]) < 2000.0, mcp_end
+
+            # Verify screenshot parity against CLI always screenshot!
+            shot_mcp = c_vc.call_tool("screenshot", {"source": "game_view", "width": 320, "height": 240})
+            mcp_metrics = compare_png_metrics(vc_always_png.read_bytes(), base64.b64decode(shot_mcp["imageBase64"]))
+            assert mcp_metrics["mae"] <= 1.0 and mcp_metrics["max_block32"] <= 3.0, mcp_metrics
+
+            # Disable mid-session, then re-enable with null anchor (dynamic real UTC).
+            off = c_vc.call_tool("playmode", {"action": "set_render_mode", "virtual_wall_clock": False})
+            assert off["virtual_wall_clock"] is False
+            assert off.get("virtual_clock_utc") is None
+
+            dyn = c_vc.call_tool(
+                "playmode",
+                {"action": "set_render_mode", "virtual_wall_clock": True, "virtual_clock_start": None},
+            )
+            assert dyn["virtual_wall_clock"] is True
+            assert dyn.get("virtual_clock_start") is None
+            assert dyn.get("virtual_clock_utc") is not None
+            assert not str(dyn["virtual_clock_utc"]).startswith("2026-01-02T"), dyn
+            print(
+                f"      MCP live virtual wall clock verified (utc={step_res['virtual_clock_utc']}, "
+                f"screenshot MAE={mcp_metrics['mae']:.4f})"
+            )
+        finally:
+            c_vc.close()
+
+    print("ALL FAST-SIM / ON-DEMAND RENDER & VIRTUAL WALL CLOCK E2E CHECKS PASSED!")
     return 0
 
 
