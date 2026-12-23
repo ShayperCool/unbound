@@ -1008,6 +1008,25 @@ const NOISE_GRAD3: [[f64; 3]; 16] = [
     [0.0, -1.0, -1.0],
 ];
 
+// In 3D the two Z corners of each column differ by one permutation index.
+// Fold the final hash into the gradient table so both loads are independent
+// of a second lookup. Repeat index zero to handle a column spanning 255..0.
+static NOISE_Z_GRADIENTS: [[f64; 3]; 257] = {
+    let mut gradients = [[0.0; 3]; 257];
+    let mut i = 0;
+    while i < gradients.len() {
+        gradients[i] = NOISE_GRAD3[(NOISE_PERM[i & 255] & 15) as usize];
+        i += 1;
+    }
+    gradients
+};
+
+#[inline(always)]
+fn noise_z_pair(hash: i32, z: i32) -> ([f64; 3], [f64; 3]) {
+    let i = (hash.wrapping_add(z) & 255) as usize;
+    (NOISE_Z_GRADIENTS[i], NOISE_Z_GRADIENTS[i + 1])
+}
+
 #[inline(always)]
 fn noise_hash(x: i32) -> i32 {
     NOISE_PERM[(x & 255) as usize] as i32
@@ -1108,21 +1127,16 @@ pub fn perlin_derivative_3d_xy(qx: f32, qy: f32, qz: f32, frequency: f32) -> (f3
     let px0 = noise_hash(lx);
     let px1 = noise_hash(lx.wrapping_add(1));
     let ly1 = ly.wrapping_add(1);
-    let lz1 = lz.wrapping_add(1);
 
     let py00 = noise_hash(px0.wrapping_add(ly));
     let py10 = noise_hash(px1.wrapping_add(ly));
     let py01 = noise_hash(px0.wrapping_add(ly1));
     let py11 = noise_hash(px1.wrapping_add(ly1));
 
-    let g000 = NOISE_GRAD3[(noise_hash(py00.wrapping_add(lz)) & 15) as usize];
-    let g100 = NOISE_GRAD3[(noise_hash(py10.wrapping_add(lz)) & 15) as usize];
-    let g010 = NOISE_GRAD3[(noise_hash(py01.wrapping_add(lz)) & 15) as usize];
-    let g110 = NOISE_GRAD3[(noise_hash(py11.wrapping_add(lz)) & 15) as usize];
-    let g001 = NOISE_GRAD3[(noise_hash(py00.wrapping_add(lz1)) & 15) as usize];
-    let g101 = NOISE_GRAD3[(noise_hash(py10.wrapping_add(lz1)) & 15) as usize];
-    let g011 = NOISE_GRAD3[(noise_hash(py01.wrapping_add(lz1)) & 15) as usize];
-    let g111 = NOISE_GRAD3[(noise_hash(py11.wrapping_add(lz1)) & 15) as usize];
+    let (g000, g001) = noise_z_pair(py00, lz);
+    let (g100, g101) = noise_z_pair(py10, lz);
+    let (g010, g011) = noise_z_pair(py01, lz);
+    let (g110, g111) = noise_z_pair(py11, lz);
 
     let tx1 = tx - 1.0;
     let ty1 = ty - 1.0;
@@ -3139,6 +3153,21 @@ mod tests {
             216
         );
         assert_eq!(offset_of!(NativeStepConfig, collision_planes), 220);
+    }
+
+    #[test]
+    fn adjacent_noise_gradients_preserve_wrapping_lattice_hashes() {
+        for hash in 0..256 {
+            for z in [i32::MIN, -257, -1, 0, 1, 255, i32::MAX] {
+                let (lo, hi) = noise_z_pair(hash, z);
+                let cell = hash.wrapping_add(z);
+                assert_eq!(lo, NOISE_GRAD3[(noise_hash(cell) & 15) as usize]);
+                assert_eq!(
+                    hi,
+                    NOISE_GRAD3[(noise_hash(cell.wrapping_add(1)) & 15) as usize]
+                );
+            }
+        }
     }
 
     #[test]
