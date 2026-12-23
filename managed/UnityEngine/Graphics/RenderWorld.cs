@@ -965,6 +965,7 @@ namespace Unbound.Runtime
 
         internal static void ResetAll()
         {
+            SpriteRenderer.ClearPendingBounds();
             s_ResetEpoch++;
             s_DynamicRenderers.Clear();
             s_MeshBoundRenderers.Clear();
@@ -1129,6 +1130,7 @@ namespace Unbound.Runtime
 
         internal static void UnregisterRenderer(Renderer renderer)
         {
+            if (renderer is SpriteRenderer sprite) sprite.RemovePendingBounds();
             renderer.m_HasNativeWorldBounds = false;
             int dynIdx = renderer.m_DynamicListIndex;
             if (dynIdx >= 0)
@@ -1455,6 +1457,7 @@ namespace Unbound.Runtime
                 slot = renderer.m_NativeRenderSlot;
             }
             if (slot < 0) return false;
+            if (renderer is SpriteRenderer sprite) sprite.FlushPendingBounds();
             Transform.SyncJobs();
             Vector3 c = default, e = default;
             if (api->RendererGetWorldBounds(
@@ -1552,6 +1555,7 @@ namespace Unbound.Runtime
             var api = s_Api;
             if (api == null) return;
             if (!RenderRegistry.Renderers.EnsureNativeSynced()) return;
+            SpriteRenderer.FlushAllPendingBounds();
             SyncDirtyMeshBoundsIfNeeded();
             if (s_DynamicRenderers.Count == 0 || cullingMask == 0) return;
 
@@ -1798,6 +1802,7 @@ namespace Unbound.Runtime
             bounds = default;
             var api = s_Api;
             if (api == null || api->ComputeShadowCasterBounds == null) return false;
+            SpriteRenderer.FlushAllPendingBounds();
             Transform.SyncJobs();
             Vector3 c = default, e = default;
             fixed (NativeShadowCasterBoundsParams* p = &parameters)

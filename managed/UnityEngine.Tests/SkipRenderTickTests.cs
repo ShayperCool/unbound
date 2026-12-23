@@ -44,6 +44,59 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void SkippedSpriteBoundsCoalesceUntilQueryOrCullAndRespectOverrides()
+        {
+            var skip = typeof(PlayerLoopDriver).GetField("s_SkipRenderThisFrame", StaticPrivate);
+            var previous = skip.GetValue(null);
+            var a = new GameObject("deformed").AddComponent<SpriteRenderer>();
+            var b = new GameObject("disabled").AddComponent<SpriteRenderer>();
+            var c = new GameObject("overridden").AddComponent<SpriteRenderer>();
+            try
+            {
+                Assert.True(RenderRegistry.Renderers.EnsureNativeSynced());
+                skip.SetValue(null, true);
+                var latest = new Bounds(Vector3.right, Vector3.one);
+                a.SetDeformedLocalAABB(default);
+                b.SetDeformedLocalAABB(default);
+                c.SetDeformedLocalAABB(default);
+                a.SetDeformedLocalAABB(latest);
+                Assert.True(a.HasPendingBounds);
+                Assert.Equal(latest, a.bounds);
+                Assert.True(a.HasPendingBounds);
+                b.enabled = false;
+                Assert.False(b.HasPendingBounds);
+                c.localBounds = latest;
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(a, out var queried));
+                Assert.Equal(latest, queried);
+                Assert.False(a.HasPendingBounds);
+                Assert.True(c.HasPendingBounds);
+
+                var next = new Bounds(Vector3.up, Vector3.one * 2);
+                a.SetDeformedLocalAABB(next);
+                RenderWorldNative.SyncDynamicRenderers(uint.MaxValue, true, true);
+                Assert.False(a.HasPendingBounds);
+                Assert.False(c.HasPendingBounds);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(a, out queried));
+                Assert.Equal(next, queried);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(c, out queried));
+                Assert.Equal(latest, queried);
+                a.SetDeformedLocalAABB(default);
+                skip.SetValue(null, false);
+                a.SetDeformedLocalAABB(latest);
+                Assert.False(a.HasPendingBounds);
+                Assert.True(RenderWorldNative.TryGetRendererWorldBounds(a, out queried));
+                Assert.Equal(latest, queried);
+            }
+            finally
+            {
+                skip.SetValue(null, previous);
+                Object.DestroyImmediate(a.gameObject);
+                Object.DestroyImmediate(b.gameObject);
+                Object.DestroyImmediate(c.gameObject);
+            }
+        }
+
+        [Fact]
         public unsafe void SkipRenderTickPreservesLifecycleEndOfFrameCameraAndCanvasWithoutGpuDraw()
         {
             var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);

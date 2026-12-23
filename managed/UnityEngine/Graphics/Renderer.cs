@@ -1605,18 +1605,63 @@ namespace UnityEngine
             }
         }
 
+        // A deformer can set bounds repeatedly between captures. Keep one pending
+        // entry per sprite without allocating or retaining disabled renderers.
+        static SpriteRenderer s_PendingBounds;
+        SpriteRenderer m_PreviousBounds, m_NextBounds;
+        internal bool HasPendingBounds => m_PreviousBounds is not null || ReferenceEquals(s_PendingBounds, this);
+
         internal void SyncSpriteLocalBounds()
         {
             if (m_NativeRenderSlot < 0 || LocalBoundsOverride.HasValue) return;
-            if (!m_NativeDynamicBounds)
-            {
-                var lb = GetLocalBounds();
-                RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
-            }
-            else
+            if (m_NativeDynamicBounds)
             {
                 RenderWorldNative.InvalidateDynamicSync();
+                return;
             }
+            if (PlayerLoopDriver.SkipRenderThisFrame)
+            {
+                if (HasPendingBounds) return;
+                m_NextBounds = s_PendingBounds;
+                if (m_NextBounds is not null) m_NextBounds.m_PreviousBounds = this;
+                s_PendingBounds = this;
+                return;
+            }
+            RemovePendingBounds();
+            PublishLocalBounds();
+        }
+
+        void PublishLocalBounds()
+        {
+            var lb = GetLocalBounds();
+            RenderWorldNative.UpdateRendererLocalBounds(this, in lb);
+        }
+
+        internal void RemovePendingBounds()
+        {
+            if (!HasPendingBounds) return;
+            if (m_PreviousBounds is null) s_PendingBounds = m_NextBounds;
+            else m_PreviousBounds.m_NextBounds = m_NextBounds;
+            if (m_NextBounds is not null) m_NextBounds.m_PreviousBounds = m_PreviousBounds;
+            m_PreviousBounds = m_NextBounds = null;
+        }
+
+        internal void FlushPendingBounds()
+        {
+            if (!HasPendingBounds) return;
+            RemovePendingBounds();
+            if (m_NativeRenderSlot >= 0 && !m_NativeDynamicBounds && !LocalBoundsOverride.HasValue)
+                PublishLocalBounds();
+        }
+
+        internal static void FlushAllPendingBounds()
+        {
+            while (s_PendingBounds is { } sprite) sprite.FlushPendingBounds();
+        }
+
+        internal static void ClearPendingBounds()
+        {
+            while (s_PendingBounds is { } sprite) sprite.RemovePendingBounds();
         }
 
         static Vector2 SpriteSize(Sprite sprite) => new Vector2(sprite.rect.width / sprite.pixelsPerUnit, sprite.rect.height / sprite.pixelsPerUnit);
