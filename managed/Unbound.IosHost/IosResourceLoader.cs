@@ -60,6 +60,7 @@ namespace Unbound.IosHost
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
             AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+            AssetDatabaseRuntime.Importers["compute"] = ImportPackedComputeShader;
 
             // Seed standard Unity default InputManager axes first so uGUI StandaloneInputModule
             // does not throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset
@@ -79,7 +80,8 @@ namespace Unbound.IosHost
                 new Input.InputAxis { Name = "Cancel", Positive = "escape", AltPositive = "joystick button 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
             });
 
-            LoadResourcesIndex(dataDir ?? "");
+            if (!LoadResourcesIndex(dataDir ?? ""))
+                GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
 
             // Ensure ProjectInfo.Features enables legacy UnityEngine.UI GUID remapping.
             ProjectInfo.Features.Add("ImplicitUguiReferences");
@@ -219,12 +221,13 @@ namespace Unbound.IosHost
             }
         }
 
-        static void LoadResourcesIndex(string dataDir)
+        static bool LoadResourcesIndex(string dataDir)
         {
             string indexPath = Path.Combine(dataDir, "unbound", "resources.json");
             if (!File.Exists(indexPath))
-                return;
+                return false;
 
+            bool appliedProjectSettings = false;
             try
             {
                 string json = File.ReadAllText(indexPath);
@@ -280,12 +283,14 @@ namespace Unbound.IosHost
                 if (root.TryGetProperty("project_settings", out var psObj) && psObj.ValueKind == JsonValueKind.Object)
                 {
                     ApplyPackedProjectSettings(psObj);
+                    appliedProjectSettings = true;
                 }
             }
             catch (Exception e)
             {
                 Debug.LogWarning($"Unbound iOS: failed loading resources index: {e.Message}");
             }
+            return appliedProjectSettings;
         }
 
         static void ApplyPackedProjectSettings(JsonElement ps)
@@ -326,6 +331,7 @@ namespace Unbound.IosHost
                 Time.s_TimeScale = tsv;
             if (ps.TryGetProperty("color_space", out var cs) && cs.TryGetInt32(out var csv))
                 QualitySettings.s_ColorSpace = csv == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
+            GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
             if (ps.TryGetProperty("transparency_sort_mode", out var tsm) && tsm.TryGetInt32(out var tsmv))
                 UnityEngine.Rendering.GraphicsSettings.transparencySortMode = (TransparencySortMode)tsmv;
             if (ps.TryGetProperty("transparency_sort_axis", out var tsa) && tsa.ValueKind == JsonValueKind.Array && tsa.GetArrayLength() == 3)
@@ -420,28 +426,30 @@ namespace Unbound.IosHost
         {
             string name = Path.GetFileNameWithoutExtension(info.Path);
             if (string.IsNullOrEmpty(name)) name = info.Guid;
-            AudioClip clip = null;
-            if (Native.HasAudio && !string.IsNullOrEmpty(info.Guid))
-            {
-                try
-                {
-                    clip = AudioClip.FromImport(info.Guid, name);
-                }
-                catch
-                {
-                    clip = null;
-                }
-            }
-            if (clip == null)
-            {
-                using (ObjectRegistry.AsAssets())
-                {
-                    clip = AudioClip.Create(name, 1, 1, 44100, stream: false);
-                    clip.IsPersistentAsset = true;
-                }
-            }
+            if (!Native.HasAudio)
+                throw new InvalidOperationException(
+                    $"Unbound iOS: cannot import AudioClip '{info.Path}' (guid={info.Guid}): native audio backend is unavailable.");
+            if (string.IsNullOrEmpty(info.Guid))
+                throw new InvalidOperationException(
+                    $"Unbound iOS: cannot import AudioClip '{info.Path}': missing asset GUID.");
+            var clip = AudioClip.FromImport(info.Guid, name);
             var file = new LoadedFile { MainObject = clip };
-            file.Objects[8300000] = clip;
+            file.Objects[AudioClipImporter.AudioClipFileId] = clip;
+            return file;
+        }
+
+        static LoadedFile ImportPackedComputeShader(AssetDatabaseRuntime.AssetInfo info)
+        {
+            string path = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
+            string name = Path.GetFileNameWithoutExtension(path);
+            string source = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
+                ? h
+                : (!string.IsNullOrEmpty(info.File) && File.Exists(info.File)
+                    ? File.ReadAllText(info.File)
+                    : "");
+            var shader = UnityEngine.ComputeShader.FromFile(path, name, source);
+            var file = new LoadedFile { MainObject = shader };
+            file.Objects[ComputeShaderImporter.FileId] = shader;
             return file;
         }
 

@@ -675,8 +675,9 @@ namespace Unbound.IosHost
             Application.TargetFrameRateChanged = null;
             try
             {
-                Lifecycle.BroadcastByObject(m => m.OnApplicationQuit, null);
-                Application.Internal_Quitting();
+                PlayerLoopDriver.Quit();
+                Transform.SyncJobs();
+                TransformWorldNative.DrainLeakedHeaders();
             }
             catch (Exception e)
             {
