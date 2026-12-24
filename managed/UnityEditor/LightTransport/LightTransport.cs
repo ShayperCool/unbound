@@ -470,11 +470,34 @@ namespace UnityEngine.LightTransport
             WorldId = id;
         }
 
-        void ReleaseWorld()
+        internal static Action<ulong> s_TestReleaseHook;
+
+        static void ReleaseWorldHandle(ulong id)
+        {
+            if (id == 0) return;
+            var hook = s_TestReleaseHook;
+            if (hook != null)
+            {
+                hook(id);
+                return;
+            }
+            if (Native.IsReady)
+                Native.Call("light-transport-release", JsonSerializer.Serialize(new { worldId = id }));
+        }
+
+        void ReleaseWorld(bool fromFinalizer = false)
         {
             ulong id = Interlocked.Exchange(ref WorldId, 0);
-            if (id != 0 && Native.IsReady)
-                Native.Call("light-transport-release", JsonSerializer.Serialize(new { worldId = id }));
+            if (id == 0) return;
+            if (fromFinalizer)
+            {
+                // Finalizers run on the GC thread where JSON serialization and native FFI calls
+                // must not run; defer release to the main thread.
+                Unbound.Runtime.MainThreadContext.Instance.Post(
+                    static state => ReleaseWorldHandle((ulong)state), id);
+                return;
+            }
+            ReleaseWorldHandle(id);
         }
 
         public void Dispose()
@@ -483,7 +506,7 @@ namespace UnityEngine.LightTransport
             GC.SuppressFinalize(this);
         }
 
-        ~RadeonRaysWorld() => ReleaseWorld();
+        ~RadeonRaysWorld() => ReleaseWorld(fromFinalizer: true);
     }
 
     public unsafe static partial class InputExtraction
