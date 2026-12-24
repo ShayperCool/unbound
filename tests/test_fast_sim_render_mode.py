@@ -310,6 +310,7 @@ def create_fixture_project(root: Path) -> None:
             "com.unity.modules.ui": "1.0.0",
             "com.unity.modules.audio": "1.0.0",
             "com.unity.modules.animation": "1.0.0",
+            "com.unity.modules.particlesystem": "1.0.0",
             "com.unity.ugui": "2.0.0",
         }}, indent=2),
         encoding="utf-8",
@@ -355,10 +356,12 @@ using UnityEngine.UI;
 
 public class SimEvents : MonoBehaviour
 {
-    public int collisions, triggers, animationEvents;
+    public int collisions, triggers, animationEvents, becameVisible, becameInvisible;
     void OnCollisionEnter(Collision collision) => collisions++;
     void OnTriggerEnter(Collider other) => triggers++;
     void OnProbeEvent() => animationEvents++;
+    void OnBecameVisible() => becameVisible++;
+    void OnBecameInvisible() => becameInvisible++;
 }
 
 public class SimProbe : MonoBehaviour
@@ -374,11 +377,14 @@ public class SimProbe : MonoBehaviour
     public float canvasHeight;
     public bool gpuObjectsSafe;
 
-    private SimEvents _contacts, _events;
-    private PlayableGraph _graph;
+    private SimEvents _contacts, _events, _visEvents;
+    private PlayableGraph _graph, _culledGraph, _hiddenGraph;
     private AudioSource _audio;
     private SkinnedMeshRenderer _skin;
-    private Transform _bone;
+    private Transform _bone, _culledBone, _hiddenBone;
+    private ParticleSystem _psIn, _psOut;
+    private GameObject _visProbe;
+    private Renderer _visRenderer;
     private Image _image;
     private Mesh _baked;
     private GameObject _sphere;
@@ -476,6 +482,76 @@ public class SimProbe : MonoBehaviour
         output.SetSourcePlayable(AnimationClipPlayable.Create(_graph, clip));
         _graph.Play();
 
+        // Visibility-culled Animator (CullUpdateTransforms) in view + out-of-view control.
+        var culledClip = new AnimationClip();
+        culledClip.SetCurve("Bone", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 2f, 2f));
+        var culledRig = new GameObject("CulledRig");
+        culledRig.transform.position = new Vector3(0f, 0f, 0f);
+        var culledMesh = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        culledMesh.transform.SetParent(culledRig.transform, false);
+        culledMesh.transform.localScale = new Vector3(0.4f, 0.4f, 0.4f);
+        culledMesh.GetComponent<Renderer>().sharedMaterial = cubeMat;
+        _culledBone = new GameObject("Bone").transform;
+        _culledBone.SetParent(culledRig.transform, false);
+        var culledAnim = culledRig.AddComponent<Animator>();
+        culledAnim.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+        _culledGraph = PlayableGraph.Create("CulledBoneAnimation");
+        AnimationPlayableOutput.Create(_culledGraph, "CulledBone", culledAnim)
+            .SetSourcePlayable(AnimationClipPlayable.Create(_culledGraph, culledClip));
+        _culledGraph.Play();
+
+        var hiddenRig = new GameObject("HiddenRig");
+        hiddenRig.transform.position = new Vector3(0f, 0f, -50f);
+        var hiddenMesh = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        hiddenMesh.transform.SetParent(hiddenRig.transform, false);
+        hiddenMesh.GetComponent<Renderer>().sharedMaterial = cubeMat;
+        _hiddenBone = new GameObject("Bone").transform;
+        _hiddenBone.SetParent(hiddenRig.transform, false);
+        var hiddenAnim = hiddenRig.AddComponent<Animator>();
+        hiddenAnim.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+        _hiddenGraph = PlayableGraph.Create("HiddenBoneAnimation");
+        AnimationPlayableOutput.Create(_hiddenGraph, "HiddenBone", hiddenAnim)
+            .SetSourcePlayable(AnimationClipPlayable.Create(_hiddenGraph, culledClip));
+        _hiddenGraph.Play();
+
+        // Visibility-culled ParticleSystem (PauseAndCatchup) in view + out-of-view control.
+        var psInGo = new GameObject("PsInView");
+        psInGo.transform.position = new Vector3(0f, 0.5f, 0f);
+        _psIn = psInGo.AddComponent<ParticleSystem>();
+        _psIn.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+        _psIn.useAutoRandomSeed = false;
+        _psIn.randomSeed = 1234u;
+        var psInMain = _psIn.main;
+        psInMain.cullingMode = ParticleSystemCullingMode.PauseAndCatchup;
+        psInMain.startSpeed = 0f;
+        var psInEm = _psIn.emission;
+        psInEm.rateOverTime = 60f;
+        psInGo.GetComponent<ParticleSystemRenderer>().sharedMaterial = cubeMat;
+        _psIn.Play();
+
+        var psOutGo = new GameObject("PsOutOfView");
+        psOutGo.transform.position = new Vector3(0f, 0.5f, -50f);
+        _psOut = psOutGo.AddComponent<ParticleSystem>();
+        _psOut.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+        _psOut.useAutoRandomSeed = false;
+        _psOut.randomSeed = 1234u;
+        var psOutMain = _psOut.main;
+        psOutMain.cullingMode = ParticleSystemCullingMode.PauseAndCatchup;
+        psOutMain.startSpeed = 0f;
+        var psOutEm = _psOut.emission;
+        psOutEm.rateOverTime = 60f;
+        psOutGo.GetComponent<ParticleSystemRenderer>().sharedMaterial = cubeMat;
+        _psOut.Play();
+
+        // Moving renderer exercising OnBecameVisible -> OnBecameInvisible -> OnBecameVisible.
+        _visProbe = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        _visProbe.name = "VisProbe";
+        _visProbe.transform.position = new Vector3(-2.5f, 0.5f, 0f);
+        _visProbe.transform.localScale = new Vector3(0.3f, 0.3f, 0.3f);
+        _visRenderer = _visProbe.GetComponent<Renderer>();
+        _visRenderer.sharedMaterial = sphereMat;
+        _visEvents = _visProbe.AddComponent<SimEvents>();
+
         // Verify GPU/rendering script objects allocate safely even before lazy GPU init.
         var sh = Shader.Find("Standard");
         _mat = new Material(sh);
@@ -513,6 +589,8 @@ public class SimProbe : MonoBehaviour
         updateCount++;
         _image.color = (updateCount & 1) == 0 ? Color.cyan : Color.yellow;
         _cube.transform.Rotate(0f, 90f * Time.deltaTime, 45f * Time.deltaTime);
+        if (updateCount == 20) _visProbe.transform.position = new Vector3(0f, 0f, -50f);
+        else if (updateCount == 40) _visProbe.transform.position = new Vector3(-2.5f, 0.5f, 0f);
     }
 
     void LateUpdate()
@@ -541,17 +619,22 @@ public class SimProbe : MonoBehaviour
             Debug.Log(string.Format(
                 CultureInfo.InvariantCulture,
                 "SIMPROBE_F60 fixed={0} upd={1} late={2} eof={3} t={4:F4} y={5:F5} sx={6:F3} sy={7:F3} cw={8:F1} ch={9:F1} safe={10} " +
-                "coll={11} trig={12} anim={13} bone={14:F5} baked={15:F5} samples={16} hit={17} verts={18}",
+                "coll={11} trig={12} anim={13} bone={14:F5} baked={15:F5} samples={16} hit={17} verts={18} " +
+                "cbone={19:F5} hbone={20:F5} psin={21} psout={22} vis={23} invis={24} isvis={25}",
                 fixedUpdateCount, updateCount, lateUpdateCount, endOfFrameCount,
                 Time.time, sphereY, screenX, screenY, canvasWidth, canvasHeight, gpuObjectsSafe,
                 _contacts.collisions, _contacts.triggers, _events.animationEvents, _bone.localPosition.y,
-                _baked.vertices[0].y, _audio.timeSamples, hit, _image.canvasRenderer.GetMesh().vertexCount));
+                _baked.vertices[0].y, _audio.timeSamples, hit, _image.canvasRenderer.GetMesh().vertexCount,
+                _culledBone.localPosition.x, _hiddenBone.localPosition.x, _psIn.particleCount, _psOut.particleCount,
+                _visEvents.becameVisible, _visEvents.becameInvisible, _visRenderer.isVisible));
         }
     }
 
     void OnDestroy()
     {
         if (_graph.IsValid()) _graph.Destroy();
+        if (_culledGraph.IsValid()) _culledGraph.Destroy();
+        if (_hiddenGraph.IsValid()) _hiddenGraph.Destroy();
         if (_rt != null) _rt.Release();
         if (_cb != null) _cb.Release();
     }
@@ -1080,6 +1163,9 @@ def main() -> int:
             assert int(probe_od["coll"]) > 0 and int(probe_od["trig"]) > 0, probe_od
             assert int(probe_od["anim"]) == 1, probe_od
             assert float(probe_od["bone"]) > 0.5 and probe_od["bone"] == probe_od["baked"], probe_od
+            assert float(probe_od["cbone"]) > 0.5 and float(probe_od["hbone"]) == 0.0, probe_od
+            assert int(probe_od["psin"]) > int(probe_od["psout"]) + 20, probe_od
+            assert int(probe_od["vis"]) == 2 and int(probe_od["invis"]) == 1 and probe_od["isvis"] == "True", probe_od
             assert 40000 < int(probe_od["samples"]) < 50000, probe_od
             assert probe_od["hit"] == "True" and int(probe_od["verts"]) == 4, probe_od
             assert int(probe_od["fixed"]) > 0

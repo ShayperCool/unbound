@@ -672,13 +672,27 @@ namespace Unbound.Runtime
 
         /// <summary>The camera's culling frustum cut at the shadow distance: near corners
         /// (-x-y, +x-y, +x+y, -x+y), then the far ones.</summary>
-        static bool ShadowFrustum(CullingData data, Span<Vector3> corners)
+        static bool ShadowFrustum(CullingData data, Span<Vector3> corners) =>
+            TryBuildShadowFrustumCorners(data.Camera, in data.Parameters, data.Parameters.shadowDistance, corners);
+
+        internal static bool TryBuildShadowFrustum(Camera camera, in ScriptableCullingParameters parameters, float shadowDistance,
+            Span<Vector3> corners, Span<Plane> faces, out Vector3 center)
         {
-            var camera = data.Camera;
+            if (!TryBuildShadowFrustumCorners(camera, in parameters, shadowDistance, corners))
+            {
+                center = Vector3.zero;
+                return false;
+            }
+            FacePlanes(corners, faces, out center);
+            return true;
+        }
+
+        static bool TryBuildShadowFrustumCorners(Camera camera, in ScriptableCullingParameters parameters, float shadowDistance, Span<Vector3> corners)
+        {
             float near = camera.nearClipPlane;
-            float distance = Mathf.Min(data.Parameters.shadowDistance, camera.farClipPlane);
+            float distance = Mathf.Min(shadowDistance, camera.farClipPlane);
             if (!(distance > near)) return false;
-            var inverse = data.Parameters.cullingMatrix.inverseDoublePrecision;
+            var inverse = parameters.cullingMatrix.inverseDoublePrecision;
             var view = camera.worldToCameraMatrix;
             for (int i = 0; i < 4; i++)
             {
@@ -705,6 +719,8 @@ namespace Unbound.Runtime
         {
             0x2010, 0x5021, 0x3032, 0x4003, 0x2154, 0x5165, 0x3176, 0x4147, 0x4240, 0x5251, 0x3562, 0x4373,
         };
+
+        internal static ReadOnlySpan<int> Edges => s_Edges;
 
         /// <summary>The frustum's six faces as planes facing inward.</summary>
         static void FacePlanes(ReadOnlySpan<Vector3> corners, Span<Plane> planes, out Vector3 center)
@@ -756,7 +772,7 @@ namespace Unbound.Runtime
         }
 
         /// <summary>A spot light's cone as a square pyramid: its apex, then the far corners.</summary>
-        static void FillSpotPoints(Light light, Span<Vector3> points)
+        internal static void FillSpotPoints(Light light, Span<Vector3> points)
         {
             var t = light.transform;
             Vector3 apex = t.position, forward = t.forward, right = t.right, up = t.up;
@@ -770,7 +786,7 @@ namespace Unbound.Runtime
             points[4] = far - right * half + up * half;
         }
 
-        static int FillPyramidPlanes(ReadOnlySpan<Vector3> p, Span<Plane> planes)
+        internal static int FillPyramidPlanes(ReadOnlySpan<Vector3> p, Span<Plane> planes)
         {
             var center = (p[0] + p[1] + p[2] + p[3] + p[4]) / 5f;
             int count = 0;
@@ -788,14 +804,14 @@ namespace Unbound.Runtime
             return plane.GetDistanceToPoint(inside) < 0f ? plane.flipped : plane;
         }
 
-        static bool SphereOutside(ReadOnlySpan<Plane> planes, Vector3 center, float radius)
+        internal static bool SphereOutside(ReadOnlySpan<Plane> planes, Vector3 center, float radius)
         {
             for (int i = 0; i < planes.Length; i++)
                 if (planes[i].GetDistanceToPoint(center) < -radius) return true;
             return false;
         }
 
-        static bool PointsOutside(ReadOnlySpan<Plane> planes, ReadOnlySpan<Vector3> points)
+        internal static bool PointsOutside(ReadOnlySpan<Plane> planes, ReadOnlySpan<Vector3> points)
         {
             for (int i = 0; i < planes.Length; i++)
             {
@@ -807,7 +823,7 @@ namespace Unbound.Runtime
             return false;
         }
 
-        static bool BoxOutside(ReadOnlySpan<Plane> planes, Bounds bounds)
+        internal static bool BoxOutside(ReadOnlySpan<Plane> planes, Bounds bounds)
         {
             var c = bounds.center;
             var e = bounds.extents;

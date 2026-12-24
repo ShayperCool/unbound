@@ -2,6 +2,9 @@ using System;
 using System.Collections;
 using System.Reflection;
 using Unbound.Runtime;
+using UnityEngine.Animations;
+using UnityEngine.Playables;
+using UnityEngine.Rendering;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -334,6 +337,466 @@ namespace UnityEngine.Tests
             {
                 Immediate.Queued.Clear();
                 EditorSession.InteractiveEditMode = prevInteractive;
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                PlayerLoopDriver.CurrentLoop = prevLoop;
+            }
+        }
+
+        sealed class VisibilityCallbackTracker : MonoBehaviour
+        {
+            public int BecameVisibleCount;
+            public int BecameInvisibleCount;
+
+            void OnBecameVisible() => BecameVisibleCount++;
+            void OnBecameInvisible() => BecameInvisibleCount++;
+        }
+
+        sealed class CountingRenderPipeline : RenderPipeline
+        {
+            public int RenderCalls;
+            protected override void Render(ScriptableRenderContext context, Camera[] cameras) => RenderCalls++;
+        }
+
+        sealed class CountingPipelineAsset : RenderPipelineAsset
+        {
+            public CountingRenderPipeline Pipeline;
+            public float shadowDistance { get; set; } = 30f;
+            public bool supportsMainLightShadows { get; set; } = true;
+            public bool supportsAdditionalLightShadows { get; set; } = true;
+            protected override RenderPipeline CreatePipeline() => Pipeline = new CountingRenderPipeline();
+        }
+
+        static Mesh CreateUnitCubeMesh()
+        {
+            var mesh = new Mesh
+            {
+                vertices = new[]
+                {
+                    new Vector3(-0.5f, -0.5f, -0.5f),
+                    new Vector3(0.5f, -0.5f, -0.5f),
+                    new Vector3(0.5f, 0.5f, -0.5f),
+                    new Vector3(-0.5f, 0.5f, -0.5f),
+                    new Vector3(-0.5f, -0.5f, 0.5f),
+                    new Vector3(0.5f, -0.5f, 0.5f),
+                    new Vector3(0.5f, 0.5f, 0.5f),
+                    new Vector3(-0.5f, 0.5f, 0.5f),
+                },
+                triangles = new[] { 0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7 },
+            };
+            mesh.RecalculateBounds();
+            return mesh;
+        }
+
+        static AnimationClip CreateBoneSlideClip()
+        {
+            var clip = new AnimationClip();
+            clip.SetCurve("Bone", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 1f, 2f));
+            clip.wrapMode = WrapMode.Loop;
+            return clip;
+        }
+
+        static unsafe void StepSkippedFrames(byte[] keys, int count)
+        {
+            fixed (byte* pKeys = keys)
+            {
+                for (int i = 0; i < count; i++)
+                {
+                    var input = new FrameInput
+                    {
+                        RealDeltaTime = 1.0 / 60.0,
+                        ScreenWidth = 640,
+                        ScreenHeight = 360,
+                        Focused = 1,
+                        Keys = pKeys,
+                        FixedStep = 1.0 / 60.0,
+                        EditorFlags = FrameInput.EditorFlagSkipRender,
+                    };
+                    PlayerLoopDriver.Tick(&input);
+                }
+            }
+        }
+
+        [Fact]
+        public void SkipRenderTickUpdatesVisibilityAnimatorsParticlesAndCullingGroupsWithoutGpuDraw()
+        {
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);
+            var prevBooted = bootedField.GetValue(null);
+            var prevLoop = PlayerLoopDriver.CurrentLoop;
+            bool prevPlaying = EditorSession.IsPlaying;
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            GameObject camGo = null;
+            GameObject visGo = null;
+            GameObject animInGo = null;
+            GameObject animOutGo = null;
+            GameObject psInGo = null;
+            GameObject psOutGo = null;
+            Mesh cube = null;
+            AnimationClip clip = null;
+            PlayableGraph graphIn = default;
+            PlayableGraph graphOut = default;
+            CullingGroup group = null;
+            try
+            {
+                GraphicsSettings.defaultRenderPipeline = null;
+                FrameBuilder.EnsureRegistered();
+                CanvasSystem.EnsureRegistered();
+                PlayerLoopDriver.CurrentLoop = PlayerLoopDriver.DefaultLoop();
+                bootedField.SetValue(null, true);
+                EditorSession.IsPlaying = true;
+
+                camGo = new GameObject("Main Camera") { tag = "MainCamera" };
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                cam.fieldOfView = 60f;
+
+                cube = CreateUnitCubeMesh();
+
+                visGo = new GameObject("VisibilitySubject");
+                visGo.transform.position = Vector3.zero;
+                visGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                var visRenderer = visGo.AddComponent<MeshRenderer>();
+                var tracker = visGo.AddComponent<VisibilityCallbackTracker>();
+
+                // CullingGroup with sphere 0 inside frustum and sphere 1 behind camera.
+                group = new CullingGroup();
+                group.targetCamera = cam;
+                var spheres = new[]
+                {
+                    new BoundingSphere(Vector3.zero, 1f),
+                    new BoundingSphere(new Vector3(0f, 0f, -50f), 1f),
+                };
+                group.SetBoundingSpheres(spheres);
+                group.SetBoundingSphereCount(spheres.Length);
+
+                // In-view and out-of-view Animators using CullUpdateTransforms.
+                clip = CreateBoneSlideClip();
+                animInGo = new GameObject("AnimInView");
+                animInGo.transform.position = Vector3.zero;
+                var boneIn = new GameObject("Bone").transform;
+                boneIn.SetParent(animInGo.transform, false);
+                var meshInGo = new GameObject("Mesh");
+                meshInGo.transform.SetParent(animInGo.transform, false);
+                meshInGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                meshInGo.AddComponent<MeshRenderer>();
+                var animatorIn = animInGo.AddComponent<Animator>();
+                animatorIn.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+                graphIn = PlayableGraph.Create("skip-in");
+                graphIn.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
+                AnimationPlayableOutput.Create(graphIn, "anim", animatorIn)
+                    .SetSourcePlayable(AnimationClipPlayable.Create(graphIn, clip));
+                graphIn.Play();
+
+                animOutGo = new GameObject("AnimOutOfView");
+                animOutGo.transform.position = new Vector3(0f, 0f, -50f);
+                var boneOut = new GameObject("Bone").transform;
+                boneOut.SetParent(animOutGo.transform, false);
+                var meshOutGo = new GameObject("Mesh");
+                meshOutGo.transform.SetParent(animOutGo.transform, false);
+                meshOutGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                meshOutGo.AddComponent<MeshRenderer>();
+                var animatorOut = animOutGo.AddComponent<Animator>();
+                animatorOut.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+                graphOut = PlayableGraph.Create("skip-out");
+                graphOut.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
+                AnimationPlayableOutput.Create(graphOut, "anim", animatorOut)
+                    .SetSourcePlayable(AnimationClipPlayable.Create(graphOut, clip));
+                graphOut.Play();
+
+                // In-view and out-of-view ParticleSystems using PauseAndCatchup.
+                psInGo = new GameObject("PsInView");
+                psInGo.transform.position = Vector3.zero;
+                var psIn = psInGo.AddComponent<ParticleSystem>();
+                var mainIn = psIn.main;
+                mainIn.cullingMode = ParticleSystemCullingMode.PauseAndCatchup;
+                mainIn.startSpeed = 0f;
+                var emIn = psIn.emission;
+                emIn.rateOverTime = 120f;
+                psIn.Play();
+
+                psOutGo = new GameObject("PsOutOfView");
+                psOutGo.transform.position = new Vector3(0f, 0f, -50f);
+                var psOut = psOutGo.AddComponent<ParticleSystem>();
+                var mainOut = psOut.main;
+                mainOut.cullingMode = ParticleSystemCullingMode.PauseAndCatchup;
+                mainOut.startSpeed = 0f;
+                var emOut = psOut.emission;
+                emOut.rateOverTime = 120f;
+                psOut.Play();
+
+                long flushesBefore = GfxStream.FlushCount;
+                var keys = new byte[64];
+                StepSkippedFrames(keys, 5);
+                int outParticlesAt5 = psOut.particleCount;
+                int inParticlesAt5 = psIn.particleCount;
+                StepSkippedFrames(keys, 15);
+
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                Assert.True(visRenderer.isVisible, "In-view renderer must be visible during skipped ticks");
+                Assert.Equal(1, tracker.BecameVisibleCount);
+                Assert.Equal(0, tracker.BecameInvisibleCount);
+                Assert.True(group.IsVisible(0), "In-view CullingGroup sphere must be visible during skipped ticks");
+                Assert.False(group.IsVisible(1), "Out-of-view CullingGroup sphere must remain invisible");
+                Assert.True(boneIn.localPosition.x > 0.1f, $"In-view CullUpdateTransforms bone must advance, got x={boneIn.localPosition.x}");
+                Assert.Equal(0f, boneOut.localPosition.x, 4);
+                Assert.True(psIn.particleCount > inParticlesAt5 + 10, $"In-view PauseAndCatchup ParticleSystem must keep emitting, got {inParticlesAt5} -> {psIn.particleCount}");
+                Assert.Equal(outParticlesAt5, psOut.particleCount);
+
+                // Control: moving subject and sphere 0 behind the camera must trigger OnBecameInvisible
+                // and clear isVisible during subsequent skipped ticks (not stay stale).
+                visGo.transform.position = new Vector3(0f, 0f, -50f);
+                spheres[0].position = new Vector3(0f, 0f, -50f);
+                StepSkippedFrames(keys, 2);
+
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                Assert.False(visRenderer.isVisible, "Renderer moved out of frustum must become invisible during skipped ticks");
+                Assert.Equal(1, tracker.BecameInvisibleCount);
+                Assert.False(group.IsVisible(0), "CullingGroup sphere moved out of frustum must become invisible");
+
+                // Moving back into view must fire OnBecameVisible again.
+                visGo.transform.position = Vector3.zero;
+                StepSkippedFrames(keys, 1);
+                Assert.True(visRenderer.isVisible);
+                Assert.Equal(2, tracker.BecameVisibleCount);
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+            }
+            finally
+            {
+                group?.Dispose();
+                if (graphIn.IsValid()) graphIn.Destroy();
+                if (graphOut.IsValid()) graphOut.Destroy();
+                if (psOutGo != null) Object.DestroyImmediate(psOutGo);
+                if (psInGo != null) Object.DestroyImmediate(psInGo);
+                if (animOutGo != null) Object.DestroyImmediate(animOutGo);
+                if (animInGo != null) Object.DestroyImmediate(animInGo);
+                if (visGo != null) Object.DestroyImmediate(visGo);
+                if (camGo != null) Object.DestroyImmediate(camGo);
+                if (cube != null) Object.DestroyImmediate(cube);
+                if (clip != null) Object.DestroyImmediate(clip);
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                PlayerLoopDriver.CurrentLoop = prevLoop;
+            }
+        }
+
+        [Fact]
+        public void SkipRenderTickUpdatesSrpVisibilityWithoutInvokingRenderPipeline()
+        {
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);
+            var prevBooted = bootedField.GetValue(null);
+            var prevLoop = PlayerLoopDriver.CurrentLoop;
+            bool prevPlaying = EditorSession.IsPlaying;
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            CountingPipelineAsset asset = null;
+            GameObject camGo = null;
+            GameObject inGo = null;
+            GameObject outGo = null;
+            GameObject psGo = null;
+            Mesh cube = null;
+            try
+            {
+                asset = ScriptableObject.CreateInstance<CountingPipelineAsset>();
+                GraphicsSettings.defaultRenderPipeline = asset;
+                FrameBuilder.EnsureRegistered();
+                CanvasSystem.EnsureRegistered();
+                PlayerLoopDriver.CurrentLoop = PlayerLoopDriver.DefaultLoop();
+                bootedField.SetValue(null, true);
+                EditorSession.IsPlaying = true;
+
+                camGo = new GameObject("Main Camera") { tag = "MainCamera" };
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                cam.fieldOfView = 60f;
+
+                cube = CreateUnitCubeMesh();
+                inGo = new GameObject("SrpInView");
+                inGo.transform.position = Vector3.zero;
+                inGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                var rIn = inGo.AddComponent<MeshRenderer>();
+                var tracker = inGo.AddComponent<VisibilityCallbackTracker>();
+
+                outGo = new GameObject("SrpOutOfView");
+                outGo.transform.position = new Vector3(0f, 0f, -50f);
+                outGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                var rOut = outGo.AddComponent<MeshRenderer>();
+
+                psGo = new GameObject("SrpPsInView");
+                psGo.transform.position = Vector3.zero;
+                var ps = psGo.AddComponent<ParticleSystem>();
+                var main = ps.main;
+                main.cullingMode = ParticleSystemCullingMode.PauseAndCatchup;
+                main.startSpeed = 0f;
+                var em = ps.emission;
+                em.rateOverTime = 120f;
+                ps.Play();
+
+                long flushesBefore = GfxStream.FlushCount;
+                var keys = new byte[64];
+                StepSkippedFrames(keys, 15);
+
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                Assert.Equal(0, asset.Pipeline?.RenderCalls ?? 0);
+                Assert.True(rIn.isVisible, "In-view SRP renderer must be visible during skipped ticks");
+                Assert.False(rOut.isVisible, "Out-of-view SRP renderer must stay invisible");
+                Assert.Equal(1, tracker.BecameVisibleCount);
+                Assert.True(ps.particleCount > 0, $"In-view SRP PauseAndCatchup ParticleSystem must emit, got {ps.particleCount}");
+
+                // Move out of frustum and verify OnBecameInvisible triggers under SRP skip-render.
+                inGo.transform.position = new Vector3(0f, 0f, -50f);
+                StepSkippedFrames(keys, 2);
+                Assert.False(rIn.isVisible);
+                Assert.Equal(1, tracker.BecameInvisibleCount);
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                Assert.Equal(0, asset.Pipeline?.RenderCalls ?? 0);
+            }
+            finally
+            {
+                if (psGo != null) Object.DestroyImmediate(psGo);
+                if (outGo != null) Object.DestroyImmediate(outGo);
+                if (inGo != null) Object.DestroyImmediate(inGo);
+                if (camGo != null) Object.DestroyImmediate(camGo);
+                if (cube != null) Object.DestroyImmediate(cube);
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                if (asset != null) Object.DestroyImmediate(asset);
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                PlayerLoopDriver.CurrentLoop = prevLoop;
+            }
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public void SkipRenderTickUpdatesOffCameraShadowCasterVisibilityAndAnimators(bool useSrp)
+        {
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);
+            var prevBooted = bootedField.GetValue(null);
+            var prevLoop = PlayerLoopDriver.CurrentLoop;
+            bool prevPlaying = EditorSession.IsPlaying;
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevShadows = QualitySettings.shadows;
+            float prevShadowDist = QualitySettings.shadowDistance;
+            CountingPipelineAsset asset = null;
+            GameObject camGo = null;
+            GameObject lightGo = null;
+            GameObject casterGo = null;
+            GameObject noCastGo = null;
+            Mesh cube = null;
+            AnimationClip clip = null;
+            PlayableGraph casterGraph = default;
+            PlayableGraph noCastGraph = default;
+            try
+            {
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 30f;
+                if (useSrp)
+                {
+                    asset = ScriptableObject.CreateInstance<CountingPipelineAsset>();
+                    asset.shadowDistance = 30f;
+                    asset.supportsMainLightShadows = true;
+                    GraphicsSettings.defaultRenderPipeline = asset;
+                }
+                else
+                {
+                    GraphicsSettings.defaultRenderPipeline = null;
+                }
+
+                FrameBuilder.EnsureRegistered();
+                CanvasSystem.EnsureRegistered();
+                PlayerLoopDriver.CurrentLoop = PlayerLoopDriver.DefaultLoop();
+                bootedField.SetValue(null, true);
+                EditorSession.IsPlaying = true;
+
+                camGo = new GameObject("Main Camera") { tag = "MainCamera" };
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                cam.fieldOfView = 60f;
+
+                // Overhead directional light casting shadows straight down into the camera's view.
+                lightGo = new GameObject("Sun");
+                lightGo.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+                var sun = lightGo.AddComponent<Light>();
+                sun.type = LightType.Directional;
+                sun.intensity = 1f;
+                sun.shadows = LightShadows.Soft;
+
+                cube = CreateUnitCubeMesh();
+                clip = CreateBoneSlideClip();
+
+                // Positioned directly above the view frustum (y=12, z=0 -> outside 60 deg FOV at distance 10,
+                // where frustum half-height is ~5.77), so it is ONLY visible as a directional shadow caster.
+                casterGo = new GameObject("OffCameraShadowCaster");
+                casterGo.transform.position = new Vector3(0f, 12f, 0f);
+                casterGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                var casterRenderer = casterGo.AddComponent<MeshRenderer>();
+                casterRenderer.shadowCastingMode = ShadowCastingMode.On;
+                var casterBone = new GameObject("Bone").transform;
+                casterBone.SetParent(casterGo.transform, false);
+                var casterAnim = casterGo.AddComponent<Animator>();
+                casterAnim.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+                casterGraph = PlayableGraph.Create("SkipShadowCasterAnim");
+                AnimationPlayableOutput.Create(casterGraph, "Anim", casterAnim)
+                    .SetSourcePlayable(AnimationClipPlayable.Create(casterGraph, clip));
+                casterGraph.Play();
+
+                // Control at the exact same off-camera position with ShadowCastingMode.Off.
+                noCastGo = new GameObject("OffCameraNonCaster");
+                noCastGo.transform.position = new Vector3(0f, 12f, 0f);
+                noCastGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                var noCastRenderer = noCastGo.AddComponent<MeshRenderer>();
+                noCastRenderer.shadowCastingMode = ShadowCastingMode.Off;
+                var noCastBone = new GameObject("Bone").transform;
+                noCastBone.SetParent(noCastGo.transform, false);
+                var noCastAnim = noCastGo.AddComponent<Animator>();
+                noCastAnim.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
+                noCastGraph = PlayableGraph.Create("SkipNonCasterAnim");
+                AnimationPlayableOutput.Create(noCastGraph, "Anim", noCastAnim)
+                    .SetSourcePlayable(AnimationClipPlayable.Create(noCastGraph, clip));
+                noCastGraph.Play();
+
+                long flushesBefore = GfxStream.FlushCount;
+                var keys = new byte[64];
+                StepSkippedFrames(keys, 15);
+
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+                if (useSrp) Assert.Equal(0, asset.Pipeline?.RenderCalls ?? 0);
+                Assert.True(casterRenderer.isVisible, "Off-camera shadow caster must be visible during skipped ticks");
+                Assert.True(casterBone.localPosition.x > 0.2f,
+                    $"Off-camera shadow caster CullUpdateTransforms bone must advance, got {casterBone.localPosition.x}");
+                Assert.False(noCastRenderer.isVisible, "Off-camera ShadowCastingMode.Off control must stay invisible");
+                Assert.Equal(0f, noCastBone.localPosition.x, 4);
+
+                // Control: disabling shadows makes the off-camera caster invisible.
+                if (useSrp) asset.supportsMainLightShadows = false;
+                else QualitySettings.shadows = ShadowQuality.Disable;
+                StepSkippedFrames(keys, 2);
+                Assert.False(casterRenderer.isVisible, "Off-camera caster must become invisible when shadows are disabled");
+                Assert.Equal(flushesBefore, GfxStream.FlushCount);
+            }
+            finally
+            {
+                if (casterGraph.IsValid()) casterGraph.Destroy();
+                if (noCastGraph.IsValid()) noCastGraph.Destroy();
+                if (noCastGo != null) Object.DestroyImmediate(noCastGo);
+                if (casterGo != null) Object.DestroyImmediate(casterGo);
+                if (lightGo != null) Object.DestroyImmediate(lightGo);
+                if (camGo != null) Object.DestroyImmediate(camGo);
+                if (clip != null) Object.DestroyImmediate(clip);
+                if (cube != null) Object.DestroyImmediate(cube);
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                if (asset != null) Object.DestroyImmediate(asset);
                 EditorSession.IsPlaying = prevPlaying;
                 bootedField.SetValue(null, prevBooted);
                 PlayerLoopDriver.CurrentLoop = prevLoop;

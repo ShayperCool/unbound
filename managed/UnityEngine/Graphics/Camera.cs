@@ -213,7 +213,7 @@ namespace UnityEngine
             return list;
         }
 
-        static void CollectActiveInto(List<Camera> list)
+        internal static void CollectActiveInto(List<Camera> list)
         {
             for (int i = 0; i < s_Enabled.Count; i++)
             {
