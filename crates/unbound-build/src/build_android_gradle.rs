@@ -1,6 +1,10 @@
 //! Gradle, EDM4U, `.androidlib`, `google-services.json`, rich `AndroidManifest.xml` merging,
 //! `PluginImporter` Android metadata filtering, and `com.unity3d.player` / `com.unbound.android`
 //! Java compatibility layer for `unbound build android`.
+use crate::build_android::android_incremental::{
+    self, AAR_EXTRACT_CACHE_FORMAT_VERSION, GRADLE_OUTPUT_CACHE_FORMAT_VERSION,
+    ICON_CACHE_FORMAT_VERSION, SurgicalSync,
+};
 use crate::build_android::{AndroidAbi, AndroidToolchain};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -478,6 +482,7 @@ pub fn collect_android_sdk_plugins_for_roots(
     out.google_services_json = find_google_services_json(project_root);
 
     // 3. Discover `.androidlib` folders across `Assets/` and resolved packages (skipping `Editor/`).
+    let mut used_aar_extract_dirs: BTreeSet<String> = BTreeSet::new();
     let mut androidlib_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_androidlibs: BTreeSet<PathBuf> = BTreeSet::new();
     for root in &scan_roots {
@@ -513,6 +518,7 @@ pub fn collect_android_sdk_plugins_for_roots(
                         &wanted_abis,
                         aar_extract_root,
                         out.androidlibs.len(),
+                        &mut used_aar_extract_dirs,
                     )?;
                     // Also record native `.so`s from `.androidlib` for `manifest.json` preload list.
                     for (abi, libs) in &lib.native_libs {
@@ -676,13 +682,20 @@ pub fn collect_android_sdk_plugins_for_roots(
                 "kt" => out.kotlin_sources.push(path.to_path_buf()),
                 "aar" => {
                     out.aars.push(path.to_path_buf());
-                    let dir = aar_extract_root.join(format!("aar_{aar_index}"));
+                    let dir_name = format!("aar_{aar_index}");
                     aar_index += 1;
+                    used_aar_extract_dirs.insert(dir_name.clone());
+                    let dir = aar_extract_root.join(dir_name);
                     extract_aar_into_plugins(path, &dir, &wanted_abis, &mut out)?;
                 }
                 _ => {}
             }
         }
+    }
+
+    // Prune stale AAR extraction directories left over from removed plugins.
+    if aar_extract_root.is_dir() {
+        android_incremental::prune_other_entries_in_dir(aar_extract_root, &used_aar_extract_dirs);
     }
 
     // Also include `.androidlib` extracted artifacts in direct-mode lists so direct APK builds
@@ -710,6 +723,7 @@ fn collect_androidlib_module(
     wanted_abis: &BTreeSet<&str>,
     aar_extract_root: &Path,
     index: usize,
+    used_aar_extract_dirs: &mut BTreeSet<String>,
 ) -> Result<AndroidLibModule> {
     let raw_name = dir
         .file_name()
@@ -767,9 +781,12 @@ fn collect_androidlib_module(
             "kt" => kotlin_sources.push(p.to_path_buf()),
             "jar" => jars.push(p.to_path_buf()),
             "aar" => {
+                let sub_idx = aars.len();
                 aars.push(p.to_path_buf());
                 // Also inspect `.aar` inside `.androidlib` for native `.so` names.
-                let extract_dir = aar_extract_root.join(format!("androidlib_{index}_aar"));
+                let dir_name = format!("androidlib_{index}_aar_{sub_idx}");
+                used_aar_extract_dirs.insert(dir_name.clone());
+                let extract_dir = aar_extract_root.join(dir_name);
                 let mut temp = AndroidSdkPlugins::default();
                 let _ = extract_aar_into_plugins(p, &extract_dir, wanted_abis, &mut temp);
                 for (abi, libs) in temp.native_libs {
@@ -812,24 +829,39 @@ fn extract_aar_into_plugins(
     wanted_abis: &BTreeSet<&str>,
     out: &mut AndroidSdkPlugins,
 ) -> Result<()> {
-    fs::create_dir_all(dest)?;
-    let file = File::open(aar_path).with_context(|| format!("opening {}", aar_path.display()))?;
-    let mut archive = ZipArchive::new(file)?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
-        let Some(rel) = entry.enclosed_name() else {
-            continue;
-        };
-        let target = dest.join(&rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&target)?;
-            continue;
+    let aar_hash = android_incremental::hash_file_blake3(aar_path)?;
+    let expected_stamp = format!("v{AAR_EXTRACT_CACHE_FORMAT_VERSION}:{aar_hash}\n");
+    let stamp_path = dest.join(".unbound-aar-hash");
+    let up_to_date = stamp_path.is_file()
+        && fs::read_to_string(&stamp_path)
+            .ok()
+            .is_some_and(|s| s == expected_stamp);
+
+    if !up_to_date {
+        if dest.exists() {
+            fs::remove_dir_all(dest)?;
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
+        fs::create_dir_all(dest)?;
+        let file =
+            File::open(aar_path).with_context(|| format!("opening {}", aar_path.display()))?;
+        let mut archive = ZipArchive::new(file)?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i)?;
+            let Some(rel) = entry.enclosed_name() else {
+                continue;
+            };
+            let target = dest.join(&rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&target)?;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = File::create(&target)?;
+            std::io::copy(&mut entry, &mut out_file)?;
         }
-        let mut out_file = File::create(&target)?;
-        std::io::copy(&mut entry, &mut out_file)?;
+        android_incremental::atomic_write_bytes(&stamp_path, expected_stamp.as_bytes())?;
     }
 
     let classes_jar = dest.join("classes.jar");
@@ -1964,22 +1996,66 @@ pub fn write_full_java_compat_layer(java_root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Copies a `.java` or `.kt` source file into `java_root/<package-path>/<file_name>` by inspecting
-/// its `package ...;` declaration so Gradle and `javac` always see a valid package layout.
-pub fn copy_jvm_source_with_package_layout(src: &Path, java_root: &Path) -> Result<PathBuf> {
+/// Schedules the Java compatibility layer sources into a [`SurgicalSync`] under `prefix`
+/// (e.g. `"java"` or `"unbound_compat/src/main/java"`).
+pub(crate) fn stage_full_java_compat_layer_into(
+    sync: &mut SurgicalSync,
+    prefix: &str,
+) -> Result<()> {
+    let files = [
+        (
+            "com/unity3d/player/IUnityPlayerLifecycleEvents.java",
+            IUNITY_PLAYER_LIFECYCLE_EVENTS_JAVA,
+        ),
+        (
+            "com/unity3d/player/IPermissionRequestCallbacks.java",
+            IPERMISSION_REQUEST_CALLBACKS_JAVA,
+        ),
+        ("com/unity3d/player/UnityPlayer.java", UNITY_PLAYER_JAVA),
+        (
+            "com/unity3d/player/UnityPlayerActivity.java",
+            UNITY_PLAYER_ACTIVITY_JAVA,
+        ),
+        (
+            "com/unbound/android/UnboundProxyHandler.java",
+            UNBOUND_PROXY_HANDLER_JAVA,
+        ),
+    ];
+    for (rel, content) in files {
+        let full = if prefix.is_empty() {
+            rel.to_string()
+        } else {
+            format!("{prefix}/{rel}")
+        };
+        sync.add_bytes(&full, content.as_bytes())?;
+    }
+    Ok(())
+}
+
+/// Computes the package-layout relative path (`<pkg/path>/<file_name>`) for a `.java`/`.kt` file.
+pub(crate) fn jvm_source_package_rel_path(src: &Path) -> Result<String> {
     let file_name = src
         .file_name()
+        .and_then(|n| n.to_str())
         .ok_or_else(|| anyhow!("invalid JVM source path {}", src.display()))?;
     let pkg_rel = fs::read_to_string(src)
         .ok()
         .and_then(|text| extract_jvm_package(&text))
         .map(|pkg| pkg.replace('.', "/"));
-    let dest_dir = match pkg_rel {
-        Some(rel) => java_root.join(rel),
-        None => java_root.to_path_buf(),
-    };
-    fs::create_dir_all(&dest_dir)?;
-    let dest = dest_dir.join(file_name);
+    Ok(match pkg_rel {
+        Some(rel) => format!("{rel}/{file_name}"),
+        None => file_name.to_string(),
+    })
+}
+
+/// Copies a `.java` or `.kt` source file into `java_root/<package-path>/<file_name>` by inspecting
+/// its `package ...;` declaration so Gradle and `javac` always see a valid package layout.
+pub fn copy_jvm_source_with_package_layout(src: &Path, java_root: &Path) -> Result<PathBuf> {
+    let rel = jvm_source_package_rel_path(src)?;
+    let dest = java_root.join(&rel);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
     fs::copy(src, &dest)?;
     Ok(dest)
 }
@@ -2121,6 +2197,7 @@ pub(crate) fn resize_icon_to_png(
 /// Generates Android `res/mipmap-{mdpi..xxxhdpi}/ic_launcher.png` from the project's configured
 /// `ProjectSettings.asset` icon texture. Returns `Ok(true)` if icons were written, `Ok(false)`
 /// when no icon is configured or resolvable.
+#[allow(dead_code)]
 pub(crate) fn stage_android_app_icons(project: &Project, res_stage: &Path) -> Result<bool> {
     let Some(guid) = project.settings.icon_guid_for("Android") else {
         return Ok(false);
@@ -2129,6 +2206,59 @@ pub(crate) fn stage_android_app_icons(project: &Project, res_stage: &Path) -> Re
         return Ok(false);
     };
     stage_android_app_icons_from_file(&src, res_stage)?;
+    Ok(true)
+}
+
+/// Generates (or reuses from content-hash cache under `cache_dir/icons/`) Android launcher icon
+/// PNGs and schedules them into `sync` under `res_prefix` (e.g. `"res"`). Returns `Ok(true)` if
+/// app icons were scheduled.
+pub(crate) fn stage_android_app_icons_cached(
+    project: &Project,
+    cache_dir: &Path,
+    sync: &mut SurgicalSync,
+    res_prefix: &str,
+) -> Result<bool> {
+    let Some(guid) = project.settings.icon_guid_for("Android") else {
+        return Ok(false);
+    };
+    let Some(src) = resolve_icon_path_by_guid(&project.root, guid) else {
+        return Ok(false);
+    };
+    let src_hash = android_incremental::hash_file_blake3(&src)?;
+    let mut key_h = blake3::Hasher::new();
+    key_h.update(&ICON_CACHE_FORMAT_VERSION.to_le_bytes());
+    key_h.update(src_hash.as_bytes());
+    let key = key_h.finalize().to_hex().to_string();
+
+    let icons_root = cache_dir.join("icons");
+    let entry_dir = icons_root.join(&key);
+    let all_cached = ANDROID_MIPMAP_SIZES
+        .iter()
+        .all(|&(bucket, _)| entry_dir.join(bucket).join("ic_launcher.png").is_file());
+    if !all_cached {
+        let tmp_dir = icons_root.join(format!("work-{}", std::process::id()));
+        if tmp_dir.exists() {
+            let _ = fs::remove_dir_all(&tmp_dir);
+        }
+        stage_android_app_icons_from_file(&src, &tmp_dir)?;
+        if entry_dir.exists() {
+            let _ = fs::remove_dir_all(&entry_dir);
+        }
+        fs::rename(&tmp_dir, &entry_dir)?;
+    }
+    let mut keep = BTreeSet::new();
+    keep.insert(key);
+    android_incremental::prune_other_entries_in_dir(&icons_root, &keep);
+
+    for &(bucket, _) in ANDROID_MIPMAP_SIZES {
+        let cached_png = entry_dir.join(bucket).join("ic_launcher.png");
+        let rel = if res_prefix.is_empty() {
+            format!("{bucket}/ic_launcher.png")
+        } else {
+            format!("{res_prefix}/{bucket}/ic_launcher.png")
+        };
+        sync.add_file(&rel, &cached_png)?;
+    }
     Ok(true)
 }
 
@@ -2175,16 +2305,37 @@ pub struct GradleSigningConfig<'a> {
     pub key_pass: &'a str,
 }
 
-/// Generates a complete, standard Android Gradle project (root + `:app` + `:<androidlib>`
-/// subprojects + EDM4U repos & deps + `google-services.json` + signing config).
+/// Summary returned by [`generate_gradle_project_incremental`].
+#[derive(Debug, Clone)]
+pub struct GradleSyncSummary {
+    pub written: usize,
+    pub unchanged: usize,
+    pub removed: usize,
+    pub total: usize,
+    /// Deterministic BLAKE3 digest over all Unbound-managed files in the Gradle project.
+    pub tree_hash: String,
+}
+
+/// Generates (or surgically updates) a complete, standard Android Gradle project (root + `:app` +
+/// `:<androidlib>` subprojects + EDM4U repos & deps + `google-services.json` + signing config).
 pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
+    generate_gradle_project_incremental(cfg, false)?;
+    Ok(())
+}
+
+/// Surgically synchronizes the generated Android Gradle project into `cfg.out_dir`, preserving
+/// mtimes on unchanged files as well as `.gradle/` and `*/build/` incremental Gradle caches
+/// (unless `clean` is `true`, in which case `cfg.out_dir` is wiped first).
+pub fn generate_gradle_project_incremental(
+    cfg: &GradleProjectConfig<'_>,
+    clean: bool,
+) -> Result<GradleSyncSummary> {
     let out_dir = cfg.out_dir;
-    if out_dir.exists() {
+    if clean && out_dir.exists() {
         fs::remove_dir_all(out_dir)?;
     }
-    let app_dir = out_dir.join("app");
-    let app_main = app_dir.join("src/main");
-    fs::create_dir_all(&app_main)?;
+    fs::create_dir_all(out_dir)?;
+    let mut sync = SurgicalSync::open(out_dir, ".unbound-gradle-manifest.json")?;
 
     // 1. `local.properties`
     let sdk_escaped = cfg
@@ -2192,19 +2343,16 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         .sdk_root
         .to_string_lossy()
         .replace('\\', "\\\\");
-    fs::write(
-        out_dir.join("local.properties"),
-        format!("sdk.dir={sdk_escaped}\n"),
-    )?;
+    sync.add_bytes("local.properties", format!("sdk.dir={sdk_escaped}\n"))?;
 
     // 2. `gradle.properties`
     if let Some(props) = &cfg.plugins.gradle_template_properties {
         let content = fs::read_to_string(props)?;
         let content = sanitize_gradle_properties(&substitute_unity_template_tokens(&content, cfg));
-        fs::write(out_dir.join("gradle.properties"), content)?;
+        sync.add_bytes("gradle.properties", content)?;
     } else {
-        fs::write(
-            out_dir.join("gradle.properties"),
+        sync.add_bytes(
+            "gradle.properties",
             "android.useAndroidX=true\nandroid.enableJetifier=true\norg.gradle.jvmargs=-Xmx4096m\n",
         )?;
     }
@@ -2240,29 +2388,28 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
     // 3. Generate `:unbound_compat` library subproject (`com.unity3d.player.*` + `com.unbound.android.*`)
     //    so both `:app` and Unity `.androidlib` subprojects (e.g. `mobilenotifications.androidlib`)
     //    can compile against `com.unity3d.player.UnityPlayer` without duplicating classes.
-    emit_unbound_compat_subproject(out_dir, cfg, compile_sdk, &main_template_extra_deps)?;
+    emit_unbound_compat_subproject(&mut sync, cfg, compile_sdk, &main_template_extra_deps)?;
 
     // 4. Generate `.androidlib` library subprojects
     let mut subproject_names = Vec::new();
     for lib in &cfg.plugins.androidlibs {
-        emit_androidlib_subproject(out_dir, lib, cfg, compile_sdk)?;
+        emit_androidlib_subproject(&mut sync, lib, cfg, compile_sdk)?;
         subproject_names.push(lib.module_name.clone());
     }
 
-    // 4. `settings.gradle` (staging any Unity EDM4U `.srcaar` local Maven repos as real `.aar` repos)
+    // 4b. `settings.gradle` (staging any Unity EDM4U `.srcaar` local Maven repos as real `.aar` repos)
     let agp_version = detect_agp_version();
     let kotlin_version = detect_kotlin_plugin_version();
-    let staged_repos = stage_local_maven_repositories(out_dir, &cfg.plugins.edm.repositories)?;
+    let staged_repos =
+        stage_local_maven_repositories(&mut sync, out_dir, &cfg.plugins.edm.repositories)?;
     let settings_gradle = generate_settings_gradle(cfg, &subproject_names, &staged_repos)?;
-    fs::write(out_dir.join("settings.gradle"), settings_gradle)?;
+    sync.add_bytes("settings.gradle", settings_gradle)?;
 
     // 5. Stage standalone `.jar` and raw `.aar` files into `app/libs/` before generating
     //    `app/build.gradle` so every staged `.aar` is wired as a named `flatDir` module dependency
     //    (`implementation(name: '...', ext: 'aar')`), matching Unity's `mainTemplate.gradle`.
     let mut staged_aar_stems: Vec<String> = Vec::new();
     if !cfg.plugins.direct_jars.is_empty() || !cfg.plugins.aars.is_empty() {
-        let libs_out = app_dir.join("libs");
-        fs::create_dir_all(&libs_out)?;
         let mut used_names: BTreeSet<String> = BTreeSet::new();
         for (idx, src) in cfg
             .plugins
@@ -2277,7 +2424,7 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
                 } else {
                     format!("{idx}_{name}")
                 };
-                fs::copy(src, libs_out.join(&target_name))?;
+                sync.add_file(&format!("app/libs/{target_name}"), src)?;
                 if Path::new(&target_name)
                     .extension()
                     .and_then(|e| e.to_str())
@@ -2293,7 +2440,7 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
 
     // 6. Root `build.gradle`
     let root_gradle = generate_root_build_gradle(cfg, &agp_version, &kotlin_version)?;
-    fs::write(out_dir.join("build.gradle"), root_gradle)?;
+    sync.add_bytes("build.gradle", root_gradle)?;
 
     // 7. `:app` `build.gradle`
     let app_gradle = generate_app_build_gradle(
@@ -2304,11 +2451,11 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         main_template_content.as_deref(),
         &main_template_extra_deps,
     )?;
-    fs::write(app_dir.join("build.gradle"), app_gradle)?;
+    sync.add_bytes("app/build.gradle", app_gradle)?;
 
-    // 7. Optional `proguard-user.txt`
+    // 7b. Optional `proguard-user.txt`
     if let Some(pg) = &cfg.plugins.proguard_user {
-        fs::copy(pg, app_dir.join("proguard-user.txt"))?;
+        sync.add_file("app/proguard-user.txt", pg)?;
     }
 
     // 8. Merged `AndroidManifest.xml` (AGP 8 format: no `package="..."`, keep `${applicationId}`).
@@ -2325,15 +2472,15 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         for_gradle_agp8: true,
         plugin_manifests: &cfg.plugins.project_manifests,
     })?;
-    fs::write(app_main.join("AndroidManifest.xml"), merged_manifest)?;
+    sync.add_bytes("app/src/main/AndroidManifest.xml", merged_manifest)?;
 
     // 9. Resources (`res/values/strings.xml`, `res/values/googleservices.xml`, project `res/`)
-    copy_dir_recursive(cfg.res_stage, &app_main.join("res"))?;
+    sync.add_dir("app/src/main/res", cfg.res_stage, &[])?;
     for proj_res in &cfg.plugins.project_res_dirs {
-        copy_dir_recursive(proj_res, &app_main.join("res"))?;
+        sync.add_dir("app/src/main/res", proj_res, &[])?;
     }
     if let Some(gs_json) = &cfg.plugins.google_services_json {
-        fs::copy(gs_json, app_dir.join("google-services.json"))?;
+        sync.add_file("app/google-services.json", gs_json)?;
         let user_applies_gms = cfg
             .plugins
             .main_template_gradle
@@ -2342,16 +2489,14 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
             .is_some_and(|t| t.contains("com.google.gms.google-services"));
         if !user_applies_gms {
             let gs_xml = generate_google_services_xml(gs_json, cfg.package_name)?;
-            let values_dir = app_main.join("res/values");
-            fs::create_dir_all(&values_dir)?;
-            fs::write(values_dir.join("googleservices.xml"), gs_xml)?;
+            sync.add_bytes("app/src/main/res/values/googleservices.xml", gs_xml)?;
         }
     }
 
     // 10. Project Java / Kotlin sources (`com.unity3d.player.*` & `UnboundProxyHandler` live in `:unbound_compat`).
-    copy_dir_recursive_excluding(
+    sync.add_dir(
+        "app/src/main/java",
         cfg.java_stage,
-        &app_main.join("java"),
         &[
             "com/unity3d/player/UnityPlayer.java",
             "com/unity3d/player/UnityPlayerActivity.java",
@@ -2361,17 +2506,38 @@ pub fn generate_gradle_project(cfg: &GradleProjectConfig<'_>) -> Result<()> {
         ],
     )?;
     for kt in &cfg.plugins.kotlin_sources {
-        copy_jvm_source_with_package_layout(kt, &app_main.join("java"))?;
+        let rel = jvm_source_package_rel_path(kt)?;
+        sync.add_file(&format!("app/src/main/java/{rel}"), kt)?;
     }
 
     // 11. Native `.so` libraries (`jniLibs/<abi>/*.so`) and APK `assets/`
-    copy_dir_recursive(cfg.lib_stage, &app_main.join("jniLibs"))?;
-    copy_dir_recursive(cfg.assets_stage, &app_main.join("assets"))?;
+    sync.add_dir("app/src/main/jniLibs", cfg.lib_stage, &[])?;
+    sync.add_dir("app/src/main/assets", cfg.assets_stage, &[])?;
     for proj_assets in &cfg.plugins.project_asset_dirs {
-        copy_dir_recursive(proj_assets, &app_main.join("assets"))?;
+        sync.add_dir("app/src/main/assets", proj_assets, &[])?;
     }
 
-    Ok(())
+    // Preserve Gradle's own incremental state and active subproject build outputs while pruning
+    // any deleted assets, plugins, or removed `.androidlib` subprojects.
+    let mut preserve_dirs = vec![
+        ".gradle".to_string(),
+        "build".to_string(),
+        "app/build".to_string(),
+        "unbound_compat/build".to_string(),
+    ];
+    for name in &subproject_names {
+        preserve_dirs.push(format!("{name}/build"));
+    }
+
+    let (stats, manifest) = sync.commit(&preserve_dirs)?;
+    let tree_hash = manifest.tree_hash(None, None);
+    Ok(GradleSyncSummary {
+        written: stats.written,
+        unchanged: stats.unchanged,
+        removed: stats.removed,
+        total: stats.total,
+        tree_hash,
+    })
 }
 
 /// Default Unity Android theme styles (`BaseUnityTheme`, `UnityThemeSelector`,
@@ -2453,25 +2619,22 @@ pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option
 }
 
 fn emit_unbound_compat_subproject(
-    gradle_root: &Path,
+    sync: &mut SurgicalSync,
     cfg: &GradleProjectConfig<'_>,
     compile_sdk: u32,
     main_template_extra_deps: &[(String, String, String, String)],
 ) -> Result<()> {
-    let mod_dir = gradle_root.join("unbound_compat");
-    let main_dir = mod_dir.join("src/main");
-    fs::create_dir_all(main_dir.join("res/values"))?;
-    fs::write(
-        main_dir.join("AndroidManifest.xml"),
+    sync.add_bytes(
+        "unbound_compat/src/main/AndroidManifest.xml",
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
     )?;
-    fs::write(
-        main_dir.join("res/values/styles.xml"),
+    sync.add_bytes(
+        "unbound_compat/src/main/res/values/styles.xml",
         default_unity_android_styles_xml(),
     )?;
     if has_firebase_crashlytics(cfg.plugins, main_template_extra_deps) {
-        fs::write(
-            main_dir.join("res/values/crashlytics_build_id.xml"),
+        sync.add_bytes(
+            "unbound_compat/src/main/res/values/crashlytics_build_id.xml",
             generate_crashlytics_build_id_xml(
                 cfg.package_name,
                 cfg.version_name,
@@ -2480,7 +2643,7 @@ fn emit_unbound_compat_subproject(
             ),
         )?;
     }
-    write_full_java_compat_layer(&main_dir.join("java"))?;
+    stage_full_java_compat_layer_into(sync, "unbound_compat/src/main/java")?;
     let build_gradle = format!(
         r#"plugins {{
     id 'com.android.library'
@@ -2503,7 +2666,7 @@ android {{
         compile_sdk = compile_sdk,
         min_sdk = cfg.min_sdk,
     );
-    fs::write(mod_dir.join("build.gradle"), build_gradle)?;
+    sync.add_bytes("unbound_compat/build.gradle", build_gradle)?;
     Ok(())
 }
 
@@ -2515,59 +2678,54 @@ const ANDROID_IGNORE_ASSETS_PATTERN: &str =
     "!.svn:!.git:!.ds_store:!*.scc:!CVS:!thumbs.db:!picasa.ini:!*~";
 
 fn emit_androidlib_subproject(
-    gradle_root: &Path,
+    sync: &mut SurgicalSync,
     lib: &AndroidLibModule,
     cfg: &GradleProjectConfig<'_>,
     compile_sdk: u32,
 ) -> Result<()> {
-    let mod_dir = gradle_root.join(&lib.module_name);
-    let main_dir = mod_dir.join("src/main");
-    fs::create_dir_all(&main_dir)?;
+    let mod_prefix = &lib.module_name;
+    let main_prefix = format!("{mod_prefix}/src/main");
 
     // Copy manifest (stripping `package="..."` for AGP 8).
     if let Some(manifest) = &lib.manifest {
         let xml = fs::read_to_string(manifest)?;
         let cleaned = strip_manifest_package_attr(&xml);
-        fs::write(main_dir.join("AndroidManifest.xml"), cleaned)?;
+        sync.add_bytes(&format!("{main_prefix}/AndroidManifest.xml"), cleaned)?;
     } else {
-        fs::write(
-            main_dir.join("AndroidManifest.xml"),
+        sync.add_bytes(
+            &format!("{main_prefix}/AndroidManifest.xml"),
             "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<manifest xmlns:android=\"http://schemas.android.com/apk/res/android\" />\n",
         )?;
     }
 
     if let Some(res) = &lib.res_dir {
-        copy_dir_recursive(res, &main_dir.join("res"))?;
+        sync.add_dir(&format!("{main_prefix}/res"), res, &[])?;
     }
     if let Some(assets) = &lib.assets_dir {
-        copy_dir_recursive(assets, &main_dir.join("assets"))?;
+        sync.add_dir(&format!("{main_prefix}/assets"), assets, &[])?;
     }
     for java_src in &lib.java_sources {
-        copy_jvm_source_with_package_layout(java_src, &main_dir.join("java"))?;
+        let rel = jvm_source_package_rel_path(java_src)?;
+        sync.add_file(&format!("{main_prefix}/java/{rel}"), java_src)?;
     }
     for kt_src in &lib.kotlin_sources {
-        copy_jvm_source_with_package_layout(kt_src, &main_dir.join("java"))?;
+        let rel = jvm_source_package_rel_path(kt_src)?;
+        sync.add_file(&format!("{main_prefix}/java/{rel}"), kt_src)?;
     }
-    if !lib.jars.is_empty() || !lib.aars.is_empty() {
-        let libs_out = mod_dir.join("libs");
-        fs::create_dir_all(&libs_out)?;
-        for jar in &lib.jars {
-            if let Some(name) = jar.file_name() {
-                fs::copy(jar, libs_out.join(name))?;
-            }
+    for jar in &lib.jars {
+        if let Some(name) = jar.file_name().and_then(|n| n.to_str()) {
+            sync.add_file(&format!("{mod_prefix}/libs/{name}"), jar)?;
         }
-        for aar in &lib.aars {
-            if let Some(name) = aar.file_name() {
-                fs::copy(aar, libs_out.join(name))?;
-            }
+    }
+    for aar in &lib.aars {
+        if let Some(name) = aar.file_name().and_then(|n| n.to_str()) {
+            sync.add_file(&format!("{mod_prefix}/libs/{name}"), aar)?;
         }
     }
     for (abi, sos) in &lib.native_libs {
-        let jni_abi = main_dir.join("jniLibs").join(abi);
-        fs::create_dir_all(&jni_abi)?;
         for so in sos {
-            if let Some(name) = so.file_name() {
-                fs::copy(so, jni_abi.join(name))?;
+            if let Some(name) = so.file_name().and_then(|n| n.to_str()) {
+                sync.add_file(&format!("{main_prefix}/jniLibs/{abi}/{name}"), so)?;
             }
         }
     }
@@ -2611,7 +2769,7 @@ dependencies {{
         min_sdk = cfg.min_sdk,
         ignore_assets_pattern = ANDROID_IGNORE_ASSETS_PATTERN,
     );
-    fs::write(mod_dir.join("build.gradle"), build_gradle)?;
+    sync.add_bytes(&format!("{mod_prefix}/build.gradle"), build_gradle)?;
     Ok(())
 }
 
@@ -2620,6 +2778,7 @@ dependencies {{
 /// and returns the ordered repository URL list for `settings.gradle` with real `.aar` repos taking
 /// precedence over raw `.srcaar` repos.
 fn stage_local_maven_repositories(
+    sync: &mut SurgicalSync,
     gradle_out: &Path,
     repositories: &BTreeSet<String>,
 ) -> Result<Vec<String>> {
@@ -2635,7 +2794,7 @@ fn stage_local_maven_repositories(
                 continue;
             }
             if dir_contains_srcaar(&local_dir) {
-                stage_srcaar_repo_into(&local_dir, &staged_root)?;
+                stage_srcaar_repo_into(sync, &local_dir)?;
                 staged_any = true;
             } else {
                 local_aar_repos.push(repo.clone());
@@ -2670,7 +2829,7 @@ fn dir_contains_srcaar(dir: &Path) -> bool {
         })
 }
 
-fn stage_srcaar_repo_into(src_dir: &Path, dst_root: &Path) -> Result<()> {
+fn stage_srcaar_repo_into(sync: &mut SurgicalSync, src_dir: &Path) -> Result<()> {
     for entry in WalkDir::new(src_dir).into_iter().filter_map(|e| e.ok()) {
         if !entry.file_type().is_file() {
             continue;
@@ -2687,23 +2846,24 @@ fn stage_srcaar_repo_into(src_dir: &Path, dst_root: &Path) -> Result<()> {
             .and_then(|e| e.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
-        let target = if ext == "srcaar" {
-            dst_root.join(rel).with_extension("aar")
+        let target_rel = if ext == "srcaar" {
+            rel.with_extension("aar")
         } else {
-            dst_root.join(rel)
+            rel.to_path_buf()
         };
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent)?;
-        }
+        let sync_rel = format!(
+            "local-m2repository/{}",
+            target_rel.to_string_lossy().replace('\\', "/")
+        );
         if ext == "pom" {
             let xml = fs::read_to_string(path)?;
             let patched = xml.trim_start_matches('\u{feff}').replace(
                 "<packaging>srcaar</packaging>",
                 "<packaging>aar</packaging>",
             );
-            fs::write(&target, patched)?;
+            sync.add_bytes(&sync_rel, patched)?;
         } else {
-            fs::copy(path, &target)?;
+            sync.add_file(&sync_rel, path)?;
         }
     }
     Ok(())
@@ -3566,6 +3726,102 @@ fn sanitize_gradle_properties(content: &str) -> String {
 }
 
 /// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
+/// generated Gradle project and copies the resulting `.apk` or `.aab` to `out_path`, reusing a
+/// content-hash-verified cached artifact on true no-op rebuilds when `allow_noop_reuse` is true.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
+pub fn invoke_gradle_build_incremental(
+    gradle_dir: &Path,
+    toolchain: &AndroidToolchain,
+    release: bool,
+    build_aab: bool,
+    out_path: &Path,
+    cache_dir: &Path,
+    tree_hash: &str,
+    keystore_path: &Path,
+    can_cache: bool,
+    clean: bool,
+) -> Result<bool> {
+    let gradle_bin = toolchain
+        .gradle
+        .clone()
+        .or_else(find_gradle_executable)
+        .ok_or_else(|| {
+            anyhow!(
+                "Gradle executable not found. Install Gradle, set GRADLE_HOME/UNBOUND_GRADLE, \
+                 or use a machine with a cached Gradle distribution in ~/.gradle/wrapper/dists."
+            )
+        });
+
+    let variant_tag = format!(
+        "{}-{}",
+        if release { "release" } else { "debug" },
+        if build_aab { "aab" } else { "apk" }
+    );
+    let gradle_cache = cache_dir.join("gradle-output");
+    let stamp_path = gradle_cache.join(format!("{variant_tag}.stamp.json"));
+    let cached_ext = if build_aab { "aab" } else { "apk" };
+    let cached_artifact = gradle_cache.join(format!("{variant_tag}.{cached_ext}"));
+
+    let input_hash = if can_cache && let Ok(ref gbin) = gradle_bin {
+        let java_home = resolve_java_home_for_gradle(toolchain.java_home.as_deref());
+        let mut h = blake3::Hasher::new();
+        h.update(&GRADLE_OUTPUT_CACHE_FORMAT_VERSION.to_le_bytes());
+        h.update(tree_hash.as_bytes());
+        h.update(b"\0");
+        h.update(&[u8::from(release), u8::from(build_aab)]);
+        h.update(gbin.to_string_lossy().as_bytes());
+        if let Ok(gbin_hash) = android_incremental::hash_file_blake3(gbin) {
+            h.update(b"=");
+            h.update(gbin_hash.as_bytes());
+        }
+        h.update(b"\0");
+        if let Some(ref jh) = java_home {
+            h.update(jh.to_string_lossy().as_bytes());
+        }
+        h.update(b"\0");
+        if keystore_path.is_file()
+            && let Ok(ks_hash) = android_incremental::hash_file_blake3(keystore_path)
+        {
+            h.update(ks_hash.as_bytes());
+        }
+        Some(h.finalize().to_hex().to_string())
+    } else {
+        None
+    };
+
+    if !clean
+        && let Some(ref key) = input_hash
+        && android_incremental::try_reuse_cached_artifact(
+            GRADLE_OUTPUT_CACHE_FORMAT_VERSION,
+            &stamp_path,
+            &cached_artifact,
+            key,
+            out_path,
+        )?
+    {
+        println!(
+            "Reusing cached Gradle Android {} (no inputs changed)",
+            if build_aab { "AAB" } else { "APK" }
+        );
+        return Ok(true);
+    }
+
+    invoke_gradle_build(gradle_dir, toolchain, release, build_aab, out_path)?;
+
+    if let Some(ref key) = input_hash {
+        let _ = android_incremental::store_cached_artifact(
+            GRADLE_OUTPUT_CACHE_FORMAT_VERSION,
+            &stamp_path,
+            &cached_artifact,
+            key,
+            out_path,
+        );
+    }
+    Ok(false)
+}
+
+/// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
 /// generated Gradle project and copies the resulting `.apk` or `.aab` to `out_path`.
 pub fn invoke_gradle_build(
     gradle_dir: &Path,
@@ -4028,10 +4284,12 @@ fn find_tag_end(slice: &str) -> Option<usize> {
     None
 }
 
+#[cfg(test)]
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     copy_dir_recursive_excluding(src, dst, &[])
 }
 
+#[cfg(test)]
 fn copy_dir_recursive_excluding(src: &Path, dst: &Path, excluded_rel: &[&str]) -> Result<()> {
     if !src.is_dir() {
         return Ok(());
@@ -4354,7 +4612,10 @@ PluginImporter:
         fs::write(lib_dir.join("libs/arm64-v8a/libfbmock.so"), b"\x7fELF").unwrap();
 
         let wanted: BTreeSet<&str> = ["arm64-v8a"].into_iter().collect();
-        let lib = collect_androidlib_module(&dir, &lib_dir, &wanted, &dir.join("tmp"), 0).unwrap();
+        let mut used_aars = BTreeSet::new();
+        let lib =
+            collect_androidlib_module(&dir, &lib_dir, &wanted, &dir.join("tmp"), 0, &mut used_aars)
+                .unwrap();
         assert_eq!(lib.namespace, "com.mock.firebase");
         assert!(lib.manifest.is_some());
         assert!(lib.res_dir.is_some());
@@ -4410,7 +4671,9 @@ PluginImporter:
         ));
         repos.insert("https://maven.google.com".to_string());
 
-        let ordered = stage_local_maven_repositories(&gradle_out, &repos).unwrap();
+        let mut sync = SurgicalSync::open(&gradle_out, ".test-manifest.json").unwrap();
+        let ordered = stage_local_maven_repositories(&mut sync, &gradle_out, &repos).unwrap();
+        sync.commit(&[]).unwrap();
         assert_eq!(ordered.len(), 2);
         assert!(ordered[0].contains("local-m2repository"));
         assert_eq!(ordered[1], "https://maven.google.com");
@@ -5969,5 +6232,186 @@ android {
             !merged_alias.contains("android:minAspectRatio"),
             "{merged_alias}"
         );
+    }
+
+    #[test]
+    fn generate_gradle_project_incremental_preserves_mtimes_gradle_caches_and_prunes_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_android_gradle_inc_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage = dir.join("stage");
+        let res_stage = stage.join("res");
+        let java_stage = stage.join("java");
+        let lib_stage = stage.join("lib");
+        let assets_stage = stage.join("assets");
+        fs::create_dir_all(res_stage.join("values")).unwrap();
+        fs::create_dir_all(java_stage.join("com/example")).unwrap();
+        fs::create_dir_all(lib_stage.join("arm64-v8a")).unwrap();
+        fs::create_dir_all(assets_stage.join("unbound")).unwrap();
+        fs::write(
+            res_stage.join("values/strings.xml"),
+            "<resources><string name=\"app_name\">Demo</string></resources>",
+        )
+        .unwrap();
+        fs::write(
+            java_stage.join("com/example/Helper.java"),
+            "package com.example; public class Helper {}",
+        )
+        .unwrap();
+        fs::write(lib_stage.join("arm64-v8a/libunbound.so"), b"\x7fELF").unwrap();
+        fs::write(assets_stage.join("unbound/keep.txt"), b"keep-v1").unwrap();
+        fs::write(assets_stage.join("unbound/remove.txt"), b"remove-me").unwrap();
+
+        let lib_src = dir.join("plug/MyLib.androidlib");
+        fs::create_dir_all(lib_src.join("res/values")).unwrap();
+        fs::write(
+            lib_src.join("res/values/lib.xml"),
+            "<resources><string name=\"lib_k\">v</string></resources>",
+        )
+        .unwrap();
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: dir.join("sdk/build-tools/35.0.0"),
+            aapt2: dir.join("aapt2"),
+            d8: dir.join("d8"),
+            zipalign: dir.join("zipalign"),
+            apksigner: dir.join("apksigner"),
+            android_jar: dir.join("android.jar"),
+            target_sdk: 35,
+            java_home: None,
+            java: dir.join("java"),
+            javac: dir.join("javac"),
+            keytool: dir.join("keytool"),
+            bundletool_jar: None,
+            gradle: None,
+        };
+        let gradle_out = dir.join("gradle-project");
+        let abis = [AndroidAbi::Arm64V8a];
+
+        let run_gen = |with_androidlib: bool, clean: bool| {
+            let mut plugins = AndroidSdkPlugins::default();
+            if with_androidlib {
+                plugins.androidlibs.push(AndroidLibModule {
+                    module_name: "mylib".into(),
+                    namespace: "com.example.mylib".into(),
+                    manifest: None,
+                    res_dir: Some(lib_src.join("res")),
+                    assets_dir: None,
+                    java_sources: Vec::new(),
+                    kotlin_sources: Vec::new(),
+                    jars: Vec::new(),
+                    aars: Vec::new(),
+                    native_libs: BTreeMap::new(),
+                });
+            }
+            generate_gradle_project_incremental(
+                &GradleProjectConfig {
+                    out_dir: &gradle_out,
+                    package_name: "com.example.demo",
+                    product_name: "Demo",
+                    version_name: "1.0",
+                    version_code: 1,
+                    unity_version: "6000.0.71f1",
+                    min_sdk: 24,
+                    target_sdk: 35,
+                    screen_orientation: "fullSensor",
+                    is_game: true,
+                    display: AndroidDisplayManifestConfig::default(),
+                    has_app_icon: false,
+                    abis: &abis,
+                    toolchain: &toolchain,
+                    res_stage: &res_stage,
+                    java_stage: &java_stage,
+                    lib_stage: &lib_stage,
+                    assets_stage: &assets_stage,
+                    plugins: &plugins,
+                    signing: None,
+                },
+                clean,
+            )
+            .unwrap()
+        };
+
+        // 1. Cold generation.
+        let s1 = run_gen(true, false);
+        assert!(s1.written > 0);
+        assert!(
+            gradle_out
+                .join("app/src/main/assets/unbound/keep.txt")
+                .is_file()
+        );
+        assert!(
+            gradle_out
+                .join("app/src/main/assets/unbound/remove.txt")
+                .is_file()
+        );
+        assert!(gradle_out.join("mylib/build.gradle").is_file());
+
+        // Simulate Gradle's own caches and build outputs.
+        fs::create_dir_all(gradle_out.join(".gradle")).unwrap();
+        fs::write(gradle_out.join(".gradle/config.bin"), b"gradle-state").unwrap();
+        fs::create_dir_all(gradle_out.join("app/build/intermediates")).unwrap();
+        fs::write(gradle_out.join("app/build/intermediates/stamp"), b"ok").unwrap();
+
+        let build_gradle_mtime = android_incremental::mtime_nanos(
+            &fs::metadata(gradle_out.join("app/build.gradle")).unwrap(),
+        );
+        let keep_mtime = android_incremental::mtime_nanos(
+            &fs::metadata(gradle_out.join("app/src/main/assets/unbound/keep.txt")).unwrap(),
+        );
+
+        // 2. No-op run writes 0 files, keeps identical tree_hash, preserves mtimes & Gradle caches.
+        let s2 = run_gen(true, false);
+        assert_eq!(s2.written, 0);
+        assert_eq!(s2.removed, 0);
+        assert_eq!(s2.tree_hash, s1.tree_hash);
+        assert_eq!(
+            android_incremental::mtime_nanos(
+                &fs::metadata(gradle_out.join("app/build.gradle")).unwrap()
+            ),
+            build_gradle_mtime
+        );
+        assert_eq!(
+            android_incremental::mtime_nanos(
+                &fs::metadata(gradle_out.join("app/src/main/assets/unbound/keep.txt")).unwrap()
+            ),
+            keep_mtime
+        );
+        assert!(gradle_out.join(".gradle/config.bin").is_file());
+        assert!(gradle_out.join("app/build/intermediates/stamp").is_file());
+
+        // 3. Edit 1 asset, remove 1 asset, and drop the .androidlib subproject.
+        fs::write(assets_stage.join("unbound/keep.txt"), b"keep-v2").unwrap();
+        fs::remove_file(assets_stage.join("unbound/remove.txt")).unwrap();
+        let s3 = run_gen(false, false);
+        assert!(s3.written >= 1);
+        assert!(s3.removed >= 1);
+        assert_ne!(s3.tree_hash, s1.tree_hash);
+        assert_eq!(
+            fs::read_to_string(gradle_out.join("app/src/main/assets/unbound/keep.txt")).unwrap(),
+            "keep-v2"
+        );
+        assert!(
+            !gradle_out
+                .join("app/src/main/assets/unbound/remove.txt")
+                .exists()
+        );
+        assert!(!gradle_out.join("mylib/build.gradle").exists());
+        assert!(gradle_out.join(".gradle/config.bin").is_file());
+        assert!(gradle_out.join("app/build/intermediates/stamp").is_file());
+
+        // 4. Clean rebuild wipes .gradle/ and app/build/ and regenerates cleanly.
+        let s4 = run_gen(false, true);
+        assert!(s4.written > 0);
+        assert!(!gradle_out.join(".gradle/config.bin").exists());
+        assert!(!gradle_out.join("app/build/intermediates/stamp").exists());
+        assert_eq!(s4.tree_hash, s3.tree_hash);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

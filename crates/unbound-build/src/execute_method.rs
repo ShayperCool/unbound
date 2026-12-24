@@ -462,6 +462,7 @@ fn handle_native_build_player_request(
                 extra_scripting_defines: req.extra_scripting_defines,
                 no_build_player_handler: true,
                 playback_engine_dir: ctx.overrides.playback_engine_dir.clone(),
+                clean: false,
             };
             build_android_with_runtime(&android_args, RuntimeHandle::Shared(ctx.runtime), true)?;
             let total_size = compute_path_size(&out_path);

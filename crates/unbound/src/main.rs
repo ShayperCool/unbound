@@ -892,6 +892,9 @@ enum BuildCommand {
         /// Explicit Android PlaybackEngine template directory (`<dir>` or `<dir>/android`).
         #[arg(long = "playback-engine", value_name = "PATH")]
         playback_engine: Option<PathBuf>,
+        /// Wipe incremental Android build caches and staging before building.
+        #[arg(long, alias = "no-incremental")]
+        clean: bool,
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
         #[arg(last = true)]
         unity_args: Vec<String>,
@@ -1908,6 +1911,7 @@ fn main() -> anyhow::Result<()> {
                         execute_method,
                         no_build_player_handler,
                         playback_engine,
+                        clean,
                         unity_args,
                     } => {
                         let is_release = if debug { false } else { release || !debug };
@@ -1980,6 +1984,7 @@ fn main() -> anyhow::Result<()> {
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
                                 playback_engine_dir: playback_engine,
+                                clean,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -2271,6 +2276,7 @@ fn main() -> anyhow::Result<()> {
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
                                 playback_engine_dir: playback_engine,
+                                clean: false,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -3285,11 +3291,30 @@ mod cli_tests {
             Some(Command::Build {
                 subcommand:
                     Some(BuildCommand::Android {
-                        playback_engine, ..
+                        playback_engine,
+                        clean,
+                        ..
                     }),
                 ..
-            }) => assert_eq!(playback_engine, Some(PathBuf::from("/opt/android-tpl"))),
+            }) => {
+                assert_eq!(playback_engine, Some(PathBuf::from("/opt/android-tpl")));
+                assert!(!clean);
+            }
             _ => panic!("expected BuildCommand::Android"),
+        }
+
+        for flag in ["--clean", "--no-incremental"] {
+            let cli = Cli::try_parse_from([
+                "unbound", "build", "android", "-p", "/proj", "-o", "/out.apk", flag,
+            ])
+            .unwrap();
+            match cli.command {
+                Some(Command::Build {
+                    subcommand: Some(BuildCommand::Android { clean, .. }),
+                    ..
+                }) => assert!(clean, "expected {flag} to set clean=true"),
+                _ => panic!("expected BuildCommand::Android"),
+            }
         }
 
         let ios_cli = Cli::try_parse_from([
