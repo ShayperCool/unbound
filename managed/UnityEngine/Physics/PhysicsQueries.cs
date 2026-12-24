@@ -203,7 +203,8 @@ namespace Unbound.Runtime
         {
             EnsureScratch(64);
             uint world = ReadyWorld();
-            if (world == 0 || layerMask == 0 || direction.sqrMagnitude < 1e-12f || maxDistance < 0f) return 0;
+            float dirSqr = direction.sqrMagnitude;
+            if (world == 0 || layerMask == 0 || !(dirSqr >= 1e-12f) || !float.IsFinite(dirSqr) || maxDistance < 0f) return 0;
             if (!ray && maxDistance == 0f)
             {
                 if (closest || (extraFlags & SkipInitialOverlap) != 0) return 0;

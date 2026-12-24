@@ -84,6 +84,16 @@ struct ua3_quat
 	}
 };
 
+inline PxQuat safe_normalized_quat( const PxQuat& q )
+{
+	const float magSq = q.magnitudeSquared();
+	if ( !( magSq > 1e-12f ) || !std::isfinite( magSq ) )
+	{
+		return PxQuat( PxIdentity );
+	}
+	return q.getNormalized();
+}
+
 namespace
 {
 // ------------------------------------------------------------------------------------ the SDK
@@ -1063,31 +1073,37 @@ PxFilterFlags shader( PxFilterObjectAttributes attributes0, PxFilterData data0, 
 	return ( data0.word2 | data1.word2 ) & FlagIgnores ? PxFilterFlag::eCALLBACK : PxFilterFlag::eDEFAULT;
 }
 
-void forget_shape( World* world, PxShape* shape )
+void scrub_shape_world( World* world, PxShape* shape )
 {
-	if ( world != nullptr )
+	if ( world == nullptr || shape == nullptr )
 	{
-		for ( auto it = world->ignores.begin(); it != world->ignores.end(); )
+		return;
+	}
+	for ( auto it = world->ignores.begin(); it != world->ignores.end(); )
+	{
+		if ( it->first == shape || it->second == shape )
 		{
-			if ( it->first == shape || it->second == shape )
+			ShapeInfo* other = info( it->first == shape ? it->second : it->first );
+			if ( other != nullptr && other->ignores > 0 )
 			{
-				ShapeInfo* other = info( it->first == shape ? it->second : it->first );
-				if ( other != nullptr && other->ignores > 0 )
-				{
-					--other->ignores;
-				}
-				it = world->ignores.erase( it );
+				--other->ignores;
 			}
-			else
-			{
-				++it;
-			}
+			it = world->ignores.erase( it );
 		}
-		for ( auto it = world->contacts.begin(); it != world->contacts.end(); )
+		else
 		{
-			it = ( it->first.first == shape || it->first.second == shape ) ? world->contacts.erase( it ) : std::next( it );
+			++it;
 		}
 	}
+	for ( auto it = world->contacts.begin(); it != world->contacts.end(); )
+	{
+		it = ( it->first.first == shape || it->first.second == shape ) ? world->contacts.erase( it ) : std::next( it );
+	}
+}
+
+void forget_shape( World* world, PxShape* shape )
+{
+	scrub_shape_world( world, shape );
 	delete info( shape );
 	shape->userData = nullptr;
 	s_shapes.erase( shape );
@@ -2768,8 +2784,7 @@ UA3_API ua3_vec3 ua3_articulation_get_closest_point( uint64_t handle, ua3_vec3 l
 	if ( link == nullptr || !target.isFinite() ) return targetIn;
 	PxQuat rot = linkRot;
 	if ( !PxVec3( linkPos ).isFinite() || !rot.isFinite() ) return targetIn;
-	if ( rot.magnitudeSquared() > 0.0f ) rot.normalize();
-	else rot = PxQuat( PxIdentity );
+	rot = safe_normalized_quat( rot );
 	const PxTransform linkPose( linkPos, rot );
 	SceneReadGuard sceneLock( link->getScene() );
 
@@ -2822,8 +2837,7 @@ UA3_API void ua3_articulation_teleport_root( uint64_t handle, ua3_vec3 position,
 	PxVec3 p = position;
 	PxQuat q = rotation;
 	if ( !p.isFinite() || !q.isFinite() ) return;
-	if ( q.magnitudeSquared() > 0.0f ) q.normalize();
-	else q = PxQuat( PxIdentity );
+	q = safe_normalized_quat( q );
 	tree.teleportRootLink( PxTransform( p, q ), true );
 }
 
@@ -2893,7 +2907,7 @@ UA3_API uint64_t ua3_body_create( uint32_t id, const ua3_body_def* def )
 		return 0;
 	}
 	SceneWriteGuard sceneLock( world->scene );
-	PxTransform pose( def->position, def->rotation.getNormalized() );
+	PxTransform pose( def->position, safe_normalized_quat( def->rotation ) );
 	PxRigidActor* actor;
 	if ( def->type == 0 )
 	{
@@ -3017,7 +3031,7 @@ UA3_API void ua3_body_set_transform( uint64_t id, ua3_vec3 positionIn, ua3_quat 
 	if ( PxRigidActor* actor = body_of( id ) )
 	{
 		SceneWriteGuard sceneLock( actor->getScene() );
-		actor->setGlobalPose( PxTransform( position, rotation.getNormalized() ) );
+		actor->setGlobalPose( PxTransform( position, safe_normalized_quat( rotation ) ) );
 	}
 }
 
@@ -3055,7 +3069,7 @@ UA3_API void ua3_bodies_set_transforms_soa( const ua3_soa_body_sync* entries, in
 		}
 		const float* p = e.world_pos + static_cast<size_t>( e.slot ) * 3;
 		const float* q = e.world_rot + static_cast<size_t>( e.slot ) * 4;
-		PxTransform pose( PxVec3( p[0], p[1], p[2] ), PxQuat( q[0], q[1], q[2], q[3] ).getNormalized() );
+		PxTransform pose( PxVec3( p[0], p[1], p[2] ), safe_normalized_quat( PxQuat( q[0], q[1], q[2], q[3] ) ) );
 		if ( e.flags & 1 )
 		{
 			actor->setGlobalPose( pose );
@@ -3151,7 +3165,7 @@ UA3_API void ua3_body_set_target_transform( uint64_t id, ua3_vec3 positionIn, ua
 		return;
 	}
 	SceneWriteGuard sceneLock( body->getScene() );
-	PxTransform target( position, rotation.getNormalized() );
+	PxTransform target( position, safe_normalized_quat( rotation ) );
 	if ( body->getRigidBodyFlags() & PxRigidBodyFlag::eKINEMATIC )
 	{
 		body->setKinematicTarget( target );
@@ -3572,6 +3586,11 @@ uint64_t attach( uint64_t bodyId, const ua3_shape_def* def, const PxGeometry& ge
 	shape->setContactOffset( def->contactOffset > 0.0f ? def->contactOffset : s_contactOffset );
 	shape->setRestOffset( 0.0f );
 	ShapeInfo* i = retained ? info( shape ) : new ShapeInfo{};
+	if ( retained && prevScene != nullptr && prevScene != targetScene )
+	{
+		scrub_shape_world( static_cast<World*>( prevScene->userData ), shape );
+		i->ignores = 0;
+	}
 	i->density = def->density;
 	i->contactEvents = def->enableContactEvents != 0;
 	i->sensorEvents = def->enableSensorEvents != 0;
@@ -3586,7 +3605,8 @@ uint64_t attach( uint64_t bodyId, const ua3_shape_def* def, const PxGeometry& ge
 	{
 		if ( !actor->attachShape( *shape ) )
 		{
-			forget_shape( world_of_actor( previousActor ), shape );
+			World* prevWorld = prevScene != nullptr ? static_cast<World*>( prevScene->userData ) : world_of_actor( previousActor );
+			forget_shape( prevWorld, shape );
 			shape->release();
 			return 0;
 		}
@@ -3621,7 +3641,7 @@ PxQuat axis_rotation( const PxVec3& direction, bool normalize = true )
 	PxVec3 axis = x.cross( d );
 	float s = PxSqrt( ( 1.0f + c ) * 2.0f );
 	PxQuat result( axis.x / s, axis.y / s, axis.z / s, s * 0.5f );
-	return normalize ? result.getNormalized() : result;
+	return normalize ? safe_normalized_quat( result ) : result;
 }
 } // namespace
 
@@ -3659,7 +3679,7 @@ UA3_API uint64_t ua3_shape_box( uint64_t body, const ua3_shape_def* def, ua3_vec
 	PxQuat rotation = rotationIn;
 	PxVec3 halfExtents = halfExtentsIn;
 	PxVec3 h( PxMax( halfExtents.x, 1e-5f ), PxMax( halfExtents.y, 1e-5f ), PxMax( halfExtents.z, 1e-5f ) );
-	return attach( body, def, PxBoxGeometry( h ), PxTransform( center, rotation.getNormalized() ) );
+	return attach( body, def, PxBoxGeometry( h ), PxTransform( center, safe_normalized_quat( rotation ) ) );
 }
 
 // Convex points and their rigid local pose. The compatibility argument selects
@@ -3841,7 +3861,7 @@ UA3_API void ua3_shape_update_box( uint64_t id, const ua3_shape_def* def, ua3_ve
 	SceneWriteGuard sceneLock( scene_of_shape( shape ) );
 	shape->setGeometry( PxBoxGeometry( halfExtentsIn ) );
 	PxQuat rotation = rotationIn;
-	shape->setLocalPose( PxTransform( centerIn, rotation.getNormalized() ) );
+	shape->setLocalPose( PxTransform( centerIn, safe_normalized_quat( rotation ) ) );
 	PxMaterial* m = material_locked( def->staticFriction, def->friction, def->restitution, def->material );
 	if ( m != nullptr ) shape->setMaterials( &m, 1 );
 	shape->setContactOffset( def->contactOffset );
@@ -4052,7 +4072,7 @@ UA3_API int ua3_shape_raycast( uint64_t id, ua3_vec3 originIn, ua3_vec3 translat
 	PxVec3 origin = originIn;
 	PxVec3 translation = translationIn;
 	float length = translation.magnitude();
-	if ( length <= 0.0f )
+	if ( !origin.isFinite() || !( length > 0.0f ) || !std::isfinite( length ) )
 	{
 		return 0;
 	}
@@ -4246,7 +4266,7 @@ PxGeometryHolder query_geometry( int kind, PxVec3 a, PxVec3 b, PxQuat rotation, 
 	else
 	{
 		holder.storeAny( PxBoxGeometry( b.x, b.y, b.z ) );
-		pose = PxTransform( a, rotation.getNormalized() );
+		pose = PxTransform( a, safe_normalized_quat( rotation ) );
 	}
 	return holder;
 }
@@ -4267,7 +4287,7 @@ UA3_API int ua3_raycast( uint32_t id, ua3_vec3 originIn, ua3_vec3 translationIn,
 	PxVec3 origin = originIn;
 	PxVec3 translation = translationIn;
 	float length = translation.magnitude();
-	if ( length <= 0.0f )
+	if ( !origin.isFinite() || !( length > 0.0f ) || !std::isfinite( length ) )
 	{
 		return 0;
 	}
@@ -4301,7 +4321,7 @@ UA3_API int ua3_shapecast( uint32_t id, int kind, ua3_vec3 aIn, ua3_vec3 bIn, ua
 	PxQuat rotation = rotationIn;
 	PxVec3 translation = translationIn;
 	float length = translation.magnitude();
-	if ( length <= 0.0f )
+	if ( !a.isFinite() || !b.isFinite() || !( length > 0.0f ) || !std::isfinite( length ) )
 	{
 		return 0;
 	}
@@ -4377,8 +4397,8 @@ UA3_API int ua3_shapes_penetration( uint64_t a, ua3_vec3 positionAIn, ua3_quat r
 	DualSceneReadGuard sceneLock( scene_of_shape( sa ), scene_of_shape( sb ) );
 	PxQuat qa = rotationAIn;
 	PxQuat qb = rotationBIn;
-	PxTransform poseA = PxTransform( positionAIn, qa.getNormalized() ) * sa->getLocalPose();
-	PxTransform poseB = PxTransform( positionBIn, qb.getNormalized() ) * sb->getLocalPose();
+	PxTransform poseA = PxTransform( positionAIn, safe_normalized_quat( qa ) ) * sa->getLocalPose();
+	PxTransform poseB = PxTransform( positionBIn, safe_normalized_quat( qb ) ) * sb->getLocalPose();
 	PxVec3 dir;
 	PxReal d;
 	bool overlap = PxGeometryQuery::computePenetration( dir, d, sa->getGeometry().any(), poseA, sb->getGeometry().any(), poseB );
@@ -4413,7 +4433,7 @@ UA3_API uint64_t ua3_joint_create( uint32_t id, int kind, uint64_t body0, ua3_ve
 	SceneWriteGuard sceneLock( world->scene );
 	PxQuat q0 = rotation0In;
 	PxQuat q1 = rotation1In;
-	PxTransform frame0( position0In, q0.getNormalized() ), frame1( position1In, q1.getNormalized() );
+	PxTransform frame0( position0In, safe_normalized_quat( q0 ) ), frame1( position1In, safe_normalized_quat( q1 ) );
 	PxJoint* joint = nullptr;
 	if ( kind == 1 )
 	{
@@ -4454,8 +4474,8 @@ UA3_API void ua3_joint_set_frames( uint64_t id, ua3_vec3 position0In, ua3_quat r
 		SceneWriteGuard sceneLock( scene );
 		PxQuat q0 = rotation0In;
 		PxQuat q1 = rotation1In;
-		joint->setLocalPose( PxJointActorIndex::eACTOR0, PxTransform( position0In, q0.getNormalized() ) );
-		joint->setLocalPose( PxJointActorIndex::eACTOR1, PxTransform( position1In, q1.getNormalized() ) );
+		joint->setLocalPose( PxJointActorIndex::eACTOR0, PxTransform( position0In, safe_normalized_quat( q0 ) ) );
+		joint->setLocalPose( PxJointActorIndex::eACTOR1, PxTransform( position1In, safe_normalized_quat( q1 ) ) );
 	}
 }
 
@@ -4649,7 +4669,7 @@ UA3_API void ua3_d6_set_drive_target( uint64_t id, ua3_vec3 positionIn, ua3_quat
 	{
 		SceneWriteGuard sceneLock( scene );
 		PxQuat q = rotationIn;
-		d6->setDrivePosition( PxTransform( positionIn, q.getNormalized() ) );
+		d6->setDrivePosition( PxTransform( positionIn, safe_normalized_quat( q ) ) );
 		d6->setDriveVelocity( linearIn, angularIn );
 	}
 }
