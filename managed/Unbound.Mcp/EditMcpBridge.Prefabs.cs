@@ -22,6 +22,7 @@ namespace Unbound.Mcp
         {
             internal string SessionId;
             internal string AssetPath;
+            internal PrefabStage Stage;
             internal GameObject Root;
         }
 
@@ -30,20 +31,46 @@ namespace Unbound.Mcp
 
         internal static void CloseAllPrefabEditSessions(bool save)
         {
+            bool closedAny = false;
+            var snm = StageNavigationManager.instance;
+            var history = snm.stageHistory;
+            if (save && !ProjectInfo.ReadOnly)
+            {
+                for (int i = history.Count - 1; i >= 1; i--)
+                {
+                    if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+                    {
+                        try { ps.Save(); }
+                        catch (Exception e) { Debug.LogWarning($"Unbound: saving prefab stage '{ps.assetPath}' before closing: {e.Message}"); }
+                    }
+                }
+            }
+            if (snm.currentStage is not MainStage)
+            {
+                try
+                {
+                    snm.GoToMainStage(StageNavigationManager.Analytics.ChangeType.GoToMainViaUnknown);
+                    closedAny = true;
+                }
+                catch (Exception e) { Debug.LogWarning($"Unbound: closing active stage: {e.Message}"); }
+            }
+
             foreach (var session in new List<PrefabEditSession>(s_PrefabEditSessions.Values))
             {
                 try
                 {
-                    if (session.Root != null && !session.Root.m_Destroyed)
+                    if (session.Stage == null && session.Root != null && !session.Root.m_Destroyed)
                     {
-                        if (save) PrefabUtility.SaveAsPrefabAsset(session.Root, session.AssetPath);
+                        if (save && !ProjectInfo.ReadOnly) PrefabUtility.SaveAsPrefabAsset(session.Root, session.AssetPath);
                         PrefabUtility.UnloadPrefabContents(session.Root);
+                        closedAny = true;
                     }
                 }
                 catch (Exception e) { Debug.LogWarning($"Unbound: closing prefab stage '{session.AssetPath}': {e.Message}"); }
             }
             s_PrefabEditSessions.Clear();
             s_LatestPrefabEditSessionId = null;
+            if (closedAny) SceneRegistry.BumpHierarchyRevision();
         }
 
         // ── Section 5: Prefabs ────────────────────────────────────────────────────────────────
@@ -550,24 +577,52 @@ namespace Unbound.Mcp
             if (!AssetDatabase.AssetPathExists(assetPath))
                 throw new McpError("not_found", $"Prefab asset '{assetPath}' does not exist.");
 
-            var root = PrefabUtility.LoadPrefabContents(assetPath);
-            if (root == null)
+            PrefabStage stage;
+            try
+            {
+                stage = PrefabStageUtility.OpenPrefab(assetPath);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new McpError("invalid_argument", ex.Message);
+            }
+            if (stage == null || !stage.isValid || stage.prefabContentsRoot == null)
                 throw new McpError("invalid_operation", $"Failed to load prefab contents for '{assetPath}'.");
 
-            string sessionId = "prefab_" + Guid.NewGuid().ToString("N").Substring(0, 12);
-            var session = new PrefabEditSession
+            GameObject root = stage.prefabContentsRoot;
+            PruneInvalidPrefabEditSessions();
+
+            // Reuse an existing session ID if the same PrefabStage was already open via MCP.
+            PrefabEditSession session = null;
+            foreach (var existing in s_PrefabEditSessions.Values)
             {
-                SessionId = sessionId,
-                AssetPath = assetPath,
-                Root = root,
-            };
-            s_PrefabEditSessions[sessionId] = session;
-            s_LatestPrefabEditSessionId = sessionId;
+                if (ReferenceEquals(existing.Stage, stage))
+                {
+                    session = existing;
+                    session.AssetPath = stage.assetPath ?? assetPath;
+                    session.Root = root;
+                    break;
+                }
+            }
+            if (session == null)
+            {
+                string sessionId = "prefab_" + Guid.NewGuid().ToString("N").Substring(0, 12);
+                session = new PrefabEditSession
+                {
+                    SessionId = sessionId,
+                    AssetPath = stage.assetPath ?? assetPath,
+                    Stage = stage,
+                    Root = root,
+                };
+                s_PrefabEditSessions[sessionId] = session;
+            }
+            s_LatestPrefabEditSessionId = session.SessionId;
+            SceneRegistry.BumpHierarchyRevision();
 
             return new JsonObject
             {
-                ["sessionId"] = sessionId,
-                ["assetPath"] = assetPath,
+                ["sessionId"] = session.SessionId,
+                ["assetPath"] = session.AssetPath,
                 ["rootId"] = MakeHandle(root),
                 ["hierarchy"] = SerializeGameObjectNode(root, 0, int.MaxValue, includeComponents: true),
             };
@@ -580,8 +635,22 @@ namespace Unbound.Mcp
             var session = ResolvePrefabEditSession(args);
             string targetPath = ValidateProjectAssetPath(GetString(args, "assetPath", session.AssetPath) ?? session.AssetPath, "assetPath");
             EnsureParentFolderExists(targetPath);
-            var saved = PrefabUtility.SaveAsPrefabAsset(session.Root, targetPath, out bool success);
-            if (!success || saved == null)
+
+            bool sameStagePath = session.Stage != null
+                && session.Stage.isValid
+                && string.Equals(targetPath, session.Stage.assetPath, StringComparison.OrdinalIgnoreCase);
+
+            bool success;
+            if (sameStagePath)
+            {
+                success = session.Stage.Save();
+            }
+            else
+            {
+                var saved = PrefabUtility.SaveAsPrefabAsset(session.Root, targetPath, out success);
+                if (saved == null) success = false;
+            }
+            if (!success)
                 throw new McpError("save_failed", $"Failed to save edited prefab to '{targetPath}'.");
             session.AssetPath = targetPath;
             return new JsonObject
@@ -601,18 +670,47 @@ namespace Unbound.Mcp
             if (save)
             {
                 RequireWritableProject("prefab_edit_close");
-                PrefabUtility.SaveAsPrefabAsset(session.Root, session.AssetPath, out bool success);
+                bool success;
+                if (session.Stage != null && session.Stage.isValid
+                    && string.Equals(session.AssetPath, session.Stage.assetPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    success = session.Stage.Save();
+                }
+                else
+                {
+                    PrefabUtility.SaveAsPrefabAsset(session.Root, session.AssetPath, out success);
+                }
                 if (!success)
                     throw new McpError("save_failed", $"Failed to save prefab '{session.AssetPath}' before closing.");
             }
-            PrefabUtility.UnloadPrefabContents(session.Root);
-            s_PrefabEditSessions.Remove(session.SessionId);
+
+            if (session.Stage != null)
+            {
+                var snm = StageNavigationManager.instance;
+                if (ReferenceEquals(snm.currentStage, session.Stage))
+                {
+                    snm.NavigateBack(StageNavigationManager.Analytics.ChangeType.NavigateBackViaUnknown);
+                }
+                else if (snm.stageHistory.Contains(session.Stage))
+                {
+                    snm.GoToMainStage(StageNavigationManager.Analytics.ChangeType.GoToMainViaUnknown);
+                }
+            }
+            else if (session.Root != null && !session.Root.m_Destroyed)
+            {
+                PrefabUtility.UnloadPrefabContents(session.Root);
+            }
+
+            if (!string.IsNullOrEmpty(session.SessionId))
+                s_PrefabEditSessions.Remove(session.SessionId);
+            PruneInvalidPrefabEditSessions();
             if (s_LatestPrefabEditSessionId == session.SessionId)
             {
                 s_LatestPrefabEditSessionId = null;
                 foreach (var remainingKey in s_PrefabEditSessions.Keys)
                     s_LatestPrefabEditSessionId = remainingKey;
             }
+            SceneRegistry.BumpHierarchyRevision();
 
             return new JsonObject
             {
@@ -623,17 +721,67 @@ namespace Unbound.Mcp
             };
         }
 
+        static void PruneInvalidPrefabEditSessions()
+        {
+            List<string> stale = null;
+            foreach (var kv in s_PrefabEditSessions)
+            {
+                var s = kv.Value;
+                bool valid = s.Stage != null
+                    ? (s.Stage.isValid && s.Stage.prefabContentsRoot != null && !s.Stage.prefabContentsRoot.m_Destroyed)
+                    : (s.Root != null && !s.Root.m_Destroyed);
+                if (!valid) (stale ??= new List<string>()).Add(kv.Key);
+            }
+            if (stale != null)
+            {
+                foreach (var k in stale) s_PrefabEditSessions.Remove(k);
+                if (s_LatestPrefabEditSessionId != null && !s_PrefabEditSessions.ContainsKey(s_LatestPrefabEditSessionId))
+                    s_LatestPrefabEditSessionId = null;
+            }
+        }
+
         static PrefabEditSession ResolvePrefabEditSession(JsonElement args)
         {
-            string id = GetString(args, "sessionId") ?? s_LatestPrefabEditSessionId;
-            if (string.IsNullOrEmpty(id) || !s_PrefabEditSessions.TryGetValue(id, out var session))
-                throw new McpError("not_found", "No open prefab edit session found. Call prefab_edit_open first.");
-            if (session.Root == null || session.Root.m_Destroyed)
+            PruneInvalidPrefabEditSessions();
+            string requestedId = GetString(args, "sessionId");
+            if (!string.IsNullOrEmpty(requestedId))
             {
-                s_PrefabEditSessions.Remove(id);
-                throw new McpError("stale_object_handle", $"Prefab edit session '{id}' root was destroyed.");
+                if (!s_PrefabEditSessions.TryGetValue(requestedId, out var explicitSession))
+                    throw new McpError("not_found", $"No open prefab edit session '{requestedId}' found. Call prefab_edit_open first.");
+                explicitSession.Root = explicitSession.Stage != null ? explicitSession.Stage.prefabContentsRoot : explicitSession.Root;
+                if (explicitSession.Root == null || explicitSession.Root.m_Destroyed)
+                {
+                    s_PrefabEditSessions.Remove(requestedId);
+                    throw new McpError("stale_object_handle", $"Prefab edit session '{requestedId}' root was destroyed.");
+                }
+                return explicitSession;
             }
-            return session;
+
+            if (!string.IsNullOrEmpty(s_LatestPrefabEditSessionId)
+                && s_PrefabEditSessions.TryGetValue(s_LatestPrefabEditSessionId, out var latestSession))
+            {
+                latestSession.Root = latestSession.Stage != null ? latestSession.Stage.prefabContentsRoot : latestSession.Root;
+                if (latestSession.Root != null && !latestSession.Root.m_Destroyed)
+                    return latestSession;
+                s_PrefabEditSessions.Remove(s_LatestPrefabEditSessionId);
+                s_LatestPrefabEditSessionId = null;
+            }
+
+            // Bridge GUI-opened PrefabStage so MCP save/close operate on the same active stage.
+            var activeStage = PrefabStageUtility.GetCurrentPrefabStage();
+            if (activeStage != null && activeStage.isValid && activeStage.prefabContentsRoot != null && !activeStage.prefabContentsRoot.m_Destroyed)
+            {
+                string id = "prefab_stage_" + activeStage.GetInstanceID();
+                return new PrefabEditSession
+                {
+                    SessionId = id,
+                    AssetPath = activeStage.assetPath ?? "",
+                    Stage = activeStage,
+                    Root = activeStage.prefabContentsRoot,
+                };
+            }
+
+            throw new McpError("not_found", "No open prefab edit session found. Call prefab_edit_open first.");
         }
     }
 }

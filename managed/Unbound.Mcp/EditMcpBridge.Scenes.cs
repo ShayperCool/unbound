@@ -75,6 +75,7 @@ namespace Unbound.Mcp
                         "dirty_scenes",
                         "Cannot save untitled dirty scenes without a path. Call scene_save_as first or pass discard: true.");
                 }
+                Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
                 if (!EditorSceneManager.SaveOpenScenes())
                     throw new McpError("save_failed", SceneFiles.LastWriteError ?? "Failed to save one or more dirty scenes before closing.");
                 AssetDatabase.SaveAssets();
@@ -124,6 +125,9 @@ namespace Unbound.Mcp
 
             try
             {
+                Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
+                bool autoSavePrefabs = StageNavigationManager.instance.autoSave && !ProjectInfo.ReadOnly;
+                CloseAllPrefabEditSessions(save: autoSavePrefabs);
                 EditorApplication.EnterPlaymode();
                 EditorSession.ApplyRequest();
             }
@@ -265,6 +269,7 @@ namespace Unbound.Mcp
             string dstPath = GetString(args, "path", "")?.Replace('\\', '/') ?? "";
             if (string.IsNullOrEmpty(dstPath) && string.IsNullOrEmpty(data.Path))
                 throw new McpError("invalid_argument", "Untitled scene requires a 'path' argument (e.g. 'Assets/Scenes/MyScene.unity').");
+            Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
             var scene = new Scene(data.Handle);
             bool ok = EditorSceneManager.SaveScene(scene, dstPath, saveAsCopy: false);
             if (!ok)
@@ -278,6 +283,7 @@ namespace Unbound.Mcp
             var data = ResolveScene(GetString(args, "scene"), requireLoaded: true);
             string dstPath = RequireString(args, "path").Replace('\\', '/');
             bool saveAsCopy = GetBool(args, "saveAsCopy") ?? false;
+            Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
             var scene = new Scene(data.Handle);
             bool ok = EditorSceneManager.SaveScene(scene, dstPath, saveAsCopy);
             if (!ok)
@@ -293,6 +299,7 @@ namespace Unbound.Mcp
                 if (s != null && !SceneRegistry.IsDontDestroyOnLoad(s) && s.IsLoaded && string.IsNullOrEmpty(s.Path) && s.IsDirty)
                     throw new McpError("invalid_argument", "Cannot save_all while an untitled scene is dirty. Call scene_save_as first.");
             }
+            Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
             bool ok = EditorSceneManager.SaveOpenScenes();
             if (!ok) throw new McpError("save_failed", SceneFiles.LastWriteError ?? "Failed to save all open scenes.");
             return new JsonObject

@@ -269,9 +269,35 @@ public static unsafe partial class EditorGuiNativeBridge
         internal bool CheckedUitk;
     }
 
+    static bool s_HooksRegistered;
+
     static EditorGuiNativeBridge()
     {
+        EnsureHooksRegistered();
+    }
+
+#pragma warning disable CA2255
+    [ModuleInitializer]
+#pragma warning restore CA2255
+    internal static void EnsureHooksRegistered()
+    {
+        if (s_HooksRegistered) return;
+        s_HooksRegistered = true;
         UnityEditor.EditStartupDomainReload.ClearHostDomainCaches = ClearDomainCaches;
+        EditorSession.OnClearCustomEditorCache += ClearCustomEditorCache;
+        Unbound.Editor.EditorPreviewHooks.BeforeSceneSerializeOrTransition += RestoreAnimPreviewPose;
+        EditorSceneManager.sceneSaving += OnSceneSavingRestoreAnimPreview;
+        EditorApplication.playModeStateChanged += OnPlayModeStateChangedRestoreAnimPreview;
+        AssemblyReloadEvents.beforeAssemblyReload += RestoreAnimPreviewPose;
+    }
+
+    static void OnSceneSavingRestoreAnimPreview(UnityEngine.SceneManagement.Scene scene, string path)
+        => RestoreAnimPreviewPose();
+
+    static void OnPlayModeStateChangedRestoreAnimPreview(PlayModeStateChange change)
+    {
+        if (change == PlayModeStateChange.ExitingEditMode)
+            RestoreAnimPreviewPose();
     }
 
     internal static void ClearDomainCaches()
@@ -299,6 +325,12 @@ public static unsafe partial class EditorGuiNativeBridge
         s_HierarchyPrefabCache.Clear();
         s_HierarchyPrefabPathIdx.Clear();
         s_Strings.Clear();
+        s_RuntimeStatsHierarchyRevision = -1;
+        s_RuntimeStatsSessionGen = -1;
+        s_CachedGameObjectCount = 0;
+        s_CachedRigidbodyCount = 0;
+        s_CachedRigidbody2DCount = 0;
+        s_CachedAudioSources.Clear();
     }
 
     const int MaxCachedEditors = 64;
@@ -658,7 +690,8 @@ public static unsafe partial class EditorGuiNativeBridge
         *outLen = 0;
         try
         {
-            int clampedLimit = Math.Clamp(limit > 0 ? limit : 5000, 1, 50000);
+            const int MaxAssetListCap = 1_000_000;
+            int clampedLimit = limit > 0 ? Math.Clamp(limit, 1, MaxAssetListCap) : MaxAssetListCap;
             var allPaths = AssetDatabase.GetAllAssetPaths();
             var filtered = new List<string>(allPaths.Length);
             for (int i = 0; i < allPaths.Length; i++)
@@ -679,7 +712,7 @@ public static unsafe partial class EditorGuiNativeBridge
                 {
                     var p = filtered[i];
                     bool isFolder = AssetDatabase.IsValidFolder(p);
-                    var mainType = AssetDatabase.GetMainAssetTypeAtPath(p);
+                    var mainType = AssetDatabase.GetMainAssetTypeAtPathFastNoLoad(p);
                     string typeName = mainType?.Name ?? (isFolder ? "DefaultAsset" : "Object");
                     WriteUtf8(body, p);
                     WriteUtf8(body, AssetDatabase.AssetPathToGUID(p));
@@ -1546,7 +1579,7 @@ public static unsafe partial class EditorGuiNativeBridge
 
     // ── 5. Custom Editor / PropertyDrawer Inspector Stream (binary "UBG2", zero JSON) ──────────
 
-    static void ClearCustomEditorCache()
+    internal static void ClearCustomEditorCache()
     {
         foreach (var entry in s_CustomEditors.Values)
             DisposeCachedEditor(entry);
@@ -1554,6 +1587,8 @@ public static unsafe partial class EditorGuiNativeBridge
         s_CustomEditorsDomainGen = GameDomain.Generation;
         s_CustomEditorsSessionGen = EditorSession.SessionGeneration;
     }
+
+    internal static int CachedCustomEditorCountForTests => s_CustomEditors.Count;
 
     static void DisposeCachedEditor(CachedInspectorEditor entry)
     {
@@ -2541,34 +2576,86 @@ public static unsafe partial class EditorGuiNativeBridge
 
     // ── 7. Runtime & Render Stats (fixed #[repr(C)] struct, zero heap allocs, zero JSON) ────────
 
+    static long s_RuntimeStatsHierarchyRevision = -1;
+    static long s_RuntimeStatsSessionGen = -1;
+    static int s_CachedGameObjectCount;
+    static int s_CachedRigidbodyCount;
+    static int s_CachedRigidbody2DCount;
+    static readonly List<AudioSource> s_CachedAudioSources = new();
+
+    static bool IsSceneInRuntimeStats(GameObject? go)
+    {
+        if (go == null || go.m_Destroyed) return false;
+        var sd = SceneRegistry.Get(go.m_Scene);
+        if (sd == null || !sd.IsLoaded) return false;
+        if (ReferenceEquals(sd, SceneRegistry.ExistingDontDestroyOnLoad)) return true;
+        var loaded = SceneRegistry.Loaded;
+        for (int i = 0; i < loaded.Count; i++)
+            if (ReferenceEquals(loaded[i], sd)) return true;
+        return false;
+    }
+
+    static void RefreshRuntimeStatsHierarchyCacheIfNeeded()
+    {
+        long rev = SceneRegistry.HierarchyRevision;
+        long gen = EditorSession.SessionGeneration;
+        if (rev == s_RuntimeStatsHierarchyRevision && gen == s_RuntimeStatsSessionGen)
+            return;
+
+        s_RuntimeStatsHierarchyRevision = rev;
+        s_RuntimeStatsSessionGen = gen;
+        s_CachedGameObjectCount = 0;
+        s_CachedRigidbodyCount = 0;
+        s_CachedRigidbody2DCount = 0;
+        s_CachedAudioSources.Clear();
+
+        var scenes = SceneRegistry.Loaded;
+        for (int si = 0; si < scenes.Count; si++)
+        {
+            var scene = scenes[si];
+            if (scene == null || !scene.IsLoaded) continue;
+            AccumulateSceneStatsCache(scene);
+        }
+        var ddol = SceneRegistry.ExistingDontDestroyOnLoad;
+        if (ddol != null && ddol.IsLoaded && !scenes.Contains(ddol))
+            AccumulateSceneStatsCache(ddol);
+    }
+
     [UnmanagedCallersOnly]
-    public static int ReadRuntimeStats(NativeRuntimeStats* outStats)
+    public static int ReadRuntimeStats(NativeRuntimeStats* outStats) => ReadRuntimeStatsCore(outStats);
+
+    internal static int ReadRuntimeStatsCore(NativeRuntimeStats* outStats)
     {
         if (outStats == null) return 1;
         *outStats = default;
         try
         {
+            RefreshRuntimeStatsHierarchyCacheIfNeeded();
+
             int activeCameraCount = 0;
+            var enabledCameras = Camera.s_Enabled;
+            for (int i = 0; i < enabledCameras.Count; i++)
+            {
+                var cam = enabledCameras[i];
+                if (cam != null && !cam.m_Destroyed && cam.isActiveAndEnabled && IsSceneInRuntimeStats(cam.m_GameObject))
+                    activeCameraCount++;
+            }
+
             int activeAudioSourceCount = 0;
             int playingAudioSourceCount = 0;
-            int rigidbodyCount = 0;
-            int rigidbody2DCount = 0;
-            int gameObjectCount = 0;
+            for (int i = 0; i < s_CachedAudioSources.Count; i++)
+            {
+                var audio = s_CachedAudioSources[i];
+                if (audio == null || audio.m_Destroyed) continue;
+                var go = audio.m_GameObject;
+                if (go == null || go.m_Destroyed) continue;
+                if (go.activeInHierarchy && audio.enabled) activeAudioSourceCount++;
+                if (audio.isPlaying) playingAudioSourceCount++;
+            }
 
-            var scenes = SceneRegistry.Loaded;
-            for (int si = 0; si < scenes.Count; si++)
-            {
-                var scene = scenes[si];
-                if (scene == null || !scene.IsLoaded) continue;
-                AccumulateSceneStats(scene, ref gameObjectCount, ref activeCameraCount,
-                    ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
-            }
-            var ddol = SceneRegistry.ExistingDontDestroyOnLoad;
-            if (ddol != null && ddol.IsLoaded && !scenes.Contains(ddol))
-            {
-                AccumulateSceneStats(ddol, ref gameObjectCount, ref activeCameraCount,
-                    ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
-            }
+            int gameObjectCount = s_CachedGameObjectCount;
+            int rigidbodyCount = s_CachedRigidbodyCount;
+            int rigidbody2DCount = s_CachedRigidbody2DCount;
 
             float unscaledDt = Time.unscaledDeltaTime;
             float dt = Time.deltaTime;
@@ -2612,56 +2699,29 @@ public static unsafe partial class EditorGuiNativeBridge
         }
     }
 
-    static void AccumulateSceneStats(
-        SceneData scene,
-        ref int gameObjectCount,
-        ref int activeCameraCount,
-        ref int activeAudioSourceCount,
-        ref int playingAudioSourceCount,
-        ref int rigidbodyCount,
-        ref int rigidbody2DCount)
+    static void AccumulateSceneStatsCache(SceneData scene)
     {
         for (int i = 0; i < scene.Roots.Count; i++)
         {
             var root = scene.Roots[i];
             if (root != null && !root.m_Destroyed)
-                AccumulateSubtreeStats(root, ref gameObjectCount, ref activeCameraCount,
-                    ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
+                AccumulateSubtreeStatsCache(root);
         }
     }
 
-    static void AccumulateSubtreeStats(
-        GameObject go,
-        ref int gameObjectCount,
-        ref int activeCameraCount,
-        ref int activeAudioSourceCount,
-        ref int playingAudioSourceCount,
-        ref int rigidbodyCount,
-        ref int rigidbody2DCount)
+    static void AccumulateSubtreeStatsCache(GameObject go)
     {
-        gameObjectCount++;
-        bool active = go.activeInHierarchy;
+        s_CachedGameObjectCount++;
         for (int i = 0; i < go.m_Components.Count; i++)
         {
             var c = go.m_Components[i];
             if (c == null || c.m_Destroyed) continue;
-            if (c is Camera cam)
-            {
-                if (active && cam.enabled) activeCameraCount++;
-            }
-            else if (c is AudioSource audio)
-            {
-                if (active && audio.enabled) activeAudioSourceCount++;
-                if (audio.isPlaying) playingAudioSourceCount++;
-            }
+            if (c is AudioSource audio)
+                s_CachedAudioSources.Add(audio);
             else if (c is Rigidbody)
-            {
-                rigidbodyCount++;
-            }
+                s_CachedRigidbodyCount++;
             else if (c is Rigidbody2D)
-            {
-                rigidbody2DCount++;
-            }
+                s_CachedRigidbody2DCount++;
         }
         var tr = go.m_Transform;
         if (tr != null)
@@ -2670,8 +2730,7 @@ public static unsafe partial class EditorGuiNativeBridge
             {
                 var childGo = tr.m_Children[i]?.m_GameObject;
                 if (childGo != null && !childGo.m_Destroyed)
-                    AccumulateSubtreeStats(childGo, ref gameObjectCount, ref activeCameraCount,
-                        ref activeAudioSourceCount, ref playingAudioSourceCount, ref rigidbodyCount, ref rigidbody2DCount);
+                    AccumulateSubtreeStatsCache(childGo);
             }
         }
     }

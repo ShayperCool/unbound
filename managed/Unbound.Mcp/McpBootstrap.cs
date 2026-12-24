@@ -14,8 +14,8 @@ namespace Unbound.Mcp
         {
             if (s_Registered) return;
             s_Registered = true;
-            Unbound.Editor.EditorSession.OnClosePrefabEditSessions = EditMcpBridge.CloseAllPrefabEditSessions;
-            Unbound.Editor.EditorSession.OnClearCustomEditorCache = EditMcpBridge.ClearCustomEditorCache;
+            Unbound.Editor.EditorSession.OnClosePrefabEditSessions += EditMcpBridge.CloseAllPrefabEditSessions;
+            Unbound.Editor.EditorSession.OnClearCustomEditorCache += EditMcpBridge.ClearCustomEditorCache;
         }
     }
 }

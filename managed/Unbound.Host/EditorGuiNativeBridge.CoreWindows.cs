@@ -660,7 +660,9 @@ public static unsafe partial class EditorGuiNativeBridge
             CapturePreviewPoseRecursive(t.m_Children[i]);
     }
 
-    static void RestoreAnimPreviewPose()
+    internal static bool HasActiveAnimPreviewForTests => s_AnimPreviewSavedPose.Count > 0;
+
+    internal static void RestoreAnimPreviewPose()
     {
         for (int i = 0; i < s_AnimPreviewSavedPose.Count; i++)
         {
@@ -676,8 +678,22 @@ public static unsafe partial class EditorGuiNativeBridge
         s_AnimPreviewRootId = 0;
     }
 
+    internal static void CaptureAnimPreviewPoseForTests(GameObject target)
+    {
+        EnsureHooksRegistered();
+        if (target == null || target.m_Destroyed) return;
+        int targetId = target.GetInstanceID();
+        if (s_AnimPreviewRootId != targetId)
+        {
+            RestoreAnimPreviewPose();
+            s_AnimPreviewRootId = targetId;
+            CapturePreviewPoseRecursive(target.transform);
+        }
+    }
+
     static BinVal OpAnimationPreviewSample(ReadOnlySpan<byte> req, ref int pos)
     {
+        EnsureHooksRegistered();
         var args = ReadBinVal(req, ref pos);
         bool active = args.GetBool("active") ?? false;
         if (!active)

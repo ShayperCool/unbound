@@ -207,8 +207,10 @@ internal static class HotReload
                 searchDirs.Where(d => !string.IsNullOrEmpty(d)).Distinct(),
                 updated.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
 
+            Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
             var snapshot = EditorSession.CaptureOpenScenesSnapshot("DomainReloadSnapshots");
-            Unbound.Mcp.EditMcpBridge.CloseAllPrefabEditSessions(save: false);
+            bool autoSavePrefabs = UnityEditor.SceneManagement.StageNavigationManager.instance.autoSave && !ProjectInfo.ReadOnly;
+            Unbound.Mcp.EditMcpBridge.CloseAllPrefabEditSessions(save: autoSavePrefabs);
             try
             {
                 UnityEditor.AssemblyReloadEvents.RaiseBefore();
