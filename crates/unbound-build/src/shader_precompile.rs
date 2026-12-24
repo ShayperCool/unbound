@@ -528,7 +528,7 @@ pub fn precompile_project_shaders(
     let mut generated_dirs: Vec<PathBuf> = Vec::new();
     if generated.is_dir() {
         roots.push(generated.clone());
-        generated_dirs.push(generated);
+        generated_dirs.push(generated.clone());
     }
 
     let mut cg_includes = project.install.data.join("CGIncludes");
@@ -753,7 +753,7 @@ pub fn precompile_project_shaders(
                 let Some(compiler) = compiler_opt.as_mut() else {
                     return Vec::new();
                 };
-                compile_job_variants(compiler, job, &project.assets)
+                compile_job_variants(compiler, job, &project.assets, &generated)
             },
         )
         .flatten()
@@ -2167,12 +2167,27 @@ fn build_candidate_keyword_sets_with_profile(
     out
 }
 
+fn is_project_or_generated_shader(
+    path: &Path,
+    project_assets_root: &Path,
+    generated_shaders_root: &Path,
+) -> bool {
+    (!project_assets_root.as_os_str().is_empty() && path.starts_with(project_assets_root))
+        || (!generated_shaders_root.as_os_str().is_empty()
+            && path.starts_with(generated_shaders_root))
+}
+
 fn compile_job_variants(
     compiler: &mut ShaderCompiler,
     job: &PassCompileJob,
     project_assets_root: &Path,
+    generated_shaders_root: &Path,
 ) -> Vec<PrecompiledVariant> {
-    let is_project_shader = job.program.file.starts_with(project_assets_root);
+    let is_project_shader = is_project_or_generated_shader(
+        &job.program.file,
+        project_assets_root,
+        generated_shaders_root,
+    );
     let pragmas = match compiler.pragmas(&job.program, job.linear) {
         Ok(p) => p,
         Err(err) => {
@@ -2182,16 +2197,31 @@ fn compile_job_variants(
                     job.shader_name,
                     job.program.file.display()
                 );
+            } else {
+                tracing::debug!(
+                    "precompile: failed reading pragmas for `{}` ({}): {err:#}",
+                    job.shader_name,
+                    job.program.file.display()
+                );
             }
             return Vec::new();
         }
     };
     if pragmas.unsupported.is_some() || pragmas.vertex.is_none() || pragmas.fragment.is_none() {
-        if is_project_shader && let Some(reason) = &pragmas.unsupported {
-            tracing::warn!(
-                "precompile: skipping unsupported project shader `{}`: {reason}",
-                job.shader_name
-            );
+        if let Some(reason) = &pragmas.unsupported {
+            if is_project_shader {
+                tracing::warn!(
+                    "precompile: skipping unsupported project shader `{}` ({}): {reason}",
+                    job.shader_name,
+                    job.program.file.display()
+                );
+            } else {
+                tracing::debug!(
+                    "precompile: skipping unsupported shader `{}` ({}): {reason}",
+                    job.shader_name,
+                    job.program.file.display()
+                );
+            }
         }
         return Vec::new();
     }
@@ -2225,6 +2255,8 @@ fn compile_job_variants(
         }
     }
 
+    let attempted_variants = unique_selected.len();
+    let mut first_error: Option<(Vec<String>, String)> = None;
     let mut out = Vec::new();
     for selected in unique_selected {
         match compiler.compile(&job.program, &selected, job.linear) {
@@ -2281,8 +2313,9 @@ fn compile_job_variants(
             Err(err) => {
                 if is_project_shader && selected.is_empty() {
                     tracing::warn!(
-                        "precompile: failed compiling project shader `{}` base variant (linear={}): {err:#}",
+                        "precompile: failed compiling project shader `{}` ({}) base variant (linear={}): {err:#}",
                         job.shader_name,
+                        job.program.file.display(),
                         job.linear
                     );
                 } else {
@@ -2293,8 +2326,23 @@ fn compile_job_variants(
                         job.linear
                     );
                 }
+                if is_project_shader && first_error.is_none() {
+                    first_error = Some((selected, format!("{err:#}")));
+                }
             }
         }
+    }
+    if is_project_shader
+        && out.is_empty()
+        && attempted_variants > 0
+        && let Some((sample_keywords, sample_err)) = first_error
+    {
+        tracing::warn!(
+            "precompile: project shader `{}` ({}) produced 0 compiled variants ({attempted_variants} attempted, linear={}, sample keywords={sample_keywords:?}): {sample_err}",
+            job.shader_name,
+            job.program.file.display(),
+            job.linear
+        );
     }
     out
 }
@@ -3232,7 +3280,12 @@ mod tests {
             ..Default::default()
         };
         let mut compiler = ShaderCompiler::new(settings).unwrap();
-        let variants = compile_job_variants(&mut compiler, &jobs[0], Path::new(""));
+        let variants = compile_job_variants(
+            &mut compiler,
+            &jobs[0],
+            &tmp.join("Assets"),
+            &unbound_runtime::shader_declarations::generated_shaders(&tmp),
+        );
         assert_eq!(variants.len(), 2, "expected base and TINT_HALF variants");
 
         let bundle = PrecompiledShaderBundle {
@@ -4701,5 +4754,518 @@ void CSMain(uint3 id : SV_DispatchThreadID)
                 "[{section}] must set opt-level = 2 or 3 (got {opt:?}) so standalone runtime shader/compute compilation does not stall frame loops"
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct CapturedTracingEvents(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String)>>>);
+
+    impl CapturedTracingEvents {
+        fn at_level(&self, level: tracing::Level) -> Vec<String> {
+            self.0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(lvl, _)| *lvl == level)
+                .map(|(_, msg)| msg.clone())
+                .collect()
+        }
+    }
+
+    struct TracingMessageVisitor(String);
+
+    impl tracing::field::Visit for TracingMessageVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = value.to_string();
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = format!("{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CapturedTracingEvents {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = TracingMessageVisitor(String::new());
+            event.record(&mut visitor);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), visitor.0));
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn is_project_or_generated_shader_matches_assets_and_generated_shaders_only() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_precompile_classify_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let project_root = tmp.join("Project");
+        let assets_root = project_root.join("Assets");
+        let default_unbound_dir = unbound_project::unbound_dir_at(&project_root, None);
+        let default_generated_root =
+            unbound_shaders::shaderlab::generated_shaders_in(&default_unbound_dir);
+
+        assert!(is_project_or_generated_shader(
+            &assets_root.join("Shaders/Custom.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(is_project_or_generated_shader(
+            &default_generated_root.join("Graph_01.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(is_project_or_generated_shader(
+            &default_generated_root.join("Sub/Graph_02.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &project_root.join("Packages/com.unity.render-pipelines.universal/Shaders/Lit.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &project_root
+                .join("Packages/com.unbound.render-pipelines.universal/Shaders/Lit.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &default_unbound_dir.join("Imports/Other.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &project_root.join("AssetsExtra/Custom.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &default_unbound_dir.join("GeneratedShadersExtra/Graph.shader"),
+            &assets_root,
+            &default_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &assets_root.join("Shaders/Custom.shader"),
+            Path::new(""),
+            Path::new(""),
+        ));
+
+        // Custom relative `--project-data` path.
+        let rel_unbound_dir =
+            unbound_project::unbound_dir_at(&project_root, Some(Path::new("CustomProjectData")));
+        let rel_generated_root = unbound_shaders::shaderlab::generated_shaders_in(&rel_unbound_dir);
+        assert!(is_project_or_generated_shader(
+            &rel_generated_root.join("CustomGraph.shader"),
+            &assets_root,
+            &rel_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &default_generated_root.join("CustomGraph.shader"),
+            &assets_root,
+            &rel_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &project_root.join("Packages/com.unity.test/Pkg.shader"),
+            &assets_root,
+            &rel_generated_root,
+        ));
+
+        // Custom absolute `--project-data` path.
+        let abs_data = tmp.join("ExternalProjectData");
+        let abs_unbound_dir =
+            unbound_project::unbound_dir_at(&project_root, Some(abs_data.as_path()));
+        let abs_generated_root = unbound_shaders::shaderlab::generated_shaders_in(&abs_unbound_dir);
+        assert!(is_project_or_generated_shader(
+            &abs_generated_root.join("ExternalGraph.shader"),
+            &assets_root,
+            &abs_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &default_generated_root.join("ExternalGraph.shader"),
+            &assets_root,
+            &abs_generated_root,
+        ));
+        assert!(!is_project_or_generated_shader(
+            &project_root.join("Packages/com.unity.test/Pkg.shader"),
+            &assets_root,
+            &abs_generated_root,
+        ));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn compile_job_variants_warns_for_generated_shaders_and_zero_variant_failures_but_not_packages()
+    {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_precompile_warn_diag_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let project_root = tmp.join("Project");
+        let assets_root = project_root.join("Assets");
+        let pkg_root = project_root.join("Packages/com.unity.test");
+        let custom_unbound_dir =
+            unbound_project::unbound_dir_at(&project_root, Some(Path::new("CustomData")));
+        let generated_root = unbound_shaders::shaderlab::generated_shaders_in(&custom_unbound_dir);
+        fs::create_dir_all(&assets_root).unwrap();
+        fs::create_dir_all(&pkg_root).unwrap();
+        fs::create_dir_all(&generated_root).unwrap();
+
+        let settings = Settings {
+            unity_version: 6000071,
+            device: GraphicsDevice::Metal,
+            ..Default::default()
+        };
+        let mut compiler = ShaderCompiler::new(settings).unwrap();
+
+        let make_job = |name: &str, file: PathBuf, source: &str, candidates: Vec<Vec<String>>| {
+            PassCompileJob {
+                shader_name: name.to_string(),
+                program_key: program_key(false, source),
+                program: Program {
+                    file,
+                    source: source.to_string(),
+                    cg: false,
+                    light_mode: None,
+                },
+                linear: true,
+                candidate_keyword_sets: candidates,
+            }
+        };
+
+        // 1. Pragma read failure (missing #include): WARN for GeneratedShaders, no WARN for Packages.
+        let pragma_fail_src = r#"
+            #pragma vertex vert
+            #pragma fragment frag
+            #include "DefinitelyMissingInclude_ShaderPrecompileTest.hlsl"
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return float4(1, 0, 1, 1); }
+        "#;
+        let gen_pragma_path = generated_root.join("BrokenPragma.shader");
+        let gen_pragma_job = make_job(
+            "Shader Graphs/BrokenPragma",
+            gen_pragma_path.clone(),
+            pragma_fail_src,
+            vec![Vec::new()],
+        );
+        let gen_pragma_events = CapturedTracingEvents::default();
+        let gen_pragma_variants =
+            tracing::subscriber::with_default(gen_pragma_events.clone(), || {
+                compile_job_variants(
+                    &mut compiler,
+                    &gen_pragma_job,
+                    &assets_root,
+                    &generated_root,
+                )
+            });
+        assert!(gen_pragma_variants.is_empty());
+        let gen_pragma_warns = gen_pragma_events.at_level(tracing::Level::WARN);
+        assert!(
+            gen_pragma_warns.iter().any(|w| {
+                w.contains("failed reading pragmas for project shader")
+                    && w.contains("Shader Graphs/BrokenPragma")
+                    && w.contains(&gen_pragma_path.display().to_string())
+            }),
+            "expected pragma WARN for GeneratedShaders shader, got: {gen_pragma_warns:?}"
+        );
+
+        let pkg_pragma_job = make_job(
+            "Hidden/Pkg/BrokenPragma",
+            pkg_root.join("BrokenPragma.shader"),
+            pragma_fail_src,
+            vec![Vec::new()],
+        );
+        let pkg_pragma_events = CapturedTracingEvents::default();
+        let pkg_pragma_variants =
+            tracing::subscriber::with_default(pkg_pragma_events.clone(), || {
+                compile_job_variants(
+                    &mut compiler,
+                    &pkg_pragma_job,
+                    &assets_root,
+                    &generated_root,
+                )
+            });
+        assert!(pkg_pragma_variants.is_empty());
+        assert!(
+            pkg_pragma_events.at_level(tracing::Level::WARN).is_empty(),
+            "package shader pragma failure must not emit WARN, got: {:?}",
+            pkg_pragma_events.at_level(tracing::Level::WARN)
+        );
+        assert!(
+            pkg_pragma_events
+                .at_level(tracing::Level::DEBUG)
+                .iter()
+                .any(|d| d.contains("failed reading pragmas")
+                    && d.contains("Hidden/Pkg/BrokenPragma")),
+            "expected package shader pragma failure at DEBUG"
+        );
+
+        // 2. Unsupported pragma (#pragma raytracing): WARN for GeneratedShaders, no WARN for Packages.
+        let unsupported_src = r#"
+            #pragma vertex vert
+            #pragma raytracing test
+            #pragma fragment frag
+            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+            float4 frag() : SV_Target { return float4(1, 1, 1, 1); }
+        "#;
+        let gen_unsup_path = generated_root.join("UnsupportedRaytracing.shader");
+        let gen_unsup_job = make_job(
+            "Shader Graphs/UnsupportedRaytracing",
+            gen_unsup_path.clone(),
+            unsupported_src,
+            vec![Vec::new()],
+        );
+        let gen_unsup_events = CapturedTracingEvents::default();
+        let gen_unsup_variants =
+            tracing::subscriber::with_default(gen_unsup_events.clone(), || {
+                compile_job_variants(&mut compiler, &gen_unsup_job, &assets_root, &generated_root)
+            });
+        assert!(gen_unsup_variants.is_empty());
+        let gen_unsup_warns = gen_unsup_events.at_level(tracing::Level::WARN);
+        assert!(
+            gen_unsup_warns.iter().any(|w| {
+                w.contains("skipping unsupported project shader")
+                    && w.contains("Shader Graphs/UnsupportedRaytracing")
+                    && w.contains(&gen_unsup_path.display().to_string())
+                    && w.contains("#pragma raytracing")
+            }),
+            "expected unsupported WARN for GeneratedShaders shader, got: {gen_unsup_warns:?}"
+        );
+
+        let pkg_unsup_job = make_job(
+            "Hidden/Pkg/UnsupportedRaytracing",
+            pkg_root.join("UnsupportedRaytracing.shader"),
+            unsupported_src,
+            vec![Vec::new()],
+        );
+        let pkg_unsup_events = CapturedTracingEvents::default();
+        let pkg_unsup_variants =
+            tracing::subscriber::with_default(pkg_unsup_events.clone(), || {
+                compile_job_variants(&mut compiler, &pkg_unsup_job, &assets_root, &generated_root)
+            });
+        assert!(pkg_unsup_variants.is_empty());
+        assert!(
+            pkg_unsup_events.at_level(tracing::Level::WARN).is_empty(),
+            "package shader unsupported pragma must not emit WARN, got: {:?}",
+            pkg_unsup_events.at_level(tracing::Level::WARN)
+        );
+        assert!(
+            pkg_unsup_events
+                .at_level(tracing::Level::DEBUG)
+                .iter()
+                .any(|d| d.contains("skipping unsupported shader")
+                    && d.contains("Hidden/Pkg/UnsupportedRaytracing")),
+            "expected package shader unsupported pragma at DEBUG"
+        );
+
+        // 3. Base variant compile failure (selected.is_empty()) in GeneratedShaders vs Packages.
+        let broken_base_src = r#"
+            #pragma vertex vert
+            #pragma fragment frag
+            struct appdata { float4 vertex : POSITION; };
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+            float4 frag(v2f i) : SV_Target { return undefined_base_compile_symbol; }
+        "#;
+        let gen_base_path = generated_root.join("BrokenBase.shader");
+        let gen_base_job = make_job(
+            "Shader Graphs/BrokenBase",
+            gen_base_path.clone(),
+            broken_base_src,
+            vec![Vec::new()],
+        );
+        let gen_base_events = CapturedTracingEvents::default();
+        let gen_base_variants = tracing::subscriber::with_default(gen_base_events.clone(), || {
+            compile_job_variants(&mut compiler, &gen_base_job, &assets_root, &generated_root)
+        });
+        assert!(gen_base_variants.is_empty());
+        let gen_base_warns = gen_base_events.at_level(tracing::Level::WARN);
+        assert!(
+            gen_base_warns.iter().any(|w| {
+                w.contains("base variant")
+                    && w.contains("Shader Graphs/BrokenBase")
+                    && w.contains(&gen_base_path.display().to_string())
+            }),
+            "expected base-variant WARN for GeneratedShaders shader, got: {gen_base_warns:?}"
+        );
+        assert!(
+            gen_base_warns.iter().any(|w| {
+                w.contains("produced 0 compiled variants")
+                    && w.contains("1 attempted")
+                    && w.contains("Shader Graphs/BrokenBase")
+                    && w.contains(&gen_base_path.display().to_string())
+            }),
+            "expected zero-variant WARN for GeneratedShaders base failure, got: {gen_base_warns:?}"
+        );
+
+        let pkg_base_job = make_job(
+            "Hidden/Pkg/BrokenBase",
+            pkg_root.join("BrokenBase.shader"),
+            broken_base_src,
+            vec![Vec::new()],
+        );
+        let pkg_base_events = CapturedTracingEvents::default();
+        let pkg_base_variants = tracing::subscriber::with_default(pkg_base_events.clone(), || {
+            compile_job_variants(&mut compiler, &pkg_base_job, &assets_root, &generated_root)
+        });
+        assert!(pkg_base_variants.is_empty());
+        assert!(
+            pkg_base_events.at_level(tracing::Level::WARN).is_empty(),
+            "package shader compile failure must not emit WARN, got: {:?}",
+            pkg_base_events.at_level(tracing::Level::WARN)
+        );
+        assert!(
+            pkg_base_events
+                .at_level(tracing::Level::DEBUG)
+                .iter()
+                .any(|d| d.contains("precompile skip") && d.contains("Hidden/Pkg/BrokenBase")),
+            "expected package shader compile failure at DEBUG"
+        );
+
+        // 4. Mandatory non-empty keyword variants all fail (selected is never empty -> 0 variants).
+        let broken_mandatory_kw_src = r#"
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile MODE_ALPHA MODE_BETA
+            struct appdata { float4 vertex : POSITION; };
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+            float4 frag(v2f i) : SV_Target { return undefined_mandatory_kw_symbol; }
+        "#;
+        let gen_kw_path = generated_root.join("BrokenMandatoryKw.shader");
+        let gen_kw_job = make_job(
+            "Shader Graphs/BrokenMandatoryKw",
+            gen_kw_path.clone(),
+            broken_mandatory_kw_src,
+            vec![Vec::new(), vec!["MODE_BETA".to_string()]],
+        );
+        let gen_kw_events = CapturedTracingEvents::default();
+        let gen_kw_variants = tracing::subscriber::with_default(gen_kw_events.clone(), || {
+            compile_job_variants(&mut compiler, &gen_kw_job, &assets_root, &generated_root)
+        });
+        assert!(gen_kw_variants.is_empty());
+        let gen_kw_warns = gen_kw_events.at_level(tracing::Level::WARN);
+        assert!(
+            gen_kw_warns.iter().any(|w| {
+                w.contains("produced 0 compiled variants")
+                    && w.contains("2 attempted")
+                    && w.contains("Shader Graphs/BrokenMandatoryKw")
+                    && w.contains(&gen_kw_path.display().to_string())
+                    && w.contains("MODE_ALPHA")
+            }),
+            "expected zero-variant WARN for mandatory-keyword GeneratedShaders failure, got: {gen_kw_warns:?}"
+        );
+        assert!(
+            !gen_kw_warns.iter().any(|w| w.contains("base variant")),
+            "mandatory-keyword shader has no empty keyword variant, should not emit base-variant WARN: {gen_kw_warns:?}"
+        );
+
+        // Same mandatory-keyword zero-variant failure under Assets/ must also emit WARN.
+        let asset_kw_path = assets_root.join("Shaders/BrokenMandatoryKw.shader");
+        let asset_kw_job = make_job(
+            "Custom/BrokenMandatoryKw",
+            asset_kw_path.clone(),
+            broken_mandatory_kw_src,
+            vec![Vec::new(), vec!["MODE_BETA".to_string()]],
+        );
+        let asset_kw_events = CapturedTracingEvents::default();
+        let asset_kw_variants = tracing::subscriber::with_default(asset_kw_events.clone(), || {
+            compile_job_variants(&mut compiler, &asset_kw_job, &assets_root, &generated_root)
+        });
+        assert!(asset_kw_variants.is_empty());
+        let asset_kw_warns = asset_kw_events.at_level(tracing::Level::WARN);
+        assert!(
+            asset_kw_warns.iter().any(|w| {
+                w.contains("produced 0 compiled variants")
+                    && w.contains("2 attempted")
+                    && w.contains("Custom/BrokenMandatoryKw")
+                    && w.contains(&asset_kw_path.display().to_string())
+            }),
+            "expected zero-variant WARN for Assets mandatory-keyword failure, got: {asset_kw_warns:?}"
+        );
+
+        // Control: same mandatory-keyword failure under Packages/ must stay silent at WARN.
+        let pkg_kw_job = make_job(
+            "Hidden/Pkg/BrokenMandatoryKw",
+            pkg_root.join("BrokenMandatoryKw.shader"),
+            broken_mandatory_kw_src,
+            vec![Vec::new(), vec!["MODE_BETA".to_string()]],
+        );
+        let pkg_kw_events = CapturedTracingEvents::default();
+        let pkg_kw_variants = tracing::subscriber::with_default(pkg_kw_events.clone(), || {
+            compile_job_variants(&mut compiler, &pkg_kw_job, &assets_root, &generated_root)
+        });
+        assert!(pkg_kw_variants.is_empty());
+        assert!(
+            pkg_kw_events.at_level(tracing::Level::WARN).is_empty(),
+            "package shader zero-variant failure must not emit WARN, got: {:?}",
+            pkg_kw_events.at_level(tracing::Level::WARN)
+        );
+
+        // 5. Control: partial success on mandatory non-empty keywords compiles 1 variant with no WARN.
+        let partial_ok_src = r#"
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile MODE_OK MODE_BROKEN
+            struct appdata { float4 vertex : POSITION; };
+            struct v2f { float4 pos : SV_POSITION; };
+            v2f vert(appdata v) { v2f o; o.pos = v.vertex; return o; }
+            float4 frag(v2f i) : SV_Target {
+                #ifdef MODE_BROKEN
+                return undefined_broken_branch_symbol;
+                #else
+                return float4(0.25, 0.5, 0.75, 1.0);
+                #endif
+            }
+        "#;
+        let partial_job = make_job(
+            "Shader Graphs/PartialOk",
+            generated_root.join("PartialOk.shader"),
+            partial_ok_src,
+            vec![Vec::new(), vec!["MODE_BROKEN".to_string()]],
+        );
+        let partial_events = CapturedTracingEvents::default();
+        let partial_variants = tracing::subscriber::with_default(partial_events.clone(), || {
+            compile_job_variants(&mut compiler, &partial_job, &assets_root, &generated_root)
+        });
+        assert_eq!(
+            partial_variants.len(),
+            1,
+            "expected MODE_OK variant to compile"
+        );
+        assert!(
+            partial_events.at_level(tracing::Level::WARN).is_empty(),
+            "partial success with non-empty keywords must not emit WARN, got: {:?}",
+            partial_events.at_level(tracing::Level::WARN)
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
