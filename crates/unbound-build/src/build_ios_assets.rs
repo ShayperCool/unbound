@@ -18,8 +18,8 @@ use unbound_project::Project;
 use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 8;
-const IOS_UMESH_CACHE_VERSION: u32 = 4;
-const IOS_UDOC_CACHE_VERSION: u32 = 2;
+const IOS_UMESH_CACHE_VERSION: u32 = 5;
+const IOS_UDOC_CACHE_VERSION: u32 = 3;
 
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -469,6 +469,18 @@ fn is_compute_asset_ext(ext: &str) -> bool {
     ext.eq_ignore_ascii_case("compute")
 }
 
+fn is_packable_ios_asset_ext(ext: &str) -> bool {
+    unbound_assets::texture::EXTENSIONS.contains(&ext)
+        || is_model_asset_ext(ext)
+        || is_yaml_doc_asset_ext(ext)
+        || is_text_asset_ext(ext)
+        || is_font_asset_ext(ext)
+        || is_audio_asset_ext(ext)
+        || is_shader_asset_ext(ext)
+        || is_shadergraph_ext(ext)
+        || is_compute_asset_ext(ext)
+}
+
 /// Packs audio bytes for any asset in a reachability-pruned build or under `Resources/`, and
 /// caps unpruned fallback scans at 512 KiB so stray unused audio files do not bloat bundles.
 fn should_pack_audio_bytes(has_reachability: bool, is_resource: bool, byte_len: u64) -> bool {
@@ -663,7 +675,7 @@ pub(crate) fn pack_ios_assets_incremental(
     let mut file_hash_memo: HashMap<PathBuf, String> = HashMap::new();
 
     let asset_db = project.asset_db();
-    let db_fingerprint = compute_asset_db_fingerprint(&asset_db);
+    let db_fingerprint = compute_model_db_fingerprint(&asset_db);
     let tex_ctx = IosTexturePackContext::for_project(project);
 
     let mut index = PackedIosAssetIndex::default();
@@ -1046,7 +1058,7 @@ pub(crate) fn pack_ios_assets_incremental(
                     })
                     .unwrap_or_default();
                 if !ref_rel.is_empty() {
-                    let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel);
+                    let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel)?;
                     summary.reachable_guids.insert(ref_guid.clone());
                     if guid_map.contains_key(&ref_guid) {
                         ui_ref_guids.push(ref_guid);
@@ -1074,7 +1086,11 @@ pub(crate) fn pack_ios_assets_incremental(
             }
         }
 
-        let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str);
+        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+        if !is_packable_ios_asset_ext(&ext) && !meta_path.is_file() {
+            continue;
+        }
+        let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str)?;
         let mut main_file_id = meta_val
             .get("mainObjectFileID")
             .and_then(|v| v.as_i64())
@@ -1414,7 +1430,7 @@ pub(crate) fn pack_ios_assets_incremental(
         else {
             continue;
         };
-        let (guid, meta_val) = read_asset_guid_and_meta(&sg_path, &rel_str);
+        let (guid, meta_val) = read_asset_guid_and_meta(&sg_path, &rel_str)?;
         queue_shadergraph_scripted_entry(
             &guid,
             &rel_str,
@@ -1523,7 +1539,7 @@ pub(crate) fn pack_ios_assets_incremental(
         if !src.is_file() {
             continue;
         }
-        let (guid, _) = read_asset_guid_and_meta(src, scene_rel);
+        let (guid, _) = read_asset_guid_and_meta(src, scene_rel)?;
         let rel_doc = format!("scenes/{idx}.udoc");
         let out_file = unbound_data_dir.join(&rel_doc);
         if let Some(doc_res) = pack_cached_yaml_doc(
@@ -2150,6 +2166,8 @@ where
     key_hasher.update(&IOS_UDOC_CACHE_VERSION.to_le_bytes());
     key_hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
     key_hasher.update(&unbound_bundle::udoc::UDOC_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(asset_importers_source_identity().as_bytes());
+    key_hasher.update(b"\0");
     key_hasher.update(ext.as_bytes());
     key_hasher.update(b"\0");
     key_hasher.update(rel_str.as_bytes());
@@ -2303,24 +2321,36 @@ where
     }))
 }
 
-fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> (String, unbound_yaml::Value) {
+fn is_valid_unity_guid(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> Result<(String, unbound_yaml::Value)> {
     let meta_path = PathBuf::from(format!("{}.meta", path.display()));
-    if let Ok(text) = fs::read_to_string(&meta_path)
-        && let Ok(val) = unbound_yaml::parse_meta_value(&text)
-        && let Some(guid) = val
-            .get("guid")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        return (guid.to_ascii_lowercase(), val);
-    }
-    let hash = blake3::hash(rel_str.as_bytes());
-    let mut fallback_guid = String::with_capacity(32);
-    for b in &hash.as_bytes()[..16] {
-        fallback_guid.push_str(&format!("{b:02x}"));
-    }
-    (fallback_guid, unbound_yaml::Value::Null)
+    let text = fs::read_to_string(&meta_path).with_context(|| {
+        format!(
+            "iOS asset packing requires a readable Unity .meta file for '{rel_str}' (expected {})",
+            meta_path.display()
+        )
+    })?;
+    let val = unbound_yaml::parse_meta_value(&text).with_context(|| {
+        format!(
+            "failed to parse corrupt Unity .meta YAML for '{rel_str}' ({})",
+            meta_path.display()
+        )
+    })?;
+    let guid = val
+        .get("guid")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| is_valid_unity_guid(s))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Unity .meta for '{rel_str}' ({}) is missing a valid 32-hex guid",
+                meta_path.display()
+            )
+        })?;
+    Ok((guid.to_ascii_lowercase(), val))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2338,19 +2368,54 @@ struct CachedIosModelSidecar {
     umesh_blake3: String,
 }
 
-fn compute_asset_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
-    let mut entries: Vec<(&str, String)> = db
+/// Computes a deterministic fingerprint of only the `AssetDb` entries that
+/// `unbound_runtime::models::documents` can consult (textures, `.mat` materials, and `.mask`
+/// `AvatarMask` YAML files, including `.mask` file contents). Scoping out unrelated assets such
+/// as `.cs` scripts prevents unnecessary `.umesh` cache invalidation while guaranteeing cache
+/// invalidation whenever a `.mask` file's contents change.
+fn compute_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
+    let mut entries: Vec<(&str, String, Option<&Path>)> = db
         .iter()
         .filter(|a| !a.is_folder)
-        .map(|a| (a.path.as_str(), a.guid.to_string()))
+        .filter_map(|a| {
+            let ext = a
+                .file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_mask = ext == "mask";
+            let is_tex_or_mat =
+                ext == "mat" || unbound_assets::texture::EXTENSIONS.contains(&ext.as_str());
+            (is_mask || is_tex_or_mat).then(|| {
+                (
+                    a.path.as_str(),
+                    a.guid.to_string(),
+                    is_mask.then_some(a.file.as_path()),
+                )
+            })
+        })
         .collect();
     entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
     let mut h = blake3::Hasher::new();
-    for (p, g) in entries {
+    h.update(b"ios-model-db-v2\0");
+    for (p, g, mask_path) in entries {
         h.update(p.as_bytes());
         h.update(b"\0");
         h.update(g.as_bytes());
-        h.update(b"\n");
+        h.update(b"\0");
+        if let Some(mp) = mask_path {
+            match blake3_file_hex(mp) {
+                Ok(mask_hash) => {
+                    h.update(b"mask:");
+                    h.update(mask_hash.as_bytes());
+                    h.update(b"\0");
+                }
+                Err(_) => {
+                    h.update(b"mask-missing\0");
+                }
+            }
+        }
     }
     *h.finalize().as_bytes()
 }
@@ -3014,6 +3079,8 @@ fn pack_single_model(
         h.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
         h.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
         h.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+        h.update(asset_importers_source_identity().as_bytes());
+        h.update(b"\0");
         h.update(unity_version.to_string().as_bytes());
         h.update(db_fingerprint);
         h.update(unity_rel_path.as_bytes());
@@ -5879,5 +5946,231 @@ InputManager:
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_model_cache_survives_cs_rename_and_invalidates_on_mask_edit() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-model-fp-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Models")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Animations")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Scripts")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scene_guid = "80000000000000000000000000000001";
+        let model_guid = "80000000000000000000000000000002";
+        let mask_guid = "80000000000000000000000000000003";
+        let script_guid = "80000000000000000000000000000004";
+
+        fs::write(
+            dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n--- !u!33 &1\nMeshFilter:\n  m_Mesh: {{fileID: 4300000, guid: {model_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Models/Quad.obj"),
+            "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nf 1//1 2//1 3//1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Models/Quad.obj.meta"),
+            format!("fileFormatVersion: 2\nguid: {model_guid}\nModelImporter:\n  isReadable: 1\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Animations/UpperBody.mask"),
+            "%YAML 1.1\n--- !u!319 &31900000\nAvatarMask:\n  m_Name: UpperBody\n  m_Mask: 0100000001000000\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Animations/UpperBody.mask.meta"),
+            format!("fileFormatVersion: 2\nguid: {mask_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/Gameplay.cs"),
+            "public class Gameplay {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Scripts/Gameplay.cs.meta"),
+            format!("fileFormatVersion: 2\nguid: {script_guid}\n"),
+        )
+        .unwrap();
+
+        let out = dir.join("out");
+        let p1 = Project::open(&dir).unwrap();
+        let s1 = pack_ios_assets(&p1, &out).unwrap();
+        assert_eq!(s1.model_count, 1);
+        assert_eq!(s1.model_cache_hits, 0);
+
+        // Renaming an unrelated `.cs` script must NOT invalidate the `.umesh` model cache.
+        fs::rename(
+            dir.join("Assets/Scripts/Gameplay.cs"),
+            dir.join("Assets/Scripts/GameplayRenamed.cs"),
+        )
+        .unwrap();
+        fs::rename(
+            dir.join("Assets/Scripts/Gameplay.cs.meta"),
+            dir.join("Assets/Scripts/GameplayRenamed.cs.meta"),
+        )
+        .unwrap();
+        let p2 = Project::open(&dir).unwrap();
+        let s2 = pack_ios_assets(&p2, &out).unwrap();
+        assert_eq!(s2.model_count, 1);
+        assert_eq!(
+            s2.model_cache_hits, 1,
+            "renaming an unrelated .cs file must not invalidate cached iOS models"
+        );
+
+        // Editing an `.mask` AvatarMask file's contents MUST invalidate the `.umesh` model cache.
+        fs::write(
+            dir.join("Assets/Animations/UpperBody.mask"),
+            "%YAML 1.1\n--- !u!319 &31900000\nAvatarMask:\n  m_Name: UpperBody\n  m_Mask: 0000000001000000\n",
+        )
+        .unwrap();
+        let p3 = Project::open(&dir).unwrap();
+        let s3 = pack_ios_assets(&p3, &out).unwrap();
+        assert_eq!(s3.model_count, 1);
+        assert_eq!(
+            s3.model_cache_hits, 0,
+            "editing an AvatarMask (.mask) file must invalidate cached iOS models"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_asset_guid_and_meta_fails_loudly_on_missing_corrupt_or_invalid_meta() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-corrupt-meta-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Textures")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
+        let tex_path = dir.join("Assets/Textures/Broken.png");
+        img.save(&tex_path).unwrap();
+
+        // 1) Missing .meta must return Err (no synthetic GUID fabricated).
+        let err_missing = read_asset_guid_and_meta(&tex_path, "Assets/Textures/Broken.png")
+            .expect_err("missing .meta must fail loudly");
+        assert!(
+            format!("{err_missing:#}").contains("readable Unity .meta"),
+            "unexpected error: {err_missing:#}"
+        );
+
+        // 2) Corrupt YAML .meta must return Err.
+        let meta_path = dir.join("Assets/Textures/Broken.png.meta");
+        fs::write(&meta_path, "fileFormatVersion: 2\nguid: [unterminated\n").unwrap();
+        let err_corrupt = read_asset_guid_and_meta(&tex_path, "Assets/Textures/Broken.png")
+            .expect_err("corrupt YAML .meta must fail loudly");
+        assert!(
+            format!("{err_corrupt:#}").contains("corrupt Unity .meta")
+                || format!("{err_corrupt:#}").contains("missing a valid 32-hex guid"),
+            "unexpected error: {err_corrupt:#}"
+        );
+
+        // 3) Valid YAML with invalid/non-32-hex GUID must return Err.
+        fs::write(&meta_path, "fileFormatVersion: 2\nguid: not-a-valid-guid\n").unwrap();
+        let err_invalid = read_asset_guid_and_meta(&tex_path, "Assets/Textures/Broken.png")
+            .expect_err("non-32-hex guid must fail loudly");
+        assert!(
+            format!("{err_invalid:#}").contains("missing a valid 32-hex guid"),
+            "unexpected error: {err_invalid:#}"
+        );
+
+        // 4) End-to-end pack_ios_assets must propagate the corrupt .meta error loudly.
+        let project = Project::open(&dir).unwrap();
+        let out = dir.join("out");
+        let pack_err = pack_ios_assets(&project, &out)
+            .expect_err("pack_ios_assets must fail loudly on corrupt .meta");
+        assert!(
+            format!("{pack_err:#}").contains("Broken.png"),
+            "error should name the offending asset, got: {pack_err:#}"
+        );
+
+        // 5) Control: valid 32-hex uppercase GUID parses and normalizes to lowercase.
+        fs::write(
+            &meta_path,
+            "fileFormatVersion: 2\nguid: 99AABBCCDD00112233445566778899AA\n",
+        )
+        .unwrap();
+        let (guid, _) = read_asset_guid_and_meta(&tex_path, "Assets/Textures/Broken.png").unwrap();
+        assert_eq!(guid, "99aabbccdd00112233445566778899aa");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_host_managed_sources_enforce_colorspace_compute_audio_and_shutdown_parity() {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let loader_src =
+            fs::read_to_string(workspace_root.join("managed/Unbound.IosHost/IosResourceLoader.cs"))
+                .expect("read IosResourceLoader.cs");
+        let host_src =
+            fs::read_to_string(workspace_root.join("managed/Unbound.IosHost/IosHost.cs"))
+                .expect("read IosHost.cs");
+
+        assert!(
+            loader_src.contains("GfxStream.SetColorSpace(QualitySettings.s_ColorSpace)"),
+            "IosResourceLoader must sync project ColorSpace to GfxStream on startup"
+        );
+        assert!(
+            loader_src.contains(
+                "AssetDatabaseRuntime.Importers[\"compute\"] = ImportPackedComputeShader;"
+            ),
+            "IosResourceLoader must register packed compute shader importer"
+        );
+        assert!(
+            !loader_src.contains("AudioClip.Create(name, 1, 1, 44100"),
+            "IosResourceLoader must not silently fabricate a 1-sample AudioClip on failure"
+        );
+        assert!(
+            host_src.contains("PlayerLoopDriver.Quit();")
+                && host_src.contains("Transform.SyncJobs();"),
+            "IosHost.ShutdownCore must run PlayerLoopDriver.Quit() and Transform.SyncJobs()"
+        );
     }
 }
