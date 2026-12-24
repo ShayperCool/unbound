@@ -965,8 +965,10 @@ pub fn package_apk_incremental(
             let mut copied_raw = false;
             if prev_manifest.entries.get(&zip_path) == Some(&desired)
                 && let Some(ref mut pz) = prev_zip
-                && let Ok(prev_entry) = pz.by_name(&zip_path)
             {
+                let prev_entry = pz
+                    .by_name(&zip_path)
+                    .map_err(|_| anyhow::Error::new(RawCopyError(zip_path.clone())))?;
                 let prev_stored = prev_entry.compression() == CompressionMethod::Stored;
                 if prev_stored == is_stored {
                     writer
@@ -1556,8 +1558,8 @@ mod tests {
         )
         .unwrap();
 
-        // Corrupt the cached previous APK's local header bytes while preserving its central
-        // directory so ZipArchive::new succeeds but raw_copy_file fails mid-entry.
+        // Case 1: Corrupt cached previous APK bytes without updating prev_manifest.archive_hash;
+        // upfront archive_hash verification must reject prev_apk and repack cleanly.
         let mut corrupt_bytes = fs::read(&prev_apk).unwrap();
         for b in corrupt_bytes.iter_mut().take(128) {
             *b ^= 0xFF;
@@ -1586,6 +1588,62 @@ mod tests {
             .read_to_end(&mut got)
             .unwrap();
         assert_eq!(got, vec![0xAAu8; 4096]);
+
+        // Case 2: Corrupt the local header of a mid-archive entry (`lib/arm64-v8a/libunbound.so`)
+        // while keeping the central directory intact AND updating `prev_manifest.archive_hash` to
+        // match the corrupted bytes. This forces `archive_hash` and `ZipArchive::new` to pass,
+        // `classes.dex` to raw-copy, and `lib/arm64-v8a/libunbound.so` to trigger `RawCopyError`,
+        // exercising the partial-output cleanup and `try_pack(false)` retry path.
+        let lib_header_offset = {
+            let mut prev_z = ZipArchive::new(File::open(&prev_apk).unwrap()).unwrap();
+            let entry = prev_z.by_name("lib/arm64-v8a/libunbound.so").unwrap();
+            entry.header_start() as usize
+        };
+        let mut corrupt_mid = fs::read(&prev_apk).unwrap();
+        for b in &mut corrupt_mid[lib_header_offset..lib_header_offset + 16] {
+            *b ^= 0xFF;
+        }
+        fs::write(&prev_apk, &corrupt_mid).unwrap();
+        // Confirm ZipArchive::new still opens the archive (central directory intact).
+        assert!(ZipArchive::new(File::open(&prev_apk).unwrap()).is_ok());
+        // Update prev_manifest.archive_hash so upfront hash validation passes.
+        let mut manifest_json: CachedZipManifest =
+            serde_json::from_slice(&fs::read(&prev_manifest).unwrap()).unwrap();
+        manifest_json.archive_hash = hash_file_blake3(&prev_apk).unwrap();
+        fs::write(
+            &prev_manifest,
+            serde_json::to_vec_pretty(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let out3 = root.join("out3.apk");
+        let stats3 = package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &lib_stage,
+            &assets_stage,
+            &out3,
+            &prev_apk,
+            &prev_manifest,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        // Partial try_pack(true) raw-copied `classes.dex` before hitting RawCopyError and retrying
+        // cleanly with try_pack(false), so the returned stats must report zero raw copies.
+        assert_eq!(stats3.raw_copied, 0);
+        let mut z3 = ZipArchive::new(File::open(&out3).unwrap()).unwrap();
+        let mut got_lib = Vec::new();
+        z3.by_name("lib/arm64-v8a/libunbound.so")
+            .unwrap()
+            .read_to_end(&mut got_lib)
+            .unwrap();
+        assert_eq!(got_lib, vec![0x55u8; 4096]);
+        let mut got_data = Vec::new();
+        z3.by_name("assets/unbound/data.bin")
+            .unwrap()
+            .read_to_end(&mut got_data)
+            .unwrap();
+        assert_eq!(got_data, vec![0xAAu8; 4096]);
 
         let _ = fs::remove_dir_all(&root);
     }

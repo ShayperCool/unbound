@@ -486,7 +486,7 @@ pub fn collect_android_sdk_plugins_for_roots(
     let mut androidlib_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut seen_androidlibs: BTreeSet<PathBuf> = BTreeSet::new();
     for root in &scan_roots {
-        let mut iter = WalkDir::new(root).into_iter();
+        let mut iter = WalkDir::new(root).sort_by_file_name().into_iter();
         while let Some(Ok(entry)) = iter.next() {
             if !entry.file_type().is_dir() {
                 continue;
@@ -880,7 +880,11 @@ fn extract_aar_into_plugins(
     }
     let libs_dir = dest.join("libs");
     if libs_dir.is_dir() {
-        for entry in WalkDir::new(&libs_dir).into_iter().filter_map(|e| e.ok()) {
+        for entry in WalkDir::new(&libs_dir)
+            .sort_by_file_name()
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
             if entry.file_type().is_file()
                 && entry.path().extension().and_then(|e| e.to_str()) == Some("jar")
             {
@@ -893,7 +897,11 @@ fn extract_aar_into_plugins(
         for &abi in wanted_abis {
             let abi_dir = jni_dir.join(abi);
             if abi_dir.is_dir() {
-                for entry in WalkDir::new(&abi_dir).into_iter().filter_map(|e| e.ok()) {
+                for entry in WalkDir::new(&abi_dir)
+                    .sort_by_file_name()
+                    .into_iter()
+                    .filter_map(|e| e.ok())
+                {
                     if entry.file_type().is_file()
                         && entry.path().extension().and_then(|e| e.to_str()) == Some("so")
                     {
