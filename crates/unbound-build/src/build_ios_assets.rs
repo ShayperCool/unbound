@@ -1596,7 +1596,9 @@ pub(crate) fn pack_ios_assets_incremental(
     pruned += prune_directory_to_expected(&raw_out, &expected_raw_files, false)?;
     pruned += prune_directory_to_expected(&fonts_out, &expected_font_files, false)?;
     pruned += prune_directory_to_expected(&audio_out, &expected_audio_files, false)?;
-    pruned += prune_directory_to_expected(&scenes_out, &expected_scene_files, false)?;
+    if write_resources_json {
+        pruned += prune_directory_to_expected(&scenes_out, &expected_scene_files, false)?;
+    }
     pruned += prune_directory_to_expected(
         &unbound_data_dir.join("ProjectSettings"),
         &expected_ps_files,

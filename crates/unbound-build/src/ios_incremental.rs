@@ -19,7 +19,7 @@ pub const IOS_INCREMENTAL_FORMAT_VERSION: u32 = 2;
 /// Format version for cached post-Cecil-IL managed iOS script + plugin assemblies.
 pub const IOS_MANAGED_CACHE_VERSION: u32 = 1;
 /// Format version for cached macOS NativeAOT static library fingerprints.
-pub const IOS_AOT_CACHE_VERSION: u32 = 2;
+pub const IOS_AOT_CACHE_VERSION: u32 = 3;
 /// Format version for cached resized iOS AppIcon PNGs.
 pub const IOS_ICON_CACHE_VERSION: u32 = 1;
 /// Format version for cached simulator-retagged arm64 static plugin archives.

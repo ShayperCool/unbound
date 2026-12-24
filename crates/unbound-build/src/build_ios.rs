@@ -5390,11 +5390,18 @@ pub(crate) fn generate_ios_xcode_project(
     let prev_integrated_pbxproj_blake3 = prev_output_state
         .as_ref()
         .and_then(|s| s.integrated_pbxproj_blake3.clone());
+    let pre_pp_podfile_fp = if !args.clean && wants_pod_install && podfile_path.is_file() {
+        compute_podfile_fingerprint(&xcode_dir, &deployment_target, sdk)?
+    } else {
+        None
+    };
     let can_preserve_integrated_pbxproj = !args.clean
         && wants_pod_install
         && !callbacks.has_postprocess()
         && !from_build_pipeline
         && podfile_path.is_file()
+        && pre_pp_podfile_fp.is_some()
+        && prev_podfile_fingerprint == pre_pp_podfile_fp
         && xcode_dir.join("Pods").is_dir()
         && xcode_dir.join("Unity-iPhone.xcworkspace").is_dir()
         && xcode_dir.join("Podfile.lock").is_file();
@@ -8066,7 +8073,7 @@ fn compute_ios_aot_input_hash(
     ios_template: Option<&crate::modules::IosPlaybackTemplate>,
 ) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"unbound-ios-aot-v2\0");
+    hasher.update(b"unbound-ios-aot-v3\0");
     hasher.update(&IOS_AOT_CACHE_VERSION.to_le_bytes());
     hash_str(&mut hasher, sdk.dotnet_rid());
     hasher.update(&[u8::from(release)]);
@@ -8120,7 +8127,12 @@ fn compute_ios_aot_input_hash(
             )?,
         );
         if let Some(managed_root) = host_dir.parent() {
-            for rel_dir in ["UnityEngine", "Unbound.ReaderFields", "Unbound.StubGen"] {
+            for rel_dir in [
+                "UnityEngine",
+                "Unbound.ReaderFields",
+                "Unbound.StubGen",
+                "Unbound.ApiTools",
+            ] {
                 let d = managed_root.join(rel_dir);
                 hash_str(&mut hasher, rel_dir);
                 hash_str(
@@ -16901,11 +16913,13 @@ public class Bootstrap
         let managed = root.join("managed");
         let host_dir = managed.join("Unbound.IosHost");
         let engine_dir = managed.join("UnityEngine");
+        let api_tools_dir = managed.join("Unbound.ApiTools");
         let profiles_dir = root.join("data/profiles");
         let props_dir = root.join("out/A & B");
         fs::create_dir_all(&host_dir).unwrap();
         fs::create_dir_all(&engine_dir).unwrap();
         fs::create_dir_all(engine_dir.join("obj")).unwrap();
+        fs::create_dir_all(&api_tools_dir).unwrap();
         fs::create_dir_all(&profiles_dir).unwrap();
         fs::create_dir_all(&props_dir).unwrap();
 
@@ -16913,6 +16927,11 @@ public class Bootstrap
         fs::write(&host_csproj, "<Project />").unwrap();
         fs::write(engine_dir.join("Engine.cs"), "class E { int v = 1; }").unwrap();
         fs::write(engine_dir.join("obj/noise.txt"), "obj-v1").unwrap();
+        fs::write(
+            api_tools_dir.join("StubEmitter.cs"),
+            "class S { int v = 1; }",
+        )
+        .unwrap();
         fs::write(
             managed.join("TrimRoots.xml"),
             "<linker><assembly fullname=\"A\"/></linker>",
@@ -16982,6 +17001,20 @@ public class Bootstrap
             compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
                 .unwrap();
         assert_ne!(h_trim, h_prof, "editing data/profiles must invalidate hash");
+
+        // Editing transitive stub-generator dependency managed/Unbound.ApiTools/ MUST invalidate the hash.
+        fs::write(
+            api_tools_dir.join("StubEmitter.cs"),
+            "class S { int v = 2; }",
+        )
+        .unwrap();
+        let h_api_tools =
+            compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+                .unwrap();
+        assert_ne!(
+            h_prof, h_api_tools,
+            "editing managed/Unbound.ApiTools must invalidate hash"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
