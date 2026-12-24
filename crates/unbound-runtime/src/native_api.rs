@@ -1354,13 +1354,26 @@ extern "C" fn image_encode(
                 return 0;
             }
             let encoded = if float != 0 {
-                let data = unsafe { std::slice::from_raw_parts(pixels as *const f32, count) };
+                let Some(byte_len) = count.checked_mul(4) else {
+                    reset();
+                    return 0;
+                };
+                // SAFETY: caller passes `count` packed little-endian `f32` channels (`count * 4`
+                // bytes) without requiring 4-byte pointer alignment.
+                let raw = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
                 if encoding == 3 {
-                    encode_rgba_f32(w, h, data, false)
+                    let data: Vec<f32> = raw
+                        .chunks_exact(4)
+                        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                        .collect();
+                    encode_rgba_f32(w, h, &data, false)
                 } else {
-                    let bytes: Vec<u8> = data
-                        .iter()
-                        .map(|v| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8)
+                    let bytes: Vec<u8> = raw
+                        .chunks_exact(4)
+                        .map(|c| {
+                            let v = f32::from_le_bytes(c.try_into().unwrap());
+                            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                        })
                         .collect();
                     encode_rgba8(encoding_of(encoding, quality), w, h, &bytes)
                 }
@@ -2736,12 +2749,13 @@ extern "C" fn plugin_query(query: *const c_void, flags: i32) -> i32 {
         }
         // SAFETY: the managed side passes a library's `UnityRenderingExtQuery` export, whose
         // signature the plugin headers fix: `bool UnityRenderingExtQuery(UnityRenderingExtQueryType)`.
-        let query: extern "C" fn(i32) -> bool = unsafe { std::mem::transmute(query) };
-        let mut answer = false;
+        // Use `u8` rather than Rust `bool` so any non-0/1 byte returned across C ABI cannot trigger UB.
+        let query: extern "C" fn(i32) -> u8 = unsafe { std::mem::transmute(query) };
+        let mut answer = 0u8;
         plugin_api::while_rendering(|| {
             state::backend().with_plugin_context(&mut || answer = query(flags))
         });
-        answer as i32
+        i32::from(answer != 0)
     })
 }
 
@@ -3262,5 +3276,51 @@ mod generated {
             decoded[0],
             Command::Draw(d) if d.mesh == 42 && d.material == 99 && d.pass == -3
         ));
+    }
+
+    #[test]
+    fn image_encode_accepts_unaligned_float_pixel_buffers() {
+        let pixels = [1.0f32, 0.5, 0.0, 1.0, 0.0, 0.25, 0.75, 1.0];
+        let mut unaligned = Vec::with_capacity(1 + pixels.len() * 4);
+        unaligned.push(0xAA); // force 1-byte misalignment
+        for v in pixels {
+            unaligned.extend_from_slice(&v.to_le_bytes());
+        }
+        let ptr = unsafe { unaligned.as_ptr().add(1) };
+        assert_ne!((ptr as usize) % std::mem::align_of::<f32>(), 0);
+
+        // PNG encoding from unaligned float RGBA buffer.
+        let mut png_out = super::NativeBuffer::empty();
+        assert_eq!(super::image_encode(0, 75, ptr, 2, 1, 1, &mut png_out), 1);
+        assert!(png_out.length > 8);
+        let png_bytes =
+            unsafe { std::slice::from_raw_parts(png_out.data, png_out.length as usize) };
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        super::free_buffer(png_out);
+
+        // EXR encoding from unaligned float RGBA buffer.
+        let mut exr_out = super::NativeBuffer::empty();
+        assert_eq!(super::image_encode(3, 0, ptr, 2, 1, 1, &mut exr_out), 1);
+        assert!(exr_out.length > 4);
+        let exr_bytes =
+            unsafe { std::slice::from_raw_parts(exr_out.data, exr_out.length as usize) };
+        assert_eq!(&exr_bytes[..4], &[0x76, 0x2f, 0x31, 0x01]);
+        super::free_buffer(exr_out);
+    }
+
+    #[test]
+    fn plugin_query_normalizes_non_canonical_c_bool_return_values() {
+        extern "C" fn mock_query(flags: i32) -> u8 {
+            match flags {
+                0 => 0,
+                1 => 1,
+                _ => 0xFF,
+            }
+        }
+        let ptr = mock_query as *const std::ffi::c_void;
+        assert_eq!(super::plugin_query(ptr, 0), 0);
+        assert_eq!(super::plugin_query(ptr, 1), 1);
+        assert_eq!(super::plugin_query(ptr, 2), 1);
+        assert_eq!(super::plugin_query(std::ptr::null(), 1), 0);
     }
 }
