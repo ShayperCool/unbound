@@ -106,6 +106,20 @@ fn backend_arc() -> Arc<GpuBackend> {
         .clone()
 }
 
+/// Maps a packed `shaders.ushader` bundle's Unity release string to ShaderLab selection rules
+/// through `unbound-compat`'s measured-family table (`None` for unmeasured releases).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn selection_rules_for_unity_version(
+    unity_version: &str,
+) -> Option<unbound_shaders::shaderlab::SelectionRules> {
+    let version = unity_version.parse::<unbound_compat::UnityVersion>().ok()?;
+    match version.measured_family()? {
+        unbound_compat::MeasuredFamily::Unity6000_0 => {
+            Some(unbound_shaders::shaderlab::SelectionRules::Unity6000_0)
+        }
+    }
+}
+
 /// Decodes `shaders.ushader` bytes into the precompiled shader index and seeds `GpuBackend`'s
 /// `Resolver` so `Shader.Find` / `shader-passes` work immediately.
 pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> {
@@ -114,9 +128,9 @@ pub fn install_precompiled_bundle_bytes(bytes: &[u8]) -> Result<(usize, usize)> 
     let variant_count = bundle.variants.len();
     let shader_names = bundle.shader_names_with_aliases();
     #[cfg(target_os = "android")]
-    let resolver = unbound_shaders::materials::Resolver::new(bundle.build_shader_index(Some(
-        unbound_shaders::shaderlab::SelectionRules::Unity6000_0,
-    )));
+    let resolver = unbound_shaders::materials::Resolver::new(
+        bundle.build_shader_index(selection_rules_for_unity_version(&bundle.unity_version)),
+    );
     let index = Arc::new(PrecompiledShaderIndex::from_bundle(bundle));
     {
         let mut holder = precompiled_state()
@@ -1051,4 +1065,24 @@ pub extern "C" fn unbound_android_sprite_batch_end_frame(release_all: i32) {
     }
     #[cfg(not(target_os = "android"))]
     let _ = release_all;
+}
+
+#[cfg(test)]
+mod selection_rules_tests {
+    use super::selection_rules_for_unity_version;
+    use unbound_shaders::shaderlab::SelectionRules;
+
+    #[test]
+    fn selection_rules_follow_measured_family() {
+        assert_eq!(
+            selection_rules_for_unity_version("6000.0.71f1"),
+            Some(SelectionRules::Unity6000_0)
+        );
+        assert_eq!(
+            selection_rules_for_unity_version("6000.0.5f1"),
+            Some(SelectionRules::Unity6000_0)
+        );
+        assert_eq!(selection_rules_for_unity_version("6000.3.0f1"), None);
+        assert_eq!(selection_rules_for_unity_version(""), None);
+    }
 }

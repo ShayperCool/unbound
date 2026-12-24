@@ -55,6 +55,14 @@ use unbound_shaders::shaderlab::{
 /// The error message returned when shader declarations have not been configured for the session.
 pub const UNAVAILABLE: &str = "shader declarations are not available in this host";
 
+/// Producer source identity for asset importers (`unbound-assets`, `unbound-scene`, and native
+/// decoders), re-exported for downstream build caches.
+pub const ASSET_IMPORTERS_IDENTITY: &str = unbound_source_identity::ASSET_IMPORTERS;
+
+/// Producer source identity for YAML scene/prefab flattening (`unbound-scene` and `unbound-yaml`),
+/// re-exported for downstream build caches.
+pub const YAML_SCENE_IDENTITY: &str = unbound_source_identity::YAML_SCENE;
+
 /// Maps the compatibility profile's shader keyword rules to `unbound-shaders`'s ShaderLab
 /// selection rules without coupling `unbound-shaders` to `unbound-compat`.
 pub fn selection_rules(rules: Option<ShaderKeywordRules>) -> Option<SelectionRules> {
@@ -69,6 +77,21 @@ pub fn generated_shaders(project_root: &Path) -> PathBuf {
     unbound_shaders::shaderlab::generated_shaders_in(&unbound_project::unbound_dir(project_root))
 }
 
+/// Encodes a Unity release version as the integer value of the shader preprocessor macro
+/// `UNITY_VERSION`, matching Unity's documented format:
+/// - Unity 6 (`major >= 6000`): 8-digit `6MMMPPPP` (`(major + minor.min(999)) * 10_000 + patch.min(9999)`),
+///   e.g. `6000.0.5` -> `60000005`, `6000.0.71` -> `60000071`, `6000.1.0` -> `60010000`.
+/// - Unity 2023 and earlier (`major < 6000`): 6-digit `YYYYMP` with single-digit minor and patch
+///   clamped to `9` (`major * 100 + minor.min(9) * 10 + patch.min(9)`),
+///   e.g. `2022.3.0` -> `202230`, `2022.3.40` -> `202239`.
+pub fn unity_version_macro(v: unbound_compat::UnityVersion) -> u32 {
+    if v.major >= 6000 {
+        (v.major + v.minor.min(999)) * 10_000 + v.patch.min(9999)
+    } else {
+        v.major * 100 + v.minor.min(9) * 10 + v.patch.min(9)
+    }
+}
+
 /// How the project's shader programs are preprocessed and compiled (reads nothing).
 pub fn shader_settings(
     project: &unbound_project::Project,
@@ -76,7 +99,6 @@ pub fn shader_settings(
     cg_includes: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
 ) -> unbound_shaders::Settings {
-    let v = project.version;
     let device = crate::graphics_device::get();
     unbound_shaders::Settings {
         includes: unbound_shaders::Includes {
@@ -84,10 +106,7 @@ pub fn shader_settings(
             packages: project.shader_include_packages(),
             cg_includes,
         },
-        // `UNITY_VERSION`: the release's numbers written one after another (6000.0.71: 6000071).
-        unity_version: format!("{}{}{}", v.major, v.minor, v.patch)
-            .parse()
-            .unwrap_or(0),
+        unity_version: unity_version_macro(project.version),
         cache_dir,
         platform_defines: project
             .settings
@@ -101,7 +120,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 10;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 11;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -2756,3 +2775,35 @@ fn surface_options_stripped(stripped: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unity_version_macro_tests {
+    use super::unity_version_macro;
+    use unbound_compat::UnityVersion;
+
+    #[test]
+    fn unity_version_macro_matches_unity_format_and_is_monotonic() {
+        let v_2022_3_0 = unity_version_macro(UnityVersion::new(2022, 3, 0));
+        let v_2022_3_40 = unity_version_macro(UnityVersion::new(2022, 3, 40));
+        let v_6000_0_0 = unity_version_macro(UnityVersion::new(6000, 0, 0));
+        let v_6000_0_5 = unity_version_macro(UnityVersion::new(6000, 0, 5));
+        let v_6000_0_71 = unity_version_macro(UnityVersion::new(6000, 0, 71));
+        let v_6000_1_0 = unity_version_macro(UnityVersion::new(6000, 1, 0));
+        let v_6000_2_3 = unity_version_macro(UnityVersion::new(6000, 2, 3));
+
+        assert_eq!(v_2022_3_0, 202_230);
+        assert_eq!(v_2022_3_40, 202_239);
+        assert_eq!(v_6000_0_0, 60_000_000);
+        assert_eq!(v_6000_0_5, 60_000_005);
+        assert_eq!(v_6000_0_71, 60_000_071);
+        assert_eq!(v_6000_1_0, 60_010_000);
+        assert_eq!(v_6000_2_3, 60_020_003);
+
+        assert!(v_2022_3_0 < v_2022_3_40);
+        assert!(v_2022_3_40 < v_6000_0_0);
+        assert!(v_6000_0_0 < v_6000_0_5);
+        assert!(v_6000_0_5 < v_6000_0_71);
+        assert!(v_6000_0_71 < v_6000_1_0);
+        assert!(v_6000_1_0 < v_6000_2_3);
+    }
+}
