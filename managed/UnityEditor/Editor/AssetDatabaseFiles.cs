@@ -213,9 +213,19 @@ namespace UnityEditor
                             : (ext == ".asset" || ext == ".mat" || ext == ".prefab" || ext == ".anim" || ext == ".controller")
                                 ? $"fileFormatVersion: 2\nguid: {guid}\nNativeFormatImporter:\n  externalObjects: {{}}\n  mainObjectFileID: {mainId}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n"
                                 : $"fileFormatVersion: 2\nguid: {guid}\nDefaultImporter:\n  externalObjects: {{}}\n  userData: \n  assetBundleName: \n  assetBundleVariant: \n";
-                        File.WriteAllText(metaPath, metaBody);
+                        WriteAllTextAtomic(metaPath, metaBody);
                     }
-                    catch { }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException)
+                    {
+                        Debug.LogError($"AssetDatabase.Import: failed to write meta file '{metaPath}': {ex.Message}");
+                        results[i] = new Imported
+                        {
+                            Path = path,
+                            Guid = "",
+                            Error = $"failed to write meta file '{metaPath}': {ex.Message}",
+                        };
+                        continue;
+                    }
                 }
                 if (!string.IsNullOrEmpty(guid))
                     batchTaken[guid] = path;
@@ -929,7 +939,7 @@ namespace UnityEditor
             if (File.Exists(source + ".meta"))
             {
                 var meta = AssetPaths.WithGuid(File.ReadAllText(source + ".meta"), GUID.Generate().ToString());
-                if (meta != null) File.WriteAllText(target + ".meta", meta);
+                if (meta != null) WriteAllTextAtomic(target + ".meta", meta);
             }
             copied.Add(assetPath);
         }
@@ -1290,7 +1300,7 @@ namespace UnityEditor
                 }
                 if (string.IsNullOrEmpty(section) && !AssetPaths.HasImporterSection(text))
                     Debug.LogWarning($"Unbound: {path}.meta is written without its importer's settings: Unbound does not know the settings the Editor writes there yet.");
-                File.WriteAllText(meta, AssetPaths.WithLabels(text, labels, section));
+                WriteAllTextAtomic(meta, AssetPaths.WithLabels(text, labels, section));
                 ProjectImports.Wrote(meta);
             }
             catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
@@ -1303,6 +1313,74 @@ namespace UnityEditor
         }
 
         public static void ClearLabels(Object obj) => SetLabels(obj, Array.Empty<string>());
+
+        static readonly UTF8Encoding s_Utf8NoBom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+
+        /// <summary>Atomically writes <paramref name="content"/> to <paramref name="path"/> by
+        /// writing and flushing a unique sibling temporary file in the same directory and replacing
+        /// the destination with <see cref="File.Move(string, string, bool)"/>.</summary>
+        internal static void WriteAllTextAtomic(string path, string content)
+        {
+            if (string.IsNullOrEmpty(path)) throw new ArgumentException("Target path cannot be empty.", nameof(path));
+            string dir = Path.GetDirectoryName(path);
+            if (!string.IsNullOrEmpty(dir))
+                Directory.CreateDirectory(dir);
+            string fileName = Path.GetFileName(path);
+            string tmp = Path.Combine(string.IsNullOrEmpty(dir) ? "." : dir, $".{fileName}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                using (var sw = new StreamWriter(fs, s_Utf8NoBom))
+                {
+                    sw.Write(content ?? string.Empty);
+                    sw.Flush();
+                    fs.Flush(flushToDisk: true);
+                }
+                File.Move(tmp, path, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                throw;
+            }
+        }
+
+        /// <summary>Fast non-loading asset main type lookup for Editor Project Browser listing:
+        /// resolves the type from metadata, cached batch peeks, or an already-loaded asset in
+        /// memory without ever calling synchronous <see cref="LoadMainAssetAtPath"/> on the main
+        /// thread for custom <see cref="UnityEditor.AssetImporters.ScriptedImporter"/> or unknown
+        /// assets.</summary>
+        internal static Type GetMainAssetTypeAtPathFastNoLoad(string assetPath)
+        {
+            if (string.IsNullOrEmpty(assetPath)) return null;
+            if (TryGetMainTypeUnloaded(assetPath, out var unloadedType))
+                return unloadedType;
+
+            string normalized = assetPath.Replace('\\', '/').TrimEnd('/');
+            _ = Entries;
+            if (!s_ByPath.TryGetValue(normalized, out var e) || string.IsNullOrEmpty(e.Guid))
+                return null;
+
+            if (AssetDatabaseRuntime.IsMainLoaded(e.Guid))
+                return AssetDatabaseRuntime.LoadFile(e.Guid)?.MainObject?.GetType();
+
+            return e.Kind switch
+            {
+                "folder" => typeof(DefaultAsset),
+                "prefab" => typeof(GameObject),
+                "scene" => typeof(SceneAsset),
+                "script" => typeof(MonoScript),
+                "shader" => typeof(Shader),
+                "texture" => typeof(Texture2D),
+                "audio" => typeof(AudioClip),
+                "model" => typeof(GameObject),
+                "text" => typeof(TextAsset),
+                "font" => typeof(Font),
+                "uss" => typeof(UnityEngine.UIElements.StyleSheet),
+                "uxml" => typeof(UnityEngine.UIElements.VisualTreeAsset),
+                _ => typeof(DefaultAsset),
+            };
+        }
 
         /// <summary>The PluginImporter section the Editor writes into a plug-in's .meta that has no
         /// platform settings ("" for one that has them, and for a release family whose files are

@@ -619,6 +619,20 @@ namespace UnityEditor.SceneManagement
             {
                 var removed = mgr.m_NavigationHistory.ClearHistory();
                 mgr.m_NavigationHistory.TrySetToIndexOfItem(mgr.mainStage);
+                if (mgr.autoSave && !Unbound.Editor.EditorSession.IsPlaying && !ProjectInfo.ReadOnly)
+                {
+                    for (int i = removed.Count - 1; i >= 0; i--)
+                    {
+                        if (removed[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+                        {
+                            try { ps.Save(); }
+                            catch (Exception ex)
+                            {
+                                Debug.LogError($"Unbound: auto-saving PrefabStage '{ps.assetPath}' before domain reload failed: {ex.Message}");
+                            }
+                        }
+                    }
+                }
                 DeleteStagesInReverseOrder(removed, mgr.mainStage);
             }
             for (int i = Stage.s_AllStages.Count - 1; i >= 0; i--)
@@ -1049,5 +1063,19 @@ namespace UnityEditor.SceneManagement
             m_AssetPath = "";
             base.OnCloseStage();
         }
+    }
+}
+
+namespace Unbound.Editor
+{
+    /// <summary>Shared pre-serialization / pre-transition lifecycle hook so Editor preview state
+    /// (such as Animation window pose previews) is always restored before GUI saves, MCP saves,
+    /// Play Mode entry, or background script hot-reloads snapshot the scene.</summary>
+    internal static class EditorPreviewHooks
+    {
+        internal static event Action BeforeSceneSerializeOrTransition;
+
+        internal static void NotifyBeforeSceneSerializeOrTransition() =>
+            BeforeSceneSerializeOrTransition?.Invoke();
     }
 }

@@ -686,7 +686,7 @@ namespace Unbound.Runtime
                 {
                     bool tagManager = f.Name == "TagManager" && Compat.TagManagerScalarLayoutMeasured;
                     var documents = tagManager ? f.Documents.Select(SerializeTagManager).ToList() : f.Documents;
-                    File.WriteAllText(f.FilePath, UnityYamlText.Write(documents));
+                    AssetDatabase.WriteAllTextAtomic(f.FilePath, UnityYamlText.Write(documents));
                     UnityEditor.ProjectImports.Wrote(f.FilePath);
                     if (f.Name == "ProjectSettings") ProjectSettingsText.Invalidate();
                     if (f.Name == "TagManager" && Compat.EditorDialogsTagsMeasured)

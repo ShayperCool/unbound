@@ -139,26 +139,43 @@ namespace UnityEditor
                 ObjectChangeEvents.NoteProperties(o);
             }
 
-            var madeComponents = new List<(Component Instance, Component Asset)>();
+            var madeComponents = new List<AddedComponentUndoRecord>();
             foreach (var c in plan.AddedComponents)
             {
                 if (PrefabLinks.Source(c.m_GameObject) is not GameObject sourceGo) continue;
-                madeComponents.Add((c, AssetComponent(sourceGo, c, forAsset, refs)));
+                var asset = AssetComponent(sourceGo, c, forAsset, refs);
+                madeComponents.Add(new AddedComponentUndoRecord { Instance = c, SourceGo = sourceGo, Asset = asset });
                 var scene = c.gameObject.scene;
                 ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy, new ChangeGameObjectStructureHierarchyEventArgs(c.gameObject.GetInstanceID(), scene));
                 ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructure, new ChangeGameObjectStructureEventArgs(c.gameObject.GetInstanceID(), scene));
             }
+            var removedComponents = new List<RemovedComponentUndoRecord>();
             foreach (var (go, asset) in plan.RemovedComponents)
             {
+                if (mode == InteractionMode.UserAction && asset != null && !asset.m_Destroyed && asset.m_GameObject != null)
+                {
+                    var srcGo = asset.m_GameObject;
+                    removedComponents.Add(new RemovedComponentUndoRecord
+                    {
+                        OriginalAsset = asset,
+                        CurrentAsset = null,
+                        SourceGo = srcGo,
+                        ComponentType = asset.GetType(),
+                        SourceFileId = PrefabAssets.IdOf(file, asset),
+                        ComponentIndex = srcGo.m_Components.IndexOf(asset),
+                        Fields = PrefabValues.Flatten(PrefabValues.Fields(asset, x => x, refs)),
+                    });
+                }
                 snapshot.Removed.Remove(asset);
                 Object.DestroyImmediate(asset, true);
                 ObjectChangeEvents.NoteInstanceProperties(data.Handle, go.scene);
             }
-            var madeObjects = new List<Dictionary<Object, Object>>();
+            var madeObjects = new List<AddedGameObjectUndoRecord>();
             foreach (var go in plan.AddedGameObjects)
             {
                 if (go.transform.parent == null || PrefabLinks.Source(go.transform.parent.m_GameObject) is not GameObject sourceParent) continue;
-                madeObjects.Add(AssetHierarchy(go, sourceParent.transform, toSource, refs));
+                var map = AssetHierarchy(go, sourceParent.transform, toSource, refs);
+                madeObjects.Add(new AddedGameObjectUndoRecord { InstanceRoot = go, SourceParent = sourceParent.transform, Map = map });
                 var root = PrefabInstances.RootOf(data);
                 if (root != null)
                     ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructureHierarchy, new ChangeGameObjectStructureHierarchyEventArgs(root.GetInstanceID(), root.scene));
@@ -166,41 +183,81 @@ namespace UnityEditor
 
             bool written = change.Commit(() =>
             {
-                foreach (var (instance, asset) in madeComponents) Link(instance, file, asset, data);
-                foreach (var map in madeObjects)
-                    foreach (var pair in map) Link(pair.Key, file, pair.Value, data);
+                foreach (var rec in madeComponents) Link(rec.Instance, file, rec.Asset, data);
+                foreach (var rec in madeObjects)
+                    foreach (var pair in rec.Map) Link(pair.Key, file, pair.Value, data);
             });
             if (!written) return;
-            foreach (var (instance, asset) in madeComponents)
+            foreach (var rec in madeComponents)
             {
-                ObjectChangeEvents.Note(ObjectChangeKind.CreateAssetObject, new CreateAssetObjectEventArgs(new GUID(file.Guid), asset.GetInstanceID(), default));
-                ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructure, new ChangeGameObjectStructureEventArgs(instance.gameObject.GetInstanceID(), instance.gameObject.scene));
+                ObjectChangeEvents.Note(ObjectChangeKind.CreateAssetObject, new CreateAssetObjectEventArgs(new GUID(file.Guid), rec.Asset.GetInstanceID(), default));
+                ObjectChangeEvents.Note(ObjectChangeKind.ChangeGameObjectStructure, new ChangeGameObjectStructureEventArgs(rec.Instance.gameObject.GetInstanceID(), rec.Instance.gameObject.scene));
             }
             foreach (var go in plan.AddedGameObjects)
                 if (go != null && PrefabLinks.Of(go) != null)
                     ObjectChangeEvents.Note(ObjectChangeKind.CreateGameObjectHierarchy, new CreateGameObjectHierarchyEventArgs(go.GetInstanceID(), go.scene));
             foreach (var (o, _) in plan.Properties) Dirty(o, mode);
             if (mode != InteractionMode.UserAction) return;
-            if (plan.Structural)
-            {
-                Undo.RegisterOperation(name,
-                    () => Debug.LogError($"Unbound: undoing {name} is not supported (the prefab's new or removed objects are not restored)."),
-                    () => { });
-                return;
-            }
             var assetAfter = new List<(Object Asset, ObjectState After)>();
             foreach (var (asset, _) in assetStates) assetAfter.Add((asset, ObjectState.Capture(asset)));
             var storedAfter = new List<(ObjectRef, string, string, ObjectRef)>(data.Stored);
             var after = snapshot.Copy();
-            void Swap(List<(Object, ObjectState)> states, List<(ObjectRef, string, string, ObjectRef)> stored, bool edited, PrefabInstances.Snapshot overrides)
+
+            void UndoApply()
             {
                 if (PrefabAssets.Refused(file)) return;
                 var undoChange = new PrefabAssets.Change(file);
-                undoChange.Replace(data, overrides.Copy());
-                foreach (var (asset, state) in states) if (asset != null) state.Restore(asset);
+                var undoOverrides = before.Copy();
+
+                for (int i = madeComponents.Count - 1; i >= 0; i--)
+                {
+                    var rec = madeComponents[i];
+                    if (rec.Instance != null && !rec.Instance.m_Destroyed)
+                        PrefabLinks.Unlink(rec.Instance);
+                    if (rec.Asset != null && !rec.Asset.m_Destroyed)
+                        Object.DestroyImmediate(rec.Asset, true);
+                    rec.Asset = null;
+                }
+                for (int i = madeObjects.Count - 1; i >= 0; i--)
+                {
+                    var rec = madeObjects[i];
+                    if (rec.Map != null)
+                    {
+                        foreach (var instObj in rec.Map.Keys)
+                            if (instObj != null && !instObj.m_Destroyed)
+                                PrefabLinks.Unlink(instObj);
+                        if (rec.Map.TryGetValue(rec.InstanceRoot, out var assetRoot) && assetRoot != null && !assetRoot.m_Destroyed)
+                            Object.DestroyImmediate(assetRoot, true);
+                        rec.Map = null;
+                    }
+                }
+                for (int i = 0; i < removedComponents.Count; i++)
+                {
+                    var rec = removedComponents[i];
+                    if (rec.SourceGo == null || rec.SourceGo.m_Destroyed) continue;
+                    Component recreated;
+                    using (ObjectRegistry.AsAssets())
+                        recreated = ComponentFactory.Create(rec.ComponentType, rec.SourceGo, deserializing: true);
+                    recreated.IsPersistentAsset = true;
+                    int idx = rec.ComponentIndex >= 0 && rec.ComponentIndex <= rec.SourceGo.m_Components.Count
+                        ? rec.ComponentIndex
+                        : rec.SourceGo.m_Components.Count;
+                    rec.SourceGo.m_Components.Insert(idx, recreated);
+                    if (rec.Fields != null && rec.Fields.Count > 0)
+                        PrefabValues.Write(recreated, rec.Fields, undoChange.Refs);
+                    if (rec.SourceFileId != 0)
+                        file.Objects[rec.SourceFileId] = recreated;
+                    undoOverrides.Removed.Remove(rec.OriginalAsset);
+                    if (rec.CurrentAsset != null) undoOverrides.Removed.Remove(rec.CurrentAsset);
+                    undoOverrides.Removed.Add(recreated);
+                    rec.CurrentAsset = recreated;
+                }
+
+                undoChange.Replace(data, undoOverrides);
+                foreach (var (asset, state) in assetStates) if (asset != null && !asset.m_Destroyed) state.Restore(asset);
                 data.Stored.Clear();
-                data.Stored.AddRange(stored);
-                data.Edited = edited;
+                data.Stored.AddRange(storedBefore);
+                data.Edited = editedBefore;
                 foreach (var o in applied)
                 {
                     ObjectChangeEvents.NoteProperties(o);
@@ -208,9 +265,88 @@ namespace UnityEditor
                 }
                 undoChange.Commit();
             }
-            Undo.RegisterOperation(name,
-                () => Swap(assetStates, storedBefore, editedBefore, before),
-                () => Swap(assetAfter, storedAfter, true, after));
+
+            void RedoApply()
+            {
+                if (PrefabAssets.Refused(file)) return;
+                var redoChange = new PrefabAssets.Change(file);
+                var redoToSource = PrefabInstances.ToSource(data);
+                var redoForAsset = ForAsset(redoToSource);
+                var redoOverrides = after.Copy();
+
+                foreach (var (asset, state) in assetAfter) if (asset != null && !asset.m_Destroyed) state.Restore(asset);
+                for (int i = 0; i < madeComponents.Count; i++)
+                {
+                    var rec = madeComponents[i];
+                    if (rec.Instance != null && !rec.Instance.m_Destroyed && rec.SourceGo != null && !rec.SourceGo.m_Destroyed)
+                        rec.Asset = AssetComponent(rec.SourceGo, rec.Instance, redoForAsset, redoChange.Refs);
+                }
+                for (int i = 0; i < removedComponents.Count; i++)
+                {
+                    var rec = removedComponents[i];
+                    if (rec.CurrentAsset != null && !rec.CurrentAsset.m_Destroyed)
+                    {
+                        redoOverrides.Removed.Remove(rec.CurrentAsset);
+                        Object.DestroyImmediate(rec.CurrentAsset, true);
+                        rec.CurrentAsset = null;
+                    }
+                }
+                for (int i = 0; i < madeObjects.Count; i++)
+                {
+                    var rec = madeObjects[i];
+                    if (rec.InstanceRoot != null && !rec.InstanceRoot.m_Destroyed
+                        && rec.SourceParent != null && !rec.SourceParent.m_GameObject.m_Destroyed)
+                        rec.Map = AssetHierarchy(rec.InstanceRoot, rec.SourceParent, redoToSource, redoChange.Refs);
+                }
+
+                redoChange.Replace(data, redoOverrides);
+                data.Stored.Clear();
+                data.Stored.AddRange(storedAfter);
+                data.Edited = true;
+                foreach (var o in applied)
+                {
+                    ObjectChangeEvents.NoteProperties(o);
+                    ObjectChangeEvents.NoteProperties(o);
+                }
+                redoChange.Commit(() =>
+                {
+                    foreach (var rec in madeComponents)
+                        if (rec.Asset != null && rec.Instance != null && !rec.Instance.m_Destroyed)
+                            Link(rec.Instance, file, rec.Asset, data);
+                    foreach (var rec in madeObjects)
+                        if (rec.Map != null)
+                            foreach (var pair in rec.Map)
+                                if (pair.Key != null && !pair.Key.m_Destroyed)
+                                    Link(pair.Key, file, pair.Value, data);
+                });
+            }
+
+            Undo.RegisterOperation(name, UndoApply, RedoApply);
+        }
+
+        sealed class AddedComponentUndoRecord
+        {
+            internal Component Instance;
+            internal GameObject SourceGo;
+            internal Component Asset;
+        }
+
+        sealed class RemovedComponentUndoRecord
+        {
+            internal Component OriginalAsset;
+            internal Component CurrentAsset;
+            internal GameObject SourceGo;
+            internal Type ComponentType;
+            internal long SourceFileId;
+            internal int ComponentIndex;
+            internal List<(string Path, YText Value)> Fields;
+        }
+
+        sealed class AddedGameObjectUndoRecord
+        {
+            internal GameObject InstanceRoot;
+            internal Transform SourceParent;
+            internal Dictionary<Object, Object> Map;
         }
 
         static void Link(Object instance, LoadedFile file, Object asset, PrefabInstanceData data)

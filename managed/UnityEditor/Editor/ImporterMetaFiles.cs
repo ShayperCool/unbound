@@ -133,7 +133,7 @@ namespace Unbound.Runtime
                 {
                     importer.m_Settings = section.ToNode();
                     importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
-                    File.WriteAllText(meta, customWritten);
+                    AssetDatabase.WriteAllTextAtomic(meta, customWritten);
                     UnityEditor.ProjectImports.Wrote(meta);
                     ClearNativeImportSettings(path);
                     AssetDatabaseRuntime.InvalidateInfo(importer.m_Guid, path);
@@ -167,7 +167,7 @@ namespace Unbound.Runtime
                 importer.m_Settings = savedSection.ToNode();
                 importer.m_ImportedSettings = MetaSettings.ToJson(importer.m_Settings);
             }
-            File.WriteAllText(meta, written);
+            AssetDatabase.WriteAllTextAtomic(meta, written);
             UnityEditor.ProjectImports.Wrote(meta);
             ClearNativeImportSettings(path);
             AssetDatabaseRuntime.InvalidateInfo(importer.m_Guid, path);
