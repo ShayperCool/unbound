@@ -17,9 +17,91 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 7;
+const IOS_UTEX_CACHE_VERSION: u32 = 8;
 const IOS_UMESH_CACHE_VERSION: u32 = 4;
 const IOS_UDOC_CACHE_VERSION: u32 = 2;
+
+fn asset_importers_source_identity() -> &'static str {
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY.get_or_init(|| {
+        struct IdentityProbe;
+        impl unbound_assets::Importer for IdentityProbe {
+            type Output = ();
+            const KIND: &'static str = "ios-identity-probe";
+            const VERSION: u32 = 1;
+            fn import(
+                &self,
+                _source: &Path,
+                _bytes: &[u8],
+                _meta: &unbound_yaml::Value,
+            ) -> Result<()> {
+                Ok(())
+            }
+        }
+        let mut h = blake3::Hasher::new();
+        h.update(b"unbound-ios-source-identity\0");
+        h.update(unbound_shaders::COMPILER.as_bytes());
+        h.update(b"\0");
+        h.update(unbound_shaders::precache::BUILTIN_SHADERS_IDENTITY.as_bytes());
+        h.update(b"\0");
+        // Extract `unbound_source_identity::ASSET_IMPORTERS` + `IMPORTER_FORMAT_VERSION`
+        // via `AssetCache::entry_key` so importer/decoder/bundle source changes invalidate iOS
+        // asset caches without requiring a direct crate dependency edge.
+        let probe_dir =
+            std::env::temp_dir().join(format!("unbound-ios-src-id-{}", std::process::id()));
+        if fs::create_dir_all(&probe_dir).is_ok() {
+            let probe_file = probe_dir.join("probe.bin");
+            if fs::write(&probe_file, b"").is_ok() {
+                let cache_dir = probe_dir.join("cache");
+                let cache = unbound_assets::AssetCache::new(&cache_dir);
+                if let Ok(key) = cache.entry_key(&IdentityProbe, &probe_file, Path::new("")) {
+                    h.update(key.as_bytes());
+                }
+                drop(cache);
+            }
+            let _ = fs::remove_dir_all(&probe_dir);
+        }
+        h.finalize().to_hex().to_string()
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IosTexturePackContext {
+    lighting: unbound_compat::LightingEncodings,
+    gamma: bool,
+    measured_import_encoders: bool,
+}
+
+impl Default for IosTexturePackContext {
+    fn default() -> Self {
+        Self {
+            lighting: unbound_compat::LightingEncodings::default(),
+            gamma: false,
+            measured_import_encoders: true,
+        }
+    }
+}
+
+impl IosTexturePackContext {
+    fn for_project(project: &Project) -> Self {
+        Self {
+            lighting: project.settings.lighting_encodings("iOS"),
+            gamma: !crate::shader_precompile::project_uses_linear_color_space(project),
+            measured_import_encoders: unbound_compat::TextureCompressionRules::for_version(
+                project.version,
+            )
+            .measured_import_encoders,
+        }
+    }
+}
+
+fn hdr_encoding_tag(enc: unbound_compat::HdrEncoding) -> u8 {
+    match enc {
+        unbound_compat::HdrEncoding::Native => 0,
+        unbound_compat::HdrEncoding::DoubleLdr => 1,
+        unbound_compat::HdrEncoding::Rgbm => 2,
+    }
+}
 
 fn is_model_asset_ext(ext: &str) -> bool {
     matches!(
@@ -582,6 +664,7 @@ pub(crate) fn pack_ios_assets_incremental(
 
     let asset_db = project.asset_db();
     let db_fingerprint = compute_asset_db_fingerprint(&asset_db);
+    let tex_ctx = IosTexturePackContext::for_project(project);
 
     let mut index = PackedIosAssetIndex::default();
     let mut res_index = PackedIosResourcesIndex::default();
@@ -1060,6 +1143,7 @@ pub(crate) fn pack_ios_assets_incremental(
                 path,
                 &guid,
                 &meta_val,
+                tex_ctx,
                 &tex_out,
                 Some(&tex_cache_dir),
                 &mut index,
@@ -2370,10 +2454,12 @@ pub(crate) fn flatten_imported_subresources<'a>(
     Ok((UtexDimension::Tex2D, 1, mip_count, subs))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pack_single_texture(
     path: &Path,
     guid: &str,
     meta_val: &unbound_yaml::Value,
+    tex_ctx: IosTexturePackContext,
     tex_out: &Path,
     cache_dir: Option<&Path>,
     index: &mut PackedIosAssetIndex,
@@ -2403,6 +2489,14 @@ fn pack_single_texture(
         h.update(&IOS_UTEX_CACHE_VERSION.to_le_bytes());
         h.update(&UTEX_FORMAT_VERSION.to_le_bytes());
         h.update(&unbound_assets::TextureImporter::VERSION.to_le_bytes());
+        h.update(asset_importers_source_identity().as_bytes());
+        h.update(b"\0");
+        h.update(&[
+            hdr_encoding_tag(tex_ctx.lighting.lightmap),
+            hdr_encoding_tag(tex_ctx.lighting.cubemap),
+            u8::from(tex_ctx.gamma),
+            u8::from(tex_ctx.measured_import_encoders),
+        ]);
         h.update(guid.as_bytes());
         h.update(b"\0");
         h.update(name.as_bytes());
@@ -2464,7 +2558,11 @@ fn pack_single_texture(
     let mut settings = unbound_assets::texture::TextureSettings::read(meta_val, "iPhone");
     // Unity iOS shaders define `UNITY_NO_DXT5nm` and unpack tangent-space XYZ directly (R=X, G=Y, B=Z).
     settings.normal_maps_xyz = true;
-    let imported = unbound_assets::texture::import_texture(path, &bytes, meta_val, settings)?;
+    settings.gamma_hdr =
+        settings.resolve_gamma_hdr(tex_ctx.gamma, tex_ctx.measured_import_encoders);
+    settings.hdr_encoding = settings.resolve_hdr_encoding(tex_ctx.lighting);
+    let mut imported = unbound_assets::texture::import_texture(path, &bytes, meta_val, settings)?;
+    unbound_assets::texture::encode_lighting(&mut imported);
     let Some(top_mip) = imported.mips.first() else {
         return Ok(());
     };
@@ -3583,6 +3681,7 @@ mod tests {
             &exr_path,
             "10000000000000000000000000000001",
             &exr_meta,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut index,
@@ -3636,6 +3735,7 @@ mod tests {
             &cube_path,
             "10000000000000000000000000000002",
             &cube_meta,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut index,
@@ -3668,6 +3768,7 @@ mod tests {
             &sq_path,
             "10000000000000000000000000000003",
             &ov_meta,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut index,
@@ -3708,6 +3809,7 @@ mod tests {
             &vol_path,
             "10000000000000000000000000000004",
             &vol_meta,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut index,
@@ -3771,6 +3873,7 @@ mod tests {
             &tga_path,
             "11223344556677889900aabbccddeeff",
             &meta_val,
+            IosTexturePackContext::default(),
             &tex_out,
             Some(&tex_cache),
             &mut idx1,
@@ -3792,6 +3895,7 @@ mod tests {
             &tga_path,
             "11223344556677889900aabbccddeeff",
             &meta_val,
+            IosTexturePackContext::default(),
             &tex_out,
             Some(&tex_cache),
             &mut idx2,
@@ -4021,6 +4125,7 @@ TextureImporter:
             &tga_path,
             "11223344556677889900aabbccddeeff",
             &meta_val,
+            IosTexturePackContext::default(),
             &dir,
             None,
             &mut index,
@@ -4259,7 +4364,14 @@ MonoBehaviour:
         let mut idx = PackedIosAssetIndex::default();
         let mut sum = IosAssetPackSummary::default();
         pack_single_texture(
-            &tga_path, guid, &meta_val, &tex_out, None, &mut idx, &mut sum,
+            &tga_path,
+            guid,
+            &meta_val,
+            IosTexturePackContext::default(),
+            &tex_out,
+            None,
+            &mut idx,
+            &mut sum,
         )
         .unwrap();
 
@@ -4290,6 +4402,7 @@ MonoBehaviour:
             &tga_path,
             guid,
             &meta_full_val,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut idx_full,
@@ -4737,6 +4850,7 @@ InputManager:
             &rw_path,
             "11111111111111111111111111111111",
             &rw_meta,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut index,
@@ -4747,6 +4861,7 @@ InputManager:
             &ro_path,
             "22222222222222222222222222222222",
             &ro_meta,
+            IosTexturePackContext::default(),
             &tex_out,
             None,
             &mut index,
@@ -5504,6 +5619,263 @@ InputManager:
         assert_eq!(
             m_keep_1,
             fs::metadata(&keep_utex).unwrap().modified().unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_single_texture_encodes_lightmaps_by_hdr_encoding_and_invalidates_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-lightmap-hdr-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tex_out = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&tex_out).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let exr_pixels: Vec<f32> = [2.0f32, 0.5, 0.25, 1.0].repeat(4 * 4);
+        let exr_bytes =
+            unbound_assets::image_io::encode_rgba_f32(4, 4, &exr_pixels, false).unwrap();
+        let exr_path = dir.join("Lightmap-0_comp_light.exr");
+        fs::write(&exr_path, &exr_bytes).unwrap();
+        let guid = "70000000000000000000000000000001";
+        let meta_yaml = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  textureType: 6\n  sRGBTexture: 1\n  mipmapEnabled: 0\n  textureCompression: 0\n"
+        );
+        fs::write(dir.join("Lightmap-0_comp_light.exr.meta"), &meta_yaml).unwrap();
+        let meta_val = unbound_yaml::parse_meta_value(&meta_yaml).unwrap();
+
+        // 1) DoubleLDR lightmap encoding (Unity iOS Low / default on 6000.0):
+        let ctx_dldr = IosTexturePackContext {
+            lighting: unbound_compat::LightingEncodings {
+                lightmap: unbound_compat::HdrEncoding::DoubleLdr,
+                cubemap: unbound_compat::HdrEncoding::Native,
+            },
+            gamma: false,
+            measured_import_encoders: true,
+        };
+        let mut idx_dldr = PackedIosAssetIndex::default();
+        let mut sum_dldr = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            guid,
+            &meta_val,
+            ctx_dldr,
+            &tex_out,
+            Some(&cache_dir),
+            &mut idx_dldr,
+            &mut sum_dldr,
+        )
+        .unwrap();
+        let meta_dldr = &idx_dldr.textures[guid];
+        assert_eq!(
+            meta_dldr.usage_mode,
+            unbound_assets::texture::usage_mode::LIGHTMAP_DOUBLE_LDR
+        );
+        let utex_dldr =
+            unbound_bundle::utex::decode(&fs::read(tex_out.join(format!("{guid}.utex"))).unwrap())
+                .unwrap();
+        assert_eq!(utex_dldr.format, UtexFormat::Rgba8);
+        assert_eq!(sum_dldr.texture_cache_hits, 0);
+
+        // 2) Switching to RGBM must miss cache and encode RGBA8 RGBM (usage_mode == LIGHTMAP_RGBM).
+        let ctx_rgbm = IosTexturePackContext {
+            lighting: unbound_compat::LightingEncodings {
+                lightmap: unbound_compat::HdrEncoding::Rgbm,
+                cubemap: unbound_compat::HdrEncoding::Native,
+            },
+            gamma: false,
+            measured_import_encoders: true,
+        };
+        let mut idx_rgbm = PackedIosAssetIndex::default();
+        let mut sum_rgbm = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            guid,
+            &meta_val,
+            ctx_rgbm,
+            &tex_out,
+            Some(&cache_dir),
+            &mut idx_rgbm,
+            &mut sum_rgbm,
+        )
+        .unwrap();
+        assert_eq!(
+            sum_rgbm.texture_cache_hits, 0,
+            "changing lighting encoding must miss .utex cache"
+        );
+        let meta_rgbm = &idx_rgbm.textures[guid];
+        assert_eq!(
+            meta_rgbm.usage_mode,
+            unbound_assets::texture::usage_mode::LIGHTMAP_RGBM
+        );
+        let utex_rgbm =
+            unbound_bundle::utex::decode(&fs::read(tex_out.join(format!("{guid}.utex"))).unwrap())
+                .unwrap();
+        assert_eq!(utex_rgbm.format, UtexFormat::Rgba8);
+        assert_ne!(
+            utex_dldr.blocks(),
+            utex_rgbm.blocks(),
+            "DoubleLDR and RGBM lightmap encodings must produce distinct payloads"
+        );
+
+        // 3) Control: Native/High HDR lightmap encoding preserves unclamped Rgba16F (usage_mode == 0).
+        let ctx_native = IosTexturePackContext {
+            lighting: unbound_compat::LightingEncodings {
+                lightmap: unbound_compat::HdrEncoding::Native,
+                cubemap: unbound_compat::HdrEncoding::Native,
+            },
+            gamma: false,
+            measured_import_encoders: true,
+        };
+        let mut idx_native = PackedIosAssetIndex::default();
+        let mut sum_native = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            guid,
+            &meta_val,
+            ctx_native,
+            &tex_out,
+            Some(&cache_dir),
+            &mut idx_native,
+            &mut sum_native,
+        )
+        .unwrap();
+        assert_eq!(sum_native.texture_cache_hits, 0);
+        assert_eq!(idx_native.textures[guid].usage_mode, 0);
+        let utex_native =
+            unbound_bundle::utex::decode(&fs::read(tex_out.join(format!("{guid}.utex"))).unwrap())
+                .unwrap();
+        assert_eq!(utex_native.format, UtexFormat::Rgba16F);
+        let f32_px = unbound_bundle::utex::decode_to_rgba32f(
+            utex_native.format,
+            utex_native.width,
+            utex_native.height,
+            utex_native.blocks(),
+        )
+        .unwrap();
+        let r = f32::from_le_bytes(f32_px[0..4].try_into().unwrap());
+        assert!(
+            (r - 2.0).abs() < 1e-2,
+            "Native HDR lightmap should preserve r=2.0, got {r}"
+        );
+
+        // Repeat Native call hits cache.
+        let mut idx_hit = PackedIosAssetIndex::default();
+        let mut sum_hit = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            guid,
+            &meta_val,
+            ctx_native,
+            &tex_out,
+            Some(&cache_dir),
+            &mut idx_hit,
+            &mut sum_hit,
+        )
+        .unwrap();
+        assert_eq!(sum_hit.texture_cache_hits, 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_single_texture_applies_gamma_hdr_for_2d_default_exr_and_invalidates_cache() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-gamma-hdr-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let tex_out = dir.join("out");
+        let cache_dir = dir.join("cache");
+        fs::create_dir_all(&tex_out).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        let exr_pixels: Vec<f32> = [0.25f32, 0.25, 0.25, 1.0].repeat(4 * 4);
+        let exr_bytes =
+            unbound_assets::image_io::encode_rgba_f32(4, 4, &exr_pixels, false).unwrap();
+        let exr_path = dir.join("Env2D.exr");
+        fs::write(&exr_path, &exr_bytes).unwrap();
+        let guid = "70000000000000000000000000000002";
+        let meta_yaml = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  sRGBTexture: 0\n  mipmapEnabled: 0\n"
+        );
+        fs::write(dir.join("Env2D.exr.meta"), &meta_yaml).unwrap();
+        let meta_val = unbound_yaml::parse_meta_value(&meta_yaml).unwrap();
+
+        let read_r = |tex_out: &Path| {
+            let dec = unbound_bundle::utex::decode(
+                &fs::read(tex_out.join(format!("{guid}.utex"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(dec.format, UtexFormat::Rgba16F);
+            let f32_px = unbound_bundle::utex::decode_to_rgba32f(
+                dec.format,
+                dec.width,
+                dec.height,
+                dec.blocks(),
+            )
+            .unwrap();
+            f32::from_le_bytes(f32_px[0..4].try_into().unwrap())
+        };
+
+        // Linear color space (control): keeps raw 0.25.
+        let ctx_linear = IosTexturePackContext {
+            lighting: unbound_compat::LightingEncodings::default(),
+            gamma: false,
+            measured_import_encoders: true,
+        };
+        let mut idx_lin = PackedIosAssetIndex::default();
+        let mut sum_lin = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            guid,
+            &meta_val,
+            ctx_linear,
+            &tex_out,
+            Some(&cache_dir),
+            &mut idx_lin,
+            &mut sum_lin,
+        )
+        .unwrap();
+        let r_linear = read_r(&tex_out);
+        assert!(
+            (r_linear - 0.25).abs() < 1e-2,
+            "Linear 2D EXR must stay 0.25, got {r_linear}"
+        );
+
+        // Gamma color space: resolve_gamma_hdr applies linear->sRGB gamma lift (~0.535) and misses cache.
+        let ctx_gamma = IosTexturePackContext {
+            lighting: unbound_compat::LightingEncodings::default(),
+            gamma: true,
+            measured_import_encoders: true,
+        };
+        let mut idx_gam = PackedIosAssetIndex::default();
+        let mut sum_gam = IosAssetPackSummary::default();
+        pack_single_texture(
+            &exr_path,
+            guid,
+            &meta_val,
+            ctx_gamma,
+            &tex_out,
+            Some(&cache_dir),
+            &mut idx_gam,
+            &mut sum_gam,
+        )
+        .unwrap();
+        assert_eq!(
+            sum_gam.texture_cache_hits, 0,
+            "switching color space Gamma vs Linear must miss .utex cache"
+        );
+        let r_gamma = read_r(&tex_out);
+        assert!(
+            r_gamma > 0.45 && r_gamma < 0.6,
+            "Gamma 2D EXR must apply sRGB lift (~0.535), got {r_gamma}"
         );
 
         let _ = fs::remove_dir_all(&dir);
