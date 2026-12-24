@@ -2791,6 +2791,48 @@ fn multisample_color_usage(_device: &wgpu::Device, _bind_ms: bool) -> wgpu::Text
 /// A texture's storage in the screen's channel order when it is stored as the screen is (a
 /// screen camera's stand-in; the executor keeps the flag only where the screen is blue first):
 /// 8-bit colors blue first, other storages as they are.
+/// Whether `format` supports `wgpu::TextureUsages::STORAGE_BINDING` on `device` given the
+/// probed `NormFormatCaps`. Used before allocating a texture with `enableRandomWrite` so
+/// incompatible formats degrade cleanly instead of triggering a wgpu validation panic.
+pub(crate) fn format_supports_storage_binding(
+    format: wgpu::TextureFormat,
+    device_features: wgpu::Features,
+    caps: &NormFormatCaps,
+) -> bool {
+    use wgpu::{TextureFormat as F, TextureUsages as U};
+    if format
+        .guaranteed_format_features(device_features)
+        .allowed_usages
+        .contains(U::STORAGE_BINDING)
+    {
+        return true;
+    }
+    let has_norm_storage = |feats: Option<wgpu::TextureFormatFeatures>| {
+        feats.is_some_and(|f| f.allowed_usages.contains(U::STORAGE_BINDING))
+    };
+    match format {
+        F::R16Float => caps.r16f_storage,
+        F::Rg16Float => caps.rg16f_storage,
+        F::R8Unorm => has_norm_storage(caps.r8),
+        F::Rg8Unorm => has_norm_storage(caps.rg8),
+        F::R16Unorm => has_norm_storage(caps.r16),
+        F::Rg16Unorm => has_norm_storage(caps.rg16),
+        F::Rgba16Unorm => has_norm_storage(caps.rgba16),
+        F::Rgb10a2Unorm => has_norm_storage(caps.rgb10a2),
+        F::R8Snorm => has_norm_storage(caps.r8snorm),
+        F::Rg8Snorm => has_norm_storage(caps.rg8snorm),
+        F::Rgba8Snorm => has_norm_storage(caps.rgba8snorm),
+        F::R16Snorm => has_norm_storage(caps.r16snorm),
+        F::Rg16Snorm => has_norm_storage(caps.rg16snorm),
+        F::Rgba16Snorm => has_norm_storage(caps.rgba16snorm),
+        F::Rgb10a2Uint => caps.packed_integer_storage,
+        other => INTEGER_FORMATS
+            .iter()
+            .position(|&f| f == other)
+            .is_some_and(|i| caps.integer_storage & (1 << i) != 0),
+    }
+}
+
 fn screen_ordered(format: wgpu::TextureFormat, screen_order: bool) -> wgpu::TextureFormat {
     match format {
         wgpu::TextureFormat::Rgba8Unorm if screen_order => wgpu::TextureFormat::Bgra8Unorm,
@@ -2908,10 +2950,6 @@ pub fn upload_texture_with_packed(
     // as storage textures).
     // Imported textures may come block-compressed (see `texture_storage`).
     let compressed = block_format(t.format).filter(|_| !render_target);
-    assert!(
-        t.format != texture_format::RGB16_SNORM || !t.random_write,
-        "three-channel signed targets do not support writable storage"
-    );
     let storage = texture_storage(t, samples, &caps);
     if let Some(fallback) = &storage.fallback {
         report_fallback(t.format, fallback);
@@ -2922,13 +2960,34 @@ pub fn upload_texture_with_packed(
     } else {
         wgpu::MetalPackedFormat::None
     };
+    let screen_order_for_storage = t.screen_order
+        && (!t.random_write
+            || device
+                .features()
+                .contains(wgpu::Features::BGRA8UNORM_STORAGE));
     let (format, bytes_per_pixel) = if native_packed != wgpu::MetalPackedFormat::None {
         (wgpu::TextureFormat::Rg8Unorm, 2)
     } else {
         (
-            screen_ordered(storage.format, t.screen_order),
+            screen_ordered(storage.format, screen_order_for_storage),
             storage.bytes_per_pixel,
         )
+    };
+    let depth_only = is_depth_only(t, render_target, samples, layers, volume);
+    let effective_random_write = if t.random_write && !depth_only {
+        if format_supports_storage_binding(format, device.features(), &caps) {
+            true
+        } else {
+            report_fallback(
+                t.format,
+                &FormatFallback::Unsupported(format!(
+                    "texture format {format:?} does not support writable storage (enableRandomWrite disabled)"
+                )),
+            );
+            false
+        }
+    } else {
+        t.random_write
     };
     let color = (t.format == 0 || texture_format::block_color(t.format))
         && native_packed == wgpu::MetalPackedFormat::None;
@@ -2958,7 +3017,7 @@ pub fn upload_texture_with_packed(
             && e.samples == samples
             && e.bind_ms == t.bind_ms
             && e.render_target == render_target
-            && e.random_write == t.random_write
+            && e.random_write == effective_random_write
             && e.screen_order == t.screen_order
             && e.packed == t.packed
             && e.native_packed == native_packed
@@ -2977,7 +3036,6 @@ pub fn upload_texture_with_packed(
             // A single-sample depth-only render target (Shadowmap / Depth) draws through its depth
             // attachment alone; keep a 1x1 placeholder for `texture` instead of a full-size color
             // image, and create `depth_copy` lazily only when a shader reads it outside a depth slot.
-            let depth_only = is_depth_only(t, render_target, samples, layers, volume);
             // Copies may read any texture (Graphics.CopyTexture).
             let mut usage = wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
@@ -2985,7 +3043,7 @@ pub fn upload_texture_with_packed(
             if (render_target && !depth_only) || t.format == texture_format::RGB16_SNORM {
                 usage |= wgpu::TextureUsages::RENDER_ATTACHMENT;
             }
-            if t.random_write && !depth_only {
+            if effective_random_write && !depth_only {
                 usage |= wgpu::TextureUsages::STORAGE_BINDING;
             }
             let allow_srgb_view = color && !depth_only && caps.view_formats;
@@ -3053,7 +3111,7 @@ pub fn upload_texture_with_packed(
                     ..Default::default()
                 })
             });
-            let storage_views = if t.random_write && !depth_only {
+            let storage_views = if effective_random_write && !depth_only {
                 (0..mip_count)
                     .map(|mip| {
                         texture.create_view(&wgpu::TextureViewDescriptor {
@@ -3286,7 +3344,7 @@ pub fn upload_texture_with_packed(
                 mip_count,
                 mip_base: 0,
                 render_target,
-                random_write: t.random_write,
+                random_write: effective_random_write,
                 auto_generate_mips: t.auto_generate_mips,
                 defer_mips: t.defer_mips,
                 alpha_only: t.format == 3,
@@ -5993,5 +6051,80 @@ mod tests {
         assert!(full.is_full());
         assert!(VertexSections::all(0).is_full());
         assert!(!VertexSections::default().is_full());
+    }
+
+    #[test]
+    fn storage_binding_compatibility_guard_and_rgb16_snorm_random_write_fallback() {
+        use wgpu::TextureFormat as F;
+        let empty_caps = NormFormatCaps::default();
+        // Guaranteed storage formats are always allowed.
+        assert!(format_supports_storage_binding(
+            F::Rgba8Unorm,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+        assert!(format_supports_storage_binding(
+            F::Rgba16Float,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+        // Formats without STORAGE_BINDING support (e.g. sRGB, compressed, BGRA8 without feature,
+        // RG11B10, R16Float without adapter cap) must report false so upload_texture never panics.
+        assert!(!format_supports_storage_binding(
+            F::Rgba8UnormSrgb,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+        assert!(!format_supports_storage_binding(
+            F::Bgra8Unorm,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+        assert!(format_supports_storage_binding(
+            F::Bgra8Unorm,
+            wgpu::Features::BGRA8UNORM_STORAGE,
+            &empty_caps
+        ));
+        assert!(!format_supports_storage_binding(
+            F::Rg11b10Ufloat,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+        assert!(!format_supports_storage_binding(
+            F::Bc7RgbaUnorm,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+        assert!(!format_supports_storage_binding(
+            F::R16Float,
+            wgpu::Features::empty(),
+            &empty_caps
+        ));
+
+        // RGB16_SNORM with random_write must degrade cleanly via fallback instead of asserting.
+        let p = packet(texture_format::RGB16_SNORM, true, true);
+        let storage = texture_storage(&p, 1, &empty_caps);
+        assert_eq!(storage.format, F::Rgba8Unorm);
+        assert!(storage.fallback.is_some());
+
+        // End-to-end GPU allocation must not panic for RGB16_SNORM + random_write or bgra + random_write.
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        if let Ok(adapter) = crate::device::block_on(
+            instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
+        ) && let Ok((device, queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        {
+            let gpu_tex = upload_texture(&device, &queue, None, &p, 1);
+            assert_eq!(gpu_tex.texture.format(), F::Rgba8Unorm);
+            assert!(gpu_tex.random_write);
+
+            // A render target with random_write and screen_order=true when BGRA8UNORM_STORAGE is
+            // absent must stay on Rgba8Unorm instead of panicking in wgpu texture creation.
+            let mut bgra_rw = packet(0, true, true);
+            bgra_rw.screen_order = true;
+            let gpu_bgra = upload_texture(&device, &queue, None, &bgra_rw, 2);
+            assert!(gpu_bgra.random_write);
+        }
     }
 }

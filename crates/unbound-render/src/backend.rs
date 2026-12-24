@@ -15,11 +15,12 @@ use crate::executor::{
 };
 use crate::materials::Resolver;
 use crate::protocol::{
-    AsyncReadbackPoll, RenderBackend, ShaderWarmupRequest, TextureReadOptions,
+    AsyncReadbackPoll, PropName, RenderBackend, ShaderWarmupRequest, TextureReadOptions,
     commands::{Command, CommandBatch},
     owned,
 };
 use crate::shaderlab::ShaderIndex;
+use rustc_hash::FxHashMap;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, SyncSender};
@@ -31,10 +32,203 @@ use std::thread::JoinHandle;
 /// without growing latency or command-buffer memory unboundedly.
 const MAX_IN_FLIGHT_FRAMES: usize = 1;
 
+/// Maximum completed frames (`Command::EndFrame`) retained in [`BackendState::Pending`] before
+/// older frames are folded into persistent state and dropped. Prevents unbounded RAM growth in
+/// `--no-render` / `--render-on-demand` runs while preserving state needed if a GPU starts later.
+const MAX_PENDING_END_FRAMES: usize = 1;
+
+/// Maximum pending command batches retained in [`BackendState::Pending`] even when callers never
+/// emit `Command::EndFrame`, preventing unbounded command accumulation in headless/script-only runs.
+const MAX_PENDING_COMMAND_BATCHES: usize = 64;
+
+/// Maximum coalesced per-buffer write chunks kept for one pending buffer before older overlapping
+/// writes are collapsed.
+const MAX_PENDING_BUFFER_WRITES: usize = 64;
+
 enum Pending {
     Upload(Upload),
     Commands(CommandBatch),
     Warmup(ShaderWarmupRequest),
+    /// Reclaimed slot from a superseded upload, released resource, or folded command batch.
+    Tombstone,
+}
+
+#[derive(Default)]
+struct PendingTextureSlots {
+    upload: Option<usize>,
+    mip_bias: Option<usize>,
+    sampler: Option<usize>,
+    mip_limit: Option<usize>,
+}
+
+#[derive(Default)]
+struct PendingMeshSlots {
+    base: Option<usize>,
+    deformed: Option<usize>,
+}
+
+struct PendingBuffer {
+    size: u64,
+    usage: u32,
+    writes: Vec<(u64, Vec<u8>)>,
+    counter: Option<u32>,
+}
+
+#[derive(Default)]
+struct PendingState {
+    color_space: Option<i32>,
+    render_pipeline: Option<PropName>,
+    anisotropy: Option<(i32, i32, i32)>,
+    mipmap_limit: Option<i32>,
+    default_rendering_layer: Option<u32>,
+    srp_batching: Option<bool>,
+    globals: FxHashMap<PropName, owned::PropertyValue>,
+    keywords: FxHashMap<PropName, bool>,
+    shadow_sampling: FxHashMap<u64, (bool, Option<i32>)>,
+    buffers: FxHashMap<u64, PendingBuffer>,
+}
+
+impl PendingState {
+    fn fold_batch(&mut self, batch: &CommandBatch) {
+        for cmd in batch.commands() {
+            match cmd {
+                &Command::ColorSpace(space) => self.color_space = Some(space),
+                Command::RenderPipeline(tag) => self.render_pipeline = Some(*tag),
+                &Command::Anisotropy {
+                    mode,
+                    forced_min,
+                    global_max,
+                } => self.anisotropy = Some((mode, forced_min, global_max)),
+                &Command::MipmapLimit(limit) => self.mipmap_limit = Some(limit),
+                &Command::DefaultRenderingLayer(layer) => {
+                    self.default_rendering_layer = Some(layer);
+                }
+                &Command::SrpBatching(enabled) => self.srp_batching = Some(enabled),
+                Command::Global(name, value) => {
+                    self.globals.insert(*name, value.clone());
+                }
+                &Command::Keyword(name, enabled) => {
+                    self.keywords.insert(name, enabled);
+                }
+                &Command::SetShadowSamplingMode {
+                    texture,
+                    compare,
+                    filter,
+                } => {
+                    self.shadow_sampling.insert(texture, (compare, filter));
+                }
+                &Command::CreateBuffer {
+                    handle,
+                    size,
+                    usage,
+                } => {
+                    self.buffers.insert(
+                        handle,
+                        PendingBuffer {
+                            size,
+                            usage,
+                            writes: Vec::new(),
+                            counter: None,
+                        },
+                    );
+                }
+                &Command::BufferData {
+                    handle,
+                    offset,
+                    data,
+                } => {
+                    if let Some(buf) = self.buffers.get_mut(&handle) {
+                        let bytes = batch.bytes(data);
+                        if offset == 0 && (bytes.len() as u64) >= buf.size {
+                            buf.writes.clear();
+                            buf.writes.push((offset, bytes.to_vec()));
+                        } else if let Some(slot) = buf
+                            .writes
+                            .iter_mut()
+                            .find(|(off, existing)| *off == offset && existing.len() == bytes.len())
+                        {
+                            slot.1.copy_from_slice(bytes);
+                        } else {
+                            if buf.writes.len() >= MAX_PENDING_BUFFER_WRITES {
+                                buf.writes.remove(0);
+                            }
+                            buf.writes.push((offset, bytes.to_vec()));
+                        }
+                    }
+                }
+                &Command::SetCounter { buffer, value } => {
+                    if let Some(buf) = self.buffers.get_mut(&buffer) {
+                        buf.counter = Some(value);
+                    }
+                }
+                &Command::ReleaseBuffer(handle) => {
+                    self.buffers.remove(&handle);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn take_replay_batch(&mut self) -> Option<CommandBatch> {
+        let mut batch = CommandBatch::default();
+        if let Some(space) = self.color_space.take() {
+            batch.push(Command::ColorSpace(space));
+        }
+        if let Some(tag) = self.render_pipeline.take() {
+            batch.push(Command::RenderPipeline(tag));
+        }
+        if let Some((mode, forced_min, global_max)) = self.anisotropy.take() {
+            batch.push(Command::Anisotropy {
+                mode,
+                forced_min,
+                global_max,
+            });
+        }
+        if let Some(limit) = self.mipmap_limit.take() {
+            batch.push(Command::MipmapLimit(limit));
+        }
+        if let Some(layer) = self.default_rendering_layer.take() {
+            batch.push(Command::DefaultRenderingLayer(layer));
+        }
+        if let Some(enabled) = self.srp_batching.take() {
+            batch.push(Command::SrpBatching(enabled));
+        }
+        for (name, value) in self.globals.drain() {
+            batch.push(Command::Global(name, value));
+        }
+        for (name, enabled) in self.keywords.drain() {
+            batch.push(Command::Keyword(name, enabled));
+        }
+        for (texture, (compare, filter)) in self.shadow_sampling.drain() {
+            batch.push(Command::SetShadowSamplingMode {
+                texture,
+                compare,
+                filter,
+            });
+        }
+        for (handle, buf) in self.buffers.drain() {
+            batch.push(Command::CreateBuffer {
+                handle,
+                size: buf.size,
+                usage: buf.usage,
+            });
+            for (offset, bytes) in buf.writes {
+                let data = batch.push_bytes(&bytes);
+                batch.push(Command::BufferData {
+                    handle,
+                    offset,
+                    data,
+                });
+            }
+            if let Some(value) = buf.counter {
+                batch.push(Command::SetCounter {
+                    buffer: handle,
+                    value,
+                });
+            }
+        }
+        (!batch.is_empty()).then_some(batch)
+    }
 }
 
 /// Cumulative staged texture/mesh upload byte budget before committing pending `wgpu::Queue`
@@ -610,6 +804,16 @@ enum BackendState<R> {
 struct Inner<R = UnityRenderer> {
     state: BackendState<R>,
     pending: Vec<Pending>,
+    pending_tombstones: usize,
+    pending_meshes: FxHashMap<u64, PendingMeshSlots>,
+    pending_textures: FxHashMap<u64, PendingTextureSlots>,
+    pending_materials: FxHashMap<u64, usize>,
+    pending_command_batches: VecDeque<(usize, bool)>,
+    pending_end_frames: usize,
+    pending_state: PendingState,
+    /// Latest `Command::RenderPipeline` tag submitted while [`BackendState::Pending`], indexed
+    /// for O(1) `shader_passes` queries without scanning `pending`.
+    pending_pipeline_tag: String,
     /// Where `.shader` files are, for the resolver.
     shader_roots: Vec<PathBuf>,
     /// Release compatibility rules for shader parsing and SubShader selection.
@@ -625,10 +829,378 @@ impl<R> Default for Inner<R> {
         Self {
             state: BackendState::Pending,
             pending: Vec::new(),
+            pending_tombstones: 0,
+            pending_meshes: FxHashMap::default(),
+            pending_textures: FxHashMap::default(),
+            pending_materials: FxHashMap::default(),
+            pending_command_batches: VecDeque::new(),
+            pending_end_frames: 0,
+            pending_state: PendingState::default(),
+            pending_pipeline_tag: String::new(),
             shader_roots: Vec::new(),
             shader_rules: Some(unbound_compat::ShaderKeywordRules::Unity6000_0),
             resolver: None,
         }
+    }
+}
+
+impl<R> Inner<R> {
+    #[inline]
+    fn tombstone(&mut self, idx: usize) {
+        if !matches!(self.pending[idx], Pending::Tombstone) {
+            self.pending[idx] = Pending::Tombstone;
+            self.pending_tombstones += 1;
+        }
+    }
+
+    fn maybe_compact(&mut self) {
+        if self.pending_tombstones < 64 || self.pending_tombstones * 2 < self.pending.len() {
+            return;
+        }
+        let old = std::mem::take(&mut self.pending);
+        let live = old.len().saturating_sub(self.pending_tombstones);
+        self.pending = Vec::with_capacity(live);
+        self.pending_tombstones = 0;
+        self.pending_meshes.clear();
+        self.pending_textures.clear();
+        self.pending_materials.clear();
+        self.pending_command_batches.clear();
+        self.pending_end_frames = 0;
+        for item in old {
+            if matches!(item, Pending::Tombstone) {
+                continue;
+            }
+            let idx = self.pending.len();
+            match &item {
+                Pending::Upload(u) => match u {
+                    Upload::UploadMesh(h, _) | Upload::UploadMeshPrepacked(h, _) => {
+                        self.pending_meshes.entry(*h).or_default().base = Some(idx);
+                    }
+                    Upload::UploadMeshDeformed { handle, .. }
+                    | Upload::UploadMeshDeformedNative { handle, .. } => {
+                        self.pending_meshes.entry(*handle).or_default().deformed = Some(idx);
+                    }
+                    Upload::UploadTexture(h, _) => {
+                        self.pending_textures.entry(*h).or_default().upload = Some(idx);
+                    }
+                    Upload::TextureMipBias(h, _) => {
+                        self.pending_textures.entry(*h).or_default().mip_bias = Some(idx);
+                    }
+                    Upload::TextureSampler(h, _) => {
+                        self.pending_textures.entry(*h).or_default().sampler = Some(idx);
+                    }
+                    Upload::TextureMipLimit(h, _, _) => {
+                        self.pending_textures.entry(*h).or_default().mip_limit = Some(idx);
+                    }
+                    Upload::UpdateMaterial(h, _) => {
+                        self.pending_materials.insert(*h, idx);
+                    }
+                    Upload::UploadMeshPrepackedBatch(_)
+                    | Upload::ReleaseMesh(_)
+                    | Upload::ReleaseTexture(_)
+                    | Upload::ReleaseMaterial(_) => {}
+                },
+                Pending::Commands(batch) => {
+                    let has_end = batch.iter().any(|c| matches!(c, Command::EndFrame));
+                    if has_end {
+                        self.pending_end_frames += 1;
+                    }
+                    self.pending_command_batches.push_back((idx, has_end));
+                }
+                Pending::Warmup(_) | Pending::Tombstone => {}
+            }
+            self.pending.push(item);
+        }
+    }
+
+    fn push_pending_upload(&mut self, upload: Upload) {
+        match upload {
+            Upload::UploadMeshPrepackedBatch(meshes) => {
+                for (h, m) in meshes {
+                    self.push_pending_upload(Upload::UploadMeshPrepacked(h, m));
+                }
+                return;
+            }
+            Upload::UploadMesh(h, mesh) => {
+                let (old_base, old_deformed) = self
+                    .pending_meshes
+                    .get_mut(&h)
+                    .map(|slots| (slots.base.take(), slots.deformed.take()))
+                    .unwrap_or((None, None));
+                if let Some(old) = old_base {
+                    self.tombstone(old);
+                }
+                if let Some(old) = old_deformed {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::UploadMesh(h, mesh)));
+                self.pending_meshes.entry(h).or_default().base = Some(idx);
+            }
+            Upload::UploadMeshPrepacked(h, mut mesh) => {
+                let (old_base, old_deformed) = self
+                    .pending_meshes
+                    .get_mut(&h)
+                    .map(|slots| (slots.base.take(), slots.deformed.take()))
+                    .unwrap_or((None, None));
+                if let Some(old) = old_base {
+                    // Preserve indices when superseding a prior prepacked mesh with an
+                    // `indices_unchanged` delta that omitted them.
+                    if mesh.indices_unchanged
+                        && mesh.indices.is_empty()
+                        && mesh.indices_u16.is_empty()
+                        && let Pending::Upload(Upload::UploadMeshPrepacked(_, prev)) =
+                            &mut self.pending[old]
+                    {
+                        if !prev.indices.is_empty() || !prev.indices_u16.is_empty() {
+                            mesh.indices = std::mem::take(&mut prev.indices);
+                            mesh.indices_u16 = std::mem::take(&mut prev.indices_u16);
+                            mesh.index_is_u16 = prev.index_is_u16;
+                            mesh.indices_unchanged = false;
+                        }
+                    }
+                    self.tombstone(old);
+                }
+                if let Some(old) = old_deformed {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::UploadMeshPrepacked(h, mesh)));
+                self.pending_meshes.entry(h).or_default().base = Some(idx);
+            }
+            upload @ (Upload::UploadMeshDeformed { .. }
+            | Upload::UploadMeshDeformedNative { .. }) => {
+                let h = match &upload {
+                    Upload::UploadMeshDeformed { handle, .. }
+                    | Upload::UploadMeshDeformedNative { handle, .. } => *handle,
+                    _ => unreachable!(),
+                };
+                if let Some(old) = self
+                    .pending_meshes
+                    .get_mut(&h)
+                    .and_then(|slots| slots.deformed.take())
+                {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending.push(Pending::Upload(upload));
+                self.pending_meshes.entry(h).or_default().deformed = Some(idx);
+            }
+            Upload::ReleaseMesh(h) => {
+                if let Some(slots) = self.pending_meshes.remove(&h) {
+                    if let Some(old) = slots.base {
+                        self.tombstone(old);
+                    }
+                    if let Some(old) = slots.deformed {
+                        self.tombstone(old);
+                    }
+                } else {
+                    let idx = self.pending.len();
+                    self.pending.push(Pending::Upload(Upload::ReleaseMesh(h)));
+                    self.pending_meshes.entry(h).or_default().base = Some(idx);
+                }
+            }
+            Upload::UploadTexture(h, tex) => {
+                // A metadata/sampler-only packet (`data.is_empty() && !render_target`) merges into
+                // an existing queued pixel texture of the same shape so pixel data is not lost.
+                if tex.data.is_empty()
+                    && !tex.render_target
+                    && let Some(old_idx) = self.pending_textures.get(&h).and_then(|s| s.upload)
+                    && let Pending::Upload(Upload::UploadTexture(_, old_tex)) =
+                        &mut self.pending[old_idx]
+                    && !old_tex.data.is_empty()
+                    && old_tex.width == tex.width
+                    && old_tex.height == tex.height
+                    && old_tex.layers == tex.layers
+                    && old_tex.dimension == tex.dimension
+                {
+                    old_tex.filter_mode = tex.filter_mode;
+                    old_tex.wrap_u = tex.wrap_u;
+                    old_tex.wrap_v = tex.wrap_v;
+                    old_tex.wrap_w = tex.wrap_w;
+                    old_tex.aniso_level = tex.aniso_level;
+                    old_tex.depth_compare = tex.depth_compare;
+                    old_tex.logical = tex.logical;
+                    old_tex.blue_first = tex.blue_first;
+                    if let Some(old_sampler) = self
+                        .pending_textures
+                        .get_mut(&h)
+                        .and_then(|s| s.sampler.take())
+                    {
+                        self.tombstone(old_sampler);
+                    }
+                    self.maybe_compact();
+                    return;
+                }
+                let (old_upload, old_sampler) = self
+                    .pending_textures
+                    .get_mut(&h)
+                    .map(|slots| (slots.upload.take(), slots.sampler.take()))
+                    .unwrap_or((None, None));
+                if let Some(old) = old_upload {
+                    self.tombstone(old);
+                }
+                if let Some(old) = old_sampler {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::UploadTexture(h, tex)));
+                self.pending_textures.entry(h).or_default().upload = Some(idx);
+            }
+            Upload::TextureMipBias(h, bias) => {
+                if let Some(old) = self
+                    .pending_textures
+                    .get_mut(&h)
+                    .and_then(|s| s.mip_bias.take())
+                {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::TextureMipBias(h, bias)));
+                self.pending_textures.entry(h).or_default().mip_bias = Some(idx);
+            }
+            Upload::TextureSampler(h, props) => {
+                if let Some(old) = self
+                    .pending_textures
+                    .get_mut(&h)
+                    .and_then(|s| s.sampler.take())
+                {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::TextureSampler(h, props)));
+                self.pending_textures.entry(h).or_default().sampler = Some(idx);
+            }
+            Upload::TextureMipLimit(h, max_drop, fixed) => {
+                if let Some(old) = self
+                    .pending_textures
+                    .get_mut(&h)
+                    .and_then(|s| s.mip_limit.take())
+                {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::TextureMipLimit(h, max_drop, fixed)));
+                self.pending_textures.entry(h).or_default().mip_limit = Some(idx);
+            }
+            Upload::ReleaseTexture(h) => {
+                if let Some(slots) = self.pending_textures.remove(&h) {
+                    if let Some(old) = slots.upload {
+                        self.tombstone(old);
+                    }
+                    if let Some(old) = slots.mip_bias {
+                        self.tombstone(old);
+                    }
+                    if let Some(old) = slots.sampler {
+                        self.tombstone(old);
+                    }
+                    if let Some(old) = slots.mip_limit {
+                        self.tombstone(old);
+                    }
+                }
+                self.pending_state.shadow_sampling.remove(&h);
+            }
+            Upload::UpdateMaterial(h, mat) => {
+                if let Some(old) = self.pending_materials.remove(&h) {
+                    self.tombstone(old);
+                }
+                let idx = self.pending.len();
+                self.pending
+                    .push(Pending::Upload(Upload::UpdateMaterial(h, mat)));
+                self.pending_materials.insert(h, idx);
+            }
+            Upload::ReleaseMaterial(h) => {
+                if let Some(old) = self.pending_materials.remove(&h) {
+                    self.tombstone(old);
+                }
+            }
+        }
+        self.maybe_compact();
+    }
+
+    fn fold_oldest_pending_batch(&mut self) -> Option<bool> {
+        let (idx, has_end) = self.pending_command_batches.pop_front()?;
+        if let Pending::Commands(batch) =
+            std::mem::replace(&mut self.pending[idx], Pending::Tombstone)
+        {
+            self.pending_tombstones += 1;
+            self.pending_state.fold_batch(&batch);
+        }
+        if has_end {
+            self.pending_end_frames = self.pending_end_frames.saturating_sub(1);
+        }
+        Some(has_end)
+    }
+
+    fn push_pending_commands(&mut self, commands: CommandBatch) {
+        let mut has_end_frame = false;
+        for cmd in commands.commands() {
+            match cmd {
+                Command::EndFrame => has_end_frame = true,
+                Command::RenderPipeline(tag) => {
+                    self.pending_pipeline_tag.clear();
+                    self.pending_pipeline_tag.push_str(tag.as_str());
+                }
+                &Command::ReleaseBuffer(handle) => {
+                    self.pending_state.buffers.remove(&handle);
+                }
+                _ => {}
+            }
+        }
+        let idx = self.pending.len();
+        self.pending.push(Pending::Commands(commands));
+        self.pending_command_batches.push_back((idx, has_end_frame));
+        if has_end_frame {
+            self.pending_end_frames += 1;
+        }
+        while self.pending_end_frames > MAX_PENDING_END_FRAMES {
+            // Fold every batch of the oldest completed frame up through its `EndFrame`.
+            loop {
+                match self.fold_oldest_pending_batch() {
+                    Some(true) | None => break,
+                    Some(false) => {}
+                }
+            }
+        }
+        while self.pending_command_batches.len() > MAX_PENDING_COMMAND_BATCHES {
+            if self.fold_oldest_pending_batch().is_none() {
+                break;
+            }
+        }
+        self.maybe_compact();
+    }
+
+    fn push_pending_warmup(&mut self, request: ShaderWarmupRequest) {
+        let already_queued = self.pending.iter().any(|p| {
+            matches!(
+                p,
+                Pending::Warmup(existing)
+                    if existing.all_variants == request.all_variants
+                        && existing.stats == request.stats
+                        && existing.shader == request.shader
+                        && existing.passes == request.passes
+                        && existing.keywords == request.keywords
+            )
+        });
+        if !already_queued {
+            self.pending.push(Pending::Warmup(request));
+        }
+    }
+
+    fn clear_pending_indices(&mut self) {
+        self.pending_tombstones = 0;
+        self.pending_meshes.clear();
+        self.pending_textures.clear();
+        self.pending_materials.clear();
+        self.pending_command_batches.clear();
+        self.pending_end_frames = 0;
+        self.pending_pipeline_tag.clear();
     }
 }
 
@@ -666,6 +1238,18 @@ impl<R> Inner<R> {
 /// The backend of the engine's renderer (see the module's description and [`Backend`]).
 #[derive(Default)]
 pub struct GpuBackend(Backend<UnityRenderer>);
+
+impl Drop for GpuBackend {
+    fn drop(&mut self) {
+        // Flush any in-flight plugin work and clear the shared plugin OpenGL interop context
+        // BEFORE `Backend<UnityRenderer>::drop` tears down the renderer's `wgpu::Device` / EGL
+        // display. Pending-only backends never initialized a GPU share group and skip teardown.
+        if self.0.is_installed() {
+            self.0.flush();
+            crate::gl_interop::clear();
+        }
+    }
+}
 
 // Explicit `Send`/`Sync` impls stop rustc's auto-trait solver at `GpuBackend` so downstream crates
 // wrapping it in `Arc<GpuBackend>` or `OnceLock<Arc<GpuBackend>>` (e.g. `unbound-ios`,
@@ -944,7 +1528,12 @@ impl<R: Rendering> Backend<R> {
         let staging_flusher = self.staging_flusher.get().cloned();
         let mut inner = self.inner.lock().unwrap();
         let mut staged_bytes: usize = 0;
-        for pending in std::mem::take(&mut inner.pending) {
+        if let Some(folded) = inner.pending_state.take_replay_batch() {
+            renderer.execute(folded);
+        }
+        let pending_items = std::mem::take(&mut inner.pending);
+        inner.clear_pending_indices();
+        for pending in pending_items {
             match pending {
                 Pending::Upload(u) => {
                     let bytes = upload_staging_bytes(&u);
@@ -970,6 +1559,7 @@ impl<R: Rendering> Backend<R> {
                         .shader_warmup(request)
                         .unwrap_or_else(|why| panic!("startup shader warm-up failed: {why}"));
                 }
+                Pending::Tombstone => {}
             }
         }
         if staged_bytes > 0 {
@@ -1110,7 +1700,7 @@ impl<R: Rendering> Backend<R> {
                     return;
                 }
                 BackendState::Pending => {
-                    inner.pending.push(Pending::Upload(upload));
+                    inner.push_pending_upload(upload);
                     return;
                 }
                 BackendState::Stopped => return,
@@ -1163,7 +1753,7 @@ impl<R: Rendering> Backend<R> {
                     return;
                 }
                 BackendState::Pending => {
-                    inner.pending.push(Pending::Commands(commands));
+                    inner.push_pending_commands(commands);
                     return;
                 }
                 BackendState::Stopped => return,
@@ -1673,23 +2263,8 @@ impl RenderBackend for GpuBackend {
                     if inner.shader_roots.is_empty() && inner.resolver.is_none() {
                         return Err("the renderer is not up yet".into());
                     }
-                    // The pipeline the waiting commands leave active, as the renderer will see it.
-                    let tag = inner
-                        .pending
-                        .iter()
-                        .rev()
-                        .filter_map(|p| match p {
-                            Pending::Commands(commands) => {
-                                commands.iter().rev().find_map(|c| match c {
-                                    Command::RenderPipeline(tag) => Some(tag.as_str()),
-                                    _ => None,
-                                })
-                            }
-                            Pending::Upload(_) | Pending::Warmup(_) => None,
-                        })
-                        .next()
-                        .unwrap_or("")
-                        .to_string();
+                    // The pipeline the waiting commands leave active, tracked in O(1) on submit.
+                    let tag = inner.pending_pipeline_tag.clone();
                     let resolver = inner.resolver();
                     resolver.set_pipeline(&tag);
                     return Ok(resolver.describe(shader));
@@ -1730,7 +2305,7 @@ impl RenderBackend for GpuBackend {
                         return Err("shader statistics require an active renderer".into());
                     }
                     // Like uploads and draws, preparation waits for the device and keeps submission order.
-                    inner.pending.push(Pending::Warmup(request));
+                    inner.push_pending_warmup(request);
                     return Ok("{}".into());
                 }
             }
@@ -2686,5 +3261,106 @@ SubShader {
             );
         }
         drop(pending);
+    }
+
+    #[test]
+    fn pending_queue_bounds_memory_across_upload_release_and_frame_cycles() {
+        let backend: Backend<Recorder> = Backend::default();
+        // Simulate thousands of upload/update/release and frame cycles while `BackendState::Pending`
+        // (e.g. `--no-render` / `--render-on-demand`), plus a few long-lived handles.
+        let make_tex = |len: usize| owned::Texture {
+            width: 16,
+            height: 16,
+            data: vec![0xAB; len],
+            ..Default::default()
+        };
+        let make_mesh = |verts: usize| owned::Mesh {
+            positions: vec![
+                crate::protocol::Vector3 {
+                    x: 0.0,
+                    y: 0.0,
+                    z: 0.0
+                };
+                verts
+            ],
+            ..Default::default()
+        };
+        let make_mat = || owned::Material {
+            shader: "Standard".into(),
+            ..Default::default()
+        };
+
+        // Long-lived resources that must survive compaction.
+        backend.upload(Upload::UploadTexture(1, make_tex(1024)));
+        backend.upload(Upload::UploadMesh(2, make_mesh(64)));
+        backend.upload(Upload::UpdateMaterial(3, make_mat()));
+
+        for cycle in 0u64..4000 {
+            let h = 100 + cycle;
+            // Repeatedly overwrite long-lived handles + allocate/release transient handles.
+            backend.upload(Upload::UploadTexture(1, make_tex(1024)));
+            backend.upload(Upload::UploadTexture(h, make_tex(4096)));
+            backend.upload(Upload::TextureMipBias(h, 1.0));
+            backend.upload(Upload::TextureSampler(h, [1, 0, 0, 0, 1]));
+            backend.upload(Upload::ReleaseTexture(h));
+
+            backend.upload(Upload::UploadMesh(2, make_mesh(32)));
+            backend.upload(Upload::UploadMesh(h, make_mesh(128)));
+            backend.upload(Upload::ReleaseMesh(h));
+
+            backend.upload(Upload::UpdateMaterial(3, make_mat()));
+            backend.upload(Upload::UpdateMaterial(h, make_mat()));
+            backend.upload(Upload::ReleaseMaterial(h));
+
+            let mut batch = CommandBatch::default();
+            if cycle == 100 {
+                batch.push(Command::ColorSpace(1));
+                batch.push(Command::RenderPipeline("UniversalPipeline".into()));
+            }
+            batch.push(Command::CreateBuffer {
+                handle: h,
+                size: 4096,
+                usage: 0,
+            });
+            let data = batch.push_bytes(&[0xCD; 512]);
+            batch.push(Command::BufferData {
+                handle: h,
+                offset: 0,
+                data,
+            });
+            batch.push(Command::ReleaseBuffer(h));
+            batch.push(Command::EndFrame);
+            backend.submit(batch);
+        }
+
+        let inner = backend.inner.lock().unwrap();
+        assert!(
+            inner.pending.len() <= 128,
+            "pending queue must stay bounded across 4000 cycles, got len={}",
+            inner.pending.len()
+        );
+        assert_eq!(inner.pending_textures.len(), 1);
+        assert_eq!(inner.pending_meshes.len(), 1);
+        assert_eq!(inner.pending_materials.len(), 1);
+        assert!(inner.pending_state.buffers.is_empty());
+        assert_eq!(inner.pending_pipeline_tag, "UniversalPipeline");
+        assert!(inner.pending_end_frames <= MAX_PENDING_END_FRAMES);
+        assert_eq!(inner.pending_state.color_space, Some(1));
+        drop(inner);
+
+        // Installing the renderer replays the folded state and live resources cleanly.
+        let log = Log::default();
+        backend.install(Recorder(Arc::clone(&log)));
+        backend.flush();
+        let entries = log.lock().unwrap();
+        assert!(
+            entries.iter().any(|(msg, _)| msg == "commands 1"),
+            "folded ColorSpace(1) must be replayed on install"
+        );
+        let uploads = entries.iter().filter(|(msg, _)| msg == "upload").count();
+        assert_eq!(
+            uploads, 3,
+            "only the 3 surviving live resources (texture 1, mesh 2, material 3) should upload"
+        );
     }
 }

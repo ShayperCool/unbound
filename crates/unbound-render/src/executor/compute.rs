@@ -21,9 +21,13 @@ pub struct GpuBuffer {
     pub buffer: wgpu::Buffer,
     pub size: u64,
     pub revision: u64,
-    /// A constant buffer's bytes as written (draws copy them into their uniform blocks; what
-    /// compute kernels write into it is not seen).
+    /// A constant buffer's bytes as written (draws copy them into their uniform blocks; GPU
+    /// writes from compute dispatches, `CopyBuffer`, and `CopyCounter` mark `shadow_dirty_range`
+    /// and are lazily synchronized before a draw that binds the buffer).
     pub shadow: Option<Vec<u8>>,
+    /// Half-open byte range `[start, end)` of `shadow` that was modified on the GPU and needs
+    /// synchronization before a subsequent draw binds this constant buffer.
+    pub shadow_dirty_range: Option<(u64, u64)>,
     /// The hidden counter of an Append or Counter buffer: one `u32`, bound where a kernel's
     /// `<name>@count` block (glslang's counter of `<name>`) is.
     pub counter: Option<wgpu::Buffer>,
@@ -31,6 +35,14 @@ pub struct GpuBuffer {
     /// whose Editor does so (`DeviceConventions::copies_unused_counters`: all but Metal), while
     /// SetCounterValue still sets where the first dispatch starts.
     pub counter_used: bool,
+}
+
+/// Validates and 4-byte-aligns a requested buffer byte length against the device's
+/// `max_buffer_size` limit, returning `None` on overflow or when the aligned size exceeds the
+/// device limit.
+pub(crate) fn validate_buffer_size(requested: u64, max_buffer_size: u64) -> Option<u64> {
+    let aligned = requested.max(4).checked_next_multiple_of(4)?;
+    (aligned <= max_buffer_size).then_some(aligned)
 }
 
 /// A pre-dispatch texture copy populating a synthetic read-only snapshot texture for a compute
@@ -200,6 +212,17 @@ pub(super) struct BindingCache {
     /// Reusable read-only snapshot textures for emulated `read_write` storage textures, keyed by
     /// source texture and mip geometry so repeated dispatches and frames allocate zero textures.
     rw_scratch: FxHashMap<RwScratchKey, (u64, wgpu::Texture, wgpu::TextureView)>,
+    /// Cached bind groups for `Op::DepthCopy`, keyed by `(layout, depth_view)` and retired/evicted
+    /// alongside compute bindings so per-frame depth copies allocate zero bind groups.
+    depth_copy_groups: FxHashMap<
+        (wgpu::BindGroupLayout, wgpu::TextureView),
+        (u64, wgpu::Texture, wgpu::BindGroup),
+    >,
+    /// Constant-buffer handles whose CPU `shadow` lags behind GPU writes (`CopyBuffer` from a
+    /// GPU-only/dirty source, `CopyCounter`, or read-write compute dispatch bindings).
+    dirty_shadow_buffers: FxHashSet<u64>,
+    /// Reusable scratch buffer for collecting dirty constant-buffer handles referenced by a draw.
+    dirty_shadow_scratch: Vec<u64>,
     scratch: Vec<(u32, Bound)>,
     pub(super) formats: Vec<(usize, &'static str)>,
 }
@@ -217,6 +240,53 @@ impl BindingCache {
             !groups.is_empty()
         });
         self.rw_scratch.retain(|_, (last, _, _)| *last >= cutoff);
+        self.depth_copy_groups
+            .retain(|_, (last, _, _)| *last >= cutoff);
+    }
+
+    pub(super) fn depth_copy_group(
+        &mut self,
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        let key = (layout.clone(), depth.clone());
+        let frame = self.frame;
+        if let Some(entry) = self.depth_copy_groups.get_mut(&key) {
+            entry.0 = frame;
+            return entry.2.clone();
+        }
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unbound depth copy"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(depth),
+            }],
+        });
+        self.depth_copy_groups
+            .insert(key, (frame, depth.texture().clone(), group.clone()));
+        group
+    }
+
+    #[inline]
+    pub(super) fn has_dirty_shadow_buffers(&self) -> bool {
+        !self.dirty_shadow_buffers.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn is_shadow_dirty(&self, handle: u64) -> bool {
+        self.dirty_shadow_buffers.contains(&handle)
+    }
+
+    #[inline]
+    pub(super) fn mark_shadow_dirty(&mut self, handle: u64) {
+        self.dirty_shadow_buffers.insert(handle);
+    }
+
+    #[inline]
+    pub(super) fn clear_shadow_dirty(&mut self, handle: u64) {
+        self.dirty_shadow_buffers.remove(&handle);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -407,6 +477,8 @@ impl BindingCache {
                 true
             }
         });
+        self.depth_copy_groups
+            .retain(|_, (_, tex, _)| tex != texture);
         for groups in self.groups.values_mut() {
             groups.retain(|bindings, _| {
                 !bindings.iter().any(|(_, binding)| match binding {
@@ -769,7 +841,19 @@ impl UnityRenderer {
         if usage & buffer::CONSTANT != 0 {
             flags |= wgpu::BufferUsages::UNIFORM;
         }
-        let size = size.max(4).next_multiple_of(4);
+        let max_buffer_size = self.gpu.device.limits().max_buffer_size;
+        let Some(size) = validate_buffer_size(size, max_buffer_size) else {
+            tracing::warn!(
+                "buffer {handle}: requested size {size} bytes exceeds device max_buffer_size ({max_buffer_size}); creation skipped"
+            );
+            return;
+        };
+        if usage & buffer::CONSTANT != 0 && usize::try_from(size).is_err() {
+            tracing::warn!(
+                "constant buffer {handle}: size {size} bytes cannot fit in host memory; creation skipped"
+            );
+            return;
+        }
         let buffer = self.gpu.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("unbound buffer"),
             size,
@@ -795,6 +879,7 @@ impl UnityRenderer {
                 buffer,
                 size,
                 shadow,
+                shadow_dirty_range: None,
                 counter,
                 counter_used: false,
             },
@@ -1151,16 +1236,28 @@ fn main() {
         let raw_len = (end - offset) as usize;
         let padded_len = raw_len.next_multiple_of(4).min((b.size - offset) as usize);
         let mut shadow_updated = false;
+        let mut cleared_dirty = false;
         if let Some(shadow) = &mut b.shadow {
             let at = offset as usize;
             shadow[at..at + raw_len].copy_from_slice(&data[..raw_len]);
             if padded_len > raw_len {
                 shadow[at + raw_len..at + padded_len].fill(0);
             }
+            let write_end = offset.saturating_add(padded_len as u64);
+            if let Some((ds, de)) = b.shadow_dirty_range
+                && offset <= ds
+                && write_end >= de
+            {
+                b.shadow_dirty_range = None;
+                cleared_dirty = true;
+            }
             shadow_updated = true;
         }
         b.revision = b.revision.wrapping_add(1);
         let dst = b.buffer.clone();
+        if cleared_dirty {
+            self.shaders.compute_bindings.clear_shadow_dirty(handle);
+        }
         if shadow_updated {
             self.shader_state.shadow_buffers_revision =
                 self.shader_state.shadow_buffers_revision.wrapping_add(1);
@@ -1220,8 +1317,111 @@ fn main() {
         }
     }
 
+    pub(super) fn mark_buffer_shadow_dirty(&mut self, handle: u64, start: u64, end: u64) {
+        let Some(b) = self.resources.buffers.get_mut(&handle) else {
+            return;
+        };
+        if b.shadow.is_none() {
+            return;
+        }
+        let s = start.min(b.size);
+        let e = end.min(b.size);
+        if e <= s {
+            return;
+        }
+        b.shadow_dirty_range = Some(match b.shadow_dirty_range {
+            Some((prev_s, prev_e)) => (prev_s.min(s), prev_e.max(e)),
+            None => (s, e),
+        });
+        self.shaders.compute_bindings.mark_shadow_dirty(handle);
+    }
+
+    /// Lazily synchronizes only the dirty constant-buffer CPU shadows that `draw` can actually
+    /// read (via per-draw properties, material properties, or global buffer bindings).
+    pub(super) fn sync_dirty_shadow_buffers_for_draw(
+        &mut self,
+        material: u64,
+        draw_properties: &[(PropName, PropertyValue)],
+        passes: &mut Vec<Op>,
+        open: &mut bool,
+    ) {
+        let mut to_sync = std::mem::take(&mut self.shaders.compute_bindings.dirty_shadow_scratch);
+        to_sync.clear();
+
+        let mut consider = |h: u64| {
+            if self.shaders.compute_bindings.is_shadow_dirty(h) && !to_sync.contains(&h) {
+                to_sync.push(h);
+            }
+        };
+        for (_, value) in draw_properties {
+            if let PropertyValue::Buffer(h) = value {
+                consider(*h);
+            }
+        }
+        if let Some(mat) = self.resources.materials.get(&material) {
+            for (_, value) in &mat.resolved.material.properties {
+                if let PropertyValue::Buffer(h) = value {
+                    consider(*h);
+                }
+            }
+        }
+        for &h in self.shader_state.global_buffers.values() {
+            consider(h);
+        }
+
+        if !to_sync.is_empty() {
+            self.flush_ops(passes, open);
+            for &handle in &to_sync {
+                let dirty_range = self
+                    .resources
+                    .buffers
+                    .get(&handle)
+                    .and_then(|b| b.shadow_dirty_range.map(|(s, e)| (s, e, b.size)));
+                let Some((start, end, buf_size)) = dirty_range else {
+                    self.shaders.compute_bindings.clear_shadow_dirty(handle);
+                    continue;
+                };
+                let aligned_start = (start / 4) * 4;
+                let aligned_end = end.min(buf_size).next_multiple_of(4).min(buf_size);
+                if aligned_end <= aligned_start {
+                    if let Some(b) = self.resources.buffers.get_mut(&handle) {
+                        b.shadow_dirty_range = None;
+                    }
+                    self.shaders.compute_bindings.clear_shadow_dirty(handle);
+                    continue;
+                }
+                if let Some(bytes) =
+                    self.read_buffer(handle, aligned_start, aligned_end - aligned_start)
+                {
+                    if let Some(b) = self.resources.buffers.get_mut(&handle) {
+                        if let Some(shadow) = b.shadow.as_mut() {
+                            let at = aligned_start as usize;
+                            if let Some(dst_end) = at.checked_add(bytes.len())
+                                && dst_end <= shadow.len()
+                            {
+                                shadow[at..dst_end].copy_from_slice(&bytes);
+                                self.shader_state.shadow_buffers_revision =
+                                    self.shader_state.shadow_buffers_revision.wrapping_add(1);
+                            }
+                        }
+                        b.shadow_dirty_range = None;
+                    }
+                    self.shaders.compute_bindings.clear_shadow_dirty(handle);
+                } else {
+                    tracing::warn!(
+                        "lazy constant buffer shadow sync failed for buffer {handle} (range {aligned_start}..{aligned_end}); skipped"
+                    );
+                }
+            }
+        }
+
+        to_sync.clear();
+        self.shaders.compute_bindings.dirty_shadow_scratch = to_sync;
+    }
+
     pub(super) fn release_buffer(&mut self, handle: u64) {
         self.evict_buffer_groups(handle);
+        self.shaders.compute_bindings.clear_shadow_dirty(handle);
         self.batch.indirect_args.cache.retain(|k, _| k.0 != handle);
         if self
             .batch
@@ -1490,6 +1690,7 @@ fn main() {
         let mut bound = std::mem::take(&mut self.shaders.compute_bindings.scratch);
         bound.clear();
         let mut pre_copies: Vec<RwReadCopyOp> = Vec::new();
+        let mut written_shadow_buffers: Vec<(u64, u64)> = Vec::new();
         let result = (|| {
             for ((block, &block_name), &(offset_name, size_name)) in gpu
                 .kernel
@@ -1611,6 +1812,11 @@ fn main() {
                         };
                         if !read_only {
                             b.revision = b.revision.wrapping_add(1);
+                            if b.shadow.is_some()
+                                && let Some(h) = buf_handle
+                            {
+                                written_shadow_buffers.push((h, b.size));
+                            }
                         }
                         let gpu_buf = b.buffer.clone();
                         if let Some(h) = buf_handle {
@@ -2157,6 +2363,11 @@ fn main() {
             }))
         })();
         self.shaders.compute_bindings.scratch = bound;
+        if result.is_some() {
+            for (handle, size) in written_shadow_buffers {
+                self.mark_buffer_shadow_dirty(handle, 0, size);
+            }
+        }
         result
     }
 }
@@ -4773,5 +4984,200 @@ fn GatherTest() {
         assert_eq!(floats[4], 0.50, "textureLoad at (1, 0)");
         drop(data);
         readback.unmap();
+    }
+
+    #[test]
+    fn validate_buffer_size_guards_against_overflow_and_device_limit() {
+        assert_eq!(validate_buffer_size(0, 256), Some(4));
+        assert_eq!(validate_buffer_size(1, 256), Some(4));
+        assert_eq!(validate_buffer_size(5, 256), Some(8));
+        assert_eq!(validate_buffer_size(256, 256), Some(256));
+        assert_eq!(validate_buffer_size(257, 256), None);
+        assert_eq!(validate_buffer_size(u64::MAX, u64::MAX), None);
+        assert_eq!(validate_buffer_size(u64::MAX - 2, u64::MAX), None);
+    }
+
+    fn make_test_renderer() -> Option<UnityRenderer> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter =
+            crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .ok()?;
+        let (device, queue) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .ok()?;
+        let resolver = crate::materials::Resolver::new(crate::shaderlab::ShaderIndex::scan(&[]));
+        let compiled = crate::compiled::CompiledPrograms::new(None);
+        let presented = Arc::new(std::sync::Mutex::new(None));
+        let conventions =
+            crate::executor::DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
+        Some(UnityRenderer::new(
+            adapter,
+            device,
+            queue,
+            resolver,
+            compiled,
+            presented,
+            conventions,
+            true,
+            None,
+        ))
+    }
+
+    #[test]
+    fn create_buffer_exceeding_max_buffer_size_skips_cleanly_without_panicking() {
+        let Some(mut renderer) = make_test_renderer() else {
+            return;
+        };
+        let max_size = renderer.gpu.device.limits().max_buffer_size;
+
+        // Oversized buffer request (including u64::MAX) must NOT panic inside the render thread.
+        renderer.create_buffer(7001, max_size.saturating_add(4), buffer::STRUCTURED);
+        assert!(
+            !renderer.resources.buffers.contains_key(&7001),
+            "oversized buffer must be skipped cleanly"
+        );
+        renderer.create_buffer(7002, u64::MAX, buffer::CONSTANT);
+        assert!(
+            !renderer.resources.buffers.contains_key(&7002),
+            "overflowing buffer size must be skipped cleanly"
+        );
+
+        // Control: normal buffer still creates cleanly.
+        renderer.create_buffer(7003, 64, buffer::CONSTANT);
+        assert!(renderer.resources.buffers.contains_key(&7003));
+        assert_eq!(renderer.resources.buffers[&7003].size, 64);
+    }
+
+    #[test]
+    fn depth_copy_group_caches_by_layout_and_view_and_evicts_on_release() {
+        let Some(renderer) = make_test_renderer() else {
+            return;
+        };
+        let device = &renderer.gpu.device;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("depth copy test layout"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        });
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("depth copy test tex"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut cache = BindingCache::default();
+        cache.frame(1);
+        let bg1 = cache.depth_copy_group(device, &layout, &view);
+        assert_eq!(cache.depth_copy_groups.len(), 1);
+        cache.frame(2);
+        let bg2 = cache.depth_copy_group(device, &layout, &view);
+        assert_eq!(bg1, bg2, "repeated depth copy must reuse cached BindGroup");
+        assert_eq!(cache.depth_copy_groups.len(), 1);
+
+        // Releasing the backing texture must evict its cached depth copy bind group.
+        cache.release_texture(&tex);
+        assert!(cache.depth_copy_groups.is_empty());
+
+        // Idle retirement after BINDING_IDLE_FRAMES also bounds retained groups.
+        let _bg3 = cache.depth_copy_group(device, &layout, &view);
+        assert_eq!(cache.depth_copy_groups.len(), 1);
+        cache.frame(2 + BINDING_IDLE_FRAMES);
+        assert!(cache.depth_copy_groups.is_empty());
+    }
+
+    #[test]
+    fn copy_buffer_to_constant_uses_cpu_fast_path_and_lazy_gpu_sync() {
+        let Some(mut renderer) = make_test_renderer() else {
+            return;
+        };
+
+        // Create two CONSTANT buffers (101, 102) and one GPU-only STRUCTURED buffer (103).
+        renderer.create_buffer(101, 16, buffer::CONSTANT);
+        renderer.create_buffer(102, 16, buffer::CONSTANT);
+        renderer.create_buffer(103, 16, buffer::STRUCTURED);
+
+        let mut passes = Vec::new();
+        let mut open = false;
+        let cpu_bytes = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        let gpu_bytes = [42u8; 16];
+        renderer.write_buffer_staged(101, 0, &cpu_bytes, &mut passes, &mut open);
+        renderer.write_buffer_staged(103, 0, &gpu_bytes, &mut passes, &mut open);
+
+        // 1. CopyBuffer from CPU-shadowed 101 -> 102: zero dirty mark, shadow updated immediately!
+        let mut batch = crate::commands::CommandBatch::default();
+        batch.push(crate::commands::Command::CopyBuffer {
+            source: 101,
+            source_offset: 0,
+            destination: 102,
+            destination_offset: 0,
+            size: 16,
+        });
+        renderer.execute(batch);
+        assert!(
+            !renderer.shaders.compute_bindings.has_dirty_shadow_buffers(),
+            "CPU-shadowed CopyBuffer must not mark dirty or require GPU readback"
+        );
+        assert_eq!(
+            renderer.resources.buffers[&102].shadow.as_deref(),
+            Some(&cpu_bytes[..])
+        );
+
+        // 2. CopyBuffer from GPU-only 103 -> 102: marks 102 dirty lazily without eager readback.
+        let mut batch = crate::commands::CommandBatch::default();
+        batch.push(crate::commands::Command::CopyBuffer {
+            source: 103,
+            source_offset: 0,
+            destination: 102,
+            destination_offset: 0,
+            size: 16,
+        });
+        renderer.execute(batch);
+        assert!(
+            renderer.shaders.compute_bindings.is_shadow_dirty(102),
+            "GPU-only CopyBuffer must defer synchronization until draw"
+        );
+
+        // Unrelated draw that does NOT bind 102 must NOT flush or clear 102's dirty state.
+        renderer.sync_dirty_shadow_buffers_for_draw(0, &[], &mut passes, &mut open);
+        assert!(
+            renderer.shaders.compute_bindings.is_shadow_dirty(102),
+            "unrelated draw must not trigger readback for unbound dirty buffer"
+        );
+
+        // Draw that DOES bind 102 lazily syncs the shadow to the GPU bytes and clears dirty state.
+        let prop = PropName::intern("_TestCB");
+        renderer.sync_dirty_shadow_buffers_for_draw(
+            0,
+            &[(prop, PropertyValue::Buffer(102))],
+            &mut passes,
+            &mut open,
+        );
+        assert!(!renderer.shaders.compute_bindings.has_dirty_shadow_buffers());
+        assert_eq!(
+            renderer.resources.buffers[&102].shadow.as_deref(),
+            Some(&gpu_bytes[..])
+        );
     }
 }

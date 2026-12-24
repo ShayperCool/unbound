@@ -803,14 +803,10 @@ impl UnityRenderer {
                     let filled = resources::filled_depth_copy(c.target.texture().format());
                     let (pipeline, layout) =
                         self.depth_copy_pipeline(c.kind, c.depth.texture().sample_count(), filled);
-                    let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("unbound depth copy"),
-                        layout: &layout,
-                        entries: &[wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&c.depth),
-                        }],
-                    });
+                    let group = self
+                        .shaders
+                        .compute_bindings
+                        .depth_copy_group(&device, &layout, &c.depth);
                     let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: Some("unbound depth copy"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {

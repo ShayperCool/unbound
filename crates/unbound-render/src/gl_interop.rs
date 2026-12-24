@@ -156,6 +156,22 @@ pub fn set_renderer(device: &wgpu::Device) {
 /// The plugins' context, made at the first need; its failure is kept and reported once.
 static INTEROP: std::sync::Mutex<Option<Result<Interop, String>>> = std::sync::Mutex::new(None);
 
+/// Destroys any cached plugin OpenGL context, drops queued texture forgets, and clears the stored
+/// renderer EGL handles. Call during renderer teardown while the renderer's EGL display is still
+/// alive so `INTEROP` does not leak or reference a destroyed share group.
+pub fn clear() {
+    *INTEROP
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    *RENDERER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    PENDING_FORGETS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
 #[cfg(test)]
 pub(crate) fn is_initialized() -> bool {
     INTEROP
@@ -990,5 +1006,39 @@ mod deferring_tests {
             .collect();
         pending.retain(|(name, _)| *name != A && *name != B);
         assert_eq!(ours, [(A, false), (B, true)]);
+    }
+
+    #[test]
+    fn clear_resets_interop_renderer_and_pending_forgets() {
+        let _pending = PENDING_TESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *INTEROP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some(Err("synthetic failure".into()));
+        *RENDERER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((1, 2));
+        PENDING_FORGETS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((0xDEAD, true));
+
+        clear();
+
+        assert!(!is_initialized());
+        assert!(
+            RENDERER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_none()
+        );
+        assert!(
+            PENDING_FORGETS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
     }
 }

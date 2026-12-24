@@ -1079,6 +1079,14 @@ impl UnityRenderer {
                         if self.sync_mesh_buffers(draw.mesh, &mut passes) {
                             open = false;
                         }
+                        if self.shaders.compute_bindings.has_dirty_shadow_buffers() {
+                            self.sync_dirty_shadow_buffers_for_draw(
+                                draw.material,
+                                batch.properties(draw.properties),
+                                &mut passes,
+                                &mut open,
+                            );
+                        }
                         let mesh_instance = self.state.mesh_instance.take();
                         let first_instance = mesh_instance.map_or(0, |m| m.index);
                         let dots = self.state.dots.take();
@@ -2012,42 +2020,56 @@ impl UnityRenderer {
                                 .get(&destination)
                                 .is_some_and(|b| b.shadow.is_some())
                             {
-                                // Draw constants are packed from a CPU shadow. Read the completed
-                                // destination so preceding dispatches and copies are reflected too.
-                                self.flush_ops(&mut passes, &mut open);
-                                if let Some(bytes) =
-                                    self.read_buffer(destination, destination_offset, size)
+                                // Fast path: when the source also has an up-to-date CPU shadow over
+                                // `[source_offset, source_offset + size)`, mirror the copy directly
+                                // on the CPU with zero heap allocation, GPU flush, or readback.
+                                let src_end = source_offset.saturating_add(size);
+                                let dst_end = destination_offset.saturating_add(size);
+                                let mut copied_on_cpu = false;
+                                let mut cleared_dirty = false;
+                                if let [Some(src_buf), Some(dst_buf)] = self
+                                    .resources
+                                    .buffers
+                                    .get_disjoint_mut([&source, &destination])
+                                    && let (Some(src_shadow), Some(dst_shadow)) =
+                                        (src_buf.shadow.as_deref(), dst_buf.shadow.as_mut())
+                                    && !src_buf
+                                        .shadow_dirty_range
+                                        .is_some_and(|(ds, de)| source_offset < de && ds < src_end)
+                                    && let (Ok(start), Ok(end)) =
+                                        (usize::try_from(source_offset), usize::try_from(src_end))
+                                    && let Some(src_slice) = src_shadow.get(start..end)
+                                    && copy_into_shadow_checked(
+                                        dst_shadow,
+                                        destination_offset,
+                                        src_slice,
+                                    )
                                 {
-                                    if let Some(shadow) = self
-                                        .resources
-                                        .buffers
-                                        .get_mut(&destination)
-                                        .and_then(|b| b.shadow.as_mut())
+                                    if let Some((ds, de)) = dst_buf.shadow_dirty_range
+                                        && destination_offset <= ds
+                                        && dst_end >= de
                                     {
-                                        if copy_into_shadow_checked(
-                                            shadow,
-                                            destination_offset,
-                                            &bytes,
-                                        ) {
-                                            self.shader_state.shadow_buffers_revision = self
-                                                .shader_state
-                                                .shadow_buffers_revision
-                                                .wrapping_add(1);
-                                        } else {
-                                            tracing::warn!(
-                                                "CopyBuffer shadow synchronization out of bounds for buffer {destination}: offset={destination_offset}, bytes={}, shadow_len={}; skipped",
-                                                bytes.len(),
-                                                shadow.len()
-                                            );
-                                        }
-                                    } else {
-                                        tracing::warn!(
-                                            "CopyBuffer destination buffer {destination} lost its CPU shadow during synchronization; skipped"
-                                        );
+                                        dst_buf.shadow_dirty_range = None;
+                                        cleared_dirty = true;
                                     }
+                                    copied_on_cpu = true;
+                                }
+                                if copied_on_cpu {
+                                    if cleared_dirty {
+                                        self.shaders
+                                            .compute_bindings
+                                            .clear_shadow_dirty(destination);
+                                    }
+                                    self.shader_state.shadow_buffers_revision =
+                                        self.shader_state.shadow_buffers_revision.wrapping_add(1);
                                 } else {
-                                    tracing::warn!(
-                                        "CopyBuffer could not synchronize constant buffer {destination} (offset={destination_offset}, size={size}); skipped"
+                                    // Source is GPU-only or GPU-dirty: defer readback until a draw
+                                    // actually reads `destination`, allowing preceding dispatches
+                                    // and copies to coalesce without an immediate GPU stall.
+                                    self.mark_buffer_shadow_dirty(
+                                        destination,
+                                        destination_offset,
+                                        dst_end,
                                     );
                                 }
                             }
@@ -2069,6 +2091,19 @@ impl UnityRenderer {
                                 buffer.revision = buffer.revision.wrapping_add(1);
                             }
                             passes.push(op);
+                            if self
+                                .resources
+                                .buffers
+                                .get(&destination)
+                                .is_some_and(|b| b.shadow.is_some())
+                            {
+                                let start = u64::from(offset);
+                                self.mark_buffer_shadow_dirty(
+                                    destination,
+                                    start,
+                                    start.saturating_add(4),
+                                );
+                            }
                         }
                     }
                     &Command::CopyTexture {
