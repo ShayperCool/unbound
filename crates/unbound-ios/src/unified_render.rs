@@ -106,6 +106,26 @@ fn latest_slot() -> Arc<Mutex<Option<Presented>>> {
     LATEST.get_or_init(|| Arc::new(Mutex::new(None))).clone()
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn selection_rules_for_unity_version(
+    unity_version: &str,
+) -> Option<unbound_shaders::shaderlab::SelectionRules> {
+    let version = unity_version
+        .trim()
+        .parse::<unbound_compat::UnityVersion>()
+        .unwrap_or_else(|_| {
+            unbound_compat::DEFAULT_RELEASE
+                .parse()
+                .expect("DEFAULT_RELEASE is a valid UnityVersion")
+        });
+    match version.measured_family() {
+        Some(unbound_compat::MeasuredFamily::Unity6000_0) => {
+            Some(unbound_shaders::shaderlab::SelectionRules::Unity6000_0)
+        }
+        None => None,
+    }
+}
+
 /// Loads `Data/unbound/shaders.ushader` at iOS boot so `Shader.Find` and `shader-passes` work
 /// immediately and `UnityRenderer` receives the precompiled Metal WGSL programs on attach.
 pub fn load_precompiled_shaders(data_dir: &Path) {
@@ -124,9 +144,11 @@ pub fn load_precompiled_shaders(data_dir: &Path) {
             let variant_count = bundle.variants.len();
             let shader_names = bundle.shader_names_with_aliases();
             #[cfg(target_os = "ios")]
-            let resolver = unbound_shaders::materials::Resolver::new(bundle.build_shader_index(
-                Some(unbound_shaders::shaderlab::SelectionRules::Unity6000_0),
-            ));
+            let resolver = {
+                let manifest = crate::manifest::load_from_data_dir(data_dir);
+                let rules = selection_rules_for_unity_version(&manifest.unity_version);
+                unbound_shaders::materials::Resolver::new(bundle.build_shader_index(rules))
+            };
             let index = Arc::new(PrecompiledShaderIndex::from_bundle(bundle));
             {
                 let mut holder = precompiled_state()
@@ -988,4 +1010,27 @@ pub extern "C" fn unbound_ios_render_sprite_batch_end_frame(release_all: i32) {
     }
     #[cfg(not(target_os = "ios"))]
     let _ = release_all;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unbound_shaders::shaderlab::SelectionRules;
+
+    #[test]
+    fn selection_rules_follow_measured_family() {
+        assert_eq!(
+            selection_rules_for_unity_version("6000.0.71f1"),
+            Some(SelectionRules::Unity6000_0)
+        );
+        assert_eq!(
+            selection_rules_for_unity_version("6000.0.0f1"),
+            Some(SelectionRules::Unity6000_0)
+        );
+        assert_eq!(selection_rules_for_unity_version("6000.3.0f1"), None);
+        assert_eq!(
+            selection_rules_for_unity_version(""),
+            Some(SelectionRules::Unity6000_0)
+        );
+    }
 }
