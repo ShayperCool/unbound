@@ -2002,6 +2002,40 @@ pub unsafe extern "C" fn unbound_android_call(
             unsafe { *out_buf = NativeBuffer::from_vec(b"null".to_vec()) };
             0
         }
+        "editor-resource" => {
+            let data_dir = extracted_assets()
+                .lock()
+                .ok()
+                .map(|t| t.data_dir.clone())
+                .unwrap_or_default();
+            match handle_editor_resource(&data_dir, &req_str) {
+                Ok(json) => {
+                    unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                    0
+                }
+                Err(err) => {
+                    let msg = format!("editor-resource failed: {err:#}");
+                    unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
+        "ime-state" => {
+            let reply = handle_ime_state();
+            unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
+            0
+        }
+        "ime-request" => match handle_ime_request(&req_str) {
+            Ok(json) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                0
+            }
+            Err(err) => {
+                let msg = format!("ime-request failed: {err:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
+        },
         "lighting-data" => {
             let resolve = |guid: &str| {
                 let hex = guid.to_ascii_lowercase();
@@ -2047,6 +2081,225 @@ pub unsafe extern "C" fn unbound_android_call(
             }
         }
     }
+}
+
+/// Built-in GUID for `unity editor resources`, matching `unbound_runtime::editor_resources::EDITOR_GUID`.
+const EDITOR_GUID: &str = "0000000000000000d000000000000000";
+/// Relative path under `<data_dir>/` (or APK `assets/unbound/`) for the baked UI Toolkit default theme.
+const BAKED_UI_THEME_REL_PATH: &str = "Resources/ui_default_theme.bin";
+const BAKED_EDITOR_RESOURCES_MAGIC: &[u8; 4] = b"UER1";
+const MAX_BAKED_EDITOR_RESOURCES_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct BakedEditorResourcesData {
+    paths: std::collections::BTreeMap<String, (i64, i32)>,
+    objects: std::collections::BTreeMap<i64, serde_json::Value>,
+}
+
+struct BakedEditorResources {
+    paths: HashMap<String, (i64, i32)>,
+    names: HashMap<String, (i64, i32)>,
+    objects: HashMap<i64, serde_json::Value>,
+}
+
+struct CachedBakedEditorResources {
+    data_dir: PathBuf,
+    source_path: Option<PathBuf>,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    data: std::sync::Arc<BakedEditorResources>,
+}
+
+static BAKED_EDITOR_RESOURCES_CACHE: OnceLock<Mutex<Option<CachedBakedEditorResources>>> =
+    OnceLock::new();
+
+fn baked_editor_resources_disk_path(data_dir: &std::path::Path) -> Option<PathBuf> {
+    if data_dir.as_os_str().is_empty() {
+        return None;
+    }
+    let primary = data_dir.join(BAKED_UI_THEME_REL_PATH);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let under_unbound = data_dir.join("unbound").join(BAKED_UI_THEME_REL_PATH);
+    if under_unbound.is_file() {
+        return Some(under_unbound);
+    }
+    None
+}
+
+fn load_baked_editor_resources(
+    data_dir: &std::path::Path,
+) -> anyhow::Result<Option<std::sync::Arc<BakedEditorResources>>> {
+    use anyhow::Context as _;
+    let cache = BAKED_EDITOR_RESOURCES_CACHE.get_or_init(|| Mutex::new(None));
+
+    if let Some(baked_path) = baked_editor_resources_disk_path(data_dir) {
+        let meta = std::fs::metadata(&baked_path)
+            .with_context(|| format!("reading metadata of {}", baked_path.display()))?;
+        let len = meta.len();
+        let modified = meta.modified().ok();
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.as_ref()
+                && cached.data_dir == data_dir
+                && cached.source_path.as_deref() == Some(baked_path.as_path())
+                && cached.len == len
+                && cached.modified == modified
+            {
+                return Ok(Some(std::sync::Arc::clone(&cached.data)));
+            }
+        }
+        let bytes = std::fs::read(&baked_path)
+            .with_context(|| format!("reading {}", baked_path.display()))?;
+        let data = decode_baked_editor_resources(&bytes, &baked_path.display().to_string())?;
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(CachedBakedEditorResources {
+            data_dir: data_dir.to_path_buf(),
+            source_path: Some(baked_path),
+            len,
+            modified,
+            data: std::sync::Arc::clone(&data),
+        });
+        return Ok(Some(data));
+    }
+
+    // Fallback: read directly from APK `assets/unbound/Resources/ui_default_theme.bin` without
+    // extracting onto `/data`.
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref()
+            && cached.data_dir == data_dir
+            && cached.source_path.is_none()
+        {
+            return Ok(Some(std::sync::Arc::clone(&cached.data)));
+        }
+    }
+    let primary = data_dir.join(BAKED_UI_THEME_REL_PATH);
+    let Some(bytes) = read_asset_bytes(BAKED_UI_THEME_REL_PATH, &primary) else {
+        return Ok(None);
+    };
+    let len = bytes.len() as u64;
+    let data = decode_baked_editor_resources(&bytes, BAKED_UI_THEME_REL_PATH)?;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedBakedEditorResources {
+        data_dir: data_dir.to_path_buf(),
+        source_path: None,
+        len,
+        modified: None,
+        data: std::sync::Arc::clone(&data),
+    });
+    Ok(Some(data))
+}
+
+fn decode_baked_editor_resources(
+    bytes: &[u8],
+    label: &str,
+) -> anyhow::Result<std::sync::Arc<BakedEditorResources>> {
+    use anyhow::Context as _;
+    let raw = unbound_bundle::udoc::decompress_lz4_envelope(
+        BAKED_EDITOR_RESOURCES_MAGIC,
+        bytes,
+        MAX_BAKED_EDITOR_RESOURCES_BYTES,
+    )
+    .with_context(|| format!("decoding {label}"))?;
+    let parsed: BakedEditorResourcesData =
+        serde_json::from_slice(&raw).with_context(|| format!("parsing {label}"))?;
+    let mut names = HashMap::new();
+    for (path, &pair) in &parsed.paths {
+        let file = path.rsplit('/').next().unwrap_or(path);
+        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+        names.entry(stem.to_string()).or_insert(pair);
+    }
+    Ok(std::sync::Arc::new(BakedEditorResources {
+        paths: parsed.paths.into_iter().collect(),
+        names,
+        objects: parsed.objects.into_iter().collect(),
+    }))
+}
+
+fn handle_editor_resource(data_dir: &std::path::Path, request: &str) -> anyhow::Result<String> {
+    use anyhow::{Context as _, bail};
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Request {
+        path: Option<String>,
+        path_id: Option<i64>,
+        name: Option<String>,
+        guid: Option<String>,
+        file_id: Option<i64>,
+    }
+
+    let r: Request = serde_json::from_str(request)?;
+    let baked = load_baked_editor_resources(data_dir)?;
+
+    if let Some(guid) = r.guid {
+        anyhow::ensure!(
+            r.path.is_none() && r.path_id.is_none(),
+            "an editor resource request by guid takes a fileId, not a path or a path id"
+        );
+        let file_id = r
+            .file_id
+            .context("an editor resource request by guid needs a fileId")?;
+        if !guid.eq_ignore_ascii_case(EDITOR_GUID) {
+            bail!("built-in editor resource guid `{guid}` is not bundled on Android");
+        }
+        let obj = baked
+            .as_deref()
+            .and_then(|b| b.objects.get(&file_id))
+            .with_context(|| format!("baked editor resource object {file_id} not found"))?;
+        return Ok(obj.to_string());
+    }
+    if let Some(path) = r.path {
+        let key = path.replace('\\', "/").to_lowercase();
+        let reply = match baked.as_deref().and_then(|b| b.paths.get(&key)) {
+            Some(&(id, class_id)) => serde_json::json!({ "pathId": id, "classId": class_id }),
+            None => serde_json::Value::Null,
+        };
+        return Ok(reply.to_string());
+    }
+    if let Some(name) = r.name {
+        let key = name.to_lowercase();
+        let reply = match baked.as_deref().and_then(|b| b.names.get(&key)) {
+            Some(&(id, class_id)) => serde_json::json!({ "pathId": id, "classId": class_id }),
+            None => serde_json::Value::Null,
+        };
+        return Ok(reply.to_string());
+    }
+    let id = r
+        .path_id
+        .context("an editor resource request needs a path or a path id")?;
+    let obj = baked
+        .as_deref()
+        .and_then(|b| b.objects.get(&id))
+        .with_context(|| format!("baked editor resource object {id} not found"))?;
+    Ok(obj.to_string())
+}
+
+fn handle_ime_state() -> String {
+    serde_json::json!({
+        "available": false,
+        "silent": true,
+        "composition": "",
+        "cursor": serde_json::Value::Null,
+        "selected": false,
+    })
+    .to_string()
+}
+
+fn handle_ime_request(request: &str) -> anyhow::Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ImeRequest {
+        #[allow(dead_code)]
+        enabled: bool,
+        position: [f32; 2],
+    }
+    let r: ImeRequest = serde_json::from_str(request)?;
+    if !r.position.iter().all(|v| v.is_finite()) {
+        anyhow::bail!("ime-request: the position {:?} is not finite", r.position);
+    }
+    Ok("{}".to_string())
 }
 
 /// Resolves the compatibility profile for a packed Unity version string (falling back to the
@@ -5653,6 +5906,121 @@ InputManager:
             "Resources lookup must deduplicate primary + alias rows sharing one unity_path"
         );
         assert_eq!(resource_guids[0], primary);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn android_rpc_handles_editor_resource_ime_state_and_ime_request() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_editor_res_ime_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let theme_file = tmp.join("Resources/ui_default_theme.bin");
+        std::fs::create_dir_all(theme_file.parent().unwrap()).unwrap();
+
+        let payload = serde_json::json!({
+            "paths": {
+                "stylesheets/generated/default.tss.asset": [42, 114]
+            },
+            "objects": {
+                "42": { "m_Name": "DefaultTheme", "m_Script": { "fileID": 11500000 } }
+            }
+        });
+        let raw = serde_json::to_vec(&payload).unwrap();
+        let envelope =
+            unbound_bundle::udoc::compress_lz4_envelope(BAKED_EDITOR_RESOURCES_MAGIC, &raw)
+                .unwrap();
+        std::fs::write(&theme_file, &envelope).unwrap();
+
+        register_extracted_assets(tmp.clone(), &AndroidPackManifest::default());
+
+        let call_rpc = |method: &str, req: &str| -> (i32, String) {
+            let mut out = NativeBuffer {
+                data: std::ptr::null_mut(),
+                length: 0,
+            };
+            let code = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut out,
+                )
+            };
+            let text = if !out.data.is_null() && out.length > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(out.data, out.length as usize) };
+                String::from_utf8_lossy(slice).into_owned()
+            } else {
+                String::new()
+            };
+            unsafe { unbound_android_free_buffer(out) };
+            (code, text)
+        };
+
+        // 1. editor-resource by path, name, pathId, guid+fileId, and unknown guid error.
+        let (code, body) = call_rpc(
+            "editor-resource",
+            r#"{"path":"StyleSheets\\Generated\\Default.tss.asset"}"#,
+        );
+        assert_eq!(code, 0, "editor-resource path failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pathId"], 42);
+        assert_eq!(v["classId"], 114);
+
+        let (code, body) = call_rpc("editor-resource", r#"{"name":"default.tss"}"#);
+        assert_eq!(code, 0, "editor-resource name failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["pathId"], 42);
+
+        let (code, body) = call_rpc("editor-resource", r#"{"pathId":42}"#);
+        assert_eq!(code, 0, "editor-resource pathId failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["m_Name"], "DefaultTheme");
+
+        let (code, body) = call_rpc(
+            "editor-resource",
+            r#"{"guid":"0000000000000000d000000000000000","fileId":42}"#,
+        );
+        assert_eq!(code, 0, "editor-resource guid failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["m_Name"], "DefaultTheme");
+
+        let (code, _) = call_rpc(
+            "editor-resource",
+            r#"{"guid":"11111111111111111111111111111111","fileId":42}"#,
+        );
+        assert_ne!(code, 0, "non-editor guid must fail");
+
+        let (code, body) = call_rpc("editor-resource", r#"{"path":"Missing/Asset.tss"}"#);
+        assert_eq!(code, 0);
+        assert_eq!(body, "null");
+
+        // 2. ime-state
+        let (code, body) = call_rpc("ime-state", "{}");
+        assert_eq!(code, 0, "ime-state failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["available"], false);
+        assert_eq!(v["silent"], true);
+        assert_eq!(v["composition"], "");
+        assert!(v["cursor"].is_null());
+        assert_eq!(v["selected"], false);
+
+        // 3. ime-request valid + invalid
+        let (code, body) = call_rpc("ime-request", r#"{"enabled":true,"position":[10.5,20.25]}"#);
+        assert_eq!(code, 0, "ime-request valid failed: {body}");
+        assert_eq!(body, "{}");
+
+        let (code, _) = call_rpc(
+            "ime-request",
+            r#"{"enabled":true,"position":[0.0,0.0],"extra":1}"#,
+        );
+        assert_ne!(code, 0, "ime-request unknown field must be rejected");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

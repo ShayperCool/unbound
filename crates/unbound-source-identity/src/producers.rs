@@ -24,6 +24,7 @@ const ASSET_NATIVE_SOURCES: &[&str] = &[
     "native/vorbis",
     "native/pinned_source.py",
     "native/unbound_astc.cpp",
+    "native/unbound_astc_avx2.cpp",
     "native/unbound_bc7e.cpp",
     "native/unbound_crunch.cpp",
     "native/unbound_crunch_threading.h",

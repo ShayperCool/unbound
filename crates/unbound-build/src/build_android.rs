@@ -27,6 +27,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
+use unbound_assets::Importer;
 use unbound_compat::CompileMode;
 use unbound_project::Project;
 use unbound_yaml::{Guid, Value};
@@ -1408,6 +1409,23 @@ pub(crate) fn build_android_with_runtime(
         tex_mode,
     )?;
 
+    // 4a3b. Stage baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) when the
+    //       project uses UI Toolkit assets (`.tss`/`.uss`/`.uxml`/`PanelSettings`).
+    let has_ui_toolkit_assets = asset_index
+        .iter()
+        .any(|a| crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&a.unity_path));
+    if has_ui_toolkit_assets
+        && let Some(cached_theme) = stage_android_ui_default_theme_cached(&project, &cache_dir)?
+    {
+        stage_sync.add_file(
+            &format!(
+                "assets/unbound/{}",
+                unbound_runtime::editor_resources::BAKED_UI_THEME_REL_PATH
+            ),
+            &cached_theme,
+        )?;
+    }
+
     // Schedule all finalized scenes & assets (baked `.udoc`/`.umesh`/`.utex` or raw passthrough)
     // directly into `stage_sync` — zero raw-file-then-delete disk churn.
     for (pack_rel, src_path) in &staged_asset_sources {
@@ -2564,6 +2582,46 @@ fn ensure_android_managed_runtime_published(
 const ANDROID_OPENSSL_VERSION: &str = "3.4.1";
 const ANDROID_OPENSSL_URL: &str =
     "https://github.com/openssl/openssl/releases/download/openssl-3.4.1/openssl-3.4.1.tar.gz";
+const ANDROID_OPENSSL_SHA256: &str =
+    "002a2d6b30b58bf4bea46c43bdd96365aaf8daa6c428782aa4feee06da197df3";
+
+fn hash_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn android_openssl_abi_cache_dir(openssl_root: &Path, abi: AndroidAbi, min_sdk: u32) -> PathBuf {
+    let effective_api = min_sdk.max(24);
+    openssl_root
+        .join(ANDROID_OPENSSL_VERSION)
+        .join(format!("api-{effective_api}"))
+        .join(abi.android_name())
+}
+
+fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let mut file =
+        fs::File::open(path).with_context(|| format!("opening {} for SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)
+            .with_context(|| format!("reading {} for SHA-256", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let actual_hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        bail!(
+            "SHA-256 mismatch for {}: expected {expected_hex}, got {actual_hex}",
+            path.display()
+        );
+    }
+    Ok(())
+}
 
 /// Ensures OpenSSL 3 (`libcrypto.so` + `libssl.so` with unversioned Android `SONAME`s and
 /// `-Wl,-Bsymbolic`) is built/cached for `abi` and returns `(libcrypto.so, libssl.so)`.
@@ -2597,9 +2655,8 @@ fn ensure_android_openssl_sos(
         .or_else(|| home_dir().map(|h| h.join(".cache")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let openssl_root = cache_root.join("unbound/android-openssl");
-    let abi_cache = openssl_root
-        .join(ANDROID_OPENSSL_VERSION)
-        .join(abi.android_name());
+    let effective_api = min_sdk.max(24);
+    let abi_cache = android_openssl_abi_cache_dir(&openssl_root, abi, effective_api);
     let cached_crypto = abi_cache.join("libcrypto.so");
     let cached_ssl = abi_cache.join("libssl.so");
 
@@ -2607,7 +2664,21 @@ fn ensure_android_openssl_sos(
         let src_dir = openssl_root.join("src");
         fs::create_dir_all(&src_dir)?;
         let tarball = src_dir.join(format!("openssl-{ANDROID_OPENSSL_VERSION}.tar.gz"));
-        if !tarball.is_file() {
+        let tarball_valid = if tarball.is_file() {
+            match verify_file_sha256(&tarball, ANDROID_OPENSSL_SHA256) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        "cached OpenSSL tarball failed verification ({err:#}); discarding"
+                    );
+                    let _ = fs::remove_file(&tarball);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if !tarball_valid {
             if std::env::var_os("UNBOUND_OFFLINE").is_some() {
                 bail!(
                     "OpenSSL {ANDROID_OPENSSL_VERSION} for Android ({}) is not cached at {} and UNBOUND_OFFLINE is set",
@@ -2618,12 +2689,36 @@ fn ensure_android_openssl_sos(
             println!(
                 "Downloading OpenSSL {ANDROID_OPENSSL_VERSION} source for Android TLS/crypto..."
             );
+            let tmp_tarball = src_dir.join(format!(
+                "openssl-{ANDROID_OPENSSL_VERSION}.tar.gz.tmp.{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_file(&tmp_tarball);
             let mut dl = Command::new("curl");
-            dl.args(["-fsSL", ANDROID_OPENSSL_URL, "-o"]).arg(&tarball);
-            run_checked(&mut dl, "curl openssl source tarball")?;
+            dl.args(["-fsSL", ANDROID_OPENSSL_URL, "-o"])
+                .arg(&tmp_tarball);
+            if let Err(err) = run_checked(&mut dl, "curl openssl source tarball") {
+                let _ = fs::remove_file(&tmp_tarball);
+                return Err(err);
+            }
+            if let Err(err) = verify_file_sha256(&tmp_tarball, ANDROID_OPENSSL_SHA256) {
+                let _ = fs::remove_file(&tmp_tarball);
+                return Err(err);
+            }
+            fs::rename(&tmp_tarball, &tarball).with_context(|| {
+                format!(
+                    "moving verified OpenSSL tarball {} -> {}",
+                    tmp_tarball.display(),
+                    tarball.display()
+                )
+            })?;
         }
 
-        let work = openssl_root.join(format!("build-{}", abi.android_name()));
+        let work = openssl_root.join(format!(
+            "build-api-{effective_api}-{}-{}",
+            abi.android_name(),
+            std::process::id()
+        ));
         if work.exists() {
             fs::remove_dir_all(&work)?;
         }
@@ -2729,15 +2824,38 @@ fn ensure_android_openssl_sos(
                 .status();
         }
         fs::create_dir_all(&abi_cache)?;
-        fs::copy(&built_crypto, &cached_crypto)?;
-        fs::copy(&built_ssl, &cached_ssl)?;
+        let pid = std::process::id();
+        let tmp_crypto = abi_cache.join(format!("libcrypto.so.tmp.{pid}"));
+        let tmp_ssl = abi_cache.join(format!("libssl.so.tmp.{pid}"));
+        fs::copy(&built_crypto, &tmp_crypto)?;
+        fs::copy(&built_ssl, &tmp_ssl)?;
+        fs::rename(&tmp_crypto, &cached_crypto)?;
+        fs::rename(&tmp_ssl, &cached_ssl)?;
         let _ = fs::remove_dir_all(&work);
     }
 
     Ok((cached_crypto, cached_ssl))
 }
 
-const ANDROID_PHYSX_CACHE_VERSION: u32 = 2;
+const ANDROID_PHYSX_CACHE_VERSION: u32 = 3;
+
+fn android_mbedtls_compile_flags(includes: &[PathBuf]) -> Vec<String> {
+    let mut f = vec![
+        "-O2".into(),
+        "-fPIC".into(),
+        "-std=c99".into(),
+        "-fno-strict-aliasing".into(),
+        "-fvisibility=hidden".into(),
+        "-w".into(),
+        "-DMBEDTLS_THREADING_C".into(),
+        "-DMBEDTLS_THREADING_PTHREAD".into(),
+    ];
+    for inc in includes {
+        f.push("-I".into());
+        f.push(inc.to_string_lossy().into_owned());
+    }
+    f
+}
 
 fn collect_dirs_recursive(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
     into.push(dir.to_path_buf());
@@ -3066,21 +3184,7 @@ fn ensure_android_physx_so(
                 f
             };
 
-            let mbedtls_flags: Vec<String> = {
-                let mut f = vec![
-                    "-O2".into(),
-                    "-fPIC".into(),
-                    "-std=c99".into(),
-                    "-fno-strict-aliasing".into(),
-                    "-fvisibility=hidden".into(),
-                    "-w".into(),
-                ];
-                for inc in &sources.mbedtls_includes {
-                    f.push("-I".into());
-                    f.push(inc.to_string_lossy().into_owned());
-                }
-                f
-            };
+            let mbedtls_flags = android_mbedtls_compile_flags(&sources.mbedtls_includes);
 
             let tess_flags: Vec<String> = {
                 let mut f = vec![
@@ -4169,6 +4273,144 @@ pub(crate) fn merge_precompiled_shader_headers(
     Ok(())
 }
 
+const ANDROID_DEFAULT_UI_THEME_PATH: &str = "StyleSheets/Generated/Default.tss.asset";
+const ANDROID_UI_THEME_CACHE_VERSION: u32 = 1;
+
+/// Caches and returns the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) for
+/// Android player builds when the Unity install's `unity editor resources` file is present.
+fn stage_android_ui_default_theme_cached(
+    project: &Project,
+    cache_dir: &Path,
+) -> Result<Option<PathBuf>> {
+    let editor_res = project
+        .install
+        .data
+        .join("Resources/unity editor resources");
+    if !editor_res.is_file() {
+        tracing::warn!(
+            "skipping baked UI Toolkit default theme for Android: {} not found",
+            editor_res.display()
+        );
+        return Ok(None);
+    }
+    let src_hash = android_incremental::hash_file_blake3(&editor_res)?;
+    let mut h = blake3::Hasher::new();
+    h.update(&ANDROID_UI_THEME_CACHE_VERSION.to_le_bytes());
+    hash_len_prefixed(&mut h, b"android_ui_default_theme");
+    hash_len_prefixed(&mut h, project.version.to_string().as_bytes());
+    hash_len_prefixed(&mut h, ANDROID_DEFAULT_UI_THEME_PATH.as_bytes());
+    hash_len_prefixed(&mut h, src_hash.as_bytes());
+    let key = h.finalize().to_hex().to_string();
+
+    let cache_file = cache_dir.join(format!("uitheme-{key}.bin"));
+    if cache_file.is_file() {
+        return Ok(Some(cache_file));
+    }
+
+    let bytes = unbound_runtime::editor_resources::export_baked_subset(
+        &project.install.data,
+        &[ANDROID_DEFAULT_UI_THEME_PATH],
+    )
+    .context("exporting baked UI Toolkit default theme subset for Android")?;
+    android_incremental::atomic_write_bytes(&cache_file, &bytes)?;
+    println!(
+        "Baked Android UI Toolkit default theme subset ({:.1} KB)",
+        bytes.len() as f64 / 1024.0
+    );
+    Ok(Some(cache_file))
+}
+
+/// Computes a scoped fingerprint of `AssetDb` entries that affect `unbound_runtime::models::documents`
+/// (textures, `.mat` materials, and `.mask` `AvatarMask` file contents), using length-framed fields
+/// so unrelated `.cs` / `.unity` changes never invalidate `.umesh` caches while `.mask` content edits do.
+fn compute_android_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
+    let mut entries: Vec<(&str, String, Option<PathBuf>)> = db
+        .iter()
+        .filter(|a| !a.is_folder)
+        .filter_map(|a| {
+            let ext = a
+                .file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_mask = ext == "mask";
+            let is_tex_or_mat = ext == "mat" || packed_asset_kind(&a.file) == "texture";
+            (is_mask || is_tex_or_mat).then(|| {
+                (
+                    a.path.as_str(),
+                    a.guid.to_string(),
+                    is_mask.then(|| a.file.clone()),
+                )
+            })
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut h = blake3::Hasher::new();
+    h.update(b"android-model-db-v3");
+    h.update(&(entries.len() as u64).to_le_bytes());
+    for (p, g, mask_path) in entries {
+        hash_len_prefixed(&mut h, p.as_bytes());
+        hash_len_prefixed(&mut h, g.as_bytes());
+        if let Some(mp) = mask_path {
+            match android_incremental::hash_file_blake3(&mp) {
+                Ok(mask_hash) => {
+                    h.update(&[1u8]);
+                    hash_len_prefixed(&mut h, mask_hash.as_bytes());
+                }
+                Err(_) => {
+                    h.update(&[2u8]);
+                }
+            }
+        } else {
+            h.update(&[0u8]);
+        }
+    }
+    *h.finalize().as_bytes()
+}
+
+/// Computes the Android `.udoc` cache key, folding the `unbound-scene`/`unbound-yaml` producer
+/// identity with length-framing so scene/YAML flattener code changes invalidate cached `.udoc`s.
+fn android_udoc_cache_key(kind: &str, unity_path: &str, source_hash: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    hash_len_prefixed(
+        &mut h,
+        unbound_runtime::shader_declarations::YAML_SCENE_IDENTITY.as_bytes(),
+    );
+    hash_len_prefixed(&mut h, source_hash.as_bytes());
+    let composite_source = h.finalize().to_hex().to_string();
+    android_incremental::udoc_cache_key(kind, unity_path, &composite_source)
+}
+
+/// Computes the Android `.utex` / `.skip` cache key using length-framed fields, producer source
+/// identity, `TextureImporter::VERSION`, and project color-space (`gamma`) / lighting flags.
+#[allow(clippy::too_many_arguments)]
+fn android_tex_cache_key(
+    cache_version: u32,
+    utex_format_version: u32,
+    importer_version: u32,
+    source_identity: &str,
+    mode_tag: &str,
+    ext_lower: &str,
+    flags: &[u8],
+    max_size: u32,
+    source_hash: &str,
+    meta_bytes: &[u8],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&cache_version.to_le_bytes());
+    hasher.update(&utex_format_version.to_le_bytes());
+    hasher.update(&importer_version.to_le_bytes());
+    hash_len_prefixed(&mut hasher, source_identity.as_bytes());
+    hash_len_prefixed(&mut hasher, mode_tag.as_bytes());
+    hash_len_prefixed(&mut hasher, ext_lower.as_bytes());
+    hash_len_prefixed(&mut hasher, flags);
+    hasher.update(&max_size.to_le_bytes());
+    hash_len_prefixed(&mut hasher, source_hash.as_bytes());
+    hash_len_prefixed(&mut hasher, meta_bytes);
+    hasher.finalize().to_hex().to_string()
+}
+
 /// Excludes Editor-only and test-framework assemblies from Android player builds so runtime
 /// reflection does not trip on missing `nunit.framework` or `UnityEditor` dependencies.
 pub(crate) fn is_excluded_player_assembly(name: &str) -> bool {
@@ -4199,7 +4441,7 @@ fn bake_android_models_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 4;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 5;
 
     struct ModelJob {
         index: usize,
@@ -4248,54 +4490,15 @@ fn bake_android_models_incremental(
     // ...), `.mat` materials, and `.mask` `AvatarMask` YAML files (whose contents are read).
     // Scoping the fingerprint to those assets prevents false invalidation on unrelated `.cs` or
     // `.unity` edits while properly invalidating whenever a `.mask` file's contents change.
-    let db_fingerprint = {
-        let mut entries: Vec<(&str, String, Option<PathBuf>)> = db
-            .iter()
-            .filter(|a| !a.is_folder)
-            .filter_map(|a| {
-                let ext = a
-                    .file
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_default();
-                let is_mask = ext == "mask";
-                let is_tex_or_mat = ext == "mat" || packed_asset_kind(&a.file) == "texture";
-                (is_mask || is_tex_or_mat).then(|| {
-                    (
-                        a.path.as_str(),
-                        a.guid.to_string(),
-                        is_mask.then(|| a.file.clone()),
-                    )
-                })
-            })
-            .collect();
-        entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
-        let mut h = blake3::Hasher::new();
-        h.update(b"android-model-db-v2");
-        for (p, g, mask_path) in entries {
-            h.update(p.as_bytes());
-            h.update(b"\0");
-            h.update(g.as_bytes());
-            h.update(b"\0");
-            if let Some(mp) = mask_path
-                && let Ok(mask_hash) = android_incremental::hash_file_blake3(&mp)
-            {
-                h.update(b"mask:");
-                h.update(mask_hash.as_bytes());
-                h.update(b"\0");
-            }
-        }
-        *h.finalize().as_bytes()
-    };
+    let db_fingerprint = compute_android_model_db_fingerprint(db);
     let importer = unbound_assets::ModelImporter::for_release(&project.version);
     let cached_hits = AtomicUsize::new(0);
 
     let results: Vec<Result<(usize, String, String, PathBuf, i64)>> = jobs
         .into_par_iter()
         .map(|job| {
-            let source_bytes = fs::read(&job.source_path)
-                .with_context(|| format!("reading model {}", job.source_path.display()))?;
+            let src_hash = android_incremental::hash_file_blake3(&job.source_path)
+                .with_context(|| format!("hashing model {}", job.source_path.display()))?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
 
@@ -4304,21 +4507,26 @@ fn bake_android_models_incremental(
             hasher.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
             hasher.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
             hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
-            hasher.update(project_version.as_bytes());
+            hash_len_prefixed(
+                &mut hasher,
+                unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY.as_bytes(),
+            );
+            hash_len_prefixed(&mut hasher, project_version.as_bytes());
             hasher.update(&db_fingerprint);
-            hasher.update(job.unity_path.as_bytes());
-            hasher.update(job.guid.to_string().as_bytes());
-            hasher.update(&source_bytes);
-            hasher.update(&meta_bytes);
+            hash_len_prefixed(&mut hasher, job.unity_path.as_bytes());
+            hash_len_prefixed(&mut hasher, job.guid.to_string().as_bytes());
+            hash_len_prefixed(&mut hasher, src_hash.as_bytes());
+            hash_len_prefixed(&mut hasher, &meta_bytes);
             let cache_file = cache_dir.join(format!("{}.umesh", hasher.finalize().to_hex()));
 
-            let main_file_id = if let Ok(hit) = fs::read(&cache_file)
-                && unbound_bundle::umesh::read_docs_blob(&hit).is_ok()
-                && let Ok(fid) = unbound_bundle::umesh::read_main_file_id(&hit)
+            let main_file_id = if let Ok(fid) =
+                unbound_bundle::umesh::read_main_file_id_from_file(&cache_file)
             {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
                 fid
             } else {
+                let source_bytes = fs::read(&job.source_path)
+                    .with_context(|| format!("reading model {}", job.source_path.display()))?;
                 let meta_val = std::str::from_utf8(&meta_bytes)
                     .ok()
                     .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
@@ -4551,7 +4759,7 @@ fn bake_android_yaml_documents_incremental(
         .into_par_iter()
         .map(|(idx, unity_path, old_pack, src)| {
             let source_hash = android_incremental::hash_file_blake3(&src).ok()?;
-            let key = android_incremental::udoc_cache_key("scene", &unity_path, &source_hash);
+            let key = android_udoc_cache_key("scene", &unity_path, &source_hash);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
                 &udoc_cache_dir,
@@ -4656,7 +4864,7 @@ fn bake_android_yaml_documents_incremental(
                 .get(&src)
                 .cloned()
                 .or_else(|| android_incremental::hash_file_blake3(&src).ok())?;
-            let key = android_incremental::udoc_cache_key(&kind, &unity_path, &source_hash);
+            let key = android_udoc_cache_key(&kind, &unity_path, &source_hash);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
                 &udoc_cache_dir,
@@ -4925,9 +5133,13 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 16;
-    const SKIP_MARKER: &[u8] = b"v15-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 17;
+    const SKIP_MARKER: &[u8] = b"v17-skip";
     let lighting = project.settings.lighting_encodings("Android");
+    let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
+    let measured_import_encoders =
+        unbound_compat::TextureCompressionRules::for_version(project.version)
+            .measured_import_encoders;
     let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
         match enc {
             unbound_compat::HdrEncoding::Native => 0,
@@ -5051,9 +5263,8 @@ fn compress_android_textures_incremental(
     let results: Vec<Option<(usize, String, String, PathBuf)>> = jobs
         .into_par_iter()
         .map(|job| {
-            let source_bytes = fs::read(&job.source_path).ok()?;
-            let is_psd_magic = source_bytes.starts_with(b"8BPS");
-            let use_importer = job.requires_host_decode || is_psd_magic;
+            let source_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
+            let use_importer = job.requires_host_decode || has_psd_magic(&job.source_path);
             let meta_bytes = fs::read(PathBuf::from(format!("{}.meta", job.source_path.display())))
                 .unwrap_or_default();
             let ext_lower = job
@@ -5062,27 +5273,27 @@ fn compress_android_textures_incremental(
                 .and_then(|e| e.to_str())
                 .map(|s| s.to_ascii_lowercase())
                 .unwrap_or_default();
-            let mut hasher = blake3::Hasher::new();
-            hasher.update(&ANDROID_UTEX_CACHE_VERSION.to_le_bytes());
-            hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
-            hasher.update(mode.cache_tag().as_bytes());
-            hasher.update(b"\0");
-            hasher.update(ext_lower.as_bytes());
-            hasher.update(&[
-                u8::from(job.srgb),
-                u8::from(job.dilate),
-                u8::from(job.uncompressed),
-                u8::from(use_importer),
-                hdr_encoding_tag(lighting.lightmap),
-                hdr_encoding_tag(lighting.cubemap),
-            ]);
-            hasher.update(&job.max_size.unwrap_or(0).to_le_bytes());
-            hasher.update(&source_bytes);
-            if !meta_bytes.is_empty() {
-                hasher.update(b"\0meta\0");
-                hasher.update(&meta_bytes);
-            }
-            let hash_hex = hasher.finalize().to_hex().to_string();
+            let hash_hex = android_tex_cache_key(
+                ANDROID_UTEX_CACHE_VERSION,
+                u32::from(UTEX_FORMAT_VERSION),
+                unbound_assets::TextureImporter::VERSION,
+                unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY,
+                mode.cache_tag(),
+                &ext_lower,
+                &[
+                    u8::from(job.srgb),
+                    u8::from(job.dilate),
+                    u8::from(job.uncompressed),
+                    u8::from(use_importer),
+                    u8::from(gamma),
+                    u8::from(measured_import_encoders),
+                    hdr_encoding_tag(lighting.lightmap),
+                    hdr_encoding_tag(lighting.cubemap),
+                ],
+                job.max_size.unwrap_or(0),
+                &source_hash,
+                &meta_bytes,
+            );
             let cache_file = cache_dir.join(format!("{hash_hex}.utex"));
             let stats_file = cache_dir.join(format!("{hash_hex}.stats"));
             let skip_file = cache_dir.join(format!("{hash_hex}.skip"));
@@ -5116,6 +5327,7 @@ fn compress_android_textures_incremental(
                 }
             }
 
+            let source_bytes = fs::read(&job.source_path).ok()?;
             let mut encoded_stats: Option<(u64, u64)> = None;
             let maybe_encoded: Option<Vec<u8>> = (|| {
                 let encoded = if use_importer {
@@ -5132,6 +5344,8 @@ fn compress_android_textures_incremental(
                         settings.mipmaps = false;
                     }
                     settings.normal_maps_xyz = true;
+                    settings.gamma_hdr =
+                        settings.resolve_gamma_hdr(gamma, measured_import_encoders);
                     settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
                     if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
                         settings.max_size = 16384;
@@ -7479,6 +7693,12 @@ mod tests {
             "m_EditorVersion: 6000.0.71f1\n",
         )
         .unwrap();
+        // Linear color space (m_ActiveColorSpace: 1) preserves unclamped linear HDR EXR radiance.
+        fs::write(
+            settings.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ActiveColorSpace: 1\n",
+        )
+        .unwrap();
         fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
 
         // 1) 32x32 RGBA PSD (eligible for ETC2 block compression).
@@ -7770,6 +7990,56 @@ mod tests {
         .unwrap();
         assert!((f32::from_le_bytes(l_hdr[0..4].try_into().unwrap()) - 2.5).abs() < 1e-2);
         assert!((f32::from_le_bytes(l_hdr[12..16].try_into().unwrap()) - 0.5).abs() < 1e-2);
+
+        // Control: switching ProjectSettings.asset to Gamma color space (m_ActiveColorSpace: 0)
+        // must invalidate the android-tex-cache entry and gamma-encode 2D HDR EXR radiance
+        // (matching Unity 6000.0's TextureImporter and desktop .utex baking).
+        fs::write(
+            settings.join("ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  m_ActiveColorSpace: 0\n",
+        )
+        .unwrap();
+        let project_gamma = Project::open(&dir).unwrap();
+        let stage_gamma = dir.join("stage-gamma/assets/unbound");
+        let dst_gamma = stage_gamma.join("assets/Assets/Probe.exr");
+        fs::create_dir_all(dst_gamma.parent().unwrap()).unwrap();
+        fs::copy(&exr_path, &dst_gamma).unwrap();
+        let mut packed_gamma = vec!["assets/Assets/Probe.exr".to_string()];
+        let mut index_gamma = vec![PackedAssetEntry {
+            guid: "00000000000000000000000000000013".to_string(),
+            unity_path: "Assets/Probe.exr".to_string(),
+            pack_path: "assets/Assets/Probe.exr".to_string(),
+            kind: "texture".to_string(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+        }];
+        compress_android_textures(
+            &project_gamma,
+            &stage_gamma,
+            &mut packed_gamma,
+            &mut index_gamma,
+            AndroidTextureCompression::Etc2,
+        )
+        .unwrap();
+        let g_exr = unbound_bundle::utex::decode(
+            &fs::read(stage_gamma.join("assets/Assets/Probe.exr.utex")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(g_exr.format, unbound_bundle::utex::UtexFormat::Rgba16F);
+        let g_hdr = unbound_bundle::utex::decode_to_rgba32f(
+            g_exr.format,
+            g_exr.width,
+            g_exr.height,
+            g_exr.blocks(),
+        )
+        .unwrap();
+        let gr = f32::from_le_bytes(g_hdr[0..4].try_into().unwrap());
+        assert!(
+            (gr - 1.768).abs() < 0.05,
+            "Gamma-space Android EXR red should be gamma-encoded (~1.77), got {gr}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9157,7 +9427,7 @@ mod tests {
         assert!(umesh_1.is_file());
         let umesh_mtime_1 = android_incremental::mtime_nanos(&fs::metadata(&umesh_1).unwrap());
 
-        // Adding/editing an unrelated C# script must NOT invalidate the model cache.
+        // Adding/editing/renaming an unrelated C# script must NOT invalidate the model cache.
         fs::write(root.join("Assets/Scripts/Foo.cs"), "public class Foo {}").unwrap();
         fs::write(
             root.join("Assets/Scripts/Foo.cs.meta"),
@@ -9168,6 +9438,26 @@ mod tests {
         assert_eq!(umesh_2, umesh_1);
         assert_eq!(
             android_incremental::mtime_nanos(&fs::metadata(&umesh_2).unwrap()),
+            umesh_mtime_1
+        );
+
+        fs::rename(
+            root.join("Assets/Scripts/Foo.cs"),
+            root.join("Assets/Scripts/Bar.cs"),
+        )
+        .unwrap();
+        fs::rename(
+            root.join("Assets/Scripts/Foo.cs.meta"),
+            root.join("Assets/Scripts/Bar.cs.meta"),
+        )
+        .unwrap();
+        let umesh_2b = run_models();
+        assert_eq!(
+            umesh_2b, umesh_1,
+            "renaming unrelated .cs must keep model cache"
+        );
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(&umesh_2b).unwrap()),
             umesh_mtime_1
         );
 
@@ -9445,5 +9735,193 @@ mod tests {
         assert_ne!(h1, h_ks);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_openssl_cache_dir_scopes_by_min_sdk_and_verifies_sha256() {
+        let base = Path::new("/tmp/openssl-cache");
+        let dir_21 = android_openssl_abi_cache_dir(base, AndroidAbi::Arm64V8a, 21);
+        let dir_24 = android_openssl_abi_cache_dir(base, AndroidAbi::Arm64V8a, 24);
+        let dir_28 = android_openssl_abi_cache_dir(base, AndroidAbi::Arm64V8a, 28);
+        assert_eq!(dir_21, dir_24, "min_sdk < 24 clamps to effective API 24");
+        assert_ne!(
+            dir_24, dir_28,
+            "distinct min_sdk values must not share OpenSSL cache directories"
+        );
+        assert!(dir_28.to_string_lossy().contains("api-28"));
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_openssl_sha256_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let file = root.join("sample.tar.gz");
+        fs::write(&file, b"hello openssl").unwrap();
+        // SHA-256("hello openssl")
+        let good = "853867ce5b3bea173bc7b3b2c5f5f74445c9be20f9fcfe96eb65e2b9ce62fa29";
+        verify_file_sha256(&file, good).unwrap();
+        let err = verify_file_sha256(&file, ANDROID_OPENSSL_SHA256).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256 mismatch"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_tex_cache_key_includes_identity_version_gamma_and_length_framing() {
+        let base = android_tex_cache_key(
+            17,
+            3,
+            unbound_assets::TextureImporter::VERSION,
+            "id-a",
+            "etc2",
+            "png",
+            &[1, 0, 0, 0, 1, 1, 0, 0],
+            1024,
+            "src-hash",
+            b"meta",
+        );
+        let diff_gamma = android_tex_cache_key(
+            17,
+            3,
+            unbound_assets::TextureImporter::VERSION,
+            "id-a",
+            "etc2",
+            "png",
+            &[1, 0, 0, 0, 0, 1, 0, 0],
+            1024,
+            "src-hash",
+            b"meta",
+        );
+        let diff_importer = android_tex_cache_key(
+            17,
+            3,
+            unbound_assets::TextureImporter::VERSION + 1,
+            "id-a",
+            "etc2",
+            "png",
+            &[1, 0, 0, 0, 1, 1, 0, 0],
+            1024,
+            "src-hash",
+            b"meta",
+        );
+        let diff_identity = android_tex_cache_key(
+            17,
+            3,
+            unbound_assets::TextureImporter::VERSION,
+            "id-b",
+            "etc2",
+            "png",
+            &[1, 0, 0, 0, 1, 1, 0, 0],
+            1024,
+            "src-hash",
+            b"meta",
+        );
+        // Length-framing prevents concatenation boundary ambiguity ("ab"+"c" vs "a"+"bc").
+        let split_a = android_tex_cache_key(17, 3, 1, "id", "ab", "c", &[0], 0, "h", b"");
+        let split_b = android_tex_cache_key(17, 3, 1, "id", "a", "bc", &[0], 0, "h", b"");
+
+        assert_ne!(base, diff_gamma, "gamma color space must affect cache key");
+        assert_ne!(
+            base, diff_importer,
+            "TextureImporter::VERSION must affect cache key"
+        );
+        assert_ne!(base, diff_identity, "source identity must affect cache key");
+        assert_ne!(
+            split_a, split_b,
+            "length-framed cache keys must not collide across field boundaries"
+        );
+    }
+
+    #[test]
+    fn android_mbedtls_compile_flags_enable_pthread_threading() {
+        let flags = android_mbedtls_compile_flags(&[PathBuf::from("/tmp/mbedtls/include")]);
+        assert!(
+            flags.iter().any(|f| f == "-DMBEDTLS_THREADING_C"),
+            "Android mbedTLS flags must enable MBEDTLS_THREADING_C: {flags:?}"
+        );
+        assert!(
+            flags.iter().any(|f| f == "-DMBEDTLS_THREADING_PTHREAD"),
+            "Android mbedTLS flags must enable MBEDTLS_THREADING_PTHREAD: {flags:?}"
+        );
+    }
+
+    #[test]
+    fn android_ui_default_theme_staging_exports_or_skips_cleanly_and_caches() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_ui_theme_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        let cache_dir = root.join("cache");
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let editor_res = project
+            .install
+            .data
+            .join("Resources/unity editor resources");
+        let first = stage_android_ui_default_theme_cached(&project, &cache_dir).unwrap();
+        if editor_res.is_file() {
+            let p1 =
+                first.expect("expected cached ui_default_theme.bin when editor resources exist");
+            assert!(p1.is_file());
+            let bytes = fs::read(&p1).unwrap();
+            assert!(
+                bytes.starts_with(b"UER1"),
+                "baked UI theme must have UER1 header"
+            );
+            let mtime_1 = android_incremental::mtime_nanos(&fs::metadata(&p1).unwrap());
+            let p2 = stage_android_ui_default_theme_cached(&project, &cache_dir)
+                .unwrap()
+                .expect("second call must hit cached theme");
+            assert_eq!(p1, p2);
+            assert_eq!(
+                android_incremental::mtime_nanos(&fs::metadata(&p2).unwrap()),
+                mtime_1
+            );
+        } else {
+            assert!(first.is_none());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_entry_sets_color_space_and_registers_compute_importer() {
+        let root = find_workspace_root().unwrap();
+        let entry_cs = fs::read_to_string(root.join("managed/Unbound.AndroidHost/AndroidEntry.cs"))
+            .expect("read AndroidEntry.cs");
+        assert!(
+            entry_cs.contains("GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);"),
+            "AndroidEntry.cs must propagate active color space to GfxStream at startup"
+        );
+        assert!(
+            entry_cs.contains(
+                "AssetDatabaseRuntime.Importers[\"compute\"] = ImportPackedComputeShader;"
+            ),
+            "AndroidEntry.cs must register the packed compute shader importer"
+        );
     }
 }

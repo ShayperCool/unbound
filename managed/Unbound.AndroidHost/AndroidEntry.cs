@@ -851,6 +851,7 @@ public static unsafe class AndroidEntry
             Time.s_MaximumDeltaTime = cfg.MaximumDeltaTime > 0f ? cfg.MaximumDeltaTime : 0.33333334f;
             Time.s_TimeScale = cfg.TimeScale >= 0f ? cfg.TimeScale : 1f;
             QualitySettings.s_ColorSpace = cfg.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
+            GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
             GraphicsSettings.transparencySortMode = (TransparencySortMode)cfg.TransparencySortMode;
             if (cfg.TransparencySortAxis.Length == 3)
                 GraphicsSettings.transparencySortAxis = new Vector3(cfg.TransparencySortAxis[0], cfg.TransparencySortAxis[1], cfg.TransparencySortAxis[2]);
@@ -1822,10 +1823,25 @@ public static unsafe class AndroidEntry
         }
         BuiltinShaders.PackedSourceLookup = name =>
             !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
-        // Register the packed shader importer before any shader lookup or scene load so
-        // AssetDatabaseRuntime.Load resolves `.shader` / `.shadergraph` GUIDs cleanly.
+        // Register the packed shader and compute shader importers before any shader lookup or
+        // scene load so AssetDatabaseRuntime.Load resolves `.shader`, `.shadergraph`, and
+        // `.compute` GUIDs cleanly.
         AssetImporters.EnsureRegistered();
         AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+        AssetDatabaseRuntime.Importers["compute"] = ImportPackedComputeShader;
+    }
+
+    static LoadedFile ImportPackedComputeShader(AssetDatabaseRuntime.AssetInfo info)
+    {
+        string path = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
+        string name = Path.GetFileNameWithoutExtension(path);
+        string stub = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
+            ? h
+            : "";
+        var shader = UnityEngine.ComputeShader.FromFile(path, name, stub);
+        var file = new LoadedFile { MainObject = shader };
+        file.Objects[ComputeShaderImporter.FileId] = shader;
+        return file;
     }
 
     static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)
