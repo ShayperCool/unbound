@@ -5,7 +5,7 @@ use std::{
     str::FromStr,
     sync::{
         Condvar, Mutex, RwLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -198,6 +198,7 @@ pub struct ConsoleBuffer {
     entries: VecDeque<ConsoleEntry>,
     capacity: usize,
     next_seq: u64,
+    counts: ConsoleCounts,
 }
 
 impl Default for ConsoleBuffer {
@@ -212,6 +213,31 @@ impl ConsoleBuffer {
             entries: VecDeque::with_capacity(capacity.min(DEFAULT_CONSOLE_CAPACITY)),
             capacity,
             next_seq: 1,
+            counts: ConsoleCounts::default(),
+        }
+    }
+
+    fn inc_count(&mut self, level: ConsoleLevel) {
+        self.counts.total += 1;
+        match level {
+            ConsoleLevel::Log => self.counts.logs += 1,
+            ConsoleLevel::Warning => self.counts.warnings += 1,
+            ConsoleLevel::Error | ConsoleLevel::Assert => self.counts.errors += 1,
+            ConsoleLevel::Exception => self.counts.exceptions += 1,
+        }
+    }
+
+    fn dec_count(&mut self, level: ConsoleLevel) {
+        self.counts.total = self.counts.total.saturating_sub(1);
+        match level {
+            ConsoleLevel::Log => self.counts.logs = self.counts.logs.saturating_sub(1),
+            ConsoleLevel::Warning => self.counts.warnings = self.counts.warnings.saturating_sub(1),
+            ConsoleLevel::Error | ConsoleLevel::Assert => {
+                self.counts.errors = self.counts.errors.saturating_sub(1);
+            }
+            ConsoleLevel::Exception => {
+                self.counts.exceptions = self.counts.exceptions.saturating_sub(1);
+            }
         }
     }
 
@@ -234,8 +260,10 @@ impl ConsoleBuffer {
             .unwrap_or(0);
 
         if self.capacity > 0 {
-            if self.entries.len() >= self.capacity {
-                self.entries.pop_front();
+            if self.entries.len() >= self.capacity
+                && let Some(evicted) = self.entries.pop_front()
+            {
+                self.dec_count(evicted.level);
             }
             self.entries.push_back(ConsoleEntry {
                 seq,
@@ -244,6 +272,7 @@ impl ConsoleBuffer {
                 message,
                 stack_trace,
             });
+            self.inc_count(level);
         }
 
         seq
@@ -252,6 +281,7 @@ impl ConsoleBuffer {
     pub fn clear(&mut self) -> usize {
         let count = self.entries.len();
         self.entries.clear();
+        self.counts = ConsoleCounts::default();
         count
     }
 
@@ -260,19 +290,7 @@ impl ConsoleBuffer {
     }
 
     pub fn counts(&self) -> ConsoleCounts {
-        let mut counts = ConsoleCounts {
-            total: self.entries.len(),
-            ..ConsoleCounts::default()
-        };
-        for entry in &self.entries {
-            match entry.level {
-                ConsoleLevel::Log => counts.logs += 1,
-                ConsoleLevel::Warning => counts.warnings += 1,
-                ConsoleLevel::Error | ConsoleLevel::Assert => counts.errors += 1,
-                ConsoleLevel::Exception => counts.exceptions += 1,
-            }
-        }
-        counts
+        self.counts.clone()
     }
 
     pub fn query(
@@ -556,6 +574,7 @@ impl Default for StatusSnapshot {
 
 pub struct SharedState {
     snapshot: RwLock<StatusSnapshot>,
+    snapshot_revision: AtomicU64,
     console: Mutex<ConsoleBuffer>,
     shutdown_requested: AtomicBool,
     phase_lock: Mutex<SessionPhase>,
@@ -577,11 +596,18 @@ impl SharedState {
         let initial_phase = snapshot.phase;
         Self {
             snapshot: RwLock::new(snapshot),
+            snapshot_revision: AtomicU64::new(1),
             console: Mutex::new(ConsoleBuffer::default()),
             shutdown_requested: AtomicBool::new(false),
             phase_lock: Mutex::new(initial_phase),
             phase_cv: Condvar::new(),
         }
+    }
+
+    /// Monotonic revision incremented on every status snapshot mutation (`set_phase` /
+    /// `update_snapshot`), allowing callers to skip cloning [`StatusSnapshot`] when unchanged.
+    pub fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision.load(Ordering::Acquire)
     }
 
     pub fn phase(&self) -> SessionPhase {
@@ -608,6 +634,7 @@ impl SharedState {
                 }
                 _ => {}
             }
+            self.snapshot_revision.fetch_add(1, Ordering::Release);
         }
         {
             let mut guard = self.phase_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -624,6 +651,7 @@ impl SharedState {
             let mut snap = self.snapshot.write().unwrap_or_else(|e| e.into_inner());
             update(&mut snap);
             snap.console = self.console_counts();
+            self.snapshot_revision.fetch_add(1, Ordering::Release);
             snap.phase
         };
         let changed = {
@@ -886,5 +914,53 @@ mod tests {
         let snap = state.snapshot();
         assert_eq!(snap.phase, SessionPhase::Edit);
         assert!(!snap.is_playing);
+    }
+
+    #[test]
+    fn console_buffer_incremental_counts_match_across_eviction_and_clear() {
+        let mut buf = ConsoleBuffer::new(16);
+        let levels = [
+            ConsoleLevel::Log,
+            ConsoleLevel::Warning,
+            ConsoleLevel::Error,
+            ConsoleLevel::Assert,
+            ConsoleLevel::Exception,
+        ];
+        for i in 0..100 {
+            buf.push(levels[i % levels.len()], &format!("entry {i}"));
+            let got = buf.counts();
+            let all = buf.query(None, None, false, 0, 100).unwrap();
+            let mut expected = ConsoleCounts {
+                total: all.entries.len(),
+                ..ConsoleCounts::default()
+            };
+            for e in &all.entries {
+                match e.level {
+                    ConsoleLevel::Log => expected.logs += 1,
+                    ConsoleLevel::Warning => expected.warnings += 1,
+                    ConsoleLevel::Error | ConsoleLevel::Assert => expected.errors += 1,
+                    ConsoleLevel::Exception => expected.exceptions += 1,
+                }
+            }
+            assert_eq!(got, expected, "mismatch after push {i}");
+        }
+        assert_eq!(buf.clear(), 16);
+        assert_eq!(buf.counts(), ConsoleCounts::default());
+    }
+
+    #[test]
+    fn shared_state_snapshot_revision_increments_only_on_mutations() {
+        let state = SharedState::new();
+        let r0 = state.snapshot_revision();
+        let _ = state.snapshot();
+        assert_eq!(state.snapshot_revision(), r0);
+
+        state.set_phase(SessionPhase::Edit);
+        let r1 = state.snapshot_revision();
+        assert!(r1 > r0);
+
+        state.update_snapshot(|snap| snap.editor_tool = "rotate".to_string());
+        let r2 = state.snapshot_revision();
+        assert!(r2 > r1);
     }
 }

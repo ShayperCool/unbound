@@ -1953,11 +1953,11 @@ pub fn gradient_preview(
 }
 
 fn sample_gradient(stops: &[(f32, [f32; 4])], t: f32) -> Color32 {
-    if stops.is_empty() {
+    let Some(first) = stops.first() else {
         return Color32::GRAY;
-    }
-    if stops.len() == 1 || t <= stops[0].0 {
-        return rgba_to_c32(stops[0].1);
+    };
+    if stops.len() == 1 || t <= first.0 {
+        return rgba_to_c32(first.1);
     }
     for w in stops.windows(2) {
         let (t0, c0) = w[0];
@@ -1976,7 +1976,10 @@ fn sample_gradient(stops: &[(f32, [f32; 4])], t: f32) -> Color32 {
             ]);
         }
     }
-    rgba_to_c32(stops.last().unwrap().1)
+    stops
+        .last()
+        .map(|s| rgba_to_c32(s.1))
+        .unwrap_or(Color32::GRAY)
 }
 
 fn rgba_to_c32(c: [f32; 4]) -> Color32 {
@@ -2289,5 +2292,39 @@ mod tests {
             }
             assert!(clicked);
         }
+    }
+
+    #[test]
+    fn sample_gradient_and_preview_handle_empty_and_edge_stops_without_panicking() {
+        assert_eq!(sample_gradient(&[], 0.0), Color32::GRAY);
+        assert_eq!(sample_gradient(&[], 0.5), Color32::GRAY);
+        assert_eq!(sample_gradient(&[], f32::NAN), Color32::GRAY);
+
+        let single = [(0.5, [1.0, 0.0, 0.0, 1.0])];
+        assert_eq!(sample_gradient(&single, 0.0), Color32::from_rgb(255, 0, 0));
+        assert_eq!(sample_gradient(&single, 1.0), Color32::from_rgb(255, 0, 0));
+
+        let multi = [(0.0, [0.0, 0.0, 0.0, 1.0]), (1.0, [1.0, 1.0, 1.0, 1.0])];
+        assert_eq!(
+            sample_gradient(&multi, 0.5),
+            Color32::from_rgb(128, 128, 128)
+        );
+        assert_eq!(
+            sample_gradient(&multi, 2.0),
+            Color32::from_rgb(255, 255, 255)
+        );
+        assert_eq!(
+            sample_gradient(&multi, f32::NAN),
+            Color32::from_rgb(255, 255, 255)
+        );
+
+        let ctx = egui::Context::default();
+        let theme = Theme::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let resp = gradient_preview(ui, &theme, &[], 20.0);
+            assert!(resp.rect.width() >= 32.0);
+            assert_eq!(resp.rect.height(), 20.0);
+        });
+        output.textures_delta.clear();
     }
 }

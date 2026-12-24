@@ -412,10 +412,15 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
     };
     property_drawers::set_frame_drag_payload(ui.ctx(), drag_payload);
 
+    let mut any_has_children = false;
     let inspected_gos: Vec<GameObjectNode> = state
         .effective_inspected_go_ids()
         .iter()
-        .filter_map(|id| state.find_gameobject(id).cloned())
+        .filter_map(|id| {
+            let node = state.find_gameobject(id)?;
+            any_has_children |= !node.children.is_empty();
+            Some(node.clone_shallow())
+        })
         .collect();
 
     let preview_asset_path = if inspected_gos.is_empty() {
@@ -471,7 +476,14 @@ pub fn show(ui: &mut Ui, state: &mut EditorState, bridge: &EditorBridge) {
             ui.set_max_width(inner_w);
             ui.spacing_mut().item_spacing.y = 4.0;
             if !inspected_gos.is_empty() {
-                show_gameobject_inspector(ui, state, bridge, &theme, &inspected_gos);
+                show_gameobject_inspector(
+                    ui,
+                    state,
+                    bridge,
+                    &theme,
+                    &inspected_gos,
+                    any_has_children,
+                );
             } else if let Some(asset_path) = state.selected_asset_path.clone() {
                 show_asset_inspector(ui, state, bridge, &theme, &asset_path);
             } else {
@@ -741,6 +753,7 @@ fn show_gameobject_inspector(
     bridge: &EditorBridge,
     theme: &Theme,
     nodes: &[GameObjectNode],
+    any_has_children: bool,
 ) {
     let node = &nodes[0];
     let go_id = node.id.clone();
@@ -751,7 +764,6 @@ fn show_gameobject_inspector(
         &[]
     };
     let is_multi = nodes.len() > 1;
-    let any_has_children = nodes.iter().any(|n| !n.children.is_empty());
 
     let active_mixed = is_multi && nodes[1..].iter().any(|n| n.active_self != node.active_self);
     let name_mixed = is_multi && nodes[1..].iter().any(|n| n.name != node.name);
@@ -2038,16 +2050,8 @@ fn show_component_card(
         .is_some_and(|(t, _)| t == &comp.type_name);
     let can_paste_as_new = state.inspector_clipboard.is_some();
     let script_asset_path = state
-        .assets
-        .iter()
-        .find(|a| {
-            !a.is_folder
-                && a.name
-                    .strip_suffix(".cs")
-                    .or_else(|| a.name.strip_suffix(".CS"))
-                    .is_some_and(|stem| stem.eq_ignore_ascii_case(&comp.short_name))
-        })
-        .map(|a| a.path.clone());
+        .find_script_asset_path(&comp.short_name)
+        .map(str::to_owned);
 
     let mut toggle_collapse = false;
     let mut action_remove = false;

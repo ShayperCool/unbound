@@ -445,6 +445,39 @@ pub struct GameObjectNode {
     pub children: Vec<GameObjectNode>,
 }
 
+impl GameObjectNode {
+    /// Clones this node's header and components WITHOUT recursively cloning its `children`
+    /// subtree (O(components) instead of O(subtree size)).
+    pub fn clone_shallow(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            instance_id: self.instance_id,
+            name: self.name.clone(),
+            path: self.path.clone(),
+            active_self: self.active_self,
+            active_in_hierarchy: self.active_in_hierarchy,
+            tag: self.tag.clone(),
+            layer: self.layer,
+            is_static: self.is_static,
+            is_prefab_instance: self.is_prefab_instance,
+            is_prefab_root: self.is_prefab_root,
+            is_prefab_variant: self.is_prefab_variant,
+            is_added_gameobject_override: self.is_added_gameobject_override,
+            is_prefab_asset_missing: self.is_prefab_asset_missing,
+            prefab_asset_path: self.prefab_asset_path.clone(),
+            has_prefab_overrides: self.has_prefab_overrides,
+            is_hidden_in_scene: self.is_hidden_in_scene,
+            is_hidden_by_parent: self.is_hidden_by_parent,
+            has_hidden_descendants: self.has_hidden_descendants,
+            is_picking_disabled: self.is_picking_disabled,
+            is_picking_disabled_by_parent: self.is_picking_disabled_by_parent,
+            has_picking_disabled_descendants: self.has_picking_disabled_descendants,
+            components: self.components.clone(),
+            children: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SceneTree {
     pub name: String,
@@ -1549,6 +1582,8 @@ pub struct EditorState {
     pub dynamic_menus_dirty: bool,
     pub project_folder_children: BTreeMap<String, Vec<String>>,
     pub assets_by_path: HashMap<String, usize>,
+    pub script_assets_by_stem: HashMap<String, String>,
+    pub gameobjects_by_id: HashMap<String, Vec<usize>>,
     pub assets_cache_version: u64,
     pub custom_windows: Vec<CustomWindowEntry>,
     pub custom_gui_texture_ids: HashMap<crate::imgui_stream::CustomGuiTextureKey, egui::TextureId>,
@@ -1887,6 +1922,8 @@ impl EditorState {
             dynamic_menus_dirty: true,
             project_folder_children: BTreeMap::new(),
             assets_by_path: HashMap::new(),
+            script_assets_by_stem: HashMap::new(),
+            gameobjects_by_id: HashMap::new(),
             assets_cache_version: 0,
             custom_windows: Vec::new(),
             custom_gui_texture_ids: HashMap::new(),
@@ -1995,17 +2032,101 @@ impl EditorState {
         self.assets.iter().find(|a| a.path == path)
     }
 
-    /// Rebuilds `assets_by_path` from `self.assets` (call once after replacing `self.assets`).
+    /// Rebuilds `assets_by_path` and `script_assets_by_stem` from `self.assets` (call once after
+    /// replacing `self.assets`).
     pub fn rebuild_asset_index(&mut self) {
         self.assets_by_path.clear();
         self.assets_by_path.reserve(self.assets.len());
+        self.script_assets_by_stem.clear();
         for (idx, asset) in self.assets.iter().enumerate() {
             self.assets_by_path.insert(asset.path.clone(), idx);
+            if !asset.is_folder
+                && let Some(stem) = asset
+                    .name
+                    .strip_suffix(".cs")
+                    .or_else(|| asset.name.strip_suffix(".CS"))
+            {
+                self.script_assets_by_stem
+                    .entry(stem.to_ascii_lowercase())
+                    .or_insert_with(|| asset.path.clone());
+            }
+        }
+    }
+
+    /// O(1) lookup for a `.cs` script asset path matching `short_name` (case-insensitive stem),
+    /// using the cached index built on `AssetList` refresh.
+    pub fn find_script_asset_path(&self, short_name: &str) -> Option<&str> {
+        if !self.script_assets_by_stem.is_empty() {
+            return self
+                .script_assets_by_stem
+                .get(&short_name.to_ascii_lowercase())
+                .map(String::as_str);
+        }
+        if !self.assets_by_path.is_empty() {
+            // Index was rebuilt and contains no `.cs` assets.
+            return None;
+        }
+        // Fallback for tests that populate `state.assets` directly without calling `rebuild_asset_index`.
+        self.assets
+            .iter()
+            .find(|a| {
+                !a.is_folder
+                    && a.name
+                        .strip_suffix(".cs")
+                        .or_else(|| a.name.strip_suffix(".CS"))
+                        .is_some_and(|stem| stem.eq_ignore_ascii_case(short_name))
+            })
+            .map(|a| a.path.as_str())
+    }
+
+    /// Rebuilds `gameobjects_by_id` from `self.scenes` (call once after replacing `self.scenes`).
+    pub fn rebuild_hierarchy_index(&mut self) {
+        fn index_nodes(
+            nodes: &[GameObjectNode],
+            path: &mut Vec<usize>,
+            out: &mut HashMap<String, Vec<usize>>,
+        ) {
+            for (idx, node) in nodes.iter().enumerate() {
+                path.push(idx);
+                out.insert(node.id.clone(), path.clone());
+                if !node.children.is_empty() {
+                    index_nodes(&node.children, path, out);
+                }
+                path.pop();
+            }
+        }
+
+        self.gameobjects_by_id.clear();
+        let mut path = Vec::with_capacity(8);
+        for (scene_idx, scene) in self.scenes.iter().enumerate() {
+            path.clear();
+            path.push(scene_idx);
+            index_nodes(&scene.roots, &mut path, &mut self.gameobjects_by_id);
         }
     }
 
     /// Finds a GameObject node by its MCP handle ID anywhere in the cached scene hierarchy.
+    /// Uses the ID-indexed path cache in O(depth) when built, falling back to a tree walk if
+    /// `scenes` was populated directly without calling [`Self::rebuild_hierarchy_index`].
     pub fn find_gameobject(&self, id: &str) -> Option<&GameObjectNode> {
+        if let Some(path) = self.gameobjects_by_id.get(id)
+            && path.len() >= 2
+            && let Some(scene) = self.scenes.get(path[0])
+            && let Some(mut node) = scene.roots.get(path[1])
+        {
+            let mut valid = true;
+            for &child_idx in &path[2..] {
+                if let Some(next) = node.children.get(child_idx) {
+                    node = next;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && node.id == id {
+                return Some(node);
+            }
+        }
         fn visit<'a>(nodes: &'a [GameObjectNode], id: &str) -> Option<&'a GameObjectNode> {
             for n in nodes {
                 if n.id == id {

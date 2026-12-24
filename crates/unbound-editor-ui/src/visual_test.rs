@@ -4851,3 +4851,159 @@ fn package_version_upgrade_banner_renders_and_persists_dismissal() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn console_tail_updates_past_2000_entries() {
+    let mut app = fixture();
+    app.layout.focus_or_open(EditorTab::Console);
+    for i in 1..=2500 {
+        app.bridge
+            .shared()
+            .push_log_level(unbound_mcp::ConsoleLevel::Log, &format!("msg-{i}"));
+    }
+    app.sync_shared_and_responses(false);
+    assert_eq!(app.state.console_counts.total, 2500);
+    assert_eq!(app.state.console_entries.len(), 2000);
+    assert_eq!(
+        app.state.console_entries.first().unwrap().message,
+        "msg-501"
+    );
+    assert_eq!(
+        app.state.console_entries.last().unwrap().message,
+        "msg-2500"
+    );
+
+    // Pushing additional logs past 2,500 keeps advancing the visible tail.
+    app.bridge
+        .shared()
+        .push_log_level(unbound_mcp::ConsoleLevel::Error, "latest-error-2501");
+    app.sync_shared_and_responses(false);
+    assert_eq!(app.state.console_counts.total, 2501);
+    assert_eq!(app.state.console_counts.errors, 1);
+    assert_eq!(
+        app.state.console_entries.last().unwrap().message,
+        "latest-error-2501"
+    );
+}
+
+#[test]
+fn inspector_id_index_shallow_clone_script_cache_and_unbounded_asset_list() {
+    let mut app = fixture();
+    app.state.scenes = vec![SceneTree {
+        name: "Main".into(),
+        path: "Assets/Main.unity".into(),
+        is_loaded: true,
+        is_active: true,
+        roots: vec![GameObjectNode {
+            id: "go:1:10".into(),
+            instance_id: 10,
+            name: "RootWithSubtree".into(),
+            active_self: true,
+            active_in_hierarchy: true,
+            components: vec![ComponentSummary {
+                id: "comp:1:11".into(),
+                type_name: "Game.PlayerController".into(),
+                short_name: "PlayerController".into(),
+                enabled: Some(true),
+            }],
+            children: vec![GameObjectNode {
+                id: "go:1:20".into(),
+                instance_id: 20,
+                name: "DeepChild".into(),
+                active_self: true,
+                active_in_hierarchy: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    }];
+    app.state.rebuild_hierarchy_index();
+    assert_eq!(
+        app.state.gameobjects_by_id.get("go:1:20"),
+        Some(&vec![0, 0, 0])
+    );
+    let root = app.state.find_gameobject("go:1:10").unwrap();
+    let shallow = root.clone_shallow();
+    assert_eq!(shallow.name, "RootWithSubtree");
+    assert_eq!(shallow.components.len(), 1);
+    assert!(
+        shallow.children.is_empty(),
+        "clone_shallow must not deep-clone children subtree"
+    );
+    assert_eq!(
+        app.state
+            .find_gameobject("go:1:20")
+            .map(|n| n.name.as_str()),
+        Some("DeepChild")
+    );
+
+    // Script asset stem index caches `.cs` paths for O(1) inspector lookup.
+    app.state.assets = vec![
+        AssetEntry {
+            path: "Assets/Scripts/PlayerController.cs".into(),
+            name: "PlayerController.cs".into(),
+            guid: "g1".into(),
+            asset_type: "MonoScript".into(),
+            short_type: "MonoScript".into(),
+            is_folder: false,
+            has_sub_assets: false,
+            parent_folder: "Assets/Scripts".into(),
+            labels: Vec::new(),
+        },
+        AssetEntry {
+            path: "Assets/Materials/Rock.mat".into(),
+            name: "Rock.mat".into(),
+            guid: "g2".into(),
+            asset_type: "Material".into(),
+            short_type: "Material".into(),
+            is_folder: false,
+            has_sub_assets: false,
+            parent_folder: "Assets/Materials".into(),
+            labels: Vec::new(),
+        },
+    ];
+    app.state.rebuild_asset_index();
+    assert_eq!(
+        app.state.find_script_asset_path("playercontroller"),
+        Some("Assets/Scripts/PlayerController.cs")
+    );
+    assert_eq!(app.state.find_script_asset_path("Transform"), None);
+
+    // Asset list requests pass `limit: 0` (no 5,000-asset drop cliff).
+    app.state.assets_dirty = true;
+    app.dispatch_bridge_requests();
+    let mut reqs = Vec::new();
+    while let Some(r) = app.bridge.pop_native_read() {
+        reqs.push(r);
+    }
+    assert!(
+        reqs.iter()
+            .any(|r| matches!(r, NativeGuiRequest::AssetList { limit: 0 })),
+        "expected AssetList request with limit=0, got {reqs:?}"
+    );
+}
+
+#[test]
+fn status_snapshot_sync_reuses_unchanged_revision_and_updates_on_mutation() {
+    let mut app = fixture();
+    app.bridge
+        .shared()
+        .update_snapshot(|s| s.editor_tool = "move".into());
+    app.sync_shared_and_responses(false);
+    assert_eq!(app.state.active_tool, EditorTool::Move);
+    let rev_after_first = app.last_status_snapshot_rev;
+    assert_eq!(rev_after_first, app.bridge.shared().snapshot_revision());
+
+    // Without a SharedState mutation, a second sync on the same frame stays at the same revision.
+    app.sync_shared_and_responses(false);
+    assert_eq!(app.last_status_snapshot_rev, rev_after_first);
+
+    // Mutating SharedState bumps revision and updates EditorState immediately.
+    app.bridge
+        .shared()
+        .update_snapshot(|s| s.editor_tool = "scale".into());
+    app.sync_shared_and_responses(false);
+    assert_eq!(app.state.active_tool, EditorTool::Scale);
+    assert!(app.last_status_snapshot_rev > rev_after_first);
+}

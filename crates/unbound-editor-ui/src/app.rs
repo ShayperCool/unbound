@@ -11,7 +11,7 @@ use crate::{
     shortcuts::{self, ShortcutAction},
     state::{
         ActiveViewportKind, AssetEntry, CustomWindowEntry, DynamicMenuItem, EditorState,
-        EditorTool, GamePlayFocusMode, PivotMode, PivotSpace, PrefabOverrideEntry,
+        EditorTool, GameObjectNode, GamePlayFocusMode, PivotMode, PivotSpace, PrefabOverrideEntry,
         PrefabOverridesData, PrefabStageExitAction, ProfilerSample, SceneShadingMode,
         SerializedProp,
     },
@@ -170,6 +170,8 @@ pub struct EditorApp {
     last_profiler_detailed_synced: bool,
     console_loaded_full: bool,
     pre_frame_dispatched: bool,
+    last_status_snapshot_rev: u64,
+    had_selection_sync_pending: bool,
     last_scene_window_mode: ActiveViewportKind,
     last_render_both_viewports: bool,
     last_render_scene_in_play: bool,
@@ -352,6 +354,8 @@ impl EditorApp {
             last_profiler_detailed_synced: false,
             console_loaded_full: false,
             pre_frame_dispatched: false,
+            last_status_snapshot_rev: u64::MAX,
+            had_selection_sync_pending: false,
             last_scene_window_mode: ActiveViewportKind::Scene,
             last_render_both_viewports: false,
             last_render_scene_in_play: false,
@@ -595,239 +599,249 @@ impl EditorApp {
             self.record_engine_frame_timing(now);
         }
 
-        // 1. Read live engine StatusSnapshot from SharedState (cheap RwLock clone).
+        // 1. Read live engine StatusSnapshot from SharedState ONLY when its revision changed
+        //    (or an optimistic selection command just settled), avoiding redundant RwLock reads
+        //    and serde_json::Value clones twice per frame (`viewport_routing` + `render`).
         //    Check selection ack BEFORE reading the snapshot (acquire-release ordering with
         //    EditSession::exec_native_gui_command) so a stale snapshot never clobbers an
         //    in-flight optimistic Hierarchy selection.
         let selection_sync_pending = self.bridge.has_pending_selection_command();
-        let was_playing = self.state.status.is_playing;
-        let snap = self.bridge.shared().snapshot();
-        let now_playing = snap.is_playing;
-        let gen_changed = snap.session_generation != self.state.last_seen_generation;
-        if gen_changed {
-            self.state.last_seen_generation = snap.session_generation;
-            self.state.settings_dirty = true;
-            self.state.hierarchy_dirty = true;
-            self.hierarchy_force_immediate = true;
-            self.state.inspector_dirty = true;
-            self.state.dynamic_menus_dirty = true;
-            self.state.project_thumbnails.invalidate_all();
-            self.state.project_sub_assets.clear();
-            self.state.project_sub_assets_in_flight.clear();
-            if self.state.console_clear_on_recompile {
-                let _ = self.bridge.shared().console_clear();
-                self.state.console_entries.clear();
-                self.state.console_selected_seq = None;
-                self.state.console_counts = self.bridge.shared().console_counts();
-            }
-        }
-
-        // Handle Play Mode entry / exit focus & layout transitions cleanly.
-        if !was_playing && now_playing {
-            if self.state.profiler_view.clear_on_play {
-                self.state.profiler_history.clear();
-                self.state.profiler_selected_idx = None;
-            }
-            match self.state.game_play_mode {
-                GamePlayFocusMode::PlayFocused => {
-                    self.layout.focus_or_open(EditorTab::Game);
-                    self.state.active_viewport_kind = ActiveViewportKind::Game;
-                    self.state.game_viewport_focused = true;
-                    self.state.scene_viewport_focused = false;
+        let snapshot_rev = self.bridge.shared().snapshot_revision();
+        let selection_just_settled = self.had_selection_sync_pending && !selection_sync_pending;
+        self.had_selection_sync_pending = selection_sync_pending;
+        if snapshot_rev != self.last_status_snapshot_rev || selection_just_settled {
+            self.last_status_snapshot_rev = snapshot_rev;
+            let was_playing = self.state.status.is_playing;
+            let snap = self.bridge.shared().snapshot();
+            let now_playing = snap.is_playing;
+            let gen_changed = snap.session_generation != self.state.last_seen_generation;
+            if gen_changed {
+                self.state.last_seen_generation = snap.session_generation;
+                self.state.settings_dirty = true;
+                self.state.hierarchy_dirty = true;
+                self.hierarchy_force_immediate = true;
+                self.state.inspector_dirty = true;
+                self.state.dynamic_menus_dirty = true;
+                self.state.project_thumbnails.invalidate_all();
+                self.state.project_sub_assets.clear();
+                self.state.project_sub_assets_in_flight.clear();
+                if self.state.console_clear_on_recompile {
+                    let _ = self.bridge.shared().console_clear();
+                    self.state.console_entries.clear();
+                    self.state.console_selected_seq = None;
+                    self.state.console_counts = self.bridge.shared().console_counts();
                 }
-                GamePlayFocusMode::PlayMaximized => {
-                    let in_secondary = self
-                        .layout
-                        .find_tab_window(&EditorTab::Game)
-                        .flatten()
-                        .is_some();
-                    self.layout.focus_or_open(EditorTab::Game);
-                    if !in_secondary {
-                        self.layout.toggle_maximize_tab(EditorTab::Game);
-                        self.maximized_for_play = true;
+            }
+
+            // Handle Play Mode entry / exit focus & layout transitions cleanly.
+            if !was_playing && now_playing {
+                if self.state.profiler_view.clear_on_play {
+                    self.state.profiler_history.clear();
+                    self.state.profiler_selected_idx = None;
+                }
+                match self.state.game_play_mode {
+                    GamePlayFocusMode::PlayFocused => {
+                        self.layout.focus_or_open(EditorTab::Game);
+                        self.state.active_viewport_kind = ActiveViewportKind::Game;
+                        self.state.game_viewport_focused = true;
+                        self.state.scene_viewport_focused = false;
                     }
-                    self.state.active_viewport_kind = ActiveViewportKind::Game;
-                    self.state.game_viewport_focused = true;
-                    self.state.scene_viewport_focused = false;
+                    GamePlayFocusMode::PlayMaximized => {
+                        let in_secondary = self
+                            .layout
+                            .find_tab_window(&EditorTab::Game)
+                            .flatten()
+                            .is_some();
+                        self.layout.focus_or_open(EditorTab::Game);
+                        if !in_secondary {
+                            self.layout.toggle_maximize_tab(EditorTab::Game);
+                            self.maximized_for_play = true;
+                        }
+                        self.state.active_viewport_kind = ActiveViewportKind::Game;
+                        self.state.game_viewport_focused = true;
+                        self.state.scene_viewport_focused = false;
+                    }
+                    GamePlayFocusMode::PlayUnfocused => {}
                 }
-                GamePlayFocusMode::PlayUnfocused => {}
+                if !self.layout.is_tab_visible(&EditorTab::Scene) {
+                    self.state.scene_viewport_rect = None;
+                }
+                self.state.hierarchy_dirty = true;
+                self.hierarchy_force_immediate = true;
+                self.state.last_play_inspector_refresh = now;
+            } else if was_playing && !now_playing {
+                if self.maximized_for_play {
+                    self.layout.restore_from_maximize();
+                    self.maximized_for_play = false;
+                }
+                self.layout.focus_or_open(EditorTab::Scene);
+                self.state.active_viewport_kind = ActiveViewportKind::Scene;
+                self.state.scene_viewport_focused = true;
+                self.state.game_viewport_focused = false;
+                self.state.hierarchy_dirty = true;
+                self.hierarchy_force_immediate = true;
+                self.state.inspector_dirty = true;
+                // Force immediate Scene View sync back to Edit mode.
+                self.last_scene_window_mode = ActiveViewportKind::Game;
             }
-            if !self.layout.is_tab_visible(&EditorTab::Scene) {
-                self.state.scene_viewport_rect = None;
-            }
-            self.state.hierarchy_dirty = true;
-            self.hierarchy_force_immediate = true;
-            self.state.last_play_inspector_refresh = now;
-        } else if was_playing && !now_playing {
-            if self.maximized_for_play {
-                self.layout.restore_from_maximize();
-                self.maximized_for_play = false;
-            }
-            self.layout.focus_or_open(EditorTab::Scene);
-            self.state.active_viewport_kind = ActiveViewportKind::Scene;
-            self.state.scene_viewport_focused = true;
-            self.state.game_viewport_focused = false;
-            self.state.hierarchy_dirty = true;
-            self.hierarchy_force_immediate = true;
-            self.state.inspector_dirty = true;
-            // Force immediate Scene View sync back to Edit mode.
-            self.last_scene_window_mode = ActiveViewportKind::Game;
-        }
 
-        // Sync editor camera telemetry, tool, pivot space, pivot mode, and selection from status snapshot.
-        self.state.active_tool = EditorTool::from_mcp_str(&snap.editor_tool);
-        self.state.pivot_space = PivotSpace::from_mcp_str(&snap.pivot_space);
-        if let Some(cam) = snap.editor_camera.as_object() {
-            if let Some(pos) = cam.get("position") {
-                self.state.scene_cam_pos = parse_vec3(pos, self.state.scene_cam_pos);
-            }
-            if let Some(euler) = cam.get("eulerAngles") {
-                self.state.scene_cam_euler = parse_vec3(euler, self.state.scene_cam_euler);
-            }
-            if let Some(pivot) = cam.get("pivot") {
-                self.state.scene_cam_pivot = parse_vec3(pivot, self.state.scene_cam_pivot);
-            }
-            if let Some(fov) = cam.get("fov").and_then(|v| v.as_f64()) {
-                self.state.scene_fov = fov as f32;
-            }
-            if let Some(ortho) = cam.get("orthographic").and_then(|v| v.as_bool()) {
-                self.state.scene_orthographic = ortho;
-            }
-            if let Some(is_2d) = cam.get("is2D").and_then(|v| v.as_bool()) {
-                self.state.scene_2d_mode = is_2d;
-            }
-            if let Some(grid) = cam.get("showGrid").and_then(|v| v.as_bool()) {
-                self.state.scene_show_grid = grid;
-            }
-            if let Some(gp) = cam.get("gridPlane").and_then(|v| v.as_i64()) {
-                self.state.scene_grid_plane = (gp.clamp(0, 2)) as u8;
-            }
-            if let Some(go) = cam.get("gridOffset") {
-                self.state.scene_grid_offset = parse_vec3(go, self.state.scene_grid_offset);
-            }
-            if let Some(ms) = cam.get("moveSnap").and_then(|v| v.as_f64()) {
-                self.state.scene_snap_step = (ms as f32).clamp(0.05, 64.0);
-            }
-            if let Some(se) = cam.get("snapEnabled").and_then(|v| v.as_bool()) {
-                self.state.scene_snap_enabled = se;
-            }
-            if let Some(ep) = cam.get("consoleErrorPause").and_then(|v| v.as_bool()) {
-                self.state.console_error_pause = ep;
-            }
-            if let Some(on) = cam.get("showSelectionOutline").and_then(|v| v.as_bool()) {
-                self.state.scene_show_selection_outline = on;
-            }
-            if let Some(on) = cam.get("showSelectionWire").and_then(|v| v.as_bool()) {
-                self.state.scene_show_selection_wire = on;
-            }
-            if let Some(on) = cam.get("showColliders").and_then(|v| v.as_bool()) {
-                self.state.scene_show_colliders = on;
-            }
-            if let Some(on) = cam.get("showMarkers").and_then(|v| v.as_bool()) {
-                self.state.scene_show_markers = on;
-            }
-            if let Some(gizmos) = cam.get("showGizmos").and_then(|v| v.as_bool()) {
-                self.state.scene_show_gizmos = gizmos;
-            }
-            if let Some(on) = cam.get("effectsEnabled").and_then(|v| v.as_bool()) {
-                self.state.scene_effects_enabled = on;
-            }
-            if let Some(on) = cam.get("showSkybox").and_then(|v| v.as_bool()) {
-                self.state.scene_effect_skybox = on;
-            }
-            if let Some(on) = cam.get("showFog").and_then(|v| v.as_bool()) {
-                self.state.scene_effect_fog = on;
-            }
-            if let Some(on) = cam.get("showFlares").and_then(|v| v.as_bool()) {
-                self.state.scene_effect_flares = on;
-            }
-            if let Some(on) = cam.get("showParticles").and_then(|v| v.as_bool()) {
-                self.state.scene_effect_particles = on;
-            }
-            if let Some(on) = cam.get("showAnimatedMaterials").and_then(|v| v.as_bool()) {
-                self.state.scene_effect_animated_materials = on;
-            }
-            if let Some(on) = cam.get("showPostProcessing").and_then(|v| v.as_bool()) {
-                self.state.scene_effect_post_processing = on;
-            }
-            if let Some(on) = cam.get("sceneLighting").and_then(|v| v.as_bool()) {
-                self.state.scene_lighting = on;
-            }
-            if let Some(on) = cam.get("sceneAudio").and_then(|v| v.as_bool()) {
-                self.state.scene_audio = on;
-            }
-            if let Some(sh) = cam.get("shadingMode").and_then(|v| v.as_i64()) {
-                self.state.scene_shading = match sh {
-                    1 => SceneShadingMode::Wireframe,
-                    2 => SceneShadingMode::ShadedWireframe,
-                    _ => SceneShadingMode::Shaded,
+            // Sync editor camera telemetry, tool, pivot space, pivot mode, and selection from status snapshot.
+            self.state.active_tool = EditorTool::from_mcp_str(&snap.editor_tool);
+            self.state.pivot_space = PivotSpace::from_mcp_str(&snap.pivot_space);
+            if let Some(cam) = snap.editor_camera.as_object() {
+                if let Some(pos) = cam.get("position") {
+                    self.state.scene_cam_pos = parse_vec3(pos, self.state.scene_cam_pos);
+                }
+                if let Some(euler) = cam.get("eulerAngles") {
+                    self.state.scene_cam_euler = parse_vec3(euler, self.state.scene_cam_euler);
+                }
+                if let Some(pivot) = cam.get("pivot") {
+                    self.state.scene_cam_pivot = parse_vec3(pivot, self.state.scene_cam_pivot);
+                }
+                if let Some(fov) = cam.get("fov").and_then(|v| v.as_f64()) {
+                    self.state.scene_fov = fov as f32;
+                }
+                if let Some(ortho) = cam.get("orthographic").and_then(|v| v.as_bool()) {
+                    self.state.scene_orthographic = ortho;
+                }
+                if let Some(is_2d) = cam.get("is2D").and_then(|v| v.as_bool()) {
+                    self.state.scene_2d_mode = is_2d;
+                }
+                if let Some(grid) = cam.get("showGrid").and_then(|v| v.as_bool()) {
+                    self.state.scene_show_grid = grid;
+                }
+                if let Some(gp) = cam.get("gridPlane").and_then(|v| v.as_i64()) {
+                    self.state.scene_grid_plane = (gp.clamp(0, 2)) as u8;
+                }
+                if let Some(go) = cam.get("gridOffset") {
+                    self.state.scene_grid_offset = parse_vec3(go, self.state.scene_grid_offset);
+                }
+                if let Some(ms) = cam.get("moveSnap").and_then(|v| v.as_f64()) {
+                    self.state.scene_snap_step = (ms as f32).clamp(0.05, 64.0);
+                }
+                if let Some(se) = cam.get("snapEnabled").and_then(|v| v.as_bool()) {
+                    self.state.scene_snap_enabled = se;
+                }
+                if let Some(ep) = cam.get("consoleErrorPause").and_then(|v| v.as_bool()) {
+                    self.state.console_error_pause = ep;
+                }
+                if let Some(on) = cam.get("showSelectionOutline").and_then(|v| v.as_bool()) {
+                    self.state.scene_show_selection_outline = on;
+                }
+                if let Some(on) = cam.get("showSelectionWire").and_then(|v| v.as_bool()) {
+                    self.state.scene_show_selection_wire = on;
+                }
+                if let Some(on) = cam.get("showColliders").and_then(|v| v.as_bool()) {
+                    self.state.scene_show_colliders = on;
+                }
+                if let Some(on) = cam.get("showMarkers").and_then(|v| v.as_bool()) {
+                    self.state.scene_show_markers = on;
+                }
+                if let Some(gizmos) = cam.get("showGizmos").and_then(|v| v.as_bool()) {
+                    self.state.scene_show_gizmos = gizmos;
+                }
+                if let Some(on) = cam.get("effectsEnabled").and_then(|v| v.as_bool()) {
+                    self.state.scene_effects_enabled = on;
+                }
+                if let Some(on) = cam.get("showSkybox").and_then(|v| v.as_bool()) {
+                    self.state.scene_effect_skybox = on;
+                }
+                if let Some(on) = cam.get("showFog").and_then(|v| v.as_bool()) {
+                    self.state.scene_effect_fog = on;
+                }
+                if let Some(on) = cam.get("showFlares").and_then(|v| v.as_bool()) {
+                    self.state.scene_effect_flares = on;
+                }
+                if let Some(on) = cam.get("showParticles").and_then(|v| v.as_bool()) {
+                    self.state.scene_effect_particles = on;
+                }
+                if let Some(on) = cam.get("showAnimatedMaterials").and_then(|v| v.as_bool()) {
+                    self.state.scene_effect_animated_materials = on;
+                }
+                if let Some(on) = cam.get("showPostProcessing").and_then(|v| v.as_bool()) {
+                    self.state.scene_effect_post_processing = on;
+                }
+                if let Some(on) = cam.get("sceneLighting").and_then(|v| v.as_bool()) {
+                    self.state.scene_lighting = on;
+                }
+                if let Some(on) = cam.get("sceneAudio").and_then(|v| v.as_bool()) {
+                    self.state.scene_audio = on;
+                }
+                if let Some(sh) = cam.get("shadingMode").and_then(|v| v.as_i64()) {
+                    self.state.scene_shading = match sh {
+                        1 => SceneShadingMode::Wireframe,
+                        2 => SceneShadingMode::ShadedWireframe,
+                        _ => SceneShadingMode::Shaded,
+                    };
+                }
+                if let Some(speed) = cam.get("flySpeed").and_then(|v| v.as_f64()) {
+                    self.state.scene_fly_speed = speed as f32;
+                }
+                if let Some(locked) = cam.get("lockToSelected").and_then(|v| v.as_bool()) {
+                    self.state.scene_lock_to_selected = locked;
+                }
+                let marquee_active = cam
+                    .get("marqueeActive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                self.state.scene_marquee_rect = if marquee_active {
+                    cam.get("marqueeRect")
+                        .and_then(|v| v.as_array())
+                        .filter(|arr| arr.len() >= 4)
+                        .map(|arr| {
+                            [
+                                arr[0].as_f64().unwrap_or(0.0) as f32,
+                                arr[1].as_f64().unwrap_or(0.0) as f32,
+                                arr[2].as_f64().unwrap_or(0.0) as f32,
+                                arr[3].as_f64().unwrap_or(0.0) as f32,
+                            ]
+                        })
+                } else {
+                    None
                 };
-            }
-            if let Some(speed) = cam.get("flySpeed").and_then(|v| v.as_f64()) {
-                self.state.scene_fly_speed = speed as f32;
-            }
-            if let Some(locked) = cam.get("lockToSelected").and_then(|v| v.as_bool()) {
-                self.state.scene_lock_to_selected = locked;
-            }
-            let marquee_active = cam
-                .get("marqueeActive")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            self.state.scene_marquee_rect = if marquee_active {
-                cam.get("marqueeRect")
-                    .and_then(|v| v.as_array())
-                    .filter(|arr| arr.len() >= 4)
-                    .map(|arr| {
-                        [
-                            arr[0].as_f64().unwrap_or(0.0) as f32,
-                            arr[1].as_f64().unwrap_or(0.0) as f32,
-                            arr[2].as_f64().unwrap_or(0.0) as f32,
-                            arr[3].as_f64().unwrap_or(0.0) as f32,
-                        ]
-                    })
-            } else {
-                None
-            };
-            if let Some(pm) = cam.get("pivotMode").and_then(|v| v.as_str()) {
-                self.state.pivot_mode = PivotMode::from_mcp_str(pm);
-            }
-        }
-        if !selection_sync_pending
-            && (snap.selected_ids != self.state.selected_ids
-                || snap.active_selection_id != self.state.active_selection_id)
-        {
-            let prev_active = self.state.active_selection_id.clone();
-            self.state.selected_ids = snap.selected_ids.clone();
-            self.state.active_selection_id = snap.active_selection_id.clone();
-            if let Some(new_active) = self.state.active_selection_id.clone() {
-                self.state.selected_asset_path = None;
-                if prev_active.as_deref() != Some(new_active.as_str())
-                    && self.state.last_clicked_hierarchy_id.as_deref() != Some(new_active.as_str())
-                {
-                    // Selection changed from Scene View click/pick: auto-expand ancestors & scroll!
-                    self.state.reveal_in_hierarchy(&new_active);
+                if let Some(pm) = cam.get("pivotMode").and_then(|v| v.as_str()) {
+                    self.state.pivot_mode = PivotMode::from_mcp_str(pm);
                 }
             }
-            self.state.inspector_dirty = true;
-        }
-        if snap.prefab_stage_asset_path != self.state.status.prefab_stage_asset_path {
-            self.state.hierarchy_dirty = true;
-            self.hierarchy_force_immediate = true;
-            self.state.inspector_dirty = true;
-            if snap.prefab_stage_asset_path.is_some() {
-                self.state.selected_asset_path = None;
+            if !selection_sync_pending
+                && (snap.selected_ids != self.state.selected_ids
+                    || snap.active_selection_id != self.state.active_selection_id)
+            {
+                let prev_active = self.state.active_selection_id.clone();
+                self.state.selected_ids = snap.selected_ids.clone();
+                self.state.active_selection_id = snap.active_selection_id.clone();
+                if let Some(new_active) = self.state.active_selection_id.clone() {
+                    self.state.selected_asset_path = None;
+                    if prev_active.as_deref() != Some(new_active.as_str())
+                        && self.state.last_clicked_hierarchy_id.as_deref()
+                            != Some(new_active.as_str())
+                    {
+                        // Selection changed from Scene View click/pick: auto-expand ancestors & scroll!
+                        self.state.reveal_in_hierarchy(&new_active);
+                    }
+                }
+                self.state.inspector_dirty = true;
             }
+            if snap.prefab_stage_asset_path != self.state.status.prefab_stage_asset_path {
+                self.state.hierarchy_dirty = true;
+                self.hierarchy_force_immediate = true;
+                self.state.inspector_dirty = true;
+                if snap.prefab_stage_asset_path.is_some() {
+                    self.state.selected_asset_path = None;
+                }
+            }
+            self.state.status = snap;
         }
-        self.state.status = snap;
 
         // 2. Sync Console directly from SharedState (zero JSON, exact monotonic seq checks for
         //    Error Pause, and avoid cloning 2000 entries when the Console tab is hidden).
         let latest_seq = self.bridge.shared().latest_console_seq();
         let prev_seq = self.state.console_last_seq;
-        // Refresh console counts when sequence advances, or once pre-frame if non-empty (to
-        // observe an external `console_clear` without scanning twice per frame when idle).
+        // Refresh O(1) console counts when sequence advances, or once pre-frame if non-empty
+        // (to observe an external `console_clear`).
         if latest_seq != prev_seq || (scan_idle_console && self.state.console_counts.total > 0) {
             self.state.console_counts = self.bridge.shared().console_counts();
+            self.state.status.console = self.state.console_counts.clone();
         }
         if latest_seq != prev_seq
             && self.state.console_error_pause
@@ -864,10 +878,13 @@ impl EditorApp {
         } else if console_visible && (latest_seq != prev_seq || !self.console_loaded_full) {
             self.state.console_last_seq = latest_seq;
             self.console_loaded_full = true;
+            // Read the newest tail window so entries past #2,000 always appear in the Console.
+            let total = self.bridge.shared().console_counts().total;
+            let tail_offset = total.saturating_sub(2000);
             if let Ok(res) = self
                 .bridge
                 .shared()
-                .console_read(None, None, false, 0, 2000)
+                .console_read(None, None, false, tail_offset, 2000)
             {
                 self.state.console_entries = res.entries;
             }
@@ -1098,8 +1115,9 @@ impl EditorApp {
         if self.state.assets_dirty && !self.assets_in_flight {
             self.state.assets_dirty = false;
             self.assets_in_flight = true;
+            // `limit: 0` requests all project assets without truncating large projects at 5,000.
             self.bridge
-                .request_native(NativeGuiRequest::AssetList { limit: 5000 });
+                .request_native(NativeGuiRequest::AssetList { limit: 0 });
         }
 
         self.refresh_changed_editors();
@@ -1438,7 +1456,11 @@ impl EditorApp {
         if let Some(go_id) = inspected_ids.first().cloned() {
             let nodes: Vec<_> = inspected_ids
                 .iter()
-                .filter_map(|id| self.state.find_gameobject(id).cloned())
+                .filter_map(|id| {
+                    self.state
+                        .find_gameobject(id)
+                        .map(GameObjectNode::clone_shallow)
+                })
                 .collect();
             if !nodes.is_empty() {
                 let shared_comps =
@@ -1521,7 +1543,11 @@ impl EditorApp {
 
             let nodes: Vec<_> = inspected_ids
                 .iter()
-                .filter_map(|id| self.state.find_gameobject(id).cloned())
+                .filter_map(|id| {
+                    self.state
+                        .find_gameobject(id)
+                        .map(GameObjectNode::clone_shallow)
+                })
                 .collect();
             let debug_mode = self.state.inspector_debug_mode;
 
@@ -1668,6 +1694,7 @@ impl EditorApp {
                     self.state.hierarchy_picking_enabled = first_scene.picking_enabled;
                 }
                 self.state.scenes = scenes;
+                self.state.rebuild_hierarchy_index();
                 self.state.hierarchy_cache_version =
                     self.state.hierarchy_cache_version.wrapping_add(1);
                 if was_empty {
@@ -2434,16 +2461,20 @@ impl EditorApp {
                 }
                 ShortcutAction::OpenPrefabInContext => {
                     if let Some(active_id) = self.state.active_selection_id.clone()
-                        && let Some(node) = self.state.find_gameobject(&active_id).cloned()
-                        && let Some(asset_path) = node.prefab_asset_path
-                        && asset_path.to_ascii_lowercase().ends_with(".prefab")
+                        && let Some((node_id, asset_path)) =
+                            self.state.find_gameobject(&active_id).and_then(|node| {
+                                node.prefab_asset_path
+                                    .as_ref()
+                                    .filter(|p| p.to_ascii_lowercase().ends_with(".prefab"))
+                                    .map(|p| (node.id.clone(), p.clone()))
+                            })
                     {
                         request_prefab_stage_exit(
                             &mut self.state,
                             &self.bridge,
                             PrefabStageExitAction::OpenPrefab {
                                 asset_path,
-                                opened_from_instance_id: Some(node.id),
+                                opened_from_instance_id: Some(node_id),
                                 mode: 2,
                             },
                         );
