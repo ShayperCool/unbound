@@ -161,9 +161,14 @@ namespace UnityEngine
 
         static bool HasCustomFinalizer(Type type)
         {
-            var finalize = type.GetMethod("Finalize",
-                BindingFlags.Instance | BindingFlags.NonPublic);
-            return finalize != null && finalize.DeclaringType != typeof(AsyncOperation) && finalize.DeclaringType != typeof(object);
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly;
+            for (var t = type; t != null && t != typeof(AsyncOperation) && t != typeof(object); t = t.BaseType)
+            {
+                var finalize = t.GetMethod("Finalize", flags, null, Type.EmptyTypes, null);
+                if (finalize != null && finalize.GetBaseDefinition().DeclaringType == typeof(object))
+                    return true;
+            }
+            return false;
         }
 
         static bool UsesDefaultFinalizer(Type type) =>

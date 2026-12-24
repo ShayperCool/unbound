@@ -2217,27 +2217,68 @@ namespace UnityEngine
             }
         }
 
+        void ReleaseMatrixSlot(int index)
+        {
+            if (m_MatrixValues == null || (uint)index >= (uint)m_MatrixValues.Count) return;
+            int last = m_MatrixValues.Count - 1;
+            if (index < last)
+            {
+                m_MatrixValues[index] = m_MatrixValues[last];
+                int movedKey = 0;
+                bool found = false;
+                foreach (var kv in m_Entries)
+                {
+                    if (kv.Value.Kind == PropertyKind.Matrix && kv.Value.IntValue == last)
+                    {
+                        movedKey = kv.Key;
+                        found = true;
+                        break;
+                    }
+                }
+                if (found)
+                    m_Entries[movedKey] = PropertyValue.FromMatrixIndex(index);
+            }
+            m_MatrixValues.RemoveAt(last);
+        }
+
         void Put(int nameID, in PropertyValue value)
         {
+            int oldMatrixSlot = -1;
             if (m_Entries.TryGetValue(nameID, out var existing))
             {
-                if (existing.Kind != value.Kind
-                    || ((value.Kind == PropertyKind.Texture || value.Kind == PropertyKind.ComputeBuffer || value.Kind == PropertyKind.GraphicsBuffer)
-                        && ((existing.Ref == null) != (value.Ref == null))))
+                if (existing.Kind != value.Kind)
+                {
                     m_StructureVersion++;
+                    if (existing.Kind == PropertyKind.Matrix)
+                        oldMatrixSlot = existing.IntValue;
+                }
+                else if ((value.Kind == PropertyKind.Texture || value.Kind == PropertyKind.ComputeBuffer || value.Kind == PropertyKind.GraphicsBuffer)
+                    && ((existing.Ref == null) != (value.Ref == null)))
+                {
+                    m_StructureVersion++;
+                }
+                else if ((value.Kind == PropertyKind.FloatArray || value.Kind == PropertyKind.VectorArray || value.Kind == PropertyKind.MatrixArray)
+                    && ((Array)existing.Ref).Length != ((Array)value.Ref).Length)
+                {
+                    m_StructureVersion++;
+                }
             }
             else
             {
                 m_StructureVersion++;
             }
             m_Entries[nameID] = value;
+            if (oldMatrixSlot >= 0)
+                ReleaseMatrixSlot(oldMatrixSlot);
             m_Version++;
         }
 
         internal void Remove(int nameID)
         {
-            if (m_Entries.Remove(nameID))
+            if (m_Entries.Remove(nameID, out var existing))
             {
+                if (existing.Kind == PropertyKind.Matrix)
+                    ReleaseMatrixSlot(existing.IntValue);
                 m_StructureVersion++;
                 m_Version++;
             }
@@ -2445,7 +2486,8 @@ namespace UnityEngine
             if (values == null) throw new ArgumentNullException(nameof(values));
             if (values.Count == 0) throw new ArgumentException("Zero-sized array is not allowed.");
             T[] array;
-            if (m_Entries.TryGetValue(nameID, out var existing) && existing.Kind == kind && existing.Ref is T[] same)
+            bool hadExisting = m_Entries.TryGetValue(nameID, out var existing);
+            if (hadExisting && existing.Kind == kind && existing.Ref is T[] same)
             {
                 array = same;
             }
@@ -2453,6 +2495,8 @@ namespace UnityEngine
             {
                 array = new T[values.Count];
                 m_Entries[nameID] = new PropertyValue { Kind = kind, Ref = array };
+                if (hadExisting && existing.Kind == PropertyKind.Matrix)
+                    ReleaseMatrixSlot(existing.IntValue);
                 m_StructureVersion++;
             }
             int count = Math.Min(array.Length, values.Count);
@@ -2561,8 +2605,8 @@ namespace UnityEngine
             {
                 if (clearRange || (offset == 0 && size == 0))
                 {
-                    if (m_Entries.Remove(offsetId)) m_StructureVersion++;
-                    if (m_Entries.Remove(sizeId)) m_StructureVersion++;
+                    Remove(offsetId);
+                    Remove(sizeId);
                 }
                 else
                 {

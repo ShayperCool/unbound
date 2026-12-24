@@ -168,9 +168,13 @@ namespace UnityEngine.Tests
                 var smrSnap = new MaterialPropertyBlock();
                 smr.GetPropertyBlock(smrSnap);
                 Assert.Equal(Vector4.one, smrSnap.GetVector("_UserColor"));
-                // Normal MPB without mutable box preserves existing boxed Vector4 reference across CopyFrom (no extra boxing).
+                // Normal MPB stores Vector4 unboxed in m_Entries and copies via GetPropertyBlock with zero boxing allocations.
                 int userColorId = Shader.PropertyToID("_UserColor");
-                Assert.Same(smrMpb.m_Values[userColorId], smrSnap.m_Values[userColorId]);
+                Assert.Equal(Vector4.one, smrSnap.GetVector(userColorId));
+                long beforeSnapAlloc = GC.GetAllocatedBytesForCurrentThread();
+                smr.GetPropertyBlock(smrSnap);
+                Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - beforeSnapAlloc);
+                Assert.Equal(smrMpb.m_Values[userColorId], smrSnap.m_Values[userColorId]);
 
                 // Zero wind zones still clears user MPB and keeps HasPropertyBlock == true with _Wind = 0.
                 Object.DestroyImmediate(diagGo);

@@ -3384,8 +3384,8 @@ namespace Unbound.UIElements.Layout
         {
             var row = ResolveFlexDirection(YogaFlexDirection.Row, node.layout.Direction);
             var column = ResolveFlexDirection(YogaFlexDirection.Column, node.layout.Direction);
-            var padding = node.layout.Padding;
-            var margin = node.layout.Margin;
+            ref readonly var padding = ref node.layout.Padding;
+            ref readonly var margin = ref node.layout.Margin;
             return !padding[(int)YogaEdge.Start].Equals(Unwrap(node.GetLeadingPadding(row, ownerWidth)))
                 || !padding[(int)YogaEdge.End].Equals(Unwrap(node.GetTrailingPadding(row, ownerWidth)))
                 || !padding[(int)YogaEdge.Top].Equals(Unwrap(node.GetLeadingPadding(column, ownerWidth)))

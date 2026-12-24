@@ -452,6 +452,18 @@ public static class DomainLeakProbeRunner
             ~CustomFinalizerVisualElement() => Interlocked.Increment(ref FinalizedCount);
         }
 
+        sealed class OverloadedFinalizeVisualElement : VisualElement
+        {
+            private void Finalize(int step) => _ = step;
+        }
+
+        sealed class ShadowingFinalizeVisualElement : VisualElement
+        {
+#pragma warning disable CS0465
+            private void Finalize() { }
+#pragma warning restore CS0465
+        }
+
         [Fact]
         public void VisualElement_SuppressesDefaultFinalizerAndPreservesCustomDerivedFinalizer()
         {
@@ -463,6 +475,15 @@ public static class DomainLeakProbeRunner
             _ = new DefaultFinalizerVisualElement();
             Assert.True(cache.TryGetValue(typeof(DefaultFinalizerVisualElement), out bool defaultHasCustom));
             Assert.False(defaultHasCustom);
+
+            // Subclasses with non-public Finalize overloads or shadowing methods must not throw
+            // AmbiguousMatchException and must still be recognized as having no CLR finalizer.
+            _ = new OverloadedFinalizeVisualElement();
+            _ = new ShadowingFinalizeVisualElement();
+            Assert.True(cache.TryGetValue(typeof(OverloadedFinalizeVisualElement), out bool overloadedHasCustom));
+            Assert.False(overloadedHasCustom);
+            Assert.True(cache.TryGetValue(typeof(ShadowingFinalizeVisualElement), out bool shadowingHasCustom));
+            Assert.False(shadowingHasCustom);
 
             int before = Volatile.Read(ref CustomFinalizerVisualElement.FinalizedCount);
             DropCustomFinalizerVisualElement();
@@ -481,7 +502,23 @@ public static class DomainLeakProbeRunner
         [MethodImpl(MethodImplOptions.NoInlining)]
         static void DropCustomFinalizerVisualElement() => _ = new CustomFinalizerVisualElement();
 
-        sealed class DefaultFinalizerAsyncOperation : AsyncOperation { }
+        sealed class DefaultFinalizerAsyncOperation : AsyncOperation
+        {
+            public DefaultFinalizerAsyncOperation() { }
+            public DefaultFinalizerAsyncOperation(IntPtr ptr) : base(ptr) { }
+        }
+
+        sealed class OverloadedFinalizeAsyncOperation : AsyncOperation
+        {
+            private void Finalize(bool cancelled) => _ = cancelled;
+        }
+
+        sealed class ShadowingFinalizeAsyncOperation : AsyncOperation
+        {
+#pragma warning disable CS0465
+            private void Finalize() { }
+#pragma warning restore CS0465
+        }
 
         sealed class CustomFinalizerAsyncOperation : AsyncOperation
         {
@@ -496,10 +533,29 @@ public static class DomainLeakProbeRunner
             Assert.NotNull(cacheField);
             var cache = (ConcurrentDictionary<Type, bool>)cacheField.GetValue(null);
 
-            // Default derived AsyncOperation without custom finalizer is cached as false.
+            // Default derived AsyncOperation without custom finalizer is cached as false,
+            // including protected IntPtr.Zero constructor and overloaded/shadowing Finalize methods.
             _ = new DefaultFinalizerAsyncOperation();
+            _ = new DefaultFinalizerAsyncOperation(IntPtr.Zero);
+            _ = new OverloadedFinalizeAsyncOperation();
+            _ = new ShadowingFinalizeAsyncOperation();
             Assert.True(cache.TryGetValue(typeof(DefaultFinalizerAsyncOperation), out bool defaultHasCustom));
             Assert.False(defaultHasCustom);
+            Assert.True(cache.TryGetValue(typeof(OverloadedFinalizeAsyncOperation), out bool overloadedHasCustom));
+            Assert.False(overloadedHasCustom);
+            Assert.True(cache.TryGetValue(typeof(ShadowingFinalizeAsyncOperation), out bool shadowingHasCustom));
+            Assert.False(shadowingHasCustom);
+
+            // Protected non-zero IntPtr constructor keeps finalizer enabled so its attached handle ref is released on GC.
+            IntPtr directPtr = CreateAndDropDirectPtrAsyncOperation();
+            Assert.NotEqual(IntPtr.Zero, directPtr);
+            for (int i = 0; i < 6 && AsyncOperationHandles.Find(directPtr) != null; i++)
+            {
+                GC.Collect();
+                GC.WaitForPendingFinalizers();
+                GC.Collect();
+            }
+            Assert.Null(AsyncOperationHandles.Find(directPtr));
 
             // Bound AsyncOperation re-registers for finalization so its native handle is released on GC.
             IntPtr boundPtr = CreateAndDropBoundAsyncOperation();
@@ -523,6 +579,18 @@ public static class DomainLeakProbeRunner
             }
             Assert.Null(AsyncOperationHandles.Find(customPtr));
             Assert.Equal(before + 2, Volatile.Read(ref CustomFinalizerAsyncOperation.FinalizedCount));
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static IntPtr CreateAndDropDirectPtrAsyncOperation()
+        {
+            IntPtr ptr = AsyncOperationHandles.Register(new AsyncOperationState());
+            var op = new DefaultFinalizerAsyncOperation(ptr);
+            // Release the caller's Register ref so only op's Attach ref keeps ptr alive until ~AsyncOperation runs.
+            AsyncOperationHandles.Release(ptr);
+            Assert.Equal(ptr, op.m_Ptr);
+            Assert.NotNull(AsyncOperationHandles.Find(ptr));
+            return ptr;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -755,7 +823,44 @@ public static class DomainLeakProbeRunner
                 r3.sharedMaterial = mat3;
                 r3.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
 
-                // Active directional light for shadow pass test.
+                // R4: Fallback MeshRenderer (with MaterialPropertyBlock) + MotionVectorGenerationMode.Object + MotionVectors enabled -> excluded.
+                var mat4 = Track(new Material(shader) { renderQueue = 2000 });
+                var go4 = Track(new GameObject("MotionMpbFallback"));
+                go4.transform.position = new Vector3(-1f, 1f, 0f);
+                go4.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var r4 = go4.AddComponent<MeshRenderer>();
+                r4.sharedMaterial = mat4;
+                r4.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+                var mpb4 = new MaterialPropertyBlock();
+                mpb4.SetFloat("_MpbTag", 1f);
+                r4.SetPropertyBlock(mpb4);
+
+                // R5: SkinnedMeshRenderer + MotionVectorGenerationMode.Object + MotionVectors enabled -> excluded.
+                var skinnedMesh = Track(new Mesh
+                {
+                    vertices = new[] { new Vector3(-0.5f, -0.5f, 0f), new Vector3(0.5f, -0.5f, 0f), new Vector3(0f, 0.5f, 0f) },
+                    triangles = new[] { 0, 1, 2 },
+                    bindposes = new[] { Matrix4x4.identity },
+                    boneWeights = new[]
+                    {
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                        new BoneWeight { boneIndex0 = 0, weight0 = 1f },
+                    },
+                });
+                skinnedMesh.RecalculateBounds();
+                var mat5 = Track(new Material(shader) { renderQueue = 2000 });
+                var go5 = Track(new GameObject("MotionSkinned"));
+                go5.transform.position = new Vector3(1f, 1f, 0f);
+                var r5 = go5.AddComponent<SkinnedMeshRenderer>();
+                r5.bones = new[] { go5.transform };
+                r5.rootBone = go5.transform;
+                r5.sharedMesh = skinnedMesh;
+                r5.localBounds = skinnedMesh.bounds;
+                r5.sharedMaterial = mat5;
+                r5.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+
+                // Active directional light for real shadow pass test.
                 var lightGo = Track(new GameObject("HotpathDirLight"));
                 lightGo.transform.rotation = Quaternion.Euler(50f, -30f, 0f);
                 var light = lightGo.AddComponent<Light>();
@@ -763,6 +868,7 @@ public static class DomainLeakProbeRunner
                 light.shadows = LightShadows.Soft;
 
                 Assert.True(cam.TryGetCullingParameters(out var cullParams));
+                cullParams.shadowDistance = 50f;
                 var cullData = Culling.Get(Culling.Cull(ref cullParams));
 
                 var forwardTags = new List<ShaderTagId> { new ShaderTagId("UniversalForward") };
@@ -781,30 +887,76 @@ public static class DomainLeakProbeRunner
                     return draws;
                 }
 
-                // Without excludeMotionVectorObjects: all 3 draw.
-                Assert.Equal(3, RunVisible(excludeMotion: false));
-                // With excludeMotionVectorObjects: R1 is excluded, R2 + R3 draw (2 draws).
+                int RunShadow(bool excludeMotion)
+                {
+                    GfxStream.Flush();
+                    GfxStream.BeginFrame(64, 64, ColorSpace.Linear);
+                    var drawing = new DrawingSettings(new ShaderTagId("ShadowCaster"), new SortingSettings(cam) { criteria = SortingCriteria.CommonOpaque });
+                    var filtering = new FilteringSettings(RenderQueueRange.all) { excludeMotionVectorObjects = excludeMotion };
+                    int beforeDraws = FrameBuilder.s_DrawCount;
+                    FrameBuilder.DrawRendererList(cullData, drawing, filtering, shadowTags, shadows: ShadowObjectsFilter.AllObjects, shadowLight: 0, shadowSplit: 0);
+                    int draws = FrameBuilder.s_DrawCount - beforeDraws;
+                    GfxStream.Flush();
+                    return draws;
+                }
+
+                // Visible pass: all 5 draw when excludeMotionVectorObjects == false.
+                Assert.Equal(5, RunVisible(excludeMotion: false));
+                // With excludeMotionVectorObjects == true: R1, R4 (MPB fallback), and R5 (Skinned) are excluded; R2 + R3 draw.
                 Assert.Equal(2, RunVisible(excludeMotion: true));
                 // Second frame hits cached native draw table with identical result.
                 Assert.Equal(2, RunVisible(excludeMotion: true));
 
-                // Live invalidation: enabling MotionVectors pass on R3's material must exclude R3.
+                // Live invalidation on visible pass: enabling MotionVectors pass on R3 excludes R3.
                 mat3.SetShaderPassEnabled("MotionVectors", true);
                 Assert.Equal(1, RunVisible(excludeMotion: true));
 
-                // Live invalidation: switching R1 to MotionVectorGenerationMode.Camera must include R1.
+                // Live invalidation on visible pass: switching R1, R4, R5 to Camera includes them.
                 r1.motionVectorGenerationMode = MotionVectorGenerationMode.Camera;
-                Assert.Equal(2, RunVisible(excludeMotion: true));
+                r4.motionVectorGenerationMode = MotionVectorGenerationMode.Camera;
+                r5.motionVectorGenerationMode = MotionVectorGenerationMode.Camera;
+                Assert.Equal(4, RunVisible(excludeMotion: true));
 
-                // Shadow pass with active SortingGroup draws all 3 shadow casters cleanly via native shadow draw table.
-                GfxStream.Flush();
-                GfxStream.BeginFrame(64, 64, ColorSpace.Linear);
-                var shadowDrawing = new DrawingSettings(new ShaderTagId("ShadowCaster"), new SortingSettings(cam) { criteria = SortingCriteria.None });
-                var shadowFiltering = new FilteringSettings(RenderQueueRange.all);
-                int beforeShadows = FrameBuilder.s_DrawCount;
-                FrameBuilder.DrawRendererList(cullData, shadowDrawing, shadowFiltering, shadowTags, shadowLight: 0, shadowSplit: 0);
-                Assert.Equal(3, FrameBuilder.s_DrawCount - beforeShadows);
-                GfxStream.Flush();
+                // Reset states and test REAL shadow pass (shadows: ShadowObjectsFilter.AllObjects) with active SortingGroup.
+                r1.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+                r4.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+                r5.motionVectorGenerationMode = MotionVectorGenerationMode.Object;
+                mat3.SetShaderPassEnabled("MotionVectors", false);
+
+                FrameBuilder.ClearShadowSlotCache();
+                Assert.Equal(5, RunShadow(excludeMotion: false));
+                Assert.Equal(2, RunShadow(excludeMotion: true));
+                Assert.Equal(2, RunShadow(excludeMotion: true));
+
+                // Live invalidation on shadow pass.
+                mat3.SetShaderPassEnabled("MotionVectors", true);
+                Assert.Equal(1, RunShadow(excludeMotion: true));
+                r1.motionVectorGenerationMode = MotionVectorGenerationMode.Camera;
+                Assert.Equal(2, RunShadow(excludeMotion: true));
+
+                // When native draw table is available, confirm shadow pass actually populated a shadow draw table
+                // despite SortingGroup.HasAnyActive == true and excludeMotionVectorObjects == true.
+                if (RenderWorldNative.HasDrawTable)
+                {
+                    var tablesField = typeof(FrameBuilder).GetField("s_NativeDrawTables", BindingFlags.Static | BindingFlags.NonPublic);
+                    Assert.NotNull(tablesField);
+                    var tables = (Array)tablesField.GetValue(null);
+                    bool foundPopulatedShadowTable = false;
+                    foreach (var tbl in tables)
+                    {
+                        if (tbl == null) continue;
+                        var t = tbl.GetType();
+                        bool isShadows = (bool)t.GetField("IsShadows", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(tbl)!;
+                        bool populated = (bool)t.GetField("Populated", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(tbl)!;
+                        bool excludeMotion = (bool)t.GetField("ExcludeMotion", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)!.GetValue(tbl)!;
+                        if (isShadows && populated && excludeMotion)
+                        {
+                            foundPopulatedShadowTable = true;
+                            break;
+                        }
+                    }
+                    Assert.True(foundPopulatedShadowTable, "Shadow pass with active SortingGroup and excludeMotionVectorObjects must populate the native shadow draw table");
+                }
             }
             finally
             {
@@ -947,6 +1099,96 @@ public static class DomainLeakProbeRunner
                 Assert.True(windBlock.ReplaceWithBoxedVector(idVec, null, new Vector4(i, i + 1, i + 2, i + 3)));
             Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - windBefore);
             Assert.Equal(new Vector4(63f, 64f, 65f, 66f), windBlock.GetVector(idVec));
+
+            // Matrix slot reclamation on Remove / kind overwrite prevents unbounded m_MatrixValues growth.
+            var matBlock = new MaterialPropertyBlock();
+            int idMatA = Shader.PropertyToID("_TestMatA");
+            int idMatB = Shader.PropertyToID("_TestMatB");
+            var mA = Matrix4x4.Translate(new Vector3(1f, 2f, 3f));
+            var mB = Matrix4x4.Translate(new Vector3(4f, 5f, 6f));
+            var matListField = typeof(MaterialPropertyBlock).GetField("m_MatrixValues", BindingFlags.Instance | BindingFlags.NonPublic);
+            Assert.NotNull(matListField);
+            for (int i = 0; i < 20; i++)
+            {
+                matBlock.SetMatrix(idMatA, mA);
+                matBlock.SetMatrix(idMatB, mB);
+                matBlock.Remove(idMatA);
+                Assert.Equal(mB, matBlock.GetMatrix(idMatB));
+                matBlock.SetFloat(idMatB, 7f);
+            }
+            var matList = (List<Matrix4x4>)matListField.GetValue(matBlock);
+            Assert.NotNull(matList);
+            Assert.Empty(matList);
+
+            // Kind transitions (Float -> Integer, Color -> Vector), Remove, and CopyFrom array-length changes bump m_StructureVersion.
+            var structBlock = new MaterialPropertyBlock();
+            structBlock.SetFloat(idFloat, 1f);
+            int sv0 = structBlock.m_StructureVersion;
+            structBlock.SetInteger(idFloat, 2);
+            Assert.True(structBlock.m_StructureVersion > sv0);
+            sv0 = structBlock.m_StructureVersion;
+            structBlock.SetColor(idColor, Color.red);
+            structBlock.SetVector(idColor, Vector4.one);
+            Assert.True(structBlock.m_StructureVersion > sv0);
+            sv0 = structBlock.m_StructureVersion;
+            structBlock.Remove(idColor);
+            Assert.True(structBlock.m_StructureVersion > sv0);
+
+            // VectorArray / MatrixArray in-place Assign (same length = 0 alloc, different length = structural bump).
+            int idVecArr = Shader.PropertyToID("_TestVecArr");
+            int idMatArr = Shader.PropertyToID("_TestMatArr");
+            var arrSrc = new MaterialPropertyBlock();
+            var arrDst = new MaterialPropertyBlock();
+            var vecArr2 = new[] { Vector4.one, Vector4.zero };
+            var matArr2 = new[] { mA, mB };
+            arrSrc.SetVectorArray(idVecArr, vecArr2);
+            arrSrc.SetMatrixArray(idMatArr, matArr2);
+            arrDst.Assign(arrSrc);
+            vecArr2[0] = new Vector4(5f, 6f, 7f, 8f);
+            arrSrc.SetVectorArray(idVecArr, vecArr2);
+            int dstStructBefore = arrDst.m_StructureVersion;
+            long arrAllocBefore = GC.GetAllocatedBytesForCurrentThread();
+            arrDst.Assign(arrSrc);
+            Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - arrAllocBefore);
+            Assert.Equal(dstStructBefore, arrDst.m_StructureVersion);
+            Assert.Equal(new Vector4(5f, 6f, 7f, 8f), arrDst.GetVectorArray(idVecArr)[0]);
+
+            // CopyFrom with a different array length must bump m_StructureVersion.
+            var arrLen3 = new MaterialPropertyBlock();
+            arrLen3.SetVectorArray(idVecArr, new[] { Vector4.one, Vector4.zero, Vector4.one });
+            int dstStructBeforeCopy = arrDst.m_StructureVersion;
+            arrDst.CopyFrom(arrLen3);
+            Assert.True(arrDst.m_StructureVersion > dstStructBeforeCopy);
+            Assert.Equal(3, arrDst.GetVectorArray(idVecArr).Length);
+
+            // SetTexture(RenderTextureSubElement), SetBuffer / SetConstantBuffer, CopySH / CopyOcclusion parity.
+            var rt = Track(new RenderTexture(4, 4, 16));
+            var subBlock = new MaterialPropertyBlock();
+            subBlock.SetTexture(idTex, rt, RenderTextureSubElement.Color);
+            Assert.Same(rt, subBlock.GetTexture(idTex));
+            Assert.IsType<TextureElement>(subBlock.m_Values[idTex]);
+
+            int idBuf = Shader.PropertyToID("_TestCBuffer");
+            var buf = new GraphicsBuffer(GraphicsBuffer.Target.Constant, 16, 16);
+            try
+            {
+                subBlock.SetConstantBuffer(idBuf, buf, 16, 64);
+                int svBeforeClearRange = subBlock.m_StructureVersion;
+                subBlock.SetBuffer(idBuf, buf);
+                if (Shader.TryGetConstantBufferRangeIds(idBuf, out _, out _))
+                    Assert.True(subBlock.m_StructureVersion > svBeforeClearRange);
+
+                var sh = new SphericalHarmonicsL2();
+                sh.AddAmbientLight(Color.white);
+                subBlock.CopySHCoefficientArraysFrom(new[] { sh });
+                subBlock.CopyProbeOcclusionArrayFrom(new[] { new Vector4(1f, 0.5f, 0.25f, 1f) });
+                Assert.Single(subBlock.GetVectorArray("unity_SHAr"));
+                Assert.Single(subBlock.GetVectorArray("unity_ProbesOcclusion"));
+            }
+            finally
+            {
+                buf.Dispose();
+            }
         }
     }
 }

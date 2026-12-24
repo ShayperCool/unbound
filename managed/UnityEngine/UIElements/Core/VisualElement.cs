@@ -33,9 +33,15 @@ namespace UnityEngine.UIElements
 
         static bool HasCustomFinalizer(Type type)
         {
-            var finalize = type.GetMethod("Finalize",
-                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-            return finalize != null && finalize.DeclaringType != typeof(VisualElement) && finalize.DeclaringType != typeof(object);
+            const System.Reflection.BindingFlags flags =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.DeclaredOnly;
+            for (var t = type; t != null && t != typeof(VisualElement) && t != typeof(object); t = t.BaseType)
+            {
+                var finalize = t.GetMethod("Finalize", flags, null, Type.EmptyTypes, null);
+                if (finalize != null && finalize.GetBaseDefinition().DeclaringType == typeof(object))
+                    return true;
+            }
+            return false;
         }
 
         internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
