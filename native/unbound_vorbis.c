@@ -103,27 +103,31 @@ void *uav_decoder_new(const unsigned char *ident, int ident_len, const unsigned 
     return d;
 }
 
-/* Decodes an audio packet, writing up to `cap` frames of interleaved samples to `out`. Returns the
- * frames written (0 for the first packet, which only primes the overlap), or -1 when the packet
- * does not decode. */
+/* Decodes an audio packet, writing up to `cap` frames of interleaved samples to `out`. Pass
+ * `data == NULL` (or `len == 0`) to drain samples left buffered after a previous call filled
+ * `out`. Returns the frames written (0 for the first packet, which only primes the overlap, or
+ * when no buffered samples remain), or -1 when the packet does not decode. */
 int uav_decode(void *decoder, const unsigned char *data, int len, float *out, int cap) {
     uav_decoder *d = decoder;
-    ogg_packet p;
     float **pcm;
-    int frames, written = 0, channels = d->vi.channels;
-    memset(&p, 0, sizeof p);
-    p.packet = (unsigned char *)data;
-    p.bytes = len;
-    p.granulepos = -1;
-    p.packetno = d->packetno++;
-    if (vorbis_synthesis(&d->vb, &p) != 0 || vorbis_synthesis_blockin(&d->vd, &d->vb) != 0) return -1;
-    while ((frames = vorbis_synthesis_pcmout(&d->vd, &pcm)) > 0) {
+    int frames, written = 0, channels;
+    if (!d || cap < 0 || (cap > 0 && !out)) return -1;
+    channels = d->vi.channels;
+    if (data != NULL && len > 0) {
+        ogg_packet p;
+        memset(&p, 0, sizeof p);
+        p.packet = (unsigned char *)data;
+        p.bytes = len;
+        p.granulepos = -1;
+        p.packetno = d->packetno++;
+        if (vorbis_synthesis(&d->vb, &p) != 0 || vorbis_synthesis_blockin(&d->vd, &d->vb) != 0) return -1;
+    }
+    while (written < cap && (frames = vorbis_synthesis_pcmout(&d->vd, &pcm)) > 0) {
         int take = frames < cap - written ? frames : cap - written;
         for (int i = 0; i < take; i++)
             for (int c = 0; c < channels; c++) out[(written + i) * channels + c] = pcm[c][i];
         written += take;
-        vorbis_synthesis_read(&d->vd, frames);
-        if (written == cap) break;
+        vorbis_synthesis_read(&d->vd, take);
     }
     return written;
 }
