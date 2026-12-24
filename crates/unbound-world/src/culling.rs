@@ -1476,16 +1476,24 @@ fn renderer_obb_inside_spot_planes<const N: usize>(
     }
     let tslot = r.transform_slots[s];
     // SAFETY: `header` is live (scrubbed before free) and `sync_bounds_and_bvh` already updated
-    // non-dynamic renderers' world matrices.
+    // non-dynamic renderers' world matrices. Access through raw pointers + atomic `flags` load so
+    // concurrent propagation never aliases a Rust reference to `TransformHierarchyHeader`.
     let mat = unsafe {
-        let h = &*header;
-        if tslot >= h.count {
+        if tslot >= (*header).count {
             return true;
         }
-        if (*h.node_flags.add(tslot as usize) & NODE_FLAG_WORLD_DIRTY) != 0 {
+        let flags_atomic =
+            &*std::ptr::addr_of!((*header).flags).cast::<std::sync::atomic::AtomicU32>();
+        let hf = flags_atomic.load(std::sync::atomic::Ordering::Acquire);
+        if (hf & hierarchy::HIERARCHY_FLAG_PROPAGATING) != 0 {
             return true;
         }
-        *h.local_to_world.add(tslot as usize)
+        if (hf & hierarchy::HIERARCHY_FLAG_DIRTY) != 0
+            && (*(*header).node_flags.add(tslot as usize) & NODE_FLAG_WORLD_DIRTY) != 0
+        {
+            return true;
+        }
+        *(*header).local_to_world.add(tslot as usize)
     };
     obb_inside_planes(planes, split_plane_count, lc, [lx, ly, lz], &mat)
 }
@@ -3057,9 +3065,7 @@ pub unsafe fn gather_transform_dispatch(
                 }
                 unsafe {
                     if slot < (*h).count {
-                        if (*(*h).node_flags.add(slot as usize) & NODE_FLAG_WORLD_DIRTY) != 0 {
-                            hierarchy::ensure_world(&mut *h, slot, transform_measured);
-                        }
+                        hierarchy::ensure_world_concurrent(h, slot, transform_measured);
                         *out_matrices.add(i) = *(*h).local_to_world.add(slot as usize);
                     } else {
                         *out_matrices.add(i) = crate::math::MAT4_IDENTITY;

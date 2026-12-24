@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 
 use crate::ffi::ffi_guard;
-use crate::hierarchy::{self, NODE_FLAG_ALIVE, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader};
+use crate::hierarchy::{self, NODE_FLAG_ALIVE, TransformHierarchyHeader};
 
 /// Version of [`SkinningApi`]; both Rust and managed sides verify this before installing.
 pub const SKINNING_API_VERSION: u32 = 2;
@@ -526,15 +526,15 @@ pub unsafe fn assemble_bone_matrices_from_transforms(
     for b in 0..n {
         let bone = unsafe { *bones.add(b) };
         let bone_l2w = if !bone.header.is_null() {
-            let h = unsafe { &mut *bone.header };
+            let h = bone.header;
             let slot = bone.slot as usize;
-            if slot < h.count as usize {
-                let nf = unsafe { *h.node_flags.add(slot) };
+            if slot < unsafe { (*h).count } as usize {
+                // SAFETY: `h` is structurally immutable during skinning; `ensure_world_concurrent`
+                // synchronizes via `HIERARCHY_FLAG_PROPAGATING` without forming `&mut *h`.
+                unsafe { hierarchy::ensure_world_concurrent(h, bone.slot, measured_transform) };
+                let nf = unsafe { *(*h).node_flags.add(slot) };
                 if (nf & NODE_FLAG_ALIVE) != 0 {
-                    if (nf & NODE_FLAG_WORLD_DIRTY) != 0 {
-                        unsafe { hierarchy::ensure_world(h, bone.slot, measured_transform) };
-                    }
-                    unsafe { *h.local_to_world.add(slot) }
+                    unsafe { *(*h).local_to_world.add(slot) }
                 } else {
                     r2w
                 }

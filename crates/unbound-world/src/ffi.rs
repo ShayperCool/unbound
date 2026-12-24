@@ -568,8 +568,9 @@ extern "C" fn ensure_world(header: *mut TransformHierarchyHeader, slot: u32, mea
         if header.is_null() {
             return;
         }
-        // SAFETY: caller has exclusive write access to `header`.
-        unsafe { hierarchy::ensure_world(&mut *header, slot, measured != 0) };
+        // SAFETY: `header` is live and structurally immutable; concurrent callers serialize via
+        // `HIERARCHY_FLAG_PROPAGATING` with acquire/release ordering without forming `&mut`.
+        unsafe { hierarchy::ensure_world_concurrent(header, slot, measured != 0) };
     })
 }
 

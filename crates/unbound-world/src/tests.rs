@@ -505,6 +505,113 @@ fn concurrent_read_only_propagation_serializes_cleanly() {
 }
 
 #[test]
+fn concurrent_ensure_world_and_dispatch_and_skinning_serialize_cleanly() {
+    use crate::culling::{TRANSFORM_DISPATCH_GLOBAL_TRS, gather_transform_dispatch};
+    use crate::skinning::{NativeBoneTransform, assemble_bone_matrices_from_transforms};
+    use std::sync::{Arc, Barrier};
+
+    unsafe {
+        let h = hierarchy::create_root(false, 1, 128);
+        for i in 1..128 {
+            hierarchy::append_node(
+                &mut *h,
+                (i - 1) / 2,
+                [1.0, 0.5, -0.25],
+                math::QUAT_IDENTITY,
+                [1.0; 3],
+                0,
+                0,
+                0,
+                i + 1,
+            );
+        }
+
+        let raw = h as usize;
+        for round in 0..16 {
+            let offset = round as f32 * 2.0;
+            *(*h).local_pos = [offset, 0.0, 0.0];
+            hierarchy::mark_subtree_dirty(&mut *h, 0, true);
+
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::with_capacity(8);
+            for tid in 0..8usize {
+                let b = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    let ptr = raw as *mut hierarchy::TransformHierarchyHeader;
+                    b.wait();
+                    match tid % 3 {
+                        0 => {
+                            let target_slot = 127u32 - (tid as u32);
+                            hierarchy::ensure_world_concurrent(ptr, target_slot, true);
+                            assert_eq!(
+                                *(*ptr).node_flags.add(target_slot as usize)
+                                    & NODE_FLAG_WORLD_DIRTY,
+                                0
+                            );
+                            let l2w = *(*ptr).local_to_world.add(target_slot as usize);
+                            // Node 127..120 all lie at depth 7 in binary heap `(i-1)/2` except
+                            // 127 is at depth 7: 127->63->31->15->7->3->1->0 (7 steps).
+                            if target_slot == 127 {
+                                assert!((l2w[12] - (offset + 7.0)).abs() < 1e-5);
+                                assert!((l2w[13] - 3.5).abs() < 1e-5);
+                                assert!((l2w[14] - (-1.75)).abs() < 1e-5);
+                            }
+                        }
+                        1 => {
+                            let hdrs = [ptr, ptr];
+                            let slots = [63u32, 127u32];
+                            let mut mats = [math::MAT4_IDENTITY; 2];
+                            gather_transform_dispatch(
+                                hdrs.as_ptr(),
+                                slots.as_ptr(),
+                                2,
+                                TRANSFORM_DISPATCH_GLOBAL_TRS,
+                                true,
+                                mats.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                            );
+                            assert!((mats[0][12] - (offset + 6.0)).abs() < 1e-5);
+                            assert!((mats[1][12] - (offset + 7.0)).abs() < 1e-5);
+                        }
+                        _ => {
+                            let bones = [NativeBoneTransform {
+                                header: ptr,
+                                slot: 127,
+                                _pad: 0,
+                            }];
+                            let bindposes = [math::MAT4_IDENTITY];
+                            let mut out = [math::MAT4_IDENTITY];
+                            assemble_bone_matrices_from_transforms(
+                                bones.as_ptr(),
+                                bindposes.as_ptr(),
+                                1,
+                                math::MAT4_IDENTITY.as_ptr().cast(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                true,
+                                out.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                false,
+                            );
+                            assert!((out[0][12] - (offset + 7.0)).abs() < 1e-5);
+                        }
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            // After multiple concurrent dirty reads, full propagation must have cleared DIRTY.
+            assert_eq!((*h).flags & HIERARCHY_FLAG_DIRTY, 0);
+        }
+        hierarchy::destroy_header(h);
+    }
+}
+
+#[test]
 fn render_world_ffi_struct_sizes() {
     use crate::culling::*;
     use crate::render_world::NativeLodParams;
