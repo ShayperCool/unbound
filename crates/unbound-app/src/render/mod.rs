@@ -14,6 +14,7 @@ use anyhow::Context;
 use executor::{Presented, PublishedPreviewTexture};
 use pipelines::Pipelines;
 use std::{
+    collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -284,6 +285,100 @@ impl SecondaryWindowSurface {
     }
 }
 
+/// Maximum number of cached `(TextureView, BindGroup)` pairs retained for Editor thumbnail and
+/// published custom-window texture blits. Bounds VRAM while easily covering a full Project Browser
+/// grid and active Inspector previews with zero per-frame GPU handle creation.
+const MAX_PUBLISHED_BLIT_BIND_GROUPS: usize = 256;
+/// Drop cached thumbnail/published blit bind groups that have not been drawn for this many
+/// presented Editor frames (e.g. after navigating away from a Project Browser folder).
+const BLIT_CACHE_IDLE_FRAMES: u64 = 300;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct BlitBindGroupKey {
+    handle: u64,
+    generation: u64,
+    mip: u32,
+    params_idx: usize,
+}
+
+struct BlitBindGroupEntry<V> {
+    value: V,
+    last_used_frame: u64,
+    last_used_tick: u64,
+}
+
+/// Bounded LRU + generation-invalidated cache for published texture blit `TextureView` /
+/// `BindGroup` pairs so steady-state Editor UI frames reuse existing GPU handles instead of
+/// calling `create_view` + `create_bind_group` for every visible thumbnail on every frame.
+struct BlitBindGroupCache<V> {
+    entries: HashMap<BlitBindGroupKey, BlitBindGroupEntry<V>>,
+    max_entries: usize,
+    current_frame: u64,
+    tick: u64,
+}
+
+impl<V> BlitBindGroupCache<V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            max_entries: max_entries.max(1),
+            current_frame: 0,
+            tick: 0,
+        }
+    }
+
+    fn begin_frame(&mut self) {
+        self.current_frame = self.current_frame.saturating_add(1);
+        let current = self.current_frame;
+        self.entries.retain(|_, entry| {
+            current.saturating_sub(entry.last_used_frame) <= BLIT_CACHE_IDLE_FRAMES
+        });
+    }
+
+    fn get_or_insert_with<F>(&mut self, key: BlitBindGroupKey, create: F) -> &V
+    where
+        F: FnOnce() -> V,
+    {
+        self.tick = self.tick.saturating_add(1);
+        let tick = self.tick;
+        let frame = self.current_frame;
+        if self.entries.contains_key(&key) {
+            let entry = self.entries.get_mut(&key).unwrap();
+            entry.last_used_frame = frame;
+            entry.last_used_tick = tick;
+            return &entry.value;
+        }
+        // Immediately release stale generations of the same handle so regenerated thumbnails or
+        // resized render targets never keep old GPU texture views alive.
+        self.entries
+            .retain(|k, _| k.handle != key.handle || k.generation == key.generation);
+        if self.entries.len() >= self.max_entries
+            && let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used_tick)
+                .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest_key);
+        }
+        let value = create();
+        self.entries.insert(
+            key,
+            BlitBindGroupEntry {
+                value,
+                last_used_frame: frame,
+                last_used_tick: tick,
+            },
+        );
+        &self.entries.get(&key).unwrap().value
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 /// Shows the latest complete frame on the window's `wgpu::Surface` and fulfills offscreen window
 /// captures.
 pub struct Presenter {
@@ -296,6 +391,9 @@ pub struct Presenter {
     overlay_format: wgpu::TextureFormat,
     present_mode: PresentMode,
     surface_dirty: bool,
+    /// Set by host `WindowEvent::RedrawRequested` / un-occlusion so the next `present` repaints
+    /// even when the engine's `frame_id` has not advanced.
+    redraw_requested: bool,
     /// On Wayland, windows must present at least once before they are shown.
     needs_initial_present: bool,
     /// Sequence number of `Presented::frame` last submitted to the window surface.
@@ -319,13 +417,12 @@ pub struct Presenter {
     preview_params: Option<wgpu::Buffer>,
     preview_params_bits: Option<[u32; 4]>,
     preview_bind_group: Option<(u64, u64, u32, wgpu::BindGroup)>,
-    /// Per-(gamma_source, srgb_target, top_down, alpha_only_r8) immutable uniform buffers for
-    /// thumbnail blits so multiple thumbnail blits + Inspector preview in one encoder never
-    /// clobber each other.
-    thumbnail_params: [Option<wgpu::Buffer>; 16],
     /// Per-(gamma_source, srgb_target, top_down, alpha_only_r8, channel_mask) immutable uniform
-    /// buffers for published custom-window texture blits (`16 * 7 = 112` combinations).
+    /// buffers for thumbnail and published custom-window texture blits (`16 * 7 = 112` combinations).
     published_params: [Option<wgpu::Buffer>; 112],
+    /// Cached `(TextureView, BindGroup)` pairs keyed by `(handle, generation, mip, params_idx)`
+    /// for Project Browser asset thumbnails and published custom-window textures.
+    published_bind_groups: BlitBindGroupCache<(wgpu::TextureView, wgpu::BindGroup)>,
 }
 
 impl Drop for Presenter {
@@ -394,6 +491,7 @@ impl Presenter {
             overlay_format,
             present_mode,
             surface_dirty: false,
+            redraw_requested: false,
             needs_initial_present: true,
             last_presented_frame: None,
             last_present_attempt: None,
@@ -410,8 +508,8 @@ impl Presenter {
             preview_params: None,
             preview_params_bits: None,
             preview_bind_group: None,
-            thumbnail_params: std::array::from_fn(|_| None),
             published_params: std::array::from_fn(|_| None),
+            published_bind_groups: BlitBindGroupCache::new(MAX_PUBLISHED_BLIT_BIND_GROUPS),
         })
     }
 
@@ -515,6 +613,12 @@ impl Presenter {
         present_mode_uses_hardware_vsync(self.config.present_mode)
     }
 
+    /// Marks the window surface dirty (e.g. on `WindowEvent::RedrawRequested`) so the next
+    /// `present` repaints even if the engine's `frame_id` has not changed.
+    pub fn request_redraw(&mut self) {
+        self.redraw_requested = true;
+    }
+
     /// Notifies the presenter of host window occlusion transitions so an un-occluded window
     /// repaints immediately even if the game is paused on an unchanged frame or a prior
     /// pre-occlusion present attempt refreshed the watchdog timer.
@@ -522,6 +626,7 @@ impl Presenter {
         if !occluded {
             self.last_presented_frame = None;
             self.last_present_attempt = None;
+            self.redraw_requested = true;
         }
     }
 
@@ -808,95 +913,22 @@ impl Presenter {
         target_size: (u32, u32),
         target_format: wgpu::TextureFormat,
     ) -> Option<(u32, u32)> {
-        let fmt = thumb.texture.format();
-        if !matches!(
-            fmt.sample_type(None, Some(self.device.features())),
-            Some(wgpu::TextureSampleType::Float { filterable: true })
-        ) {
-            return None;
-        }
-        let pipeline = self.pipelines.blit(&self.device, target_format);
-        let alpha_only_r8 = thumb.alpha_only && fmt == wgpu::TextureFormat::R8Unorm;
-        let idx = usize::from(thumb.gamma_source)
-            | (usize::from(target_format.is_srgb()) << 1)
-            | (usize::from(thumb.top_down) << 2)
-            | (usize::from(alpha_only_r8) << 3);
-        let params = self.thumbnail_params[idx]
-            .get_or_insert_with(|| {
-                let buf = present_params(&self.device);
-                let mode = published_blit_shader_mode(
-                    thumb.gamma_source,
-                    target_format.is_srgb(),
-                    thumb.top_down,
-                    alpha_only_r8,
-                    0, // RGBA over subtle checkerboard
-                );
-                self.queue
-                    .write_buffer(&buf, 0, bytemuck::cast_slice(&mode));
-                buf
-            })
-            .clone();
-        let view = thumb.texture.create_view(&wgpu::TextureViewDescriptor {
-            label: Some("unbound editor thumbnail view"),
-            dimension: Some(wgpu::TextureViewDimension::D2),
-            base_mip_level: 0,
-            mip_level_count: Some(1),
-            base_array_layer: 0,
-            array_layer_count: Some(1),
-            ..Default::default()
-        });
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("unbound editor thumbnail blit"),
-            layout: &self.pipelines.blit_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: params.as_entire_binding(),
-                },
-            ],
-        });
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("unbound editor thumbnail blit"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target_view,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color {
-                        r: 0.14,
-                        g: 0.14,
-                        b: 0.15,
-                        a: 1.0,
-                    }),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        let present_src = if thumb.is_render_target {
-            (thumb.width.max(1), thumb.height.max(1))
-        } else {
-            target_size
-        };
-        draw_present(
-            &mut pass,
-            (&pipeline, &bind_group),
+        blit_published_texture_cached(
+            &self.device,
+            &self.queue,
+            &mut self.pipelines,
+            &self.sampler,
+            &mut self.published_params,
+            Some(&mut self.published_bind_groups),
+            thumb,
+            encoder,
+            target_view,
             target_size,
-            present_src,
-            false,
-        );
-        Some((thumb.width, thumb.height))
+            target_format,
+            0, // RGBA over subtle checkerboard
+            0,
+        )
+        .map(|(w, h, _)| (w, h))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1121,6 +1153,7 @@ impl Presenter {
                         game_render_stats,
                         cursor_locked,
                     };
+                    self.published_bind_groups.begin_frame();
                     {
                         let mut blitter = PresenterViewportBlitter {
                             presenter: self,
@@ -1137,6 +1170,7 @@ impl Presenter {
                     self.last_present_attempt = Some(Instant::now());
                     self.last_presented_frame = frame.map(|f| f.frame);
                     self.needs_initial_present = false;
+                    self.redraw_requested = false;
                     presented = true;
                 }
             }
@@ -1295,6 +1329,7 @@ impl Presenter {
                 self.present_mode,
                 self.needs_initial_present,
                 reconfigured,
+                self.redraw_requested,
                 frame.as_ref().map(|f| f.frame),
                 self.last_presented_frame,
                 unpresented,
@@ -1430,6 +1465,7 @@ impl Presenter {
         self.queue.present(surface_texture);
         self.last_presented_frame = frame.map(|f| f.frame);
         self.needs_initial_present = false;
+        self.redraw_requested = false;
         true
     }
 
@@ -1594,12 +1630,13 @@ impl crate::overlay::ViewportBlitter for PresenterViewportBlitter<'_> {
             .rev()
             .find(|t| t.handle == expected_handle)
             .or_else(|| self.preview_tex.filter(|p| p.handle == expected_handle))?;
-        blit_published_texture_stateless(
+        blit_published_texture_cached(
             &self.presenter.device,
             &self.presenter.queue,
             &mut self.presenter.pipelines,
             &self.presenter.sampler,
             &mut self.presenter.published_params,
+            Some(&mut self.presenter.published_bind_groups),
             tex,
             encoder,
             target_view,
@@ -1635,16 +1672,18 @@ fn published_blit_shader_mode(
     ]
 }
 
-/// Blits a published texture into `target_view` using a cached per-mode uniform buffer so multiple
-/// textures with different channel masks can safely share one `CommandEncoder` without overwriting
-/// each other's uniform state prior to submission and without per-call GPU buffer allocation.
+/// Blits a published texture into `target_view` using a cached per-mode uniform buffer and
+/// optional bounded `(TextureView, BindGroup)` cache so multiple textures with different channel
+/// masks can safely share one `CommandEncoder` without overwriting each other's uniform state
+/// prior to submission and without per-frame GPU view/bind-group recreation.
 #[allow(clippy::too_many_arguments)]
-fn blit_published_texture_stateless(
+fn blit_published_texture_cached(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     pipelines: &mut Pipelines,
     sampler: &wgpu::Sampler,
     params_cache: &mut [Option<wgpu::Buffer>; 112],
+    bind_group_cache: Option<&mut BlitBindGroupCache<(wgpu::TextureView, wgpu::BindGroup)>>,
     tex: &PublishedPreviewTexture,
     encoder: &mut wgpu::CommandEncoder,
     target_view: &wgpu::TextureView,
@@ -1683,33 +1722,49 @@ fn blit_published_texture_stateless(
             buf
         })
         .clone();
-    let view = tex.texture.create_view(&wgpu::TextureViewDescriptor {
-        label: Some("unbound editor published texture view"),
-        dimension: Some(wgpu::TextureViewDimension::D2),
-        base_mip_level: mip,
-        mip_level_count: Some(1),
-        base_array_layer: 0,
-        array_layer_count: Some(1),
-        ..Default::default()
-    });
-    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-        label: Some("unbound editor published texture blit"),
-        layout: &pipelines.blit_layout,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&view),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: wgpu::BindingResource::Sampler(sampler),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: params.as_entire_binding(),
-            },
-        ],
-    });
+    let create_view_and_bg = || {
+        let view = tex.texture.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("unbound editor published texture view"),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            base_mip_level: mip,
+            mip_level_count: Some(1),
+            base_array_layer: 0,
+            array_layer_count: Some(1),
+            ..Default::default()
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("unbound editor published texture blit"),
+            layout: &pipelines.blit_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params.as_entire_binding(),
+                },
+            ],
+        });
+        (view, bg)
+    };
+    let uncached;
+    let bind_group = if let Some(cache) = bind_group_cache {
+        let key = BlitBindGroupKey {
+            handle: tex.handle,
+            generation: tex.generation,
+            mip,
+            params_idx: cache_idx,
+        };
+        &cache.get_or_insert_with(key, create_view_and_bg).1
+    } else {
+        uncached = create_view_and_bg();
+        &uncached.1
+    };
     let clear = if channel_mask == 6 {
         wgpu::Color::TRANSPARENT
     } else {
@@ -1844,33 +1899,35 @@ fn should_present_overlay(
 /// Decides whether `Presenter::present` should acquire a swapchain texture and submit a present
 /// on this loop iteration.
 ///
-/// - Startup (`needs_initial_present`) and surface reconfiguration (`reconfigured`) always present
-///   so the window maps and reflects resizes/mode switches immediately.
-/// - [`PresentMode::AutoVsync`] always presents every frame when a frame is available so vertical
-///   sync continues pacing the frame loop.
-/// - [`PresentMode::AutoNoVsync`] skips presenting when no newer frame has been produced since the
-///   last present, or while [`metal_drawable_busy`] reports an in-flight drawable awaiting
-///   compositor presentation.
+/// - Startup (`needs_initial_present`), surface reconfiguration (`reconfigured`), and explicit
+///   window redraws (`window_dirty`, e.g. `RedrawRequested` / un-occlusion) always present so the
+///   window maps and repaints immediately.
+/// - Both [`PresentMode::AutoVsync`] and [`PresentMode::AutoNoVsync`] skip re-presenting a stale
+///   frame when the render thread has not produced a newer `frame_id` since the last present.
+/// - [`PresentMode::AutoNoVsync`] additionally skips while [`metal_drawable_busy`] reports an
+///   in-flight drawable awaiting compositor presentation.
+#[allow(clippy::too_many_arguments)]
 fn should_present_surface(
     present_mode: PresentMode,
     needs_initial_present: bool,
     reconfigured: bool,
+    window_dirty: bool,
     frame_id: Option<u64>,
     last_presented_frame: Option<u64>,
     unpresented_drawables: u32,
     since_last_present: Option<Duration>,
 ) -> bool {
-    if needs_initial_present || reconfigured {
+    if needs_initial_present || reconfigured || window_dirty {
         return true;
     }
     let Some(frame_id) = frame_id else {
         return false;
     };
-    if present_mode == PresentMode::AutoVsync {
-        return true;
-    }
     if last_presented_frame == Some(frame_id) {
         return false;
+    }
+    if present_mode == PresentMode::AutoVsync {
+        return true;
     }
     !metal_drawable_busy(present_mode, unpresented_drawables, since_last_present)
 }
@@ -2406,12 +2463,13 @@ impl crate::overlay::ViewportBlitter for HeadlessOverlayBlitter<'_> {
         if expected_handle != 0 && preview.handle != expected_handle {
             return None;
         }
-        blit_published_texture_stateless(
+        blit_published_texture_cached(
             self.device,
             self.queue,
             self.pipelines,
             self.sampler,
             &mut self.published_params,
+            None,
             preview,
             encoder,
             target_view,
@@ -2438,12 +2496,13 @@ impl crate::overlay::ViewportBlitter for HeadlessOverlayBlitter<'_> {
             .iter()
             .rev()
             .find(|t| t.handle == expected_handle)?;
-        blit_published_texture_stateless(
+        blit_published_texture_cached(
             self.device,
             self.queue,
             self.pipelines,
             self.sampler,
             &mut self.published_params,
+            None,
             thumb,
             encoder,
             target_view,
@@ -2486,12 +2545,13 @@ impl crate::overlay::ViewportBlitter for HeadlessOverlayBlitter<'_> {
             .rev()
             .find(|t| t.handle == expected_handle)
             .or_else(|| self.preview_tex.filter(|p| p.handle == expected_handle))?;
-        blit_published_texture_stateless(
+        blit_published_texture_cached(
             self.device,
             self.queue,
             self.pipelines,
             self.sampler,
             &mut self.published_params,
+            None,
             tex,
             encoder,
             target_view,
@@ -2720,11 +2780,12 @@ mod tests {
     }
 
     #[test]
-    fn should_present_surface_paces_no_vsync_without_altering_vsync() {
+    fn should_present_surface_skips_stale_frames_for_both_vsync_and_no_vsync() {
         // Startup initial present always runs even before a frame exists.
         assert!(should_present_surface(
             PresentMode::AutoNoVsync,
             true,
+            false,
             false,
             None,
             None,
@@ -2735,27 +2796,52 @@ mod tests {
             PresentMode::AutoNoVsync,
             false,
             false,
+            false,
             None,
             None,
             0,
             None,
         ));
 
-        // AutoVsync preserves existing every-frame presentation even with in-flight drawables
-        // or unchanged frame ids.
+        // AutoVsync skips re-presenting a stale frame when frame_id has not advanced and the
+        // window itself is not dirty.
+        assert!(!should_present_surface(
+            PresentMode::AutoVsync,
+            false,
+            false,
+            false,
+            Some(5),
+            Some(5),
+            0,
+            Some(Duration::from_millis(2)),
+        ));
+        // AutoVsync presents immediately when frame_id advances (even with in-flight drawables)
+        // or when the window itself requested a redraw (`window_dirty == true`).
         assert!(should_present_surface(
             PresentMode::AutoVsync,
             false,
             false,
-            Some(5),
+            false,
+            Some(6),
             Some(5),
             2,
+            Some(Duration::from_millis(2)),
+        ));
+        assert!(should_present_surface(
+            PresentMode::AutoVsync,
+            false,
+            false,
+            true,
+            Some(5),
+            Some(5),
+            0,
             Some(Duration::from_millis(2)),
         ));
 
         // AutoNoVsync skips duplicate frames and skips while a previous drawable is unpresented.
         assert!(should_present_surface(
             PresentMode::AutoNoVsync,
+            false,
             false,
             false,
             Some(6),
@@ -2767,6 +2853,7 @@ mod tests {
             PresentMode::AutoNoVsync,
             false,
             false,
+            false,
             Some(5),
             Some(5),
             0,
@@ -2774,6 +2861,7 @@ mod tests {
         ));
         assert!(!should_present_surface(
             PresentMode::AutoNoVsync,
+            false,
             false,
             false,
             Some(6),
@@ -2788,6 +2876,7 @@ mod tests {
             PresentMode::AutoNoVsync,
             false,
             false,
+            false,
             Some(6),
             Some(5),
             1,
@@ -2795,6 +2884,7 @@ mod tests {
         ));
         assert!(should_present_surface(
             PresentMode::AutoNoVsync,
+            false,
             false,
             false,
             Some(6),
@@ -2808,11 +2898,90 @@ mod tests {
             PresentMode::AutoNoVsync,
             false,
             true,
+            false,
             Some(5),
             Some(5),
             1,
             Some(Duration::from_millis(1)),
         ));
+    }
+
+    #[test]
+    fn blit_bind_group_cache_reuses_handles_evicts_stale_generations_and_bounds_entries() {
+        let mut cache = BlitBindGroupCache::<u32>::new(3);
+        let mut creates = 0u32;
+        let key = |handle, generation, mip, params_idx| BlitBindGroupKey {
+            handle,
+            generation,
+            mip,
+            params_idx,
+        };
+
+        // Repeated steady-state lookups across frames reuse the cached entry with zero creates.
+        let k1 = key(10, 1, 0, 0);
+        let v1 = *cache.get_or_insert_with(k1, || {
+            creates += 1;
+            creates
+        });
+        assert_eq!(v1, 1);
+        for _ in 0..10 {
+            cache.begin_frame();
+            let hit = *cache.get_or_insert_with(k1, || {
+                creates += 1;
+                creates
+            });
+            assert_eq!(hit, 1);
+        }
+        assert_eq!(
+            creates, 1,
+            "steady-state frames must reuse cached bind group"
+        );
+
+        // Same handle with a newer generation evicts the old generation immediately.
+        let k1_v2 = key(10, 2, 0, 0);
+        let v2 = *cache.get_or_insert_with(k1_v2, || {
+            creates += 1;
+            creates
+        });
+        assert_eq!(v2, 2);
+        assert_eq!(
+            cache.len(),
+            1,
+            "stale generation must be evicted on replace"
+        );
+
+        // LRU cap evicts the least-recently-used entry when exceeding max_entries.
+        let k2 = key(20, 1, 0, 0);
+        let k3 = key(30, 1, 0, 0);
+        let k4 = key(40, 1, 0, 0);
+        let _ = *cache.get_or_insert_with(k2, || {
+            creates += 1;
+            creates
+        });
+        let _ = *cache.get_or_insert_with(k3, || {
+            creates += 1;
+            creates
+        });
+        // Touch k1_v2 so k2 becomes the LRU victim.
+        let _ = *cache.get_or_insert_with(k1_v2, || panic!("k1_v2 should still be cached"));
+        let _ = *cache.get_or_insert_with(k4, || {
+            creates += 1;
+            creates
+        });
+        assert_eq!(cache.len(), 3);
+        assert!(cache.entries.contains_key(&k1_v2));
+        assert!(
+            !cache.entries.contains_key(&k2),
+            "LRU entry must be evicted"
+        );
+        assert!(cache.entries.contains_key(&k3));
+        assert!(cache.entries.contains_key(&k4));
+
+        // Idle frames beyond BLIT_CACHE_IDLE_FRAMES prune unreferenced entries.
+        for _ in 0..=BLIT_CACHE_IDLE_FRAMES {
+            cache.begin_frame();
+        }
+        assert_eq!(cache.len(), 0, "idle entries past cutoff must be pruned");
     }
 
     #[test]
@@ -3033,6 +3202,7 @@ mod tests {
                 let since = last_present_attempt.map(|t: Instant| t.elapsed());
                 if should_present_surface(
                     PresentMode::AutoNoVsync,
+                    false,
                     false,
                     false,
                     Some(frame_id),

@@ -944,6 +944,9 @@ fn run_internal(
         published_monitor: None,
         last_overlay_vsync: None,
         frame_pacer: FramePacer::default(),
+        last_activity_at: Instant::now(),
+        last_hierarchy_rev: unbound_runtime::hierarchy_revision(),
+        last_play_state_flags: unbound_runtime::play_state_flags(),
         caches_flushed: false,
         exiting: false,
         error: None,
@@ -1012,8 +1015,14 @@ struct App {
     published_monitor: Option<PublishedMonitor>,
     /// Most recent Editor overlay VSync override observed during `drive()`.
     last_overlay_vsync: Option<bool>,
-    /// Post-present frame pacer so sleep runs after swapchain presentation and outside `CPU main`.
+    /// Post-present frame pacer scheduling `ControlFlow::WaitUntil` deadlines without blocking
+    /// or spinning the `winit` event-loop thread.
     frame_pacer: FramePacer,
+    /// Last timestamp of user input, window event, play-state change, or hierarchy mutation so
+    /// an idle Editor drops out of `ControlFlow::Poll` into low-power `ControlFlow::WaitUntil`.
+    last_activity_at: Instant,
+    last_hierarchy_rev: u64,
+    last_play_state_flags: u8,
     caches_flushed: bool,
     exiting: bool,
     error: Option<anyhow::Error>,
@@ -1181,6 +1190,7 @@ impl ApplicationHandler for App {
         if self.exiting {
             return;
         }
+        self.last_activity_at = Instant::now();
         let Some(window) = self.window.clone() else {
             return;
         };
@@ -1249,6 +1259,11 @@ impl ApplicationHandler for App {
             WindowEvent::Occluded(occluded) => {
                 if let Some(presenter) = self.presenter.as_mut() {
                     presenter.on_occluded(occluded);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(presenter) = self.presenter.as_mut() {
+                    presenter.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput {
@@ -1355,6 +1370,7 @@ impl ApplicationHandler for App {
             return;
         }
         if let DeviceEvent::MouseMotion { delta: (x, y) } = event {
+            self.last_activity_at = Instant::now();
             self.pending_mouse_motion
                 .push(Vec2::new(x as f32, y as f32));
         }
@@ -1364,32 +1380,45 @@ impl ApplicationHandler for App {
         if self.exiting || self.window.is_none() {
             return;
         }
-        self.step(event_loop);
-        if self.exiting {
-            return;
-        }
-        let main_minimized =
-            self.window_state.physical_width == 0 || self.window_state.physical_height == 0;
-        let all_secondary_minimized = self
-            .secondary_windows
-            .values()
-            .all(|h| h.state.physical_width == 0 || h.state.physical_height == 0);
-        let minimized = main_minimized && all_secondary_minimized;
+        let minimized = self.all_windows_minimized();
         let waiting_for_captures = self
             .settings
             .frames
             .is_some_and(|limit| self.driver.frames >= limit);
-        if waiting_for_captures {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(2),
-            ));
-        } else if minimized {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(
-                Instant::now() + Duration::from_millis(16),
-            ));
-        } else {
-            event_loop.set_control_flow(ControlFlow::Poll);
+        let now = Instant::now();
+        if let Some(deadline) = should_defer_step_for_pacer(
+            self.frame_pacer.pending_deadline(now),
+            self.display_dirty,
+            self.driver.quit_requested,
+            minimized,
+            waiting_for_captures,
+        ) {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            return;
         }
+        let _ = self.frame_pacer.take_ready(now);
+        self.step(event_loop);
+        if self.exiting {
+            return;
+        }
+        let minimized = self.all_windows_minimized();
+        let waiting_for_captures = self
+            .settings
+            .frames
+            .is_some_and(|limit| self.driver.frames >= limit);
+        let after_step = Instant::now();
+        let editor_idle = self.check_editor_idle(after_step);
+        if editor_idle {
+            self.frame_pacer.reset();
+        }
+        let pacer_deadline = self.frame_pacer.pending_deadline(after_step);
+        event_loop.set_control_flow(choose_event_loop_control_flow(
+            after_step,
+            waiting_for_captures,
+            minimized,
+            editor_idle,
+            pacer_deadline,
+        ));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -1400,6 +1429,49 @@ impl ApplicationHandler for App {
 }
 
 impl App {
+    fn all_windows_minimized(&self) -> bool {
+        let main_minimized =
+            self.window_state.physical_width == 0 || self.window_state.physical_height == 0;
+        let all_secondary_minimized = self
+            .secondary_windows
+            .values()
+            .all(|h| h.state.physical_width == 0 || h.state.physical_height == 0);
+        main_minimized && all_secondary_minimized
+    }
+
+    fn check_editor_idle(&mut self, now: Instant) -> bool {
+        if self.overlay.is_none() {
+            return false;
+        }
+        let hierarchy_rev = unbound_runtime::hierarchy_revision();
+        let play_flags = unbound_runtime::play_state_flags();
+        if hierarchy_rev != self.last_hierarchy_rev || play_flags != self.last_play_state_flags {
+            self.last_hierarchy_rev = hierarchy_rev;
+            self.last_play_state_flags = play_flags;
+            self.last_activity_at = now;
+        }
+        let has_active_inputs = !self.pressed_keys.is_empty()
+            || self.pressed_mouse_buttons != 0
+            || !self.pending_events.is_empty()
+            || !self.pending_mouse_motion.is_empty()
+            || self.pending_scroll != Vec2::ZERO
+            || self.driver.quit_requested;
+        let has_frame_limit_or_capture = self.settings.frames.is_some()
+            || self.settings.screenshot.is_some()
+            || self.settings.pending.load(Ordering::Relaxed) > 0;
+        is_editor_idle(EditorIdleInput {
+            is_editor: true,
+            play_state_flags: play_flags,
+            has_active_inputs,
+            display_dirty: self.display_dirty,
+            frames_rendered: u64::from(self.driver.frames),
+            has_frame_limit_or_capture,
+            notify_hub_on_present: self.notify_hub_on_present,
+            wall_clock_paced: self.driver.inner.is_wall_clock_paced(),
+            since_last_activity: now.saturating_duration_since(self.last_activity_at),
+        })
+    }
+
     fn release_window_resources(&mut self) {
         // Always drop secondary wgpu surfaces before their winit windows (and before the main
         // overlay/presenter/window) on the main thread so Vulkan/Metal/EGL teardown is clean.
@@ -1638,6 +1710,9 @@ impl App {
         };
         self.window_commands_scratch.clear();
         overlay.drain_window_commands(&mut self.window_commands_scratch);
+        if !self.window_commands_scratch.is_empty() {
+            self.last_activity_at = Instant::now();
+        }
         if self.window_commands_scratch.is_empty() {
             return;
         }
@@ -2107,7 +2182,10 @@ impl App {
                 host_refresh_hz,
                 presented_with_hardware_vsync,
             );
-            self.frame_pacer.pace(step_start, period);
+            // Schedule the next frame deadline for `about_to_wait`'s `ControlFlow::WaitUntil`
+            // instead of blocking or spinning the `winit` event-loop thread inside `step()`.
+            self.frame_pacer
+                .schedule_next(step_start, Instant::now(), period);
         } else {
             self.frame_pacer.reset();
         }
@@ -3755,17 +3833,110 @@ pub(crate) fn post_present_frame_period(
     ))
 }
 
+/// Grace period after the last input, play-state change, or hierarchy edit before an idle Editor
+/// drops from `ControlFlow::Poll` into low-power `ControlFlow::WaitUntil`, giving UI hover/fade
+/// animations time to settle cleanly.
+const EDITOR_IDLE_GRACE: Duration = Duration::from_millis(500);
+/// Background wake interval for an idle Editor so MCP/IPC requests and file watchers are still
+/// serviced promptly while idle CPU usage stays near zero.
+const EDITOR_IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// Release a `WaitUntil` pacer deadline when within this slack so minor OS timer jitter does not
+/// trigger extra wakeups; `FramePacer::compute_deadline` anchors the next frame to `prev + period`
+/// so long-term average FPS remains exact.
+const FRAME_PACER_READY_SLACK: Duration = Duration::from_micros(250);
+
+/// Snapshot of Editor liveness signals evaluated in `about_to_wait`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct EditorIdleInput {
+    pub is_editor: bool,
+    pub play_state_flags: u8,
+    pub has_active_inputs: bool,
+    pub display_dirty: bool,
+    pub frames_rendered: u64,
+    pub has_frame_limit_or_capture: bool,
+    pub notify_hub_on_present: bool,
+    pub wall_clock_paced: bool,
+    pub since_last_activity: Duration,
+}
+
+/// Returns `true` when `unbound edit` is idle (not actively playing, no held/pending input, no
+/// recent hierarchy/state changes, and past [`EDITOR_IDLE_GRACE`]) so `about_to_wait` can sleep
+/// via `ControlFlow::WaitUntil` instead of burning CPU in `ControlFlow::Poll`.
+pub(crate) fn is_editor_idle(input: EditorIdleInput) -> bool {
+    if !input.is_editor {
+        return false;
+    }
+    let play_active = (input.play_state_flags
+        & (unbound_runtime::FRAME_STATUS_PLAYING | unbound_runtime::FRAME_STATUS_ENTERING_PLAY))
+        != 0
+        && (input.play_state_flags & unbound_runtime::FRAME_STATUS_PAUSED) == 0;
+    if play_active
+        || input.has_active_inputs
+        || input.display_dirty
+        || input.frames_rendered < 10
+        || input.has_frame_limit_or_capture
+        || input.notify_hub_on_present
+        || !input.wall_clock_paced
+    {
+        return false;
+    }
+    input.since_last_activity >= EDITOR_IDLE_GRACE
+}
+
+/// Returns `Some(deadline)` when `about_to_wait` should defer `step()` until the scheduled
+/// [`FramePacer`] deadline via `ControlFlow::WaitUntil` (still letting `winit` deliver OS input
+/// events immediately without blocking the event loop). Urgent resize/close/capture states bypass
+/// deferral so they execute immediately.
+pub(crate) fn should_defer_step_for_pacer(
+    pacer_deadline: Option<Instant>,
+    display_dirty: bool,
+    quit_requested: bool,
+    minimized: bool,
+    waiting_for_captures: bool,
+) -> Option<Instant> {
+    if display_dirty || quit_requested || minimized || waiting_for_captures {
+        return None;
+    }
+    pacer_deadline
+}
+
+/// Selects the `winit` event-loop `ControlFlow` after `step()` finishes.
+pub(crate) fn choose_event_loop_control_flow(
+    now: Instant,
+    waiting_for_captures: bool,
+    minimized: bool,
+    editor_idle: bool,
+    pacer_deadline: Option<Instant>,
+) -> ControlFlow {
+    if waiting_for_captures {
+        ControlFlow::WaitUntil(now + Duration::from_millis(2))
+    } else if minimized {
+        ControlFlow::WaitUntil(now + Duration::from_millis(16))
+    } else if editor_idle {
+        ControlFlow::WaitUntil(now + EDITOR_IDLE_POLL_INTERVAL)
+    } else if let Some(deadline) = pacer_deadline {
+        ControlFlow::WaitUntil(deadline)
+    } else {
+        ControlFlow::Poll
+    }
+}
+
 /// Post-present wall-clock frame pacer for desktop windowed hosts.
+///
+/// Schedules deadlines consumed by `about_to_wait`'s `ControlFlow::WaitUntil` so the `winit`
+/// event-loop thread never blocks in `thread::sleep` or burns CPU in a `yield_now()` spin loop.
 #[derive(Debug, Default)]
 pub(crate) struct FramePacer {
     next_frame_at: Option<Instant>,
     last_period: Option<Duration>,
+    pending_deadline: Option<Instant>,
 }
 
 impl FramePacer {
     pub(crate) fn reset(&mut self) {
         self.next_frame_at = None;
         self.last_period = None;
+        self.pending_deadline = None;
     }
 
     /// Computes the next frame deadline (if any) for a step that began at `step_start` and
@@ -3801,22 +3972,46 @@ impl FramePacer {
         }
     }
 
-    /// Sleeps until the scheduled next-frame deadline using a coarse OS sleep plus a short
-    /// spin-yield tail for sub-millisecond pacing precision.
+    /// Non-blocking: records the next frame deadline for `ControlFlow::WaitUntil` without sleeping
+    /// or spinning the event-loop thread.
+    pub(crate) fn schedule_next(
+        &mut self,
+        step_start: Instant,
+        now: Instant,
+        period: Option<Duration>,
+    ) -> Option<Instant> {
+        let deadline = self.compute_deadline(step_start, now, period);
+        self.pending_deadline = deadline;
+        deadline
+    }
+
+    /// Returns the active future deadline if more than [`FRAME_PACER_READY_SLACK`] remains.
+    pub(crate) fn pending_deadline(&self, now: Instant) -> Option<Instant> {
+        self.pending_deadline
+            .filter(|&deadline| deadline.saturating_duration_since(now) > FRAME_PACER_READY_SLACK)
+    }
+
+    /// Consumes the pending deadline once `now` has reached it (within [`FRAME_PACER_READY_SLACK`]).
+    pub(crate) fn take_ready(&mut self, now: Instant) -> bool {
+        if self.pending_deadline(now).is_some() {
+            return false;
+        }
+        self.pending_deadline = None;
+        true
+    }
+
+    /// Blocking sleep fallback used by wall-clock tests without any `yield_now()` spin loop.
+    #[cfg(test)]
     pub(crate) fn pace(&mut self, step_start: Instant, period: Option<Duration>) {
-        const SLEEP_MARGIN: Duration = Duration::from_micros(1500);
-        const MIN_SLEEP: Duration = Duration::from_micros(2000);
         let now = Instant::now();
-        let Some(deadline) = self.compute_deadline(step_start, now, period) else {
+        let Some(deadline) = self.schedule_next(step_start, now, period) else {
             return;
         };
         let wait = deadline.saturating_duration_since(now);
-        if wait > MIN_SLEEP {
-            std::thread::sleep(wait - SLEEP_MARGIN);
+        if !wait.is_zero() {
+            std::thread::sleep(wait);
         }
-        while Instant::now() < deadline {
-            std::thread::yield_now();
-        }
+        self.pending_deadline = None;
     }
 }
 
@@ -4143,6 +4338,123 @@ mod present_mode_tests {
         assert!(!should_run_post_present_pacer(true, false, true));
         assert!(!should_run_post_present_pacer(false, true, true));
         assert!(!should_run_post_present_pacer(false, false, false));
+    }
+
+    #[test]
+    fn frame_pacer_schedules_non_blocking_wait_until_deadlines_without_spinning() {
+        use super::{FramePacer, choose_event_loop_control_flow, should_defer_step_for_pacer};
+        use std::time::{Duration, Instant};
+        use winit::event_loop::ControlFlow;
+
+        let mut pacer = FramePacer::default();
+        let period = Duration::from_secs_f64(1.0 / 60.0);
+        let t0 = Instant::now();
+        let after_step = t0 + Duration::from_millis(2);
+        let deadline = pacer
+            .schedule_next(t0, after_step, Some(period))
+            .expect("60 FPS step should schedule a future WaitUntil deadline");
+
+        // ControlFlow switches to WaitUntil(deadline) instead of Poll, and an early wake
+        // (e.g. mouse move) defers step() until the deadline unless display is dirty or exiting.
+        assert_eq!(
+            choose_event_loop_control_flow(
+                after_step,
+                false,
+                false,
+                false,
+                pacer.pending_deadline(after_step)
+            ),
+            ControlFlow::WaitUntil(deadline)
+        );
+        let mid = t0 + Duration::from_millis(8);
+        assert_eq!(
+            should_defer_step_for_pacer(pacer.pending_deadline(mid), false, false, false, false),
+            Some(deadline)
+        );
+        assert!(!pacer.take_ready(mid));
+        // Urgent resize/display_dirty or quit bypasses deferral immediately.
+        assert_eq!(
+            should_defer_step_for_pacer(pacer.pending_deadline(mid), true, false, false, false),
+            None
+        );
+        assert_eq!(
+            should_defer_step_for_pacer(pacer.pending_deadline(mid), false, true, false, false),
+            None
+        );
+
+        // Once the deadline arrives (within slack), take_ready consumes it cleanly.
+        assert!(pacer.take_ready(deadline));
+        assert_eq!(pacer.pending_deadline(deadline), None);
+    }
+
+    #[test]
+    fn idle_editor_switches_control_flow_from_poll_to_wait_until() {
+        use super::{
+            EDITOR_IDLE_GRACE, EDITOR_IDLE_POLL_INTERVAL, EditorIdleInput,
+            choose_event_loop_control_flow, is_editor_idle,
+        };
+        use std::time::{Duration, Instant};
+        use winit::event_loop::ControlFlow;
+
+        let base_idle = EditorIdleInput {
+            is_editor: true,
+            play_state_flags: 0,
+            has_active_inputs: false,
+            display_dirty: false,
+            frames_rendered: 30,
+            has_frame_limit_or_capture: false,
+            notify_hub_on_present: false,
+            wall_clock_paced: true,
+            since_last_activity: EDITOR_IDLE_GRACE,
+        };
+        assert!(is_editor_idle(base_idle));
+
+        let now = Instant::now();
+        assert_eq!(
+            choose_event_loop_control_flow(now, false, false, true, None),
+            ControlFlow::WaitUntil(now + EDITOR_IDLE_POLL_INTERVAL)
+        );
+        // Active player (non-editor) never enters Editor idle sleep.
+        assert!(!is_editor_idle(EditorIdleInput {
+            is_editor: false,
+            ..base_idle
+        }));
+        // Recent user input / animation grace window keeps full responsiveness.
+        assert!(!is_editor_idle(EditorIdleInput {
+            since_last_activity: Duration::from_millis(100),
+            ..base_idle
+        }));
+        // Active Play Mode or entering Play Mode never idles; paused Play Mode can idle.
+        assert!(!is_editor_idle(EditorIdleInput {
+            play_state_flags: unbound_runtime::FRAME_STATUS_PLAYING,
+            ..base_idle
+        }));
+        assert!(!is_editor_idle(EditorIdleInput {
+            play_state_flags: unbound_runtime::FRAME_STATUS_ENTERING_PLAY,
+            ..base_idle
+        }));
+        assert!(is_editor_idle(EditorIdleInput {
+            play_state_flags: unbound_runtime::FRAME_STATUS_PLAYING
+                | unbound_runtime::FRAME_STATUS_PAUSED,
+            ..base_idle
+        }));
+        // Held input, dirty display, startup warm-up, or capture runs never idle.
+        assert!(!is_editor_idle(EditorIdleInput {
+            has_active_inputs: true,
+            ..base_idle
+        }));
+        assert!(!is_editor_idle(EditorIdleInput {
+            display_dirty: true,
+            ..base_idle
+        }));
+        assert!(!is_editor_idle(EditorIdleInput {
+            frames_rendered: 5,
+            ..base_idle
+        }));
+        assert!(!is_editor_idle(EditorIdleInput {
+            has_frame_limit_or_capture: true,
+            ..base_idle
+        }));
     }
 }
 
