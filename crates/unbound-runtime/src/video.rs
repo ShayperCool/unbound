@@ -8,8 +8,9 @@ use std::collections::HashMap;
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value as Json, json};
@@ -177,69 +178,443 @@ impl AlphaDecoder {
     }
 }
 
-struct Decoder {
+/// Maximum number of decoded raw video frames prefetched ahead by a decoder's background thread.
+const VIDEO_PREFETCH_FRAMES: usize = 3;
+/// Maximum number of raw frame buffers retained in a decoder's reusable buffer pool.
+const VIDEO_BUFFER_POOL_CAP: usize = VIDEO_PREFETCH_FRAMES + 2;
+
+/// Sequential raw-frame stream consumed by a decoder's background reader thread.
+trait VideoPipe: Send {
+    /// Reads exactly one frame's worth of planar bytes into `buf`; returns `false` on EOF/error.
+    fn read_frame(&mut self, buf: &mut [u8]) -> bool;
+}
+
+struct FfmpegPipe {
+    stdout: ChildStdout,
+}
+
+impl VideoPipe for FfmpegPipe {
+    fn read_frame(&mut self, buf: &mut [u8]) -> bool {
+        self.stdout.read_exact(buf).is_ok()
+    }
+}
+
+type PipeOpener = Arc<
+    dyn Fn(&str, i64, f64, AlphaDecoder, &Mutex<Option<Child>>) -> Result<Box<dyn VideoPipe>>
+        + Send
+        + Sync,
+>;
+
+fn kill_and_wait_child(slot: &Mutex<Option<Child>>) {
+    let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(mut child) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn ffmpeg_pipe_opener() -> PipeOpener {
+    Arc::new(|path, frame, fps, alpha, active_child| {
+        kill_and_wait_child(active_child);
+        let time = frame.max(0) as f64 / fps.max(1e-6);
+        let mut command = Command::new("ffmpeg");
+        command.args(["-v", "error", "-nostdin", "-ss", &format!("{time:.6}")]);
+        if let AlphaDecoder::Explicit(decoder) = alpha {
+            command.args(["-c:v", decoder]);
+        }
+        let pixels = if alpha.has_alpha() {
+            "yuva420p"
+        } else {
+            "yuv420p"
+        };
+        let mut child = command
+            .args(["-i", path])
+            .args(["-an", "-f", "rawvideo", "-pix_fmt", pixels, "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context(
+                "Unbound plays video through ffmpeg; `ffmpeg` could not be run (is ffmpeg installed?)",
+            )?;
+        let stdout = child.stdout.take().context("no ffmpeg output")?;
+        let displaced = active_child
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(child);
+        if let Some(mut old) = displaced {
+            let _ = old.kill();
+            let _ = old.wait();
+        }
+        Ok(Box::new(FfmpegPipe { stdout }))
+    })
+}
+
+#[derive(Default)]
+struct DecoderShared {
+    /// Monotonic generation bumped on every start/seek request.
+    generation: u64,
+    /// Pending start/seek frame requested by the caller.
+    seek_target: Option<i64>,
+    /// Generation the background reader is currently streaming.
+    active_gen: u64,
+    /// Next frame index the active pipe is expected to emit.
+    stream_next: i64,
+    /// Whether the background reader currently owns an active pipe.
+    pipe_running: bool,
+    /// Prefetched `(frame_index, raw_planar_bytes)` for `active_gen`.
+    ready: VecDeque<(i64, Vec<u8>)>,
+    /// Reusable raw frame buffers so steady-state playback avoids ~12 MB per-frame alloc/free.
+    free_buffers: Vec<Vec<u8>>,
+    /// Generation that reached EOF without a subsequent seek.
+    eof_gen: Option<u64>,
+    /// Spawn error for `generation`, delivered once to the waiting caller.
+    error: Option<(u64, String)>,
+}
+
+impl DecoderShared {
+    fn recycle(&mut self, buf: Vec<u8>, expected_len: usize) {
+        if buf.len() == expected_len && self.free_buffers.len() < VIDEO_BUFFER_POOL_CAP {
+            self.free_buffers.push(buf);
+        }
+    }
+
+    fn recycle_ready(&mut self, expected_len: usize) {
+        while let Some((_, buf)) = self.ready.pop_front() {
+            self.recycle(buf, expected_len);
+        }
+    }
+}
+
+struct DecoderInner {
     path: String,
     width: usize,
     height: usize,
     fps: f64,
     /// Whether and how the stream's alpha plane is decoded alongside YUV.
     alpha: AlphaDecoder,
-    process: Option<(Child, ChildStdout)>,
-    /// The frame the process writes next.
-    next: i64,
+    frame_bytes: usize,
+    opener: PipeOpener,
+    shared: Mutex<DecoderShared>,
+    cv: Condvar,
+    /// Active `ffmpeg` child stored separately from `shared` so shutdown/seek can kill & reap it
+    /// immediately to unblock a pending `read_exact` without holding `shared`.
+    active_child: Mutex<Option<Child>>,
+    shutdown: AtomicBool,
+}
+
+impl DecoderInner {
+    fn kill_active_child(&self) {
+        kill_and_wait_child(&self.active_child);
+    }
+
+    fn worker_loop(self: Arc<Self>) {
+        let mut pipe: Option<Box<dyn VideoPipe>> = None;
+        let mut pipe_gen: u64 = 0;
+        let mut pipe_next: i64 = 0;
+
+        loop {
+            if self.shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            let buf = {
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if self.shutdown.load(Ordering::SeqCst) {
+                    break;
+                }
+                if shared.seek_target.is_some() || (pipe.is_some() && pipe_gen != shared.generation)
+                {
+                    let target = shared.seek_target.take();
+                    let generation = shared.generation;
+                    shared.recycle_ready(self.frame_bytes);
+                    shared.pipe_running = false;
+                    drop(shared);
+                    pipe = None;
+                    self.kill_active_child();
+                    if self.shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Some(start_frame) = target {
+                        match (self.opener)(
+                            &self.path,
+                            start_frame,
+                            self.fps,
+                            self.alpha,
+                            &self.active_child,
+                        ) {
+                            Ok(new_pipe) => {
+                                if self.shutdown.load(Ordering::SeqCst) {
+                                    drop(new_pipe);
+                                    self.kill_active_child();
+                                    break;
+                                }
+                                let mut shared =
+                                    self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                if shared.generation != generation
+                                    || self.shutdown.load(Ordering::SeqCst)
+                                {
+                                    drop(shared);
+                                    drop(new_pipe);
+                                    self.kill_active_child();
+                                    continue;
+                                }
+                                pipe = Some(new_pipe);
+                                pipe_gen = generation;
+                                pipe_next = start_frame.max(0);
+                                shared.active_gen = generation;
+                                shared.stream_next = pipe_next;
+                                shared.pipe_running = true;
+                                shared.eof_gen = None;
+                                shared.error = None;
+                                self.cv.notify_all();
+                            }
+                            Err(err) => {
+                                let mut shared =
+                                    self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                if shared.generation == generation {
+                                    shared.active_gen = generation;
+                                    shared.pipe_running = false;
+                                    shared.error = Some((generation, err.to_string()));
+                                    self.cv.notify_all();
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if pipe.is_none() || shared.ready.len() >= VIDEO_PREFETCH_FRAMES {
+                    let _guard = self.cv.wait(shared).unwrap_or_else(|e| e.into_inner());
+                    continue;
+                }
+                shared
+                    .free_buffers
+                    .pop()
+                    .unwrap_or_else(|| vec![0u8; self.frame_bytes])
+            };
+
+            let mut buf = buf;
+            let ok = pipe.as_mut().unwrap().read_frame(&mut buf);
+            if ok {
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                if shared.generation != pipe_gen || self.shutdown.load(Ordering::SeqCst) {
+                    shared.recycle(buf, self.frame_bytes);
+                    drop(shared);
+                    pipe = None;
+                    self.kill_active_child();
+                    continue;
+                }
+                shared.ready.push_back((pipe_next, buf));
+                pipe_next += 1;
+                shared.stream_next = pipe_next;
+                self.cv.notify_all();
+            } else {
+                pipe = None;
+                self.kill_active_child();
+                let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                shared.recycle(buf, self.frame_bytes);
+                if shared.generation == pipe_gen {
+                    shared.pipe_running = false;
+                    shared.eof_gen = Some(pipe_gen);
+                    self.cv.notify_all();
+                }
+            }
+        }
+
+        drop(pipe);
+        self.kill_active_child();
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.pipe_running = false;
+        self.cv.notify_all();
+    }
+}
+
+struct Decoder {
+    inner: Arc<DecoderInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Decoder {
-    fn start(&mut self, frame: i64) -> Result<()> {
-        self.stop();
-        let time = frame.max(0) as f64 / self.fps.max(1e-6);
-        let mut command = Command::new("ffmpeg");
-        command.args(["-v", "error", "-nostdin", "-ss", &format!("{time:.6}")]);
-        if let AlphaDecoder::Explicit(decoder) = self.alpha {
-            command.args(["-c:v", decoder]);
-        }
-        let pixels = if self.alpha.has_alpha() {
-            "yuva420p"
-        } else {
-            "yuv420p"
-        };
-        let mut child = command
-            .args(["-i", &self.path])
-            .args(["-an", "-f", "rawvideo", "-pix_fmt", pixels, "-"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Unbound plays video through ffmpeg; `ffmpeg` could not be run (is ffmpeg installed?)")?;
-        let stdout = child.stdout.take().context("no ffmpeg output")?;
-        self.process = Some((child, stdout));
-        self.next = frame.max(0);
-        Ok(())
-    }
-
-    fn stop(&mut self) {
-        if let Some((mut child, _)) = self.process.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+    fn new(
+        path: String,
+        width: usize,
+        height: usize,
+        fps: f64,
+        alpha: AlphaDecoder,
+        opener: PipeOpener,
+    ) -> Self {
+        let frame_bytes: usize = frame_planes(width, height, alpha.has_alpha())
+            .iter()
+            .map(|(w, h)| w * h)
+            .sum();
+        Self {
+            inner: Arc::new(DecoderInner {
+                path,
+                width,
+                height,
+                fps,
+                alpha,
+                frame_bytes,
+                opener,
+                shared: Mutex::new(DecoderShared::default()),
+                cv: Condvar::new(),
+                active_child: Mutex::new(None),
+                shutdown: AtomicBool::new(false),
+            }),
+            worker: Mutex::new(None),
         }
     }
 
-    /// The decoded frame's planes as ffmpeg writes them: Y, then U and V at half the size (rounded
-    /// up), then A at full size for a stream with alpha.
-    fn planes(&self) -> Vec<(usize, usize)> {
-        frame_planes(self.width, self.height, self.alpha.has_alpha())
+    fn ensure_worker_started(&self) {
+        let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() || self.inner.shutdown.load(Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.inner.clone();
+        if let Ok(handle) = std::thread::Builder::new()
+            .name("unbound-video-decode".into())
+            .spawn(move || inner.worker_loop())
+        {
+            *slot = Some(handle);
+        }
+    }
+
+    fn shutdown(&self) {
+        self.inner.shutdown.store(true, Ordering::SeqCst);
+        {
+            let _shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.cv.notify_all();
+        }
+        // Kill the active ffmpeg child before joining so any blocked `read_exact` wakes at once.
+        self.inner.kill_active_child();
+        let handle = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = handle {
+            let _ = handle.join();
+        }
+        self.inner.kill_active_child();
+    }
+
+    fn recycle_buffer(&self, buf: Vec<u8>) {
+        let mut shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.recycle(buf, self.inner.frame_bytes);
     }
 
     /// The three textures Unity's Hidden/VideoDecode reads, each plane's rows top first: Y, U and
     /// V as decoded; with alpha (its YCbCrA passes) the Y texture twice as wide with A in its
     /// right half, and U and V twice as wide with the chroma in their left halves.
+    #[cfg(test)]
     fn textures<'a>(&self, data: &'a [u8]) -> Vec<(usize, usize, std::borrow::Cow<'a, [u8]>)> {
-        plane_textures(self.width, self.height, self.alpha.has_alpha(), data)
+        plane_textures(
+            self.inner.width,
+            self.inner.height,
+            self.inner.alpha.has_alpha(),
+            data,
+        )
+    }
+
+    /// Frame `n`'s Y, U and V (and optional A) planes one after the other, top rows first; None
+    /// past the end. Served from the background reader's prefetch queue with pooled buffers so
+    /// sequential frames never block on `ffmpeg` or allocate ~12 MB raw buffers per frame.
+    fn frame(&self, n: i64) -> Result<Option<Vec<u8>>> {
+        self.ensure_worker_started();
+        let mut shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if self.inner.shutdown.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            if let Some((err_gen, _)) = &shared.error
+                && *err_gen == shared.generation
+            {
+                let (_, msg) = shared.error.take().unwrap();
+                bail!("{msg}");
+            }
+            if shared.seek_target.is_none() && shared.active_gen == shared.generation {
+                let mut discarded = false;
+                while let Some(&(idx, _)) = shared.ready.front() {
+                    if idx < n {
+                        if let Some((_, old_buf)) = shared.ready.pop_front() {
+                            shared.recycle(old_buf, self.inner.frame_bytes);
+                            discarded = true;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if discarded {
+                    self.inner.cv.notify_all();
+                }
+                if let Some(&(idx, _)) = shared.ready.front() {
+                    if idx == n {
+                        let (_, buf) = shared.ready.pop_front().unwrap();
+                        self.inner.cv.notify_all();
+                        return Ok(Some(buf));
+                    }
+                    // `idx > n`: caller sought backwards past the buffered window; restart pipe.
+                    shared.generation += 1;
+                    shared.seek_target = Some(n);
+                    shared.recycle_ready(self.inner.frame_bytes);
+                    shared.eof_gen = None;
+                    shared.error = None;
+                    drop(shared);
+                    self.inner.kill_active_child();
+                    shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    self.inner.cv.notify_all();
+                    continue;
+                }
+                // `ready` is empty for the current generation.
+                if shared.eof_gen == Some(shared.generation) {
+                    if n >= shared.stream_next {
+                        return Ok(None);
+                    }
+                    // Caller sought backward after EOF: restart at `n`.
+                    shared.generation += 1;
+                    shared.seek_target = Some(n);
+                    shared.eof_gen = None;
+                    shared.error = None;
+                    self.inner.cv.notify_all();
+                    continue;
+                }
+                if shared.pipe_running {
+                    let ahead = n - shared.stream_next;
+                    if ahead < 0 || ahead as f64 > self.inner.fps * 2.0 {
+                        shared.generation += 1;
+                        shared.seek_target = Some(n);
+                        shared.eof_gen = None;
+                        shared.error = None;
+                        drop(shared);
+                        self.inner.kill_active_child();
+                        shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+                        self.inner.cv.notify_all();
+                        continue;
+                    }
+                } else {
+                    // Cold start (no pipe started yet).
+                    shared.generation += 1;
+                    shared.seek_target = Some(n);
+                    shared.eof_gen = None;
+                    shared.error = None;
+                    self.inner.cv.notify_all();
+                    continue;
+                }
+            } else if shared.seek_target.is_none() {
+                shared.generation += 1;
+                shared.seek_target = Some(n);
+                shared.eof_gen = None;
+                shared.error = None;
+                self.inner.cv.notify_all();
+                continue;
+            }
+            shared = self
+                .inner
+                .cv
+                .wait(shared)
+                .unwrap_or_else(|e| e.into_inner());
+        }
     }
 }
 
 /// [`Decoder::textures`] of a frame of `width` x `height` (with alpha or not); a frame without
 /// alpha is not copied.
+#[cfg(test)]
 fn plane_textures<'a>(
     width: usize,
     height: usize,
@@ -280,37 +655,62 @@ fn plane_textures<'a>(
     ]
 }
 
-impl Decoder {
-    /// Frame `n`'s Y, U and V planes one after the other, top rows first; None past the end.
-    fn frame(&mut self, n: i64) -> Result<Option<Vec<u8>>> {
-        let ahead = n - self.next;
-        if self.process.is_none() || ahead < 0 || ahead as f64 > self.fps * 2.0 {
-            self.start(n)?;
-        }
-        let size: usize = self.planes().iter().map(|(w, h)| w * h).sum();
-        let mut buffer = vec![0u8; size];
-        loop {
-            let (_, stdout) = self.process.as_mut().unwrap();
-            if stdout.read_exact(&mut buffer).is_err() {
-                self.stop();
-                return Ok(None);
+/// Builds the three vertically flipped (bottom-row-first) Unity Alpha8 plane upload buffers in a
+/// single pass directly from raw planar `data`, eliminating the intermediate `side_by_side`
+/// allocation on alpha video frames.
+fn flipped_plane_textures(
+    width: usize,
+    height: usize,
+    alpha: bool,
+    data: &[u8],
+) -> [(usize, usize, Vec<u8>); 3] {
+    let cw = width.div_ceil(2);
+    let ch = height.div_ceil(2);
+    let y_len = width * height;
+    let c_len = cw * ch;
+    let y = &data[..y_len];
+    let u = &data[y_len..y_len + c_len];
+    let v = &data[y_len + c_len..y_len + 2 * c_len];
+    if !alpha {
+        let flip = |plane: &[u8], w: usize, h: usize| {
+            let mut out = Vec::with_capacity(w * h);
+            for row in plane.chunks_exact(w).rev() {
+                out.extend_from_slice(row);
             }
-            self.next += 1;
-            if self.next - 1 == n {
-                return Ok(Some(buffer));
-            }
-        }
+            (w, h, out)
+        };
+        return [flip(y, width, height), flip(u, cw, ch), flip(v, cw, ch)];
     }
+    let a = &data[y_len + 2 * c_len..y_len + 2 * c_len + y_len];
+    let flip_side_by_side = |left: &[u8], right: Option<&[u8]>, w: usize, h: usize| {
+        let out_w = 2 * w;
+        let mut out = vec![0u8; out_w * h];
+        for dst_row in 0..h {
+            let src_row = h - 1 - dst_row;
+            let dst_base = dst_row * out_w;
+            let src_base = src_row * w;
+            out[dst_base..dst_base + w].copy_from_slice(&left[src_base..src_base + w]);
+            if let Some(right) = right {
+                out[dst_base + w..dst_base + out_w].copy_from_slice(&right[src_base..src_base + w]);
+            }
+        }
+        (out_w, h, out)
+    };
+    [
+        flip_side_by_side(y, Some(a), width, height),
+        flip_side_by_side(u, None, cw, ch),
+        flip_side_by_side(v, None, cw, ch),
+    ]
 }
 
 impl Drop for Decoder {
     fn drop(&mut self) {
-        self.stop();
+        self.shutdown();
     }
 }
 
-fn decoders() -> &'static Mutex<HashMap<u64, Decoder>> {
-    static DECODERS: OnceLock<Mutex<HashMap<u64, Decoder>>> = OnceLock::new();
+fn decoders() -> &'static Mutex<HashMap<u64, Arc<Decoder>>> {
+    static DECODERS: OnceLock<Mutex<HashMap<u64, Arc<Decoder>>>> = OnceLock::new();
     DECODERS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -393,50 +793,49 @@ pub fn open(
     let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     decoders().lock().unwrap().insert(
         id,
-        Decoder {
-            path: path.to_string(),
+        Arc::new(Decoder::new(
+            path.to_string(),
             width,
             height,
             fps,
-            alpha: decoder,
-            process: None,
-            next: 0,
-        },
+            decoder,
+            ffmpeg_pipe_opener(),
+        )),
     );
     (id, decoder.has_alpha())
 }
 
 pub fn close(id: u64) {
-    decoders().lock().unwrap().remove(&id);
+    let removed = decoders().lock().unwrap().remove(&id);
+    if let Some(decoder) = removed {
+        // Shut down outside the global `DECODERS` map lock so other video players never stall.
+        decoder.shutdown();
+    }
 }
 
 /// Decodes frame `n` of a decoder into the Y, U and V textures `handles` (rows bottom first, as
 /// Unity's textures are); false past the clip's end.
 pub fn frame(id: u64, n: i64, handles: [u64; 3]) -> Result<bool> {
-    let data = {
-        let mut all = decoders().lock().unwrap();
-        let decoder = all
-            .get_mut(&id)
-            .with_context(|| format!("video decoder {id} is not open"))?;
-        let Some(data) = decoder.frame(n)? else {
-            return Ok(false);
-        };
-        (
-            data,
-            decoder.width,
-            decoder.height,
-            decoder.alpha.has_alpha(),
-        )
+    // Clone the per-decoder `Arc` and immediately release the global `DECODERS` map mutex so
+    // pipe reads and seeks on one decoder never block other decoders or main-thread lookups.
+    let decoder = {
+        let all = decoders().lock().unwrap();
+        all.get(&id)
+            .cloned()
+            .with_context(|| format!("video decoder {id} is not open"))?
     };
-    let (data, frame_width, frame_height, alpha) = data;
-    for ((width, height, plane), handle) in plane_textures(frame_width, frame_height, alpha, &data)
-        .into_iter()
-        .zip(handles)
-    {
-        let mut flipped = Vec::with_capacity(plane.len());
-        for row in plane.chunks_exact(width).rev() {
-            flipped.extend_from_slice(row);
-        }
+    let Some(data) = decoder.frame(n)? else {
+        return Ok(false);
+    };
+    let planes = flipped_plane_textures(
+        decoder.inner.width,
+        decoder.inner.height,
+        decoder.inner.alpha.has_alpha(),
+        &data,
+    );
+    // Return the raw frame buffer to the decoder's pool for zero-allocation reuse.
+    decoder.recycle_buffer(data);
+    for ((width, height, flipped), handle) in planes.into_iter().zip(handles) {
         crate::state::backend().upload_texture(
             handle,
             crate::render_protocol::owned::Texture {
@@ -616,15 +1015,14 @@ mod tests {
 
     #[test]
     fn alpha_textures_put_y_and_a_side_by_side_and_chroma_left() {
-        let decoder = Decoder {
-            path: String::new(),
-            width: 4,
-            height: 2,
-            fps: 10.0,
-            alpha: AlphaDecoder::Explicit("libvpx"),
-            process: None,
-            next: 0,
-        };
+        let decoder = Decoder::new(
+            String::new(),
+            4,
+            2,
+            10.0,
+            AlphaDecoder::Explicit("libvpx"),
+            ffmpeg_pipe_opener(),
+        );
         // Y 1..8, U 20..21, V 30..31, A 40..47 (2x1 chroma).
         let mut data: Vec<u8> = (1..=8).collect();
         data.extend([20, 21, 30, 31]);
@@ -644,15 +1042,14 @@ mod tests {
         );
         assert_eq!(textures[1], (4, 1, vec![20, 21, 0, 0]));
         assert_eq!(textures[2], (4, 1, vec![30, 31, 0, 0]));
-        let plain = Decoder {
-            path: String::new(),
-            width: 4,
-            height: 2,
-            fps: 10.0,
-            alpha: AlphaDecoder::None,
-            process: None,
-            next: 0,
-        };
+        let plain = Decoder::new(
+            String::new(),
+            4,
+            2,
+            10.0,
+            AlphaDecoder::None,
+            ffmpeg_pipe_opener(),
+        );
         let plain_textures = plain.textures(&data[..12]);
         assert!(matches!(plain_textures[0].2, std::borrow::Cow::Borrowed(_)));
         assert_eq!(
@@ -663,6 +1060,226 @@ mod tests {
             ),
             (4, 2, (1..=8).collect::<Vec<u8>>())
         );
+    }
+
+    #[test]
+    fn flipped_plane_textures_matches_plane_textures_row_reversal_for_opaque_and_alpha() {
+        for (w, h, alpha) in [(4, 2, false), (4, 2, true), (5, 3, false), (5, 3, true)] {
+            let total: usize = frame_planes(w, h, alpha)
+                .iter()
+                .map(|(pw, ph)| pw * ph)
+                .sum();
+            let data: Vec<u8> = (0..total).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let expected: Vec<(usize, usize, Vec<u8>)> = plane_textures(w, h, alpha, &data)
+                .into_iter()
+                .map(|(pw, ph, plane)| {
+                    let mut flipped = Vec::with_capacity(plane.len());
+                    for row in plane.chunks_exact(pw).rev() {
+                        flipped.extend_from_slice(row);
+                    }
+                    (pw, ph, flipped)
+                })
+                .collect();
+            let actual = flipped_plane_textures(w, h, alpha, &data);
+            assert_eq!(
+                actual.as_slice(),
+                expected.as_slice(),
+                "{w}x{h} alpha={alpha}"
+            );
+        }
+    }
+
+    #[test]
+    fn background_decoder_reuses_pooled_buffers_handles_seek_and_does_not_block_global_map() {
+        use std::collections::HashSet;
+        use std::sync::atomic::AtomicUsize;
+
+        struct SyntheticPipe {
+            cursor: i64,
+            limit: i64,
+            gate: Option<Arc<(Mutex<bool>, Condvar)>>,
+        }
+        impl VideoPipe for SyntheticPipe {
+            fn read_frame(&mut self, buf: &mut [u8]) -> bool {
+                if let Some(gate) = &self.gate {
+                    let (m, cv) = &**gate;
+                    let mut open = m.lock().unwrap();
+                    while !*open {
+                        open = cv.wait(open).unwrap();
+                    }
+                }
+                if self.cursor >= self.limit {
+                    return false;
+                }
+                buf.fill((self.cursor & 0xff) as u8);
+                self.cursor += 1;
+                true
+            }
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_clone = opens.clone();
+        let opener: PipeOpener = Arc::new(move |_, start, _, _, _| {
+            opens_clone.fetch_add(1, Ordering::Relaxed);
+            Ok(Box::new(SyntheticPipe {
+                cursor: start.max(0),
+                limit: 30,
+                gate: None,
+            }))
+        });
+
+        let decoder = Arc::new(Decoder::new(
+            "synthetic.webm".into(),
+            16,
+            16,
+            30.0,
+            AlphaDecoder::Default,
+            opener,
+        ));
+
+        // Stream 24 sequential frames and verify raw buffer pointers stay within the bounded pool
+        // (no per-frame heap allocation once warmed).
+        let mut seen_ptrs = HashSet::new();
+        for n in 0..24i64 {
+            let buf = decoder.frame(n).unwrap().expect("expected frame");
+            assert_eq!(buf[0], n as u8);
+            seen_ptrs.insert(buf.as_ptr() as usize);
+            decoder.recycle_buffer(buf);
+        }
+        assert!(
+            seen_ptrs.len() <= VIDEO_BUFFER_POOL_CAP,
+            "buffer pool should reuse allocations across frames, saw {} distinct pointers",
+            seen_ptrs.len()
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+        // Backward seek restarts the pipe at the requested frame cleanly.
+        let sought = decoder.frame(5).unwrap().expect("expected sought frame");
+        assert_eq!(sought[0], 5);
+        decoder.recycle_buffer(sought);
+        assert_eq!(opens.load(Ordering::Relaxed), 2);
+
+        // Past EOF returns Ok(None).
+        assert!(decoder.frame(30).unwrap().is_none());
+        decoder.shutdown();
+
+        // Concurrency test: while Decoder A is blocked in its background reader, global `decoders()`
+        // map lock is completely uncontended so Decoder B can be inserted, looked up, and closed.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let gate_clone = gate.clone();
+        let slow_opener: PipeOpener = Arc::new(move |_, start, _, _, _| {
+            Ok(Box::new(SyntheticPipe {
+                cursor: start.max(0),
+                limit: 5,
+                gate: Some(gate_clone.clone()),
+            }))
+        });
+        let slow_id = 900_001;
+        let fast_id = 900_002;
+        decoders().lock().unwrap().insert(
+            slow_id,
+            Arc::new(Decoder::new(
+                "slow.webm".into(),
+                8,
+                8,
+                30.0,
+                AlphaDecoder::None,
+                slow_opener,
+            )),
+        );
+        let slow_arc = decoders().lock().unwrap().get(&slow_id).unwrap().clone();
+        let slow_thread = std::thread::spawn(move || slow_arc.frame(0));
+        // Give the slow reader a moment to block on the gate.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // Global map lock must be immediately acquirable while slow_thread is waiting!
+        let t0 = std::time::Instant::now();
+        {
+            let mut map = decoders().lock().unwrap();
+            map.insert(
+                fast_id,
+                Arc::new(Decoder::new(
+                    "fast.webm".into(),
+                    8,
+                    8,
+                    30.0,
+                    AlphaDecoder::None,
+                    ffmpeg_pipe_opener(),
+                )),
+            );
+        }
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "global DECODERS map was blocked by another decoder's read"
+        );
+        close(fast_id);
+
+        // Release gate, join slow thread, and clean up.
+        {
+            let (m, cv) = &*gate;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let buf = slow_thread.join().unwrap().unwrap().unwrap();
+        assert_eq!(buf[0], 0);
+        close(slow_id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_kills_and_reaps_blocked_child_process_with_no_zombies() {
+        let child_pid = Arc::new(AtomicU64::new(0));
+        let pid_out = child_pid.clone();
+        // Spawn a real subprocess (`sleep 60`) with stdout piped so `read_exact` blocks until
+        // `Decoder::shutdown` kills and reaps the child.
+        let opener: PipeOpener = Arc::new(move |_, _, _, _, active_child| {
+            let mut child = Command::new("sleep")
+                .arg("60")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            pid_out.store(u64::from(child.id()), Ordering::SeqCst);
+            let stdout = child.stdout.take().context("no stdout")?;
+            *active_child.lock().unwrap() = Some(child);
+            Ok(Box::new(FfmpegPipe { stdout }))
+        });
+
+        let decoder = Arc::new(Decoder::new(
+            "blocked".into(),
+            8,
+            8,
+            30.0,
+            AlphaDecoder::None,
+            opener,
+        ));
+        let bg = decoder.clone();
+        let reader = std::thread::spawn(move || bg.frame(0));
+        // Wait briefly for `sleep 60` to spawn and block in `read_exact`.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while child_pid.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let pid = child_pid.load(Ordering::SeqCst);
+        assert_ne!(pid, 0, "expected child process to spawn");
+
+        let t0 = std::time::Instant::now();
+        decoder.shutdown();
+        let res = reader.join().unwrap().unwrap();
+        assert!(res.is_none());
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown hung waiting on blocked child process"
+        );
+        // Verify the child was reaped (not left as a zombie in /proc/<pid>/stat on Linux).
+        #[cfg(target_os = "linux")]
+        {
+            let proc_stat = format!("/proc/{pid}/stat");
+            assert!(
+                !std::path::Path::new(&proc_stat).exists(),
+                "child process {pid} was not reaped cleanly"
+            );
+        }
     }
 
     #[test]
