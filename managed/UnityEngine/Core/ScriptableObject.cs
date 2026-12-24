@@ -155,15 +155,45 @@ namespace UnityEngine
 
         static readonly ConditionalWeakTable<AsyncOperation, AsyncOperationState> s_UnmeasuredFallback =
             new ConditionalWeakTable<AsyncOperation, AsyncOperationState>();
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_TypeHasCustomFinalizer =
+            new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+        static readonly Func<Type, bool> s_CheckCustomFinalizer = HasCustomFinalizer;
+
+        static bool HasCustomFinalizer(Type type)
+        {
+            var finalize = type.GetMethod("Finalize",
+                BindingFlags.Instance | BindingFlags.NonPublic);
+            return finalize != null && finalize.DeclaringType != typeof(AsyncOperation) && finalize.DeclaringType != typeof(object);
+        }
+
+        static bool UsesDefaultFinalizer(Type type) =>
+            type == typeof(AsyncOperation) || !s_TypeHasCustomFinalizer.GetOrAdd(type, s_CheckCustomFinalizer);
+
+        internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
+        {
+            if (oldContext == null || s_TypeHasCustomFinalizer.IsEmpty) return;
+            foreach (var kv in s_TypeHasCustomFinalizer)
+                if (GameDomain.BelongsTo(kv.Key, oldContext))
+                    s_TypeHasCustomFinalizer.TryRemove(kv.Key, out _);
+        }
 
         [Flags]
         internal enum OperationCapabilities { None = 0, Priority = 1, SceneActivation = 2 }
 
-        public AsyncOperation() { }
+        public AsyncOperation()
+        {
+            if (UsesDefaultFinalizer(GetType()))
+                GC.SuppressFinalize(this);
+        }
 
         protected AsyncOperation(IntPtr ptr)
         {
-            if (ptr == IntPtr.Zero) return;
+            if (ptr == IntPtr.Zero)
+            {
+                if (UsesDefaultFinalizer(GetType()))
+                    GC.SuppressFinalize(this);
+                return;
+            }
             InternalSetManagedObject(ptr, this);
             m_Ptr = ptr;
         }
@@ -259,7 +289,10 @@ namespace UnityEngine
             state.Capabilities = Compat.UncreatedObjectWrappersMeasured ? capabilities
                 : OperationCapabilities.Priority | OperationCapabilities.SceneActivation;
             state.CompletionProgress = completionProgress;
+            bool wasUnbound = operation.m_Ptr == IntPtr.Zero;
             operation.m_Ptr = AsyncOperationHandles.Register(state);
+            if (wasUnbound && UsesDefaultFinalizer(operation.GetType()))
+                GC.ReRegisterForFinalize(operation);
             return operation;
         }
 

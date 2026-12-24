@@ -27,16 +27,35 @@ namespace UnityEngine.UIElements
         static readonly List<string> s_EmptyClasses = new List<string>();
         static uint s_NextId;
         static readonly Dictionary<Type, string> s_TypeNames = new Dictionary<Type, string>();
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_TypeHasCustomFinalizer =
+            new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
+        static readonly Func<Type, bool> s_CheckCustomFinalizer = HasCustomFinalizer;
+
+        static bool HasCustomFinalizer(Type type)
+        {
+            var finalize = type.GetMethod("Finalize",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            return finalize != null && finalize.DeclaringType != typeof(VisualElement) && finalize.DeclaringType != typeof(object);
+        }
 
         internal static void ClearDomainCaches(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
-            if (oldContext == null || s_TypeNames.Count == 0) return;
-            List<Type> stale = null;
-            foreach (var key in s_TypeNames.Keys)
-                if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
-                    (stale ??= new List<Type>()).Add(key);
-            if (stale != null)
-                foreach (var key in stale) s_TypeNames.Remove(key);
+            if (oldContext == null) return;
+            if (s_TypeNames.Count > 0)
+            {
+                List<Type> stale = null;
+                foreach (var key in s_TypeNames.Keys)
+                    if (Unbound.Runtime.GameDomain.BelongsTo(key, oldContext))
+                        (stale ??= new List<Type>()).Add(key);
+                if (stale != null)
+                    foreach (var key in stale) s_TypeNames.Remove(key);
+            }
+            if (!s_TypeHasCustomFinalizer.IsEmpty)
+            {
+                foreach (var kv in s_TypeHasCustomFinalizer)
+                    if (Unbound.Runtime.GameDomain.BelongsTo(kv.Key, oldContext))
+                        s_TypeHasCustomFinalizer.TryRemove(kv.Key, out _);
+            }
         }
 
         List<VisualElement> m_Children = s_EmptyChildren;
@@ -100,6 +119,9 @@ namespace UnityEngine.UIElements
 
         public VisualElement()
         {
+            var type = GetType();
+            if (type == typeof(VisualElement) || !s_TypeHasCustomFinalizer.GetOrAdd(type, s_CheckCustomFinalizer))
+                GC.SuppressFinalize(this);
             controlid = ++s_NextId;
             hierarchy = new Hierarchy(this);
             m_EnabledSelf = true;

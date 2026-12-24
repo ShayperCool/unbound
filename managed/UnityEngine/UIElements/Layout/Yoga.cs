@@ -10,6 +10,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using Unbound.Runtime;
 
@@ -277,8 +278,38 @@ namespace Unbound.UIElements.Layout
         }
     }
 
+    [InlineArray(2)]
+    internal struct YogaFloat2
+    {
+        float _e0;
+    }
+
+    [InlineArray(4)]
+    internal struct YogaFloat4
+    {
+        float _e0;
+    }
+
+    [InlineArray(6)]
+    internal struct YogaFloat6
+    {
+        float _e0;
+    }
+
+    [InlineArray(2)]
+    internal struct YogaDim2
+    {
+        YogaValue _e0;
+    }
+
+    [InlineArray(9)]
+    internal struct YogaEdges9
+    {
+        YogaValue _e0;
+    }
+
     /// <summary>A cached result of laying out or measuring a node under given constraints.</summary>
-    internal sealed class YogaCachedMeasurement
+    internal struct YogaCachedMeasurement
     {
         public float AvailableWidth;
         public float AvailableHeight;
@@ -286,8 +317,6 @@ namespace Unbound.UIElements.Layout
         public YogaMeasureMode HeightMeasureMode;
         public float ComputedWidth;
         public float ComputedHeight;
-
-        public YogaCachedMeasurement() => Reset();
 
         public void Reset()
         {
@@ -315,11 +344,11 @@ namespace Unbound.UIElements.Layout
     {
         public const int MaxCachedResultCount = 16;
 
-        public readonly float[] Position = new float[4];
-        public readonly float[] Dimensions = new float[2];
-        public readonly float[] Margin = new float[6];
-        public readonly float[] Border = new float[6];
-        public readonly float[] Padding = new float[6];
+        public YogaFloat4 Position;
+        public YogaFloat2 Dimensions;
+        public YogaFloat6 Margin;
+        public YogaFloat6 Border;
+        public YogaFloat6 Padding;
         public YogaDirection Direction;
 
         public uint ComputedFlexBasisGeneration;
@@ -331,29 +360,27 @@ namespace Unbound.UIElements.Layout
         public float LastOwnerWidth;
 
         public uint NextCachedMeasurementsIndex;
-        public readonly YogaCachedMeasurement[] CachedMeasurements = new YogaCachedMeasurement[MaxCachedResultCount];
-        public readonly float[] MeasuredDimensions = new float[2];
+        public YogaCachedMeasurement[] CachedMeasurements;
+        public YogaFloat2 MeasuredDimensions;
 
-        public readonly YogaCachedMeasurement CachedLayout = new YogaCachedMeasurement();
+        public YogaCachedMeasurement CachedLayout;
         public bool DidUseLegacyFlag;
         public bool DoesLegacyStretchFlagAffectsLayout;
 
         public YogaLayoutData()
         {
-            for (int i = 0; i < MaxCachedResultCount; i++)
-                CachedMeasurements[i] = new YogaCachedMeasurement();
             Reset();
         }
 
         /// <summary>Back to the state of a freshly created node.</summary>
         public void Reset()
         {
-            Array.Clear(Position);
+            Position = default;
             Dimensions[0] = Yoga.Undefined;
             Dimensions[1] = Yoga.Undefined;
-            Array.Clear(Margin);
-            Array.Clear(Border);
-            Array.Clear(Padding);
+            Margin = default;
+            Border = default;
+            Padding = default;
             Direction = YogaDirection.Inherit;
             ComputedFlexBasisGeneration = 0;
             ComputedFlexBasis = YogaFloatOptional.Undefined;
@@ -362,8 +389,9 @@ namespace Unbound.UIElements.Layout
             LastOwnerDirection = (YogaDirection)(-1);
             LastOwnerWidth = Yoga.Undefined;
             NextCachedMeasurementsIndex = 0;
-            foreach (var entry in CachedMeasurements)
-                entry.Reset();
+            if (CachedMeasurements != null)
+                for (int i = 0; i < CachedMeasurements.Length; i++)
+                    CachedMeasurements[i].Reset();
             MeasuredDimensions[0] = Yoga.Undefined;
             MeasuredDimensions[1] = Yoga.Undefined;
             CachedLayout.Reset();
@@ -374,11 +402,11 @@ namespace Unbound.UIElements.Layout
         /// <summary>Every field set to zero (the layout of a node with display: none).</summary>
         public void Zero()
         {
-            Array.Clear(Position);
-            Array.Clear(Dimensions);
-            Array.Clear(Margin);
-            Array.Clear(Border);
-            Array.Clear(Padding);
+            Position = default;
+            Dimensions = default;
+            Margin = default;
+            Border = default;
+            Padding = default;
             Direction = 0;
             ComputedFlexBasisGeneration = 0;
             ComputedFlexBasis = new YogaFloatOptional(0f);
@@ -387,9 +415,9 @@ namespace Unbound.UIElements.Layout
             LastOwnerDirection = 0;
             LastOwnerWidth = 0;
             NextCachedMeasurementsIndex = 0;
-            foreach (var entry in CachedMeasurements)
-                entry.Zero();
-            Array.Clear(MeasuredDimensions);
+            if (CachedMeasurements != null)
+                Array.Clear(CachedMeasurements);
+            MeasuredDimensions = default;
             CachedLayout.Zero();
             DidUseLegacyFlag = false;
             DoesLegacyStretchFlagAffectsLayout = false;
@@ -415,30 +443,32 @@ namespace Unbound.UIElements.Layout
         public YogaFloatOptional FlexGrow;
         public YogaFloatOptional FlexShrink;
         public YogaValue FlexBasis = new YogaValue(0, YogaUnit.Auto);
-        public readonly YogaValue[] Margin = DefaultEdges();
-        public readonly YogaValue[] Position = DefaultEdges();
-        public readonly YogaValue[] Padding = DefaultEdges();
-        public readonly YogaValue[] Border = DefaultEdges();
-        public readonly YogaValue[] Dimensions = { new YogaValue(0, YogaUnit.Auto), new YogaValue(0, YogaUnit.Auto) };
-        public readonly YogaValue[] MinDimensions = { new YogaValue(0, YogaUnit.Undefined), new YogaValue(0, YogaUnit.Undefined) };
-        public readonly YogaValue[] MaxDimensions = { new YogaValue(0, YogaUnit.Undefined), new YogaValue(0, YogaUnit.Undefined) };
+        public YogaEdges9 Margin;
+        public YogaEdges9 Position;
+        public YogaEdges9 Padding;
+        public YogaEdges9 Border;
+        public YogaDim2 Dimensions;
+        public YogaDim2 MinDimensions;
+        public YogaDim2 MaxDimensions;
         public YogaFloatOptional AspectRatio;
 
-        static YogaValue[] DefaultEdges()
+        public YogaStyle()
         {
-            var edges = new YogaValue[EdgeCount];
-            for (int i = 0; i < EdgeCount; i++)
-                edges[i] = new YogaValue(0, YogaUnit.Undefined);
-            return edges;
+            // YogaUnit.Undefined == 0, so default-initialized YogaEdges9 / MinDimensions / MaxDimensions
+            // already hold new YogaValue(0, YogaUnit.Undefined). Only Dimensions defaults to Auto.
+            Dimensions[0] = new YogaValue(0, YogaUnit.Auto);
+            Dimensions[1] = new YogaValue(0, YogaUnit.Auto);
         }
     }
 
     /// <summary>A flexbox node: style in, layout out.</summary>
     internal sealed class YogaNode
     {
+        static readonly List<YogaNode> s_EmptyChildren = new List<YogaNode>(0);
+
         internal readonly YogaStyle style = new YogaStyle();
         internal readonly YogaLayoutData layout = new YogaLayoutData();
-        internal readonly YogaValue[] resolvedDimensions = { Yoga.ValueUndefined, Yoga.ValueUndefined };
+        internal YogaDim2 resolvedDimensions;
         internal YogaConfig config;
         internal uint lineIndex;
         // The flexible length resolution's target main size of the item and its state (FlexState).
@@ -447,7 +477,7 @@ namespace Unbound.UIElements.Layout
         internal bool isTextNode;
 
         YogaNode owner;
-        readonly List<YogaNode> children = new List<YogaNode>();
+        List<YogaNode> children = s_EmptyChildren;
         YogaMeasureFunc measure;
         YogaBaselineFunc baseline;
         bool hasNewLayout = true;
@@ -455,6 +485,8 @@ namespace Unbound.UIElements.Layout
 
         public YogaNode(YogaConfig config = null)
         {
+            resolvedDimensions[0] = Yoga.ValueUndefined;
+            resolvedDimensions[1] = Yoga.ValueUndefined;
             this.config = config ?? YogaConfig.Default;
             if (this.config.UseWebDefaults)
             {
@@ -496,6 +528,8 @@ namespace Unbound.UIElements.Layout
                 throw new InvalidOperationException("Child already has a owner, it must be removed first.");
             if (measure != null)
                 throw new InvalidOperationException("Cannot add child: Nodes with measure functions cannot have children.");
+            if (ReferenceEquals(children, s_EmptyChildren))
+                children = new List<YogaNode>();
             children.Insert(index, child);
             child.owner = this;
             MarkDirtyInternal();
@@ -510,7 +544,7 @@ namespace Unbound.UIElements.Layout
 
         public void Remove(YogaNode child)
         {
-            if (children.Remove(child))
+            if (children.Count > 0 && children.Remove(child))
                 Detach(child);
         }
 
@@ -705,40 +739,40 @@ namespace Unbound.UIElements.Layout
         public YogaValue Width
         {
             get => Yoga.ToPublic(style.Dimensions[Yoga.DimWidth]);
-            set => SetDimension(style.Dimensions, Yoga.DimWidth, value, true);
+            set => SetDimension(ref style.Dimensions, Yoga.DimWidth, value, true);
         }
 
         public YogaValue Height
         {
             get => Yoga.ToPublic(style.Dimensions[Yoga.DimHeight]);
-            set => SetDimension(style.Dimensions, Yoga.DimHeight, value, true);
+            set => SetDimension(ref style.Dimensions, Yoga.DimHeight, value, true);
         }
 
         public YogaValue MinWidth
         {
             get => Yoga.ToPublic(style.MinDimensions[Yoga.DimWidth]);
-            set => SetDimension(style.MinDimensions, Yoga.DimWidth, value, false);
+            set => SetDimension(ref style.MinDimensions, Yoga.DimWidth, value, false);
         }
 
         public YogaValue MinHeight
         {
             get => Yoga.ToPublic(style.MinDimensions[Yoga.DimHeight]);
-            set => SetDimension(style.MinDimensions, Yoga.DimHeight, value, false);
+            set => SetDimension(ref style.MinDimensions, Yoga.DimHeight, value, false);
         }
 
         public YogaValue MaxWidth
         {
             get => Yoga.ToPublic(style.MaxDimensions[Yoga.DimWidth]);
-            set => SetDimension(style.MaxDimensions, Yoga.DimWidth, value, false);
+            set => SetDimension(ref style.MaxDimensions, Yoga.DimWidth, value, false);
         }
 
         public YogaValue MaxHeight
         {
             get => Yoga.ToPublic(style.MaxDimensions[Yoga.DimHeight]);
-            set => SetDimension(style.MaxDimensions, Yoga.DimHeight, value, false);
+            set => SetDimension(ref style.MaxDimensions, Yoga.DimHeight, value, false);
         }
 
-        void SetDimension(YogaValue[] values, int index, YogaValue value, bool allowsAuto)
+        void SetDimension(ref YogaDim2 values, int index, YogaValue value, bool allowsAuto)
         {
             if (value.Unit == YogaUnit.Percent)
             {
@@ -870,7 +904,7 @@ namespace Unbound.UIElements.Layout
         public float ComputedFlexBasis => Yoga.ToPublic(layout.ComputedFlexBasis);
 
         // Left and right map to start and end, swapped in right-to-left layouts.
-        float ResolvedEdge(float[] edges, YogaEdge edge)
+        float ResolvedEdge(in YogaFloat6 edges, YogaEdge edge)
         {
             if (edge == YogaEdge.Left)
                 return Yoga.ToPublic(layout.Direction == YogaDirection.RTL ? edges[(int)YogaEdge.End] : edges[(int)YogaEdge.Start]);
@@ -1193,7 +1227,7 @@ namespace Unbound.UIElements.Layout
                 ? new YogaValue(float.NaN, value.Unit)
                 : value;
 
-        public static YogaValue ComputedEdgeValue(YogaValue[] edges, YogaEdge edge, YogaValue defaultValue)
+        public static YogaValue ComputedEdgeValue(in YogaEdges9 edges, YogaEdge edge, YogaValue defaultValue)
         {
             if (edges[(int)edge].Unit != YogaUnit.Undefined)
                 return edges[(int)edge];
@@ -3387,7 +3421,8 @@ namespace Unbound.UIElements.Layout
                 layout.CachedLayout.ComputedHeight = -1;
             }
 
-            YogaCachedMeasurement cachedResults = null;
+            bool hasCachedResults = false;
+            YogaCachedMeasurement cachedResults = default;
 
             // Layouts and measurements are cached separately: a node is laid out at most once per
             // pass, but may be measured several times. Nodes with measure functions, the most
@@ -3405,19 +3440,22 @@ namespace Unbound.UIElements.Layout
                         marginAxisRow, marginAxisColumn, config))
                 {
                     cachedResults = layout.CachedLayout;
+                    hasCachedResults = true;
                 }
-                else
+                else if (layout.CachedMeasurements != null)
                 {
                     // Then the measurement cache.
+                    var measurements = layout.CachedMeasurements;
                     for (uint i = 0; i < layout.NextCachedMeasurementsIndex; i++)
                     {
-                        var entry = layout.CachedMeasurements[i];
+                        ref readonly var entry = ref measurements[i];
                         if (CanUseCachedMeasurement(widthMeasureMode, availableWidth, heightMeasureMode, availableHeight,
                                 entry.WidthMeasureMode, entry.AvailableWidth, entry.HeightMeasureMode,
                                 entry.AvailableHeight, entry.ComputedWidth, entry.ComputedHeight,
                                 marginAxisRow, marginAxisColumn, config))
                         {
                             cachedResults = entry;
+                            hasCachedResults = true;
                             break;
                         }
                     }
@@ -3431,25 +3469,28 @@ namespace Unbound.UIElements.Layout
                     && layout.CachedLayout.HeightMeasureMode == heightMeasureMode)
                 {
                     cachedResults = layout.CachedLayout;
+                    hasCachedResults = true;
                 }
             }
-            else
+            else if (layout.CachedMeasurements != null)
             {
+                var measurements = layout.CachedMeasurements;
                 for (uint i = 0; i < layout.NextCachedMeasurementsIndex; i++)
                 {
-                    var entry = layout.CachedMeasurements[i];
+                    ref readonly var entry = ref measurements[i];
                     if (FloatsEqual(entry.AvailableWidth, availableWidth)
                         && FloatsEqual(entry.AvailableHeight, availableHeight)
                         && entry.WidthMeasureMode == widthMeasureMode
                         && entry.HeightMeasureMode == heightMeasureMode)
                     {
                         cachedResults = entry;
+                        hasCachedResults = true;
                         break;
                     }
                 }
             }
 
-            if (!needToVisitNode && cachedResults != null)
+            if (!needToVisitNode && hasCachedResults)
             {
                 layout.MeasuredDimensions[DimWidth] = cachedResults.ComputedWidth;
                 layout.MeasuredDimensions[DimHeight] = cachedResults.ComputedHeight;
@@ -3462,30 +3503,34 @@ namespace Unbound.UIElements.Layout
                 layout.LastOwnerDirection = ownerDirection;
                 layout.LastOwnerWidth = ownerWidth;
 
-                if (cachedResults == null)
+                if (!hasCachedResults)
                 {
                     if (layout.NextCachedMeasurementsIndex == YogaLayoutData.MaxCachedResultCount)
                         layout.NextCachedMeasurementsIndex = 0;
 
-                    YogaCachedMeasurement newCacheEntry;
                     if (performLayout)
                     {
                         // Use the single layout cache entry.
-                        newCacheEntry = layout.CachedLayout;
+                        layout.CachedLayout.AvailableWidth = availableWidth;
+                        layout.CachedLayout.AvailableHeight = availableHeight;
+                        layout.CachedLayout.WidthMeasureMode = widthMeasureMode;
+                        layout.CachedLayout.HeightMeasureMode = heightMeasureMode;
+                        layout.CachedLayout.ComputedWidth = layout.MeasuredDimensions[DimWidth];
+                        layout.CachedLayout.ComputedHeight = layout.MeasuredDimensions[DimHeight];
                     }
                     else
                     {
                         // Take a new measurement cache entry.
-                        newCacheEntry = layout.CachedMeasurements[layout.NextCachedMeasurementsIndex];
+                        var measurements = layout.CachedMeasurements ??= new YogaCachedMeasurement[YogaLayoutData.MaxCachedResultCount];
+                        ref var newCacheEntry = ref measurements[layout.NextCachedMeasurementsIndex];
                         layout.NextCachedMeasurementsIndex++;
+                        newCacheEntry.AvailableWidth = availableWidth;
+                        newCacheEntry.AvailableHeight = availableHeight;
+                        newCacheEntry.WidthMeasureMode = widthMeasureMode;
+                        newCacheEntry.HeightMeasureMode = heightMeasureMode;
+                        newCacheEntry.ComputedWidth = layout.MeasuredDimensions[DimWidth];
+                        newCacheEntry.ComputedHeight = layout.MeasuredDimensions[DimHeight];
                     }
-
-                    newCacheEntry.AvailableWidth = availableWidth;
-                    newCacheEntry.AvailableHeight = availableHeight;
-                    newCacheEntry.WidthMeasureMode = widthMeasureMode;
-                    newCacheEntry.HeightMeasureMode = heightMeasureMode;
-                    newCacheEntry.ComputedWidth = layout.MeasuredDimensions[DimWidth];
-                    newCacheEntry.ComputedHeight = layout.MeasuredDimensions[DimHeight];
                 }
             }
 
@@ -3499,7 +3544,7 @@ namespace Unbound.UIElements.Layout
             }
 
             layout.GenerationCount = currentGenerationCount;
-            return needToVisitNode || cachedResults == null;
+            return needToVisitNode || !hasCachedResults;
         }
 
 
