@@ -2691,9 +2691,152 @@ pub(crate) fn fit(
     })
 }
 
+/// Fast top-level WGSL scan extracting the emitted entry point identifier for `stage` without
+/// re-parsing the full WGSL AST. Handles Naga's identifier renames (e.g. `array` -> `array_`),
+/// multi-line or stacked attributes (`@early_depth_test(...)`, `@workgroup_size(...)`), and
+/// skips comments and `{ ... }` blocks.
+fn extract_wgsl_entry_name(source: &str, stage: naga::ShaderStage) -> Option<String> {
+    let target_attr = match stage {
+        naga::ShaderStage::Vertex => "vertex",
+        naga::ShaderStage::Fragment => "fragment",
+        naga::ShaderStage::Compute => "compute",
+        _ => return None,
+    };
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut has_stage = false;
+
+    let is_ident_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_ident_cont = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+
+    while i < len {
+        let b = bytes[i];
+        // Skip line comments `// ... \n`.
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip block comments `/* ... */` (WGSL supports nested block comments).
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut comment_depth = 1usize;
+            while i < len && comment_depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    comment_depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'{' {
+            brace_depth += 1;
+            has_stage = false;
+            i += 1;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if brace_depth > 0 {
+            i += 1;
+            continue;
+        }
+        if b == b';' {
+            has_stage = false;
+            i += 1;
+            continue;
+        }
+        if b == b'@' {
+            i += 1;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let attr_start = i;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            if &source[attr_start..i] == target_attr {
+                has_stage = true;
+            }
+            // Skip optional balanced attribute argument list `(...)`.
+            let mut j = i;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'(' {
+                let mut paren_depth = 1usize;
+                j += 1;
+                while j < len && paren_depth > 0 {
+                    match bytes[j] {
+                        b'(' => paren_depth += 1,
+                        b')' => paren_depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                i = j;
+            }
+            continue;
+        }
+        if is_ident_start(b) {
+            let ident_start = i;
+            i += 1;
+            while i < len && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            let word = &source[ident_start..i];
+            if word == "fn" {
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                let name_start = i;
+                if i < len && is_ident_start(bytes[i]) {
+                    i += 1;
+                    while i < len && is_ident_cont(bytes[i]) {
+                        i += 1;
+                    }
+                    if has_stage {
+                        return Some(source[name_start..i].to_string());
+                    }
+                }
+                has_stage = false;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// WGSL emission renames identifiers reserved by WGSL, including entry points named `array`.
 /// Pipeline metadata must use the emitted name rather than the original HLSL pragma.
 pub(crate) fn wgsl_entry(source: &str, stage: naga::ShaderStage) -> Result<String> {
+    if let Some(entry) = extract_wgsl_entry_name(source, stage) {
+        #[cfg(debug_assertions)]
+        {
+            let module = naga::front::wgsl::parse_str(source)
+                .map_err(|e| anyhow!("reading emitted WGSL: {}", e.emit_to_string(source)))?;
+            let parsed = module
+                .entry_points
+                .iter()
+                .find(|e| e.stage == stage)
+                .map(|e| e.name.as_str());
+            debug_assert_eq!(parsed, Some(entry.as_str()));
+        }
+        return Ok(entry);
+    }
     let module = naga::front::wgsl::parse_str(source)
         .map_err(|e| anyhow!("reading emitted WGSL: {}", e.emit_to_string(source)))?;
     module
@@ -5540,16 +5683,21 @@ fn fitted_capabilities() -> naga::valid::Capabilities {
     naga::valid::Capabilities::default() | naga::valid::Capabilities::SHADER_FLOAT16_IN_FLOAT32
 }
 
-/// WGSL for a fitted module, checked by reading it back: validation, and the uniform block at
-/// the offsets the uniforms are filled at.
-fn to_wgsl_checked(module: &Module) -> Result<(String, Module)> {
+/// Validates `module` with Naga and emits WGSL. Always runs the primary Naga validation pass.
+fn to_wgsl_validated(module: &Module) -> Result<String> {
     let info =
         naga::valid::Validator::new(naga::valid::ValidationFlags::all(), fitted_capabilities())
             .validate(module)
             .map_err(|e| anyhow!("invalid after fitting: {}", e.emit_to_string("")))?;
-    let wgsl =
-        naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty())
-            .map_err(|e| anyhow!("writing WGSL: {e}"))?;
+    naga::back::wgsl::write_string(module, &info, naga::back::wgsl::WriterFlags::empty())
+        .map_err(|e| anyhow!("writing WGSL: {e}"))
+}
+
+/// WGSL for a fitted module, checked by reading it back: validation, and the uniform block at
+/// the offsets the uniforms are filled at.
+#[cfg(any(debug_assertions, test))]
+fn to_wgsl_checked(module: &Module) -> Result<(String, Module)> {
+    let wgsl = to_wgsl_validated(module)?;
     let back = naga::front::wgsl::parse_str(&wgsl).map_err(|e| {
         if let Some(dir) = std::env::var_os("UNBOUND_SHADER_DUMP") {
             let _ = std::fs::create_dir_all(&dir);
@@ -5591,14 +5739,30 @@ fn to_wgsl(module: &Module) -> Result<String> {
 }
 
 fn to_wgsl_with_entry(module: &Module, stage: naga::ShaderStage) -> Result<(String, String)> {
-    let (wgsl, back) = to_wgsl_checked(module)?;
-    let entry = back
-        .entry_points
-        .iter()
-        .find(|e| e.stage == stage)
-        .map(|e| e.name.clone())
-        .ok_or_else(|| anyhow!("no {stage:?} entry point in emitted WGSL"))?;
-    Ok((wgsl, entry))
+    // In debug builds, round-trip parse + re-validate the emitted WGSL and verify uniform offsets.
+    // In release builds, keep the primary Naga validation (`to_wgsl_validated`) and avoid the
+    // redundant second WGSL parse and re-validation.
+    #[cfg(debug_assertions)]
+    {
+        let (wgsl, back) = to_wgsl_checked(module)?;
+        let entry = back
+            .entry_points
+            .iter()
+            .find(|e| e.stage == stage)
+            .map(|e| e.name.clone())
+            .ok_or_else(|| anyhow!("no {stage:?} entry point in emitted WGSL"))?;
+        debug_assert_eq!(extract_wgsl_entry_name(&wgsl, stage), Some(entry.clone()));
+        Ok((wgsl, entry))
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let wgsl = to_wgsl_validated(module)?;
+        let entry = match extract_wgsl_entry_name(&wgsl, stage) {
+            Some(entry) => entry,
+            None => wgsl_entry(&wgsl, stage)?,
+        };
+        Ok((wgsl, entry))
+    }
 }
 
 /// Integer varyings (vertex outputs and fragment inputs at locations) interpolate flat, as HLSL
@@ -5970,3 +6134,48 @@ pub(crate) fn without_depth_output(wgsl: &str) -> Result<Option<(String, String)
 #[cfg(test)]
 #[path = "fit_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod wgsl_entry_tests {
+    use super::*;
+
+    #[test]
+    fn extract_wgsl_entry_name_handles_renames_stacked_attributes_and_comments() {
+        let wgsl = r#"
+// @vertex fn fake_in_comment() {}
+/* /* nested @fragment fn fake_nested() {} */ */
+@group(0) @binding(0) var<uniform> globals: vec4<f32>;
+
+fn helper_fn(x: f32) -> f32 {
+    // @fragment fn inside_body() {}
+    return x;
+}
+
+@vertex
+fn array_(/* comment */ @builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(0.0);
+}
+
+@early_depth_test(less_equal)
+@fragment
+fn frag_main() -> @location(0) vec4<f32> {
+    return vec4<f32>(1.0);
+}
+
+@compute @workgroup_size(8u, 8u, 1u)
+fn CSMain_1() {}
+"#;
+        assert_eq!(
+            extract_wgsl_entry_name(wgsl, naga::ShaderStage::Vertex).as_deref(),
+            Some("array_")
+        );
+        assert_eq!(
+            extract_wgsl_entry_name(wgsl, naga::ShaderStage::Fragment).as_deref(),
+            Some("frag_main")
+        );
+        assert_eq!(
+            extract_wgsl_entry_name(wgsl, naga::ShaderStage::Compute).as_deref(),
+            Some("CSMain_1")
+        );
+    }
+}

@@ -331,10 +331,13 @@ float4x4 abs(float4x4 m) { return float4x4(abs(m[0]), abs(m[1]), abs(m[2]), abs(
 pub struct ShaderCompiler {
     settings: Settings,
     compiler: shaderc::Compiler,
-    /// Compiled variants by program, keywords, linear space, and UAV storage texture formats.
-    memory: HashMap<(Program, Vec<String>, bool, Vec<(u32, String)>), Arc<Compiled>>,
-    pragmas: HashMap<(Program, bool), Pragmas>,
-    pragma_lines: HashMap<Program, (Vec<preprocess::Pragma>, precache::Deps)>,
+    /// Compiled variants keyed by 128-bit BLAKE3 hash of
+    /// `(program.content_hash(), selected_keywords, linear, sorted_uav_formats)`.
+    memory: HashMap<[u8; 16], Arc<Compiled>>,
+    /// Discovered pass pragmas keyed by `(program.content_hash(), linear)`.
+    pragmas: HashMap<([u8; 16], bool), Pragmas>,
+    /// Preprocessed `#pragma` lines keyed by `program.content_hash()`.
+    pragma_lines: HashMap<[u8; 16], (Vec<preprocess::Pragma>, precache::Deps)>,
     compute_pragmas: HashMap<compute::ComputeProgram, (compute::ComputePragmas, precache::Deps)>,
     compute_keywords: HashMap<compute::ComputeProgram, (Vec<keywords::Declared>, precache::Deps)>,
     compute_workgroup_sizes:
@@ -366,6 +369,33 @@ pub struct ShaderCompiler {
 /// `_UnityFBInput<i>`, the textures the render pipelines' inputs are bound to.)
 const FRAMEBUFFER_FETCH_AVAILABLE: &str = "UNITY_FRAMEBUFFER_FETCH_AVAILABLE";
 const FRAMEBUFFER_FETCH_ENABLED: &str = "UNITY_FRAMEBUFFER_FETCH_ENABLED";
+/// 128-bit BLAKE3 key for [`ShaderCompiler::memory`], avoiding `Program` / keyword / UAV vector
+/// clones on every cache lookup.
+fn graphics_memory_key(
+    prog_hash: [u8; 16],
+    selected: &[String],
+    linear: bool,
+    uav_formats: &[(u32, String)],
+) -> [u8; 16] {
+    let mut h = blake3::Hasher::new();
+    h.update(&prog_hash);
+    h.update(&[u8::from(linear)]);
+    h.update(&(selected.len() as u64).to_le_bytes());
+    for kw in selected {
+        h.update(&(kw.len() as u64).to_le_bytes());
+        h.update(kw.as_bytes());
+    }
+    h.update(&(uav_formats.len() as u64).to_le_bytes());
+    for (reg, fmt) in uav_formats {
+        h.update(&reg.to_le_bytes());
+        h.update(&(fmt.len() as u64).to_le_bytes());
+        h.update(fmt.as_bytes());
+    }
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+    out
+}
+
 /// The warning for a requirement name Unity does not know ([`targets::Requirements::unknown`]),
 /// naming the shader file it was read from.
 fn left_out_warning(file: &Path, what: &str) -> String {
@@ -434,9 +464,20 @@ impl ShaderCompiler {
     /// The program's pragmas (keyword sets, entry points), read once. A surface shader's are
     /// those of its generated pass.
     pub fn pragmas(&mut self, program: &Program, linear: bool) -> Result<Pragmas> {
-        let key = (program.clone(), linear);
-        if let Some(p) = self.pragmas.get(&key) {
-            return Ok(p.clone());
+        let prog_hash = program.content_hash();
+        self.ensure_pragmas(program, prog_hash, linear)?;
+        Ok(self.pragmas[&(prog_hash, linear)].clone())
+    }
+
+    fn ensure_pragmas(
+        &mut self,
+        program: &Program,
+        prog_hash: [u8; 16],
+        linear: bool,
+    ) -> Result<()> {
+        let key = (prog_hash, linear);
+        if self.pragmas.contains_key(&key) {
+            return Ok(());
         }
         let pre_path = self.cache_dir().map(|dir| {
             let pre_key = precache::pragmas_key(&self.settings, program, linear);
@@ -447,8 +488,8 @@ impl ShaderCompiler {
             && self.file_hashes.deps_valid(&cached.deps)
         {
             self.warn_left_out(&program.file, &cached.pragmas.requirements.unknown);
-            self.pragmas.insert(key, cached.pragmas.clone());
-            return Ok(cached.pragmas);
+            self.pragmas.insert(key, cached.pragmas);
+            return Ok(());
         }
         let mut deps = precache::DepRecorder::default();
         let discovered = self.discover_tracked(program, linear, Some(&mut deps))?;
@@ -459,16 +500,16 @@ impl ShaderCompiler {
                 path,
                 &precache::CachedPragmas {
                     deps: deps.into_deps(),
-                    pragmas: pragmas.clone(),
+                    pragmas,
                 },
             );
         }
-        Ok(pragmas)
+        Ok(())
     }
 
     fn finish_pragmas(
         &mut self,
-        key: (Program, bool),
+        key: ([u8; 16], bool),
         program: &Program,
         linear: bool,
         discovered: &[preprocess::Pragma],
@@ -478,7 +519,7 @@ impl ShaderCompiler {
 
     fn finish_pragmas_tracked(
         &mut self,
-        key: (Program, bool),
+        key: ([u8; 16], bool),
         program: &Program,
         linear: bool,
         discovered: &[preprocess::Pragma],
@@ -522,7 +563,8 @@ impl ShaderCompiler {
         &mut self,
         program: &Program,
     ) -> Result<(Vec<preprocess::Pragma>, precache::Deps)> {
-        if let Some(hit) = self.pragma_lines.get(program) {
+        let prog_hash = program.content_hash();
+        if let Some(hit) = self.pragma_lines.get(&prog_hash) {
             return Ok(hit.clone());
         }
         let pre_path = self.cache_dir().map(|dir| {
@@ -534,7 +576,7 @@ impl ShaderCompiler {
             && self.file_hashes.deps_valid(&cached.deps)
         {
             let entry = (cached.pragmas, cached.deps);
-            self.pragma_lines.insert(program.clone(), entry.clone());
+            self.pragma_lines.insert(prog_hash, entry.clone());
             return Ok(entry);
         }
         let mut deps = precache::DepRecorder::default();
@@ -550,7 +592,7 @@ impl ShaderCompiler {
             );
         }
         let entry = (pragmas, deps);
-        self.pragma_lines.insert(program.clone(), entry.clone());
+        self.pragma_lines.insert(prog_hash, entry.clone());
         Ok(entry)
     }
 
@@ -646,53 +688,68 @@ impl ShaderCompiler {
         linear: bool,
         uav_texture_formats: &[(u32, String)],
     ) -> Result<Arc<Compiled>> {
-        let pragmas = self.pragmas(program, linear)?;
-        if let Some(what) = &pragmas.unsupported {
-            bail!("{what} programs are not supported (Unbound compiles vertex/fragment programs)");
+        let prog_hash = program.content_hash();
+        self.ensure_pragmas(program, prog_hash, linear)?;
+        let (selected, fetch_multisampled) = {
+            let pragmas = &self.pragmas[&(prog_hash, linear)];
+            if let Some(what) = &pragmas.unsupported {
+                bail!(
+                    "{what} programs are not supported (Unbound compiles vertex/fragment programs)"
+                );
+            }
+            if pragmas.vertex.is_none() {
+                bail!("no #pragma vertex");
+            }
+            if pragmas.fragment.is_none() {
+                bail!("no #pragma fragment");
+            }
+            let has_extra_stages =
+                pragmas.hull.is_some() || pragmas.domain.is_some() || pragmas.geometry.is_some();
+            if pragmas.hull.is_some() != pragmas.domain.is_some() {
+                bail!("tessellation requires both #pragma hull and #pragma domain");
+            }
+            if has_extra_stages && self.settings.device == unbound_graphics::GraphicsDevice::Metal {
+                bail!("geometry/tessellation stages are not supported on Metal");
+            }
+            let mut selected = pragmas.select(keywords);
+            if keywords.iter().any(|k| k == MESH_INSTANCE_REPLAY) {
+                selected.push(MESH_INSTANCE_REPLAY.into());
+            }
+            if keywords.iter().any(|k| k == GPU_INSTANCING_BATCH)
+                && selected.iter().any(|k| k == "INSTANCING_ON")
+            {
+                selected.push(GPU_INSTANCING_BATCH.into());
+            }
+            let fetch_multisampled = keywords.iter().any(|k| k == FETCH_MULTISAMPLED);
+            if fetch_multisampled {
+                selected.push(FETCH_MULTISAMPLED.into());
+            }
+            (selected, fetch_multisampled)
+        };
+        let uav_already_sorted = uav_texture_formats.windows(2).all(|w| w[0] <= w[1]);
+        let sorted_uav_owned;
+        let uav_slice: &[(u32, String)] = if uav_already_sorted {
+            uav_texture_formats
+        } else {
+            let mut v = uav_texture_formats.to_vec();
+            v.sort();
+            sorted_uav_owned = v;
+            &sorted_uav_owned
+        };
+        let key = graphics_memory_key(prog_hash, &selected, linear, uav_slice);
+        if let Some(c) = self.memory.get(&key) {
+            return Ok(c.clone());
         }
-        let vertex_entry = pragmas
-            .vertex
-            .clone()
-            .ok_or_else(|| anyhow!("no #pragma vertex"))?;
-        let fragment_entry = pragmas
-            .fragment
-            .clone()
-            .ok_or_else(|| anyhow!("no #pragma fragment"))?;
+        // Cache miss: clone the needed metadata once for disk-cache lookup or compilation.
+        let pragmas = self.pragmas[&(prog_hash, linear)].clone();
+        let vertex_entry = pragmas.vertex.clone().expect("checked above");
+        let fragment_entry = pragmas.fragment.clone().expect("checked above");
         let hull_entry = pragmas.hull.clone();
         let domain_entry = pragmas.domain.clone();
         let geometry_entry = pragmas.geometry.clone();
         let has_extra_stages =
             hull_entry.is_some() || domain_entry.is_some() || geometry_entry.is_some();
-        if hull_entry.is_some() != domain_entry.is_some() {
-            bail!("tessellation requires both #pragma hull and #pragma domain");
-        }
-        if has_extra_stages && self.settings.device == unbound_graphics::GraphicsDevice::Metal {
-            bail!("geometry/tessellation stages are not supported on Metal");
-        }
-        let mut selected = pragmas.select(keywords);
-        if keywords.iter().any(|k| k == MESH_INSTANCE_REPLAY) {
-            selected.push(MESH_INSTANCE_REPLAY.into());
-        }
-        if keywords.iter().any(|k| k == GPU_INSTANCING_BATCH)
-            && selected.iter().any(|k| k == "INSTANCING_ON")
-        {
-            selected.push(GPU_INSTANCING_BATCH.into());
-        }
-        let fetch_multisampled = keywords.iter().any(|k| k == FETCH_MULTISAMPLED);
-        if fetch_multisampled {
-            selected.push(FETCH_MULTISAMPLED.into());
-        }
-        let mut uav_formats = uav_texture_formats.to_vec();
-        uav_formats.sort();
-        let key = (
-            program.clone(),
-            selected.clone(),
-            linear,
-            uav_formats.clone(),
-        );
-        if let Some(c) = self.memory.get(&key) {
-            return Ok(c.clone());
-        }
+        let uav_formats = uav_slice.to_vec();
         let variant = pragmas
             .requirements
             .variant(&selected, self.settings.device);
@@ -763,7 +820,7 @@ impl ShaderCompiler {
                 }
                 let compiled = Arc::new(compiled);
                 if !index.has_rw_texture && !uav_formats.is_empty() {
-                    let ek = (key.0.clone(), selected.clone(), linear, Vec::new());
+                    let ek = graphics_memory_key(prog_hash, &selected, linear, &[]);
                     self.memory.insert(ek, compiled.clone());
                 }
                 self.memory.insert(key, compiled.clone());
@@ -989,12 +1046,7 @@ impl ShaderCompiler {
             Vec::new()
         };
         let effective_key = if effective_uav_formats.len() != uav_formats.len() {
-            let ek = (
-                key.0.clone(),
-                selected.clone(),
-                linear,
-                effective_uav_formats.clone(),
-            );
+            let ek = graphics_memory_key(prog_hash, &selected, linear, &effective_uav_formats);
             if let Some(c) = self.memory.get(&ek) {
                 let c = c.clone();
                 self.memory.insert(key, c.clone());
@@ -1604,7 +1656,7 @@ impl ShaderCompiler {
                 });
             }
         }
-        let key = (program.clone(), linear);
+        let key = (program.content_hash(), linear);
         let pragmas = if let Some(p) = self.pragmas.get(&key) {
             p.clone()
         } else {
@@ -1942,8 +1994,10 @@ fn uav_registers(source: &str) -> HashMap<String, u32> {
         };
         let before = before.trim_end();
         let start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rev()
+            .find(|&(_, c)| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let name = &before[start..];
         let after = source[at + "register".len()..].trim_start();
         let Some(after) = after.strip_prefix('(') else {
@@ -3637,3 +3691,77 @@ fn resolve_include_parsed(
 #[cfg(test)]
 #[path = "lib_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod compiler_regression_tests {
+    use super::*;
+
+    #[test]
+    fn uav_registers_handles_multibyte_utf8_before_register_without_panicking() {
+        // Non-breaking space (U+00A0, 2 bytes) immediately before identifier and register.
+        let nbsp_src = "RWTexture2D<float4>\u{00A0}OutTex : register(u0);\n";
+        let regs = uav_registers(nbsp_src);
+        assert_eq!(regs.get("OutTex"), Some(&0));
+
+        // Cyrillic text right before `: register(u1)` (no ASCII identifier) must not slice mid-char.
+        let cyrillic_only = "RWTexture2D<float4> Привет : register(u1);\n";
+        let regs = uav_registers(cyrillic_only);
+        assert!(!regs.contains_key("Привет"));
+        assert!(regs.is_empty());
+
+        // Cyrillic text immediately preceding an ASCII identifier suffix.
+        let cyrillic_prefix = "RWTexture2D<float4> Привет_uav2 : register(u2);\n";
+        let regs = uav_registers(cyrillic_prefix);
+        assert_eq!(regs.get("_uav2"), Some(&2));
+
+        // 4-byte emoji before identifier and register.
+        let emoji_src = "RWStructuredBuffer<uint> 🔥Buf3 : register(u3);\n";
+        let regs = uav_registers(emoji_src);
+        assert_eq!(regs.get("Buf3"), Some(&3));
+    }
+
+    #[test]
+    fn compile_cache_hit_avoids_program_cloning_and_stays_fast() {
+        let mut settings = Settings::default();
+        settings.cache_dir = None;
+        let mut compiler = ShaderCompiler::new(settings).expect("compiler");
+        // Pad source to ~64 KiB to resemble a real URP/Standard shader pass.
+        let mut source = String::with_capacity(64 * 1024);
+        source.push_str(
+            "#pragma vertex vert\n\
+             #pragma fragment frag\n",
+        );
+        for i in 0..1000 {
+            source.push_str(&format!(
+                "// padding comment line {i:04} to enlarge shader source payload\n"
+            ));
+        }
+        source.push_str(
+            "float4 vert(float3 pos : POSITION) : SV_POSITION { return float4(pos, 1.0); }\n\
+             float4 frag() : SV_Target { return float4(1.0, 0.5, 0.25, 1.0); }\n",
+        );
+        let program = Program {
+            file: PathBuf::from("Assets/BenchCacheHit.shader"),
+            source,
+            cg: false,
+            light_mode: None,
+        };
+        let first = compiler
+            .compile(&program, &[], true)
+            .expect("first compile");
+        let start = std::time::Instant::now();
+        const ITERS: usize = 200;
+        for _ in 0..ITERS {
+            let hit = compiler.compile(&program, &[], true).expect("cache hit");
+            assert!(Arc::ptr_eq(&first, &hit));
+        }
+        let elapsed = start.elapsed();
+        // Verify 200 cache hits on a ~64 KiB shader finish rapidly and never trigger extra compiles.
+        assert_eq!(compiler.memory.len(), 1);
+        assert_eq!(compiler.pragmas.len(), 1);
+        assert!(
+            elapsed.as_secs() < 2,
+            "200 compile cache hits took unexpectedly long: {elapsed:?}"
+        );
+    }
+}
