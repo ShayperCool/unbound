@@ -8,7 +8,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 use unbound_bundle::font_features::FontFeatures;
 
 /// Unity `GlyphRenderMode` color flag bit (`COLOR = 69652`, `COLOR_HINTED = 69656`).
@@ -39,10 +41,13 @@ pub struct TextCoreGlyphInfo {
     pub padding: i32,
 }
 
+static FONT_USE_CLOCK: AtomicU64 = AtomicU64::new(1);
+
 struct LoadedFont {
-    data: Arc<[u8]>,
     face_index: u32,
     font: FontVec,
+    data_key: (u64, u64, usize, u32),
+    last_used: AtomicU64,
     features: OnceLock<FontFeatures>,
     family: String,
     style: String,
@@ -64,8 +69,17 @@ struct LoadedFont {
 }
 
 impl LoadedFont {
+    fn data(&self) -> &[u8] {
+        self.font.as_slice()
+    }
+
+    fn touch(&self) {
+        let tick = FONT_USE_CLOCK.fetch_add(1, Ordering::Relaxed);
+        self.last_used.store(tick, Ordering::Relaxed);
+    }
+
     fn ttf_face(&self) -> Option<ttf_parser::Face<'_>> {
-        ttf_parser::Face::parse(&self.data, self.face_index).ok()
+        ttf_parser::Face::parse(self.data(), self.face_index).ok()
     }
 
     fn features(&self) -> Option<&FontFeatures> {
@@ -79,6 +93,123 @@ struct FontRegistry {
     next_handle: u64,
     faces: HashMap<u64, Arc<LoadedFont>>,
     data_cache: HashMap<(u64, u64, usize, u32), u64>,
+    path_cache: HashMap<(PathBuf, u32), (u64, u128, u64)>,
+}
+
+fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), mtime_ns))
+}
+
+impl FontRegistry {
+    fn lookup_by_path(
+        &self,
+        path: &Path,
+        face_index: u32,
+        stamp: (u64, u128),
+    ) -> Option<(u64, Arc<LoadedFont>)> {
+        let &(len, mtime_ns, handle) = self.path_cache.get(&(path.to_path_buf(), face_index))?;
+        if (len, mtime_ns) != stamp {
+            return None;
+        }
+        let face = self.faces.get(&handle)?.clone();
+        face.touch();
+        Some((handle, face))
+    }
+
+    fn lookup_by_data(
+        &self,
+        key: (u64, u64, usize, u32),
+        bytes: &[u8],
+    ) -> Option<(u64, Arc<LoadedFont>)> {
+        let &handle = self.data_cache.get(&key)?;
+        let face = self.faces.get(&handle)?.clone();
+        if face.data() != bytes {
+            return None;
+        }
+        face.touch();
+        Some((handle, face))
+    }
+
+    fn insert_or_reuse(
+        &mut self,
+        loaded: Arc<LoadedFont>,
+        path_entry: Option<(PathBuf, u32, (u64, u128))>,
+    ) -> (u64, Arc<LoadedFont>) {
+        if let Some((handle, existing)) = self.lookup_by_data(loaded.data_key, loaded.data()) {
+            if let Some((path, face_index, (len, mtime_ns))) = path_entry {
+                self.path_cache
+                    .insert((path, face_index), (len, mtime_ns, handle));
+            }
+            return (handle, existing);
+        }
+        let handle = loop {
+            self.next_handle = self.next_handle.wrapping_add(1).max(1);
+            if !self.faces.contains_key(&self.next_handle) {
+                break self.next_handle;
+            }
+        };
+        loaded.touch();
+        self.data_cache.insert(loaded.data_key, handle);
+        if let Some((path, face_index, (len, mtime_ns))) = path_entry {
+            self.path_cache
+                .insert((path, face_index), (len, mtime_ns, handle));
+        }
+        self.faces.insert(handle, loaded.clone());
+        (handle, loaded)
+    }
+
+    fn release(&mut self, handle: u64) -> bool {
+        let Some(removed) = self.faces.remove(&handle) else {
+            return false;
+        };
+        if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
+            self.data_cache.remove(&removed.data_key);
+        }
+        self.path_cache.retain(|_, (_, _, h)| *h != handle);
+        true
+    }
+
+    fn release_all(&mut self) -> usize {
+        let count = self.faces.len();
+        self.faces.clear();
+        self.data_cache.clear();
+        self.path_cache.clear();
+        count
+    }
+
+    fn loaded_font_count(&self) -> usize {
+        self.faces.len()
+    }
+
+    fn loaded_font_bytes(&self) -> usize {
+        self.faces.values().map(|f| f.data().len()).sum()
+    }
+
+    fn evict_lru_to_budget(&mut self, max_bytes: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.loaded_font_bytes() > max_bytes {
+            let Some((&oldest_handle, _)) = self
+                .faces
+                .iter()
+                .min_by_key(|(h, f)| (f.last_used.load(Ordering::Relaxed), **h))
+            else {
+                break;
+            };
+            if self.release(oldest_handle) {
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
 }
 
 fn hash_font_data_key(bytes: &[u8], face_index: u32) -> (u64, u64, usize, u32) {
@@ -247,14 +378,17 @@ fn read_name_entry(face: &ttf_parser::Face<'_>, id: u16) -> Option<String> {
     fallback
 }
 
-fn parse_and_register(
+fn parse_loaded_font(
     bytes: Vec<u8>,
     face_index: u32,
+    data_key: (u64, u64, usize, u32),
     family_hint: String,
-) -> Option<(u64, Arc<LoadedFont>)> {
-    let data: Arc<[u8]> = Arc::from(bytes.clone());
+) -> Option<Arc<LoadedFont>> {
+    // Move `bytes` directly into `FontVec` with zero duplication; `ttf_parser::Face` borrows
+    // `font.as_slice()` on demand so large CJK/Emoji fonts are stored only once in memory.
     let font = FontVec::try_from_vec_and_index(bytes, face_index).ok()?;
-    let ttf = ttf_parser::Face::parse(&data, face_index).ok()?;
+    let slice = font.as_slice();
+    let ttf = ttf_parser::Face::parse(slice, face_index).ok()?;
 
     let upem = i32::from(ttf.units_per_em()).max(1);
     let ascender = i32::from(ttf.ascender());
@@ -264,7 +398,7 @@ fn parse_and_register(
     let y_max = i32::from(bbox.y_max);
     let y_min = i32::from(bbox.y_min);
     let glyph_count = usize::from(ttf.number_of_glyphs());
-    let face_count = ttf_parser::fonts_in_collection(&data).unwrap_or(1);
+    let face_count = ttf_parser::fonts_in_collection(slice).unwrap_or(1);
 
     let family = read_name_entry(&ttf, ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
         .or_else(|| read_name_entry(&ttf, ttf_parser::name_id::FAMILY))
@@ -296,10 +430,12 @@ fn parse_and_register(
     let is_bold = ttf.is_bold();
     let is_italic = ttf.is_italic() || ttf.is_oblique();
 
-    let loaded = Arc::new(LoadedFont {
-        data,
+    let tick = FONT_USE_CLOCK.fetch_add(1, Ordering::Relaxed);
+    Some(Arc::new(LoadedFont {
         face_index,
         font,
+        data_key,
+        last_used: AtomicU64::new(tick),
         features: OnceLock::new(),
         family,
         style,
@@ -318,12 +454,64 @@ fn parse_and_register(
         has_color,
         is_bold,
         is_italic,
-    });
-    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-    reg.next_handle = reg.next_handle.wrapping_add(1).max(1);
-    let handle = reg.next_handle;
-    reg.faces.insert(handle, loaded.clone());
-    Some((handle, loaded))
+    }))
+}
+
+fn open_response(handle: u64, face: &LoadedFont, found: bool) -> Value {
+    json!({
+        "handle": handle,
+        "unitsPerEm": face.units_per_em,
+        "ascender": face.ascender,
+        "descender": face.descender,
+        "lineGap": face.line_gap,
+        "yMax": face.y_max,
+        "yMin": face.y_min,
+        "family": face.family,
+        "style": face.style,
+        "found": found,
+    })
+}
+
+/// Releases a single font handle from the mobile font registry, freeing its backing bytes once
+/// any in-flight glyph render completes. Returns `true` if the handle was present.
+pub fn release(handle: u64) -> bool {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release(handle)
+}
+
+/// Releases every font handle from the mobile font registry and returns how many were freed.
+pub fn release_all() -> usize {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .release_all()
+}
+
+/// Evicts least-recently-used font faces until total resident font byte storage is at or below
+/// `max_bytes`. Returns how many faces were evicted.
+pub fn evict_lru_to_budget(max_bytes: usize) -> usize {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evict_lru_to_budget(max_bytes)
+}
+
+/// Returns the number of currently registered font faces in the mobile font registry.
+pub fn loaded_font_count() -> usize {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .loaded_font_count()
+}
+
+/// Returns the total resident backing buffer bytes across all registered font faces.
+pub fn loaded_font_bytes() -> usize {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .loaded_font_bytes()
 }
 
 /// Handles `Native.Call("font-open", ...)`.
@@ -336,96 +524,76 @@ pub fn open(
         .map_err(|e| format!("invalid font-open request: {e}"))?;
 
     let found = true;
-    let mut data_cache_key: Option<(u64, u64, usize, u32)> = None;
+    let mut path_entry: Option<(PathBuf, u32, (u64, u128))> = None;
     let (bytes, family_hint) = if let Some(ref b64) = req.data {
         let bytes = decode_base64(b64).ok_or_else(|| "invalid base64 font data".to_string())?;
-        let key = hash_font_data_key(&bytes, req.face_index);
-        if let Some((handle, face)) = {
-            let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-            reg.data_cache
-                .get(&key)
-                .copied()
-                .and_then(|h| reg.faces.get(&h).cloned().map(|f| (h, f)))
-        } {
-            return Ok(json!({
-                "handle": handle,
-                "unitsPerEm": face.units_per_em,
-                "ascender": face.ascender,
-                "descender": face.descender,
-                "lineGap": face.line_gap,
-                "yMax": face.y_max,
-                "yMin": face.y_min,
-                "family": face.family,
-                "style": face.style,
-                "found": found,
-            }));
-        }
-        data_cache_key = Some(key);
         (bytes, "Embedded".to_string())
-    } else if let Some(ref guid) = req.guid {
-        if let Some(path) = resolve_guid(guid) {
-            let hint = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Font")
-                .to_string();
-            let bytes =
-                std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-            (bytes, hint)
-        } else {
-            return Err(format!("no font asset for guid {guid}"));
-        }
-    } else if let Some(ref file) = req.file {
-        let path = if Path::new(file).is_file() {
-            PathBuf::from(file)
-        } else if let Some(p) = resolve_path(file) {
-            p
-        } else {
-            return Err(format!("font file not found: {file}"));
-        };
-        let hint = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Font")
-            .to_string();
-        let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        (bytes, hint)
     } else {
-        let preferred = req
-            .names
-            .clone()
-            .unwrap_or_else(|| req.builtin.clone().map(|b| vec![b]).unwrap_or_default());
-        let Some(path) = find_system_font(&preferred) else {
-            return Err("no system font found".to_string());
+        let (path, fallback_hint) = if let Some(ref guid) = req.guid {
+            let path =
+                resolve_guid(guid).ok_or_else(|| format!("no font asset for guid {guid}"))?;
+            (path, "Font")
+        } else if let Some(ref file) = req.file {
+            let path = if Path::new(file).is_file() {
+                PathBuf::from(file)
+            } else if let Some(p) = resolve_path(file) {
+                p
+            } else {
+                return Err(format!("font file not found: {file}"));
+            };
+            (path, "Font")
+        } else {
+            let preferred = req
+                .names
+                .clone()
+                .unwrap_or_else(|| req.builtin.clone().map(|b| vec![b]).unwrap_or_default());
+            let path =
+                find_system_font(&preferred).ok_or_else(|| "no system font found".to_string())?;
+            (path, "System")
         };
+
+        if let Some(stamp) = file_stamp(&path) {
+            if let Some((handle, face)) = {
+                let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                reg.lookup_by_path(&path, req.face_index, stamp)
+            } {
+                return Ok(open_response(handle, &face, found));
+            }
+            path_entry = Some((path.clone(), req.face_index, stamp));
+        }
+
         let hint = path
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or("System")
+            .unwrap_or(fallback_hint)
             .to_string();
         let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         (bytes, hint)
     };
 
-    let (handle, face) = parse_and_register(bytes, req.face_index, family_hint)
-        .ok_or_else(|| "failed to parse TrueType/OpenType font".to_string())?;
-    if let Some(key) = data_cache_key {
+    let data_key = hash_font_data_key(&bytes, req.face_index);
+    if let Some((handle, face)) = {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.data_cache.insert(key, handle);
+        let hit = reg.lookup_by_data(data_key, &bytes);
+        if let (Some((h, _)), Some((path, face_index, (len, mtime_ns)))) =
+            (&hit, path_entry.as_ref())
+        {
+            reg.path_cache
+                .insert((path.clone(), *face_index), (*len, *mtime_ns, *h));
+        }
+        hit
+    } {
+        return Ok(open_response(handle, &face, found));
     }
 
-    Ok(json!({
-        "handle": handle,
-        "unitsPerEm": face.units_per_em,
-        "ascender": face.ascender,
-        "descender": face.descender,
-        "lineGap": face.line_gap,
-        "yMax": face.y_max,
-        "yMin": face.y_min,
-        "family": face.family,
-        "style": face.style,
-        "found": found,
-    }))
+    let loaded = parse_loaded_font(bytes, req.face_index, data_key, family_hint)
+        .ok_or_else(|| "failed to parse TrueType/OpenType font".to_string())?;
+    let (handle, face) = {
+        let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+        reg.insert_or_reuse(loaded, path_entry)
+    };
+
+    Ok(open_response(handle, &face, found))
 }
 
 #[derive(Deserialize)]
@@ -488,6 +656,16 @@ pub fn handle_font_call(
 ) -> Option<Result<String, String>> {
     match method {
         "font-open" => Some(open(request, resolve_guid, resolve_path).map(|v| v.to_string())),
+        "font-close" | "font-release" => {
+            let handle = serde_json::from_str::<Value>(request)
+                .ok()
+                .and_then(|v| v.get("handle").and_then(Value::as_u64))
+                .unwrap_or(0);
+            Some(Ok(
+                if release(handle) { "true" } else { "false" }.to_string()
+            ))
+        }
+        "font-release-all" => Some(Ok(release_all().to_string())),
         "font-face" => {
             let handle = serde_json::from_str::<Value>(request)
                 .ok()
@@ -575,12 +753,14 @@ pub fn handle_font_call(
 }
 
 fn get_face(handle: u64) -> Option<Arc<LoadedFont>> {
-    registry()
+    let face = registry()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .faces
         .get(&handle)
-        .cloned()
+        .cloned()?;
+    face.touch();
+    Some(face)
 }
 
 pub fn describe(handle: u64) -> Result<Value, String> {
@@ -1546,5 +1726,176 @@ mod tests {
                 .expect("unscaled metrics");
         assert!(empty_px.is_empty());
         assert!(unscaled_info.advance > 100.0);
+    }
+
+    fn encode_base64_for_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((triple >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(triple & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn single_backing_allocation_dedup_release_and_lru_eviction() {
+        let font_a_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontfeatures/Assets/Fonts/Controlled.ttf");
+        let font_b_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/fontsingles/Assets/Fonts/Singles.ttf");
+        let bytes_a = std::fs::read(&font_a_path).expect("read Controlled.ttf");
+        let bytes_b = std::fs::read(&font_b_path).expect("read Singles.ttf");
+        let len_a = bytes_a.len();
+        let len_b = bytes_b.len();
+
+        // 1) Isolated registry: verify ZERO double-copy by checking that `FontVec` retains the
+        // exact backing `Vec<u8>` pointer passed in and total resident bytes == `len_a`.
+        let mut reg = FontRegistry::default();
+        let key_a = hash_font_data_key(&bytes_a, 0);
+        let owned_a = bytes_a.clone();
+        let orig_ptr = owned_a.as_ptr();
+        let loaded_a =
+            parse_loaded_font(owned_a, 0, key_a, "Controlled".to_string()).expect("parse A");
+        assert_eq!(
+            loaded_a.data().as_ptr(),
+            orig_ptr,
+            "LoadedFont must move Vec<u8> directly into FontVec without duplicating bytes"
+        );
+        assert_eq!(loaded_a.data().len(), len_a);
+        assert!(loaded_a.ttf_face().is_some());
+
+        let stamp_a = file_stamp(&font_a_path).expect("stamp A");
+        let (h_a1, _) = reg.insert_or_reuse(loaded_a, Some((font_a_path.clone(), 0, stamp_a)));
+        assert_eq!(reg.loaded_font_count(), 1);
+        assert_eq!(reg.loaded_font_bytes(), len_a);
+
+        // Dedup by path stamp AND by content hash returns the exact same handle without extra bytes.
+        let (h_a_path, _) = reg
+            .lookup_by_path(&font_a_path, 0, stamp_a)
+            .expect("path cache hit");
+        assert_eq!(h_a_path, h_a1);
+        let (h_a_data, _) = reg.lookup_by_data(key_a, &bytes_a).expect("data cache hit");
+        assert_eq!(h_a_data, h_a1);
+        let loaded_a_dup =
+            parse_loaded_font(bytes_a.clone(), 0, key_a, "Controlled".to_string()).expect("dup A");
+        let (h_a2, _) = reg.insert_or_reuse(loaded_a_dup, None);
+        assert_eq!(h_a2, h_a1);
+        assert_eq!(reg.loaded_font_count(), 1);
+        assert_eq!(reg.loaded_font_bytes(), len_a);
+
+        // Register distinct second font B, touch A so B becomes oldest (LRU), then evict to budget.
+        let key_b = hash_font_data_key(&bytes_b, 0);
+        let loaded_b =
+            parse_loaded_font(bytes_b.clone(), 0, key_b, "Singles".to_string()).expect("parse B");
+        let (h_b, _) = reg.insert_or_reuse(loaded_b, None);
+        assert_ne!(h_b, h_a1);
+        assert_eq!(reg.loaded_font_count(), 2);
+        assert_eq!(reg.loaded_font_bytes(), len_a + len_b);
+
+        // Touch A so B is least-recently-used.
+        let _ = reg.lookup_by_data(key_a, &bytes_a).expect("touch A");
+        let evicted = reg.evict_lru_to_budget(len_a);
+        assert_eq!(evicted, 1);
+        assert_eq!(reg.loaded_font_count(), 1);
+        assert_eq!(reg.loaded_font_bytes(), len_a);
+        assert!(
+            reg.faces.contains_key(&h_a1),
+            "recently-used font A must remain"
+        );
+        assert!(!reg.faces.contains_key(&h_b), "LRU font B must be evicted");
+
+        // Explicit release frees backing buffer and clears data/path caches.
+        assert!(reg.release(h_a1));
+        assert!(!reg.release(h_a1), "second release must return false");
+        assert_eq!(reg.loaded_font_count(), 0);
+        assert_eq!(reg.loaded_font_bytes(), 0);
+        assert!(reg.lookup_by_path(&font_a_path, 0, stamp_a).is_none());
+        assert!(reg.lookup_by_data(key_a, &bytes_a).is_none());
+
+        // 2) Public API end-to-end: use a unique padded copy so this test never contends with
+        // sibling tests sharing the global registry. Verify base64 `data` + `file` dedup to the
+        // same handle, and `font-release` RPC releases cleanly so re-opening yields a fresh handle.
+        let mut unique_bytes = bytes_b.clone();
+        unique_bytes.extend_from_slice(&[0u8; 4]);
+        let tmp_font_path = std::env::temp_dir().join(format!(
+            "unbound_mobile_font_release_test_{}.ttf",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_font_path, &unique_bytes).expect("write temp font");
+        let b64_b = encode_base64_for_test(&unique_bytes);
+        let open_data = open(&json!({ "data": b64_b }).to_string(), |_| None, |_| None)
+            .expect("open base64 unique font");
+        let open_file = open(
+            &json!({ "file": tmp_font_path.to_string_lossy() }).to_string(),
+            |_| None,
+            |_| None,
+        )
+        .expect("open file unique font");
+        let h1 = open_data["handle"].as_u64().unwrap();
+        let h2 = open_file["handle"].as_u64().unwrap();
+        assert_eq!(
+            h1, h2,
+            "opening identical font bytes via data and file must deduplicate to one handle"
+        );
+        assert!(describe(h1).is_ok());
+
+        let released = handle_font_call(
+            "font-release",
+            &json!({ "handle": h1 }).to_string(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(released, "true");
+        assert!(
+            describe(h1).is_err(),
+            "released font handle must no longer resolve"
+        );
+        let released_again = handle_font_call(
+            "font-close",
+            &json!({ "handle": h1 }).to_string(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(released_again, "false");
+
+        let reopened = open(
+            &json!({ "file": tmp_font_path.to_string_lossy() }).to_string(),
+            |_| None,
+            |_| None,
+        )
+        .expect("reopen unique font after release");
+        let h3 = reopened["handle"].as_u64().unwrap();
+        assert_ne!(h3, h1);
+        assert!(describe(h3).is_ok());
+        assert!(release(h3));
+        let _ = std::fs::remove_file(&tmp_font_path);
     }
 }
