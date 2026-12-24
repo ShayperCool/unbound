@@ -488,15 +488,14 @@ fn detect_urp_precompile_profile(
     profile
 }
 
-/// Maps a precompile target name (`"android"`, `"Android"`, `"webgl"`, ...) to the canonical Unity
-/// `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].
-///
-/// `"ios"` is intentionally left unmapped until `build_ios_assets.rs` encodes iOS baked lightmaps
-/// via `encode_lighting`; until then iOS packed lightmaps stay linear `Rgba16F` and must pair with
-/// `UNITY_LIGHTMAP_FULL_HDR`.
+/// Maps a precompile target name (`"android"`, `"Android"`, `"ios"`, `"iOS"`, `"webgl"`, ...) to
+/// the canonical Unity `BuildTargetGroup` expected by [`unbound_project::Settings::shader_defines`].
 fn shader_define_group(target_name: &str) -> &str {
     if target_name.eq_ignore_ascii_case("android") {
         "Android"
+    } else if target_name.eq_ignore_ascii_case("ios") || target_name.eq_ignore_ascii_case("iphone")
+    {
+        "iOS"
     } else if target_name.eq_ignore_ascii_case("webgl") {
         "WebGL"
     } else {
@@ -4051,6 +4050,84 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             high_settings.shader_defines(shader_define_group("android"), GraphicsDevice::Vulkan);
         assert!(high_defines.contains(&"UNITY_LIGHTMAP_FULL_HDR"));
         assert!(!high_defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_shader_define_group_matches_lightmap_encoding_quality() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_ios_shader_define_group_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Demo\n",
+        )
+        .unwrap();
+        let settings = unbound_project::Settings::read(&dir).unwrap();
+
+        // Default iOS (Low) lightmap encoding on 6000.0 must select DoubleLDR to match
+        // `build_ios_assets.rs` `encode_lighting` output, and must not inherit macOS Standalone's
+        // `UNITY_NEEDS_RENDERPASS_FBFETCH_FALLBACK`.
+        for tag in ["ios", "iOS", "iPhone"] {
+            let defines = settings.shader_defines(shader_define_group(tag), GraphicsDevice::Metal);
+            assert!(
+                defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"),
+                "{tag}: {defines:?}"
+            );
+            assert!(
+                !defines.contains(&"UNITY_LIGHTMAP_FULL_HDR"),
+                "{tag}: {defines:?}"
+            );
+            assert!(
+                defines.contains(&"UNITY_FRAMEBUFFER_FETCH_AVAILABLE"),
+                "{tag}: {defines:?}"
+            );
+            assert!(
+                !defines.contains(&"UNITY_NEEDS_RENDERPASS_FBFETCH_FALLBACK"),
+                "{tag}: {defines:?}"
+            );
+        }
+
+        // Normal quality (1) on iOS selects RGBM.
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Demo\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - serializedVersion: 2\n    m_BuildTarget: iPhone\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        let normal_settings = unbound_project::Settings::read(&dir).unwrap();
+        let normal_defines =
+            normal_settings.shader_defines(shader_define_group("ios"), GraphicsDevice::Metal);
+        assert!(
+            normal_defines.contains(&"UNITY_LIGHTMAP_RGBM_ENCODING"),
+            "{normal_defines:?}"
+        );
+        assert!(!normal_defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"));
+        assert!(!normal_defines.contains(&"UNITY_LIGHTMAP_FULL_HDR"));
+
+        // Control: High quality (2) on iOS selects UNITY_LIGHTMAP_FULL_HDR.
+        fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  productName: Demo\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - serializedVersion: 2\n    m_BuildTarget: iPhone\n    m_EncodingQuality: 2\n",
+        )
+        .unwrap();
+        let high_settings = unbound_project::Settings::read(&dir).unwrap();
+        let high_defines =
+            high_settings.shader_defines(shader_define_group("ios"), GraphicsDevice::Metal);
+        assert!(
+            high_defines.contains(&"UNITY_LIGHTMAP_FULL_HDR"),
+            "{high_defines:?}"
+        );
+        assert!(!high_defines.contains(&"UNITY_LIGHTMAP_DLDR_ENCODING"));
+        assert!(!high_defines.contains(&"UNITY_LIGHTMAP_RGBM_ENCODING"));
 
         let _ = fs::remove_dir_all(&dir);
     }
