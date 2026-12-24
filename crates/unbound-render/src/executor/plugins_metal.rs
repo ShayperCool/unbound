@@ -39,7 +39,7 @@ use rustc_hash::FxHashMap as HashMap;
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use unbound_plugin_api as plugin_api;
 use wgpu::hal::api::Metal;
 
@@ -82,9 +82,17 @@ pub fn provide_metal_plugin_interfaces() {
     plugin_api::provide(guid::GRAPHICS_METAL_V2, &V2 as *const _ as usize);
 }
 
-/// The renderer's device and queue (retained by [`MetalPlugins`] for the renderer's lifetime).
+/// The renderer's device and queue (retained by [`MetalPlugins`] while alive, cleared on drop).
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
 static QUEUE: AtomicUsize = AtomicUsize::new(0);
+static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_INSTANCE_ID: AtomicU64 = AtomicU64::new(0);
+/// Serializes installation and teardown of the active [`MetalPlugins`] globals so overlapping
+/// renderer lifetimes never clobber a newer instance or observe half-cleared pointers.
+static ACTIVE_LOCK: Mutex<()> = Mutex::new(());
+/// Retained handle to the active `MTLCommandQueue` so `queue()` never hands out a dangling
+/// reference if [`MetalPlugins`] drops concurrently.
+static LIVE_QUEUE: Mutex<Option<Shared<ProtocolObject<dyn MTLCommandQueue>>>> = Mutex::new(None);
 /// Metal.framework's bundle, which the Editor answers for `MetalBundle` (retained once).
 static BUNDLE: AtomicUsize = AtomicUsize::new(0);
 /// What plugins get outside callbacks: a command buffer of the queue (made when asked for) and
@@ -503,10 +511,12 @@ extern "C" fn command_queue() -> Object {
     QUEUE.load(Ordering::Acquire) as Object
 }
 
-fn queue() -> Option<&'static ProtocolObject<dyn MTLCommandQueue>> {
-    let queue = QUEUE.load(Ordering::Acquire) as *const ProtocolObject<dyn MTLCommandQueue>;
-    // SAFETY: the queue is retained by the renderer's MetalPlugins for the process's lifetime.
-    unsafe { queue.as_ref() }
+fn queue() -> Option<Retained<ProtocolObject<dyn MTLCommandQueue>>> {
+    LIVE_QUEUE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|q| q.0.clone())
 }
 
 extern "C" fn current_command_buffer() -> Object {
@@ -723,6 +733,7 @@ unsafe impl<T: ?Sized> Sync for Shared<T> {}
 /// The renderer's side: the device and queue plugins get, and the `MTLTexture` each texture's
 /// pointers name (kept while the texture's storage is the same).
 pub(super) struct MetalPlugins {
+    id: u64,
     _device: Shared<ProtocolObject<dyn MTLDevice>>,
     _queue: Shared<ProtocolObject<dyn MTLCommandQueue>>,
     natives: HashMap<(u64, Which), (wgpu::Texture, Shared<Texture>)>,
@@ -740,16 +751,30 @@ impl MetalPlugins {
         // SAFETY: the hal objects are only read, while the wgpu objects live.
         let raw_device = unsafe { device.as_hal::<Metal>() }?.raw_device().clone();
         let raw_queue = unsafe { queue.as_hal::<Metal>() }?.as_raw().retain();
-        DEVICE.store(Retained::as_ptr(&raw_device) as usize, Ordering::Release);
-        QUEUE.store(Retained::as_ptr(&raw_queue) as usize, Ordering::Release);
-        Some(Self {
+        Some(Self::from_raw(raw_device, raw_queue))
+    }
+
+    fn from_raw(
+        raw_device: Retained<ProtocolObject<dyn MTLDevice>>,
+        raw_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    ) -> Self {
+        let id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            ACTIVE_INSTANCE_ID.store(id, Ordering::Release);
+            DEVICE.store(Retained::as_ptr(&raw_device) as usize, Ordering::Release);
+            QUEUE.store(Retained::as_ptr(&raw_queue) as usize, Ordering::Release);
+            *LIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Shared(raw_queue.clone()));
+        }
+        Self {
+            id,
             _device: Shared(raw_device),
             _queue: Shared(raw_queue),
             natives: HashMap::default(),
             targets: Vec::new(),
             images: HashMap::default(),
             screen: None,
-        })
+        }
     }
 
     /// Whether `handle` has been exposed as a native `MTLTexture` (and may therefore be aliased
@@ -764,6 +789,44 @@ impl MetalPlugins {
     pub fn release(&mut self, handle: u64) {
         for which in [Which::Color, Which::Depth, Which::Resolved] {
             self.natives.remove(&(handle, which));
+        }
+    }
+}
+
+impl Drop for MetalPlugins {
+    fn drop(&mut self) {
+        let device_ptr = Retained::as_ptr(&self._device.0) as usize;
+        let queue_ptr = Retained::as_ptr(&self._queue.0) as usize;
+        // Lock order: ACTIVE_LOCK -> SCREEN -> OUTSIDE -> LIVE_QUEUE -> COMMITTED_OUTSIDE.
+        let (pending_outside, previous_committed) = {
+            let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if ACTIVE_INSTANCE_ID.load(Ordering::Acquire) == self.id {
+                ACTIVE_INSTANCE_ID.store(0, Ordering::Release);
+                let _ = DEVICE.compare_exchange(device_ptr, 0, Ordering::AcqRel, Ordering::Acquire);
+                let _ = QUEUE.compare_exchange(queue_ptr, 0, Ordering::AcqRel, Ordering::Acquire);
+                *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let pending = {
+                    let mut outside = OUTSIDE.lock().unwrap_or_else(|e| e.into_inner());
+                    outside.current.close();
+                    outside.current = Current::SCREEN;
+                    outside.buffer.take()
+                };
+                *LIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let previous = std::mem::replace(
+                    &mut *COMMITTED_OUTSIDE.lock().unwrap_or_else(|e| e.into_inner()),
+                    0,
+                );
+                (pending, previous)
+            } else {
+                (None, 0)
+            }
+        };
+        if let Some(buffer) = pending_outside {
+            buffer.commit();
+        }
+        if previous_committed != 0 {
+            // SAFETY: `previous_committed` was stored by `Retained::into_raw` in `commit_outside_now`.
+            drop(unsafe { Retained::from_raw(previous_committed as *mut CommandBuffer) });
         }
     }
 }
@@ -907,7 +970,10 @@ impl UnityRenderer {
                 depth: images.depth.clone(),
             };
             plugins.screen = Some((color, depth, images));
-            *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+            let _guard = ACTIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            if ACTIVE_INSTANCE_ID.load(Ordering::Acquire) == plugins.id {
+                *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+            }
         }
         plugins
             .screen
@@ -1454,5 +1520,100 @@ mod tests {
         buffer.waitUntilCompleted();
         assert_eq!(texels(&s.target), [[255, 0, 0, 255]; 16]);
         assert_eq!(texels(&s.screen), [[0, 255, 0, 255]; 16]);
+    }
+
+    static TEST_GLOBALS_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn dropping_metal_plugins_clears_global_device_queue_and_screen() {
+        let _serial = TEST_GLOBALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let Some(cmd_queue) = device.newCommandQueue() else {
+            return;
+        };
+        let expected_device = Retained::as_ptr(&device) as usize;
+        let expected_queue = Retained::as_ptr(&cmd_queue) as usize;
+
+        let plugins = MetalPlugins::from_raw(device.clone(), cmd_queue);
+        assert_eq!(metal_device() as usize, expected_device);
+        assert_eq!(command_queue() as usize, expected_queue);
+        assert_eq!(
+            queue().map(|q| Retained::as_ptr(&q) as usize),
+            Some(expected_queue)
+        );
+        *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(ScreenImages {
+            color: texture(&device, [1, 2, 3, 255]),
+            depth: texture(&device, [4, 5, 6, 255]),
+        });
+        assert!(!current_command_buffer().is_null());
+        assert!(!commit_current_command_buffer().is_null());
+        assert!(!current_command_buffer().is_null());
+        assert_ne!(
+            *COMMITTED_OUTSIDE.lock().unwrap_or_else(|e| e.into_inner()),
+            0
+        );
+        assert!(
+            OUTSIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .buffer
+                .is_some()
+        );
+
+        drop(plugins);
+
+        assert!(metal_device().is_null());
+        assert!(command_queue().is_null());
+        assert!(queue().is_none());
+        assert!(SCREEN.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+        assert!(
+            OUTSIDE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .buffer
+                .is_none()
+        );
+        assert_eq!(
+            *COMMITTED_OUTSIDE.lock().unwrap_or_else(|e| e.into_inner()),
+            0
+        );
+    }
+
+    #[test]
+    fn dropping_older_metal_plugins_preserves_newer_instance_globals() {
+        let _serial = TEST_GLOBALS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(device) = MTLCreateSystemDefaultDevice() else {
+            return;
+        };
+        let Some(queue1) = device.newCommandQueue() else {
+            return;
+        };
+        let Some(queue2) = device.newCommandQueue() else {
+            return;
+        };
+        let expected_device = Retained::as_ptr(&device) as usize;
+        let expected_queue2 = Retained::as_ptr(&queue2) as usize;
+
+        let first = MetalPlugins::from_raw(device.clone(), queue1);
+        let second = MetalPlugins::from_raw(device, queue2);
+        assert_eq!(metal_device() as usize, expected_device);
+        assert_eq!(command_queue() as usize, expected_queue2);
+
+        // Dropping the superseded instance must not clear the newer instance's device (even when
+        // both share the same singleton MTLDevice pointer) or queue.
+        drop(first);
+        assert_eq!(metal_device() as usize, expected_device);
+        assert_eq!(command_queue() as usize, expected_queue2);
+        assert_eq!(
+            queue().map(|q| Retained::as_ptr(&q) as usize),
+            Some(expected_queue2)
+        );
+
+        drop(second);
+        assert!(metal_device().is_null());
+        assert!(command_queue().is_null());
+        assert!(queue().is_none());
     }
 }
