@@ -960,6 +960,9 @@ enum BuildCommand {
         /// Explicit iOS PlaybackEngine template directory (`<dir>` or `<dir>/ios`).
         #[arg(long = "playback-engine", value_name = "PATH")]
         playback_engine: Option<PathBuf>,
+        /// Force a clean rebuild by wiping iOS build caches and output directories before building.
+        #[arg(long, visible_alias = "no-incremental")]
+        clean: bool,
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
         #[arg(last = true)]
         unity_args: Vec<String>,
@@ -1992,6 +1995,7 @@ fn main() -> anyhow::Result<()> {
                         execute_method,
                         no_build_player_handler,
                         playback_engine,
+                        clean,
                         unity_args,
                     } => {
                         if let Some(xcode_dir) = build_exported_libs {
@@ -2008,6 +2012,7 @@ fn main() -> anyhow::Result<()> {
                                         None
                                     },
                                     playback_engine_dir: playback_engine,
+                                    clean,
                                 },
                             )?;
                             return Ok(());
@@ -2047,6 +2052,7 @@ fn main() -> anyhow::Result<()> {
                                             no_xcodebuild,
                                             pod_install,
                                             no_pod_install,
+                                            ios_clean: clean,
                                             ..Default::default()
                                         },
                                 },
@@ -2087,6 +2093,7 @@ fn main() -> anyhow::Result<()> {
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
                                 playback_engine_dir: playback_engine,
+                                clean,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -2283,6 +2290,7 @@ fn main() -> anyhow::Result<()> {
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
                                 playback_engine_dir: playback_engine,
+                                clean: false,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -2651,6 +2659,7 @@ mod cli_tests {
             "/tmp/xcode",
             "--device",
             "--release",
+            "--clean",
         ])
         .unwrap();
         assert!(matches!(
@@ -2660,7 +2669,32 @@ mod cli_tests {
                     build_exported_libs: Some(_),
                     device: true,
                     release: true,
+                    clean: true,
                     out: None,
+                    ..
+                }),
+                ..
+            })
+        ));
+
+        let ios_no_inc = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "ios",
+            "--export-xcode",
+            "--no-incremental",
+            "-p",
+            "/tmp/demo",
+            "-o",
+            "/tmp/xcode",
+        ])
+        .unwrap();
+        assert!(matches!(
+            ios_no_inc.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Ios {
+                    export_xcode: true,
+                    clean: true,
                     ..
                 }),
                 ..

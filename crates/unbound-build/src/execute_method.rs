@@ -89,6 +89,7 @@ pub struct BuildContextOverrides {
     pub no_xcodebuild: bool,
     pub pod_install: bool,
     pub no_pod_install: bool,
+    pub ios_clean: bool,
     // Android-specific overrides
     pub abis: Vec<String>,
     pub min_sdk: Option<u32>,
@@ -404,6 +405,7 @@ fn handle_native_build_player_request(
                 extra_scripting_defines: req.extra_scripting_defines,
                 no_build_player_handler: true,
                 playback_engine_dir: ctx.overrides.playback_engine_dir.clone(),
+                clean: ctx.overrides.ios_clean,
             };
             let plan =
                 generate_ios_xcode_project(&ios_args, RuntimeHandle::Shared(ctx.runtime), true)?

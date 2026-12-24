@@ -3,6 +3,11 @@
 //!
 //! Produces canonical `unbound_bundle::utex` / `unbound_bundle::umesh` containers and `YBinary`
 //! `.udoc` descriptors under `Data/unbound/` with content-addressed host disk caching.
+use crate::ios_incremental::{
+    blake3_file_hex, blake3_hex, copy_file_if_changed, ios_cache_root, prune_directory_to_expected,
+    sync_file_from_cache_if_changed, write_bytes_if_changed, write_file_atomic,
+    write_str_if_changed,
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -12,24 +17,9 @@ use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
 
-const IOS_UTEX_CACHE_VERSION: u32 = 6;
-const IOS_UMESH_CACHE_VERSION: u32 = 3;
-
-static ATOMIC_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn write_file_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let seq = ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    if let Err(err) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err.into());
-    }
-    Ok(())
-}
+const IOS_UTEX_CACHE_VERSION: u32 = 7;
+const IOS_UMESH_CACHE_VERSION: u32 = 4;
+const IOS_UDOC_CACHE_VERSION: u32 = 1;
 
 fn is_model_asset_ext(ext: &str) -> bool {
     matches!(
@@ -156,6 +146,8 @@ pub struct IosAssetPackSummary {
     pub sprite_count: usize,
     pub resource_count: usize,
     pub packed_doc_count: usize,
+    pub doc_cache_hits: usize,
+    pub pruned_files: usize,
     pub texture_raw_bytes: u64,
     pub texture_packed_bytes: u64,
     /// All 32-hex GUIDs referenced transitively by enabled build scenes, `Resources/`, and
@@ -534,6 +526,25 @@ pub fn pack_ios_assets_with_options(
     post_preprocess_preloaded_assets: &[(String, i64)],
     scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
+    let (summary, _) = pack_ios_assets_incremental(
+        project,
+        unbound_data_dir,
+        override_scenes,
+        post_preprocess_preloaded_assets,
+        scripted_importer,
+        true,
+    )?;
+    Ok(summary)
+}
+
+pub(crate) fn pack_ios_assets_incremental(
+    project: &Project,
+    unbound_data_dir: &Path,
+    override_scenes: &[String],
+    post_preprocess_preloaded_assets: &[(String, i64)],
+    scripted_importer: Option<ScriptedImporterFn<'_>>,
+    write_resources_json: bool,
+) -> Result<(IosAssetPackSummary, PackedIosResourcesIndex)> {
     let assets_out = unbound_data_dir.join("assets");
     let tex_out = assets_out.join("textures");
     let models_out = assets_out.join("models");
@@ -550,10 +561,24 @@ pub fn pack_ios_assets_with_options(
     fs::create_dir_all(&audio_out)?;
     fs::create_dir_all(&scenes_out)?;
 
-    let tex_cache_dir = project.unbound_dir().join("ios-texture-cache");
-    let model_cache_dir = project.unbound_dir().join("ios-model-cache");
+    let cache_root = ios_cache_root(&project.unbound_dir());
+    let tex_cache_dir = cache_root.join("textures");
+    let model_cache_dir = cache_root.join("models");
+    let doc_cache_dir = cache_root.join("docs");
     fs::create_dir_all(&tex_cache_dir)?;
     fs::create_dir_all(&model_cache_dir)?;
+    fs::create_dir_all(&doc_cache_dir)?;
+
+    let mut expected_tex_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_model_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_doc_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_raw_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_font_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_audio_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_scene_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut expected_ps_files: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut model_umesh_hashes: HashMap<String, String> = HashMap::new();
+    let mut file_hash_memo: HashMap<PathBuf, String> = HashMap::new();
 
     let asset_db = project.asset_db();
     let db_fingerprint = compute_asset_db_fingerprint(&asset_db);
@@ -637,6 +662,7 @@ pub fn pack_ios_assets_with_options(
         })
         .collect();
     let models_dir_for_synth = models_out.clone();
+    let alias_for_synth = alias_to_primary_guid.clone();
     let doc_loader = unbound_scene::DocumentLoader::new(|g: unbound_yaml::Guid| {
         guid_map.get(&g.to_string()).cloned()
     })
@@ -650,7 +676,7 @@ pub fn pack_ios_assets_with_options(
             "obj" | "fbx" | "dae" | "3ds" | "blend" | "glb" | "gltf"
         ) {
             let req_guid = guid.to_string().to_ascii_lowercase();
-            let umesh_guid = alias_to_primary_guid.get(&req_guid).unwrap_or(&req_guid);
+            let umesh_guid = alias_for_synth.get(&req_guid).unwrap_or(&req_guid);
             let umesh_path = models_dir_for_synth.join(format!("{umesh_guid}.umesh"));
             if umesh_path.is_file() {
                 return Some(
@@ -1041,6 +1067,7 @@ pub fn pack_ios_assets_with_options(
             ) {
                 tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
             } else {
+                expected_tex_files.insert(PathBuf::from(format!("{guid}.utex")));
                 packed_kind = Some("texture");
             }
         } else if is_model_asset_ext(&ext) {
@@ -1059,7 +1086,11 @@ pub fn pack_ios_assets_with_options(
                 Err(err) => {
                     tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
                 }
-                Ok((model_main_fid, model_doc_rel, model_ref_guids)) => {
+                Ok((model_main_fid, model_doc_rel, model_ref_guids, umesh_blake3)) => {
+                    if !model_doc_rel.is_empty() {
+                        expected_model_files.insert(PathBuf::from(format!("{guid}.umesh")));
+                        model_umesh_hashes.insert(guid.clone(), umesh_blake3);
+                    }
                     if model_main_fid != 0 {
                         main_file_id = model_main_fid;
                     }
@@ -1078,65 +1109,97 @@ pub fn pack_ios_assets_with_options(
                 }
             }
         } else if ext == "mat" {
-            if let Ok(mat) = parse_unity_material(path) {
-                index.materials.insert(guid.clone(), mat);
-                summary.material_count += 1;
-            }
-            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
-                && !docs.is_empty()
-            {
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                let out_file = docs_out.join(format!("{guid}.udoc"));
-                fs::write(&out_file, bin)?;
-                doc_rel = format!("docs/{guid}.udoc");
-                summary.packed_doc_count += 1;
-                packed_kind = Some("yaml");
-            }
-        } else if ext == "prefab" {
-            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
-                && !docs.is_empty()
-            {
-                if let Some((root_fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
-                    main_file_id = root_fid;
-                    let stem = Path::new(&rel_str)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    if !root_name.is_empty() && root_name != stem {
-                        main_name = Some(root_name.to_string());
+            let out_file = docs_out.join(format!("{guid}.udoc"));
+            match pack_cached_yaml_doc(
+                &doc_loader,
+                path,
+                &guid,
+                &rel_str,
+                &ext,
+                &out_file,
+                &doc_cache_dir,
+                &guid_map,
+                &alias_to_primary_guid,
+                &models_out,
+                &model_umesh_hashes,
+                &mut file_hash_memo,
+                &mut summary,
+            )? {
+                Some(doc_res) => {
+                    if let Some(mat) = doc_res.material_meta {
+                        index.materials.insert(guid.clone(), mat);
+                        summary.material_count += 1;
+                    }
+                    expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
+                    doc_rel = format!("docs/{guid}.udoc");
+                    packed_kind = Some("yaml");
+                }
+                None => {
+                    if let Ok(mat) = parse_unity_material(path) {
+                        index.materials.insert(guid.clone(), mat);
+                        summary.material_count += 1;
                     }
                 }
-                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                let out_file = docs_out.join(format!("{guid}.udoc"));
-                fs::write(&out_file, bin)?;
+            }
+        } else if ext == "prefab" {
+            let out_file = docs_out.join(format!("{guid}.udoc"));
+            if let Some(doc_res) = pack_cached_yaml_doc(
+                &doc_loader,
+                path,
+                &guid,
+                &rel_str,
+                &ext,
+                &out_file,
+                &doc_cache_dir,
+                &guid_map,
+                &alias_to_primary_guid,
+                &models_out,
+                &model_umesh_hashes,
+                &mut file_hash_memo,
+                &mut summary,
+            )? {
+                if doc_res.main_file_id != 0 {
+                    main_file_id = doc_res.main_file_id;
+                }
+                main_name = doc_res.main_name;
+                summary
+                    .serialize_reference_types
+                    .extend(doc_res.serialize_reference_types);
+                expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
                 doc_rel = format!("docs/{guid}.udoc");
-                summary.packed_doc_count += 1;
                 packed_kind = Some("prefab");
             }
         } else if is_yaml_doc_asset_ext(&ext) {
-            if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, path)
-                && !docs.is_empty()
-            {
-                collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-                let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                let out_file = docs_out.join(format!("{guid}.udoc"));
-                fs::write(&out_file, bin)?;
+            let out_file = docs_out.join(format!("{guid}.udoc"));
+            if let Some(doc_res) = pack_cached_yaml_doc(
+                &doc_loader,
+                path,
+                &guid,
+                &rel_str,
+                &ext,
+                &out_file,
+                &doc_cache_dir,
+                &guid_map,
+                &alias_to_primary_guid,
+                &models_out,
+                &model_umesh_hashes,
+                &mut file_hash_memo,
+                &mut summary,
+            )? {
+                summary
+                    .serialize_reference_types
+                    .extend(doc_res.serialize_reference_types);
+                expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
                 doc_rel = format!("docs/{guid}.udoc");
-                summary.packed_doc_count += 1;
                 packed_kind = Some("yaml");
                 // Keep raw bytes for YAML LightingDataAsset / LightProbes so iOS `lighting-data`
                 // can decode them through the shared parser too.
-                if ext == "asset"
-                    && docs.iter().any(|d| {
-                        d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
-                            || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
-                    })
-                    && let Ok(bytes) = fs::read(path)
-                {
+                if doc_res.is_lighting_data {
                     let raw_file = raw_out.join(format!("{guid}.bin"));
-                    fs::write(&raw_file, bytes)?;
-                    raw_rel = format!("raw/{guid}.bin");
+                    if copy_file_if_changed(path, &raw_file).is_ok() {
+                        expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
+                        raw_rel = format!("raw/{guid}.bin");
+                    }
                 }
             } else if ext == "asset"
                 && let Ok(bytes) = fs::read(path)
@@ -1146,21 +1209,22 @@ pub fn pack_ios_assets_with_options(
                 // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary `LightProbes`)
                 // cannot parse as YAML; pack raw bytes so iOS `lighting-data` decodes them at runtime.
                 let raw_file = raw_out.join(format!("{guid}.bin"));
-                fs::write(&raw_file, bytes)?;
+                let _ = write_bytes_if_changed(&raw_file, &bytes)?;
+                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
                 raw_rel = format!("raw/{guid}.bin");
                 packed_kind = Some("binary-asset");
             }
         } else if is_text_asset_ext(&ext) {
-            if let Ok(bytes) = fs::read(path) {
-                let out_file = raw_out.join(format!("{guid}.bin"));
-                fs::write(&out_file, bytes)?;
+            let out_file = raw_out.join(format!("{guid}.bin"));
+            if copy_file_if_changed(path, &out_file).is_ok() {
+                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
                 raw_rel = format!("raw/{guid}.bin");
                 packed_kind = Some(text_asset_kind(&ext));
             }
         } else if is_font_asset_ext(&ext) {
-            if let Ok(bytes) = fs::read(path) {
-                let out_file = fonts_out.join(format!("{guid}.{ext}"));
-                fs::write(&out_file, bytes)?;
+            let out_file = fonts_out.join(format!("{guid}.{ext}"));
+            if copy_file_if_changed(path, &out_file).is_ok() {
+                expected_font_files.insert(PathBuf::from(format!("{guid}.{ext}")));
                 raw_rel = format!("fonts/{guid}.{ext}");
                 packed_kind = Some("font");
             }
@@ -1170,11 +1234,12 @@ pub fn pack_ios_assets_with_options(
                     walk.reachable.is_some(),
                     resource_path.is_some(),
                     meta.len(),
-                ) && let Ok(bytes) = fs::read(path)
-                {
+                ) {
                     let out_file = audio_out.join(format!("{guid}.{ext}"));
-                    fs::write(&out_file, bytes)?;
-                    raw_rel = format!("audio/{guid}.{ext}");
+                    if copy_file_if_changed(path, &out_file).is_ok() {
+                        expected_audio_files.insert(PathBuf::from(format!("{guid}.{ext}")));
+                        raw_rel = format!("audio/{guid}.{ext}");
+                    }
                 }
                 packed_kind = Some("audio");
             }
@@ -1182,9 +1247,9 @@ pub fn pack_ios_assets_with_options(
             main_file_id = 4_800_000;
             packed_kind = Some("shader");
         } else if is_compute_asset_ext(&ext) {
-            if let Ok(bytes) = fs::read(path) {
-                let out_file = raw_out.join(format!("{guid}.bin"));
-                fs::write(&out_file, bytes)?;
+            let out_file = raw_out.join(format!("{guid}.bin"));
+            if copy_file_if_changed(path, &out_file).is_ok() {
+                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
                 raw_rel = format!("raw/{guid}.bin");
                 main_file_id = 7_200_000;
                 packed_kind = Some("compute");
@@ -1326,15 +1391,17 @@ pub fn pack_ios_assets_with_options(
                 }
                 collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
                 let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-                fs::write(docs_out.join(format!("{guid}.udoc")), bin)?;
+                let _ = write_bytes_if_changed(&docs_out.join(format!("{guid}.udoc")), &bin)?;
+                expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
                 doc_rel = format!("docs/{guid}.udoc");
                 main_file_id = *fid;
                 summary.packed_doc_count += 1;
                 packed_kind = Some("yaml");
             } else if is_text_asset_ext(&item.ext)
-                && let Ok(bytes) = fs::read(&item.src_path)
+                && copy_file_if_changed(&item.src_path, &raw_out.join(format!("{guid}.bin")))
+                    .is_ok()
             {
-                fs::write(raw_out.join(format!("{guid}.bin")), bytes)?;
+                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
                 raw_rel = format!("raw/{guid}.bin");
                 packed_kind = Some(text_asset_kind(&item.ext));
             }
@@ -1372,19 +1439,33 @@ pub fn pack_ios_assets_with_options(
         if !src.is_file() {
             continue;
         }
-        if let Ok(docs) = load_or_parse_yaml_docs(&doc_loader, src)
-            && !docs.is_empty()
-        {
-            collect_serialize_reference_types(&docs, &mut summary.serialize_reference_types);
-            let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
-            let rel_doc = format!("scenes/{idx}.udoc");
-            fs::write(unbound_data_dir.join(&rel_doc), bin)?;
+        let (guid, _) = read_asset_guid_and_meta(src, scene_rel);
+        let rel_doc = format!("scenes/{idx}.udoc");
+        let out_file = unbound_data_dir.join(&rel_doc);
+        if let Some(doc_res) = pack_cached_yaml_doc(
+            &doc_loader,
+            src,
+            &guid,
+            scene_rel,
+            "unity",
+            &out_file,
+            &doc_cache_dir,
+            &guid_map,
+            &alias_to_primary_guid,
+            &models_out,
+            &model_umesh_hashes,
+            &mut file_hash_memo,
+            &mut summary,
+        )? {
+            summary
+                .serialize_reference_types
+                .extend(doc_res.serialize_reference_types);
+            expected_scene_files.insert(PathBuf::from(format!("{idx}.udoc")));
             let name = src
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("Scene")
                 .to_string();
-            let (guid, _) = read_asset_guid_and_meta(src, scene_rel);
             res_index.scenes.push(PackedIosSceneEntry {
                 name,
                 path: scene_rel.replace('\\', "/"),
@@ -1392,7 +1473,6 @@ pub fn pack_ios_assets_with_options(
                 build_index: idx as i32,
                 doc_path: rel_doc,
             });
-            summary.packed_doc_count += 1;
         }
     }
 
@@ -1438,10 +1518,10 @@ pub fn pack_ios_assets_with_options(
         index.sprites.entry(k).or_insert(sp);
     }
 
-    // Write asset index JSON and offline Resources/AssetDatabase index JSON.
-    fs::write(
-        assets_out.join("index.json"),
-        serde_json::to_string_pretty(&index)?,
+    // Write asset index JSON only if changed so mtime is preserved across incremental builds.
+    let _ = write_str_if_changed(
+        &assets_out.join("index.json"),
+        &serde_json::to_string_pretty(&index)?,
     )?;
     // Record declared `Shader "<name>"` names, `.shader.meta` GUIDs, and stripped ShaderLab pass
     // headers from project and package `.shader` files discovered via `AssetDb`.
@@ -1505,34 +1585,41 @@ pub fn pack_ios_assets_with_options(
     res_index.shader_names = shader_names.into_iter().collect();
     res_index.shader_guids = shader_guids;
     res_index.shader_headers = shader_headers;
-    res_index.project_settings = stage_ios_project_settings(project, unbound_data_dir)?;
+    res_index.project_settings =
+        stage_ios_project_settings(project, unbound_data_dir, &mut expected_ps_files)?;
 
-    fs::write(
-        unbound_data_dir.join("resources.json"),
-        serde_json::to_string_pretty(&res_index)?,
+    // Prune any stale files left behind from deleted or excluded assets in owned subdirectories.
+    let mut pruned = 0usize;
+    pruned += prune_directory_to_expected(&tex_out, &expected_tex_files, false)?;
+    pruned += prune_directory_to_expected(&models_out, &expected_model_files, false)?;
+    pruned += prune_directory_to_expected(&docs_out, &expected_doc_files, false)?;
+    pruned += prune_directory_to_expected(&raw_out, &expected_raw_files, false)?;
+    pruned += prune_directory_to_expected(&fonts_out, &expected_font_files, false)?;
+    pruned += prune_directory_to_expected(&audio_out, &expected_audio_files, false)?;
+    pruned += prune_directory_to_expected(&scenes_out, &expected_scene_files, false)?;
+    pruned += prune_directory_to_expected(
+        &unbound_data_dir.join("ProjectSettings"),
+        &expected_ps_files,
+        true,
     )?;
+    summary.pruned_files = pruned;
 
-    Ok(summary)
+    if write_resources_json {
+        let _ = write_str_if_changed(
+            &unbound_data_dir.join("resources.json"),
+            &serde_json::to_string_pretty(&res_index)?,
+        )?;
+    }
+
+    Ok((summary, res_index))
 }
 
-/// Reconciles `Data/unbound/resources.json` against the precompiled `shaders.ushader` bundle after
-/// `precompile_project_shaders` completes:
-/// - merges stripped ShaderLab headers for built-in Unity shaders (e.g. `Hidden/TextCore/Distance
-///   Field SSD`, `Hidden/Internal-UIRDefault`) and compiled ShaderGraphs so offline `Shader.Find`
-///   and material property metadata (such as `_GradientScale`) match the precompiled bundle;
-/// - rewrites `.shadergraph` `shader_guids` / `shader_names` / `assets` entries to their compiled
-///   content-hashed shader names (`Name#<16hex>`) and removes unhashed stub headers that would
-///   shadow the compiled shader at runtime.
-pub(crate) fn reconcile_ios_shader_bundle_into_resources(
-    unbound_data_dir: &Path,
+/// Reconciles an in-memory `PackedIosResourcesIndex` against the precompiled `shaders.ushader`
+/// bundle so callers can write `Data/unbound/resources.json` once without clobbering its mtime.
+pub(crate) fn reconcile_ios_shader_bundle_in_memory(
+    res_index: &mut PackedIosResourcesIndex,
     shader_bundle_path: &Path,
 ) -> Result<()> {
-    let resources_path = unbound_data_dir.join("resources.json");
-    let raw = fs::read_to_string(&resources_path)
-        .with_context(|| format!("reading {}", resources_path.display()))?;
-    let mut res_index: PackedIosResourcesIndex = serde_json::from_str(&raw)
-        .with_context(|| format!("parsing {}", resources_path.display()))?;
-
     crate::build_android::merge_precompiled_shader_headers(
         shader_bundle_path,
         &mut res_index.shader_headers,
@@ -1561,8 +1648,7 @@ pub(crate) fn reconcile_ios_shader_bundle_into_resources(
         for stub in &stubs_to_remove {
             res_index.shader_headers.remove(stub);
         }
-        let mut names: BTreeSet<String> = res_index
-            .shader_names
+        let mut names: BTreeSet<String> = std::mem::take(&mut res_index.shader_names)
             .into_iter()
             .filter(|n| !stubs_to_remove.contains(n))
             .collect();
@@ -1574,14 +1660,37 @@ pub(crate) fn reconcile_ios_shader_bundle_into_resources(
         }
         res_index.shader_names = names.into_iter().collect();
     } else {
-        let mut names: BTreeSet<String> = res_index.shader_names.into_iter().collect();
+        let mut names: BTreeSet<String> = std::mem::take(&mut res_index.shader_names)
+            .into_iter()
+            .collect();
         for name in res_index.shader_headers.keys() {
             names.insert(name.clone());
         }
         res_index.shader_names = names.into_iter().collect();
     }
+    Ok(())
+}
 
-    fs::write(&resources_path, serde_json::to_string_pretty(&res_index)?)
+/// Reconciles `Data/unbound/resources.json` against the precompiled `shaders.ushader` bundle after
+/// `precompile_project_shaders` completes:
+/// - merges stripped ShaderLab headers for built-in Unity shaders (e.g. `Hidden/TextCore/Distance
+///   Field SSD`, `Hidden/Internal-UIRDefault`) and compiled ShaderGraphs so offline `Shader.Find`
+///   and material property metadata (such as `_GradientScale`) match the precompiled bundle;
+/// - rewrites `.shadergraph` `shader_guids` / `shader_names` / `assets` entries to their compiled
+///   content-hashed shader names (`Name#<16hex>`) and removes unhashed stub headers that would
+///   shadow the compiled shader at runtime.
+#[cfg(test)]
+pub(crate) fn reconcile_ios_shader_bundle_into_resources(
+    unbound_data_dir: &Path,
+    shader_bundle_path: &Path,
+) -> Result<()> {
+    let resources_path = unbound_data_dir.join("resources.json");
+    let raw = fs::read_to_string(&resources_path)
+        .with_context(|| format!("reading {}", resources_path.display()))?;
+    let mut res_index: PackedIosResourcesIndex = serde_json::from_str(&raw)
+        .with_context(|| format!("parsing {}", resources_path.display()))?;
+    reconcile_ios_shader_bundle_in_memory(&mut res_index, shader_bundle_path)?;
+    let _ = write_str_if_changed(&resources_path, &serde_json::to_string_pretty(&res_index)?)
         .with_context(|| format!("writing {}", resources_path.display()))?;
     Ok(())
 }
@@ -1668,6 +1777,7 @@ pub(crate) fn compact_shaderlab_header(source: &str) -> String {
 fn stage_ios_project_settings(
     project: &Project,
     unbound_data_dir: &Path,
+    expected_ps_files: &mut BTreeSet<PathBuf>,
 ) -> Result<PackedIosProjectSettings> {
     const FILES: &[&str] = &[
         "TagManager.asset",
@@ -1687,7 +1797,9 @@ fn stage_ios_project_settings(
         for name in FILES {
             let src = src_dir.join(name);
             if src.is_file() {
-                let _ = fs::copy(&src, dst_dir.join(name));
+                if copy_file_if_changed(&src, &dst_dir.join(name)).is_ok() {
+                    expected_ps_files.insert(PathBuf::from(name));
+                }
             }
         }
     }
@@ -1856,20 +1968,249 @@ fn parse_input_manager_axes(path: &Path) -> Vec<PackedIosInputAxis> {
     axes
 }
 
-fn load_or_parse_yaml_docs<F>(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedIosDocSidecar {
+    format_version: u32,
+    deps: Vec<(String, Option<String>)>,
+    udoc_blake3: String,
+    main_file_id: i64,
+    main_name: Option<String>,
+    serialize_reference_types: Vec<(String, String)>,
+    material_meta: Option<PackedIosMaterialMeta>,
+    is_lighting_data: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PackedYamlDocResult {
+    main_file_id: i64,
+    main_name: Option<String>,
+    serialize_reference_types: Vec<(String, String)>,
+    material_meta: Option<PackedIosMaterialMeta>,
+    is_lighting_data: bool,
+}
+
+fn memoized_file_hash(path: &Path, memo: &mut HashMap<PathBuf, String>) -> Option<String> {
+    if let Some(existing) = memo.get(path) {
+        return Some(existing.clone());
+    }
+    let hash = blake3_file_hex(path).ok()?;
+    memo.insert(path.to_path_buf(), hash.clone());
+    Some(hash)
+}
+
+fn resolve_doc_dep_hash(
+    dep_guid: &str,
+    guid_map: &BTreeMap<String, PathBuf>,
+    alias_to_primary_guid: &HashMap<String, String>,
+    models_out: &Path,
+    model_umesh_hashes: &HashMap<String, String>,
+    file_hash_memo: &mut HashMap<PathBuf, String>,
+) -> Option<String> {
+    let dep_path = guid_map.get(dep_guid)?;
+    if !dep_path.is_file() {
+        return None;
+    }
+    let ext = dep_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if is_model_asset_ext(&ext) {
+        let umesh_guid = alias_to_primary_guid
+            .get(dep_guid)
+            .map(String::as_str)
+            .unwrap_or(dep_guid);
+        if let Some(h) = model_umesh_hashes.get(umesh_guid) {
+            return Some(h.clone());
+        }
+        let umesh_path = models_out.join(format!("{umesh_guid}.umesh"));
+        if umesh_path.is_file() {
+            return memoized_file_hash(&umesh_path, file_hash_memo);
+        }
+        return None;
+    }
+    memoized_file_hash(dep_path, file_hash_memo)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_cached_yaml_doc<F>(
     loader: &unbound_scene::DocumentLoader<F>,
     path: &Path,
-) -> Result<Vec<unbound_yaml::Document>>
+    guid: &str,
+    rel_str: &str,
+    ext: &str,
+    out_file: &Path,
+    doc_cache_dir: &Path,
+    guid_map: &BTreeMap<String, PathBuf>,
+    alias_to_primary_guid: &HashMap<String, String>,
+    models_out: &Path,
+    model_umesh_hashes: &HashMap<String, String>,
+    file_hash_memo: &mut HashMap<PathBuf, String>,
+    summary: &mut IosAssetPackSummary,
+) -> Result<Option<PackedYamlDocResult>>
 where
     F: Fn(unbound_yaml::Guid) -> Option<PathBuf> + Send + Sync,
 {
-    if let Ok(docs) = loader.load(path)
-        && !docs.is_empty()
+    let Some(src_hash) = memoized_file_hash(path, file_hash_memo) else {
+        return Ok(None);
+    };
+
+    let mut key_hasher = blake3::Hasher::new();
+    key_hasher.update(b"unbound-ios-udoc\0");
+    key_hasher.update(&IOS_UDOC_CACHE_VERSION.to_le_bytes());
+    key_hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(&unbound_bundle::udoc::UDOC_FORMAT_VERSION.to_le_bytes());
+    key_hasher.update(ext.as_bytes());
+    key_hasher.update(b"\0");
+    key_hasher.update(rel_str.as_bytes());
+    key_hasher.update(b"\0");
+    key_hasher.update(guid.as_bytes());
+    key_hasher.update(b"\0");
+    key_hasher.update(src_hash.as_bytes());
+    let cache_key = key_hasher.finalize().to_hex().to_string();
+
+    let cached_udoc = doc_cache_dir.join(format!("{cache_key}.udoc"));
+    let cached_sidecar = doc_cache_dir.join(format!("{cache_key}.json"));
+    if let Ok(sidecar_text) = fs::read_to_string(&cached_sidecar)
+        && let Ok(sidecar) = serde_json::from_str::<CachedIosDocSidecar>(&sidecar_text)
+        && sidecar.format_version == IOS_UDOC_CACHE_VERSION
+        && cached_udoc.is_file()
     {
-        return Ok(docs);
+        let deps_match = sidecar.deps.iter().all(|(dep_guid, expected_hash)| {
+            let current = resolve_doc_dep_hash(
+                dep_guid,
+                guid_map,
+                alias_to_primary_guid,
+                models_out,
+                model_umesh_hashes,
+                file_hash_memo,
+            );
+            &current == expected_hash
+        });
+        if deps_match {
+            let dest_matches = out_file.is_file()
+                && blake3_file_hex(out_file).ok().as_deref() == Some(sidecar.udoc_blake3.as_str());
+            let cache_valid = if dest_matches {
+                true
+            } else if blake3_file_hex(&cached_udoc).ok().as_deref()
+                == Some(sidecar.udoc_blake3.as_str())
+            {
+                let _ =
+                    sync_file_from_cache_if_changed(&cached_udoc, out_file, &sidecar.udoc_blake3)?;
+                true
+            } else {
+                false
+            };
+            if cache_valid {
+                summary.packed_doc_count += 1;
+                summary.doc_cache_hits += 1;
+                return Ok(Some(PackedYamlDocResult {
+                    main_file_id: sidecar.main_file_id,
+                    main_name: sidecar.main_name,
+                    serialize_reference_types: sidecar.serialize_reference_types,
+                    material_meta: sidecar.material_meta,
+                    is_lighting_data: sidecar.is_lighting_data,
+                }));
+            }
+        }
     }
-    let text = fs::read_to_string(path)?;
-    Ok(unbound_yaml::parse_documents(&text)?)
+
+    let (docs, deps_opt) = match loader.load_with_deps(path) {
+        Ok((docs, deps)) if !docs.is_empty() => (docs, Some(deps)),
+        _ => {
+            let Ok(text) = fs::read_to_string(path) else {
+                return Ok(None);
+            };
+            let Ok(docs) = unbound_yaml::parse_documents(&text) else {
+                return Ok(None);
+            };
+            if docs.is_empty() {
+                return Ok(None);
+            }
+            (docs, None)
+        }
+    };
+
+    let mut main_file_id = 0i64;
+    let mut main_name = None;
+    if ext == "prefab"
+        && let Some((root_fid, root_name)) = unbound_scene::prefab_root_game_object(&docs)
+    {
+        main_file_id = root_fid;
+        let stem = Path::new(rel_str)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        if !root_name.is_empty() && root_name != stem {
+            main_name = Some(root_name.to_string());
+        }
+    }
+
+    let material_meta = if ext == "mat" {
+        parse_unity_material(path).ok()
+    } else {
+        None
+    };
+
+    let is_lighting_data = ext == "asset"
+        && docs.iter().any(|d| {
+            d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
+                || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
+        });
+
+    let mut sr_set = BTreeSet::new();
+    if ext != "mat" {
+        collect_serialize_reference_types(&docs, &mut sr_set);
+    }
+    let serialize_reference_types: Vec<(String, String)> = sr_set.into_iter().collect();
+
+    let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+    let udoc_blake3 = blake3_hex(&bin);
+    let _ = write_bytes_if_changed(out_file, &bin)?;
+    summary.packed_doc_count += 1;
+
+    if let Some(raw_deps) = deps_opt {
+        let mut dep_guids: BTreeSet<String> = BTreeSet::new();
+        for g in raw_deps {
+            dep_guids.insert(g.to_string().to_ascii_lowercase());
+        }
+        let deps: Vec<(String, Option<String>)> = dep_guids
+            .into_iter()
+            .map(|dep_guid| {
+                let h = resolve_doc_dep_hash(
+                    &dep_guid,
+                    guid_map,
+                    alias_to_primary_guid,
+                    models_out,
+                    model_umesh_hashes,
+                    file_hash_memo,
+                );
+                (dep_guid, h)
+            })
+            .collect();
+        let sidecar = CachedIosDocSidecar {
+            format_version: IOS_UDOC_CACHE_VERSION,
+            deps,
+            udoc_blake3,
+            main_file_id,
+            main_name: main_name.clone(),
+            serialize_reference_types: serialize_reference_types.clone(),
+            material_meta: material_meta.clone(),
+            is_lighting_data,
+        };
+        if let Ok(sidecar_json) = serde_json::to_string(&sidecar) {
+            let _ = write_file_atomic(&cached_udoc, &bin);
+            let _ = write_file_atomic(&cached_sidecar, sidecar_json.as_bytes());
+        }
+    }
+
+    Ok(Some(PackedYamlDocResult {
+        main_file_id,
+        main_name,
+        serialize_reference_types,
+        material_meta,
+        is_lighting_data,
+    }))
 }
 
 fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> (String, unbound_yaml::Value) {
@@ -1895,8 +2236,16 @@ fn read_asset_guid_and_meta(path: &Path, rel_str: &str) -> (String, unbound_yaml
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedIosTextureSidecar {
     is_astc: bool,
+    utex_blake3: String,
     meta: PackedIosTextureMeta,
     sprites: Vec<(String, PackedIosSpriteMeta)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedIosModelSidecar {
+    main_file_id: i64,
+    ref_guids: Vec<String>,
+    umesh_blake3: String,
 }
 
 fn compute_asset_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
@@ -2063,27 +2412,46 @@ fn pack_single_texture(
     if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
         let cached_utex = cdir.join(format!("{key}.utex"));
         let cached_sidecar = cdir.join(format!("{key}.json"));
-        if let (Ok(utex_bytes), Ok(sidecar_text)) =
-            (fs::read(&cached_utex), fs::read_to_string(&cached_sidecar))
-            && unbound_bundle::utex::decode(&utex_bytes).is_ok()
+        if let Ok(sidecar_text) = fs::read_to_string(&cached_sidecar)
             && let Ok(sidecar) = serde_json::from_str::<CachedIosTextureSidecar>(&sidecar_text)
+            && !sidecar.utex_blake3.is_empty()
         {
-            fs::write(tex_out.join(&file_name), &utex_bytes)?;
-            let raw_bytes = sidecar.meta.raw_bytes;
-            let packed_bytes = utex_bytes.len() as u64;
-            if sidecar.is_astc {
-                summary.astc_texture_count += 1;
+            let dest_path = tex_out.join(&file_name);
+            let dest_matches = dest_path.is_file()
+                && blake3_file_hex(&dest_path).ok().as_deref()
+                    == Some(sidecar.utex_blake3.as_str());
+            let synced_ok = if dest_matches {
+                true
+            } else if cached_utex.is_file()
+                && blake3_file_hex(&cached_utex).ok().as_deref()
+                    == Some(sidecar.utex_blake3.as_str())
+            {
+                let _ = sync_file_from_cache_if_changed(
+                    &cached_utex,
+                    &dest_path,
+                    &sidecar.utex_blake3,
+                )?;
+                true
+            } else {
+                false
+            };
+            if synced_ok {
+                let raw_bytes = sidecar.meta.raw_bytes;
+                let packed_bytes = sidecar.meta.packed_bytes;
+                if sidecar.is_astc {
+                    summary.astc_texture_count += 1;
+                }
+                summary.sprite_count += sidecar.sprites.len();
+                for (k, sp) in sidecar.sprites {
+                    index.sprites.insert(k, sp);
+                }
+                index.textures.insert(guid.to_string(), sidecar.meta);
+                summary.texture_count += 1;
+                summary.texture_cache_hits += 1;
+                summary.texture_raw_bytes += raw_bytes;
+                summary.texture_packed_bytes += packed_bytes;
+                return Ok(());
             }
-            summary.sprite_count += sidecar.sprites.len();
-            for (k, sp) in sidecar.sprites {
-                index.sprites.insert(k, sp);
-            }
-            index.textures.insert(guid.to_string(), sidecar.meta);
-            summary.texture_count += 1;
-            summary.texture_cache_hits += 1;
-            summary.texture_raw_bytes += raw_bytes;
-            summary.texture_packed_bytes += packed_bytes;
-            return Ok(());
         }
     }
 
@@ -2219,7 +2587,8 @@ fn pack_single_texture(
         filter_mode,
         &mip_payloads,
     )?;
-    fs::write(tex_out.join(&file_name), &utex_bytes)?;
+    let utex_blake3 = blake3_hex(&utex_bytes);
+    let _ = write_bytes_if_changed(&tex_out.join(&file_name), &utex_bytes)?;
 
     let raw_bytes = (top_mip.data.len() as u64).max((width as u64) * (height as u64) * 4);
     let packed_bytes = utex_bytes.len() as u64;
@@ -2336,6 +2705,7 @@ fn pack_single_texture(
     if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
         let sidecar = CachedIosTextureSidecar {
             is_astc: use_astc,
+            utex_blake3,
             meta: tex_meta.clone(),
             sprites: sprites_out.clone(),
         };
@@ -2517,11 +2887,11 @@ fn pack_single_model(
     models_out: &Path,
     cache_dir: Option<&Path>,
     summary: &mut IosAssetPackSummary,
-) -> Result<(i64, String, Vec<String>)> {
+) -> Result<(i64, String, Vec<String>, String)> {
     use unbound_assets::Importer as _;
 
     let Some(parsed_guid) = unbound_yaml::Guid::parse(guid) else {
-        return Ok((0, String::new(), Vec::new()));
+        return Ok((0, String::new(), Vec::new(), String::new()));
     };
     let bytes = fs::read(path)?;
     let meta_bytes =
@@ -2570,18 +2940,41 @@ fn pack_single_model(
 
     if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
         let cached_umesh = cdir.join(format!("{key}.umesh"));
-        if let Ok(hit) = fs::read(&cached_umesh)
-            && let Ok(main_file_id) = unbound_bundle::umesh::read_main_file_id(&hit)
-            && let Ok(docs_blob) = unbound_bundle::umesh::read_docs_blob(&hit)
-            && let Ok(docs) = unbound_scene::decode_documents(&docs_blob)
+        let cached_sidecar = cdir.join(format!("{key}.json"));
+        let dest_path = models_out.join(&umesh_name);
+        if let Ok(sidecar_text) = fs::read_to_string(&cached_sidecar)
+            && let Ok(sidecar) = serde_json::from_str::<CachedIosModelSidecar>(&sidecar_text)
+            && !sidecar.umesh_blake3.is_empty()
         {
-            let mut ref_guids = Vec::new();
-            collect_doc_external_guids(&docs, &mut ref_guids);
-            fs::write(models_out.join(&umesh_name), &hit)?;
-            summary.model_count += 1;
-            summary.model_cache_hits += 1;
-            summary.packed_doc_count += 1;
-            return Ok((main_file_id, doc_rel, ref_guids));
+            let dest_matches = dest_path.is_file()
+                && blake3_file_hex(&dest_path).ok().as_deref()
+                    == Some(sidecar.umesh_blake3.as_str());
+            let synced_ok = if dest_matches {
+                true
+            } else if cached_umesh.is_file()
+                && blake3_file_hex(&cached_umesh).ok().as_deref()
+                    == Some(sidecar.umesh_blake3.as_str())
+            {
+                let _ = sync_file_from_cache_if_changed(
+                    &cached_umesh,
+                    &dest_path,
+                    &sidecar.umesh_blake3,
+                )?;
+                true
+            } else {
+                false
+            };
+            if synced_ok {
+                summary.model_count += 1;
+                summary.model_cache_hits += 1;
+                summary.packed_doc_count += 1;
+                return Ok((
+                    sidecar.main_file_id,
+                    doc_rel,
+                    sidecar.ref_guids,
+                    sidecar.umesh_blake3,
+                ));
+            }
         }
     }
 
@@ -2589,7 +2982,7 @@ fn pack_single_model(
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
     let docs = unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
     if docs.is_empty() {
-        return Ok((0, String::new(), Vec::new()));
+        return Ok((0, String::new(), Vec::new(), String::new()));
     }
     let mut ref_guids = Vec::new();
     collect_doc_external_guids(&docs, &mut ref_guids);
@@ -2619,13 +3012,22 @@ fn pack_single_model(
         mesh_payloads.push(payload);
     }
     let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
-    fs::write(models_out.join(&umesh_name), &encoded)?;
+    let umesh_blake3 = blake3_hex(&encoded);
+    let _ = write_bytes_if_changed(&models_out.join(&umesh_name), &encoded)?;
     if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
-        let _ = write_file_atomic(&cdir.join(format!("{key}.umesh")), &encoded);
+        let sidecar = CachedIosModelSidecar {
+            main_file_id,
+            ref_guids: ref_guids.clone(),
+            umesh_blake3: umesh_blake3.clone(),
+        };
+        if let Ok(sidecar_json) = serde_json::to_string(&sidecar) {
+            let _ = write_file_atomic(&cdir.join(format!("{key}.umesh")), &encoded);
+            let _ = write_file_atomic(&cdir.join(format!("{key}.json")), sidecar_json.as_bytes());
+        }
     }
     summary.model_count += 1;
     summary.packed_doc_count += 1;
-    Ok((main_file_id, doc_rel, ref_guids))
+    Ok((main_file_id, doc_rel, ref_guids, umesh_blake3))
 }
 
 /// Extracts `(assembly_name, full_type_name)` entries from Unity `[SerializeReference]`
@@ -3087,6 +3489,8 @@ pub(crate) fn synthesize_shadergraph_header(name: &str, text: &str) -> String {
 mod tests {
     use super::*;
 
+    static TEST_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     #[test]
     fn text_asset_extensions_include_certificates_and_keys() {
         for ext in [
@@ -3410,7 +3814,7 @@ mod tests {
         let fp = [0u8; 32];
 
         let mut msum1 = IosAssetPackSummary::default();
-        let (fid1, rel1, _) = pack_single_model(
+        let (fid1, rel1, _, _) = pack_single_model(
             &obj_path,
             "aabbccdd00112233445566778899aabb",
             "Assets/tri.obj",
@@ -3434,7 +3838,7 @@ mod tests {
         assert_eq!(mesh_val["vertexCount"], 3);
 
         let mut msum2 = IosAssetPackSummary::default();
-        let (fid2, rel2, _) = pack_single_model(
+        let (fid2, rel2, _, _) = pack_single_model(
             &obj_path,
             "aabbccdd00112233445566778899aabb",
             "Assets/tri.obj",
@@ -4373,7 +4777,7 @@ InputManager:
         let dir = std::env::temp_dir().join(format!(
             "unbound-ios-uitk-refs-{}-{}",
             std::process::id(),
-            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
@@ -4540,7 +4944,7 @@ InputManager:
         let dir = std::env::temp_dir().join(format!(
             "unbound-ios-preloaded-{}-{}",
             std::process::id(),
-            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
@@ -4647,7 +5051,7 @@ InputManager:
         let dir = std::env::temp_dir().join(format!(
             "unbound-ios-no-build-scenes-pkg-{}-{}",
             std::process::id(),
-            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
@@ -4757,7 +5161,7 @@ InputManager:
         let dir = std::env::temp_dir().join(format!(
             "unbound-ios-shader-reconcile-{}-{}",
             std::process::id(),
-            ATOMIC_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -4882,6 +5286,191 @@ InputManager:
         );
         assert!(updated.shader_headers.contains_key("Custom/Unlit"));
         assert!(updated.shader_names.contains(&"Custom/Unlit".to_string()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_ios_assets_doc_cache_invalidates_on_nested_prefab_edit_and_prunes_deletions() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-doc-inc-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Prefabs")).unwrap();
+        fs::create_dir_all(dir.join("Assets/Textures")).unwrap();
+        fs::create_dir_all(dir.join("Packages")).unwrap();
+        fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        fs::write(dir.join("Packages/manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+        fs::write(
+            dir.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        let scene_guid = "60000000000000000000000000000001";
+        let prefab_guid = "60000000000000000000000000000002";
+        let mat_guid = "60000000000000000000000000000003";
+        let tex_keep_guid = "60000000000000000000000000000004";
+        let tex_del_guid = "60000000000000000000000000000005";
+
+        fs::write(
+            dir.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+        let write_scene = |with_del: bool| {
+            let del = if with_del {
+                format!("  m_ExtraTex: {{fileID: 2800000, guid: {tex_del_guid}, type: 3}}\n")
+            } else {
+                String::new()
+            };
+            fs::write(
+                dir.join("Assets/Scenes/Main.unity"),
+                format!(
+                    "%YAML 1.1\n--- !u!1001 &100\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n    m_RemovedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid}, type: 3}}\n--- !u!23 &200\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {mat_guid}, type: 2}}\n  m_KeepTex: {{fileID: 2800000, guid: {tex_keep_guid}, type: 3}}\n{del}"
+                ),
+            )
+            .unwrap();
+        };
+        write_scene(true);
+        fs::write(
+            dir.join("Assets/Scenes/Main.unity.meta"),
+            format!("fileFormatVersion: 2\nguid: {scene_guid}\n"),
+        )
+        .unwrap();
+        let write_prefab = |pos_x: i32| {
+            fs::write(
+                dir.join("Assets/Prefabs/Widget.prefab"),
+                format!(
+                    "%YAML 1.1\n--- !u!1 &100100000\nGameObject:\n  m_Name: Widget\n  m_Component:\n  - component: {{fileID: 400100000}}\n--- !u!4 &400100000\nTransform:\n  m_GameObject: {{fileID: 100100000}}\n  m_LocalPosition: {{x: {pos_x}, y: 0, z: 0}}\n"
+                ),
+            )
+            .unwrap();
+        };
+        write_prefab(1);
+        fs::write(
+            dir.join("Assets/Prefabs/Widget.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {prefab_guid}\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Textures/Static.mat"),
+            "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: StaticMat\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Assets/Textures/Static.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {mat_guid}\n"),
+        )
+        .unwrap();
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([50, 100, 150, 255]));
+        img.save(dir.join("Assets/Textures/Keep.png")).unwrap();
+        fs::write(
+            dir.join("Assets/Textures/Keep.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {tex_keep_guid}\n"),
+        )
+        .unwrap();
+        img.save(dir.join("Assets/Textures/Del.png")).unwrap();
+        fs::write(
+            dir.join("Assets/Textures/Del.png.meta"),
+            format!("fileFormatVersion: 2\nguid: {tex_del_guid}\n"),
+        )
+        .unwrap();
+
+        let out = dir.join("out");
+        let p1 = Project::open(&dir).unwrap();
+        let s1 = pack_ios_assets(&p1, &out).unwrap();
+        assert_eq!(s1.doc_cache_hits, 0);
+        assert_eq!(s1.texture_cache_hits, 0);
+        assert_eq!(s1.pruned_files, 0);
+
+        let scene_udoc = out.join("scenes/0.udoc");
+        let prefab_udoc = out.join(format!("docs/{prefab_guid}.udoc"));
+        let mat_udoc = out.join(format!("docs/{mat_guid}.udoc"));
+        let keep_utex = out.join(format!("assets/textures/{tex_keep_guid}.utex"));
+        let del_utex = out.join(format!("assets/textures/{tex_del_guid}.utex"));
+        let res_json = out.join("resources.json");
+        assert!(scene_udoc.is_file());
+        assert!(del_utex.is_file());
+
+        let m_scene_1 = fs::metadata(&scene_udoc).unwrap().modified().unwrap();
+        let m_mat_1 = fs::metadata(&mat_udoc).unwrap().modified().unwrap();
+        let m_keep_1 = fs::metadata(&keep_utex).unwrap().modified().unwrap();
+        let m_res_1 = fs::metadata(&res_json).unwrap().modified().unwrap();
+        let scene_hash_1 = blake3_file_hex(&scene_udoc).unwrap();
+
+        // No-op: 100% cache hits and exact mtimes preserved.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let p2 = Project::open(&dir).unwrap();
+        let s2 = pack_ios_assets(&p2, &out).unwrap();
+        assert_eq!(s2.texture_cache_hits, 2);
+        assert_eq!(s2.doc_cache_hits, 3);
+        assert_eq!(s2.pruned_files, 0);
+        assert_eq!(
+            m_scene_1,
+            fs::metadata(&scene_udoc).unwrap().modified().unwrap()
+        );
+        assert_eq!(
+            m_mat_1,
+            fs::metadata(&mat_udoc).unwrap().modified().unwrap()
+        );
+        assert_eq!(
+            m_keep_1,
+            fs::metadata(&keep_utex).unwrap().modified().unwrap()
+        );
+        assert_eq!(
+            m_res_1,
+            fs::metadata(&res_json).unwrap().modified().unwrap()
+        );
+
+        // Edit the nested prefab: scene .udoc and prefab .udoc must invalidate, while mat + tex keep mtimes.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write_prefab(42);
+        let p3 = Project::open(&dir).unwrap();
+        let s3 = pack_ios_assets(&p3, &out).unwrap();
+        assert_eq!(s3.texture_cache_hits, 2);
+        assert_eq!(
+            s3.doc_cache_hits, 1,
+            "only untouched material doc should hit cache"
+        );
+        assert_ne!(
+            scene_hash_1,
+            blake3_file_hex(&scene_udoc).unwrap(),
+            "flattened scene .udoc must invalidate when referenced prefab changes"
+        );
+        assert_ne!(
+            m_scene_1,
+            fs::metadata(&scene_udoc).unwrap().modified().unwrap()
+        );
+        assert_eq!(
+            m_mat_1,
+            fs::metadata(&mat_udoc).unwrap().modified().unwrap()
+        );
+        assert_eq!(
+            m_keep_1,
+            fs::metadata(&keep_utex).unwrap().modified().unwrap()
+        );
+        assert!(prefab_udoc.is_file());
+
+        // Delete Del.png and its reference: stale .utex must be pruned cleanly.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        write_scene(false);
+        fs::remove_file(dir.join("Assets/Textures/Del.png")).unwrap();
+        fs::remove_file(dir.join("Assets/Textures/Del.png.meta")).unwrap();
+        let p4 = Project::open(&dir).unwrap();
+        let s4 = pack_ios_assets(&p4, &out).unwrap();
+        assert_eq!(s4.pruned_files, 1);
+        assert!(!del_utex.exists(), "deleted texture .utex must be pruned");
+        assert_eq!(
+            m_keep_1,
+            fs::metadata(&keep_utex).unwrap().modified().unwrap()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
