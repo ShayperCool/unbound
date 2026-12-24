@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::UNIX_EPOCH;
 use walkdir::WalkDir;
 
@@ -34,10 +35,10 @@ use walkdir::WalkDir;
 pub(crate) const DESKTOP_INCREMENTAL_FORMAT_VERSION: u32 = 1;
 
 /// Cache format version for per-asset `.udoc` scene/YAML/prefab cache entries.
-pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 1;
+pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for `ProjectSettings/*.asset.udoc` cache entries.
-pub(crate) const DESKTOP_PROJECT_SETTINGS_CACHE_VERSION: u32 = 1;
+pub(crate) const DESKTOP_PROJECT_SETTINGS_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for Cecil IL-rewritten + PE-normalized game/plugin assembly batches.
 pub(crate) const DESKTOP_IL_CACHE_VERSION: u32 = 1;
@@ -49,13 +50,25 @@ pub(crate) const DESKTOP_PLAYER_BIN_CACHE_VERSION: u32 = 1;
 pub(crate) const DESKTOP_ICON_CACHE_VERSION: u32 = 1;
 
 /// Cache format version for extracted built-in resources (`LegacyRuntime.ttf`, `ui_default_theme.bin`).
-pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 1;
+pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for Editor `RenderPipelineGlobalSettings` baking.
-pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 1;
+pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for Editor `ScriptedImporter` baking.
-pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 1;
+pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 2;
+
+static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a process- and thread-unique suffix (`<pid>.<seq>`) for temporary files/directories
+/// created inside parallel build stages or concurrent processes.
+pub(crate) fn unique_tmp_suffix() -> String {
+    format!(
+        "{}.{}",
+        std::process::id(),
+        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
 
 const UDOC_CACHE_MAGIC: &[u8; 4] = b"UDC1";
 
@@ -129,8 +142,8 @@ fn set_file_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `dest` atomically (temporary sibling file + rename) so interrupted builds
-/// never leave truncated cache or bundle files behind.
+/// Writes `bytes` to `dest` atomically (unique temporary sibling file + rename) so parallel
+/// threads and interrupted builds never collide or leave truncated cache/bundle files behind.
 pub(crate) fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -140,16 +153,112 @@ pub(crate) fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
         dest.file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unbound"),
-        std::process::id()
+        unique_tmp_suffix()
     ));
     if let Err(err) = fs::write(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
         return Err(err).with_context(|| format!("writing temporary file {}", tmp.display()));
     }
-    fs::rename(&tmp, dest).with_context(|| {
+    if let Err(err) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
-        format!("renaming {} -> {}", tmp.display(), dest.display())
-    })
+        if dest.is_file() {
+            // Concurrent writer published the same content-addressed file.
+            return Ok(());
+        }
+        return Err(err)
+            .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()));
+    }
+    Ok(())
+}
+
+/// Publishes a temporary file `tmp_file` into content-addressed `cache_file` atomically without
+/// pre-deleting an existing valid cache file.
+pub(crate) fn publish_cache_file_atomic(tmp_file: &Path, cache_file: &Path) -> Result<()> {
+    if let Err(err) = fs::rename(tmp_file, cache_file) {
+        let _ = fs::remove_file(tmp_file);
+        if cache_file.is_file() {
+            return Ok(());
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "publishing cache file {} -> {}",
+                tmp_file.display(),
+                cache_file.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Publishes a populated temporary directory `work_dir` into content-addressed `entry_dir`
+/// without pre-deleting a valid concurrent entry.
+///
+/// If `rename` fails because `entry_dir` already exists and contains `sentinel_file`, the
+/// concurrent winner is preserved and `work_dir` is discarded. If `entry_dir` exists but is
+/// incomplete (missing `sentinel_file`), it is removed and publication is retried once.
+pub(crate) fn publish_cache_dir_atomic(
+    work_dir: &Path,
+    entry_dir: &Path,
+    sentinel_file: &str,
+) -> Result<()> {
+    match fs::rename(work_dir, entry_dir) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            if entry_dir.join(sentinel_file).is_file() {
+                let _ = fs::remove_dir_all(work_dir);
+                return Ok(());
+            }
+            if entry_dir.exists() {
+                let _ = fs::remove_dir_all(entry_dir);
+            }
+            if let Err(retry_err) = fs::rename(work_dir, entry_dir) {
+                let _ = fs::remove_dir_all(work_dir);
+                if entry_dir.join(sentinel_file).is_file() {
+                    return Ok(());
+                }
+                bail!(
+                    "failed to publish cache directory {} (initial: {first_err}; retry: {retry_err})",
+                    entry_dir.display()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Prepares `abs_dest` for overwrite when an existing path is a directory, symlink, read-only file,
+/// or (on Unix) an executable file being replaced by a non-executable one.
+fn prepare_dest_for_overwrite(abs_dest: &Path, drop_exec: bool) -> Result<()> {
+    let Ok(meta) = fs::symlink_metadata(abs_dest) else {
+        return Ok(());
+    };
+    if meta.file_type().is_dir() {
+        fs::remove_dir_all(abs_dest).with_context(|| {
+            format!(
+                "removing existing directory at destination file {}",
+                abs_dest.display()
+            )
+        })?;
+        return Ok(());
+    }
+    let needs_remove = meta.file_type().is_symlink()
+        || meta.permissions().readonly()
+        || (drop_exec && metadata_is_executable(&meta));
+    if needs_remove {
+        if !meta.file_type().is_symlink() && meta.permissions().readonly() {
+            let mut perms = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(abs_dest, perms);
+        }
+        fs::remove_file(abs_dest).with_context(|| {
+            format!(
+                "removing existing destination {} before overwrite",
+                abs_dest.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Per-target cache directories under `<project-data>/desktop-build/cache/<target>/`.
@@ -390,6 +499,18 @@ impl BundleSyncSession {
         true
     }
 
+    /// Returns true if `abs_dest` is present in the previous manifest AND still matches its
+    /// recorded regular-file metadata (`size`, `mtime`, `executable`) on disk.
+    pub(crate) fn is_dest_unchanged_on_disk(&self, abs_dest: &Path) -> bool {
+        let Ok(key) = self.rel_key(abs_dest) else {
+            return false;
+        };
+        let Some(prev) = self.prev_files.get(&key) else {
+            return false;
+        };
+        self.verify_dest_matches_record(abs_dest, prev)
+    }
+
     /// Returns true if the destination file on disk still matches the previous manifest record
     /// for `input_key` and `executable` (same input hash, size, mtime, and exec bit).
     pub(crate) fn is_dest_up_to_date_for_input_key(
@@ -458,11 +579,7 @@ impl BundleSyncSession {
         if let Some(parent) = abs_dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        if let Ok(meta) = fs::symlink_metadata(abs_dest)
-            && meta.file_type().is_symlink()
-        {
-            let _ = fs::remove_file(abs_dest);
-        }
+        prepare_dest_for_overwrite(abs_dest, !effective_executable)?;
         fs::copy(src_path, abs_dest)
             .with_context(|| format!("copying {} -> {}", src_path.display(), abs_dest.display()))?;
         if executable {
@@ -529,11 +646,7 @@ impl BundleSyncSession {
         if let Some(parent) = abs_dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        if let Ok(meta) = fs::symlink_metadata(abs_dest)
-            && (meta.file_type().is_symlink() || (!executable && metadata_is_executable(&meta)))
-        {
-            let _ = fs::remove_file(abs_dest);
-        }
+        prepare_dest_for_overwrite(abs_dest, !executable)?;
         fs::write(abs_dest, bytes).with_context(|| format!("writing {}", abs_dest.display()))?;
         if executable {
             set_file_executable(abs_dest)?;
@@ -712,6 +825,7 @@ fn normalize_rel_path(rel: &Path) -> Result<String> {
 pub(crate) struct UdocCacheHeader {
     pub(crate) format_version: u32,
     pub(crate) binary_format_version: u32,
+    pub(crate) udoc_format_version: u16,
     pub(crate) is_lighting_skip: bool,
     pub(crate) is_empty_skip: bool,
     pub(crate) prefab_root_id: i64,
@@ -758,6 +872,7 @@ pub(crate) fn read_udoc_cache_header(path: &Path) -> Option<(UdocCacheHeader, u6
     let header: UdocCacheHeader = serde_json::from_slice(&header_buf).ok()?;
     if header.format_version != DESKTOP_UDOC_CACHE_VERSION
         || header.binary_format_version != unbound_scene::BINARY_FORMAT_VERSION
+        || header.udoc_format_version != unbound_bundle::udoc::UDOC_FORMAT_VERSION
     {
         return None;
     }
@@ -1031,10 +1146,13 @@ pub(crate) enum CachedScriptedItemOutcome {
         hierarchy_rel_file: Option<String>,
         main_file_id: i64,
         external_guids: Vec<String>,
+        /// Generated `.compute`/`.shader` files produced under `GeneratedShaders/` for this VFX
+        /// asset, cached under `<entry_dir>/generated-shaders/<rel>` as `rel -> blake3_hex`.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        generated_shaders: BTreeMap<String, String>,
     },
-    /// `.shadergraph` / `.shadersubgraph`: records all files present in `GeneratedShaders/`
-    /// matching this shader graph (or the entire `GeneratedShaders/` snapshot) so cache hits
-    /// verify the generated `.shader` outputs still exist with identical content hashes.
+    /// `.shadergraph` / `.shadersubgraph`: records the files this asset produced inside
+    /// `GeneratedShaders/`, cached under `<entry_dir>/generated-shaders/<rel>` as `rel -> blake3_hex`.
     BakedShaderGraph {
         generated_shaders: BTreeMap<String, String>,
     },
@@ -1047,16 +1165,18 @@ pub(crate) struct CachedScriptedItemManifest {
     pub(crate) outcome: CachedScriptedItemOutcome,
 }
 
-/// Computes a BLAKE3 fingerprint of a project's Editor C# / package environment so any change to
-/// scripts, asmdefs, packages, or compiled assemblies invalidates Editor ScriptedImporter and
-/// RenderPipelineGlobalSettings caches.
+/// Computes a BLAKE3 fingerprint of a project's Editor C# / package / host environment so any
+/// change to project scripts, asmdefs, packages, scripting defines, staged player assemblies, or
+/// Unbound's own managed Editor/Host assemblies invalidates Editor `ScriptedImporter` and
+/// `RenderPipelineGlobalSettings` caches.
 pub(crate) fn compute_editor_bake_env_fingerprint(
     project: &unbound_project::Project,
-    compiled_assemblies_dir: &Path,
+    staged_assembly_hashes: &BTreeMap<String, String>,
 ) -> String {
     let mut files: Vec<(String, PathBuf)> = Vec::new();
     for rel in [
         "ProjectSettings/ProjectVersion.txt",
+        "ProjectSettings/ProjectSettings.asset",
         "Packages/manifest.json",
         "Packages/packages-lock.json",
     ] {
@@ -1065,22 +1185,7 @@ pub(crate) fn compute_editor_bake_env_fingerprint(
             files.push((rel.to_string(), p));
         }
     }
-    // Include all staged player assemblies (already compiled/rewritten for this build).
-    if compiled_assemblies_dir.is_dir()
-        && let Ok(rd) = fs::read_dir(compiled_assemblies_dir)
-    {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && name.to_ascii_lowercase().ends_with(".dll")
-            {
-                files.push((format!("asm/{name}"), p));
-            }
-        }
-    }
-    // Include all Editor `.cs`, `.asmdef`, `.asmref`, and `.dll` files under `Assets/` so edits to
-    // custom `ScriptedImporter` or `RenderPipelineGlobalSettings` Editor scripts always invalidate.
+    // Include all `.cs`, `.asmdef`, `.asmref`, and `.dll` files under `Assets/`.
     let assets_dir = project.root.join("Assets");
     if assets_dir.is_dir() {
         for entry in WalkDir::new(&assets_dir)
@@ -1106,13 +1211,87 @@ pub(crate) fn compute_editor_bake_env_fingerprint(
             }
         }
     }
+    // Include code files inside embedded/local/git/unbound packages (Registry and BuiltIn packages
+    // are immutable and pinned by `Packages/packages-lock.json` + Unity version).
+    for pkg in &project.packages {
+        let scan_pkg = matches!(
+            pkg.source,
+            unbound_project::PackageSource::Embedded
+                | unbound_project::PackageSource::Local
+                | unbound_project::PackageSource::LocalTarball
+                | unbound_project::PackageSource::Git
+                | unbound_project::PackageSource::Unbound
+        );
+        if !scan_pkg || !pkg.root.is_dir() {
+            continue;
+        }
+        for entry in WalkDir::new(&pkg.root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let is_code = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "cs" | "asmdef" | "asmref" | "dll"
+                )
+            });
+            if !is_code {
+                continue;
+            }
+            if let Ok(rel) = p.strip_prefix(&pkg.root) {
+                files.push((
+                    format!(
+                        "pkg/{}/{}",
+                        pkg.name,
+                        rel.to_string_lossy().replace('\\', "/")
+                    ),
+                    p.to_path_buf(),
+                ));
+            }
+        }
+    }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
     let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
     let hashes = hash_files_parallel(&paths);
 
+    // Include Unbound's own managed Editor/Host assemblies (`Unbound.Host.dll`, `UnityEditor*.dll`).
+    let host_managed_fp = unbound_host::managed_dir()
+        .ok()
+        .and_then(|d| fingerprint_dll_directory(&d).ok())
+        .unwrap_or_default();
+
     let mut h = blake3::Hasher::new();
     h.update(project.version.to_string().as_bytes());
-    h.update(b"\0");
+    h.update(b"\0host_managed\0");
+    h.update(host_managed_fp.as_bytes());
+    h.update(b"\0pkgs\0");
+    let mut pkg_rows: Vec<(String, String, &'static str)> = project
+        .packages
+        .iter()
+        .map(|p| (p.name.clone(), p.version.clone(), p.source.as_str()))
+        .collect();
+    pkg_rows.sort();
+    for (name, ver, src) in pkg_rows {
+        h.update(name.as_bytes());
+        h.update(b"=");
+        h.update(ver.as_bytes());
+        h.update(b"@");
+        h.update(src.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(b"\0staged_asms\0");
+    for (name, digest) in staged_assembly_hashes {
+        h.update(name.as_bytes());
+        h.update(b"=");
+        h.update(digest.as_bytes());
+        h.update(b"\0");
+    }
+    h.update(b"\0files\0");
     for (rel, p) in files {
         h.update(rel.as_bytes());
         h.update(b"\0");
@@ -1122,6 +1301,57 @@ pub(crate) fn compute_editor_bake_env_fingerprint(
         h.update(b"\0");
     }
     h.finalize().to_hex().to_string()
+}
+
+/// Synchronizes `<project-data>/GeneratedShaders/` to contain the exact set of `desired` files
+/// (`rel_path -> (cached_source_path, expected_blake3_hex)`), skipping unchanged files and pruning
+/// orphaned generated shader files from deleted/edited assets.
+pub(crate) fn sync_generated_shaders_dir(
+    unbound_dir: &Path,
+    desired: &BTreeMap<String, (PathBuf, String)>,
+) -> Result<()> {
+    let dir = unbound_dir.join("GeneratedShaders");
+    if desired.is_empty() {
+        if dir.is_dir() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(&dir)?;
+
+    let existing = snapshot_generated_shaders(unbound_dir);
+    for (rel, (src, expected_hash)) in desired {
+        if existing.get(rel).is_some_and(|h| h == expected_hash) {
+            continue;
+        }
+        let dest = dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let bytes = fs::read(src)
+            .with_context(|| format!("reading cached generated shader {}", src.display()))?;
+        write_bytes_atomic(&dest, &bytes)?;
+    }
+    for rel in existing.keys() {
+        if !desired.contains_key(rel) {
+            let _ = fs::remove_file(dir.join(rel));
+        }
+    }
+    // Remove any empty subdirectories left behind.
+    let mut dirs: Vec<PathBuf> = WalkDir::new(&dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_dir() && e.path() != dir)
+        .map(|e| e.into_path())
+        .collect();
+    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+    for d in dirs {
+        if fs::read_dir(&d).is_ok_and(|mut it| it.next().is_none()) {
+            let _ = fs::remove_dir(&d);
+        }
+    }
+    Ok(())
 }
 
 /// Snapshots all files under `<project-data>/GeneratedShaders/` as `rel_path -> blake3_hex`.
