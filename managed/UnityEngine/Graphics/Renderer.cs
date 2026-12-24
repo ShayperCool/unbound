@@ -590,7 +590,7 @@ namespace UnityEngine
 
         /// <summary>Per material slot: the material drawn under the property block, and what it was
         /// made from (source and block, with the versions of their values).</summary>
-        (Material Drawn, Material Source, int Version, MaterialPropertyBlock Block, int BlockVersion)[] m_BlockMaterials;
+        (Material Drawn, Material Source, int Version, MaterialPropertyBlock Block, int BlockVersion, int BlockStructureVersion)[] m_BlockMaterials;
 
         /// <summary>The block a material this renderer draws with was made under (null: none).</summary>
         internal MaterialPropertyBlock BlockOfDrawn(Material drawn)
@@ -603,9 +603,9 @@ namespace UnityEngine
 
         /// <summary>The material slot <paramref name="index"/> draws with: the material itself, or,
         /// under a property block, a copy with the block's values (Unity applies them per draw).
-        /// The copy is kept while the material and the block hold the same values, and made again
-        /// in place when either changes, also when a block is edited where it is kept (a terrain's
-        /// splat block, a tree's).</summary>
+        /// The copy is kept while the material and the block hold the same values, updated in place
+        /// when only existing property values change on the same source material, and rebuilt from
+        /// source when the source material or the block's property set changes.</summary>
         internal virtual Material DrawnMaterial(int index, Material source)
         {
             if (source != null) source.ValidateDeferredEditorForDraw();
@@ -615,34 +615,23 @@ namespace UnityEngine
                 Array.Resize(ref m_BlockMaterials, Math.Max(index + 1, m_Materials.Length));
             var cached = m_BlockMaterials[index];
             var drawn = cached.Drawn;
-            if (drawn != null && ReferenceEquals(cached.Source, source) && cached.Version == source.m_Version
-                && ReferenceEquals(cached.Block, block) && cached.BlockVersion == block.m_Version)
+            bool sameSource = drawn != null && ReferenceEquals(cached.Source, source) && cached.Version == source.m_Version;
+            if (sameSource && ReferenceEquals(cached.Block, block) && cached.BlockVersion == block.m_Version)
                 return drawn;
-            if (drawn != null)
-                drawn.ResetToCopyOf(source);
-            else
-                using (ObjectRegistry.AsAssets())
-                    drawn = new Material(source, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null };
-            foreach (var p in block.m_Values)
+            bool inPlace = sameSource && ReferenceEquals(cached.Block, block)
+                && cached.BlockStructureVersion == block.m_StructureVersion;
+            if (!inPlace)
             {
-                switch (p.Value)
-                {
-                    case float f: drawn.SetFloat(p.Key, f); drawn.m_RawBindings.Add(p.Key); break;
-                    case int i: drawn.SetInteger(p.Key, i); break;
-                    case Vector4 v: drawn.SetVector(p.Key, v); drawn.m_RawBindings.Add(p.Key); break;
-                    case Color c: drawn.SetVector(p.Key, c); drawn.m_RawBindings.Add(p.Key); break;
-                    case Matrix4x4 m: drawn.SetMatrix(p.Key, m); break;
-                    case Texture t: drawn.SetTexture(p.Key, t); break;
-                    case TextureElement e: drawn.SetTexture(p.Key, e.Texture, e.Element); break;
-                    case ComputeBuffer c: drawn.SetBuffer(p.Key, c); break;
-                    case GraphicsBuffer g: drawn.SetBuffer(p.Key, g); break;
-                    case float[] fs: drawn.SetFloatArray(p.Key, fs); break;
-                    case Vector4[] vs: drawn.SetVectorArray(p.Key, vs); break;
-                    case Matrix4x4[] ms: drawn.SetMatrixArray(p.Key, ms); break;
-                }
+                if (drawn != null)
+                    drawn.ResetToCopyOf(source);
+                else
+                    using (ObjectRegistry.AsAssets())
+                        drawn = new Material(source, measureProfilerAllocation: false) { hideFlags = HideFlags.HideAndDontSave, parent = null };
             }
-            drawn.TrackProfilerBlockSource(source);
-            m_BlockMaterials[index] = (drawn, source, source.m_Version, block, block.m_Version);
+            block.ApplyToMaterial(drawn);
+            if (!inPlace)
+                drawn.TrackProfilerBlockSource(source);
+            m_BlockMaterials[index] = (drawn, source, source.m_Version, block, block.m_Version, block.m_StructureVersion);
             return drawn;
         }
 
@@ -2069,36 +2058,189 @@ namespace UnityEngine
     /// <summary>Per-renderer overrides of material properties.</summary>
     public sealed partial class MaterialPropertyBlock
     {
-        /// <summary>The values; written only through the block's methods, which count each change
-        /// in <see cref="m_Version"/>.</summary>
-        internal readonly Dictionary<int, object> m_Values = new Dictionary<int, object>();
+        internal enum PropertyKind : byte
+        {
+            None = 0,
+            Float,
+            Int,
+            Vector,
+            Color,
+            Matrix,
+            Texture,
+            TextureElement,
+            ComputeBuffer,
+            GraphicsBuffer,
+            FloatArray,
+            VectorArray,
+            MatrixArray,
+        }
+
+        internal struct PropertyValue
+        {
+            internal PropertyKind Kind;
+            internal int IntValue;
+            internal Vector4 Vec;
+            internal object Ref;
+
+            internal static PropertyValue FromFloat(float v) => new PropertyValue { Kind = PropertyKind.Float, Vec = new Vector4(v, 0f, 0f, 0f) };
+            internal static PropertyValue FromInt(int v) => new PropertyValue { Kind = PropertyKind.Int, IntValue = v };
+            internal static PropertyValue FromVector(Vector4 v) => new PropertyValue { Kind = PropertyKind.Vector, Vec = v };
+            internal static PropertyValue FromColor(Color c) => new PropertyValue { Kind = PropertyKind.Color, Vec = new Vector4(c.r, c.g, c.b, c.a) };
+            internal static PropertyValue FromMatrixIndex(int index) => new PropertyValue { Kind = PropertyKind.Matrix, IntValue = index };
+            internal static PropertyValue FromTexture(Texture t) => new PropertyValue { Kind = PropertyKind.Texture, Ref = t };
+            internal static PropertyValue FromTextureElement(RenderTexture t, RenderTextureSubElement e) => new PropertyValue { Kind = PropertyKind.TextureElement, IntValue = (int)e, Ref = t };
+            internal static PropertyValue FromComputeBuffer(ComputeBuffer b) => new PropertyValue { Kind = PropertyKind.ComputeBuffer, Ref = b };
+            internal static PropertyValue FromGraphicsBuffer(GraphicsBuffer b) => new PropertyValue { Kind = PropertyKind.GraphicsBuffer, Ref = b };
+            internal static PropertyValue FromFloatArray(float[] a) => new PropertyValue { Kind = PropertyKind.FloatArray, Ref = a };
+            internal static PropertyValue FromVectorArray(Vector4[] a) => new PropertyValue { Kind = PropertyKind.VectorArray, Ref = a };
+            internal static PropertyValue FromMatrixArray(Matrix4x4[] a) => new PropertyValue { Kind = PropertyKind.MatrixArray, Ref = a };
+        }
+
+        /// <summary>Typed value-struct storage avoiding boxing of scalar/vector/color/matrix values;
+        /// written only through the block's methods, which count each change in <see cref="m_Version"/>.</summary>
+        internal readonly Dictionary<int, PropertyValue> m_Entries = new Dictionary<int, PropertyValue>();
+
+        /// <summary>Unboxed matrix storage indexed by <see cref="PropertyValue.IntValue"/> when
+        /// <see cref="PropertyValue.Kind"/> is <see cref="PropertyKind.Matrix"/>.</summary>
+        List<Matrix4x4> m_MatrixValues;
+
+        /// <summary>Lazily materialized boxed snapshot for legacy callers expecting a
+        /// <see cref="Dictionary{TKey,TValue}"/> of <see cref="object"/> values.</summary>
+        Dictionary<int, object> m_LegacyValues;
+        int m_LegacyValuesVersion = -1;
+
+        internal Dictionary<int, object> m_Values
+        {
+            get
+            {
+                if (m_LegacyValues != null && m_LegacyValuesVersion == m_Version)
+                    return m_LegacyValues;
+                var dict = m_LegacyValues ??= new Dictionary<int, object>(m_Entries.Count);
+                dict.Clear();
+                foreach (var p in m_Entries)
+                {
+                    var val = p.Value;
+                    dict[p.Key] = ToBoxedObject(in val);
+                }
+                m_LegacyValuesVersion = m_Version;
+                return dict;
+            }
+        }
 
         /// <summary>Counts changes of the values, so that what was made from them (a renderer's
-        /// drawn material) is made again after the block is edited.</summary>
+        /// drawn material) is updated after the block is edited.</summary>
         internal int m_Version;
 
-        /// <summary>True when this block holds a pre-boxed <see cref="Vector4"/> updated in place
-        /// via <see cref="ReplaceWithBoxedVector"/>, so <see cref="CopyFrom"/> clones it.</summary>
-        bool m_HasMutableBox;
+        /// <summary>Counts structural changes (added/removed keys, kind changes, array length changes,
+        /// or null/non-null object transitions) so <see cref="Renderer.DrawnMaterial"/> can update
+        /// cached materials in place when only existing property values change.</summary>
+        internal int m_StructureVersion;
 
-        public bool isEmpty => m_Values.Count == 0;
+        public bool isEmpty => m_Entries.Count == 0;
 
         public void Clear()
         {
-            m_Values.Clear();
-            m_HasMutableBox = false;
+            if (m_Entries.Count > 0) m_StructureVersion++;
+            m_Entries.Clear();
+            m_MatrixValues?.Clear();
+            m_LegacyValues?.Clear();
+            m_LegacyValuesVersion = -1;
             m_Version++;
         }
 
-        void Put(int nameID, object value)
+        object ToBoxedObject(in PropertyValue v) => v.Kind switch
         {
-            m_Values[nameID] = value;
+            PropertyKind.Float => v.Vec.x,
+            PropertyKind.Int => v.IntValue,
+            PropertyKind.Vector => v.Vec,
+            PropertyKind.Color => new Color(v.Vec.x, v.Vec.y, v.Vec.z, v.Vec.w),
+            PropertyKind.Matrix => m_MatrixValues[v.IntValue],
+            PropertyKind.TextureElement => new TextureElement((RenderTexture)v.Ref, (RenderTextureSubElement)v.IntValue),
+            _ => v.Ref,
+        };
+
+        internal bool TryGetBoxedValue(int nameID, out object value)
+        {
+            if (m_Entries.TryGetValue(nameID, out var v))
+            {
+                value = ToBoxedObject(in v);
+                return true;
+            }
+            value = null;
+            return false;
+        }
+
+        internal void ApplyToMaterial(Material drawn)
+        {
+            foreach (var p in m_Entries)
+            {
+                var v = p.Value;
+                switch (v.Kind)
+                {
+                    case PropertyKind.Float:
+                        drawn.SetFloat(p.Key, v.Vec.x);
+                        drawn.m_RawBindings.Add(p.Key);
+                        break;
+                    case PropertyKind.Int:
+                        drawn.SetInteger(p.Key, v.IntValue);
+                        break;
+                    case PropertyKind.Vector:
+                    case PropertyKind.Color:
+                        drawn.SetVector(p.Key, v.Vec);
+                        drawn.m_RawBindings.Add(p.Key);
+                        break;
+                    case PropertyKind.Matrix:
+                        drawn.SetMatrix(p.Key, m_MatrixValues[v.IntValue]);
+                        break;
+                    case PropertyKind.Texture:
+                        if (v.Ref is Texture t) drawn.SetTexture(p.Key, t);
+                        break;
+                    case PropertyKind.TextureElement:
+                        drawn.SetTexture(p.Key, (RenderTexture)v.Ref, (RenderTextureSubElement)v.IntValue);
+                        break;
+                    case PropertyKind.ComputeBuffer:
+                        if (v.Ref is ComputeBuffer cb) drawn.SetBuffer(p.Key, cb);
+                        break;
+                    case PropertyKind.GraphicsBuffer:
+                        if (v.Ref is GraphicsBuffer gb) drawn.SetBuffer(p.Key, gb);
+                        break;
+                    case PropertyKind.FloatArray:
+                        drawn.SetFloatArray(p.Key, (float[])v.Ref);
+                        break;
+                    case PropertyKind.VectorArray:
+                        drawn.SetVectorArray(p.Key, (Vector4[])v.Ref);
+                        break;
+                    case PropertyKind.MatrixArray:
+                        drawn.SetMatrixArray(p.Key, (Matrix4x4[])v.Ref);
+                        break;
+                }
+            }
+        }
+
+        void Put(int nameID, in PropertyValue value)
+        {
+            if (m_Entries.TryGetValue(nameID, out var existing))
+            {
+                if (existing.Kind != value.Kind
+                    || ((value.Kind == PropertyKind.Texture || value.Kind == PropertyKind.ComputeBuffer || value.Kind == PropertyKind.GraphicsBuffer)
+                        && ((existing.Ref == null) != (value.Ref == null))))
+                    m_StructureVersion++;
+            }
+            else
+            {
+                m_StructureVersion++;
+            }
+            m_Entries[nameID] = value;
             m_Version++;
         }
 
         internal void Remove(int nameID)
         {
-            if (m_Values.Remove(nameID)) m_Version++;
+            if (m_Entries.Remove(nameID))
+            {
+                m_StructureVersion++;
+                m_Version++;
+            }
         }
 
         internal MaterialPropertyBlock Copy()
@@ -2110,29 +2252,76 @@ namespace UnityEngine
 
         internal void CopyFrom(MaterialPropertyBlock other)
         {
-            bool cloneVectors = other.m_HasMutableBox;
-            foreach (var p in other.m_Values)
-                m_Values[p.Key] = p.Value is Array a ? a.Clone() : cloneVectors && p.Value is Vector4 v ? (object)v : p.Value;
+            foreach (var p in other.m_Entries)
+            {
+                var src = p.Value;
+                switch (src.Kind)
+                {
+                    case PropertyKind.Matrix:
+                        SetMatrix(p.Key, other.m_MatrixValues[src.IntValue]);
+                        break;
+                    case PropertyKind.FloatArray:
+                        Put(p.Key, PropertyValue.FromFloatArray((float[])((float[])src.Ref).Clone()));
+                        break;
+                    case PropertyKind.VectorArray:
+                        Put(p.Key, PropertyValue.FromVectorArray((Vector4[])((Vector4[])src.Ref).Clone()));
+                        break;
+                    case PropertyKind.MatrixArray:
+                        Put(p.Key, PropertyValue.FromMatrixArray((Matrix4x4[])((Matrix4x4[])src.Ref).Clone()));
+                        break;
+                    default:
+                        Put(p.Key, in src);
+                        break;
+                }
+            }
             m_Version++;
         }
 
-        /// <summary>Replaces all properties in this block with a single pre-boxed <see cref="Vector4"/>
+        /// <summary>Replaces all properties in this block with a single <see cref="Vector4"/>
         /// updated in place (zero per-frame allocation). Returns true if the block contents changed.</summary>
         internal bool ReplaceWithBoxedVector(int nameID, object box, Vector4 value)
         {
-            if (m_Values.Count == 1 && m_Values.TryGetValue(nameID, out var existing) && ReferenceEquals(existing, box))
+            if (m_Entries.Count == 1 && m_Entries.TryGetValue(nameID, out var existing) && existing.Kind == PropertyKind.Vector)
             {
-                ref var slot = ref System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(box);
-                if (FloatBits.Same(slot, value)) return false;
-                slot = value;
+                if (FloatBits.Same(existing.Vec, value)) return false;
+                m_Entries[nameID] = PropertyValue.FromVector(value);
                 m_Version++;
                 return true;
             }
-            System.Runtime.CompilerServices.Unsafe.Unbox<Vector4>(box) = value;
-            m_Values.Clear();
-            m_Values[nameID] = box;
-            m_HasMutableBox = true;
+            m_Entries.Clear();
+            m_MatrixValues?.Clear();
+            m_Entries[nameID] = PropertyValue.FromVector(value);
+            m_StructureVersion++;
             m_Version++;
+            return true;
+        }
+
+        bool CanAssignInPlace(MaterialPropertyBlock other)
+        {
+            if (other.m_Entries.Count != m_Entries.Count) return false;
+            foreach (var p in other.m_Entries)
+            {
+                if (!m_Entries.TryGetValue(p.Key, out var mine)) return false;
+                var src = p.Value;
+                if (mine.Kind != src.Kind) return false;
+                switch (src.Kind)
+                {
+                    case PropertyKind.Texture:
+                    case PropertyKind.ComputeBuffer:
+                    case PropertyKind.GraphicsBuffer:
+                        if ((mine.Ref == null) != (src.Ref == null)) return false;
+                        break;
+                    case PropertyKind.FloatArray:
+                        if (((float[])mine.Ref).Length != ((float[])src.Ref).Length) return false;
+                        break;
+                    case PropertyKind.VectorArray:
+                        if (((Vector4[])mine.Ref).Length != ((Vector4[])src.Ref).Length) return false;
+                        break;
+                    case PropertyKind.MatrixArray:
+                        if (((Matrix4x4[])mine.Ref).Length != ((Matrix4x4[])src.Ref).Length) return false;
+                        break;
+                }
+            }
             return true;
         }
 
@@ -2142,77 +2331,181 @@ namespace UnityEngine
         internal void Assign(MaterialPropertyBlock other)
         {
             if (SameValues(other)) return;
-            m_Values.Clear();
-            m_HasMutableBox = false;
+            if (CanAssignInPlace(other))
+            {
+                foreach (var p in other.m_Entries)
+                {
+                    var src = p.Value;
+                    switch (src.Kind)
+                    {
+                        case PropertyKind.Matrix:
+                            m_MatrixValues[m_Entries[p.Key].IntValue] = other.m_MatrixValues[src.IntValue];
+                            break;
+                        case PropertyKind.FloatArray:
+                        {
+                            var s = (float[])src.Ref;
+                            Array.Copy(s, (float[])m_Entries[p.Key].Ref, s.Length);
+                            break;
+                        }
+                        case PropertyKind.VectorArray:
+                        {
+                            var s = (Vector4[])src.Ref;
+                            Array.Copy(s, (Vector4[])m_Entries[p.Key].Ref, s.Length);
+                            break;
+                        }
+                        case PropertyKind.MatrixArray:
+                        {
+                            var s = (Matrix4x4[])src.Ref;
+                            Array.Copy(s, (Matrix4x4[])m_Entries[p.Key].Ref, s.Length);
+                            break;
+                        }
+                        default:
+                            m_Entries[p.Key] = src;
+                            break;
+                    }
+                }
+                m_Version++;
+                return;
+            }
+            m_Entries.Clear();
+            m_MatrixValues?.Clear();
+            m_StructureVersion++;
             CopyFrom(other);
         }
 
         bool SameValues(MaterialPropertyBlock other)
         {
-            if (other.m_Values.Count != m_Values.Count) return false;
-            foreach (var p in other.m_Values)
-                if (!m_Values.TryGetValue(p.Key, out var mine) || !SameValue(mine, p.Value)) return false;
+            if (other.m_Entries.Count != m_Entries.Count) return false;
+            foreach (var p in other.m_Entries)
+            {
+                var otherVal = p.Value;
+                if (!m_Entries.TryGetValue(p.Key, out var mine) || !SameValue(in mine, this, in otherVal, other)) return false;
+            }
             return true;
         }
 
         /// <summary>Whether two stored values are the same, bit for bit (0 and -0 differ; arrays by
         /// their elements).</summary>
-        static bool SameValue(object a, object b)
+        static bool SameValue(in PropertyValue a, MaterialPropertyBlock blockA, in PropertyValue b, MaterialPropertyBlock blockB)
         {
-            if (ReferenceEquals(a, b)) return true;
-            switch (a)
+            if (a.Kind != b.Kind)
             {
-                case float x when b is float y: return Bits(x) == Bits(y);
-                case int x when b is int y: return x == y;
-                case Vector4 x when b is Vector4 y: return Same(x, y);
-                case Color x when b is Color y: return Same(x, y);
-                case Matrix4x4 x when b is Matrix4x4 y: return Same(x, y);
-                case TextureElement x when b is TextureElement y: return ReferenceEquals(x.Texture, y.Texture) && x.Element == y.Element;
-                case float[] x when b is float[] y:
+                // Preserve null reference equality across null texture/buffer entries.
+                return a.Ref == null && b.Ref == null
+                    && (a.Kind == PropertyKind.Texture || a.Kind == PropertyKind.ComputeBuffer || a.Kind == PropertyKind.GraphicsBuffer)
+                    && (b.Kind == PropertyKind.Texture || b.Kind == PropertyKind.ComputeBuffer || b.Kind == PropertyKind.GraphicsBuffer);
+            }
+            switch (a.Kind)
+            {
+                case PropertyKind.Float: return Bits(a.Vec.x) == Bits(b.Vec.x);
+                case PropertyKind.Int: return a.IntValue == b.IntValue;
+                case PropertyKind.Vector:
+                case PropertyKind.Color: return Same(a.Vec, b.Vec);
+                case PropertyKind.Matrix: return Same(blockA.m_MatrixValues[a.IntValue], blockB.m_MatrixValues[b.IntValue]);
+                case PropertyKind.TextureElement: return ReferenceEquals(a.Ref, b.Ref) && a.IntValue == b.IntValue;
+                case PropertyKind.FloatArray:
+                {
+                    var x = (float[])a.Ref;
+                    var y = (float[])b.Ref;
+                    if (ReferenceEquals(x, y)) return true;
                     if (x.Length != y.Length) return false;
                     for (int i = 0; i < x.Length; i++) if (Bits(x[i]) != Bits(y[i])) return false;
                     return true;
-                case Vector4[] x when b is Vector4[] y:
+                }
+                case PropertyKind.VectorArray:
+                {
+                    var x = (Vector4[])a.Ref;
+                    var y = (Vector4[])b.Ref;
+                    if (ReferenceEquals(x, y)) return true;
                     if (x.Length != y.Length) return false;
                     for (int i = 0; i < x.Length; i++) if (!Same(x[i], y[i])) return false;
                     return true;
-                case Matrix4x4[] x when b is Matrix4x4[] y:
+                }
+                case PropertyKind.MatrixArray:
+                {
+                    var x = (Matrix4x4[])a.Ref;
+                    var y = (Matrix4x4[])b.Ref;
+                    if (ReferenceEquals(x, y)) return true;
                     if (x.Length != y.Length) return false;
                     for (int i = 0; i < x.Length; i++) if (!Same(x[i], y[i])) return false;
                     return true;
+                }
+                default:
+                    return ReferenceEquals(a.Ref, b.Ref);
             }
-            // Textures and buffers: the same object (checked above).
-            return false;
         }
 
         static int Bits(float f) => BitConverter.SingleToInt32Bits(f);
         static bool Same(Vector4 a, Vector4 b) => Bits(a.x) == Bits(b.x) && Bits(a.y) == Bits(b.y) && Bits(a.z) == Bits(b.z) && Bits(a.w) == Bits(b.w);
         static bool Same(Matrix4x4 a, Matrix4x4 b) =>
             Same(a.GetColumn(0), b.GetColumn(0)) && Same(a.GetColumn(1), b.GetColumn(1)) && Same(a.GetColumn(2), b.GetColumn(2)) && Same(a.GetColumn(3), b.GetColumn(3));
-        static bool Same(Color a, Color b) => Bits(a.r) == Bits(b.r) && Bits(a.g) == Bits(b.g) && Bits(a.b) == Bits(b.b) && Bits(a.a) == Bits(b.a);
 
-        public void SetFloat(string name, float value) => Put(Shader.PropertyToID(name), value);
-        public void SetFloat(int nameID, float value) => Put(nameID, value);
-        public void SetInt(string name, int value) => Put(Shader.PropertyToID(name), (float)value);
-        public void SetInt(int nameID, int value) => Put(nameID, (float)value);
-        public void SetInteger(string name, int value) => Put(Shader.PropertyToID(name), value);
-        public void SetInteger(int nameID, int value) => Put(nameID, value);
-        public void SetVector(string name, Vector4 value) => Put(Shader.PropertyToID(name), value);
-        public void SetVector(int nameID, Vector4 value) => Put(nameID, value);
+        void SetArray<T>(int nameID, IReadOnlyList<T> values, PropertyKind kind)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Count == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            T[] array;
+            if (m_Entries.TryGetValue(nameID, out var existing) && existing.Kind == kind && existing.Ref is T[] same)
+            {
+                array = same;
+            }
+            else
+            {
+                array = new T[values.Count];
+                m_Entries[nameID] = new PropertyValue { Kind = kind, Ref = array };
+                m_StructureVersion++;
+            }
+            int count = Math.Min(array.Length, values.Count);
+            for (int i = 0; i < count; i++) array[i] = values[i];
+            m_Version++;
+        }
+
+        T[] GetArray<T>(int nameID, PropertyKind kind) =>
+            m_Entries.TryGetValue(nameID, out var v) && v.Kind == kind && v.Ref is T[] array ? (T[])array.Clone() : null;
+
+        void GetArray<T>(int nameID, PropertyKind kind, List<T> values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            values.Clear();
+            if (m_Entries.TryGetValue(nameID, out var v) && v.Kind == kind && v.Ref is T[] array) values.AddRange(array);
+        }
+
+        public void SetFloat(string name, float value) => Put(Shader.PropertyToID(name), PropertyValue.FromFloat(value));
+        public void SetFloat(int nameID, float value) => Put(nameID, PropertyValue.FromFloat(value));
+        public void SetInt(string name, int value) => Put(Shader.PropertyToID(name), PropertyValue.FromFloat((float)value));
+        public void SetInt(int nameID, int value) => Put(nameID, PropertyValue.FromFloat((float)value));
+        public void SetInteger(string name, int value) => Put(Shader.PropertyToID(name), PropertyValue.FromInt(value));
+        public void SetInteger(int nameID, int value) => Put(nameID, PropertyValue.FromInt(value));
+        public void SetVector(string name, Vector4 value) => Put(Shader.PropertyToID(name), PropertyValue.FromVector(value));
+        public void SetVector(int nameID, Vector4 value) => Put(nameID, PropertyValue.FromVector(value));
         public void SetColor(string name, Color value) => SetColor(Shader.PropertyToID(name), value);
         // SetColor converts when assigned, independently of the shader declaration. SetVector is raw.
         public void SetColor(int nameID, Color value) => Put(nameID,
-            QualitySettings.activeColorSpace == ColorSpace.Linear ? value.linear : value);
-        public void SetMatrix(string name, Matrix4x4 value) => Put(Shader.PropertyToID(name), value);
-        public void SetMatrix(int nameID, Matrix4x4 value) => Put(nameID, value);
+            PropertyValue.FromColor(QualitySettings.activeColorSpace == ColorSpace.Linear ? value.linear : value));
+        public void SetMatrix(string name, Matrix4x4 value) => SetMatrix(Shader.PropertyToID(name), value);
+        public void SetMatrix(int nameID, Matrix4x4 value)
+        {
+            if (m_Entries.TryGetValue(nameID, out var existing) && existing.Kind == PropertyKind.Matrix)
+            {
+                m_MatrixValues[existing.IntValue] = value;
+                m_Version++;
+                return;
+            }
+            m_MatrixValues ??= new List<Matrix4x4>();
+            int idx = m_MatrixValues.Count;
+            m_MatrixValues.Add(value);
+            m_Entries[nameID] = PropertyValue.FromMatrixIndex(idx);
+            m_StructureVersion++;
+            m_Version++;
+        }
         public void SetTexture(string name, Texture value) => SetTexture(Shader.PropertyToID(name), value);
         /// <summary>The texture with its decode values under `&lt;name&gt;_HDR`, which a vector of
         /// that name set later replaces (matches the Unity 6000.0.71f1 Editor,
         /// tests/projects/lightmapencoding block/* and precedence/block*).</summary>
         public void SetTexture(int nameID, Texture value)
         {
-            Put(nameID, value);
-            Put(HdrDecode.IdOf(nameID), HdrDecode.Of(value));
+            Put(nameID, PropertyValue.FromTexture(value));
+            Put(HdrDecode.IdOf(nameID), PropertyValue.FromVector((Vector4)HdrDecode.Of(value)));
         }
 
         public void SetTexture(string name, RenderTexture value, RenderTextureSubElement element) => SetTexture(Shader.PropertyToID(name), value, element);
@@ -2223,69 +2516,64 @@ namespace UnityEngine
         public void SetTexture(int nameID, RenderTexture value, RenderTextureSubElement element)
         {
             if ((object)value == null) throw new ArgumentNullException("value");
-            Put(nameID, new TextureElement(value, element));
-            Put(HdrDecode.IdOf(nameID), HdrDecode.Of(value));
+            Put(nameID, PropertyValue.FromTextureElement(value, element));
+            Put(HdrDecode.IdOf(nameID), PropertyValue.FromVector((Vector4)HdrDecode.Of(value)));
         }
         public void SetFloatArray(string name, float[] values) => SetFloatArray(Shader.PropertyToID(name), values);
-        public void SetFloatArray(int nameID, float[] values) { PropertyArrays.Set(m_Values, nameID, values); m_Version++; }
+        public void SetFloatArray(int nameID, float[] values) => SetArray(nameID, values, PropertyKind.FloatArray);
         public void SetFloatArray(string name, List<float> values) => SetFloatArray(Shader.PropertyToID(name), values);
-        public void SetFloatArray(int nameID, List<float> values) { PropertyArrays.Set(m_Values, nameID, values); m_Version++; }
+        public void SetFloatArray(int nameID, List<float> values) => SetArray(nameID, values, PropertyKind.FloatArray);
         public void SetVectorArray(string name, Vector4[] values) => SetVectorArray(Shader.PropertyToID(name), values);
-        public void SetVectorArray(int nameID, Vector4[] values) { PropertyArrays.Set(m_Values, nameID, values); m_Version++; }
+        public void SetVectorArray(int nameID, Vector4[] values) => SetArray(nameID, values, PropertyKind.VectorArray);
         public void SetVectorArray(string name, List<Vector4> values) => SetVectorArray(Shader.PropertyToID(name), values);
-        public void SetVectorArray(int nameID, List<Vector4> values) { PropertyArrays.Set(m_Values, nameID, values); m_Version++; }
+        public void SetVectorArray(int nameID, List<Vector4> values) => SetArray(nameID, values, PropertyKind.VectorArray);
         public void SetMatrixArray(string name, Matrix4x4[] values) => SetMatrixArray(Shader.PropertyToID(name), values);
-        public void SetMatrixArray(int nameID, Matrix4x4[] values) { PropertyArrays.Set(m_Values, nameID, values); m_Version++; }
+        public void SetMatrixArray(int nameID, Matrix4x4[] values) => SetArray(nameID, values, PropertyKind.MatrixArray);
         public void SetMatrixArray(string name, List<Matrix4x4> values) => SetMatrixArray(Shader.PropertyToID(name), values);
-        public void SetMatrixArray(int nameID, List<Matrix4x4> values) { PropertyArrays.Set(m_Values, nameID, values); m_Version++; }
+        public void SetMatrixArray(int nameID, List<Matrix4x4> values) => SetArray(nameID, values, PropertyKind.MatrixArray);
         public float[] GetFloatArray(string name) => GetFloatArray(Shader.PropertyToID(name));
-        public float[] GetFloatArray(int nameID) => PropertyArrays.Get<float>(m_Values, nameID);
+        public float[] GetFloatArray(int nameID) => GetArray<float>(nameID, PropertyKind.FloatArray);
         public Vector4[] GetVectorArray(string name) => GetVectorArray(Shader.PropertyToID(name));
-        public Vector4[] GetVectorArray(int nameID) => PropertyArrays.Get<Vector4>(m_Values, nameID);
+        public Vector4[] GetVectorArray(int nameID) => GetArray<Vector4>(nameID, PropertyKind.VectorArray);
         public Matrix4x4[] GetMatrixArray(string name) => GetMatrixArray(Shader.PropertyToID(name));
-        public Matrix4x4[] GetMatrixArray(int nameID) => PropertyArrays.Get<Matrix4x4>(m_Values, nameID);
-        public void GetFloatArray(string name, List<float> values) => PropertyArrays.Get(m_Values, Shader.PropertyToID(name), values);
-        public void GetFloatArray(int nameID, List<float> values) => PropertyArrays.Get(m_Values, nameID, values);
-        public void GetVectorArray(string name, List<Vector4> values) => PropertyArrays.Get(m_Values, Shader.PropertyToID(name), values);
-        public void GetVectorArray(int nameID, List<Vector4> values) => PropertyArrays.Get(m_Values, nameID, values);
-        public void GetMatrixArray(string name, List<Matrix4x4> values) => PropertyArrays.Get(m_Values, Shader.PropertyToID(name), values);
-        public void GetMatrixArray(int nameID, List<Matrix4x4> values) => PropertyArrays.Get(m_Values, nameID, values);
+        public Matrix4x4[] GetMatrixArray(int nameID) => GetArray<Matrix4x4>(nameID, PropertyKind.MatrixArray);
+        public void GetFloatArray(string name, List<float> values) => GetArray(Shader.PropertyToID(name), PropertyKind.FloatArray, values);
+        public void GetFloatArray(int nameID, List<float> values) => GetArray(nameID, PropertyKind.FloatArray, values);
+        public void GetVectorArray(string name, List<Vector4> values) => GetArray(Shader.PropertyToID(name), PropertyKind.VectorArray, values);
+        public void GetVectorArray(int nameID, List<Vector4> values) => GetArray(nameID, PropertyKind.VectorArray, values);
+        public void GetMatrixArray(string name, List<Matrix4x4> values) => GetArray(Shader.PropertyToID(name), PropertyKind.MatrixArray, values);
+        public void GetMatrixArray(int nameID, List<Matrix4x4> values) => GetArray(nameID, PropertyKind.MatrixArray, values);
         public void SetBuffer(string name, ComputeBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
-        public void SetBuffer(int nameID, ComputeBuffer value) => SetBufferWithRange(nameID, value, 0, 0, clearRange: true);
+        public void SetBuffer(int nameID, ComputeBuffer value) => SetBufferWithRange(nameID, PropertyValue.FromComputeBuffer(value), 0, 0, clearRange: true);
         public void SetBuffer(string name, GraphicsBuffer value) => SetBuffer(Shader.PropertyToID(name), value);
-        public void SetBuffer(int nameID, GraphicsBuffer value) => SetBufferWithRange(nameID, value, 0, 0, clearRange: true);
+        public void SetBuffer(int nameID, GraphicsBuffer value) => SetBufferWithRange(nameID, PropertyValue.FromGraphicsBuffer(value), 0, 0, clearRange: true);
         /// <summary>A constant buffer for the cbuffer of that name, read from <paramref name="offset"/>
         /// for up to <paramref name="size"/> bytes.</summary>
         public void SetConstantBuffer(string name, ComputeBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
-        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferWithRange(nameID, value, offset, size, clearRange: value == null);
+        public void SetConstantBuffer(int nameID, ComputeBuffer value, int offset, int size) => SetBufferWithRange(nameID, PropertyValue.FromComputeBuffer(value), offset, size, clearRange: value == null);
         public void SetConstantBuffer(string name, GraphicsBuffer value, int offset, int size) => SetConstantBuffer(Shader.PropertyToID(name), value, offset, size);
-        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferWithRange(nameID, value, offset, size, clearRange: value == null);
+        public void SetConstantBuffer(int nameID, GraphicsBuffer value, int offset, int size) => SetBufferWithRange(nameID, PropertyValue.FromGraphicsBuffer(value), offset, size, clearRange: value == null);
 
-        void SetBufferWithRange(int nameID, object value, int offset, int size, bool clearRange)
+        void SetBufferWithRange(int nameID, in PropertyValue value, int offset, int size, bool clearRange)
         {
-            Put(nameID, value);
+            Put(nameID, in value);
             if (Shader.TryGetConstantBufferRangeIds(nameID, out int offsetId, out int sizeId))
             {
-                if (clearRange)
+                if (clearRange || (offset == 0 && size == 0))
                 {
-                    m_Values.Remove(offsetId);
-                    m_Values.Remove(sizeId);
-                }
-                else if (offset != 0 || size != 0)
-                {
-                    Put(offsetId, Math.Max(0, offset));
-                    Put(sizeId, Math.Max(0, size));
+                    if (m_Entries.Remove(offsetId)) m_StructureVersion++;
+                    if (m_Entries.Remove(sizeId)) m_StructureVersion++;
                 }
                 else
                 {
-                    m_Values.Remove(offsetId);
-                    m_Values.Remove(sizeId);
+                    Put(offsetId, PropertyValue.FromInt(Math.Max(0, offset)));
+                    Put(sizeId, PropertyValue.FromInt(Math.Max(0, size)));
                 }
             }
         }
 
-        public bool HasProperty(string name) => m_Values.ContainsKey(Shader.PropertyToID(name));
-        public bool HasProperty(int nameID) => m_Values.ContainsKey(nameID);
+        public bool HasProperty(string name) => m_Entries.ContainsKey(Shader.PropertyToID(name));
+        public bool HasProperty(int nameID) => m_Entries.ContainsKey(nameID);
         public bool HasFloat(string name) => HasProperty(name);
         public bool HasFloat(int nameID) => HasProperty(nameID);
         public bool HasColor(string name) => HasProperty(name);
@@ -2296,21 +2584,41 @@ namespace UnityEngine
         public bool HasTexture(int nameID) => HasProperty(nameID);
 
         public float GetFloat(string name) => GetFloat(Shader.PropertyToID(name));
-        public float GetFloat(int nameID) => m_Values.TryGetValue(nameID, out var v) && v is float f ? f : 0f;
+        public float GetFloat(int nameID) => m_Entries.TryGetValue(nameID, out var v) && v.Kind == PropertyKind.Float ? v.Vec.x : 0f;
         public int GetInt(string name) => (int)GetFloat(name);
         public int GetInt(int nameID) => (int)GetFloat(nameID);
         public Vector4 GetVector(string name) => GetVector(Shader.PropertyToID(name));
-        public Vector4 GetVector(int nameID) => m_Values.TryGetValue(nameID, out var v)
-            ? v is Vector4 x ? x : v is Color c ? (Vector4)c : Vector4.zero : Vector4.zero;
+        public Vector4 GetVector(int nameID) => m_Entries.TryGetValue(nameID, out var v)
+            && (v.Kind == PropertyKind.Vector || v.Kind == PropertyKind.Color) ? v.Vec : Vector4.zero;
         public Color GetColor(string name) => GetColor(Shader.PropertyToID(name));
-        public Color GetColor(int nameID) => m_Values.TryGetValue(nameID, out var v) && v is Color c
-            ? QualitySettings.activeColorSpace == ColorSpace.Linear ? c.gamma : c : (Color)GetVector(nameID);
+        public Color GetColor(int nameID)
+        {
+            if (m_Entries.TryGetValue(nameID, out var v))
+            {
+                if (v.Kind == PropertyKind.Color)
+                {
+                    var c = new Color(v.Vec.x, v.Vec.y, v.Vec.z, v.Vec.w);
+                    return QualitySettings.activeColorSpace == ColorSpace.Linear ? c.gamma : c;
+                }
+                if (v.Kind == PropertyKind.Vector)
+                    return (Color)v.Vec;
+            }
+            return Color.clear;
+        }
         public Matrix4x4 GetMatrix(string name) => GetMatrix(Shader.PropertyToID(name));
-        public Matrix4x4 GetMatrix(int nameID) => m_Values.TryGetValue(nameID, out var v) && v is Matrix4x4 m ? m : Matrix4x4.identity;
+        public Matrix4x4 GetMatrix(int nameID) => m_Entries.TryGetValue(nameID, out var v) && v.Kind == PropertyKind.Matrix
+            ? m_MatrixValues[v.IntValue] : Matrix4x4.identity;
         public Texture GetTexture(string name) => GetTexture(Shader.PropertyToID(name));
-        public Texture GetTexture(int nameID) => m_Values.TryGetValue(nameID, out var v)
-            ? v is TextureElement element ? (TextureElements.Of(element.Texture, element.Element) == TextureElements.Binding.Nothing ? null : element.Texture) : v as Texture
-            : null;
+        public Texture GetTexture(int nameID)
+        {
+            if (!m_Entries.TryGetValue(nameID, out var v)) return null;
+            if (v.Kind == PropertyKind.TextureElement)
+            {
+                var rt = (RenderTexture)v.Ref;
+                return TextureElements.Of(rt, (RenderTextureSubElement)v.IntValue) == TextureElements.Binding.Nothing ? null : rt;
+            }
+            return v.Kind == PropertyKind.Texture ? v.Ref as Texture : null;
+        }
 
         static readonly int[] s_ShArrayIds =
         {
@@ -2334,9 +2642,9 @@ namespace UnityEngine
         /// <paramref name="count"/> zeros when the block has none; one it has keeps its length.</summary>
         Vector4[] ProbeArray(int nameID, int count)
         {
-            if (m_Values.TryGetValue(nameID, out var v) && v is Vector4[] existing) return existing;
+            if (m_Entries.TryGetValue(nameID, out var v) && v.Kind == PropertyKind.VectorArray && v.Ref is Vector4[] existing) return existing;
             var array = new Vector4[count];
-            Put(nameID, array);
+            Put(nameID, PropertyValue.FromVectorArray(array));
             return array;
         }
 
