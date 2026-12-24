@@ -26,8 +26,8 @@ use self::desktop_incremental::{
     compute_editor_bake_env_fingerprint, encode_udoc_cache_entry, fingerprint_dll_directory,
     hash_file_blake3, hash_files_parallel, publish_cache_dir_atomic, publish_cache_file_atomic,
     read_audio_cache_header, read_audio_cache_payload, read_udoc_cache_header,
-    read_udoc_cache_payload, snapshot_generated_shaders, sync_generated_shaders_dir,
-    try_load_il_cache_entry, unique_tmp_suffix, validate_udoc_deps_and_key, write_bytes_atomic,
+    read_udoc_cache_payload, sync_generated_shaders_dir, try_load_il_cache_entry,
+    unique_tmp_suffix, validate_udoc_deps_and_key, write_bytes_atomic, write_cache_bytes_atomic,
 };
 use crate::asset_discovery::{
     AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment,
@@ -950,10 +950,12 @@ pub(crate) fn build_desktop_with_runtime(
     )?;
     let mut synthesized_rp_globals: Vec<(String, String, i64)> = Vec::new();
     let mut sico_hierarchy_overrides: HashMap<Guid, PathBuf> = HashMap::new();
+    let has_scripted_assets =
+        has_desktop_scripted_importer_assets(&asset_db, &project_root, &pack_result.assets);
     if !args.skip_scripts {
         let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
             || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
-            || has_desktop_scripted_importer_assets(&asset_db, &project_root, &pack_result.assets);
+            || has_scripted_assets;
         if needs_editor_bake {
             let editor_env_fp =
                 compute_editor_bake_env_fingerprint(&project, &staged_assembly_hashes);
@@ -987,7 +989,14 @@ pub(crate) fn build_desktop_with_runtime(
                 &mut extra_shader_files,
                 &mut sync,
             )?;
+        } else {
+            // No RP globals or ScriptedImporter assets remain; prune any stale files left in
+            // `<project-data>/GeneratedShaders/` from earlier builds (e.g. after deleting the last
+            // `.shadergraph` or `.vfx` asset).
+            sync_generated_shaders_dir(&project.unbound_dir(), &BTreeMap::new())?;
         }
+    } else if !has_scripted_assets || args.clean {
+        sync_generated_shaders_dir(&project.unbound_dir(), &BTreeMap::new())?;
     }
 
     // 4. Precompile shaders into `<Data>/shaders.ushader` (v3) targeting the desktop GPU backend
@@ -1883,6 +1892,8 @@ struct DesktopBakeScriptedAssetsResponse {
     baked_sico_assets: Vec<crate::desktop_pack_helpers::BakedSicoAsset>,
     #[serde(default)]
     synthesized_rp_globals: Vec<crate::desktop_pack_helpers::SynthesizedRpGlobal>,
+    #[serde(default)]
+    generated_shaders_by_guid: HashMap<String, Vec<String>>,
 }
 
 fn is_desktop_scripted_importer_entry(
@@ -1963,23 +1974,22 @@ fn ensure_editor_domain_for_bake(
     Ok(*editor_domain_prepared && managed_runtime.as_ref().is_some())
 }
 
-fn compute_graph_support_fingerprint(
+fn compute_extensions_fingerprint(
     discovered: &crate::asset_discovery::DiscoveredAssets,
     asset_db: &unbound_project::AssetDb,
+    exts: &[&str],
 ) -> String {
-    fn is_graph_support_file(path: &Path) -> bool {
+    let matches_ext = |path: &Path| {
         path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-            matches!(
-                e.to_ascii_lowercase().as_str(),
-                "shadersubgraph" | "hlsl" | "cginc" | "vfxoperator" | "vfxblock"
-            )
+            let lower = e.to_ascii_lowercase();
+            exts.iter().any(|x| *x == lower)
         })
-    }
+    };
 
     let mut support_files: Vec<(String, PathBuf)> = Vec::new();
     let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
     for p in &discovered.all_reachable_files {
-        if p.is_file() && is_graph_support_file(p) && seen.insert(p.clone()) {
+        if p.is_file() && matches_ext(p) && seen.insert(p.clone()) {
             let name = discovered
                 .path_to_unity
                 .get(p)
@@ -1989,10 +1999,7 @@ fn compute_graph_support_fingerprint(
         }
     }
     for asset in asset_db.iter() {
-        if asset.file.is_file()
-            && is_graph_support_file(&asset.file)
-            && seen.insert(asset.file.clone())
-        {
+        if asset.file.is_file() && matches_ext(&asset.file) && seen.insert(asset.file.clone()) {
             support_files.push((asset.path.clone(), asset.file.clone()));
         }
     }
@@ -2023,71 +2030,41 @@ fn compute_graph_support_fingerprint(
     h.finalize().to_hex().to_string()
 }
 
-/// RAII guard that temporarily moves `<unbound_dir>/GeneratedShaders` aside into a backup path
-/// and creates a clean empty `GeneratedShaders/` directory for isolating one shader-generating
-/// `ScriptedImporter` invocation, restoring the backup on drop.
-struct IsolatedGeneratedShadersGuard {
-    live_dir: PathBuf,
-    backup_dir: Option<PathBuf>,
-}
-
-impl IsolatedGeneratedShadersGuard {
-    fn enter(unbound_dir: &Path) -> Result<Self> {
-        let live_dir = unbound_dir.join("GeneratedShaders");
-        let backup_dir = if live_dir.exists() {
-            let bak = unbound_dir.join(format!(".GeneratedShaders.bak.{}", unique_tmp_suffix()));
-            fs::rename(&live_dir, &bak).with_context(|| {
-                format!(
-                    "moving {} -> {} to isolate scripted shader bake",
-                    live_dir.display(),
-                    bak.display()
-                )
-            })?;
-            Some(bak)
-        } else {
-            None
-        };
-        fs::create_dir_all(&live_dir)?;
-        Ok(Self {
-            live_dir,
-            backup_dir,
-        })
-    }
-
-    fn capture_into(&self, dest_dir: &Path) -> Result<BTreeMap<String, String>> {
-        let snap = snapshot_generated_shaders(
-            self.live_dir
-                .parent()
-                .expect("GeneratedShaders has parent unbound_dir"),
-        );
-        if !snap.is_empty() {
-            fs::create_dir_all(dest_dir)?;
-            for rel in snap.keys() {
-                let src = self.live_dir.join(rel);
-                let dst = dest_dir.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(&src, &dst).with_context(|| {
-                    format!(
-                        "caching generated shader {} -> {}",
-                        src.display(),
-                        dst.display()
-                    )
-                })?;
-            }
+/// Copies the owned `GeneratedShaders/` files reported by `bake-scripted-assets` for one item
+/// into `<work_dir>/generated-shaders/` and returns `rel_path -> blake3_hex`.
+fn capture_owned_generated_shaders(
+    unbound_dir: &Path,
+    reported_rels: Option<&Vec<String>>,
+    dest_dir: &Path,
+) -> Result<BTreeMap<String, String>> {
+    let Some(rels) = reported_rels else {
+        return Ok(BTreeMap::new());
+    };
+    let live_gen_dir = unbound_dir.join("GeneratedShaders");
+    let mut out = BTreeMap::new();
+    for rel in rels {
+        if rel.is_empty() || rel.contains("..") || Path::new(rel).is_absolute() {
+            continue;
         }
-        Ok(snap)
-    }
-}
-
-impl Drop for IsolatedGeneratedShadersGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.live_dir);
-        if let Some(ref bak) = self.backup_dir {
-            let _ = fs::rename(bak, &self.live_dir);
+        let src = live_gen_dir.join(rel);
+        if !src.is_file() {
+            continue;
         }
+        let dst = dest_dir.join(rel);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&src, &dst).with_context(|| {
+            format!(
+                "caching generated shader {} -> {}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        let digest = hash_file_blake3(&dst)?;
+        out.insert(rel.clone(), digest);
     }
+    Ok(out)
 }
 
 /// Content-hash-cached incremental version of Editor `ScriptedImporter` baking
@@ -2112,13 +2089,13 @@ fn bake_desktop_scripted_importer_assets_incremental(
         guid_lower: String,
         guid: String,
         is_shadergraph: bool,
-        writes_generated_shaders: bool,
         item_key: String,
         entry_dir: PathBuf,
     }
 
     let mut candidates = Vec::new();
     let mut has_any_graph_asset = false;
+    let mut has_any_vfx = false;
     for entry in &pack_result.assets {
         if !is_desktop_scripted_importer_entry(asset_db, &project.root, entry) {
             continue;
@@ -2133,6 +2110,9 @@ fn bake_desktop_scripted_importer_assets_incremental(
         }
         if writes_generated_shaders {
             has_any_graph_asset = true;
+        }
+        if is_vfx {
+            has_any_vfx = true;
         }
         let src_path = if !entry.pack_path.is_empty() {
             pack_result.source_path_for(&entry.pack_path, data_dir)
@@ -2153,6 +2133,7 @@ fn bake_desktop_scripted_importer_assets_incremental(
         candidates.push((
             entry,
             is_shadergraph,
+            is_vfx,
             writes_generated_shaders,
             src_hash,
             meta_hash,
@@ -2164,7 +2145,16 @@ fn bake_desktop_scripted_importer_assets_incremental(
     }
 
     let graph_support_fp = if has_any_graph_asset {
-        compute_graph_support_fingerprint(discovered, asset_db)
+        compute_extensions_fingerprint(
+            discovered,
+            asset_db,
+            &["shadersubgraph", "hlsl", "cginc", "vfxoperator", "vfxblock"],
+        )
+    } else {
+        String::new()
+    };
+    let vfx_shadergraph_fp = if has_any_vfx {
+        compute_extensions_fingerprint(discovered, asset_db, &["shadergraph"])
     } else {
         String::new()
     };
@@ -2172,7 +2162,7 @@ fn bake_desktop_scripted_importer_assets_incremental(
     let items: Vec<ScriptedCandidate> = candidates
         .into_iter()
         .map(
-            |(entry, is_shadergraph, writes_generated_shaders, src_hash, meta_hash)| {
+            |(entry, is_shadergraph, is_vfx, writes_generated_shaders, src_hash, meta_hash)| {
                 let mut h = blake3::Hasher::new();
                 h.update(&DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION.to_le_bytes());
                 h.update(target.as_str().as_bytes());
@@ -2192,13 +2182,16 @@ fn bake_desktop_scripted_importer_assets_incremental(
                     h.update(b"\0graph_support\0");
                     h.update(graph_support_fp.as_bytes());
                 }
+                if is_vfx {
+                    h.update(b"\0vfx_shadergraphs\0");
+                    h.update(vfx_shadergraph_fp.as_bytes());
+                }
                 let item_key = h.finalize().to_hex()[..32].to_string();
                 let entry_dir = cache.scripted_importers_dir.join(&item_key);
                 ScriptedCandidate {
                     guid_lower: entry.guid.to_ascii_lowercase(),
                     guid: entry.guid.clone(),
                     is_shadergraph,
-                    writes_generated_shaders,
                     item_key,
                     entry_dir,
                 }
@@ -2220,8 +2213,15 @@ fn bake_desktop_scripted_importer_assets_incremental(
             .filter(|m| m.format_version == DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION)
             .filter(|m| match &m.outcome {
                 CachedScriptedItemOutcome::Skipped => true,
-                CachedScriptedItemOutcome::BakedYaml { rel_file, .. } => {
+                CachedScriptedItemOutcome::BakedYaml {
+                    rel_file,
+                    generated_shaders,
+                    ..
+                } => {
                     cand.entry_dir.join(rel_file).is_file()
+                        && generated_shaders
+                            .keys()
+                            .all(|rel| gen_cache_dir.join(rel).is_file())
                 }
                 CachedScriptedItemOutcome::BakedSico {
                     sico_rel_file,
@@ -2266,98 +2266,12 @@ fn bake_desktop_scripted_importer_assets_incremental(
             .join(format!(".batch-tmp-{}", unique_tmp_suffix()));
         fs::create_dir_all(&scratch_base)?;
 
-        // Split misses into:
-        // (1) non-shader-generating items (baked together in a single RPC call), and
-        // (2) shader-generating items (`.shadergraph`/`.shadersubgraph`/`.vfx`), each baked with
-        //     an isolated `GeneratedShaders/` directory so every item caches ONLY its own
-        //     generated `.shader`/`.compute` files without cross-item invalidation or orphans.
-        let (shader_misses, plain_misses): (Vec<usize>, Vec<usize>) = miss_indices
-            .iter()
-            .copied()
-            .partition(|&idx| items[idx].writes_generated_shaders);
-
-        let finalize_item = |cand: &ScriptedCandidate,
-                             work_dir: &Path,
-                             outcome: CachedScriptedItemOutcome|
-         -> Result<CachedScriptedItemOutcome> {
-            let manifest = CachedScriptedItemManifest {
-                format_version: DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
-                outcome: outcome.clone(),
-            };
-            write_bytes_atomic(
-                &work_dir.join("manifest.json"),
-                &serde_json::to_vec(&manifest)?,
-            )?;
-            publish_cache_dir_atomic(work_dir, &cand.entry_dir, "manifest.json")?;
-            Ok(outcome)
-        };
-
-        if !plain_misses.is_empty() {
-            let mut req_items = Vec::with_capacity(plain_misses.len());
-            for &idx in &plain_misses {
-                let cand = &items[idx];
-                let work_dir = scratch_base.join(&cand.item_key);
-                fs::create_dir_all(&work_dir)?;
-                req_items.push(json!({
-                    "guid": cand.guid,
-                    "outputPath": work_dir.join("baked.yaml").to_string_lossy(),
-                    "sicoOutputPath": work_dir.join("baked.sico").to_string_lossy(),
-                    "hierarchyOutputPath": work_dir.join("hierarchy.prefab.yaml").to_string_lossy(),
-                }));
-            }
-            let resp_res: Result<DesktopBakeScriptedAssetsResponse> = rt
-                .call("bake-scripted-assets", &json!({ "assets": req_items }))
-                .context("baking ScriptedImporter assets for desktop player");
-            let resp = match resp_res {
-                Ok(r) => r,
-                Err(err) => {
-                    let _ = fs::remove_dir_all(&scratch_base);
-                    return Err(err);
-                }
-            };
-            let baked_set: BTreeSet<String> = resp
-                .baked_guids
-                .into_iter()
-                .map(|g| g.to_ascii_lowercase())
-                .collect();
-            let sico_by_guid: HashMap<String, crate::desktop_pack_helpers::BakedSicoAsset> = resp
-                .baked_sico_assets
-                .into_iter()
-                .map(|s| (s.guid.trim().to_ascii_lowercase(), s))
-                .collect();
-
-            for &idx in &plain_misses {
-                let cand = &items[idx];
-                let work_dir = scratch_base.join(&cand.item_key);
-                let outcome = if let Some(sico) = sico_by_guid.get(&cand.guid_lower) {
-                    let hier_rel = (!sico.hierarchy_path.is_empty()
-                        && Path::new(&sico.hierarchy_path).is_file())
-                    .then(|| "hierarchy.prefab.yaml".to_string());
-                    CachedScriptedItemOutcome::BakedSico {
-                        sico_rel_file: "baked.sico".to_string(),
-                        hierarchy_rel_file: hier_rel,
-                        main_file_id: sico.main_file_id,
-                        external_guids: sico.external_guids.clone(),
-                        generated_shaders: BTreeMap::new(),
-                    }
-                } else if baked_set.contains(&cand.guid_lower)
-                    && work_dir.join("baked.yaml").is_file()
-                {
-                    let main_file_id = read_yaml_first_file_id(&work_dir.join("baked.yaml"));
-                    CachedScriptedItemOutcome::BakedYaml {
-                        rel_file: "baked.yaml".to_string(),
-                        main_file_id,
-                    }
-                } else {
-                    CachedScriptedItemOutcome::Skipped
-                };
-                let outcome = finalize_item(cand, &work_dir, outcome)?;
-                resolved_outcomes
-                    .insert(cand.guid_lower.clone(), (cand.entry_dir.clone(), outcome));
-            }
-        }
-
-        for &idx in &shader_misses {
+        // Run ALL missed ScriptedImporter items in one batch RPC so `BuildCallbacksHost.cs`
+        // preserves `.shadersubgraph -> .shadergraph -> .vfx` ordering, reuses `s_Files` cleanly
+        // without disturbing `<project-data>/GeneratedShaders/`, and reports each item's exact
+        // owned generated shader files directly from `file.Objects.Values`.
+        let mut req_items = Vec::with_capacity(miss_indices.len());
+        for &idx in &miss_indices {
             let cand = &items[idx];
             let work_dir = scratch_base.join(&cand.item_key);
             fs::create_dir_all(&work_dir)?;
@@ -2377,39 +2291,49 @@ fn bake_desktop_scripted_importer_assets_incremental(
                         .into_owned(),
                 )
             };
-            let req_item = json!({
+            req_items.push(json!({
                 "guid": cand.guid,
                 "outputPath": out_path.to_string_lossy(),
                 "sicoOutputPath": sico_out,
                 "hierarchyOutputPath": hier_out,
-            });
-            let (resp, item_gen_shaders) = {
-                let guard = IsolatedGeneratedShadersGuard::enter(&project.unbound_dir())?;
-                let resp: DesktopBakeScriptedAssetsResponse = match rt
-                    .call("bake-scripted-assets", &json!({ "assets": [req_item] }))
-                    .context("baking shader-generating ScriptedImporter asset for desktop player")
-                {
-                    Ok(r) => r,
-                    Err(err) => {
-                        drop(guard);
-                        let _ = fs::remove_dir_all(&scratch_base);
-                        return Err(err);
-                    }
-                };
-                let gen_map = guard.capture_into(&work_dir.join("generated-shaders"))?;
-                (resp, gen_map)
-            };
+            }));
+        }
 
-            let baked_set: BTreeSet<String> = resp
-                .baked_guids
-                .into_iter()
-                .map(|g| g.to_ascii_lowercase())
-                .collect();
-            let sico_by_guid: HashMap<String, crate::desktop_pack_helpers::BakedSicoAsset> = resp
-                .baked_sico_assets
-                .into_iter()
-                .map(|s| (s.guid.trim().to_ascii_lowercase(), s))
-                .collect();
+        let resp_res: Result<DesktopBakeScriptedAssetsResponse> = rt
+            .call("bake-scripted-assets", &json!({ "assets": req_items }))
+            .context("baking ScriptedImporter assets for desktop player");
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&scratch_base);
+                return Err(err);
+            }
+        };
+
+        let baked_set: BTreeSet<String> = resp
+            .baked_guids
+            .into_iter()
+            .map(|g| g.to_ascii_lowercase())
+            .collect();
+        let sico_by_guid: HashMap<String, crate::desktop_pack_helpers::BakedSicoAsset> = resp
+            .baked_sico_assets
+            .into_iter()
+            .map(|s| (s.guid.trim().to_ascii_lowercase(), s))
+            .collect();
+        let gen_by_guid: HashMap<String, Vec<String>> = resp
+            .generated_shaders_by_guid
+            .into_iter()
+            .map(|(g, files)| (g.trim().to_ascii_lowercase(), files))
+            .collect();
+
+        for &idx in &miss_indices {
+            let cand = &items[idx];
+            let work_dir = scratch_base.join(&cand.item_key);
+            let item_gen_shaders = capture_owned_generated_shaders(
+                &project.unbound_dir(),
+                gen_by_guid.get(&cand.guid_lower),
+                &work_dir.join("generated-shaders"),
+            )?;
 
             let outcome = if let Some(sico) = sico_by_guid.get(&cand.guid_lower) {
                 let hier_rel = (!sico.hierarchy_path.is_empty()
@@ -2433,11 +2357,21 @@ fn bake_desktop_scripted_importer_assets_incremental(
                 CachedScriptedItemOutcome::BakedYaml {
                     rel_file: "baked.yaml".to_string(),
                     main_file_id,
+                    generated_shaders: item_gen_shaders,
                 }
             } else {
                 CachedScriptedItemOutcome::Skipped
             };
-            let outcome = finalize_item(cand, &work_dir, outcome)?;
+
+            let manifest = CachedScriptedItemManifest {
+                format_version: DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
+                outcome: outcome.clone(),
+            };
+            write_bytes_atomic(
+                &work_dir.join("manifest.json"),
+                &serde_json::to_vec(&manifest)?,
+            )?;
+            publish_cache_dir_atomic(&work_dir, &cand.entry_dir, "manifest.json")?;
             resolved_outcomes.insert(cand.guid_lower.clone(), (cand.entry_dir.clone(), outcome));
         }
 
@@ -2452,8 +2386,11 @@ fn bake_desktop_scripted_importer_assets_incremental(
             CachedScriptedItemOutcome::BakedShaderGraph { generated_shaders }
             | CachedScriptedItemOutcome::BakedSico {
                 generated_shaders, ..
+            }
+            | CachedScriptedItemOutcome::BakedYaml {
+                generated_shaders, ..
             } => Some(generated_shaders),
-            _ => None,
+            CachedScriptedItemOutcome::Skipped => None,
         };
         if let Some(gen_map) = gen_map {
             let gen_cache_dir = entry_dir.join("generated-shaders");
@@ -2475,6 +2412,7 @@ fn bake_desktop_scripted_importer_assets_incremental(
             CachedScriptedItemOutcome::BakedYaml {
                 rel_file,
                 main_file_id,
+                generated_shaders: _,
             } => {
                 if !entry.pack_path.is_empty() {
                     let cached_yaml = entry_dir.join(rel_file);
@@ -3207,7 +3145,7 @@ fn bake_desktop_models_inner(
                 }
                 let encoded =
                     unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
-                write_bytes_atomic(&cache_file, &encoded)?;
+                write_cache_bytes_atomic(&cache_file, &encoded)?;
                 main_file_id
             };
             let new_pack_path = format!("{}.umesh", job.old_pack_path);
@@ -4074,7 +4012,7 @@ fn bake_desktop_textures_inner(
 
                 let encoded = unbound_bundle::utex::compress_envelope(encoded);
                 total_packed_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
-                write_bytes_atomic(&cache_file, &encoded).ok()?;
+                write_cache_bytes_atomic(&cache_file, &encoded).ok()?;
             }
             let new_pack_path = format!("{}.utex", job.old_pack_path);
             Some(BakedTexResult {
@@ -4425,7 +4363,7 @@ fn bake_desktop_audio_inner(
             let (ext_suffix, payload) =
                 encode_desktop_audio_payload(&job.source_path, &source_bytes, &imported);
             if let Ok(encoded_cache) = encode_audio_cache_entry(&meta, &ext_suffix, &payload) {
-                let _ = write_bytes_atomic(&cache_file, &encoded_cache);
+                let _ = write_cache_bytes_atomic(&cache_file, &encoded_cache);
             }
             total_packed_bytes.fetch_add(payload.len(), Ordering::Relaxed);
             let new_pack_path = if ext_suffix.is_empty() {
@@ -4634,16 +4572,16 @@ fn bake_project_settings_docs_incremental(
         }
 
         let Ok(docs) = unbound_scene::read_documents(&src) else {
-            let _ = write_bytes_atomic(&skip_sentinel, b"skip");
+            let _ = write_cache_bytes_atomic(&skip_sentinel, b"skip");
             continue;
         };
         if docs.is_empty() {
-            let _ = write_bytes_atomic(&skip_sentinel, b"empty");
+            let _ = write_cache_bytes_atomic(&skip_sentinel, b"empty");
             continue;
         }
         let encoded =
             unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))?;
-        let _ = write_bytes_atomic(&cache_file, &encoded);
+        let _ = write_cache_bytes_atomic(&cache_file, &encoded);
         sync.sync_file_from_bytes(&dest, &encoded, Some(input_key), false)?;
         map.insert((*name).to_string(), rel);
     }
@@ -4740,10 +4678,10 @@ fn stage_builtin_legacy_font_incremental(
     if let Some(bytes) =
         unbound_runtime::fonts::extract_builtin_legacy_runtime_ttf(&project.install.data)
     {
-        let _ = write_bytes_atomic(&cache_file, &bytes);
+        let _ = write_cache_bytes_atomic(&cache_file, &bytes);
         sync.sync_file_from_bytes(&dest, &bytes, Some(input_key), false)?;
     } else {
-        let _ = write_bytes_atomic(&none_sentinel, b"none");
+        let _ = write_cache_bytes_atomic(&none_sentinel, b"none");
     }
     Ok(())
 }
@@ -5833,7 +5771,7 @@ fn stage_player_binary_incremental(
                     paths.executable_path.display()
                 )
             })?;
-            write_bytes_atomic(&cache_file, &patched)?;
+            write_cache_bytes_atomic(&cache_file, &patched)?;
         } else {
             fs::copy(&player_src, &tmp).with_context(|| {
                 format!(
@@ -6453,13 +6391,10 @@ fn stage_window_icon_incremental(
     let _ = fs::create_dir_all(&cache.icons_dir);
     let tmp = cache.icons_dir.join(format!(
         "app_icon-{input_key}.tmp.{}.png",
-        std::process::id()
+        unique_tmp_suffix()
     ));
     if resize_icon_to_png(&src_icon, &tmp, 256, false).is_ok() {
-        if fs::rename(&tmp, &cache_file).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        if cache_file.is_file() {
+        if publish_cache_file_atomic(&tmp, &cache_file).is_ok() {
             let _ = sync.sync_file_from_source(&dest, &cache_file, Some(input_key), false);
         }
     } else {
@@ -6503,14 +6438,11 @@ fn stage_macos_app_icon_incremental(
     let _ = fs::create_dir_all(&cache.icons_dir);
     let tmp = cache.icons_dir.join(format!(
         "AppIcon-{input_key}.tmp.{}.icns",
-        std::process::id()
+        unique_tmp_suffix()
     ));
     match write_icns_from_path(&src_icon, &tmp) {
         Ok(()) => {
-            if fs::rename(&tmp, &cache_file).is_err() {
-                let _ = fs::remove_file(&tmp);
-            }
-            if cache_file.is_file()
+            if publish_cache_file_atomic(&tmp, &cache_file).is_ok()
                 && sync
                     .sync_file_from_source(&icns_path, &cache_file, Some(input_key), false)
                     .is_ok()
@@ -9369,6 +9301,108 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         // Orphaned file is pruned when removed from desired.
         sync_generated_shaders_dir(&unbound_dir, &BTreeMap::new()).unwrap();
         assert!(!unbound_dir.join("GeneratedShaders/a.shader").exists());
+
+        // `capture_owned_generated_shaders` captures ONLY the reported owned shader files,
+        // ignoring unrelated files already in `GeneratedShaders/` and rejecting path traversal.
+        fs::create_dir_all(unbound_dir.join("GeneratedShaders")).unwrap();
+        fs::write(
+            unbound_dir.join("GeneratedShaders/owned.shader"),
+            b"owned-shader",
+        )
+        .unwrap();
+        fs::write(
+            unbound_dir.join("GeneratedShaders/other.shader"),
+            b"other-shader",
+        )
+        .unwrap();
+        let captured_dir = base.join("captured-gen");
+        let reported = vec![
+            "owned.shader".to_string(),
+            "../escape.shader".to_string(),
+            "missing.shader".to_string(),
+        ];
+        let captured =
+            capture_owned_generated_shaders(&unbound_dir, Some(&reported), &captured_dir).unwrap();
+        assert_eq!(captured.len(), 1);
+        assert!(captured.contains_key("owned.shader"));
+        assert!(captured_dir.join("owned.shader").is_file());
+        assert!(!captured_dir.join("other.shader").exists());
+
+        // `write_bytes_atomic` is strict on mutable paths (errors when target is a directory),
+        // while `write_cache_bytes_atomic` publishes content-addressed files cleanly.
+        let strict_dir = base.join("cannot-replace-dir");
+        fs::create_dir_all(&strict_dir).unwrap();
+        assert!(write_bytes_atomic(&strict_dir, b"v2").is_err());
+        let cache_blob = base.join("immutable.blob");
+        write_cache_bytes_atomic(&cache_blob, b"blob-v1").unwrap();
+        assert_eq!(fs::read(&cache_blob).unwrap(), b"blob-v1");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_desktop_prunes_stale_generated_shaders_when_no_scripted_assets_remain() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-prune-gen-shaders-test-{}",
+            unique_tmp_suffix()
+        ));
+        let proj_dir = base.join("proj");
+        let tpl_dir = base.join("tpl-win");
+        let out_dir = base.join("out");
+        write_cross_os_project_fixture(&proj_dir, "GenCleanDemo", "Unbound", "1.0.0", false);
+        let minimal_pe =
+            crate::desktop_pe::tests::build_minimal_pe32_plus(PeSubsystem::WindowsCui, true, false);
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        // Pre-seed a stale generated shader left behind after deleting the last `.shadergraph`.
+        let stale_gen =
+            unbound_project::unbound_dir(&proj_dir).join("GeneratedShaders/deleted_graph.shader");
+        fs::create_dir_all(stale_gen.parent().unwrap()).unwrap();
+        fs::write(
+            &stale_gen,
+            b"Shader \"Hidden/Stale\" { SubShader { Pass {} } }",
+        )
+        .unwrap();
+        assert!(stale_gen.is_file());
+
+        let make_args = |clean: bool| DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out_dir.clone(),
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: Some("GenCleanDemo".to_string()),
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir.clone()),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+            clean,
+        };
+
+        // Incremental build when no scripted assets remain must prune stale GeneratedShaders.
+        build_desktop(&make_args(false)).unwrap();
+        assert!(
+            !stale_gen.exists(),
+            "stale GeneratedShaders file must be pruned when no scripted assets remain"
+        );
+
+        // `--clean` must also prune stale GeneratedShaders before shader precompilation.
+        fs::create_dir_all(stale_gen.parent().unwrap()).unwrap();
+        fs::write(
+            &stale_gen,
+            b"Shader \"Hidden/Stale2\" { SubShader { Pass {} } }",
+        )
+        .unwrap();
+        build_desktop(&make_args(true)).unwrap();
+        assert!(
+            !stale_gen.exists(),
+            "`--clean` must prune stale GeneratedShaders before shader precompilation"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

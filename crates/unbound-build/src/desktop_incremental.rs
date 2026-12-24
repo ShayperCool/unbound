@@ -56,7 +56,7 @@ pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 2;
 pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for Editor `ScriptedImporter` baking.
-pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 2;
+pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 3;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -142,8 +142,8 @@ fn set_file_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes `bytes` to `dest` atomically (unique temporary sibling file + rename) so parallel
-/// threads and interrupted builds never collide or leave truncated cache/bundle files behind.
+/// Writes `bytes` to mutable path `dest` atomically (unique temporary sibling file + strict
+/// rename) so parallel threads and interrupted builds never collide or silently keep stale data.
 pub(crate) fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
@@ -161,14 +161,30 @@ pub(crate) fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     }
     if let Err(err) = fs::rename(&tmp, dest) {
         let _ = fs::remove_file(&tmp);
-        if dest.is_file() {
-            // Concurrent writer published the same content-addressed file.
-            return Ok(());
-        }
         return Err(err)
             .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()));
     }
     Ok(())
+}
+
+/// Writes `bytes` to an immutable, content-addressed cache file `dest` atomically, tolerating a
+/// concurrent writer publishing the exact same key.
+pub(crate) fn write_cache_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_file_name(format!(
+        ".{}.tmp.{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unbound"),
+        unique_tmp_suffix()
+    ));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing temporary file {}", tmp.display()));
+    }
+    publish_cache_file_atomic(&tmp, dest)
 }
 
 /// Publishes a temporary file `tmp_file` into content-addressed `cache_file` atomically without
@@ -1139,6 +1155,8 @@ pub(crate) enum CachedScriptedItemOutcome {
     BakedYaml {
         rel_file: String,
         main_file_id: i64,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        generated_shaders: BTreeMap<String, String>,
     },
     BakedSico {
         sico_rel_file: String,

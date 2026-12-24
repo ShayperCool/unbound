@@ -11,7 +11,7 @@
 use crate::asset_discovery::DiscoveredAssets;
 use crate::build_desktop::desktop_incremental::{
     BundleSyncSession, DESKTOP_RESOURCE_CACHE_VERSION, DesktopCacheLayout, hash_file_blake3,
-    write_bytes_atomic,
+    write_cache_bytes_atomic,
 };
 use crate::build_desktop::{
     DesktopPackResult, is_desktop_shader_source, scan_yaml_guid_references,
@@ -507,7 +507,7 @@ pub(crate) fn stage_ui_default_theme_incremental(
         &[DEFAULT_UI_THEME_PATH],
     )
     .context("exporting baked UI Toolkit default theme subset")?;
-    let _ = write_bytes_atomic(&cache_file, &bytes);
+    let _ = write_cache_bytes_atomic(&cache_file, &bytes);
     sync.sync_file_from_bytes(&dest, &bytes, Some(input_key), false)?;
     println!(
         "Baked UI Toolkit default theme subset ({:.1} KB)",

@@ -190,6 +190,7 @@ internal sealed class BakeScriptedAssetsResponse
     public List<string> BakedGuids { get; set; } = new();
     public List<BakedSicoAssetResult> BakedSicoAssets { get; set; } = new();
     public List<SynthesizedRpGlobalSettingsResult> SynthesizedRpGlobals { get; set; } = new();
+    public Dictionary<string, List<string>> GeneratedShadersByGuid { get; set; } = new();
 }
 
 internal sealed class RewriteMobileAssembliesRequest
@@ -642,12 +643,47 @@ public static class BuildCallbacksHost
         }
     }
 
+    private static List<string> CollectOwnedGeneratedShaders(LoadedFile file)
+    {
+        string genDir = Path.GetFullPath(ProjectInfo.UnboundPath("GeneratedShaders"));
+        if (!genDir.EndsWith(Path.DirectorySeparatorChar))
+            genDir += Path.DirectorySeparatorChar;
+
+        var rels = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var obj in file.Objects.Values)
+        {
+            string? genFile = obj switch
+            {
+                UnityEngine.Shader shader => GeneratedShaders.FileOf(shader),
+                UnityEngine.ComputeShader compute => compute.m_File,
+                _ => null,
+            };
+            if (string.IsNullOrEmpty(genFile) || !File.Exists(genFile))
+                continue;
+            string full = Path.GetFullPath(genFile);
+            if (!full.StartsWith(genDir, StringComparison.Ordinal))
+                continue;
+            string rel = Path.GetRelativePath(genDir, full).Replace('\\', '/');
+            if (!string.IsNullOrEmpty(rel) && !rel.StartsWith("..", StringComparison.Ordinal))
+                rels.Add(rel);
+        }
+        return rels.ToList();
+    }
+
     internal static BakeScriptedAssetsResponse BakeScriptedAssets(BakeScriptedAssetsRequest request)
     {
         var baked = new List<string>();
         var bakedSico = new List<BakedSicoAssetResult>();
+        var generatedShadersByGuid = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
         if (request?.Assets == null || request.Assets.Count == 0)
-            return new BakeScriptedAssetsResponse { BakedGuids = baked, BakedSicoAssets = bakedSico };
+        {
+            return new BakeScriptedAssetsResponse
+            {
+                BakedGuids = baked,
+                BakedSicoAssets = bakedSico,
+                GeneratedShadersByGuid = generatedShadersByGuid,
+            };
+        }
 
         string prevCwd = Directory.GetCurrentDirectory();
         string workDir = !string.IsNullOrEmpty(s_WorkingDirectory) && Directory.Exists(s_WorkingDirectory)
@@ -782,6 +818,10 @@ public static class BuildCallbacksHost
                                 }
                             }
 
+                            var sicoGenShaders = CollectOwnedGeneratedShaders(serializeFile);
+                            if (sicoGenShaders.Count > 0)
+                                generatedShadersByGuid[item.Guid.ToLowerInvariant()] = sicoGenShaders;
+
                             bakedSico.Add(new BakedSicoAssetResult
                             {
                                 Guid = item.Guid.ToLowerInvariant(),
@@ -794,6 +834,10 @@ public static class BuildCallbacksHost
                         }
                         UnityEngine.Debug.LogWarning($"Unbound: SICO serialization for ScriptedImporter asset {item.Guid} ({file.Path}) skipped ({skipReason}); falling back to YAML.");
                     }
+
+                    var itemGenShaders = CollectOwnedGeneratedShaders(file);
+                    if (itemGenShaders.Count > 0)
+                        generatedShadersByGuid[item.Guid.ToLowerInvariant()] = itemGenShaders;
 
                     if (!EditorYamlWriter.TryWriteScriptedObjects(file.Objects, file.MainObject, null, out _, out string yaml))
                         continue;
@@ -814,7 +858,12 @@ public static class BuildCallbacksHost
             if (changedCwd && Directory.Exists(prevCwd))
                 Directory.SetCurrentDirectory(prevCwd);
         }
-        return new BakeScriptedAssetsResponse { BakedGuids = baked, BakedSicoAssets = bakedSico };
+        return new BakeScriptedAssetsResponse
+        {
+            BakedGuids = baked,
+            BakedSicoAssets = bakedSico,
+            GeneratedShadersByGuid = generatedShadersByGuid,
+        };
     }
 
     /// <summary>Populates missing <see cref="UnityEngine.Rendering.IRenderPipelineGraphicsSettings"/>
