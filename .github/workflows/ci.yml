@@ -1,0 +1,189 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint-and-tooling:
+    name: Format & build tooling
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      CARGO_TERM_COLOR: always
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/tests/
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install Rust toolchain with rustfmt
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt
+          rustc --version
+          cargo fmt --version
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Check release sparse-checkout rules
+        run: python3 -B tools/release/check_sparse_checkout.py
+      - name: Verify tools/build.py auto-cache fallback on Linux
+        run: |
+          python3 - <<'PY'
+          import os
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          sys.path.insert(0, 'tools')
+          import build
+
+          with tempfile.TemporaryDirectory() as tmp:
+              base = Path(tmp)
+              empty_home = base / 'empty-home'
+              empty_home.mkdir()
+              # With neither kache nor sccache installed, --cache auto on Linux must
+              # fall back to 'none' cleanly rather than raising ValueError.
+              env, backend = build.environment(
+                  base / 'src',
+                  base / 'cache',
+                  'auto',
+                  {'HOME': str(empty_home), 'PATH': ''},
+                  platform='linux',
+              )
+              assert backend == 'none', f'expected none, got {backend}'
+              assert env['RUSTC_WRAPPER'] == '', env['RUSTC_WRAPPER']
+
+              # With sccache on PATH, --cache auto picks sccache.
+              fake_bin = base / 'bin'
+              fake_bin.mkdir()
+              fake_sccache = fake_bin / 'sccache'
+              fake_sccache.write_text('#!/bin/sh\n')
+              fake_sccache.chmod(0o755)
+              env2, backend2 = build.environment(
+                  base / 'src',
+                  base / 'cache',
+                  'auto',
+                  {'HOME': str(empty_home), 'PATH': str(fake_bin)},
+                  platform='linux',
+              )
+              assert backend2 == 'sccache', f'expected sccache, got {backend2}'
+              assert env2['RUSTC_WRAPPER'] == str(fake_sccache), env2['RUSTC_WRAPPER']
+          print('tools/build.py Linux auto-cache fallback checks passed')
+          PY
+
+  build-and-test:
+    name: Build & test (linux-x86_64)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: always
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/local/lib/android &
+          sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+          wait
+      - uses: actions/checkout@v7
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config python3 \
+            libwayland-dev libxkbcommon-dev libudev-dev libasound2-dev
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '10.0.x'
+      - name: Cache NuGet packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: nuget-ci-linux-${{ hashFiles('managed/**/*.csproj', 'managed/Directory.Build.props') }}
+          restore-keys: |
+            nuget-ci-linux-
+      - name: Install Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install && rustc --version
+      - name: Cache Rust & native build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-linux-x86_64
+          cache-all-crates: true
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+      - name: Cache Unity 6000.0 API reference
+        id: unity-ref-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/unbound-cache/editors
+          key: unity-ref-linux-x86_64-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
+      - name: Fetch Unity 6000.0 API reference
+        if: steps.unity-ref-cache.outputs.cache-hit != 'true'
+        env:
+          UNBOUND_ACCEPT_UNITY_DOWNLOAD: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: cargo run --release --locked -p unbound-project --bin fetch-unity-reference -- 6000.0
+      - name: Save Unity 6000.0 API reference cache
+        if: steps.unity-ref-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/unbound-cache/editors
+          key: unity-ref-linux-x86_64-6000.0-${{ hashFiles('crates/unbound-project/src/editor_archive.rs', 'crates/unbound-compat/src/lib.rs') }}
+
+      - name: Verify Directory.Build.props CARGO_TARGET_DIR isolation
+        run: |
+          t1="$(CARGO_TARGET_DIR=/tmp/unbound-ci-target-a dotnet msbuild managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj -getProperty:UnboundTarget | tail -n 1)"
+          t2="$(CARGO_TARGET_DIR=/tmp/unbound-ci-target-b dotnet msbuild managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj -getProperty:UnboundTarget | tail -n 1)"
+          test "$t1" = "/tmp/unbound-ci-target-a/managed-build/"
+          test "$t2" = "/tmp/unbound-ci-target-b/managed-build/"
+
+      - name: Build unbound (release)
+        env:
+          UNBOUND_REQUIRE_API_REFERENCE: '1'
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: cargo build --release --locked -p unbound
+
+      - name: Build Unbound.AndroidHost
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+        run: dotnet build managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj -c Release
+
+      - name: Run Rust workspace tests
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
+        run: cargo test --release --locked --workspace
+
+      - name: Run API declarations check and API tooling tests
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
+        run: |
+          ./target/release/unbound api-check -p tests/projects/packages
+          dotnet test managed/Unbound.ApiTools.Tests/Unbound.ApiTools.Tests.csproj -c Release
+
+      - name: Run managed unit tests (UnityEngine.Tests)
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
+        run: dotnet test managed/UnityEngine.Tests/UnityEngine.Tests.csproj -c Release

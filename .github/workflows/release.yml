@@ -235,6 +235,41 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
+      - name: Verify API declarations and API tooling tests
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
+        run: |
+          dotnet test managed/Unbound.ApiTools.Tests/Unbound.ApiTools.Tests.csproj -c Release
+          smoke="$(mktemp -d)"
+          trap 'rm -rf "$smoke"' EXIT
+          mkdir -p "$smoke/Assets" "$smoke/Packages" "$smoke/ProjectSettings"
+          printf 'm_EditorVersion: 6000.0.71f1\n' > "$smoke/ProjectSettings/ProjectVersion.txt"
+          printf '{"dependencies":{}}\n' > "$smoke/Packages/manifest.json"
+          ./target/release/unbound api-check -p "$smoke"
+      - name: Verify API declarations and API tooling tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
+          UNBOUND_OFFLINE: '1'
+        run: |
+          dotnet test managed/Unbound.ApiTools.Tests/Unbound.ApiTools.Tests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $smoke = Join-Path $env:RUNNER_TEMP "api-check-smoke"
+          if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          New-Item -ItemType Directory -Force -Path (Join-Path $smoke "Assets"), (Join-Path $smoke "Packages"), (Join-Path $smoke "ProjectSettings") | Out-Null
+          Set-Content -NoNewline -Encoding UTF8 -Path (Join-Path $smoke "ProjectSettings\ProjectVersion.txt") -Value "m_EditorVersion: 6000.0.71f1`n"
+          Set-Content -NoNewline -Encoding UTF8 -Path (Join-Path $smoke "Packages\manifest.json") -Value "{`"dependencies`":{}}`n"
+          try {
+            & .\target\release\unbound.exe api-check -p $smoke
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            if (Test-Path $smoke) { Remove-Item -Recurse -Force $smoke }
+          }
+
       - uses: actions/download-artifact@v8
         with:
           name: hub-${{ matrix.platform }}

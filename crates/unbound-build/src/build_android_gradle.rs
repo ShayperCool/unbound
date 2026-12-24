@@ -3879,6 +3879,32 @@ pub fn invoke_gradle_build_incremental(
     Ok(false)
 }
 
+/// Returns the Gradle daemon CLI flag for `invoke_gradle_build`.
+///
+/// Defaults to `--no-daemon` so isolated build directories and CI runners never leak zombie
+/// Gradle daemons. Local interactive builds can opt into daemon reuse by setting
+/// `UNBOUND_GRADLE_DAEMON=1` (or `true`/`yes`/`on`); on CI (`CI` set to a truthy value),
+/// `--no-daemon` is always enforced regardless of `UNBOUND_GRADLE_DAEMON`.
+pub(crate) fn gradle_daemon_flag(daemon_env: Option<&str>, ci_env: Option<&str>) -> &'static str {
+    let in_ci = ci_env
+        .map(str::trim)
+        .is_some_and(|v| !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false"));
+    if in_ci {
+        return "--no-daemon";
+    }
+    let enable_daemon = daemon_env.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    });
+    if enable_daemon {
+        "--daemon"
+    } else {
+        "--no-daemon"
+    }
+}
+
 /// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
 /// generated Gradle project and copies the resulting `.apk` or `.aab` to `out_path`.
 pub fn invoke_gradle_build(
@@ -3909,9 +3935,13 @@ pub fn invoke_gradle_build(
     println!("Running Gradle ({}) task {task}...", gradle_bin.display());
 
     let java_home = resolve_java_home_for_gradle(toolchain.java_home.as_deref());
+    let daemon_flag = gradle_daemon_flag(
+        std::env::var("UNBOUND_GRADLE_DAEMON").ok().as_deref(),
+        std::env::var("CI").ok().as_deref(),
+    );
     let mut cmd = build_gradle_command(&gradle_bin, java_home.as_deref());
     cmd.current_dir(gradle_dir)
-        .args([&task, "--no-daemon", "--console=plain"])
+        .args([&task, daemon_flag, "--console=plain"])
         .env("ANDROID_HOME", &toolchain.sdk_root)
         .env("ANDROID_SDK_ROOT", &toolchain.sdk_root);
     if let Some(ref java_home) = java_home {
@@ -6559,5 +6589,23 @@ android {
         assert_eq!(fs::read(&p4.jars[0]).unwrap(), b"JAR-B-V2");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gradle_daemon_flag_defaults_safe_allows_opt_in_and_disables_on_ci() {
+        assert_eq!(gradle_daemon_flag(None, None), "--no-daemon");
+        assert_eq!(gradle_daemon_flag(Some(""), None), "--no-daemon");
+        assert_eq!(gradle_daemon_flag(Some("0"), None), "--no-daemon");
+        assert_eq!(gradle_daemon_flag(Some("false"), None), "--no-daemon");
+
+        assert_eq!(gradle_daemon_flag(Some("1"), None), "--daemon");
+        assert_eq!(gradle_daemon_flag(Some("true"), None), "--daemon");
+        assert_eq!(gradle_daemon_flag(Some(" YES "), None), "--daemon");
+        assert_eq!(gradle_daemon_flag(Some("on"), Some("0")), "--daemon");
+        assert_eq!(gradle_daemon_flag(Some("1"), Some("false")), "--daemon");
+
+        // CI always enforces --no-daemon so ephemeral runners never leak daemon processes.
+        assert_eq!(gradle_daemon_flag(Some("1"), Some("true")), "--no-daemon");
+        assert_eq!(gradle_daemon_flag(Some("true"), Some("1")), "--no-daemon");
     }
 }

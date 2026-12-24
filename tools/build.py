@@ -136,7 +136,8 @@ def detect_forge(root, env, platform=None):
 def environment(root, cache, backend, env, platform=None):
     plat = platform or sys.platform
     env = dict(env)
-    cargo_bin = Path.home()/'.cargo/bin'
+    home = Path(env['HOME']).expanduser() if env.get('HOME') else Path.home()
+    cargo_bin = home/'.cargo/bin'
     env['PATH'] = str(cargo_bin)+os.pathsep+env.get('PATH', '')
     target = Path(env.get('CARGO_TARGET_DIR') or default_target(root, cache))
     if not target.is_absolute():
@@ -147,7 +148,7 @@ def environment(root, cache, backend, env, platform=None):
     # Give it the same isolation even if the shell inherited a shared directory.
     env['CARGO_BUILD_BUILD_DIR'] = str(target/'build')
     env.setdefault('CARGO_BUILD_JOBS', '6')
-    pinned = Path.home()/'.cache/unbound/tools/kache-2.0.0/kache'
+    pinned = home/'.cache/unbound/tools/kache-2.0.0/kache'
     kache = str(pinned) if pinned.is_file() else shutil.which('kache', path=env['PATH'])
     sccache = shutil.which('sccache', path=env['PATH'])
     forge_home, forge_tc, forge_reason = None, None, None
@@ -164,7 +165,12 @@ def environment(root, cache, backend, env, platform=None):
             else:
                 backend = 'none'
         else:
-            backend = 'kache' if kache else 'sccache'
+            if kache:
+                backend = 'kache'
+            elif sccache:
+                backend = 'sccache'
+            else:
+                backend = 'none'
     elif backend == 'forge':
         forge_home, forge_tc, forge_reason = detect_forge(root, env, platform=plat)
         if not forge_home:

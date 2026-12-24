@@ -1,8 +1,12 @@
 <Project>
   <PropertyGroup>
     <!-- Build output lives under the cargo target directory, outside the sources, so that the
-         sources directory changes only when the sources do (cargo watches it). -->
-    <UnboundTarget>$(MSBuildThisFileDirectory)../target/managed-build/</UnboundTarget>
+         sources directory changes only when the sources do (cargo watches it). When
+         CARGO_TARGET_DIR is set (e.g. tools/build.py or parallel builds), isolate managed
+         intermediates under that target directory so concurrent builds never race on obj/. -->
+    <_UnboundCargoTargetDir Condition="'$(CARGO_TARGET_DIR)' != ''">$([MSBuild]::NormalizeDirectory('$([System.IO.Path]::Combine('$(MSBuildThisFileDirectory)..', '$(CARGO_TARGET_DIR)'))'))</_UnboundCargoTargetDir>
+    <UnboundTarget Condition="'$(UnboundTarget)' == '' and '$(_UnboundCargoTargetDir)' != ''">$(_UnboundCargoTargetDir)managed-build/</UnboundTarget>
+    <UnboundTarget Condition="'$(UnboundTarget)' == ''">$(MSBuildThisFileDirectory)../target/managed-build/</UnboundTarget>
     <_UnboundIsNoStubs>false</_UnboundIsNoStubs>
     <_UnboundIsNoStubs Condition="'$(UnboundNoStubs)' == 'true' and ('$(UnboundNoStubsProject)' == '' or '$(UnboundNoStubsProject)' == '$(MSBuildProjectName)') and ('$(MSBuildProjectName)' == 'UnityEngine' or '$(MSBuildProjectName)' == 'UnityEditor')">true</_UnboundIsNoStubs>
     <UnboundNoStubsDirName Condition="'$(UnboundNoStubsDirName)' == ''">$(MSBuildProjectName)-nostubs</UnboundNoStubsDirName>
