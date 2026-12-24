@@ -27,6 +27,39 @@ namespace UnityEngine.TextCore.Text
         internal int m_PreviousGenerationSettingsHash;
         protected bool isDirty;
 
+        internal sealed class WeakTemporaryCacheCallback
+        {
+            readonly TextHandleTemporaryCache m_Cache;
+            readonly WeakReference<TextHandle> m_Handle;
+            internal readonly Action Callback;
+
+            internal WeakTemporaryCacheCallback(TextHandleTemporaryCache cache, TextHandle handle)
+            {
+                m_Cache = cache;
+                m_Handle = new WeakReference<TextHandle>(handle);
+                Callback = OnRemovedFromCache;
+            }
+
+            internal bool BelongsTo(TextHandleTemporaryCache cache) => ReferenceEquals(m_Cache, cache);
+
+            void OnRemovedFromCache()
+            {
+                if (m_Handle.TryGetTarget(out var handle))
+                    m_Cache.RemoveTextInfoFromCache(handle);
+            }
+        }
+
+        WeakTemporaryCacheCallback m_WeakTemporaryRemoval;
+
+        internal Action GetWeakTemporaryRemovalCallback(TextHandleTemporaryCache cache)
+        {
+            if (m_WeakTemporaryRemoval == null || !m_WeakTemporaryRemoval.BelongsTo(cache))
+                m_WeakTemporaryRemoval = new WeakTemporaryCacheCallback(cache, this);
+            return m_WeakTemporaryRemoval.Callback;
+        }
+
+        internal Action ExistingWeakTemporaryRemovalCallback => m_WeakTemporaryRemoval?.Callback;
+
         public TextHandle() { }
 
         ~TextHandle()
@@ -272,8 +305,15 @@ namespace UnityEngine.TextCore.Text
 
         public void ClearTemporaryCache()
         {
-            for (int i = 0; i < s_TextInfoPool.Count; i++) s_TextInfoPool.First.Value.RemoveFromCache();
-            s_TextInfoPool.Clear();
+            lock (m_SyncRoot)
+            {
+                while (s_TextInfoPool.First is { } node)
+                {
+                    s_TextInfoPool.RemoveFirst();
+                    node.Value.lastTimeInCache = 0.0;
+                    node.Value.RemoveFromCache();
+                }
+            }
         }
 
         public void AddTextInfoToCache(TextHandle textHandle, int hashCode)
@@ -299,10 +339,10 @@ namespace UnityEngine.TextCore.Text
                     textHandle.TextInfoNode = new LinkedListNode<TextInfo>(info);
                     s_TextInfoPool.AddFirst(textHandle.TextInfoNode);
                     info.lastTimeInCache = currentFrame;
-                    info.removedFromCache += textHandle.RemoveTextInfoFromTemporaryCache;
+                    info.removedFromCache = textHandle.GetWeakTemporaryRemovalCallback(this);
+                    textHandle.IsCachedTemporary = true;
                 }
             }
-            textHandle.IsCachedTemporary = true;
             textHandle.SetDirty();
             textHandle.UpdateWithHash(hashCode);
         }
@@ -314,14 +354,18 @@ namespace UnityEngine.TextCore.Text
                 if (!textHandle.IsCachedTemporary) return;
                 textHandle.IsCachedTemporary = false;
                 var node = textHandle.TextInfoNode;
-                if (node != null)
-                {
-                    node.Value.lastTimeInCache = 0.0;
-                    node.Value.removedFromCache = null;
-                    if (node.List == s_TextInfoPool) s_TextInfoPool.Remove(node);
-                    s_TextInfoPool.AddLast(node);
-                }
                 textHandle.TextInfoNode = null;
+                if (node != null && node.List == s_TextInfoPool)
+                {
+                    var existing = node.Value.removedFromCache;
+                    if (existing == null || ReferenceEquals(existing, textHandle.ExistingWeakTemporaryRemovalCallback))
+                    {
+                        node.Value.lastTimeInCache = 0.0;
+                        node.Value.removedFromCache = null;
+                        s_TextInfoPool.Remove(node);
+                        s_TextInfoPool.AddLast(node);
+                    }
+                }
             }
         }
 
@@ -337,12 +381,13 @@ namespace UnityEngine.TextCore.Text
         {
             if (!TextGenerator.IsExecutingJob) currentFrame = Time.frameCount;
             var node = s_TextInfoPool.Last;
-            textHandle.TextInfoNode = node;
             node.Value.RemoveFromCache();
-            s_TextInfoPool.RemoveLast();
+            if (node.List == s_TextInfoPool)
+                s_TextInfoPool.Remove(node);
             s_TextInfoPool.AddFirst(node);
+            textHandle.TextInfoNode = node;
             textHandle.IsCachedTemporary = true;
-            node.Value.removedFromCache += textHandle.RemoveTextInfoFromTemporaryCache;
+            node.Value.removedFromCache = textHandle.GetWeakTemporaryRemovalCallback(this);
             node.Value.lastTimeInCache = currentFrame;
         }
 
@@ -372,8 +417,8 @@ namespace UnityEngine.TextCore.Text
                 {
                     textHandle.TextInfoNode = new LinkedListNode<TextInfo>(new TextInfo());
                 }
+                textHandle.IsCachedPermanent = true;
             }
-            textHandle.IsCachedPermanent = true;
             textHandle.SetDirty();
             textHandle.Update();
         }
