@@ -707,6 +707,23 @@ pub(crate) fn build_desktop_with_runtime(
     let playback =
         resolve_desktop_playback_payload(args.target, args.playback_engine_dir.as_deref())?;
 
+    let cache = DesktopCacheLayout::new(&project.unbound_dir(), args.target);
+    if args.clean {
+        cache.wipe_target_cache()?;
+        let compile_cache = project
+            .unbound_dir()
+            .join("DesktopPlayerScriptAssemblies")
+            .join(args.target.as_str())
+            .join(if is_dev { "dev" } else { "release" });
+        if compile_cache.exists() {
+            let _ = fs::remove_dir_all(&compile_cache);
+        }
+        let gen_shaders_dir = project.unbound_dir().join("GeneratedShaders");
+        if gen_shaders_dir.exists() {
+            let _ = fs::remove_dir_all(&gen_shaders_dir);
+        }
+    }
+
     let callback_platform = args.target.build_target_name();
     let mut editor_domain_prepared = preloaded_callbacks.is_some()
         || matches!(
@@ -782,22 +799,6 @@ pub(crate) fn build_desktop_with_runtime(
         paths.bundle_root.display()
     );
 
-    let cache = DesktopCacheLayout::new(&project.unbound_dir(), args.target);
-    if args.clean {
-        cache.wipe_target_cache()?;
-        let compile_cache = project
-            .unbound_dir()
-            .join("DesktopPlayerScriptAssemblies")
-            .join(args.target.as_str())
-            .join(if is_dev { "dev" } else { "release" });
-        if compile_cache.exists() {
-            let _ = fs::remove_dir_all(&compile_cache);
-        }
-        let gen_shaders_dir = project.unbound_dir().join("GeneratedShaders");
-        if gen_shaders_dir.exists() {
-            let _ = fs::remove_dir_all(&gen_shaders_dir);
-        }
-    }
     let canonical_bundle_root = resolve_lexically_against_existing_ancestor(&paths.bundle_root)?;
     let mut sync = BundleSyncSession::open(
         &cache,
@@ -2067,6 +2068,89 @@ fn capture_owned_generated_shaders(
     Ok(out)
 }
 
+/// Classifies the cached outcome for a single `ScriptedImporter` asset after `bake-scripted-assets`
+/// completes, preserving owned `GeneratedShaders/` files for shader/compute-only importers (such as
+/// `.urtshader` or custom `Shader`/`ComputeShader` importers) that emit neither SICO nor YAML.
+fn classify_scripted_item_outcome(
+    is_shadergraph: bool,
+    work_dir: &Path,
+    sico: Option<&crate::desktop_pack_helpers::BakedSicoAsset>,
+    baked_yaml: bool,
+    item_gen_shaders: BTreeMap<String, String>,
+) -> CachedScriptedItemOutcome {
+    if let Some(sico) = sico {
+        let hier_rel = (!sico.hierarchy_path.is_empty()
+            && Path::new(&sico.hierarchy_path).is_file())
+        .then(|| "hierarchy.prefab.yaml".to_string());
+        CachedScriptedItemOutcome::BakedSico {
+            sico_rel_file: "baked.sico".to_string(),
+            hierarchy_rel_file: hier_rel,
+            main_file_id: sico.main_file_id,
+            external_guids: sico.external_guids.clone(),
+            generated_shaders: item_gen_shaders,
+        }
+    } else if is_shadergraph {
+        let _ = fs::remove_file(work_dir.join("shadergraph.yaml"));
+        CachedScriptedItemOutcome::BakedShaderGraph {
+            generated_shaders: item_gen_shaders,
+        }
+    } else if baked_yaml && work_dir.join("baked.yaml").is_file() {
+        let main_file_id = read_yaml_first_file_id(&work_dir.join("baked.yaml"));
+        CachedScriptedItemOutcome::BakedYaml {
+            rel_file: "baked.yaml".to_string(),
+            main_file_id,
+            generated_shaders: item_gen_shaders,
+        }
+    } else if !item_gen_shaders.is_empty() {
+        CachedScriptedItemOutcome::BakedShaderGraph {
+            generated_shaders: item_gen_shaders,
+        }
+    } else {
+        CachedScriptedItemOutcome::Skipped
+    }
+}
+
+/// Validates and loads a cached `ScriptedImporter` item outcome from `<entry_dir>/manifest.json`.
+fn try_load_scripted_item_cache(entry_dir: &Path) -> Option<CachedScriptedItemOutcome> {
+    let manifest_path = entry_dir.join("manifest.json");
+    let gen_cache_dir = entry_dir.join("generated-shaders");
+    fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CachedScriptedItemManifest>(&s).ok())
+        .filter(|m| m.format_version == DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION)
+        .filter(|m| match &m.outcome {
+            CachedScriptedItemOutcome::Skipped => true,
+            CachedScriptedItemOutcome::BakedYaml {
+                rel_file,
+                generated_shaders,
+                ..
+            } => {
+                entry_dir.join(rel_file).is_file()
+                    && generated_shaders
+                        .keys()
+                        .all(|rel| gen_cache_dir.join(rel).is_file())
+            }
+            CachedScriptedItemOutcome::BakedSico {
+                sico_rel_file,
+                hierarchy_rel_file,
+                generated_shaders,
+                ..
+            } => {
+                entry_dir.join(sico_rel_file).is_file()
+                    && hierarchy_rel_file
+                        .as_deref()
+                        .is_none_or(|h| entry_dir.join(h).is_file())
+                    && generated_shaders
+                        .keys()
+                        .all(|rel| gen_cache_dir.join(rel).is_file())
+            }
+            CachedScriptedItemOutcome::BakedShaderGraph { generated_shaders } => generated_shaders
+                .keys()
+                .all(|rel| gen_cache_dir.join(rel).is_file()),
+        })
+        .map(|m| m.outcome)
+}
+
 /// Content-hash-cached incremental version of Editor `ScriptedImporter` baking
 /// (`.shadergraph`, `.inputactions`, `.vfx`, `.psb`, custom `ScriptedImporter` assets).
 #[allow(clippy::too_many_arguments)]
@@ -2104,7 +2188,8 @@ fn bake_desktop_scripted_importer_assets_incremental(
         let is_shadergraph =
             lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
         let is_vfx = entry.kind == "vfx" || lower_path.ends_with(".vfx");
-        let writes_generated_shaders = is_shadergraph || is_vfx;
+        let is_urtshader = lower_path.ends_with(".urtshader");
+        let writes_generated_shaders = is_shadergraph || is_vfx || is_urtshader;
         if !is_shadergraph && entry.pack_path.is_empty() {
             continue;
         }
@@ -2205,46 +2290,8 @@ fn bake_desktop_scripted_importer_assets_incremental(
     let mut cached_hits = 0usize;
 
     for (idx, cand) in items.iter().enumerate() {
-        let manifest_path = cand.entry_dir.join("manifest.json");
-        let gen_cache_dir = cand.entry_dir.join("generated-shaders");
-        let hit = fs::read_to_string(&manifest_path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<CachedScriptedItemManifest>(&s).ok())
-            .filter(|m| m.format_version == DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION)
-            .filter(|m| match &m.outcome {
-                CachedScriptedItemOutcome::Skipped => true,
-                CachedScriptedItemOutcome::BakedYaml {
-                    rel_file,
-                    generated_shaders,
-                    ..
-                } => {
-                    cand.entry_dir.join(rel_file).is_file()
-                        && generated_shaders
-                            .keys()
-                            .all(|rel| gen_cache_dir.join(rel).is_file())
-                }
-                CachedScriptedItemOutcome::BakedSico {
-                    sico_rel_file,
-                    hierarchy_rel_file,
-                    generated_shaders,
-                    ..
-                } => {
-                    cand.entry_dir.join(sico_rel_file).is_file()
-                        && hierarchy_rel_file
-                            .as_deref()
-                            .is_none_or(|h| cand.entry_dir.join(h).is_file())
-                        && generated_shaders
-                            .keys()
-                            .all(|rel| gen_cache_dir.join(rel).is_file())
-                }
-                CachedScriptedItemOutcome::BakedShaderGraph { generated_shaders } => {
-                    generated_shaders
-                        .keys()
-                        .all(|rel| gen_cache_dir.join(rel).is_file())
-                }
-            });
-        if let Some(m) = hit {
-            resolved_outcomes.insert(cand.guid_lower.clone(), (cand.entry_dir.clone(), m.outcome));
+        if let Some(outcome) = try_load_scripted_item_cache(&cand.entry_dir) {
+            resolved_outcomes.insert(cand.guid_lower.clone(), (cand.entry_dir.clone(), outcome));
             cached_hits += 1;
         } else {
             miss_indices.push(idx);
@@ -2335,33 +2382,13 @@ fn bake_desktop_scripted_importer_assets_incremental(
                 &work_dir.join("generated-shaders"),
             )?;
 
-            let outcome = if let Some(sico) = sico_by_guid.get(&cand.guid_lower) {
-                let hier_rel = (!sico.hierarchy_path.is_empty()
-                    && Path::new(&sico.hierarchy_path).is_file())
-                .then(|| "hierarchy.prefab.yaml".to_string());
-                CachedScriptedItemOutcome::BakedSico {
-                    sico_rel_file: "baked.sico".to_string(),
-                    hierarchy_rel_file: hier_rel,
-                    main_file_id: sico.main_file_id,
-                    external_guids: sico.external_guids.clone(),
-                    generated_shaders: item_gen_shaders,
-                }
-            } else if cand.is_shadergraph {
-                let _ = fs::remove_file(work_dir.join("shadergraph.yaml"));
-                CachedScriptedItemOutcome::BakedShaderGraph {
-                    generated_shaders: item_gen_shaders,
-                }
-            } else if baked_set.contains(&cand.guid_lower) && work_dir.join("baked.yaml").is_file()
-            {
-                let main_file_id = read_yaml_first_file_id(&work_dir.join("baked.yaml"));
-                CachedScriptedItemOutcome::BakedYaml {
-                    rel_file: "baked.yaml".to_string(),
-                    main_file_id,
-                    generated_shaders: item_gen_shaders,
-                }
-            } else {
-                CachedScriptedItemOutcome::Skipped
-            };
+            let outcome = classify_scripted_item_outcome(
+                cand.is_shadergraph,
+                &work_dir,
+                sico_by_guid.get(&cand.guid_lower),
+                baked_set.contains(&cand.guid_lower),
+                item_gen_shaders,
+            );
 
             let manifest = CachedScriptedItemManifest {
                 format_version: DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
@@ -9403,6 +9430,82 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             !stale_gen.exists(),
             "`--clean` must prune stale GeneratedShaders before shader precompilation"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn classify_scripted_item_outcome_preserves_shader_only_importers_and_syncs() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-shader-only-importer-test-{}",
+            unique_tmp_suffix()
+        ));
+        let work_dir = base.join("work");
+        let entry_dir = base.join("cache-entry");
+        let unbound_dir = base.join("pdata");
+        fs::create_dir_all(work_dir.join("generated-shaders")).unwrap();
+        let gen_file = work_dir.join("generated-shaders/custom_rt.compute");
+        fs::write(&gen_file, b"#pragma kernel CSMain\n").unwrap();
+        let digest = hash_file_blake3(&gen_file).unwrap();
+        let mut owned = BTreeMap::new();
+        owned.insert("custom_rt.compute".to_string(), digest.clone());
+
+        // Non-`.shadergraph` shader/compute-only ScriptedImporter (e.g. `.urtshader` or custom
+        // `ShaderUtil.CreateComputeShaderAsset` importer) with no SICO and no YAML output must
+        // keep its generated shaders instead of being classified as `Skipped` and pruned.
+        let outcome = classify_scripted_item_outcome(false, &work_dir, None, false, owned);
+        match &outcome {
+            CachedScriptedItemOutcome::BakedShaderGraph { generated_shaders } => {
+                assert_eq!(
+                    generated_shaders
+                        .get("custom_rt.compute")
+                        .map(String::as_str),
+                    Some(digest.as_str())
+                );
+            }
+            other => {
+                panic!("expected BakedShaderGraph preserving generated shaders, got {other:?}")
+            }
+        }
+
+        // Round-trip through the cache manifest + loader + GeneratedShaders materialization.
+        let manifest = CachedScriptedItemManifest {
+            format_version: DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
+            outcome,
+        };
+        write_bytes_atomic(
+            &work_dir.join("manifest.json"),
+            &serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        publish_cache_dir_atomic(&work_dir, &entry_dir, "manifest.json").unwrap();
+        let loaded = try_load_scripted_item_cache(&entry_dir).expect("cache hit expected");
+        let mut desired = BTreeMap::new();
+        if let CachedScriptedItemOutcome::BakedShaderGraph { generated_shaders } = loaded {
+            for (rel, h) in generated_shaders {
+                desired.insert(
+                    rel.clone(),
+                    (entry_dir.join("generated-shaders").join(&rel), h),
+                );
+            }
+        } else {
+            panic!("expected BakedShaderGraph on reload");
+        }
+        sync_generated_shaders_dir(&unbound_dir, &desired).unwrap();
+        assert_eq!(
+            fs::read(unbound_dir.join("GeneratedShaders/custom_rt.compute")).unwrap(),
+            b"#pragma kernel CSMain\n"
+        );
+
+        // Truly empty outcome (no SICO, no YAML, not shadergraph, no generated shaders) -> Skipped.
+        let empty_outcome = classify_scripted_item_outcome(
+            false,
+            &base.join("empty"),
+            None,
+            false,
+            BTreeMap::new(),
+        );
+        assert!(matches!(empty_outcome, CachedScriptedItemOutcome::Skipped));
 
         let _ = fs::remove_dir_all(&base);
     }

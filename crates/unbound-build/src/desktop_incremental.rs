@@ -56,7 +56,7 @@ pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 2;
 pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for Editor `ScriptedImporter` baking.
-pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 3;
+pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 4;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1169,8 +1169,10 @@ pub(crate) enum CachedScriptedItemOutcome {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         generated_shaders: BTreeMap<String, String>,
     },
-    /// `.shadergraph` / `.shadersubgraph`: records the files this asset produced inside
-    /// `GeneratedShaders/`, cached under `<entry_dir>/generated-shaders/<rel>` as `rel -> blake3_hex`.
+    /// `.shadergraph` / `.shadersubgraph` and any shader/compute-only `ScriptedImporter` (e.g.
+    /// `.urtshader` or custom `Shader`/`ComputeShader` importers with no YAML/SICO side output):
+    /// records the files this asset produced inside `GeneratedShaders/`, cached under
+    /// `<entry_dir>/generated-shaders/<rel>` as `rel -> blake3_hex`.
     BakedShaderGraph {
         generated_shaders: BTreeMap<String, String>,
     },
