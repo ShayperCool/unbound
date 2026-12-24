@@ -19,7 +19,7 @@ use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 7;
 const IOS_UMESH_CACHE_VERSION: u32 = 4;
-const IOS_UDOC_CACHE_VERSION: u32 = 1;
+const IOS_UDOC_CACHE_VERSION: u32 = 2;
 
 fn is_model_asset_ext(ext: &str) -> bool {
     matches!(
@@ -2010,6 +2010,10 @@ fn resolve_doc_dep_hash(
     if !dep_path.is_file() {
         return None;
     }
+    let fname = dep_path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
     let ext = dep_path
         .extension()
         .and_then(|e| e.to_str())
@@ -2021,15 +2025,15 @@ fn resolve_doc_dep_hash(
             .map(String::as_str)
             .unwrap_or(dep_guid);
         if let Some(h) = model_umesh_hashes.get(umesh_guid) {
-            return Some(h.clone());
+            return Some(format!("{fname}:{h}"));
         }
         let umesh_path = models_out.join(format!("{umesh_guid}.umesh"));
         if umesh_path.is_file() {
-            return memoized_file_hash(&umesh_path, file_hash_memo);
+            return memoized_file_hash(&umesh_path, file_hash_memo).map(|h| format!("{fname}:{h}"));
         }
         return None;
     }
-    memoized_file_hash(dep_path, file_hash_memo)
+    memoized_file_hash(dep_path, file_hash_memo).map(|h| format!("{fname}:{h}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5457,6 +5461,34 @@ InputManager:
             fs::metadata(&keep_utex).unwrap().modified().unwrap()
         );
         assert!(prefab_udoc.is_file());
+
+        // Rename the nested prefab while keeping its GUID and YAML bytes identical:
+        // DocumentLoader names the prefab root GameObject from the file stem, so the
+        // flattened scene .udoc must invalidate and update.
+        let scene_hash_3 = blake3_file_hex(&scene_udoc).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::rename(
+            dir.join("Assets/Prefabs/Widget.prefab"),
+            dir.join("Assets/Prefabs/WidgetRenamed.prefab"),
+        )
+        .unwrap();
+        fs::rename(
+            dir.join("Assets/Prefabs/Widget.prefab.meta"),
+            dir.join("Assets/Prefabs/WidgetRenamed.prefab.meta"),
+        )
+        .unwrap();
+        let p3b = Project::open(&dir).unwrap();
+        let s3b = pack_ios_assets(&p3b, &out).unwrap();
+        assert_eq!(s3b.texture_cache_hits, 2);
+        assert_eq!(
+            s3b.doc_cache_hits, 1,
+            "renamed prefab and dependent scene must miss doc cache while untouched mat hits"
+        );
+        assert_ne!(
+            scene_hash_3,
+            blake3_file_hex(&scene_udoc).unwrap(),
+            "flattened scene .udoc must invalidate when referenced prefab is renamed"
+        );
 
         // Delete Del.png and its reference: stale .utex must be pruned cleanly.
         std::thread::sleep(std::time::Duration::from_millis(30));

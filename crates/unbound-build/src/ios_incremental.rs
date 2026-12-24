@@ -15,11 +15,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use walkdir::WalkDir;
 
 /// Format version for persisted iOS incremental output-state manifests.
-pub const IOS_INCREMENTAL_FORMAT_VERSION: u32 = 1;
+pub const IOS_INCREMENTAL_FORMAT_VERSION: u32 = 2;
 /// Format version for cached post-Cecil-IL managed iOS script + plugin assemblies.
 pub const IOS_MANAGED_CACHE_VERSION: u32 = 1;
 /// Format version for cached macOS NativeAOT static library fingerprints.
-pub const IOS_AOT_CACHE_VERSION: u32 = 1;
+pub const IOS_AOT_CACHE_VERSION: u32 = 2;
 /// Format version for cached resized iOS AppIcon PNGs.
 pub const IOS_ICON_CACHE_VERSION: u32 = 1;
 /// Format version for cached simulator-retagged arm64 static plugin archives.
@@ -122,6 +122,16 @@ pub fn hash_file_into(hasher: &mut blake3::Hasher, path: &Path) -> Result<()> {
 
 /// Computes a deterministic blake3 hex digest over every file and symlink under `dir`.
 pub fn hash_dir_contents(dir: &Path, skip_meta: bool) -> Result<String> {
+    hash_dir_contents_excluding(dir, skip_meta, &[])
+}
+
+/// Computes a deterministic blake3 hex digest over every file and symlink under `dir`,
+/// skipping any subdirectory whose component name matches `exclude_dir_names` (e.g. `["bin", "obj"]`).
+pub fn hash_dir_contents_excluding(
+    dir: &Path,
+    skip_meta: bool,
+    exclude_dir_names: &[&str],
+) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"unbound-ios-dir-hash\0");
     if !dir.is_dir() {
@@ -130,7 +140,20 @@ pub fn hash_dir_contents(dir: &Path, skip_meta: bool) -> Result<String> {
     }
     hasher.update(&[1u8]);
     let mut entries: Vec<(String, PathBuf, fs::FileType)> = Vec::new();
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    let walker = WalkDir::new(dir).into_iter().filter_entry(|entry| {
+        if entry.path() == dir {
+            return true;
+        }
+        if entry.file_type().is_dir()
+            && !exclude_dir_names.is_empty()
+            && let Some(name) = entry.file_name().to_str()
+            && exclude_dir_names.contains(&name)
+        {
+            return false;
+        }
+        true
+    });
+    for entry in walker.filter_map(|e| e.ok()) {
         let p = entry.path();
         if p == dir {
             continue;
@@ -237,19 +260,20 @@ pub fn write_str_if_changed(dest: &Path, text: &str) -> Result<bool> {
 
 /// Writes an executable script to `dest` only when contents or Unix `0o755` permissions differ.
 pub fn write_executable_if_changed(dest: &Path, text: &str) -> Result<bool> {
-    let wrote = write_bytes_if_changed(dest, text.as_bytes())?;
+    let mut changed = write_bytes_if_changed(dest, text.as_bytes())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let meta = fs::metadata(dest)?;
         let mode = meta.permissions().mode() & 0o777;
-        if wrote || mode != 0o755 {
+        if changed || mode != 0o755 {
             let mut perms = meta.permissions();
             perms.set_mode(0o755);
             fs::set_permissions(dest, perms)?;
+            changed = true;
         }
     }
-    Ok(wrote)
+    Ok(changed)
 }
 
 /// Copies `src` to `dest` atomically ONLY when `dest` does not exist, differs in size/blake3
@@ -376,6 +400,12 @@ pub fn sync_dir_into_expected(
     rel_base: &Path,
 ) -> Result<SyncDirStats> {
     let mut stats = SyncDirStats::default();
+    if let Ok(meta) = fs::symlink_metadata(dst)
+        && !meta.file_type().is_dir()
+    {
+        fs::remove_file(dst)
+            .with_context(|| format!("replacing non-directory {} with directory", dst.display()))?;
+    }
     fs::create_dir_all(dst)?;
     let mut entries: Vec<_> = fs::read_dir(src)
         .with_context(|| format!("reading directory {}", src.display()))?
@@ -557,6 +587,10 @@ pub struct IosOutputState {
     pub deployment_target: String,
     #[serde(default)]
     pub podfile_fingerprint: Option<String>,
+    #[serde(default)]
+    pub raw_pbxproj_blake3: Option<String>,
+    #[serde(default)]
+    pub integrated_pbxproj_blake3: Option<String>,
     #[serde(default)]
     pub exported_managed_fingerprint: Option<String>,
     #[serde(default)]
@@ -750,6 +784,58 @@ mod tests {
         // Corrupting the staged archive invalidates the match even if input_hash matches.
         fs::write(&managed, b"tampered").unwrap();
         assert!(!loaded.matches_outputs("input-hash-1", &libs));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_dir_exact_handles_file_to_dir_and_dir_to_file_transitions() {
+        let dir = temp_test_dir("type_transitions");
+        let src = dir.join("src");
+        let dst = dir.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("node"), b"file-content").unwrap();
+
+        sync_dir_exact(&src, &dst, false).unwrap();
+        assert!(dst.join("node").is_file());
+
+        // Replace file with directory of the same name.
+        fs::remove_file(src.join("node")).unwrap();
+        fs::create_dir_all(src.join("node")).unwrap();
+        fs::write(src.join("node/child.txt"), b"inside-dir").unwrap();
+        sync_dir_exact(&src, &dst, false).unwrap();
+        assert!(dst.join("node").is_dir());
+        assert_eq!(fs::read(dst.join("node/child.txt")).unwrap(), b"inside-dir");
+
+        // Replace directory back with regular file of the same name.
+        fs::remove_dir_all(src.join("node")).unwrap();
+        fs::write(src.join("node"), b"back-to-file").unwrap();
+        sync_dir_exact(&src, &dst, false).unwrap();
+        assert!(dst.join("node").is_file());
+        assert_eq!(fs::read(dst.join("node")).unwrap(), b"back-to-file");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_executable_if_changed_reports_mode_repair_as_changed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_test_dir("exec_mode");
+        let script = dir.join("run.sh");
+        assert!(write_executable_if_changed(&script, "#!/bin/sh\necho hi\n").unwrap());
+        assert!(!write_executable_if_changed(&script, "#!/bin/sh\necho hi\n").unwrap());
+
+        // Strip executable bit without changing contents: helper must restore 0o755 and return true.
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&script, perms).unwrap();
+
+        assert!(write_executable_if_changed(&script, "#!/bin/sh\necho hi\n").unwrap());
+        let mode = fs::metadata(&script).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755);
+        assert!(!write_executable_if_changed(&script, "#!/bin/sh\necho hi\n").unwrap());
 
         let _ = fs::remove_dir_all(&dir);
     }

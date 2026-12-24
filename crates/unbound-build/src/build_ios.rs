@@ -4557,6 +4557,8 @@ pub(crate) struct IosXcodeFinalizePlan {
     pub(crate) pod_bin: Option<PathBuf>,
     pub(crate) clean: bool,
     pub(crate) prev_podfile_fingerprint: Option<String>,
+    pub(crate) prev_integrated_pbxproj_blake3: Option<String>,
+    pub(crate) preserved_integrated_pbxproj: bool,
     pub(crate) next_output_state: IosOutputState,
     pub(crate) start: Instant,
 }
@@ -4989,34 +4991,21 @@ pub(crate) fn generate_ios_xcode_project(
             false,
         )?
     };
-    let mut packed_scenes = Vec::with_capacity(scene_paths.len());
-    let mut expected_scene_files: BTreeSet<PathBuf> = BTreeSet::new();
-    for (idx, scene_path) in scene_paths.iter().enumerate() {
-        let udoc_name = format!("{idx}.udoc");
-        if scenes_out_dir.join(&udoc_name).is_file() {
-            packed_scenes.push(format!("scenes/{udoc_name}"));
-            expected_scene_files.insert(PathBuf::from(udoc_name));
-        } else {
-            let unity_name = format!("{idx}.unity");
-            copy_file_if_changed(scene_path, &scenes_out_dir.join(&unity_name))?;
-            packed_scenes.push(format!("scenes/{unity_name}"));
-            expected_scene_files.insert(PathBuf::from(unity_name));
-        }
-    }
-    prune_directory_to_expected(&scenes_out_dir, &expected_scene_files, false)?;
+    let packed_scenes = finalize_packed_ios_scenes(&scene_paths, &scenes_out_dir)?;
 
     // Stage UI default theme via a scratch dir so unchanged ui_default_theme.bin keeps its mtime
     // and is pruned when UI Toolkit assets are removed.
     let ui_theme_dest = data_dir.join("Resources/ui_default_theme.bin");
     if asset_summary.has_ui_toolkit_assets {
         let ui_stage_dir = ios_build_root(&project_unbound_dir).join("ui-theme-stage");
-        let _ = crate::desktop_pack_helpers::stage_ui_default_theme_if_needed(
+        let staged_theme = ui_stage_dir.join("Resources/ui_default_theme.bin");
+        remove_file_if_exists(&staged_theme)?;
+        let staged = crate::desktop_pack_helpers::stage_ui_default_theme_if_needed(
             &project,
             true,
             &ui_stage_dir,
         )?;
-        let staged_theme = ui_stage_dir.join("Resources/ui_default_theme.bin");
-        if staged_theme.is_file() {
+        if staged && staged_theme.is_file() {
             copy_file_if_changed(&staged_theme, &ui_theme_dest)?;
         } else {
             remove_file_if_exists(&ui_theme_dest)?;
@@ -5383,8 +5372,45 @@ pub(crate) fn generate_ios_xcode_project(
     }
     prune_directory_to_expected(&plugins_root, &expected_plugin_files, true)?;
 
+    let pod_bin = match toolchain.as_ref() {
+        Some(tc) => tc.pod_bin.clone(),
+        None if args.pod_install => crate::build_ios_assets::find_pod_executable(),
+        None => None,
+    };
+    let wants_pod_install = !args.no_pod_install
+        && match mode {
+            IosBuildMode::ExportXcodeProject => args.pod_install,
+            IosBuildMode::FullMacOsBuild => {
+                args.pod_install || (pod_bin.is_some() && !args.no_xcodebuild)
+            }
+        };
+    let prev_podfile_fingerprint = prev_output_state
+        .as_ref()
+        .and_then(|s| s.podfile_fingerprint.clone());
+    let prev_integrated_pbxproj_blake3 = prev_output_state
+        .as_ref()
+        .and_then(|s| s.integrated_pbxproj_blake3.clone());
+    let can_preserve_integrated_pbxproj = !args.clean
+        && wants_pod_install
+        && !callbacks.has_postprocess()
+        && !from_build_pipeline
+        && podfile_path.is_file()
+        && xcode_dir.join("Pods").is_dir()
+        && xcode_dir.join("Unity-iPhone.xcworkspace").is_dir()
+        && xcode_dir.join("Podfile.lock").is_file();
+    let pod_pbxproj_guard = if can_preserve_integrated_pbxproj {
+        prev_output_state.as_ref().and_then(|s| {
+            Some((
+                s.raw_pbxproj_blake3.as_deref()?,
+                s.integrated_pbxproj_blake3.as_deref()?,
+            ))
+        })
+    } else {
+        None
+    };
+
     write_unity_ios_runtime_sources(&xcode_dir)?;
-    generate_xcode_project(
+    let generated_xcode = generate_xcode_project_with_pod_guard(
         &xcode_dir,
         &XcodeProjectSpec {
             product_name: &product_name,
@@ -5402,42 +5428,13 @@ pub(crate) fn generate_ios_xcode_project(
             staged_plugins: &staged_plugins,
             needs_native_lib_build_phase: mode == IosBuildMode::ExportXcodeProject,
         },
+        pod_pbxproj_guard,
     )?;
 
     // 6. Invoke Editor Postprocess build callbacks (allows PBXProject / PlistDocument patching
-    //    before `pod install` and `xcodebuild` run). Keep an existing `Pods/` directory intact
-    //    when its Podfile fingerprint matches the previous build so CocoaPods and `xcodebuild`
-    //    stay incremental; otherwise clear stale `Pods/` before postprocessors run.
-    let pod_bin = match toolchain.as_ref() {
-        Some(tc) => tc.pod_bin.clone(),
-        None if args.pod_install => crate::build_ios_assets::find_pod_executable(),
-        None => None,
-    };
-    let wants_pod_install = !args.no_pod_install
-        && match mode {
-            IosBuildMode::ExportXcodeProject => args.pod_install,
-            IosBuildMode::FullMacOsBuild => {
-                args.pod_install || (pod_bin.is_some() && !args.no_xcodebuild)
-            }
-        };
-    let prev_podfile_fingerprint = prev_output_state
-        .as_ref()
-        .and_then(|s| s.podfile_fingerprint.clone());
-    if wants_pod_install && podfile_path.is_file() {
-        let pre_pp_fp = compute_podfile_fingerprint(&xcode_dir, &deployment_target, sdk)?;
-        let pods_likely_reusable = !args.clean
-            && prev_podfile_fingerprint.is_some()
-            && prev_podfile_fingerprint == pre_pp_fp
-            && xcode_dir.join("Pods").is_dir()
-            && xcode_dir.join("Unity-iPhone.xcworkspace").is_dir()
-            && xcode_dir.join("Podfile.lock").is_file();
-        if !pods_likely_reusable {
-            let stale_pods = xcode_dir.join("Pods");
-            if stale_pods.is_dir() {
-                let _ = fs::remove_dir_all(&stale_pods);
-            }
-        }
-    }
+    //    before `pod install` and `xcodebuild` run). `finalize_ios_xcode_project` decides after
+    //    postprocess reconciliation whether CocoaPods `Pods/` + integrated `project.pbxproj` can
+    //    be reused or must be reinstalled.
     if callbacks.has_postprocess() {
         let rt = managed_runtime.get_or_init()?;
         let invoked = invoke_ios_build_callbacks(
@@ -5460,6 +5457,8 @@ pub(crate) fn generate_ios_xcode_project(
         bundle_identifier: bundle_id.clone(),
         deployment_target: deployment_target.clone(),
         podfile_fingerprint: None,
+        raw_pbxproj_blake3: Some(generated_xcode.raw_pbxproj_blake3),
+        integrated_pbxproj_blake3: None,
         exported_managed_fingerprint,
         fallback_bundle_icons: current_fallback_set,
     };
@@ -5484,6 +5483,8 @@ pub(crate) fn generate_ios_xcode_project(
         pod_bin,
         clean: args.clean,
         prev_podfile_fingerprint,
+        prev_integrated_pbxproj_blake3,
+        preserved_integrated_pbxproj: generated_xcode.preserved_integrated_pbxproj,
         next_output_state,
         start,
     }))
@@ -5600,8 +5601,17 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
     }
 
     // 7. CocoaPods install (`--pod-install`, or auto-detected on macOS when `Podfile` + `pod` CLI exist).
+    let pbxproj_path = xcode_dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
     let should_run_pods = podfile_path.is_file() && plan.wants_pod_install;
+    let pbxproj_still_integrated = plan.preserved_integrated_pbxproj
+        && plan
+            .prev_integrated_pbxproj_blake3
+            .as_deref()
+            .is_some_and(|expected| {
+                blake3_file_hex(&pbxproj_path).ok().as_deref() == Some(expected)
+            });
     let pods_up_to_date = !plan.clean
+        && pbxproj_still_integrated
         && current_podfile_fingerprint.is_some()
         && plan.prev_podfile_fingerprint == current_podfile_fingerprint
         && xcode_dir.join("Pods").is_dir()
@@ -5610,6 +5620,7 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
     let mut use_workspace = false;
     if should_run_pods && pods_up_to_date {
         use_workspace = true;
+        final_output_state.integrated_pbxproj_blake3 = plan.prev_integrated_pbxproj_blake3.clone();
         println!("Reused up-to-date CocoaPods workspace (Podfile unchanged)");
     } else if should_run_pods {
         if let Some(pod_bin) = &plan.pod_bin {
@@ -5713,6 +5724,7 @@ pub(crate) fn finalize_ios_xcode_project(plan: &IosXcodeFinalizePlan) -> Result<
             }
             if xcode_dir.join("Unity-iPhone.xcworkspace").is_dir() {
                 use_workspace = true;
+                final_output_state.integrated_pbxproj_blake3 = blake3_file_hex(&pbxproj_path).ok();
                 println!("Generated Unity-iPhone.xcworkspace via CocoaPods");
             }
         } else if plan.pod_install_explicit {
@@ -8038,6 +8050,14 @@ fn resolve_ios_host_publish_paths(
     Ok((abs_props, abs_libs, abs_obj, abs_bin))
 }
 
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
+}
+
 fn compute_ios_aot_input_hash(
     sdk: IosSdk,
     release: bool,
@@ -8046,7 +8066,7 @@ fn compute_ios_aot_input_hash(
     ios_template: Option<&crate::modules::IosPlaybackTemplate>,
 ) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"unbound-ios-aot-v1\0");
+    hasher.update(b"unbound-ios-aot-v2\0");
     hasher.update(&IOS_AOT_CACHE_VERSION.to_le_bytes());
     hash_str(&mut hasher, sdk.dotnet_rid());
     hasher.update(&[u8::from(release)]);
@@ -8063,7 +8083,8 @@ fn compute_ios_aot_input_hash(
         for el in extract_xml_elements(&props_text, tag) {
             let hdr = opening_tag_slice(&el);
             if let Some(inc) = extract_xml_attr(hdr, "Include") {
-                let expanded = inc
+                let unescaped = xml_unescape(&inc);
+                let expanded = unescaped
                     .replace("$(MSBuildThisFileDirectory)", &props_dir_prefix)
                     .replace('\\', "/");
                 let p = PathBuf::from(&expanded);
@@ -8089,11 +8110,48 @@ fn compute_ios_aot_input_hash(
         hash_str(&mut hasher, &tpl.version);
         hash_str(&mut hasher, &hash_dir_contents(&tpl.managed_dir, false)?);
     } else if let Some(host_dir) = host_csproj.parent() {
-        hash_str(&mut hasher, &hash_dir_contents(host_dir, false)?);
+        const EXCLUDE_BUILD_DIRS: &[&str] = &["bin", "obj"];
+        hash_str(
+            &mut hasher,
+            &crate::ios_incremental::hash_dir_contents_excluding(
+                host_dir,
+                false,
+                EXCLUDE_BUILD_DIRS,
+            )?,
+        );
         if let Some(managed_root) = host_dir.parent() {
-            let core_dir = managed_root.join("UnityEngine.CoreModule");
-            if core_dir.is_dir() {
-                hash_str(&mut hasher, &hash_dir_contents(&core_dir, false)?);
+            for rel_dir in ["UnityEngine", "Unbound.ReaderFields", "Unbound.StubGen"] {
+                let d = managed_root.join(rel_dir);
+                hash_str(&mut hasher, rel_dir);
+                hash_str(
+                    &mut hasher,
+                    &crate::ios_incremental::hash_dir_contents_excluding(
+                        &d,
+                        false,
+                        EXCLUDE_BUILD_DIRS,
+                    )?,
+                );
+            }
+            for rel_file in [
+                "TrimRoots.xml",
+                "BinaryFormatterRd.xml",
+                "Directory.Build.props",
+            ] {
+                let f = managed_root.join(rel_file);
+                hash_str(&mut hasher, rel_file);
+                hash_file_into(&mut hasher, &f)?;
+            }
+            if let Some(repo_root) = managed_root.parent() {
+                let profiles_dir = repo_root.join("data/profiles");
+                hash_str(&mut hasher, "data/profiles");
+                hash_str(
+                    &mut hasher,
+                    &crate::ios_incremental::hash_dir_contents_excluding(
+                        &profiles_dir,
+                        false,
+                        EXCLUDE_BUILD_DIRS,
+                    )?,
+                );
             }
         }
     }
@@ -8976,26 +9034,30 @@ fn compute_podfile_fingerprint(
     Ok(Some(hasher.finalize().to_hex().to_string()))
 }
 
-/// Removes raw `.unity` scene copies under `Data/unbound/scenes/` once their baked `.udoc`
-/// counterparts exist (and after script GUID discovery has scanned them), updating `packed_scenes`
-/// to point at the `.udoc` files so standalone iOS `.app` bundles do not ship duplicate scene YAML.
-#[cfg_attr(not(test), allow(dead_code))]
-fn dedup_baked_ios_scenes(unbound_data_dir: &Path, packed_scenes: &mut [String]) -> usize {
-    let mut removed = 0usize;
-    for entry in packed_scenes.iter_mut() {
-        let Some(stem) = entry.strip_suffix(".unity") else {
-            continue;
-        };
-        let udoc_rel = format!("{stem}.udoc");
-        if unbound_data_dir.join(&udoc_rel).is_file() {
-            let unity_file = unbound_data_dir.join(&*entry);
-            if unity_file.is_file() && fs::remove_file(&unity_file).is_ok() {
-                removed += 1;
-            }
-            *entry = udoc_rel;
+/// Finalizes `Data/unbound/scenes/` for the iOS runtime manifest: prefers baked `{idx}.udoc`
+/// scenes produced by `pack_ios_assets_incremental`, falls back to copying raw `{idx}.unity`
+/// via `copy_file_if_changed`, and prunes any stale `.unity`/`.udoc` files from prior builds.
+fn finalize_packed_ios_scenes(
+    scene_paths: &[PathBuf],
+    scenes_out_dir: &Path,
+) -> Result<Vec<String>> {
+    fs::create_dir_all(scenes_out_dir)?;
+    let mut packed_scenes = Vec::with_capacity(scene_paths.len());
+    let mut expected_scene_files: BTreeSet<PathBuf> = BTreeSet::new();
+    for (idx, scene_path) in scene_paths.iter().enumerate() {
+        let udoc_name = format!("{idx}.udoc");
+        if scenes_out_dir.join(&udoc_name).is_file() {
+            packed_scenes.push(format!("scenes/{udoc_name}"));
+            expected_scene_files.insert(PathBuf::from(udoc_name));
+        } else {
+            let unity_name = format!("{idx}.unity");
+            copy_file_if_changed(scene_path, &scenes_out_dir.join(&unity_name))?;
+            packed_scenes.push(format!("scenes/{unity_name}"));
+            expected_scene_files.insert(PathBuf::from(unity_name));
         }
     }
-    removed
+    prune_directory_to_expected(scenes_out_dir, &expected_scene_files, false)?;
+    Ok(packed_scenes)
 }
 
 fn find_first_unity_scene(project_root: &Path) -> Option<PathBuf> {
@@ -10266,12 +10328,17 @@ fn compile_ios_scripts(
         prune_directory_to_expected(out_dir, &expected_out, false)?;
         result.dll_paths = final_dll_paths;
 
-        // Atomically publish the staged cache entry.
-        if managed_cache_dir.exists() {
-            let _ = fs::remove_dir_all(&managed_cache_dir);
-        }
-        if fs::rename(&staging_root, &managed_cache_dir).is_err() {
+        // Atomically publish the staged cache entry without clobbering an already-valid
+        // concurrent entry for the same content-addressed key.
+        if managed_cache_dir.join("meta.json").is_file() {
             let _ = fs::remove_dir_all(&staging_root);
+        } else {
+            if managed_cache_dir.exists() {
+                let _ = fs::remove_dir_all(&managed_cache_dir);
+            }
+            if fs::rename(&staging_root, &managed_cache_dir).is_err() {
+                let _ = fs::remove_dir_all(&staging_root);
+            }
         }
         Ok(result)
     })();
@@ -11152,7 +11219,22 @@ fn pbx_quote(s: &str) -> String {
     }
 }
 
+struct GeneratedXcodeProject {
+    raw_pbxproj_blake3: String,
+    preserved_integrated_pbxproj: bool,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Result<()> {
+    let _ = generate_xcode_project_with_pod_guard(xcode_dir, spec, None)?;
+    Ok(())
+}
+
+fn generate_xcode_project_with_pod_guard(
+    xcode_dir: &Path,
+    spec: &XcodeProjectSpec<'_>,
+    pod_pbxproj_guard: Option<(&str, &str)>,
+) -> Result<GeneratedXcodeProject> {
     let proj_dir = xcode_dir.join("Unity-iPhone.xcodeproj");
     let schemes_dir = proj_dir.join("xcshareddata/xcschemes");
     fs::create_dir_all(&schemes_dir)?;
@@ -11911,7 +11993,18 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         build_number_q = pbx_quote(spec.build_number),
         deployment_target = pbx_quote(spec.deployment_target),
     );
-    write_str_if_changed(&proj_dir.join("project.pbxproj"), &pbxproj)?;
+    let pbxproj_path = proj_dir.join("project.pbxproj");
+    let raw_pbxproj_blake3 = blake3_hex(pbxproj.as_bytes());
+    let preserved_integrated_pbxproj =
+        if let Some((prev_raw_hash, prev_integrated_hash)) = pod_pbxproj_guard {
+            raw_pbxproj_blake3 == prev_raw_hash
+                && blake3_file_hex(&pbxproj_path).ok().as_deref() == Some(prev_integrated_hash)
+        } else {
+            false
+        };
+    if !preserved_integrated_pbxproj {
+        write_str_if_changed(&pbxproj_path, &pbxproj)?;
+    }
 
     let xcscheme = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -11938,7 +12031,10 @@ fn generate_xcode_project(xcode_dir: &Path, spec: &XcodeProjectSpec<'_>) -> Resu
         xml_escape(spec.product_name),
     );
     write_str_if_changed(&schemes_dir.join("Unity-iPhone.xcscheme"), &xcscheme)?;
-    Ok(())
+    Ok(GeneratedXcodeProject {
+        raw_pbxproj_blake3,
+        preserved_integrated_pbxproj,
+    })
 }
 
 // =============================================================================
@@ -12004,15 +12100,15 @@ fn generate_ios_app_icon_catalog_cached(
                 return Ok(());
             }
             let _ = fs::remove_file(&tmp);
-        }
-
-        let tmp_dst = appiconset.join(format!(".Icon-1024.{}.tmp.png", std::process::id()));
-        if resize_icon_to_png(&src_icon, &tmp_dst, 1024, true).is_ok() && tmp_dst.is_file() {
-            copy_file_if_changed(&tmp_dst, &icon_dst)?;
+        } else {
+            let tmp_dst = appiconset.join(format!(".Icon-1024.{}.tmp.png", std::process::id()));
+            if resize_icon_to_png(&src_icon, &tmp_dst, 1024, true).is_ok() && tmp_dst.is_file() {
+                copy_file_if_changed(&tmp_dst, &icon_dst)?;
+                let _ = fs::remove_file(&tmp_dst);
+                return Ok(());
+            }
             let _ = fs::remove_file(&tmp_dst);
-            return Ok(());
         }
-        let _ = fs::remove_file(&tmp_dst);
         // Fallback via macOS `sips` for formats not decoded by the Rust `image` crate (e.g. PSD/TIFF/WebP),
         // then re-run `resize_icon_to_png` so the final 1024x1024 PNG is guaranteed opaque RGB8.
         #[cfg(target_os = "macos")]
@@ -12037,8 +12133,7 @@ fn generate_ios_app_icon_catalog_cached(
                 {
                     let key =
                         blake3_hex(format!("v{IOS_ICON_CACHE_VERSION}:1024:{src_hash}").as_bytes());
-                    let _ = fs::create_dir_all(cache_dir);
-                    let _ = fs::copy(&tmp_out, cache_dir.join(format!("{key}.png")));
+                    let _ = copy_file_if_changed(&tmp_out, &cache_dir.join(format!("{key}.png")));
                 }
                 copy_file_if_changed(&tmp_out, &icon_dst)?;
                 let _ = fs::remove_file(&tmp_out);
@@ -12648,22 +12743,48 @@ PluginImporter:
     }
 
     #[test]
-    fn dedup_baked_ios_scenes_removes_duplicate_unity_only_when_udoc_exists() {
-        let dir = std::env::temp_dir().join(format!("unbound-ios-dedup-{}", std::process::id()));
+    fn finalize_packed_ios_scenes_prefers_baked_udoc_preserves_mtimes_and_prunes_stale() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-finalize-scenes-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
-        let scenes_dir = dir.join("scenes");
+        let src_dir = dir.join("src");
+        let scenes_dir = dir.join("out/scenes");
+        fs::create_dir_all(&src_dir).unwrap();
         fs::create_dir_all(&scenes_dir).unwrap();
-        fs::write(scenes_dir.join("0.unity"), "%YAML 1.1\n").unwrap();
-        fs::write(scenes_dir.join("0.udoc"), b"UDZ1baked").unwrap();
-        fs::write(scenes_dir.join("1.unity"), "%YAML 1.1\n").unwrap();
 
-        let mut packed = vec!["scenes/0.unity".to_string(), "scenes/1.unity".to_string()];
-        let removed = dedup_baked_ios_scenes(&dir, &mut packed);
-        assert_eq!(removed, 1);
+        let s0 = src_dir.join("Main.unity");
+        let s1 = src_dir.join("Fallback.unity");
+        fs::write(&s0, "%YAML 1.1\n--- !u!1 &1\n").unwrap();
+        fs::write(&s1, "%YAML 1.1\n--- !u!1 &2\n").unwrap();
+        // Scene 0 has a baked `.udoc` plus a stale `.unity` leftover; scene 2 is stale.
+        fs::write(scenes_dir.join("0.udoc"), b"UDZ1baked").unwrap();
+        fs::write(scenes_dir.join("0.unity"), "%YAML 1.1\nstale\n").unwrap();
+        fs::write(scenes_dir.join("2.udoc"), b"UDZ1stale").unwrap();
+
+        let packed = finalize_packed_ios_scenes(&[s0.clone(), s1.clone()], &scenes_dir).unwrap();
         assert_eq!(packed, vec!["scenes/0.udoc", "scenes/1.unity"]);
         assert!(!scenes_dir.join("0.unity").exists());
+        assert!(!scenes_dir.join("2.udoc").exists());
         assert!(scenes_dir.join("0.udoc").is_file());
         assert!(scenes_dir.join("1.unity").is_file());
+
+        // Second call preserves mtime of 1.unity.
+        let m1 = fs::metadata(scenes_dir.join("1.unity"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let packed2 = finalize_packed_ios_scenes(&[s0, s1], &scenes_dir).unwrap();
+        assert_eq!(packed2, packed);
+        assert_eq!(
+            m1,
+            fs::metadata(scenes_dir.join("1.unity"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -16684,6 +16805,183 @@ public class Bootstrap
             inc_hashes, clean_hashes,
             "incremental export after edits + deletions must match clean export byte-for-byte"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cocoapods_pbxproj_preservation_and_reintegration_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-pod-pbxproj-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fn make_spec(build_number: &str) -> XcodeProjectSpec<'_> {
+            XcodeProjectSpec {
+                product_name: "PodApp",
+                bundle_id: "com.unbound.podapp",
+                version_name: "1.0.0",
+                build_number,
+                deployment_target: "15.0",
+                team_id: None,
+                has_google_service_plist: false,
+                has_managed_aot: false,
+                has_physx: false,
+                compile_launch_storyboard: true,
+                compile_asset_catalog: true,
+                fallback_bundle_icons: &[],
+                staged_plugins: &[],
+                needs_native_lib_build_phase: false,
+            }
+        }
+
+        // 1. Initial raw generation produces raw project.pbxproj.
+        let g1 = generate_xcode_project_with_pod_guard(&dir, &make_spec("1"), None).unwrap();
+        assert!(!g1.preserved_integrated_pbxproj);
+        let pbx_path = dir.join("Unity-iPhone.xcodeproj/project.pbxproj");
+        let raw_text = fs::read_to_string(&pbx_path).unwrap();
+        assert_eq!(g1.raw_pbxproj_blake3, blake3_hex(raw_text.as_bytes()));
+
+        // Simulate `pod install` injecting Pods xcconfig + `[CP] Embed Pods Frameworks` into project.pbxproj.
+        let integrated_text = format!(
+            "{raw_text}\n/* CocoaPods: Pods-Unity-iPhone.release.xcconfig [CP] Embed Pods Frameworks */\n"
+        );
+        fs::write(&pbx_path, &integrated_text).unwrap();
+        let integrated_hash = blake3_hex(integrated_text.as_bytes());
+        let integrated_mtime = fs::metadata(&pbx_path).unwrap().modified().unwrap();
+
+        // 2. Unchanged raw inputs + matching on-disk integrated pbxproj -> preserve file & exact mtime.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let g2 = generate_xcode_project_with_pod_guard(
+            &dir,
+            &make_spec("1"),
+            Some((&g1.raw_pbxproj_blake3, &integrated_hash)),
+        )
+        .unwrap();
+        assert!(g2.preserved_integrated_pbxproj);
+        assert_eq!(fs::read_to_string(&pbx_path).unwrap(), integrated_text);
+        assert_eq!(
+            fs::metadata(&pbx_path).unwrap().modified().unwrap(),
+            integrated_mtime
+        );
+
+        // 3. Changing raw inputs (e.g. build number) must rewrite raw project.pbxproj and force re-integration.
+        let g3 = generate_xcode_project_with_pod_guard(
+            &dir,
+            &make_spec("2"),
+            Some((&g1.raw_pbxproj_blake3, &integrated_hash)),
+        )
+        .unwrap();
+        assert!(!g3.preserved_integrated_pbxproj);
+        let rewritten = fs::read_to_string(&pbx_path).unwrap();
+        assert!(!rewritten.contains("[CP] Embed Pods Frameworks"));
+        assert!(rewritten.contains("CURRENT_PROJECT_VERSION = 2;"));
+
+        // 4. Tampered on-disk pbxproj (does not match prev integrated hash) must also rewrite raw pbxproj.
+        fs::write(&pbx_path, "/* tampered */").unwrap();
+        let g4 = generate_xcode_project_with_pod_guard(
+            &dir,
+            &make_spec("1"),
+            Some((&g1.raw_pbxproj_blake3, &integrated_hash)),
+        )
+        .unwrap();
+        assert!(!g4.preserved_integrated_pbxproj);
+        assert_eq!(fs::read_to_string(&pbx_path).unwrap(), raw_text);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compute_ios_aot_input_hash_invalidates_on_engine_trim_roots_and_escaped_paths() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-ios-aot-hash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let managed = root.join("managed");
+        let host_dir = managed.join("Unbound.IosHost");
+        let engine_dir = managed.join("UnityEngine");
+        let profiles_dir = root.join("data/profiles");
+        let props_dir = root.join("out/A & B");
+        fs::create_dir_all(&host_dir).unwrap();
+        fs::create_dir_all(&engine_dir).unwrap();
+        fs::create_dir_all(engine_dir.join("obj")).unwrap();
+        fs::create_dir_all(&profiles_dir).unwrap();
+        fs::create_dir_all(&props_dir).unwrap();
+
+        let host_csproj = host_dir.join("Unbound.IosHost.csproj");
+        fs::write(&host_csproj, "<Project />").unwrap();
+        fs::write(engine_dir.join("Engine.cs"), "class E { int v = 1; }").unwrap();
+        fs::write(engine_dir.join("obj/noise.txt"), "obj-v1").unwrap();
+        fs::write(
+            managed.join("TrimRoots.xml"),
+            "<linker><assembly fullname=\"A\"/></linker>",
+        )
+        .unwrap();
+        fs::write(
+            managed.join("BinaryFormatterRd.xml"),
+            "<Directives><Application/></Directives>",
+        )
+        .unwrap();
+        fs::write(managed.join("Directory.Build.props"), "<Project />").unwrap();
+        fs::write(profiles_dir.join("class-ids.jsonl"), "{\"id\":1}\n").unwrap();
+
+        let game_dll = props_dir.join("Game&Core.dll");
+        fs::write(&game_dll, b"dll-v1").unwrap();
+        let props_path = props_dir.join("ios_game.props");
+        fs::write(
+            &props_path,
+            "<Project><ItemGroup><Reference Include=\"$(MSBuildThisFileDirectory)Game&amp;Core.dll\" /></ItemGroup></Project>",
+        )
+        .unwrap();
+
+        let h0 = compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+            .unwrap();
+
+        // Editing obj/ build artifacts must NOT churn the AOT input hash.
+        fs::write(engine_dir.join("obj/noise.txt"), "obj-v2").unwrap();
+        let h_obj =
+            compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+                .unwrap();
+        assert_eq!(h0, h_obj, "obj/ build noise must not invalidate AOT hash");
+
+        // Editing XML-escaped DLL path (`Game&Core.dll`) MUST invalidate the hash.
+        fs::write(&game_dll, b"dll-v2").unwrap();
+        let h_dll =
+            compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+                .unwrap();
+        assert_ne!(
+            h0, h_dll,
+            "editing XML-escaped Reference DLL must invalidate hash"
+        );
+
+        // Editing managed/UnityEngine/*.cs MUST invalidate the hash.
+        fs::write(engine_dir.join("Engine.cs"), "class E { int v = 2; }").unwrap();
+        let h_eng =
+            compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+                .unwrap();
+        assert_ne!(
+            h_dll, h_eng,
+            "editing managed/UnityEngine must invalidate hash"
+        );
+
+        // Editing managed/TrimRoots.xml MUST invalidate the hash.
+        fs::write(
+            managed.join("TrimRoots.xml"),
+            "<linker><assembly fullname=\"B\"/></linker>",
+        )
+        .unwrap();
+        let h_trim =
+            compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+                .unwrap();
+        assert_ne!(h_eng, h_trim, "editing TrimRoots.xml must invalidate hash");
+
+        // Editing data/profiles/ MUST invalidate the hash.
+        fs::write(profiles_dir.join("class-ids.jsonl"), "{\"id\":2}\n").unwrap();
+        let h_prof =
+            compute_ios_aot_input_hash(IosSdk::Device, true, &props_path, &host_csproj, None)
+                .unwrap();
+        assert_ne!(h_trim, h_prof, "editing data/profiles must invalidate hash");
 
         let _ = fs::remove_dir_all(&root);
     }
