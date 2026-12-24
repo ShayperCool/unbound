@@ -13,6 +13,21 @@
 //! - Windows: `<OutDir>/<ProductName>/` (`<Executable>.exe` (slim native `unbound-player.exe`),
 //!   `<Executable>_Data/{boot.ubc,pack_index.json,shaders.ushader,manifest.json,managed,facades,Assemblies,Plugins,StreamingAssets,Resources,dotnet,scenes,assets,ProjectSettings}`)
 
+#[path = "desktop_incremental.rs"]
+pub(crate) mod desktop_incremental;
+
+use self::desktop_incremental::{
+    BundleSyncSession, CachedIlPassManifest, CachedRpGlobalsManifest, CachedScriptedItemManifest,
+    CachedScriptedItemOutcome, CachedSynthesizedRpGlobal, DESKTOP_ICON_CACHE_VERSION,
+    DESKTOP_IL_CACHE_VERSION, DESKTOP_PLAYER_BIN_CACHE_VERSION,
+    DESKTOP_PROJECT_SETTINGS_CACHE_VERSION, DESKTOP_RESOURCE_CACHE_VERSION,
+    DESKTOP_RP_GLOBAL_CACHE_VERSION, DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
+    DESKTOP_UDOC_CACHE_VERSION, DesktopCacheLayout, UdocCacheHeader,
+    compute_editor_bake_env_fingerprint, encode_udoc_cache_entry, fingerprint_dll_directory,
+    hash_file_blake3, hash_files_parallel, read_audio_cache_header, read_audio_cache_payload,
+    read_udoc_cache_header, read_udoc_cache_payload, snapshot_generated_shaders,
+    try_load_il_cache_entry, validate_udoc_deps_and_key, write_bytes_atomic,
+};
 use crate::asset_discovery::{
     AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment,
     has_native_bundle_segment, has_test_segment, is_excluded_runtime_asset,
@@ -66,13 +81,13 @@ pub const DESKTOP_STANDALONE_FORMAT: &str = "unbound-desktop-standalone-v2";
 const DESKTOP_PACK_INDEX_VERSION: u32 = 1;
 
 /// Cache format version for host-baked desktop `.umesh` blobs.
-const DESKTOP_UMESH_CACHE_VERSION: u32 = 3;
+const DESKTOP_UMESH_CACHE_VERSION: u32 = 4;
 
 /// Cache format version for host-baked desktop BCn/HDR `.utex` textures.
-const DESKTOP_UTEX_CACHE_VERSION: u32 = 3;
+const DESKTOP_UTEX_CACHE_VERSION: u32 = 4;
 
 /// Cache format version for host-baked desktop standalone audio blobs (Ogg Vorbis / FSB5).
-const DESKTOP_AUDIO_CACHE_VERSION: u32 = 3;
+const DESKTOP_AUDIO_CACHE_VERSION: u32 = 4;
 
 /// Cache format version for R2R-stripped IL-only `.NET` CoreCLR BCL assemblies.
 const DESKTOP_DOTNET_IL_CACHE_VERSION: u32 = 2;
@@ -204,6 +219,8 @@ pub struct DesktopBuildArgs {
     pub run_build_callbacks: bool,
     /// Disable Editor build callbacks even when Editor scripts/plugins implement them.
     pub no_build_callbacks: bool,
+    /// Wipe incremental build caches and output staging for this target before building cleanly.
+    pub clean: bool,
 }
 
 /// Structured result produced by [`build_desktop`].
@@ -757,27 +774,38 @@ pub(crate) fn build_desktop_with_runtime(
     }
 
     println!(
-        "Building standalone {} player ({config_label}, {DESKTOP_STANDALONE_FORMAT}) for '{}' ({bundle_id}) -> {}",
+        "Building standalone {} player ({config_label}, {DESKTOP_STANDALONE_FORMAT}{}) for '{}' ({bundle_id}) -> {}",
         args.target.as_str(),
+        if args.clean { ", clean" } else { "" },
         product_name,
         paths.bundle_root.display()
     );
 
-    // Prepare clean bundle directory tree (refuse replacing a symlink target).
-    if let Ok(meta) = fs::symlink_metadata(&paths.bundle_root) {
-        if meta.file_type().is_symlink() {
-            bail!(
-                "refusing to remove symlink at output bundle path '{}'",
-                paths.bundle_root.display()
-            );
+    let cache = DesktopCacheLayout::new(&project.unbound_dir(), args.target);
+    if args.clean {
+        cache.wipe_target_cache()?;
+        let compile_cache = project
+            .unbound_dir()
+            .join("DesktopPlayerScriptAssemblies")
+            .join(args.target.as_str())
+            .join(if is_dev { "dev" } else { "release" });
+        if compile_cache.exists() {
+            let _ = fs::remove_dir_all(&compile_cache);
         }
-        fs::remove_dir_all(&paths.bundle_root).with_context(|| {
-            format!(
-                "removing previous bundle at {}",
-                paths.bundle_root.display()
-            )
-        })?;
     }
+    let canonical_bundle_root = resolve_lexically_against_existing_ancestor(&paths.bundle_root)?;
+    let mut sync = BundleSyncSession::open(
+        &cache,
+        &paths.bundle_root,
+        &canonical_bundle_root,
+        args.target,
+        &product_name,
+        &paths.executable_name,
+        is_dev,
+        &project.version.to_string(),
+        args.clean,
+    )?;
+
     if let Some(parent) = paths.executable_path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -836,7 +864,8 @@ pub(crate) fn build_desktop_with_runtime(
     }
 
     // 2. Compile managed player scripts, stage UnityEngine facades + precompiled desktop managed
-    //    plugins, apply Cecil IL passes, and collect prebaked assembly & initializer metadata.
+    //    plugins, apply Cecil IL passes (content-hash cached), and collect prebaked assembly &
+    //    initializer metadata.
     let (
         desktop_assemblies,
         compiled_assemblies,
@@ -862,16 +891,22 @@ pub(crate) fn build_desktop_with_runtime(
             &args.extra_scripting_defines,
             &paths,
             &playback.managed_dir,
+            &cache,
+            &mut sync,
             &mut managed_runtime,
         )?
     };
 
-    // 3. Stage & index reachable scenes and assets, then populate RenderPipelineGlobalSettings
-    //    (e.g. URP SSAO shaders & BlueNoise textures) and run Editor ScriptedImporters
-    //    (`.shadergraph` -> `GeneratedShaders/*.shader`, `.inputactions` -> Unity YAML)
-    //    BEFORE shader precompilation and `.udoc` / `.utex` baking.
-    let mut pack_result =
-        stage_desktop_scenes_and_assets(&project, &discovered, &resolved_scenes, &paths.data_dir)?;
+    // 3. Index reachable scenes and assets (deferring raw YAML/scene/baked-asset copies until
+    //    baking), then populate RenderPipelineGlobalSettings and run Editor ScriptedImporters
+    //    (both content-hash cached) BEFORE shader precompilation and `.udoc` / `.utex` baking.
+    let mut pack_result = stage_desktop_scenes_and_assets_inner(
+        &project,
+        &discovered,
+        &resolved_scenes,
+        &paths.data_dir,
+        true,
+    )?;
     let mut extra_shader_files: Vec<PathBuf> = discovered
         .all_reachable_files
         .iter()
@@ -895,6 +930,7 @@ pub(crate) fn build_desktop_with_runtime(
             &callback_preloaded_assets,
             &mut pack_result,
             &mut extra_shader_files,
+            Some(&mut sync),
         )?;
     let _ = crate::desktop_pack_helpers::stage_ui_toolkit_text_references(
         &project,
@@ -903,58 +939,46 @@ pub(crate) fn build_desktop_with_runtime(
         &paths.data_dir,
         &mut pack_result,
         &mut extra_shader_files,
+        Some(&mut sync),
     )?;
     let mut synthesized_rp_globals: Vec<(String, String, i64)> = Vec::new();
     let mut sico_hierarchy_overrides: HashMap<Guid, PathBuf> = HashMap::new();
-    struct TempDirCleanup(PathBuf);
-    impl Drop for TempDirCleanup {
-        fn drop(&mut self) {
-            if self.0.exists() {
-                let _ = fs::remove_dir_all(&self.0);
-            }
-        }
-    }
-    let sico_hierarchy_scratch = TempDirCleanup(
-        std::env::temp_dir().join(format!("unbound-desktop-sico-hier-{}", std::process::id())),
-    );
     if !args.skip_scripts {
         let needs_editor_bake = !collect_rp_global_settings_guids(&project).is_empty()
             || crate::desktop_pack_helpers::project_uses_custom_render_pipeline(&project)
             || has_desktop_scripted_importer_assets(&asset_db, &project_root, &pack_result.assets);
-        if needs_editor_bake && !editor_domain_prepared {
-            if let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime {
-                let prep = crate::build_callbacks::prepare_editor_build_callbacks(
-                    &project,
-                    callback_platform,
-                    None,
-                    &[],
-                    true,
-                    false,
-                    false,
-                    owned_slot,
-                )?;
-                editor_domain_prepared = prep.editor_domain_loaded;
-            }
-        }
-        if editor_domain_prepared && let Some(rt) = managed_runtime.as_ref() {
-            synthesized_rp_globals = bake_desktop_rp_global_settings(
-                rt,
+        if needs_editor_bake {
+            let editor_env_fp =
+                compute_editor_bake_env_fingerprint(&project, &paths.assemblies_dir);
+            synthesized_rp_globals = bake_desktop_rp_global_settings_incremental(
+                &mut managed_runtime,
+                &mut editor_domain_prepared,
+                callback_platform,
                 &project,
                 &asset_db,
                 &discovered,
                 &paths.data_dir,
+                args.target,
+                &cache,
+                &editor_env_fp,
                 &mut pack_result,
                 &mut extra_shader_files,
+                &mut sync,
             )?;
-            sico_hierarchy_overrides = bake_desktop_scripted_importer_assets(
-                rt,
+            sico_hierarchy_overrides = bake_desktop_scripted_importer_assets_incremental(
+                &mut managed_runtime,
+                &mut editor_domain_prepared,
+                callback_platform,
                 &project,
                 &asset_db,
                 &discovered,
                 &paths.data_dir,
-                &sico_hierarchy_scratch.0,
+                args.target,
+                &cache,
+                &editor_env_fp,
                 &mut pack_result,
                 &mut extra_shader_files,
+                &mut sync,
             )?;
         }
     }
@@ -970,15 +994,30 @@ pub(crate) fn build_desktop_with_runtime(
     crate::package_gate::verify_player_outputs(&project, &post_pack_sources)?;
 
     let shader_bundle_path = paths.data_dir.join("shaders.ushader");
-    let shader_summary = precompile_project_shaders(
+    fs::create_dir_all(&cache.target_cache_dir)?;
+    let tmp_shader_bundle = cache
+        .target_cache_dir
+        .join(format!(".shaders-tmp-{}.ushader", std::process::id()));
+    let shader_summary_res = precompile_project_shaders(
         &project,
         &PrecompileTarget {
             target_name: "Standalone",
             device,
             extra_shader_files,
         },
-        &shader_bundle_path,
-    )?;
+        &tmp_shader_bundle,
+    );
+    let shader_summary = match shader_summary_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_shader_bundle);
+            return Err(err);
+        }
+    };
+    let shader_sync_res =
+        sync.sync_file_from_source(&shader_bundle_path, &tmp_shader_bundle, None, false);
+    let _ = fs::remove_file(&tmp_shader_bundle);
+    shader_sync_res?;
     println!(
         "Precompiled {} desktop shader(s) ({} variant(s), {} compute kernel(s), {:.2} MB{})",
         shader_summary.shader_count,
@@ -994,31 +1033,50 @@ pub(crate) fn build_desktop_with_runtime(
     merge_precompiled_shader_headers(&shader_bundle_path, &mut pack_result.shader_headers)?;
     crate::desktop_pack_helpers::reconcile_shadergraph_entries(&mut pack_result);
 
-    // 4a. Bake models (.umesh v3), pre-flatten YAML/scenes (.udoc LZ4), and BCn/HDR textures (.utex v3).
-    bake_desktop_models(
+    // 4a. Bake models (.umesh v3), pre-flatten YAML/scenes (.udoc LZ4), BCn/HDR textures
+    //     (.utex v3), and audio clips — all per-asset content-hash cached and diff-synced.
+    bake_desktop_models_inner(
         &project,
         &asset_db,
         &paths.data_dir,
+        args.target,
+        &cache.umesh_dir,
         &mut pack_result.assets,
+        Some(&mut sync),
     )?;
-    bake_desktop_yaml_documents(
+    bake_desktop_yaml_documents_inner(
         &asset_db,
         &paths.data_dir,
         &sico_hierarchy_overrides,
+        &pack_result.staged_sources,
+        Some(&cache.udoc_dir),
         &mut pack_result.scenes,
         &mut pack_result.assets,
+        Some(&mut sync),
     )?;
-    drop(sico_hierarchy_scratch);
-    bake_desktop_textures(&project, &paths.data_dir, &mut pack_result.assets)?;
+    bake_desktop_textures_inner(
+        &project,
+        &paths.data_dir,
+        args.target,
+        &cache.utex_dir,
+        &mut pack_result.assets,
+        Some(&mut sync),
+    )?;
     let audio_settings = DesktopAudioSettings::from(
         &unbound_runtime::audio::ProjectAudioSettings::read(&project_root),
     );
-    bake_desktop_audio(
+    bake_desktop_audio_inner(
         &project,
         &paths.data_dir,
+        args.target,
+        &cache.audio_dir,
         audio_settings.sample_rate,
         &mut pack_result.assets,
+        Some(&mut sync),
     )?;
+    // Sync all remaining non-baked runtime assets (fonts, UXML/USS/TSS, TextAssets, LightingData,
+    // LightProbes, etc.) directly from their project/cached sources into `<Data>/`.
+    sync_remaining_raw_desktop_assets(&pack_result, &paths.data_dir, &mut sync)?;
 
     // 4a2. Append `unbound-compat.json` GUID alias rows after all baking so replaced `com.unbound.*`
     //      package assets and shaders resolve by their original Unity GUIDs at runtime.
@@ -1029,23 +1087,27 @@ pub(crate) fn build_desktop_with_runtime(
     );
 
     // 4b. Bake `ProjectSettings/*.asset` into `<Data>/ProjectSettings/*.asset.udoc`.
-    let project_settings_docs = bake_project_settings_docs(&project_root, &paths.data_dir)?;
+    let project_settings_docs =
+        bake_project_settings_docs_incremental(&project_root, &paths.data_dir, &cache, &mut sync)?;
 
     // 4c. Bake built-in `LegacyRuntime.ttf` and UI Toolkit default theme subset into `<Data>/Resources/`.
-    stage_builtin_legacy_font(&project, &paths.data_dir)?;
-    let _ = crate::desktop_pack_helpers::stage_ui_default_theme(
+    stage_builtin_legacy_font_incremental(&project, &paths.data_dir, &cache, &mut sync)?;
+    let _ = crate::desktop_pack_helpers::stage_ui_default_theme_incremental(
         &project,
         &pack_result.assets,
         &paths.data_dir,
+        &cache,
+        &mut sync,
     )?;
 
     // 4d. Stage StreamingAssets (project + build processor callbacks + Addressables).
-    let streaming_count = stage_desktop_streaming_assets(
+    let streaming_count = stage_desktop_streaming_assets_incremental(
         &project_root,
         &project,
         args.target,
         &additional_streaming_assets,
         &paths.streaming_assets_dir,
+        &mut sync,
     )?;
 
     // 5. Write `<Data>/pack_index.json` and binary `<Data>/boot.ubc` (`UBC1` v100).
@@ -1058,9 +1120,11 @@ pub(crate) fn build_desktop_with_runtime(
         audio_settings,
         shader_headers: pack_result.shader_headers.clone(),
     };
-    fs::write(
-        paths.data_dir.join("pack_index.json"),
-        serde_json::to_vec(&pack_index)?,
+    sync.sync_file_from_bytes(
+        &paths.data_dir.join("pack_index.json"),
+        &serde_json::to_vec(&pack_index)?,
+        None,
+        false,
     )?;
 
     let mut boot_cfg = DesktopBootConfig {
@@ -1099,51 +1163,61 @@ pub(crate) fn build_desktop_with_runtime(
         is_dev,
         &args.extra_scripting_defines,
     );
-    fs::write(paths.data_dir.join("boot.ubc"), boot_cfg.encode_ubc1())?;
+    sync.sync_file_from_bytes(
+        &paths.data_dir.join("boot.ubc"),
+        &boot_cfg.encode_ubc1(),
+        None,
+        false,
+    )?;
 
-    // 6. Stage slim native `unbound-player` binary directly as `<ProductName>[.exe]` (stripping
-    //    debug info only for local host release builds), slim `managed-player/`, and target CoreCLR `dotnet/`.
-    stage_player_binary(
+    // 6. Stage slim native `unbound-player` binary (including Windows PE resource patching when
+    //    targeting Windows), slim `managed-player/`, and target CoreCLR `dotnet/`.
+    stage_player_binary_incremental(
+        &project_root,
+        &project,
         &paths,
         args.target,
         &playback.player_binary,
+        &product_name,
+        &version,
         is_dev,
         playback.from_template,
+        &cache,
+        &mut sync,
     )?;
-    stage_managed_player(
+    stage_managed_player_incremental(
         &paths,
         args.target,
         &playback.managed_dir,
         is_dev,
         playback.from_template,
+        &cache,
+        &mut sync,
     )?;
-    stage_bundled_dotnet(
+    stage_bundled_dotnet_incremental(
         &playback.dotnet_dir,
         args.target,
         &paths.dotnet_dir,
         !is_dev,
         Some(&mut managed_runtime),
+        &mut sync,
     )?;
 
     // 7. Pure-Rust cross-OS icon/metadata injection and macOS `.app` bundle metadata (zero wrapper scripts!).
-    stage_window_icon(&project_root, &project, &paths.data_dir);
-    if args.target == DesktopTarget::Windows {
-        patch_windows_player_executable(
+    stage_window_icon_incremental(&project_root, &project, &paths.data_dir, &cache, &mut sync);
+    let icon_file = if args.target == DesktopTarget::Macos {
+        stage_macos_app_icon_incremental(
             &project_root,
             &project,
-            &paths,
-            &product_name,
-            &version,
-            is_dev,
-        )?;
-    }
-    let icon_file = if args.target == DesktopTarget::Macos {
-        stage_macos_app_icon(&project_root, &project, &paths.resources_dir)
+            &paths.resources_dir,
+            &cache,
+            &mut sync,
+        )
     } else {
         None
     };
     if args.target == DesktopTarget::Macos {
-        write_macos_bundle_metadata(
+        write_macos_bundle_metadata_incremental(
             &paths,
             &MacosPlistMetadata {
                 product_name: product_name.clone(),
@@ -1153,6 +1227,7 @@ pub(crate) fn build_desktop_with_runtime(
                 min_macos_version,
                 icon_file,
             },
+            &mut sync,
         )?;
     }
 
@@ -1162,7 +1237,6 @@ pub(crate) fn build_desktop_with_runtime(
         fs::canonicalize(&paths.executable_path).unwrap_or_else(|_| paths.executable_path.clone());
     let scene_paths: Vec<String> = resolved_scenes.iter().map(|(p, _)| p.clone()).collect();
     let packed_assets = pack_index.scenes.len() + pack_index.assets.len() + streaming_count;
-    let duration_ms = started.elapsed().as_millis() as u64;
 
     let manifest = json!({
         "format": DESKTOP_STANDALONE_FORMAT,
@@ -1179,18 +1253,72 @@ pub(crate) fn build_desktop_with_runtime(
         "shaderVariantCount": shader_summary.variant_count,
         "executable": paths.executable_name,
     });
-    fs::write(
-        paths.data_dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
+    sync.sync_file_from_bytes(
+        &paths.data_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest)?.as_bytes(),
+        None,
+        false,
     )?;
 
-    // Ad-hoc sign the completed macOS `.app` bundle on macOS hosts after all bundle files
-    // (`Contents/MacOS/<Executable>`, `Info.plist`, `PkgInfo`, and `Contents/Resources/**`)
-    // have been written so `codesign --verify --deep --strict` passes without re-signing
-    // nested already-signed `.NET` dylibs.
-    if args.target == DesktopTarget::Macos {
-        sign_macos_app_bundle(&paths.bundle_root)?;
+    // Prune any stale files (deleted scenes, assets, scripts, StreamingAssets, plugins, icons)
+    // and empty non-structural directories so incremental outputs match a clean build identically.
+    let mut structural_dirs = vec![
+        paths.data_dir.clone(),
+        paths.managed_dir.clone(),
+        paths.facades_dir.clone(),
+        paths.assemblies_dir.clone(),
+        paths.plugins_dir.clone(),
+        paths.streaming_assets_dir.clone(),
+        paths.dotnet_dir.clone(),
+        paths.data_dir.join("scenes"),
+        paths.data_dir.join("ProjectSettings"),
+    ];
+    if let Some(ref contents) = paths.contents_dir {
+        structural_dirs.push(contents.clone());
+        structural_dirs.push(contents.join("MacOS"));
+        structural_dirs.push(paths.resources_dir.clone());
     }
+    let preserve_codesig: &[&str] = if cfg!(target_os = "macos")
+        && args.target == DesktopTarget::Macos
+        && !sync.bundle_mutated()
+    {
+        &["Contents/_CodeSignature/CodeResources"]
+    } else {
+        &[]
+    };
+    sync.prune_stale_files(&structural_dirs, preserve_codesig)?;
+
+    // Ad-hoc sign the completed macOS `.app` bundle on macOS hosts when any file in the bundle
+    // changed (or `_CodeSignature/CodeResources` is absent) so `codesign --verify --deep --strict`
+    // passes without re-signing nested already-signed `.NET` dylibs.
+    if args.target == DesktopTarget::Macos {
+        let codesig_path = paths
+            .bundle_root
+            .join("Contents/_CodeSignature/CodeResources");
+        if cfg!(target_os = "macos") {
+            if sync.bundle_mutated() || !codesig_path.is_file() {
+                sign_macos_app_bundle(&paths.bundle_root)?;
+                if codesig_path.is_file() {
+                    sync.record_written_file(&codesig_path, None, false)?;
+                }
+            } else if sync.retain_unchanged(&codesig_path).is_err() {
+                sync.record_written_file(&codesig_path, None, false)?;
+            }
+        }
+    }
+
+    // Persist incremental bundle manifest strictly under `<project-data>/desktop-build/manifests/`
+    // (ZERO cache/manifest files inside the shipped standalone output bundle).
+    sync.save_manifest()?;
+
+    if sync.is_incremental_reuse() {
+        println!(
+            "Incremental bundle sync: {} reused, {} written, {} pruned",
+            sync.stats.reused_files, sync.stats.written_files, sync.stats.pruned_files
+        );
+    }
+
+    let duration_ms = started.elapsed().as_millis() as u64;
 
     if callbacks_state.has_postprocess() {
         let rt = managed_runtime.get_or_init()?;
@@ -1469,19 +1597,44 @@ pub(crate) struct DesktopPackResult {
     pub(crate) assets: Vec<DesktopPackedAsset>,
     pub(crate) shader_guids: BTreeMap<String, String>,
     pub(crate) shader_headers: BTreeMap<String, String>,
+    /// Maps a pack-relative path (e.g. `scenes/0.unity` or `assets/Assets/Foo.mat`) to the
+    /// authoritative source file on disk (either the project file or a cached Editor-baked YAML)
+    /// so incremental builds avoid writing temporary raw YAML files into `<Data>/`.
+    pub(crate) staged_sources: HashMap<String, PathBuf>,
 }
 
+impl DesktopPackResult {
+    pub(crate) fn source_path_for(&self, pack_rel: &str, data_dir: &Path) -> PathBuf {
+        self.staged_sources
+            .get(pack_rel)
+            .cloned()
+            .unwrap_or_else(|| data_dir.join(pack_rel))
+    }
+}
+
+#[cfg(test)]
 fn stage_desktop_scenes_and_assets(
     project: &Project,
     discovered: &crate::asset_discovery::DiscoveredAssets,
     resolved_scenes: &[(String, String)],
     data_dir: &Path,
 ) -> Result<DesktopPackResult> {
+    stage_desktop_scenes_and_assets_inner(project, discovered, resolved_scenes, data_dir, false)
+}
+
+fn stage_desktop_scenes_and_assets_inner(
+    project: &Project,
+    discovered: &crate::asset_discovery::DiscoveredAssets,
+    resolved_scenes: &[(String, String)],
+    data_dir: &Path,
+    defer_all_disk_copies: bool,
+) -> Result<DesktopPackResult> {
     let scenes_dir = data_dir.join("scenes");
     fs::create_dir_all(&scenes_dir)?;
 
     let mut packed_scenes = Vec::with_capacity(resolved_scenes.len());
     let mut scene_file_set = BTreeSet::new();
+    let mut staged_sources = HashMap::new();
     for (idx, (unity_path, guid)) in resolved_scenes.iter().enumerate() {
         let src = project.root.join(unity_path);
         if !src.is_file() {
@@ -1489,8 +1642,12 @@ fn stage_desktop_scenes_and_assets(
         }
         scene_file_set.insert(src.clone());
         let pack_rel = format!("scenes/{idx}.unity");
-        fs::copy(&src, data_dir.join(&pack_rel))
-            .with_context(|| format!("staging scene {}", src.display()))?;
+        if defer_all_disk_copies {
+            staged_sources.insert(pack_rel.clone(), src);
+        } else {
+            fs::copy(&src, data_dir.join(&pack_rel))
+                .with_context(|| format!("staging scene {}", src.display()))?;
+        }
         packed_scenes.push(DesktopPackedScene {
             build_index: idx,
             unity_path: unity_path.clone(),
@@ -1505,6 +1662,7 @@ fn stage_desktop_scenes_and_assets(
         assets: Vec::new(),
         shader_guids: BTreeMap::new(),
         shader_headers: BTreeMap::new(),
+        staged_sources,
     };
     let mut seen_guids = BTreeSet::new();
 
@@ -1512,7 +1670,7 @@ fn stage_desktop_scenes_and_assets(
         if scene_file_set.contains(asset_path) {
             continue;
         }
-        stage_desktop_asset_entry(
+        stage_desktop_asset_entry_inner(
             project,
             discovered,
             asset_path,
@@ -1520,6 +1678,7 @@ fn stage_desktop_scenes_and_assets(
             standalone_lighting,
             &mut seen_guids,
             &mut pack_result,
+            defer_all_disk_copies,
         )?;
     }
 
@@ -1530,6 +1689,7 @@ fn stage_desktop_scenes_and_assets(
     Ok(pack_result)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_desktop_asset_entry(
     project: &Project,
     discovered: &crate::asset_discovery::DiscoveredAssets,
@@ -1538,6 +1698,30 @@ pub(crate) fn stage_desktop_asset_entry(
     standalone_lighting: unbound_compat::LightingEncodings,
     seen_guids: &mut BTreeSet<String>,
     pack_result: &mut DesktopPackResult,
+    sync: Option<&mut BundleSyncSession>,
+) -> Result<bool> {
+    stage_desktop_asset_entry_inner(
+        project,
+        discovered,
+        asset_path,
+        data_dir,
+        standalone_lighting,
+        seen_guids,
+        pack_result,
+        sync.is_some(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_desktop_asset_entry_inner(
+    project: &Project,
+    discovered: &crate::asset_discovery::DiscoveredAssets,
+    asset_path: &Path,
+    data_dir: &Path,
+    standalone_lighting: unbound_compat::LightingEncodings,
+    seen_guids: &mut BTreeSet<String>,
+    pack_result: &mut DesktopPackResult,
+    defer_all_disk_copies: bool,
 ) -> Result<bool> {
     if !asset_path.is_file()
         || is_excluded_runtime_asset(asset_path)
@@ -1636,16 +1820,24 @@ pub(crate) fn stage_desktop_asset_entry(
     ensure_safe_relative_path(Path::new(&pack_rel))?;
 
     // Models, textures, and audio clips are baked directly from their source paths into
-    // `.umesh`/`.utex`/`.ogg`/`.fsb` (never leaving raw `.fbx`/`.psd`/`.wav` copies behind);
-    // all other assets copy to `<Data>/`.
+    // `.umesh`/`.utex`/`.ogg`/`.fsb` (never leaving raw `.fbx`/`.psd`/`.wav` copies behind).
+    // When incremental staging is active (`defer_all_disk_copies`), all remaining assets are
+    // recorded in `staged_sources` and either baked to `.udoc`/`.sico` or diff-synced into
+    // `<Data>/` after baking so no temporary raw YAML copies are written and deleted.
     let deferred_bake = matches!(kind, "model" | "texture" | "audio");
     if !deferred_bake {
-        let dest = data_dir.join(&pack_rel);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        if defer_all_disk_copies {
+            pack_result
+                .staged_sources
+                .insert(pack_rel.clone(), asset_path.to_path_buf());
+        } else {
+            let dest = data_dir.join(&pack_rel);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(asset_path, &dest)
+                .with_context(|| format!("packing asset {}", asset_path.display()))?;
         }
-        fs::copy(asset_path, &dest)
-            .with_context(|| format!("packing asset {}", asset_path.display()))?;
     }
 
     let texture = if kind == "texture" {
@@ -1737,103 +1929,425 @@ fn has_desktop_scripted_importer_assets(
         .any(|entry| is_desktop_scripted_importer_entry(asset_db, project_root, entry))
 }
 
-/// Runs Editor `ScriptedImporter`s (`.shadergraph`, `.inputactions`, custom `ScriptedImporter`
-/// assets) so ShaderGraph generates `.shader` files into `Library/Unbound/GeneratedShaders/`
-/// before shader precompilation and custom scripted assets become standard Unity YAML documents
-/// baked into `.udoc` binaries.
-fn bake_desktop_scripted_importer_assets(
-    runtime: &unbound_host::ManagedRuntime,
+fn ensure_editor_domain_for_bake(
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
+    editor_domain_prepared: &mut bool,
+    project: &Project,
+    callback_platform: &str,
+) -> Result<bool> {
+    if *editor_domain_prepared {
+        return Ok(managed_runtime.as_ref().is_some());
+    }
+    if let crate::execute_method::RuntimeHandle::Owned(owned_slot) = managed_runtime {
+        let prep = crate::build_callbacks::prepare_editor_build_callbacks(
+            project,
+            callback_platform,
+            None,
+            &[],
+            true,
+            false,
+            false,
+            owned_slot,
+        )?;
+        *editor_domain_prepared = prep.editor_domain_loaded;
+    }
+    Ok(*editor_domain_prepared && managed_runtime.as_ref().is_some())
+}
+
+fn compute_shader_subgraph_fingerprint(
+    discovered: &crate::asset_discovery::DiscoveredAssets,
+    asset_db: &unbound_project::AssetDb,
+) -> String {
+    let mut subgraphs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in &discovered.all_reachable_files {
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("shadersubgraph"))
+            && seen.insert(p.clone())
+        {
+            let name = discovered
+                .path_to_unity
+                .get(p)
+                .cloned()
+                .unwrap_or_else(|| p.to_string_lossy().into_owned());
+            subgraphs.push((name, p.clone()));
+        }
+    }
+    for asset in asset_db.iter() {
+        if asset.file.is_file()
+            && asset
+                .file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("shadersubgraph"))
+            && seen.insert(asset.file.clone())
+        {
+            subgraphs.push((asset.path.clone(), asset.file.clone()));
+        }
+    }
+    subgraphs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut to_hash = Vec::with_capacity(subgraphs.len() * 2);
+    for (_, p) in &subgraphs {
+        to_hash.push(p.clone());
+        let meta = PathBuf::from(format!("{}.meta", p.display()));
+        if meta.is_file() {
+            to_hash.push(meta);
+        }
+    }
+    let hashes = hash_files_parallel(&to_hash);
+    let mut h = blake3::Hasher::new();
+    for (name, p) in subgraphs {
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        if let Some(d) = hashes.get(&p) {
+            h.update(d.as_bytes());
+        }
+        h.update(b"\0");
+        let meta = PathBuf::from(format!("{}.meta", p.display()));
+        if let Some(d) = hashes.get(&meta) {
+            h.update(d.as_bytes());
+        }
+        h.update(b"\0");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Content-hash-cached incremental version of Editor `ScriptedImporter` baking
+/// (`.shadergraph`, `.inputactions`, `.vfx`, `.psb`, custom `ScriptedImporter` assets).
+#[allow(clippy::too_many_arguments)]
+fn bake_desktop_scripted_importer_assets_incremental(
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
+    editor_domain_prepared: &mut bool,
+    callback_platform: &str,
     project: &Project,
     asset_db: &unbound_project::AssetDb,
     discovered: &crate::asset_discovery::DiscoveredAssets,
     data_dir: &Path,
-    hierarchy_scratch_dir: &Path,
+    target: DesktopTarget,
+    cache: &DesktopCacheLayout,
+    editor_env_fp: &str,
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    sync: &mut BundleSyncSession,
 ) -> Result<HashMap<Guid, PathBuf>> {
-    let mut items = Vec::new();
-    let mut shadergraph_guids: BTreeSet<String> = BTreeSet::new();
-    let scratch_dir =
-        std::env::temp_dir().join(format!("unbound-desktop-scripted-{}", std::process::id()));
-    let mut created_scratch = false;
+    struct ScriptedCandidate {
+        guid_lower: String,
+        guid: String,
+        is_shadergraph: bool,
+        item_key: String,
+        entry_dir: PathBuf,
+    }
 
-    for entry in pack_result.assets.iter() {
+    let mut candidates = Vec::new();
+    let mut has_any_shadergraph = false;
+    for entry in &pack_result.assets {
         if !is_desktop_scripted_importer_entry(asset_db, &project.root, entry) {
             continue;
         }
         let lower_path = entry.unity_path.to_ascii_lowercase();
         let is_shadergraph =
             lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
-        let (output_path, sico_output_path, hierarchy_output_path) = if is_shadergraph {
-            shadergraph_guids.insert(entry.guid.to_ascii_lowercase());
-            if !created_scratch {
-                fs::create_dir_all(&scratch_dir)?;
-                created_scratch = true;
-            }
-            (
-                scratch_dir.join(format!("{}.yaml", entry.guid)),
-                String::new(),
-                String::new(),
-            )
-        } else if !entry.pack_path.is_empty() {
-            let out = data_dir.join(&entry.pack_path);
-            let sico_out = data_dir.join(format!("{}.sico", entry.pack_path));
-            let hier_out = hierarchy_scratch_dir.join(format!("{}.prefab.yaml", entry.guid));
-            (
-                out,
-                sico_out.to_string_lossy().into_owned(),
-                hier_out.to_string_lossy().into_owned(),
-            )
-        } else {
+        if !is_shadergraph && entry.pack_path.is_empty() {
             continue;
+        }
+        if is_shadergraph {
+            has_any_shadergraph = true;
+        }
+        let src_path = if !entry.pack_path.is_empty() {
+            pack_result.source_path_for(&entry.pack_path, data_dir)
+        } else {
+            resolve_unity_source_path(project, &entry.unity_path)
         };
-        items.push(json!({
-            "guid": entry.guid,
-            "outputPath": output_path.to_string_lossy(),
-            "sicoOutputPath": sico_output_path,
-            "hierarchyOutputPath": hierarchy_output_path,
-        }));
+        let meta_path = PathBuf::from(format!("{}.meta", src_path.display()));
+        let src_hash = if src_path.is_file() {
+            hash_file_blake3(&src_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let meta_hash = if meta_path.is_file() {
+            hash_file_blake3(&meta_path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        candidates.push((entry, is_shadergraph, src_hash, meta_hash));
     }
-    if items.is_empty() {
+    if candidates.is_empty() {
         return Ok(HashMap::new());
     }
-    let resp_res: Result<DesktopBakeScriptedAssetsResponse> = runtime
-        .call("bake-scripted-assets", &json!({ "assets": items }))
-        .context("baking ScriptedImporter assets for desktop player");
-    if created_scratch {
-        let _ = fs::remove_dir_all(&scratch_dir);
+
+    let subgraph_fp = if has_any_shadergraph {
+        compute_shader_subgraph_fingerprint(discovered, asset_db)
+    } else {
+        String::new()
+    };
+    let current_gen_shaders = if has_any_shadergraph {
+        snapshot_generated_shaders(&project.unbound_dir())
+    } else {
+        BTreeMap::new()
+    };
+
+    let items: Vec<ScriptedCandidate> = candidates
+        .into_iter()
+        .map(|(entry, is_shadergraph, src_hash, meta_hash)| {
+            let mut h = blake3::Hasher::new();
+            h.update(&DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION.to_le_bytes());
+            h.update(target.as_str().as_bytes());
+            h.update(b"\0");
+            h.update(editor_env_fp.as_bytes());
+            h.update(b"\0");
+            h.update(entry.guid.to_ascii_lowercase().as_bytes());
+            h.update(b"\0");
+            h.update(entry.unity_path.as_bytes());
+            h.update(b"\0");
+            h.update(entry.kind.as_bytes());
+            h.update(b"\0");
+            h.update(src_hash.as_bytes());
+            h.update(b"\0");
+            h.update(meta_hash.as_bytes());
+            if is_shadergraph {
+                h.update(b"\0subgraphs\0");
+                h.update(subgraph_fp.as_bytes());
+            }
+            let item_key = h.finalize().to_hex()[..32].to_string();
+            let entry_dir = cache.scripted_importers_dir.join(&item_key);
+            ScriptedCandidate {
+                guid_lower: entry.guid.to_ascii_lowercase(),
+                guid: entry.guid.clone(),
+                is_shadergraph,
+                item_key,
+                entry_dir,
+            }
+        })
+        .collect();
+
+    let mut resolved_outcomes: HashMap<String, (PathBuf, CachedScriptedItemOutcome)> =
+        HashMap::new();
+    let mut miss_indices: Vec<usize> = Vec::new();
+    let mut cached_hits = 0usize;
+
+    for (idx, cand) in items.iter().enumerate() {
+        let manifest_path = cand.entry_dir.join("manifest.json");
+        let hit = fs::read_to_string(&manifest_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<CachedScriptedItemManifest>(&s).ok())
+            .filter(|m| m.format_version == DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION)
+            .filter(|m| match &m.outcome {
+                CachedScriptedItemOutcome::Skipped => true,
+                CachedScriptedItemOutcome::BakedYaml { rel_file, .. } => {
+                    cand.entry_dir.join(rel_file).is_file()
+                }
+                CachedScriptedItemOutcome::BakedSico {
+                    sico_rel_file,
+                    hierarchy_rel_file,
+                    ..
+                } => {
+                    cand.entry_dir.join(sico_rel_file).is_file()
+                        && hierarchy_rel_file
+                            .as_deref()
+                            .is_none_or(|h| cand.entry_dir.join(h).is_file())
+                }
+                CachedScriptedItemOutcome::BakedShaderGraph { generated_shaders } => {
+                    generated_shaders
+                        .iter()
+                        .all(|(k, v)| current_gen_shaders.get(k) == Some(v))
+                }
+            });
+        if let Some(m) = hit {
+            resolved_outcomes.insert(cand.guid_lower.clone(), (cand.entry_dir.clone(), m.outcome));
+            cached_hits += 1;
+        } else {
+            miss_indices.push(idx);
+        }
     }
-    let resp = resp_res?;
-    if !resp.baked_guids.is_empty() {
-        let baked: BTreeSet<String> = resp
+
+    if !miss_indices.is_empty()
+        && ensure_editor_domain_for_bake(
+            managed_runtime,
+            editor_domain_prepared,
+            project,
+            callback_platform,
+        )?
+        && let Some(rt) = managed_runtime.as_ref()
+    {
+        fs::create_dir_all(&cache.scripted_importers_dir)?;
+        let scratch_base = cache
+            .scripted_importers_dir
+            .join(format!(".batch-tmp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch_base);
+        fs::create_dir_all(&scratch_base)?;
+
+        let mut req_items = Vec::with_capacity(miss_indices.len());
+        for &idx in &miss_indices {
+            let cand = &items[idx];
+            let work_dir = scratch_base.join(&cand.item_key);
+            fs::create_dir_all(&work_dir)?;
+            let (out_path, sico_out, hier_out) = if cand.is_shadergraph {
+                (
+                    work_dir.join("shadergraph.yaml"),
+                    String::new(),
+                    String::new(),
+                )
+            } else {
+                (
+                    work_dir.join("baked.yaml"),
+                    work_dir.join("baked.sico").to_string_lossy().into_owned(),
+                    work_dir
+                        .join("hierarchy.prefab.yaml")
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+            req_items.push(json!({
+                "guid": cand.guid,
+                "outputPath": out_path.to_string_lossy(),
+                "sicoOutputPath": sico_out,
+                "hierarchyOutputPath": hier_out,
+            }));
+        }
+
+        let resp_res: Result<DesktopBakeScriptedAssetsResponse> = rt
+            .call("bake-scripted-assets", &json!({ "assets": req_items }))
+            .context("baking ScriptedImporter assets for desktop player");
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&scratch_base);
+                return Err(err);
+            }
+        };
+
+        let post_gen_shaders = if miss_indices.iter().any(|&i| items[i].is_shadergraph) {
+            snapshot_generated_shaders(&project.unbound_dir())
+        } else {
+            BTreeMap::new()
+        };
+        let baked_set: BTreeSet<String> = resp
             .baked_guids
             .into_iter()
             .map(|g| g.to_ascii_lowercase())
             .collect();
-        for entry in pack_result.assets.iter_mut() {
-            let lower = entry.guid.to_ascii_lowercase();
-            if baked.contains(&lower)
-                && !shadergraph_guids.contains(&lower)
-                && !entry.pack_path.is_empty()
+        let sico_by_guid: HashMap<String, crate::desktop_pack_helpers::BakedSicoAsset> = resp
+            .baked_sico_assets
+            .into_iter()
+            .map(|s| (s.guid.trim().to_ascii_lowercase(), s))
+            .collect();
+
+        for &idx in &miss_indices {
+            let cand = &items[idx];
+            let work_dir = scratch_base.join(&cand.item_key);
+            let outcome = if let Some(sico) = sico_by_guid.get(&cand.guid_lower) {
+                let hier_rel = (!sico.hierarchy_path.is_empty()
+                    && Path::new(&sico.hierarchy_path).is_file())
+                .then(|| "hierarchy.prefab.yaml".to_string());
+                CachedScriptedItemOutcome::BakedSico {
+                    sico_rel_file: "baked.sico".to_string(),
+                    hierarchy_rel_file: hier_rel,
+                    main_file_id: sico.main_file_id,
+                    external_guids: sico.external_guids.clone(),
+                }
+            } else if cand.is_shadergraph {
+                let _ = fs::remove_file(work_dir.join("shadergraph.yaml"));
+                CachedScriptedItemOutcome::BakedShaderGraph {
+                    generated_shaders: post_gen_shaders.clone(),
+                }
+            } else if baked_set.contains(&cand.guid_lower) && work_dir.join("baked.yaml").is_file()
             {
-                entry.kind = "yaml".to_string();
-                entry.main_file_id = read_yaml_first_file_id(&data_dir.join(&entry.pack_path));
+                let main_file_id = read_yaml_first_file_id(&work_dir.join("baked.yaml"));
+                CachedScriptedItemOutcome::BakedYaml {
+                    rel_file: "baked.yaml".to_string(),
+                    main_file_id,
+                }
+            } else {
+                CachedScriptedItemOutcome::Skipped
+            };
+
+            let manifest = CachedScriptedItemManifest {
+                format_version: DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION,
+                outcome: outcome.clone(),
+            };
+            write_bytes_atomic(
+                &work_dir.join("manifest.json"),
+                &serde_json::to_vec(&manifest)?,
+            )?;
+
+            if cand.entry_dir.exists() {
+                let _ = fs::remove_dir_all(&cand.entry_dir);
             }
+            if fs::rename(&work_dir, &cand.entry_dir).is_err() {
+                // Concurrent build populated the same content-hashed entry.
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            resolved_outcomes.insert(cand.guid_lower.clone(), (cand.entry_dir.clone(), outcome));
         }
+        let _ = fs::remove_dir_all(&scratch_base);
+    }
+
+    let mut baked_yaml_count = 0usize;
+    let mut baked_sico_list = Vec::new();
+    for entry in pack_result.assets.iter_mut() {
+        let lower = entry.guid.to_ascii_lowercase();
+        let Some((entry_dir, outcome)) = resolved_outcomes.get(&lower) else {
+            continue;
+        };
+        match outcome {
+            CachedScriptedItemOutcome::BakedYaml {
+                rel_file,
+                main_file_id,
+            } => {
+                if !entry.pack_path.is_empty() {
+                    let cached_yaml = entry_dir.join(rel_file);
+                    if cached_yaml.is_file() {
+                        entry.kind = "yaml".to_string();
+                        entry.main_file_id = *main_file_id;
+                        pack_result
+                            .staged_sources
+                            .insert(entry.pack_path.clone(), cached_yaml);
+                        baked_yaml_count += 1;
+                    }
+                }
+            }
+            CachedScriptedItemOutcome::BakedSico {
+                sico_rel_file,
+                hierarchy_rel_file,
+                main_file_id,
+                external_guids,
+            } => {
+                let sico_path = entry_dir.join(sico_rel_file);
+                let hierarchy_path = hierarchy_rel_file
+                    .as_deref()
+                    .map(|h| entry_dir.join(h).to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                baked_sico_list.push(crate::desktop_pack_helpers::BakedSicoAsset {
+                    guid: lower,
+                    sico_path: sico_path.to_string_lossy().into_owned(),
+                    hierarchy_path,
+                    main_file_id: *main_file_id,
+                    external_guids: external_guids.clone(),
+                });
+            }
+            CachedScriptedItemOutcome::BakedShaderGraph { .. }
+            | CachedScriptedItemOutcome::Skipped => {}
+        }
+    }
+
+    if baked_yaml_count > 0 || cached_hits > 0 {
         println!(
-            "Baked {} ScriptedImporter asset(s) for desktop player",
-            baked.len()
+            "Baked {} ScriptedImporter asset(s) for desktop player ({cached_hits} cached)",
+            items.len()
         );
     }
+
     let has_vfx_assets = pack_result
         .assets
         .iter()
         .any(|a| a.kind == "vfx" || a.unity_path.to_ascii_lowercase().ends_with(".vfx"));
     if has_vfx_assets {
-        stage_vfx_package_runtime_shaders(project, discovered, data_dir, pack_result)?;
+        stage_vfx_package_runtime_shaders(project, discovered, data_dir, pack_result, Some(sync))?;
     }
 
-    let hierarchy_overrides = if resp.baked_sico_assets.is_empty() {
+    let hierarchy_overrides = if baked_sico_list.is_empty() {
         HashMap::new()
     } else {
         crate::desktop_pack_helpers::apply_baked_sico_assets(
@@ -1841,9 +2355,10 @@ fn bake_desktop_scripted_importer_assets(
             asset_db,
             discovered,
             data_dir,
-            &resp.baked_sico_assets,
+            &baked_sico_list,
             pack_result,
             extra_shader_files,
+            Some(sync),
         )?
     };
     Ok(hierarchy_overrides)
@@ -1857,6 +2372,7 @@ fn stage_vfx_package_runtime_shaders(
     discovered: &crate::asset_discovery::DiscoveredAssets,
     data_dir: &Path,
     pack_result: &mut DesktopPackResult,
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<()> {
     const VFX_HELPER_COMPUTE_SHADERS: &[&str] = &[
         "Shaders/VFXCopyBuffer.compute",
@@ -1891,6 +2407,7 @@ fn stage_vfx_package_runtime_shaders(
             standalone_lighting,
             &mut seen_guids,
             pack_result,
+            sync.as_deref_mut(),
         )? {
             staged += 1;
         }
@@ -1930,18 +2447,23 @@ fn collect_rp_global_settings_guids(project: &Project) -> BTreeSet<String> {
     global_guids
 }
 
-/// Populates missing `IRenderPipelineGraphicsSettings` containers on every
-/// `RenderPipelineGlobalSettings` asset registered in `ProjectSettings/GraphicsSettings.asset`
-/// (matching the Editor's build pipeline) and stages any newly referenced resources (such as
-/// URP SSAO shaders and BlueNoise textures) before shader precompilation and `.utex`/`.udoc` baking.
-fn bake_desktop_rp_global_settings(
-    runtime: &unbound_host::ManagedRuntime,
+/// Content-hash-cached incremental version of `RenderPipelineGlobalSettings` population and
+/// fallback synthesis.
+#[allow(clippy::too_many_arguments)]
+fn bake_desktop_rp_global_settings_incremental(
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
+    editor_domain_prepared: &mut bool,
+    callback_platform: &str,
     project: &Project,
     asset_db: &unbound_project::AssetDb,
     discovered: &crate::asset_discovery::DiscoveredAssets,
     data_dir: &Path,
+    target: DesktopTarget,
+    cache: &DesktopCacheLayout,
+    editor_env_fp: &str,
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    sync: &mut BundleSyncSession,
 ) -> Result<Vec<(String, String, i64)>> {
     let global_guids = collect_rp_global_settings_guids(project);
     let custom_rp_guids =
@@ -1951,40 +2473,222 @@ fn bake_desktop_rp_global_settings(
         return Ok(Vec::new());
     }
 
-    let mut items = Vec::new();
-    let mut staged_outputs: Vec<PathBuf> = Vec::new();
+    let mut matched_entries: Vec<(String, String)> = Vec::new();
     for entry in &pack_result.assets {
         let lower = entry.guid.to_ascii_lowercase();
         if global_guids.contains(&lower) && !entry.pack_path.is_empty() {
-            let out_path = data_dir.join(&entry.pack_path);
-            items.push(json!({
-                "guid": entry.guid,
-                "outputPath": out_path.to_string_lossy(),
-            }));
-            staged_outputs.push(out_path);
+            matched_entries.push((lower, entry.pack_path.clone()));
         }
     }
-    let fallback_dir = data_dir.join("assets/UnboundGenerated/RPGlobalSettings");
-    if items.is_empty() && !uses_custom_rp {
+    if matched_entries.is_empty() && !uses_custom_rp {
         return Ok(Vec::new());
     }
 
-    let resp: DesktopBakeScriptedAssetsResponse = runtime
-        .call(
-            "bake-rp-global-settings",
-            &json!({
-                "assets": items,
-                "fallbackOutputDir": fallback_dir.to_string_lossy(),
-                "customPipelineGuids": custom_rp_guids,
-            }),
-        )
-        .context("populating RenderPipelineGlobalSettings assets for desktop player")?;
+    // Compute content-hash cache key covering ProjectSettings, every RP global & custom pipeline
+    // asset (+ `.meta`), target OS, and the Editor script/package environment fingerprint.
+    let mut hash_inputs: Vec<PathBuf> = Vec::new();
+    let graphics_path = project.root.join("ProjectSettings/GraphicsSettings.asset");
+    let quality_path = project.root.join("ProjectSettings/QualitySettings.asset");
+    if graphics_path.is_file() {
+        hash_inputs.push(graphics_path.clone());
+    }
+    if quality_path.is_file() {
+        hash_inputs.push(quality_path.clone());
+    }
+    for (_, pack_path) in &matched_entries {
+        let src = pack_result.source_path_for(pack_path, data_dir);
+        if src.is_file() {
+            hash_inputs.push(src.clone());
+            let meta = PathBuf::from(format!("{}.meta", src.display()));
+            if meta.is_file() {
+                hash_inputs.push(meta);
+            }
+        }
+    }
+    for rp_guid in &custom_rp_guids {
+        if let Some(parsed) = Guid::parse(rp_guid)
+            && let Some(p) = discovered
+                .guid_to_path
+                .get(&parsed)
+                .or_else(|| asset_db.by_guid(parsed).map(|a| &a.file))
+            && p.is_file()
+        {
+            hash_inputs.push(p.clone());
+            let meta = PathBuf::from(format!("{}.meta", p.display()));
+            if meta.is_file() {
+                hash_inputs.push(meta);
+            }
+        }
+    }
+    let file_hashes = hash_files_parallel(&hash_inputs);
 
-    if !resp.baked_guids.is_empty() {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&DESKTOP_RP_GLOBAL_CACHE_VERSION.to_le_bytes());
+    hasher.update(target.as_str().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(editor_env_fp.as_bytes());
+    hasher.update(b"\0");
+    for p in [&graphics_path, &quality_path] {
+        if let Some(d) = file_hashes.get(p) {
+            hasher.update(d.as_bytes());
+        }
+        hasher.update(b"\0");
+    }
+    let mut sorted_matched = matched_entries.clone();
+    sorted_matched.sort();
+    for (g, pack_path) in &sorted_matched {
+        hasher.update(g.as_bytes());
+        hasher.update(b"\0");
+        let src = pack_result.source_path_for(pack_path, data_dir);
+        if let Some(d) = file_hashes.get(&src) {
+            hasher.update(d.as_bytes());
+        }
+        let meta = PathBuf::from(format!("{}.meta", src.display()));
+        if let Some(d) = file_hashes.get(&meta) {
+            hasher.update(d.as_bytes());
+        }
+        hasher.update(b"\0");
+    }
+    for rp_guid in &custom_rp_guids {
+        hasher.update(rp_guid.as_bytes());
+        hasher.update(b"\0");
+        if let Some(parsed) = Guid::parse(rp_guid)
+            && let Some(p) = discovered
+                .guid_to_path
+                .get(&parsed)
+                .or_else(|| asset_db.by_guid(parsed).map(|a| &a.file))
+        {
+            if let Some(d) = file_hashes.get(p) {
+                hasher.update(d.as_bytes());
+            }
+            let meta = PathBuf::from(format!("{}.meta", p.display()));
+            if let Some(d) = file_hashes.get(&meta) {
+                hasher.update(d.as_bytes());
+            }
+        }
+        hasher.update(b"\0");
+    }
+    let rp_key = hasher.finalize().to_hex()[..32].to_string();
+    let entry_dir = cache.rp_globals_dir.join(&rp_key);
+    let manifest_path = entry_dir.join("manifest.json");
+
+    let cached_manifest = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<CachedRpGlobalsManifest>(&s).ok())
+        .filter(|m| m.format_version == DESKTOP_RP_GLOBAL_CACHE_VERSION)
+        .filter(|m| {
+            m.populated.values().all(|f| entry_dir.join(f).is_file())
+                && m.synthesized
+                    .iter()
+                    .all(|s| entry_dir.join(&s.rel_file).is_file())
+        });
+
+    let (manifest, from_cache) = if let Some(m) = cached_manifest {
+        (m, true)
+    } else {
+        if !ensure_editor_domain_for_bake(
+            managed_runtime,
+            editor_domain_prepared,
+            project,
+            callback_platform,
+        )? {
+            return Ok(Vec::new());
+        }
+        let Some(rt) = managed_runtime.as_ref() else {
+            return Ok(Vec::new());
+        };
+        fs::create_dir_all(&cache.rp_globals_dir)?;
+        let work_dir = cache
+            .rp_globals_dir
+            .join(format!("{rp_key}.tmp.{}", std::process::id()));
+        let _ = fs::remove_dir_all(&work_dir);
+        let pop_dir = work_dir.join("populated");
+        let synth_dir = work_dir.join("synthesized");
+        fs::create_dir_all(&pop_dir)?;
+        fs::create_dir_all(&synth_dir)?;
+
+        let mut req_items = Vec::with_capacity(matched_entries.len());
+        for (guid_lower, _) in &matched_entries {
+            let out_path = pop_dir.join(format!("{guid_lower}.asset"));
+            req_items.push(json!({
+                "guid": guid_lower,
+                "outputPath": out_path.to_string_lossy(),
+            }));
+        }
+
+        let resp_res: Result<DesktopBakeScriptedAssetsResponse> = rt
+            .call(
+                "bake-rp-global-settings",
+                &json!({
+                    "assets": req_items,
+                    "fallbackOutputDir": synth_dir.to_string_lossy(),
+                    "customPipelineGuids": custom_rp_guids,
+                }),
+            )
+            .context("populating RenderPipelineGlobalSettings assets for desktop player");
+        let resp = match resp_res {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&work_dir);
+                return Err(err);
+            }
+        };
+
+        let mut populated = BTreeMap::new();
+        for g in &resp.baked_guids {
+            let lower = g.trim().to_ascii_lowercase();
+            let rel = format!("populated/{lower}.asset");
+            if work_dir.join(&rel).is_file() {
+                populated.insert(lower, rel);
+            }
+        }
+        let mut synthesized = Vec::new();
+        for s in &resp.synthesized_rp_globals {
+            let src = PathBuf::from(&s.output_path);
+            if !src.is_file() {
+                continue;
+            }
+            if let Ok(rel) = src.strip_prefix(&work_dir) {
+                synthesized.push(CachedSynthesizedRpGlobal {
+                    pipeline_type: s.pipeline_type.clone(),
+                    guid: s.guid.clone(),
+                    file_id: s.file_id,
+                    rel_file: rel.to_string_lossy().replace('\\', "/"),
+                });
+            }
+        }
+
+        let manifest = CachedRpGlobalsManifest {
+            format_version: DESKTOP_RP_GLOBAL_CACHE_VERSION,
+            populated,
+            synthesized,
+        };
+        write_bytes_atomic(
+            &work_dir.join("manifest.json"),
+            &serde_json::to_vec(&manifest)?,
+        )?;
+        if entry_dir.exists() {
+            let _ = fs::remove_dir_all(&entry_dir);
+        }
+        if fs::rename(&work_dir, &entry_dir).is_err() {
+            let _ = fs::remove_dir_all(&work_dir);
+        }
+        (manifest, false)
+    };
+
+    if !manifest.populated.is_empty() {
         let mut ref_guids = Vec::new();
-        for path in &staged_outputs {
-            if let Ok(yaml) = fs::read_to_string(path) {
-                ref_guids.extend(scan_yaml_guid_references(&yaml));
+        for (guid_lower, pack_path) in &matched_entries {
+            if let Some(rel) = manifest.populated.get(guid_lower) {
+                let cached_path = entry_dir.join(rel);
+                if cached_path.is_file() {
+                    pack_result
+                        .staged_sources
+                        .insert(pack_path.clone(), cached_path.clone());
+                    if let Ok(yaml) = fs::read_to_string(&cached_path) {
+                        ref_guids.extend(scan_yaml_guid_references(&yaml));
+                    }
+                }
             }
         }
         let extra_staged = crate::desktop_pack_helpers::stage_transitive_guids(
@@ -1995,6 +2699,7 @@ fn bake_desktop_rp_global_settings(
             ref_guids,
             pack_result,
             extra_shader_files,
+            Some(sync),
         )?;
         if extra_staged > 0 {
             pack_result
@@ -2002,23 +2707,35 @@ fn bake_desktop_rp_global_settings(
                 .sort_by(|a, b| a.unity_path.cmp(&b.unity_path));
         }
         println!(
-            "Populated {} RenderPipelineGlobalSettings asset(s) (+{} resource(s)) for desktop player",
-            resp.baked_guids.len(),
-            extra_staged
+            "Populated {} RenderPipelineGlobalSettings asset(s) (+{} resource(s)) for desktop player{}",
+            manifest.populated.len(),
+            extra_staged,
+            if from_cache { " (cached)" } else { "" }
         );
     }
 
-    if resp.synthesized_rp_globals.is_empty() {
+    if manifest.synthesized.is_empty() {
         return Ok(Vec::new());
     }
+    let synth_items: Vec<crate::desktop_pack_helpers::SynthesizedRpGlobal> = manifest
+        .synthesized
+        .iter()
+        .map(|s| crate::desktop_pack_helpers::SynthesizedRpGlobal {
+            pipeline_type: s.pipeline_type.clone(),
+            guid: s.guid.clone(),
+            file_id: s.file_id,
+            output_path: entry_dir.join(&s.rel_file).to_string_lossy().into_owned(),
+        })
+        .collect();
     crate::desktop_pack_helpers::stage_synthesized_rp_globals(
         project,
         asset_db,
         discovered,
         data_dir,
-        &resp.synthesized_rp_globals,
+        &synth_items,
         pack_result,
         extra_shader_files,
+        Some(sync),
     )
 }
 
@@ -2154,11 +2871,33 @@ fn parse_desktop_texture_meta(
     })
 }
 
+#[cfg(test)]
 fn bake_desktop_models(
     project: &Project,
     db: &unbound_project::AssetDb,
     data_dir: &Path,
     assets: &mut [DesktopPackedAsset],
+) -> Result<()> {
+    let cache_dir = project.unbound_dir().join("desktop-model-cache");
+    bake_desktop_models_inner(
+        project,
+        db,
+        data_dir,
+        DesktopTarget::Linux,
+        &cache_dir,
+        assets,
+        None,
+    )
+}
+
+fn bake_desktop_models_inner(
+    project: &Project,
+    db: &unbound_project::AssetDb,
+    data_dir: &Path,
+    target: DesktopTarget,
+    cache_dir: &Path,
+    assets: &mut [DesktopPackedAsset],
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<()> {
     use unbound_assets::Importer as _;
 
@@ -2168,6 +2907,14 @@ fn bake_desktop_models(
         unity_path: String,
         old_pack_path: String,
         source_path: PathBuf,
+    }
+
+    struct BakedModelResult {
+        index: usize,
+        new_pack_path: String,
+        cache_file: PathBuf,
+        input_key: String,
+        main_file_id: i64,
     }
 
     let mut jobs = Vec::new();
@@ -2194,8 +2941,7 @@ fn bake_desktop_models(
         return Ok(());
     }
 
-    let cache_dir = project.unbound_dir().join("desktop-model-cache");
-    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(cache_dir)?;
     let project_version = project.version.to_string();
     let db_fingerprint = {
         let mut entries: Vec<(&str, String)> = db
@@ -2216,16 +2962,18 @@ fn bake_desktop_models(
     let importer = unbound_assets::ModelImporter::for_release(&project.version);
     let cached_hits = AtomicUsize::new(0);
 
-    let results: Vec<Result<(usize, String, Vec<u8>)>> = jobs
+    let results: Vec<Result<BakedModelResult>> = jobs
         .into_par_iter()
         .map(|job| {
-            let source_bytes = fs::read(&job.source_path)
-                .with_context(|| format!("reading model {}", job.source_path.display()))?;
+            let src_hash = hash_file_blake3(&job.source_path)
+                .with_context(|| format!("hashing model {}", job.source_path.display()))?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
 
             let mut hasher = blake3::Hasher::new();
             hasher.update(&DESKTOP_UMESH_CACHE_VERSION.to_le_bytes());
+            hasher.update(target.as_str().as_bytes());
+            hasher.update(b"\0");
             hasher.update(&unbound_assets::ModelImporter::VERSION.to_le_bytes());
             hasher.update(&unbound_bundle::umesh::UMESH_FORMAT_VERSION.to_le_bytes());
             hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
@@ -2233,16 +2981,20 @@ fn bake_desktop_models(
             hasher.update(&db_fingerprint);
             hasher.update(job.unity_path.as_bytes());
             hasher.update(job.guid.to_string().as_bytes());
-            hasher.update(&source_bytes);
+            hasher.update(src_hash.as_bytes());
+            hasher.update(b"\0");
             hasher.update(&meta_bytes);
-            let cache_file = cache_dir.join(format!("{}.umesh", hasher.finalize().to_hex()));
+            let input_key = hasher.finalize().to_hex().to_string();
+            let cache_file = cache_dir.join(format!("{input_key}.umesh"));
 
-            let umesh_bytes = if let Ok(hit) = fs::read(&cache_file)
-                && unbound_bundle::umesh::read_docs_blob(&hit).is_ok()
+            let main_file_id = if let Ok(fid) =
+                unbound_bundle::umesh::read_main_file_id_from_file(&cache_file)
             {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
-                hit
+                fid
             } else {
+                let source_bytes = fs::read(&job.source_path)
+                    .with_context(|| format!("reading model {}", job.source_path.display()))?;
                 let meta_val = std::str::from_utf8(&meta_bytes)
                     .ok()
                     .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
@@ -2287,28 +3039,44 @@ fn bake_desktop_models(
                     job.index
                 ));
                 if fs::write(&tmp, &encoded).is_ok() {
-                    let _ = fs::rename(&tmp, &cache_file);
+                    if fs::rename(&tmp, &cache_file).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    write_bytes_atomic(&cache_file, &encoded)?;
                 }
-                encoded
+                main_file_id
             };
             let new_pack_path = format!("{}.umesh", job.old_pack_path);
-            Ok((job.index, new_pack_path, umesh_bytes))
+            Ok(BakedModelResult {
+                index: job.index,
+                new_pack_path,
+                cache_file,
+                input_key,
+                main_file_id,
+            })
         })
         .collect();
 
     let mut baked = 0usize;
     for res in results {
-        let (idx, new_pack, bytes) =
-            res.context("baking model asset into desktop .umesh v3 blob")?;
-        let new_file = data_dir.join(&new_pack);
-        if let Some(parent) = new_file.parent() {
-            fs::create_dir_all(parent)?;
+        let item = res.context("baking model asset into desktop .umesh v3 blob")?;
+        let new_file = data_dir.join(&item.new_pack_path);
+        if let Some(ref mut s) = sync {
+            if s.is_dest_up_to_date_for_input_key(&new_file, &item.input_key, false) {
+                s.retain_unchanged(&new_file)?;
+            } else {
+                s.sync_file_from_source(&new_file, &item.cache_file, Some(item.input_key), false)?;
+            }
+        } else {
+            if let Some(parent) = new_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&item.cache_file, &new_file)?;
         }
-        fs::write(&new_file, &bytes)?;
-        assets[idx].pack_path = new_pack;
-        if let Ok(fid) = unbound_bundle::umesh::read_main_file_id(&bytes) {
-            assets[idx].main_file_id = fid;
-        }
+        assets[item.index].pack_path = item.new_pack_path;
+        assets[item.index].main_file_id = item.main_file_id;
         baked += 1;
     }
     if baked > 0 {
@@ -2361,6 +3129,7 @@ fn append_compat_desktop_asset_aliases(
     assets.extend(additions);
 }
 
+#[cfg(test)]
 fn bake_desktop_yaml_documents(
     asset_db: &unbound_project::AssetDb,
     data_dir: &Path,
@@ -2368,12 +3137,40 @@ fn bake_desktop_yaml_documents(
     packed_scenes: &mut [DesktopPackedScene],
     assets: &mut [DesktopPackedAsset],
 ) -> Result<()> {
+    let empty_sources = HashMap::new();
+    bake_desktop_yaml_documents_inner(
+        asset_db,
+        data_dir,
+        sico_hierarchy_overrides,
+        &empty_sources,
+        None,
+        packed_scenes,
+        assets,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bake_desktop_yaml_documents_inner(
+    asset_db: &unbound_project::AssetDb,
+    data_dir: &Path,
+    sico_hierarchy_overrides: &HashMap<Guid, PathBuf>,
+    staged_sources: &HashMap<String, PathBuf>,
+    udoc_cache_dir: Option<&Path>,
+    packed_scenes: &mut [DesktopPackedScene],
+    assets: &mut [DesktopPackedAsset],
+    mut sync: Option<&mut BundleSyncSession>,
+) -> Result<()> {
     let mut by_guid: HashMap<Guid, PathBuf> = HashMap::with_capacity(assets.len());
     for entry in assets.iter() {
         if !entry.pack_path.is_empty()
             && let Some(guid) = Guid::parse(&entry.guid)
         {
-            by_guid.insert(guid, data_dir.join(&entry.pack_path));
+            let resolved = staged_sources
+                .get(&entry.pack_path)
+                .cloned()
+                .unwrap_or_else(|| data_dir.join(&entry.pack_path));
+            by_guid.insert(guid, resolved);
         }
     }
     // Override baked SICO asset GUIDs with their exported GameObject hierarchy YAML so Prefab
@@ -2388,6 +3185,83 @@ fn bake_desktop_yaml_documents(
             by_guid.entry(alias_guid).or_insert(path);
         }
     }
+
+    if let Some(cache_dir) = udoc_cache_dir {
+        fs::create_dir_all(cache_dir)?;
+    }
+
+    let scene_sources: Vec<(usize, String, String, PathBuf)> = packed_scenes
+        .iter()
+        .enumerate()
+        .map(|(idx, scene)| {
+            let src = staged_sources
+                .get(&scene.pack_path)
+                .cloned()
+                .unwrap_or_else(|| data_dir.join(&scene.pack_path));
+            (idx, scene.unity_path.clone(), scene.pack_path.clone(), src)
+        })
+        .collect();
+
+    let asset_jobs: Vec<(usize, String, String, String, PathBuf)> = assets
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, entry)| {
+            if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
+                return None;
+            }
+            if entry.pack_path.is_empty()
+                || entry.pack_path.ends_with(".udoc")
+                || entry.pack_path.ends_with(".umesh")
+            {
+                return None;
+            }
+            let src = staged_sources
+                .get(&entry.pack_path)
+                .cloned()
+                .unwrap_or_else(|| data_dir.join(&entry.pack_path));
+            if !src.is_file() {
+                return None;
+            }
+            Some((
+                idx,
+                entry.kind.clone(),
+                entry.unity_path.clone(),
+                entry.pack_path.clone(),
+                src,
+            ))
+        })
+        .collect();
+
+    // Hash all source scenes/YAML assets and transitive prefab/model dependency files in parallel
+    // once so per-asset `.udoc` cache validation is pure in-memory lookups.
+    let (file_hashes, current_dep_hashes) = if udoc_cache_dir.is_some() {
+        let mut to_hash: Vec<PathBuf> =
+            Vec::with_capacity(by_guid.len() + scene_sources.len() + asset_jobs.len());
+        for p in by_guid.values() {
+            if p.is_file() {
+                to_hash.push(p.clone());
+            }
+        }
+        for (_, _, _, src) in &scene_sources {
+            if src.is_file() {
+                to_hash.push(src.clone());
+            }
+        }
+        for (_, _, _, _, src) in &asset_jobs {
+            to_hash.push(src.clone());
+        }
+        let fh = hash_files_parallel(&to_hash);
+        let mut dep_map: HashMap<String, String> = HashMap::with_capacity(by_guid.len());
+        for (g, p) in &by_guid {
+            if let Some(h) = fh.get(p) {
+                dep_map.insert(g.to_string().to_ascii_lowercase(), h.clone());
+            }
+        }
+        (fh, dep_map)
+    } else {
+        (HashMap::new(), HashMap::new())
+    };
+
     let by_guid = Arc::new(by_guid);
     let loader = {
         let map = by_guid.clone();
@@ -2408,84 +3282,237 @@ fn bake_desktop_yaml_documents(
         )
     };
 
-    // 1. Pre-flatten and encode scenes into `.udoc` while all `.prefab` YAML sources are still present.
-    let scene_results: Vec<Option<(usize, String, String, Vec<u8>)>> = packed_scenes
-        .par_iter()
-        .enumerate()
-        .map(|(idx, scene)| {
-            let src = data_dir.join(&scene.pack_path);
-            let docs = loader
-                .load(&src)
-                .ok()
-                .filter(|d| !d.is_empty())
-                .or_else(|| unbound_scene::read_documents(&src).ok())?;
-            if docs.is_empty() {
-                return None;
-            }
-            let encoded =
-                unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
-                    .ok()?;
-            let new_pack = format!("{}.udoc", scene.pack_path);
-            Some((idx, scene.pack_path.clone(), new_pack, encoded))
-        })
-        .collect();
+    enum UdocPayloadSource {
+        CacheHit {
+            cache_file: PathBuf,
+            payload_offset: u64,
+        },
+        Fresh(Vec<u8>),
+    }
 
-    // 2. Pre-flatten and encode YAML assets and prefabs in parallel.
-    let asset_jobs: Vec<(usize, String, String, String, PathBuf)> = assets
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, entry)| {
-            if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
-                return None;
-            }
-            if entry.pack_path.is_empty()
-                || entry.pack_path.ends_with(".udoc")
-                || entry.pack_path.ends_with(".umesh")
-            {
-                return None;
-            }
-            let src = data_dir.join(&entry.pack_path);
-            if !src.is_file() {
-                return None;
-            }
-            Some((
-                idx,
-                entry.kind.clone(),
-                entry.unity_path.clone(),
-                entry.pack_path.clone(),
-                src,
-            ))
-        })
-        .collect();
+    struct BakedSceneResult {
+        idx: usize,
+        old_pack: String,
+        new_pack: String,
+        input_key: Option<String>,
+        payload: UdocPayloadSource,
+    }
 
     struct BakedAssetResult {
         idx: usize,
         old_pack: String,
         new_pack: String,
-        bytes: Vec<u8>,
+        input_key: Option<String>,
+        payload: UdocPayloadSource,
         prefab_root_id: i64,
         prefab_root_name: Option<String>,
     }
 
+    let make_src_key = |tag: &str, unity_path: &str, src_hash: &str| -> String {
+        let mut h = blake3::Hasher::new();
+        h.update(&DESKTOP_UDOC_CACHE_VERSION.to_le_bytes());
+        h.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+        h.update(tag.as_bytes());
+        h.update(b"\0");
+        h.update(unity_path.as_bytes());
+        h.update(b"\0");
+        h.update(src_hash.as_bytes());
+        h.finalize().to_hex().to_string()
+    };
+
+    let build_sorted_deps = |dep_guids: &[Guid]| -> Vec<(String, Option<String>)> {
+        let mut unique: BTreeSet<String> = BTreeSet::new();
+        for g in dep_guids {
+            unique.insert(g.to_string().to_ascii_lowercase());
+        }
+        unique
+            .into_iter()
+            .map(|g| {
+                let h = current_dep_hashes.get(&g).cloned();
+                (g, h)
+            })
+            .collect()
+    };
+
+    let cached_udoc_hits = AtomicUsize::new(0);
+
+    // 1. Pre-flatten and encode scenes into `.udoc` while all `.prefab` YAML sources are still present.
+    let scene_results: Vec<Option<BakedSceneResult>> = scene_sources
+        .into_par_iter()
+        .map(|(idx, unity_path, old_pack, src)| {
+            let new_pack = format!("{old_pack}.udoc");
+            let cache_info = udoc_cache_dir.and_then(|dir| {
+                let src_hash = file_hashes.get(&src)?;
+                let src_key = make_src_key("scene", &unity_path, src_hash);
+                let cache_file = dir.join(format!("{src_key}.udoccache"));
+                Some((src_key, cache_file))
+            });
+
+            if let Some((ref src_key, ref cache_file)) = cache_info
+                && let Some((header, payload_offset)) = read_udoc_cache_header(cache_file)
+                && let Some(combined_key) =
+                    validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes)
+            {
+                cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
+                if header.is_empty_skip || header.is_lighting_skip {
+                    return None;
+                }
+                return Some(BakedSceneResult {
+                    idx,
+                    old_pack,
+                    new_pack,
+                    input_key: Some(combined_key),
+                    payload: UdocPayloadSource::CacheHit {
+                        cache_file: cache_file.clone(),
+                        payload_offset,
+                    },
+                });
+            }
+
+            let (docs, dep_guids) = match loader.load_with_deps(&src) {
+                Ok((d, deps)) if !d.is_empty() => (d, deps),
+                Ok((_, deps)) => match unbound_scene::read_documents(&src) {
+                    Ok(d) if !d.is_empty() => (d, deps),
+                    _ => {
+                        if let Some((_, ref cache_file)) = cache_info {
+                            let header = UdocCacheHeader {
+                                format_version: DESKTOP_UDOC_CACHE_VERSION,
+                                binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                                is_lighting_skip: false,
+                                is_empty_skip: true,
+                                prefab_root_id: 0,
+                                prefab_root_name: None,
+                                deps: build_sorted_deps(&deps),
+                            };
+                            if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
+                                let _ = write_bytes_atomic(cache_file, &entry);
+                            }
+                        }
+                        return None;
+                    }
+                },
+                Err(_) => match unbound_scene::read_documents(&src) {
+                    Ok(d) if !d.is_empty() => (d, Vec::new()),
+                    _ => return None,
+                },
+            };
+            let encoded =
+                unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
+                    .ok()?;
+            let input_key = if let Some((ref src_key, ref cache_file)) = cache_info {
+                let header = UdocCacheHeader {
+                    format_version: DESKTOP_UDOC_CACHE_VERSION,
+                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                    is_lighting_skip: false,
+                    is_empty_skip: false,
+                    prefab_root_id: 0,
+                    prefab_root_name: None,
+                    deps: build_sorted_deps(&dep_guids),
+                };
+                let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
+                if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
+                    let _ = write_bytes_atomic(cache_file, &entry);
+                }
+                key
+            } else {
+                None
+            };
+            Some(BakedSceneResult {
+                idx,
+                old_pack,
+                new_pack,
+                input_key,
+                payload: UdocPayloadSource::Fresh(encoded),
+            })
+        })
+        .collect();
+
+    // 2. Pre-flatten and encode YAML assets and prefabs in parallel.
     let asset_results: Vec<Option<BakedAssetResult>> = asset_jobs
         .into_par_iter()
         .map(|(idx, kind, unity_path, old_pack, src)| {
-            let docs = loader
-                .load(&src)
-                .ok()
-                .filter(|d| !d.is_empty())
-                .or_else(|| unbound_scene::read_documents(&src).ok())?;
-            if docs.is_empty() {
-                return None;
+            let new_pack = format!("{old_pack}.udoc");
+            let cache_info = udoc_cache_dir.and_then(|dir| {
+                let src_hash = file_hashes.get(&src)?;
+                let src_key = make_src_key(&kind, &unity_path, src_hash);
+                let cache_file = dir.join(format!("{src_key}.udoccache"));
+                Some((src_key, cache_file))
+            });
+
+            if let Some((ref src_key, ref cache_file)) = cache_info
+                && let Some((header, payload_offset)) = read_udoc_cache_header(cache_file)
+                && let Some(combined_key) =
+                    validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes)
+            {
+                cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
+                if header.is_empty_skip || header.is_lighting_skip {
+                    return None;
+                }
+                return Some(BakedAssetResult {
+                    idx,
+                    old_pack,
+                    new_pack,
+                    input_key: Some(combined_key),
+                    payload: UdocPayloadSource::CacheHit {
+                        cache_file: cache_file.clone(),
+                        payload_offset,
+                    },
+                    prefab_root_id: header.prefab_root_id,
+                    prefab_root_name: header.prefab_root_name,
+                });
             }
+
+            let (docs, dep_guids) = match loader.load_with_deps(&src) {
+                Ok((d, deps)) if !d.is_empty() => (d, deps),
+                Ok((_, deps)) => match unbound_scene::read_documents(&src) {
+                    Ok(d) if !d.is_empty() => (d, deps),
+                    _ => {
+                        if let Some((_, ref cache_file)) = cache_info {
+                            let header = UdocCacheHeader {
+                                format_version: DESKTOP_UDOC_CACHE_VERSION,
+                                binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                                is_lighting_skip: false,
+                                is_empty_skip: true,
+                                prefab_root_id: 0,
+                                prefab_root_name: None,
+                                deps: build_sorted_deps(&deps),
+                            };
+                            if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
+                                let _ = write_bytes_atomic(cache_file, &entry);
+                            }
+                        }
+                        return None;
+                    }
+                },
+                Err(_) => match unbound_scene::read_documents(&src) {
+                    Ok(d) if !d.is_empty() => (d, Vec::new()),
+                    _ => return None,
+                },
+            };
+
             // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML/binary so the
             // `lighting-data` native RPC parses them directly.
             if docs.iter().any(|d| {
                 d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
                     || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
             }) {
+                if let Some((_, ref cache_file)) = cache_info {
+                    let header = UdocCacheHeader {
+                        format_version: DESKTOP_UDOC_CACHE_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        is_lighting_skip: true,
+                        is_empty_skip: false,
+                        prefab_root_id: 0,
+                        prefab_root_name: None,
+                        deps: build_sorted_deps(&dep_guids),
+                    };
+                    if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
+                        let _ = write_bytes_atomic(cache_file, &entry);
+                    }
+                }
                 return None;
             }
+
             let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
                 if let Some((fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
                     let stem = Path::new(&unity_path)
@@ -2504,12 +3531,30 @@ fn bake_desktop_yaml_documents(
             let encoded =
                 unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
                     .ok()?;
-            let new_pack = format!("{old_pack}.udoc");
+            let input_key = if let Some((ref src_key, ref cache_file)) = cache_info {
+                let header = UdocCacheHeader {
+                    format_version: DESKTOP_UDOC_CACHE_VERSION,
+                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                    is_lighting_skip: false,
+                    is_empty_skip: false,
+                    prefab_root_id,
+                    prefab_root_name: prefab_root_name.clone(),
+                    deps: build_sorted_deps(&dep_guids),
+                };
+                let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
+                if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
+                    let _ = write_bytes_atomic(cache_file, &entry);
+                }
+                key
+            } else {
+                None
+            };
             Some(BakedAssetResult {
                 idx,
                 old_pack,
                 new_pack,
-                bytes: encoded,
+                input_key,
+                payload: UdocPayloadSource::Fresh(encoded),
                 prefab_root_id,
                 prefab_root_name,
             })
@@ -2517,27 +3562,73 @@ fn bake_desktop_yaml_documents(
         .collect();
 
     let mut baked_scenes = 0usize;
-    for (idx, old_pack, new_pack, bytes) in scene_results.into_iter().flatten() {
-        let old_file = data_dir.join(&old_pack);
-        let new_file = data_dir.join(&new_pack);
-        if let Some(parent) = new_file.parent() {
-            fs::create_dir_all(parent)?;
+    for item in scene_results.into_iter().flatten() {
+        let new_file = data_dir.join(&item.new_pack);
+        if let Some(ref mut s) = sync {
+            if let Some(ref key) = item.input_key
+                && s.is_dest_up_to_date_for_input_key(&new_file, key, false)
+            {
+                s.retain_unchanged(&new_file)?;
+            } else {
+                let bytes = match item.payload {
+                    UdocPayloadSource::Fresh(b) => b,
+                    UdocPayloadSource::CacheHit {
+                        cache_file,
+                        payload_offset,
+                    } => read_udoc_cache_payload(&cache_file, payload_offset)?,
+                };
+                s.sync_file_from_bytes(&new_file, &bytes, item.input_key, false)?;
+            }
+        } else {
+            let bytes = match item.payload {
+                UdocPayloadSource::Fresh(b) => b,
+                UdocPayloadSource::CacheHit {
+                    cache_file,
+                    payload_offset,
+                } => read_udoc_cache_payload(&cache_file, payload_offset)?,
+            };
+            if let Some(parent) = new_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&new_file, &bytes)?;
+            let _ = fs::remove_file(data_dir.join(&item.old_pack));
         }
-        fs::write(&new_file, &bytes)?;
-        let _ = fs::remove_file(&old_file);
-        packed_scenes[idx].pack_path = new_pack;
+        packed_scenes[item.idx].pack_path = item.new_pack;
         baked_scenes += 1;
     }
 
     let mut baked_assets = 0usize;
     for item in asset_results.into_iter().flatten() {
-        let old_file = data_dir.join(&item.old_pack);
         let new_file = data_dir.join(&item.new_pack);
-        if let Some(parent) = new_file.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(ref mut s) = sync {
+            if let Some(ref key) = item.input_key
+                && s.is_dest_up_to_date_for_input_key(&new_file, key, false)
+            {
+                s.retain_unchanged(&new_file)?;
+            } else {
+                let bytes = match item.payload {
+                    UdocPayloadSource::Fresh(b) => b,
+                    UdocPayloadSource::CacheHit {
+                        cache_file,
+                        payload_offset,
+                    } => read_udoc_cache_payload(&cache_file, payload_offset)?,
+                };
+                s.sync_file_from_bytes(&new_file, &bytes, item.input_key, false)?;
+            }
+        } else {
+            let bytes = match item.payload {
+                UdocPayloadSource::Fresh(b) => b,
+                UdocPayloadSource::CacheHit {
+                    cache_file,
+                    payload_offset,
+                } => read_udoc_cache_payload(&cache_file, payload_offset)?,
+            };
+            if let Some(parent) = new_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&new_file, &bytes)?;
+            let _ = fs::remove_file(data_dir.join(&item.old_pack));
         }
-        fs::write(&new_file, &item.bytes)?;
-        let _ = fs::remove_file(&old_file);
         assets[item.idx].pack_path = item.new_pack;
         if item.prefab_root_id != 0 {
             assets[item.idx].main_file_id = item.prefab_root_id;
@@ -2547,16 +3638,48 @@ fn bake_desktop_yaml_documents(
     }
     if baked_scenes > 0 || baked_assets > 0 {
         println!(
-            "Baked {baked_scenes} scene(s) and {baked_assets} YAML asset(s) into .udoc binaries"
+            "Baked {baked_scenes} scene(s) and {baked_assets} YAML asset(s) into .udoc binaries ({} cached)",
+            cached_udoc_hits.load(Ordering::Relaxed)
         );
     }
     Ok(())
 }
 
+#[cfg(test)]
 fn bake_desktop_textures(
     project: &Project,
     data_dir: &Path,
     assets: &mut [DesktopPackedAsset],
+) -> Result<()> {
+    let cache_dir = project.unbound_dir().join("desktop-tex-cache");
+    bake_desktop_textures_inner(
+        project,
+        data_dir,
+        DesktopTarget::Linux,
+        &cache_dir,
+        assets,
+        None,
+    )
+}
+
+fn is_valid_utex_cache_file(path: &Path) -> Option<u64> {
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    if len < 12 {
+        return None;
+    }
+    let mut head = [0u8; 4];
+    std::io::Read::read_exact(&mut f, &mut head).ok()?;
+    unbound_bundle::utex::is_utex(&head).then_some(len)
+}
+
+fn bake_desktop_textures_inner(
+    project: &Project,
+    data_dir: &Path,
+    target: DesktopTarget,
+    cache_dir: &Path,
+    assets: &mut [DesktopPackedAsset],
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<()> {
     use unbound_assets::texture::{BlockFormat, TextureFormat, TextureSettings, TextureType};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
@@ -2580,6 +3703,13 @@ fn bake_desktop_textures(
         source_path: PathBuf,
     }
 
+    struct BakedTexResult {
+        index: usize,
+        new_pack_path: String,
+        cache_file: PathBuf,
+        input_key: String,
+    }
+
     let mut jobs = Vec::new();
     for (idx, entry) in assets.iter().enumerate() {
         if entry.kind != "texture" {
@@ -2599,21 +3729,21 @@ fn bake_desktop_textures(
         return Ok(());
     }
 
-    let cache_dir = project.unbound_dir().join("desktop-tex-cache");
-    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(cache_dir)?;
     let cached_hits = AtomicUsize::new(0);
-    let total_rgba_bytes = AtomicUsize::new(0);
     let total_packed_bytes = AtomicUsize::new(0);
 
-    let results: Vec<Option<(usize, String, Vec<u8>)>> = jobs
+    let results: Vec<Option<BakedTexResult>> = jobs
         .into_par_iter()
         .map(|job| {
-            let source_bytes = fs::read(&job.source_path).ok()?;
+            let src_hash = hash_file_blake3(&job.source_path).ok()?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
 
             let mut hasher = blake3::Hasher::new();
             hasher.update(&DESKTOP_UTEX_CACHE_VERSION.to_le_bytes());
+            hasher.update(target.as_str().as_bytes());
+            hasher.update(b"\0");
             hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
             hasher.update(&[
                 hdr_encoding_tag(lighting.lightmap),
@@ -2621,25 +3751,19 @@ fn bake_desktop_textures(
                 u8::from(gamma),
                 u8::from(measured_import_encoders),
             ]);
-            hasher.update(&source_bytes);
+            hasher.update(src_hash.as_bytes());
             if !meta_bytes.is_empty() {
                 hasher.update(b"\0meta\0");
                 hasher.update(&meta_bytes);
             }
-            let cache_file = cache_dir.join(format!("{}.utex", hasher.finalize().to_hex()));
+            let input_key = hasher.finalize().to_hex().to_string();
+            let cache_file = cache_dir.join(format!("{input_key}.utex"));
 
-            let utex_bytes = if let Ok(hit) = fs::read(&cache_file)
-                && unbound_bundle::utex::is_utex(&hit)
-                && let Ok(parsed) = unbound_bundle::utex::decode(&hit)
-            {
+            if let Some(packed_len) = is_valid_utex_cache_file(&cache_file) {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
-                total_rgba_bytes.fetch_add(
-                    (parsed.width as usize) * (parsed.height as usize) * 4,
-                    Ordering::Relaxed,
-                );
-                total_packed_bytes.fetch_add(hit.len(), Ordering::Relaxed);
-                hit
+                total_packed_bytes.fetch_add(packed_len as usize, Ordering::Relaxed);
             } else {
+                let source_bytes = fs::read(&job.source_path).ok()?;
                 let meta_val = std::str::from_utf8(&meta_bytes)
                     .ok()
                     .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
@@ -2691,10 +3815,6 @@ fn bake_desktop_textures(
                     for &(mw, mh, _level_idx, slice_data) in &flat_subs {
                         subs.push((mw, mh, unbound_bundle::utex::rgba32f_to_rgba16f(slice_data)));
                     }
-                    total_rgba_bytes.fetch_add(
-                        (tw as usize) * (th as usize) * 8 * (layer_count as usize),
-                        Ordering::Relaxed,
-                    );
                     unbound_bundle::utex::encode_layered(
                         UtexFormat::Rgba16F,
                         false,
@@ -2753,10 +3873,6 @@ fn bake_desktop_textures(
                             .collect();
                         (UtexFormat::Rgba8, out_subs)
                     };
-                    total_rgba_bytes.fetch_add(
-                        (tw as usize) * (th as usize) * 4 * (layer_count as usize),
-                        Ordering::Relaxed,
-                    );
                     unbound_bundle::utex::encode_layered(
                         fmt,
                         imported.srgb,
@@ -2783,60 +3899,80 @@ fn bake_desktop_textures(
                     job.index
                 ));
                 if fs::write(&tmp, &encoded).is_ok() {
-                    let _ = fs::rename(&tmp, &cache_file);
+                    if fs::rename(&tmp, &cache_file).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                    write_bytes_atomic(&cache_file, &encoded).ok()?;
                 }
-                encoded
-            };
+            }
             let new_pack_path = format!("{}.utex", job.old_pack_path);
-            Some((job.index, new_pack_path, utex_bytes))
+            Some(BakedTexResult {
+                index: job.index,
+                new_pack_path,
+                cache_file,
+                input_key,
+            })
         })
         .collect();
 
     let mut baked = 0usize;
     let mut baked_indices: BTreeSet<usize> = BTreeSet::new();
-    for (idx, new_pack, bytes) in results.into_iter().flatten() {
-        let new_file = data_dir.join(&new_pack);
-        if let Some(parent) = new_file.parent() {
-            fs::create_dir_all(parent)?;
+    for item in results.into_iter().flatten() {
+        let new_file = data_dir.join(&item.new_pack_path);
+        if let Some(ref mut s) = sync {
+            if s.is_dest_up_to_date_for_input_key(&new_file, &item.input_key, false) {
+                s.retain_unchanged(&new_file)?;
+            } else {
+                s.sync_file_from_source(&new_file, &item.cache_file, Some(item.input_key), false)?;
+            }
+        } else {
+            if let Some(parent) = new_file.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&item.cache_file, &new_file)?;
         }
-        fs::write(&new_file, &bytes)?;
-        assets[idx].pack_path = new_pack;
-        baked_indices.insert(idx);
+        assets[item.index].pack_path = item.new_pack_path;
+        baked_indices.insert(item.index);
         baked += 1;
     }
-    // Any texture that could not be pre-baked into `.utex` gets its raw source copied to its
+    // Any texture that could not be pre-baked into `.utex` gets its raw source staged to its
     // `pack_path` so `pack_index.json` never points to a missing file and runtime decode works.
     for (idx, entry) in assets.iter().enumerate() {
         if entry.kind != "texture" || baked_indices.contains(&idx) || entry.pack_path.is_empty() {
             continue;
         }
         let dest = data_dir.join(&entry.pack_path);
-        if dest.is_file() {
-            continue;
-        }
         let src = resolve_unity_source_path(project, &entry.unity_path);
         if !src.is_file() {
+            if dest.is_file() && sync.is_none() {
+                continue;
+            }
             bail!(
                 "texture '{}' failed .utex baking and source '{}' is missing",
                 entry.unity_path,
                 src.display()
             );
         }
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(ref mut s) = sync {
+            s.sync_file_from_source(&dest, &src, None, false)?;
+        } else if !dest.is_file() {
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&src, &dest).with_context(|| {
+                format!(
+                    "staging raw fallback texture '{}' after .utex bake skip",
+                    src.display()
+                )
+            })?;
         }
-        fs::copy(&src, &dest).with_context(|| {
-            format!(
-                "staging raw fallback texture '{}' after .utex bake skip",
-                src.display()
-            )
-        })?;
     }
     if baked > 0 {
-        let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         let packed_mb = total_packed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         println!(
-            "Baked {baked} desktop texture(s) into .utex v3 ({packed_mb:.1} MB packed vs {rgba_mb:.1} MB RGBA, {} cached)",
+            "Baked {baked} desktop texture(s) into .utex v3 ({packed_mb:.1} MB packed, {} cached)",
             cached_hits.load(Ordering::Relaxed)
         );
     }
@@ -2870,6 +4006,7 @@ fn encode_audio_cache_entry(
     Ok(out)
 }
 
+#[cfg(test)]
 fn decode_audio_cache_entry(bytes: &[u8]) -> Option<(DesktopPackedAudioMeta, String, Vec<u8>)> {
     if bytes.len() < 10 || &bytes[..4] != AUDIO_CACHE_MAGIC {
         return None;
@@ -2945,11 +4082,14 @@ fn encode_desktop_audio_payload(
     (String::new(), source_bytes.to_vec())
 }
 
-fn bake_desktop_audio(
+fn bake_desktop_audio_inner(
     project: &Project,
     data_dir: &Path,
+    target: DesktopTarget,
+    cache_dir: &Path,
     output_sample_rate: u32,
     assets: &mut [DesktopPackedAsset],
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<()> {
     use unbound_assets::Importer as _;
     use unbound_assets::audio::LoadType;
@@ -2963,16 +4103,25 @@ fn bake_desktop_audio(
     }
 
     enum BakedAudioOutcome {
+        CacheHit {
+            index: usize,
+            new_pack_path: String,
+            meta: DesktopPackedAudioMeta,
+            cache_file: PathBuf,
+            payload_offset: u64,
+            input_key: String,
+        },
         Baked {
             index: usize,
             new_pack_path: String,
             meta: DesktopPackedAudioMeta,
             payload: Vec<u8>,
+            input_key: String,
         },
         RawFallback {
             index: usize,
             pack_path: String,
-            payload: Vec<u8>,
+            source_path: PathBuf,
         },
     }
 
@@ -3004,8 +4153,7 @@ fn bake_desktop_audio(
         return Ok(());
     }
 
-    let cache_dir = project.unbound_dir().join("desktop-audio-cache");
-    fs::create_dir_all(&cache_dir)?;
+    fs::create_dir_all(cache_dir)?;
     let guid_only_section = unbound_compat::MeasuredFamily::of(project.version).is_some();
     let importer = unbound_assets::audio::AudioImporter {
         build_target: "Standalone".into(),
@@ -3023,79 +4171,105 @@ fn bake_desktop_audio(
     let results: Vec<Result<BakedAudioOutcome>> = jobs
         .into_par_iter()
         .map(|job| {
-            let source_bytes = fs::read(&job.source_path)
-                .with_context(|| format!("reading audio {}", job.source_path.display()))?;
-            total_source_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+            let src_len = fs::metadata(&job.source_path).map(|m| m.len()).unwrap_or(0);
+            total_source_bytes.fetch_add(src_len as usize, Ordering::Relaxed);
+            let src_hash = hash_file_blake3(&job.source_path)
+                .with_context(|| format!("hashing audio {}", job.source_path.display()))?;
             let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
             let meta_bytes = fs::read(&meta_path).unwrap_or_default();
 
             let mut hasher = blake3::Hasher::new();
             hasher.update(&DESKTOP_AUDIO_CACHE_VERSION.to_le_bytes());
+            hasher.update(target.as_str().as_bytes());
+            hasher.update(b"\0");
             hasher.update(&unbound_assets::audio::AudioImporter::VERSION.to_le_bytes());
             hasher.update(&importer.output_sample_rate.to_le_bytes());
             hasher.update(&[u8::from(guid_only_section)]);
             hasher.update(job.unity_path.as_bytes());
             hasher.update(job.guid.as_bytes());
-            hasher.update(&source_bytes);
+            hasher.update(src_hash.as_bytes());
+            hasher.update(b"\0");
             hasher.update(&meta_bytes);
-            let cache_file = cache_dir.join(format!("{}.uac", hasher.finalize().to_hex()));
+            let input_key = hasher.finalize().to_hex().to_string();
+            let cache_file = cache_dir.join(format!("{input_key}.uac"));
 
-            let (meta, ext_suffix, payload) = if let Ok(hit) = fs::read(&cache_file)
-                && let Some(decoded) = decode_audio_cache_entry(&hit)
+            if let Some((meta, ext_suffix, payload_offset)) =
+                read_audio_cache_header(&cache_file, AUDIO_CACHE_MAGIC)
             {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
-                decoded
-            } else {
-                let meta_val = std::str::from_utf8(&meta_bytes)
-                    .ok()
-                    .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
-                    .unwrap_or(unbound_yaml::Value::Null);
-                let imported = match importer.import(&job.source_path, &source_bytes, &meta_val) {
-                    Ok(imp) => imp,
-                    Err(err) => {
-                        tracing::warn!(
-                            "desktop audio bake: skipping compression for {} ({err:#}); copying raw source",
-                            job.unity_path
-                        );
-                        total_packed_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
-                        return Ok(BakedAudioOutcome::RawFallback {
-                            index: job.index,
-                            pack_path: job.old_pack_path,
-                            payload: source_bytes,
-                        });
-                    }
+                let cache_len = fs::metadata(&cache_file).map(|m| m.len()).unwrap_or(0);
+                total_packed_bytes.fetch_add(
+                    cache_len.saturating_sub(payload_offset) as usize,
+                    Ordering::Relaxed,
+                );
+                let new_pack_path = if ext_suffix.is_empty() {
+                    job.old_pack_path
+                } else {
+                    format!("{}{}", job.old_pack_path, ext_suffix)
                 };
-                let meta = DesktopPackedAudioMeta {
-                    frames: imported.frames() as i32,
-                    channels: i32::from(imported.channels),
-                    frequency: imported.sample_rate as i32,
-                    load_type: match imported.settings.sample.load_type {
-                        LoadType::DecompressOnLoad => 0,
-                        LoadType::CompressedInMemory => 1,
-                        LoadType::Streaming => 2,
-                    },
-                    preload: i32::from(imported.settings.sample.preload_audio_data),
-                    load_in_background: i32::from(imported.settings.load_in_background),
-                    ambisonic: i32::from(imported.settings.ambisonic),
-                    compression_format: imported.settings.sample.compression_format,
-                    is_tracker: i32::from(imported.is_tracker),
-                };
-                let (ext_suffix, payload) =
-                    encode_desktop_audio_payload(&job.source_path, &source_bytes, &imported);
-                if let Ok(encoded_cache) = encode_audio_cache_entry(&meta, &ext_suffix, &payload) {
-                    let tmp = PathBuf::from(format!(
-                        "{}.{}.{}.tmp",
-                        cache_file.display(),
-                        std::process::id(),
-                        job.index
-                    ));
-                    if fs::write(&tmp, &encoded_cache).is_ok() {
-                        let _ = fs::rename(&tmp, &cache_file);
-                    }
-                }
-                (meta, ext_suffix, payload)
-            };
+                return Ok(BakedAudioOutcome::CacheHit {
+                    index: job.index,
+                    new_pack_path,
+                    meta,
+                    cache_file,
+                    payload_offset,
+                    input_key,
+                });
+            }
 
+            let source_bytes = fs::read(&job.source_path)
+                .with_context(|| format!("reading audio {}", job.source_path.display()))?;
+            let meta_val = std::str::from_utf8(&meta_bytes)
+                .ok()
+                .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
+                .unwrap_or(unbound_yaml::Value::Null);
+            let imported = match importer.import(&job.source_path, &source_bytes, &meta_val) {
+                Ok(imp) => imp,
+                Err(err) => {
+                    tracing::warn!(
+                        "desktop audio bake: skipping compression for {} ({err:#}); copying raw source",
+                        job.unity_path
+                    );
+                    total_packed_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                    return Ok(BakedAudioOutcome::RawFallback {
+                        index: job.index,
+                        pack_path: job.old_pack_path,
+                        source_path: job.source_path,
+                    });
+                }
+            };
+            let meta = DesktopPackedAudioMeta {
+                frames: imported.frames() as i32,
+                channels: i32::from(imported.channels),
+                frequency: imported.sample_rate as i32,
+                load_type: match imported.settings.sample.load_type {
+                    LoadType::DecompressOnLoad => 0,
+                    LoadType::CompressedInMemory => 1,
+                    LoadType::Streaming => 2,
+                },
+                preload: i32::from(imported.settings.sample.preload_audio_data),
+                load_in_background: i32::from(imported.settings.load_in_background),
+                ambisonic: i32::from(imported.settings.ambisonic),
+                compression_format: imported.settings.sample.compression_format,
+                is_tracker: i32::from(imported.is_tracker),
+            };
+            let (ext_suffix, payload) =
+                encode_desktop_audio_payload(&job.source_path, &source_bytes, &imported);
+            if let Ok(encoded_cache) = encode_audio_cache_entry(&meta, &ext_suffix, &payload) {
+                let tmp = PathBuf::from(format!(
+                    "{}.{}.{}.tmp",
+                    cache_file.display(),
+                    std::process::id(),
+                    job.index
+                ));
+                if fs::write(&tmp, &encoded_cache).is_ok() {
+                    if fs::rename(&tmp, &cache_file).is_err() {
+                        let _ = fs::remove_file(&tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
             total_packed_bytes.fetch_add(payload.len(), Ordering::Relaxed);
             let new_pack_path = if ext_suffix.is_empty() {
                 job.old_pack_path
@@ -3107,6 +4281,7 @@ fn bake_desktop_audio(
                 new_pack_path,
                 meta,
                 payload,
+                input_key,
             })
         })
         .collect();
@@ -3114,17 +4289,50 @@ fn bake_desktop_audio(
     let mut baked = 0usize;
     for res in results {
         match res.context("baking audio asset for desktop standalone pack")? {
+            BakedAudioOutcome::CacheHit {
+                index: idx,
+                new_pack_path: new_pack,
+                meta,
+                cache_file,
+                payload_offset,
+                input_key,
+            } => {
+                let new_file = data_dir.join(&new_pack);
+                if let Some(ref mut s) = sync {
+                    if s.is_dest_up_to_date_for_input_key(&new_file, &input_key, false) {
+                        s.retain_unchanged(&new_file)?;
+                    } else {
+                        let bytes = read_audio_cache_payload(&cache_file, payload_offset)?;
+                        s.sync_file_from_bytes(&new_file, &bytes, Some(input_key), false)?;
+                    }
+                } else {
+                    let bytes = read_audio_cache_payload(&cache_file, payload_offset)?;
+                    if let Some(parent) = new_file.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&new_file, &bytes)?;
+                }
+                assets[idx].pack_path = new_pack;
+                assets[idx].main_file_id = unbound_assets::audio::AUDIO_CLIP_FILE_ID;
+                assets[idx].audio = Some(meta);
+                baked += 1;
+            }
             BakedAudioOutcome::Baked {
                 index: idx,
                 new_pack_path: new_pack,
                 meta,
                 payload: bytes,
+                input_key,
             } => {
                 let new_file = data_dir.join(&new_pack);
-                if let Some(parent) = new_file.parent() {
-                    fs::create_dir_all(parent)?;
+                if let Some(ref mut s) = sync {
+                    s.sync_file_from_bytes(&new_file, &bytes, Some(input_key), false)?;
+                } else {
+                    if let Some(parent) = new_file.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&new_file, &bytes)?;
                 }
-                fs::write(&new_file, &bytes)?;
                 assets[idx].pack_path = new_pack;
                 assets[idx].main_file_id = unbound_assets::audio::AUDIO_CLIP_FILE_ID;
                 assets[idx].audio = Some(meta);
@@ -3133,13 +4341,17 @@ fn bake_desktop_audio(
             BakedAudioOutcome::RawFallback {
                 index: idx,
                 pack_path,
-                payload: bytes,
+                source_path,
             } => {
                 let raw_file = data_dir.join(&pack_path);
-                if let Some(parent) = raw_file.parent() {
-                    fs::create_dir_all(parent)?;
+                if let Some(ref mut s) = sync {
+                    s.sync_file_from_source(&raw_file, &source_path, None, false)?;
+                } else {
+                    if let Some(parent) = raw_file.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::copy(&source_path, &raw_file)?;
                 }
-                fs::write(&raw_file, &bytes)?;
                 assets[idx].pack_path = pack_path;
                 assets[idx].audio = None;
             }
@@ -3156,9 +4368,63 @@ fn bake_desktop_audio(
     Ok(())
 }
 
-fn bake_project_settings_docs(
+/// Syncs every remaining non-baked scene or asset (fonts, UXML/USS/TSS, TextAssets, raw shaders,
+/// LightingDataAsset, LightProbes, etc.) from its authoritative source into `<Data>/`.
+fn sync_remaining_raw_desktop_assets(
+    pack_result: &DesktopPackResult,
+    data_dir: &Path,
+    sync: &mut BundleSyncSession,
+) -> Result<()> {
+    let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut seen_dest: BTreeSet<PathBuf> = BTreeSet::new();
+
+    for scene in &pack_result.scenes {
+        if scene.pack_path.is_empty() {
+            continue;
+        }
+        let dest = data_dir.join(&scene.pack_path);
+        if sync.has_staged(&dest) || !seen_dest.insert(dest.clone()) {
+            continue;
+        }
+        let src = pack_result.source_path_for(&scene.pack_path, data_dir);
+        if src.is_file() {
+            pending.push((dest, src));
+        }
+    }
+    for asset in &pack_result.assets {
+        if asset.pack_path.is_empty() {
+            continue;
+        }
+        let dest = data_dir.join(&asset.pack_path);
+        if sync.has_staged(&dest) || !seen_dest.insert(dest.clone()) {
+            continue;
+        }
+        let src = pack_result.source_path_for(&asset.pack_path, data_dir);
+        if src.is_file() {
+            pending.push((dest, src));
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let srcs: Vec<PathBuf> = pending.iter().map(|(_, s)| s.clone()).collect();
+    let hashes = hash_files_parallel(&srcs);
+    for (dest, src) in pending {
+        if let Some(h) = hashes.get(&src) {
+            sync.sync_file_from_source_with_hash(&dest, &src, h, None, false)?;
+        } else {
+            sync.sync_file_from_source(&dest, &src, None, false)?;
+        }
+    }
+    Ok(())
+}
+
+fn bake_project_settings_docs_incremental(
     project_root: &Path,
     data_dir: &Path,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
 ) -> Result<BTreeMap<String, String>> {
     const FILES: &[&str] = &[
         "TagManager.asset",
@@ -3174,67 +4440,222 @@ fn bake_project_settings_docs(
     let src_dir = project_root.join("ProjectSettings");
     let dst_dir = data_dir.join("ProjectSettings");
     fs::create_dir_all(&dst_dir)?;
+    fs::create_dir_all(&cache.project_settings_dir)?;
     let mut map = BTreeMap::new();
     for name in FILES {
         let src = src_dir.join(name);
         if !src.is_file() {
             continue;
         }
+        let src_hash = hash_file_blake3(&src)?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&DESKTOP_PROJECT_SETTINGS_CACHE_VERSION.to_le_bytes());
+        hasher.update(&unbound_scene::BINARY_FORMAT_VERSION.to_le_bytes());
+        hasher.update(name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(src_hash.as_bytes());
+        let input_key = hasher.finalize().to_hex().to_string();
+
+        let rel = format!("ProjectSettings/{name}.udoc");
+        let dest = data_dir.join(&rel);
+        let cache_file = cache.project_settings_dir.join(format!("{input_key}.udoc"));
+        let skip_sentinel = cache.project_settings_dir.join(format!("{input_key}.skip"));
+
+        if sync.is_dest_up_to_date_for_input_key(&dest, &input_key, false) {
+            sync.retain_unchanged(&dest)?;
+            map.insert((*name).to_string(), rel);
+            continue;
+        }
+        if skip_sentinel.is_file() {
+            continue;
+        }
+        if cache_file.is_file() {
+            sync.sync_file_from_source(&dest, &cache_file, Some(input_key), false)?;
+            map.insert((*name).to_string(), rel);
+            continue;
+        }
+
         let Ok(docs) = unbound_scene::read_documents(&src) else {
+            let _ = write_bytes_atomic(&skip_sentinel, b"skip");
             continue;
         };
         if docs.is_empty() {
+            let _ = write_bytes_atomic(&skip_sentinel, b"empty");
             continue;
         }
         let encoded =
             unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))?;
-        let rel = format!("ProjectSettings/{name}.udoc");
-        fs::write(data_dir.join(&rel), &encoded)?;
+        let _ = write_bytes_atomic(&cache_file, &encoded);
+        sync.sync_file_from_bytes(&dest, &encoded, Some(input_key), false)?;
         map.insert((*name).to_string(), rel);
     }
     Ok(map)
 }
 
-fn stage_builtin_legacy_font(project: &Project, data_dir: &Path) -> Result<()> {
+fn stage_builtin_legacy_font_incremental(
+    project: &Project,
+    data_dir: &Path,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
+) -> Result<()> {
+    let dest = data_dir.join("Resources/LegacyRuntime.ttf");
+    let candidate_sources = [
+        project.install.data.join("Resources/LegacyRuntime.ttf"),
+        project
+            .install
+            .data
+            .join("Resources/unity default resources"),
+        project
+            .install
+            .data
+            .join("Data/Resources/unity default resources"),
+    ];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&DESKTOP_RESOURCE_CACHE_VERSION.to_le_bytes());
+    hasher.update(b"legacy_runtime_ttf\0");
+    hasher.update(project.version.to_string().as_bytes());
+    hasher.update(b"\0");
+    for src in &candidate_sources {
+        if src.is_file()
+            && let Ok(h) = hash_file_blake3(src)
+        {
+            hasher.update(src.to_string_lossy().as_bytes());
+            hasher.update(b"=");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\0");
+        }
+    }
+    let input_key = hasher.finalize().to_hex().to_string();
+
+    if sync.is_dest_up_to_date_for_input_key(&dest, &input_key, false) {
+        sync.retain_unchanged(&dest)?;
+        return Ok(());
+    }
+    let cache_file = cache
+        .resources_dir
+        .join(format!("legacy-font-{input_key}.ttf"));
+    let none_sentinel = cache
+        .resources_dir
+        .join(format!("legacy-font-{input_key}.none"));
+    if cache_file.is_file() {
+        sync.sync_file_from_source(&dest, &cache_file, Some(input_key), false)?;
+        return Ok(());
+    }
+    if none_sentinel.is_file() {
+        return Ok(());
+    }
     if let Some(bytes) =
         unbound_runtime::fonts::extract_builtin_legacy_runtime_ttf(&project.install.data)
     {
-        let dst = data_dir.join("Resources/LegacyRuntime.ttf");
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&dst, &bytes)?;
+        let _ = write_bytes_atomic(&cache_file, &bytes);
+        sync.sync_file_from_bytes(&dest, &bytes, Some(input_key), false)?;
+    } else {
+        let _ = write_bytes_atomic(&none_sentinel, b"none");
     }
     Ok(())
 }
 
-fn stage_desktop_streaming_assets(
+fn collect_additional_streaming_assets(
+    entries: &[crate::build_callbacks::AdditionalStreamingAsset],
+    streaming_assets_root: &Path,
+    dest_to_src: &mut BTreeMap<PathBuf, PathBuf>,
+) -> usize {
+    let mut added = 0usize;
+    for entry in entries {
+        if !entry.source_path.exists() {
+            continue;
+        }
+        let target_base = if entry.target_relative_path.is_empty() {
+            streaming_assets_root.to_path_buf()
+        } else {
+            let normalized = entry.target_relative_path.replace('\\', "/");
+            let rel = Path::new(&normalized);
+            let mut safe = true;
+            for comp in rel.components() {
+                if !matches!(
+                    comp,
+                    std::path::Component::Normal(_) | std::path::Component::CurDir
+                ) {
+                    safe = false;
+                    break;
+                }
+            }
+            if !safe {
+                continue;
+            }
+            streaming_assets_root.join(rel)
+        };
+        if entry.source_path.is_file() {
+            let dst = if entry.target_relative_path.is_empty() {
+                match entry.source_path.file_name() {
+                    Some(name) => target_base.join(name),
+                    None => continue,
+                }
+            } else {
+                target_base
+            };
+            dest_to_src.insert(dst, entry.source_path.clone());
+            added += 1;
+        } else if entry.source_path.is_dir() {
+            for item in WalkDir::new(&entry.source_path)
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                if !item.file_type().is_file() {
+                    continue;
+                }
+                let p = item.path();
+                if p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with(".meta"))
+                {
+                    continue;
+                }
+                let Ok(rel) = p.strip_prefix(&entry.source_path) else {
+                    continue;
+                };
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                if rel_str.starts_with("AddressablesLink/") {
+                    continue;
+                }
+                dest_to_src.insert(target_base.join(rel), p.to_path_buf());
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
+fn stage_desktop_streaming_assets_incremental(
     project_root: &Path,
     project: &Project,
     target: DesktopTarget,
     additional: &[crate::build_callbacks::AdditionalStreamingAsset],
     streaming_dst: &Path,
+    sync: &mut BundleSyncSession,
 ) -> Result<usize> {
-    let mut copied = BTreeSet::new();
+    let mut dest_to_src: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let streaming_src = project_root.join("Assets/StreamingAssets");
     if streaming_src.is_dir() {
-        copy_tree_filtered(
+        let mut files = Vec::new();
+        collect_tree_filtered(
             project_root,
             &streaming_src,
             streaming_dst,
             false,
             true,
-            &mut copied,
+            &mut files,
         )?;
+        for (src, dst) in files {
+            dest_to_src.insert(dst, src);
+        }
     }
-    let mut count = copied.len();
-    let extra =
-        crate::build_callbacks::stage_additional_streaming_assets(additional, streaming_dst)?;
+    let extra = collect_additional_streaming_assets(additional, streaming_dst, &mut dest_to_src);
     if extra > 0 {
         println!("Staged {extra} additional StreamingAssets file(s) from build processors");
-        count += extra;
     }
-    if !streaming_dst.join("aa/settings.json").is_file() {
+    let aa_settings = streaming_dst.join("aa/settings.json");
+    if !dest_to_src.contains_key(&aa_settings) {
         let aa_sub = target.addressables_subdir();
         let fallback_candidates = [
             project
@@ -3248,18 +4669,32 @@ fn stage_desktop_streaming_assets(
             .into_iter()
             .find(|p| p.join("settings.json").is_file())
         {
-            count += crate::build_callbacks::stage_additional_streaming_assets(
+            collect_additional_streaming_assets(
                 &[crate::build_callbacks::AdditionalStreamingAsset {
                     source_path: src,
                     target_relative_path: "aa".to_string(),
                 }],
                 streaming_dst,
-            )?;
+                &mut dest_to_src,
+            );
+        }
+    }
+    let count = dest_to_src.len();
+    if count > 0 {
+        let srcs: Vec<PathBuf> = dest_to_src.values().cloned().collect();
+        let hashes = hash_files_parallel(&srcs);
+        for (dst, src) in dest_to_src {
+            if let Some(h) = hashes.get(&src) {
+                sync.sync_file_from_source_with_hash(&dst, &src, h, None, false)?;
+            } else {
+                sync.sync_file_from_source(&dst, &src, None, false)?;
+            }
         }
     }
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_and_stage_desktop_managed(
     project: &Project,
     asset_db: &unbound_project::AssetDb,
@@ -3268,6 +4703,8 @@ fn compile_and_stage_desktop_managed(
     extra_scripting_defines: &[String],
     paths: &DesktopOutputPaths,
     playback_managed_dir: &Path,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
     managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<(
     Vec<DesktopAssemblyEntry>,
@@ -3288,8 +4725,9 @@ fn compile_and_stage_desktop_managed(
         .get_or_init()
         .context("starting CoreCLR to compile standalone player scripts")?;
 
-    // 1. Stage UnityEngine module facades (`<Data>/facades/`).
+    // 1. Stage UnityEngine module facades (`<Data>/facades/`) via incremental diff-sync.
     let mut facade_cache_dir = None;
+    let mut facade_files: Vec<(String, PathBuf)> = Vec::new();
     if let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime) {
         facade_cache_dir = Some(facades.output_dir.clone());
         fs::create_dir_all(&paths.facades_dir)?;
@@ -3305,14 +4743,27 @@ fn compile_and_stage_desktop_managed(
                 && (name.starts_with("UnityEngine") || name == "netstandard.dll")
                 && name != "UnityEngine.CoreModule.dll"
             {
-                fs::copy(&p, paths.facades_dir.join(name))?;
+                facade_files.push((name.to_string(), p));
+            }
+        }
+        facade_files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let fpaths: Vec<PathBuf> = facade_files.iter().map(|(_, p)| p.clone()).collect();
+        let fhashes = hash_files_parallel(&fpaths);
+        for (name, p) in &facade_files {
+            let dst = paths.facades_dir.join(name);
+            if let Some(h) = fhashes.get(p) {
+                sync.sync_file_from_source_with_hash(&dst, p, h, None, false)?;
+            } else {
+                sync.sync_file_from_source(&dst, p, None, false)?;
             }
         }
     }
 
-    // 2. Compile game script assemblies for Standalone Player mode.
+    // 2. Compile game script assemblies for Standalone Player mode (Roslyn incremental cache).
     let mut desktop_assemblies: Vec<DesktopAssemblyEntry> = Vec::new();
     let mut compiled_names: Vec<String> = Vec::new();
+    let mut input_dlls: BTreeMap<String, (PathBuf, bool)> = BTreeMap::new();
+    let mut dev_pdbs: BTreeMap<String, PathBuf> = BTreeMap::new();
     if !graph.assemblies.is_empty() {
         let mut request = project.compile_request(
             &graph,
@@ -3385,13 +4836,13 @@ fn compile_and_stage_desktop_managed(
                 } else {
                     format!("{}.dll", asm.name)
                 };
-                fs::copy(dll, paths.assemblies_dir.join(&file_name))?;
+                input_dlls.insert(file_name.clone(), (dll.clone(), false));
                 if development
                     && let Some(pdb) = &asm.pdb
                     && pdb.is_file()
                 {
                     let pdb_name = format!("{}.pdb", file_name.trim_end_matches(".dll"));
-                    let _ = fs::copy(pdb, paths.assemblies_dir.join(pdb_name));
+                    dev_pdbs.insert(pdb_name, pdb.clone());
                 }
                 compiled_names.push(asm.name.clone());
 
@@ -3466,7 +4917,7 @@ fn compile_and_stage_desktop_managed(
         }
     }
 
-    // 3. Stage desktop-compatible precompiled managed plugin DLLs.
+    // 3. Collect desktop-compatible precompiled managed plugin DLLs.
     let plugin_platform = target.plugin_platform();
     let eligible_managed_plugins: Vec<&unbound_project::plugins::Plugin> = plugins
         .iter()
@@ -3498,7 +4949,7 @@ fn compile_and_stage_desktop_managed(
         graph_sources.push(plugin.file.clone());
         let name_str = plugin.file_name().to_string();
         let asm_name = name_str.trim_end_matches(".dll").to_string();
-        fs::copy(&plugin.file, paths.assemblies_dir.join(&name_str))?;
+        input_dlls.insert(name_str.clone(), (plugin.file.clone(), true));
         plugin_dll_names.push(name_str.clone());
         let plugin_meta = PathBuf::from(format!("{}.meta", plugin.file.display()));
         let plugin_guid = fs::read_to_string(&plugin_meta)
@@ -3521,28 +4972,167 @@ fn compile_and_stage_desktop_managed(
         }
     }
 
-    // 4. Apply Cecil IL passes + extract prebaked identity/plugin-script/RuntimeInitializer metadata.
+    // 4. Content-hash-cached Cecil IL passes + PE normalization + prebaked boot metadata.
     let mut has_boot_meta = false;
     let mut runtime_initializers: Vec<(String, String, String)> = Vec::new();
     let mut search_dirs = vec![paths.facades_dir.clone()];
     if let Some(ref fdir) = facade_cache_dir {
         search_dirs.push(fdir.clone());
     }
-    if let Ok(managed_player) = unbound_host::player_managed_dir() {
-        search_dirs.push(managed_player);
+    let local_player_managed = unbound_host::player_managed_dir().ok();
+    if let Some(ref managed_player) = local_player_managed {
+        search_dirs.push(managed_player.clone());
     }
     if playback_managed_dir.is_dir() && !search_dirs.iter().any(|d| d == playback_managed_dir) {
         search_dirs.push(playback_managed_dir.to_path_buf());
     }
-    let report = crate::il_passes::rewrite_mobile_assemblies(
-        runtime,
-        target.as_str(),
-        &paths.assemblies_dir,
-        facade_cache_dir.as_deref(),
-        &project.version.to_string(),
-        &search_dirs,
-        &plugin_dll_names,
-    )?;
+
+    let input_paths: Vec<PathBuf> = input_dlls.values().map(|(p, _)| p.clone()).collect();
+    let input_hashes = hash_files_parallel(&input_paths);
+    let facades_fp = facade_cache_dir
+        .as_deref()
+        .and_then(|d| fingerprint_dll_directory(d).ok())
+        .unwrap_or_default();
+    let playback_managed_fp = fingerprint_dll_directory(playback_managed_dir).unwrap_or_default();
+    let local_managed_fp = local_player_managed
+        .as_deref()
+        .filter(|d| *d != playback_managed_dir)
+        .and_then(|d| fingerprint_dll_directory(d).ok())
+        .unwrap_or_default();
+    let host_managed_fp = unbound_host::managed_dir()
+        .ok()
+        .and_then(|d| fingerprint_dll_directory(&d).ok())
+        .unwrap_or_default();
+
+    let mut il_hasher = blake3::Hasher::new();
+    il_hasher.update(&DESKTOP_IL_CACHE_VERSION.to_le_bytes());
+    il_hasher.update(target.as_str().as_bytes());
+    il_hasher.update(b"\0");
+    il_hasher.update(project.version.to_string().as_bytes());
+    il_hasher.update(b"\0");
+    il_hasher.update(&target.pe_machine().unwrap_or(0).to_le_bytes());
+    il_hasher.update(facades_fp.as_bytes());
+    il_hasher.update(b"\0");
+    il_hasher.update(playback_managed_fp.as_bytes());
+    il_hasher.update(b"\0");
+    il_hasher.update(local_managed_fp.as_bytes());
+    il_hasher.update(b"\0");
+    il_hasher.update(host_managed_fp.as_bytes());
+    il_hasher.update(b"\0");
+    for (fname, (src_path, is_plugin)) in &input_dlls {
+        il_hasher.update(fname.as_bytes());
+        il_hasher.update(b"\0");
+        il_hasher.update(&[u8::from(*is_plugin)]);
+        if let Some(d) = input_hashes.get(src_path) {
+            il_hasher.update(d.as_bytes());
+        }
+        il_hasher.update(b"\0");
+    }
+    let il_key = il_hasher.finalize().to_hex()[..32].to_string();
+    let il_entry_dir = cache.il_passes_dir.join(&il_key);
+
+    let (report, cached_manifest, cached_dlls_dir) =
+        if let Some((manifest, dlls_dir)) = try_load_il_cache_entry(&il_entry_dir) {
+            println!(
+                "Reused cached IL-rewritten desktop assemblies ({} DLL(s))",
+                manifest.output_dlls.len()
+            );
+            (manifest.to_report(), manifest, dlls_dir)
+        } else {
+            fs::create_dir_all(&cache.il_passes_dir)?;
+            let work_dir = cache
+                .il_passes_dir
+                .join(format!("{il_key}.tmp.{}", std::process::id()));
+            let _ = fs::remove_dir_all(&work_dir);
+            let work_dlls_dir = work_dir.join("dlls");
+            fs::create_dir_all(&work_dlls_dir)?;
+
+            for (fname, (src_path, _)) in &input_dlls {
+                fs::copy(src_path, work_dlls_dir.join(fname)).with_context(|| {
+                    format!(
+                        "staging input assembly {} for IL passes",
+                        src_path.display()
+                    )
+                })?;
+            }
+
+            let report_res = crate::il_passes::rewrite_mobile_assemblies(
+                runtime,
+                target.as_str(),
+                &work_dlls_dir,
+                facade_cache_dir.as_deref(),
+                &project.version.to_string(),
+                &search_dirs,
+                &plugin_dll_names,
+            );
+            let report = match report_res {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&work_dir);
+                    return Err(err);
+                }
+            };
+            let _ = normalize_staged_game_dlls(&work_dlls_dir, target.pe_machine());
+
+            let mut out_files: Vec<(String, PathBuf)> = Vec::new();
+            for entry in fs::read_dir(&work_dlls_dir)?.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && name.to_ascii_lowercase().ends_with(".dll")
+                {
+                    out_files.push((name.to_string(), p));
+                }
+            }
+            let out_paths: Vec<PathBuf> = out_files.iter().map(|(_, p)| p.clone()).collect();
+            let out_hashes = hash_files_parallel(&out_paths);
+            let mut output_dlls = BTreeMap::new();
+            for (name, p) in out_files {
+                if let Some(d) = out_hashes.get(&p) {
+                    output_dlls.insert(name, d.clone());
+                }
+            }
+
+            let manifest = CachedIlPassManifest::from_report(&report, output_dlls);
+            write_bytes_atomic(
+                &work_dir.join("manifest.json"),
+                &serde_json::to_vec(&manifest)?,
+            )?;
+            if il_entry_dir.exists() {
+                let _ = fs::remove_dir_all(&il_entry_dir);
+            }
+            if fs::rename(&work_dir, &il_entry_dir).is_err() {
+                let _ = fs::remove_dir_all(&work_dir);
+            }
+            let final_dlls_dir = il_entry_dir.join("dlls");
+            (report, manifest, final_dlls_dir)
+        };
+
+    // Diff-sync the rewritten DLLs and optional dev PDBs into `<Data>/Assemblies/`.
+    for (fname, digest) in &cached_manifest.output_dlls {
+        let src = cached_dlls_dir.join(fname);
+        let dst = paths.assemblies_dir.join(fname);
+        sync.sync_file_from_source_with_hash(
+            &dst,
+            &src,
+            digest,
+            Some(format!("{il_key}:{fname}")),
+            false,
+        )?;
+    }
+    if !dev_pdbs.is_empty() {
+        let pdb_paths: Vec<PathBuf> = dev_pdbs.values().cloned().collect();
+        let pdb_hashes = hash_files_parallel(&pdb_paths);
+        for (pdb_name, src) in dev_pdbs {
+            let dst = paths.assemblies_dir.join(&pdb_name);
+            if let Some(h) = pdb_hashes.get(&src) {
+                let _ = sync.sync_file_from_source_with_hash(&dst, &src, h, None, false);
+            } else {
+                let _ = sync.sync_file_from_source(&dst, &src, None, false);
+            }
+        }
+    }
+
     if let Some(engine_math_file) = report.engine_math_dll {
         let name = engine_math_file.trim_end_matches(".dll").to_string();
         if !desktop_assemblies.iter().any(|a| a.name == name) {
@@ -3605,14 +5195,12 @@ fn compile_and_stage_desktop_managed(
         }
     }
 
-    let _ = normalize_staged_game_dlls(&paths.assemblies_dir, target.pe_machine());
-
     // 5. Stage target-OS desktop native plugins (`.so` / `.dylib` / `.bundle` / native `.dll`).
     const ALL_DESKTOP_NATIVE_EXTS: &[&str] = &["so", "dylib", "bundle", "dll"];
     let target_native_exts = target.native_plugin_extensions();
     let mut native_plugins = Vec::new();
     let mut preloaded_native_plugins = Vec::new();
-    let mut copied_native = BTreeSet::new();
+    let mut native_dest_to_src: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     for asset in asset_db.iter() {
         if asset.is_root() {
             continue;
@@ -3668,7 +5256,11 @@ fn compile_and_stage_desktop_managed(
         graph_sources.push(path.to_path_buf());
         if path.is_dir() {
             let dst_dir = paths.plugins_dir.join(file_name);
-            copy_tree_filtered(path, path, &dst_dir, false, true, &mut copied_native)?;
+            let mut files = Vec::new();
+            collect_tree_filtered(path, path, &dst_dir, false, true, &mut files)?;
+            for (src, dst) in files {
+                native_dest_to_src.entry(dst).or_insert(src);
+            }
             let rel_lib = library
                 .strip_prefix(path)
                 .map(|r| Path::new(file_name).join(r))
@@ -3682,13 +5274,24 @@ fn compile_and_stage_desktop_managed(
             }
         } else if path.is_file() {
             let dst = paths.plugins_dir.join(file_name);
-            fs::copy(path, &dst)?;
+            native_dest_to_src.insert(dst, path.to_path_buf());
             let rel_str = file_name.to_string();
             if !native_plugins.contains(&rel_str) {
                 native_plugins.push(rel_str.clone());
             }
             if plugin.is_preloaded() && !preloaded_native_plugins.contains(&rel_str) {
                 preloaded_native_plugins.push(rel_str);
+            }
+        }
+    }
+    if !native_dest_to_src.is_empty() {
+        let srcs: Vec<PathBuf> = native_dest_to_src.values().cloned().collect();
+        let hashes = hash_files_parallel(&srcs);
+        for (dst, src) in native_dest_to_src {
+            if let Some(h) = hashes.get(&src) {
+                sync.sync_file_from_source_with_hash(&dst, &src, h, None, false)?;
+            } else {
+                sync.sync_file_from_source(&dst, &src, None, false)?;
             }
         }
     }
@@ -3886,6 +5489,7 @@ fn should_strip_staged_binary(
     !development && !from_template && target.is_current_host()
 }
 
+#[cfg(test)]
 fn stage_player_binary(
     paths: &DesktopOutputPaths,
     target: DesktopTarget,
@@ -3911,6 +5515,166 @@ fn stage_player_binary(
     if should_strip_staged_binary(target, development, from_template) {
         strip_staged_binary(&paths.executable_path)?;
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_player_binary_incremental(
+    project_root: &Path,
+    project: &Project,
+    paths: &DesktopOutputPaths,
+    target: DesktopTarget,
+    player_src: &Path,
+    product_name: &str,
+    version: &str,
+    development: bool,
+    from_template: bool,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
+) -> Result<()> {
+    let player_src = fs::canonicalize(player_src).unwrap_or_else(|_| player_src.to_path_buf());
+    let src_hash = hash_file_blake3(&player_src)?;
+    let will_strip = should_strip_staged_binary(target, development, from_template);
+    let will_patch_pe = target == DesktopTarget::Windows;
+    let executable = target != DesktopTarget::Windows;
+
+    let win_icon_path = if will_patch_pe {
+        project
+            .settings
+            .default_icon_guid
+            .as_deref()
+            .and_then(|guid| resolve_icon_path_by_guid(project_root, guid))
+    } else {
+        None
+    };
+    let win_icon_hash = win_icon_path
+        .as_deref()
+        .and_then(|p| hash_file_blake3(p).ok())
+        .unwrap_or_default();
+    let company_name = if project.settings.company_name.trim().is_empty() {
+        "DefaultCompany"
+    } else {
+        project.settings.company_name.trim()
+    };
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&DESKTOP_PLAYER_BIN_CACHE_VERSION.to_le_bytes());
+    hasher.update(b"player\0");
+    hasher.update(target.as_str().as_bytes());
+    hasher.update(&[
+        u8::from(development),
+        u8::from(from_template),
+        u8::from(will_strip),
+    ]);
+    hasher.update(src_hash.as_bytes());
+    if will_patch_pe {
+        hasher.update(b"\0win_pe\0");
+        hasher.update(product_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(company_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(version.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(paths.executable_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(win_icon_hash.as_bytes());
+    }
+    let input_key = hasher.finalize().to_hex().to_string();
+
+    if sync.is_dest_up_to_date_for_input_key(&paths.executable_path, &input_key, executable) {
+        sync.retain_unchanged(&paths.executable_path)?;
+        return Ok(());
+    }
+
+    if !will_strip && !will_patch_pe {
+        sync.sync_file_from_source_with_hash(
+            &paths.executable_path,
+            &player_src,
+            &src_hash,
+            Some(input_key),
+            executable,
+        )?;
+        return Ok(());
+    }
+
+    fs::create_dir_all(&cache.player_bin_dir)?;
+    let cache_file = cache.player_bin_dir.join(format!("player-{input_key}.bin"));
+    if !cache_file.is_file() {
+        let tmp = cache
+            .player_bin_dir
+            .join(format!("player-{input_key}.tmp.{}", std::process::id()));
+        if will_patch_pe {
+            let mut version_info =
+                PeVersionInfo::new(product_name, company_name, version, product_name);
+            version_info.original_filename = Some(format!("{}.exe", paths.executable_name));
+            version_info.internal_name = Some(paths.executable_name.clone());
+            let ico_bytes = match win_icon_path {
+                Some(ref src_icon) => match build_ico_from_path(src_icon) {
+                    Ok(bytes) => Some(bytes),
+                    Err(err) => {
+                        tracing::warn!(
+                            "failed to encode Windows .ico from {}: {err:#}; continuing without embedded icon",
+                            src_icon.display()
+                        );
+                        None
+                    }
+                },
+                None => None,
+            };
+            let pe_bytes = fs::read(&player_src).with_context(|| {
+                format!("reading Windows player binary {}", player_src.display())
+            })?;
+            let patched = patch_pe_resources(
+                &pe_bytes,
+                &PePatchOptions {
+                    ico_bytes,
+                    version_info: Some(version_info),
+                    subsystem: Some(if development {
+                        PeSubsystem::WindowsCui
+                    } else {
+                        PeSubsystem::WindowsGui
+                    }),
+                },
+            )
+            .with_context(|| {
+                format!(
+                    "patching PE32+ icon/metadata resources on {}",
+                    paths.executable_path.display()
+                )
+            })?;
+            write_bytes_atomic(&cache_file, &patched)?;
+        } else {
+            fs::copy(&player_src, &tmp).with_context(|| {
+                format!(
+                    "copying slim player binary {} -> {}",
+                    player_src.display(),
+                    tmp.display()
+                )
+            })?;
+            if executable {
+                set_executable(&tmp)?;
+            }
+            if will_strip {
+                strip_staged_binary(&tmp)?;
+            }
+            if fs::rename(&tmp, &cache_file).is_err() {
+                let _ = fs::remove_file(&tmp);
+                if !cache_file.is_file() {
+                    bail!(
+                        "failed to populate stripped player binary cache at {}",
+                        cache_file.display()
+                    );
+                }
+            }
+        }
+    }
+
+    sync.sync_file_from_source(
+        &paths.executable_path,
+        &cache_file,
+        Some(input_key),
+        executable,
+    )?;
     Ok(())
 }
 
@@ -4021,89 +5785,80 @@ fn runtime_rid_matches_target(rid: &str, target: DesktopTarget) -> bool {
     true
 }
 
-fn prune_mismatched_managed_runtimes(managed_dir: &Path, target: DesktopTarget) {
-    let runtimes_dir = managed_dir.join("runtimes");
-    let Ok(entries) = fs::read_dir(&runtimes_dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !runtime_rid_matches_target(name, target) {
-            let _ = if path.is_dir() {
-                fs::remove_dir_all(&path)
-            } else {
-                fs::remove_file(&path)
-            };
-        }
+fn managed_rel_matches_target(rel: &Path, target: DesktopTarget) -> bool {
+    let mut comps = rel.components();
+    if let Some(std::path::Component::Normal(first)) = comps.next()
+        && first.to_string_lossy().eq_ignore_ascii_case("runtimes")
+        && let Some(std::path::Component::Normal(rid)) = comps.next()
+    {
+        return runtime_rid_matches_target(&rid.to_string_lossy(), target);
     }
-    if fs::read_dir(&runtimes_dir).is_ok_and(|mut it| it.next().is_none()) {
-        let _ = fs::remove_dir(&runtimes_dir);
-    }
+    true
 }
 
-fn stage_managed_player(
+fn stage_managed_player_incremental(
     paths: &DesktopOutputPaths,
     target: DesktopTarget,
     managed_src: &Path,
     development: bool,
     from_template: bool,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
 ) -> Result<()> {
-    let mut copied = BTreeSet::new();
+    let mut rel_to_src: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     if managed_src.join("Unbound.PlayerHost.dll").is_file() {
-        copy_tree_filtered(
+        let mut files = Vec::new();
+        collect_tree_filtered(
             managed_src,
             managed_src,
             &paths.managed_dir,
             false,
             !development,
-            &mut copied,
+            &mut files,
         )?;
+        for (src, dst) in files {
+            if let Ok(rel) = dst.strip_prefix(&paths.managed_dir)
+                && managed_rel_matches_target(rel, target)
+            {
+                rel_to_src.insert(rel.to_path_buf(), src);
+            }
+        }
     } else if let Ok(local_player_managed) = unbound_host::player_managed_dir() {
         // Compatibility bridge for PlaybackEngine templates whose `managed/` contains legacy
         // `Unbound.Host.dll` + the target OS's native `unbound_physx.*`: stage the AnyCPU
         // `Unbound.PlayerHost` assemblies locally and overlay the target OS's native physx library
         // from the PlaybackEngine template.
-        copy_tree_filtered(
+        let mut files = Vec::new();
+        collect_tree_filtered(
             &local_player_managed,
             &local_player_managed,
             &paths.managed_dir,
             false,
             !development,
-            &mut copied,
+            &mut files,
         )?;
-        // Remove any host native physx library before overlaying the target OS library.
-        for entry in fs::read_dir(&paths.managed_dir)?.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(is_physx_native_library)
-            {
-                let _ = fs::remove_file(&p);
+        for (src, dst) in files {
+            if let Ok(rel) = dst.strip_prefix(&paths.managed_dir) {
+                let is_root_physx = rel.components().count() == 1
+                    && rel
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(is_physx_native_library);
+                if !is_root_physx && managed_rel_matches_target(rel, target) {
+                    rel_to_src.insert(rel.to_path_buf(), src);
+                }
             }
         }
-        let target_physx = managed_src.join(target.physx_library_name());
+        let target_physx_name = target.physx_library_name();
+        let target_physx = managed_src.join(target_physx_name);
         if !target_physx.is_file() {
             bail!(
                 "legacy PlaybackEngine managed directory '{}' is missing target native library '{}'",
                 managed_src.display(),
-                target.physx_library_name()
+                target_physx_name
             );
         }
-        fs::copy(
-            &target_physx,
-            paths.managed_dir.join(target.physx_library_name()),
-        )
-        .with_context(|| {
-            format!(
-                "staging target native library {} -> {}",
-                target_physx.display(),
-                paths.managed_dir.display()
-            )
-        })?;
+        rel_to_src.insert(PathBuf::from(target_physx_name), target_physx);
     } else {
         bail!(
             "PlaybackEngine managed directory '{}' is missing Unbound.PlayerHost.dll",
@@ -4111,14 +5866,60 @@ fn stage_managed_player(
         );
     }
 
-    // Drop mismatched-OS NuGet runtime subtrees (e.g. `runtimes/win/` on Linux/macOS).
-    prune_mismatched_managed_runtimes(&paths.managed_dir, target);
+    let srcs: Vec<PathBuf> = rel_to_src.values().cloned().collect();
+    let hashes = hash_files_parallel(&srcs);
+    let strip_physx = should_strip_staged_binary(target, development, from_template);
+    let physx_name = target.physx_library_name();
 
-    // Strip local host release native PhysX shared library (~1.2 MB binary size savings).
-    if should_strip_staged_binary(target, development, from_template) {
-        let physx_path = paths.managed_dir.join(target.physx_library_name());
-        if physx_path.is_file() {
-            strip_staged_binary(&physx_path)?;
+    for (rel, src) in rel_to_src {
+        let dest = paths.managed_dir.join(&rel);
+        let src_hash = hashes
+            .get(&src)
+            .cloned()
+            .map(Ok)
+            .unwrap_or_else(|| hash_file_blake3(&src))?;
+
+        if strip_physx && rel == Path::new(physx_name) {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&DESKTOP_PLAYER_BIN_CACHE_VERSION.to_le_bytes());
+            hasher.update(b"physx\0");
+            hasher.update(target.as_str().as_bytes());
+            hasher.update(b"\0");
+            hasher.update(src_hash.as_bytes());
+            let physx_key = hasher.finalize().to_hex().to_string();
+
+            let src_exec = {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::metadata(&src)
+                        .map(|m| (m.permissions().mode() & 0o111) != 0)
+                        .unwrap_or(false)
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+            if sync.is_dest_up_to_date_for_input_key(&dest, &physx_key, src_exec) {
+                sync.retain_unchanged(&dest)?;
+                continue;
+            }
+            fs::create_dir_all(&cache.player_bin_dir)?;
+            let cache_file = cache.player_bin_dir.join(format!("physx-{physx_key}.bin"));
+            if !cache_file.is_file() {
+                let tmp = cache
+                    .player_bin_dir
+                    .join(format!("physx-{physx_key}.tmp.{}", std::process::id()));
+                fs::copy(&src, &tmp)?;
+                strip_staged_binary(&tmp)?;
+                if fs::rename(&tmp, &cache_file).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            }
+            sync.sync_file_from_source(&dest, &cache_file, Some(physx_key), false)?;
+        } else {
+            sync.sync_file_from_source_with_hash(&dest, &src, &src_hash, None, false)?;
         }
     }
 
@@ -4226,21 +6027,31 @@ fn compute_dotnet_app_fingerprint(
         })
         .collect();
     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let hashed: Vec<Result<(String, u64, [u8; 32])>> = entries
+        .into_par_iter()
+        .map(|(name, path)| {
+            let mut f =
+                fs::File::open(&path).with_context(|| format!("hashing {}", path.display()))?;
+            let mut file_hasher = blake3::Hasher::new();
+            let bytes_len = std::io::copy(&mut f, &mut file_hasher)
+                .with_context(|| format!("reading {}", path.display()))?;
+            Ok((name, bytes_len, *file_hasher.finalize().as_bytes()))
+        })
+        .collect();
+
     let mut h = blake3::Hasher::new();
     h.update(&DESKTOP_DOTNET_IL_CACHE_VERSION.to_le_bytes());
     h.update(target.as_str().as_bytes());
     h.update(b"\0");
     h.update(app_ver.as_bytes());
     h.update(b"\0");
-    for (name, path) in entries {
+    for item in hashed {
+        let (name, bytes_len, digest) = item?;
         h.update(name.as_bytes());
         h.update(b"\0");
-        let mut f = fs::File::open(&path).with_context(|| format!("hashing {}", path.display()))?;
-        let mut file_hasher = blake3::Hasher::new();
-        let bytes_len = std::io::copy(&mut f, &mut file_hasher)
-            .with_context(|| format!("reading {}", path.display()))?;
         h.update(&bytes_len.to_le_bytes());
-        h.update(file_hasher.finalize().as_bytes());
+        h.update(&digest);
     }
     Ok(h.finalize().to_hex()[..24].to_string())
 }
@@ -4318,15 +6129,16 @@ fn ensure_cached_il_dotnet_dlls(
     Ok(cache_dir)
 }
 
-/// Stages a minimal self-contained `.NET` CoreCLR runtime (`host/fxr/<ver>/` +
-/// `shared/Microsoft.NETCore.App/<ver>/`) for `target` from `dotnet_src` into `<Data>/dotnet/`
-/// so built standalone players boot cleanly even when `DOTNET_ROOT` is unset or invalid.
-fn stage_bundled_dotnet(
+/// Incrementally stages a minimal self-contained `.NET` CoreCLR runtime (`host/fxr/<ver>/` +
+/// `shared/Microsoft.NETCore.App/<ver>/`) for `target` from `dotnet_src` into `<Data>/dotnet/`,
+/// skipping every unchanged file across rebuilds.
+fn stage_bundled_dotnet_incremental(
     dotnet_src: &Path,
     target: DesktopTarget,
     dotnet_dst: &Path,
     strip_r2r: bool,
     managed_runtime: Option<&mut crate::execute_method::RuntimeHandle<'_>>,
+    sync: &mut BundleSyncSession,
 ) -> Result<()> {
     let major = unbound_host::DOTNET_MAJOR;
     let fxr_parent = dotnet_src.join("host/fxr");
@@ -4345,6 +6157,10 @@ fn stage_bundled_dotnet(
     fs::create_dir_all(&fxr_dst)?;
     fs::create_dir_all(&app_dst)?;
 
+    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let expected_fxr = PlaybackPlatform::from_desktop_target(target).hostfxr_filename();
+    let mut has_expected_fxr = false;
+
     for entry in fs::read_dir(&fxr_src)?.flatten() {
         let src = entry.path();
         if !src.is_file() {
@@ -4356,11 +6172,13 @@ fn stage_bundled_dotnet(
         if is_skippable_dotnet_runtime_file(name) {
             continue;
         }
-        fs::copy(&src, fxr_dst.join(name))?;
+        if name == expected_fxr {
+            has_expected_fxr = true;
+        }
+        pairs.push((fxr_dst.join(name), src));
     }
 
-    let expected_fxr = PlaybackPlatform::from_desktop_target(target).hostfxr_filename();
-    if !fxr_dst.join(expected_fxr).is_file() {
+    if !has_expected_fxr {
         bail!(
             "bundled .NET runtime from {} is missing {} for {}",
             dotnet_src.display(),
@@ -4400,110 +6218,128 @@ fn stage_bundled_dotnet(
         {
             let cached = il_dir.join(name);
             if cached.is_file() {
-                fs::copy(&cached, app_dst.join(name))?;
+                pairs.push((app_dst.join(name), cached));
                 continue;
             }
         }
-        fs::copy(&src, app_dst.join(name))?;
+        pairs.push((app_dst.join(name), src));
+    }
+
+    let srcs: Vec<PathBuf> = pairs.iter().map(|(_, s)| s.clone()).collect();
+    let hashes = hash_files_parallel(&srcs);
+    for (dst, src) in pairs {
+        if let Some(h) = hashes.get(&src) {
+            sync.sync_file_from_source_with_hash(&dst, &src, h, None, false)?;
+        } else {
+            sync.sync_file_from_source(&dst, &src, None, false)?;
+        }
     }
     Ok(())
 }
 
-/// Patches the staged Windows PE32+ executable (`<ProductName>.exe`) in pure Rust with
-/// `VS_VERSION_INFO`, optional `.ico` (`RT_ICON`/`RT_GROUP_ICON`), and target subsystem
-/// (`WINDOWS_GUI` for release builds, `WINDOWS_CUI` for development builds).
-fn patch_windows_player_executable(
+fn stage_window_icon_incremental(
     project_root: &Path,
     project: &Project,
-    paths: &DesktopOutputPaths,
-    product_name: &str,
-    version: &str,
-    development: bool,
-) -> Result<()> {
-    let company_name = if project.settings.company_name.trim().is_empty() {
-        "DefaultCompany"
-    } else {
-        project.settings.company_name.trim()
-    };
-    let mut version_info = PeVersionInfo::new(product_name, company_name, version, product_name);
-    version_info.original_filename = Some(format!("{}.exe", paths.executable_name));
-    version_info.internal_name = Some(paths.executable_name.clone());
-
-    let ico_bytes = match project
-        .settings
-        .default_icon_guid
-        .as_deref()
-        .and_then(|guid| resolve_icon_path_by_guid(project_root, guid))
-    {
-        Some(src_icon) => match build_ico_from_path(&src_icon) {
-            Ok(bytes) => Some(bytes),
-            Err(err) => {
-                tracing::warn!(
-                    "failed to encode Windows .ico from {}: {err:#}; continuing without embedded icon",
-                    src_icon.display()
-                );
-                None
-            }
-        },
-        None => None,
-    };
-
-    let pe_bytes = fs::read(&paths.executable_path).with_context(|| {
-        format!(
-            "reading staged Windows executable {}",
-            paths.executable_path.display()
-        )
-    })?;
-    let patched = patch_pe_resources(
-        &pe_bytes,
-        &PePatchOptions {
-            ico_bytes,
-            version_info: Some(version_info),
-            subsystem: Some(if development {
-                PeSubsystem::WindowsCui
-            } else {
-                PeSubsystem::WindowsGui
-            }),
-        },
-    )
-    .with_context(|| {
-        format!(
-            "patching PE32+ icon/metadata resources on {}",
-            paths.executable_path.display()
-        )
-    })?;
-    fs::write(&paths.executable_path, patched).with_context(|| {
-        format!(
-            "writing patched Windows executable {}",
-            paths.executable_path.display()
-        )
-    })?;
-    Ok(())
-}
-
-fn stage_window_icon(project_root: &Path, project: &Project, data_dir: &Path) {
+    data_dir: &Path,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
+) {
     let Some(guid) = project.settings.default_icon_guid.as_deref() else {
         return;
     };
     let Some(src_icon) = resolve_icon_path_by_guid(project_root, guid) else {
         return;
     };
-    let _ = resize_icon_to_png(&src_icon, &data_dir.join("app_icon.png"), 256, false);
+    let Ok(src_hash) = hash_file_blake3(&src_icon) else {
+        return;
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&DESKTOP_ICON_CACHE_VERSION.to_le_bytes());
+    hasher.update(b"window_icon_256\0");
+    hasher.update(src_hash.as_bytes());
+    let input_key = hasher.finalize().to_hex().to_string();
+
+    let dest = data_dir.join("app_icon.png");
+    if sync.is_dest_up_to_date_for_input_key(&dest, &input_key, false) {
+        let _ = sync.retain_unchanged(&dest);
+        return;
+    }
+    let cache_file = cache.icons_dir.join(format!("app_icon-{input_key}.png"));
+    if cache_file.is_file() {
+        let _ = sync.sync_file_from_source(&dest, &cache_file, Some(input_key), false);
+        return;
+    }
+    let _ = fs::create_dir_all(&cache.icons_dir);
+    let tmp = cache.icons_dir.join(format!(
+        "app_icon-{input_key}.tmp.{}.png",
+        std::process::id()
+    ));
+    if resize_icon_to_png(&src_icon, &tmp, 256, false).is_ok() {
+        if fs::rename(&tmp, &cache_file).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        if cache_file.is_file() {
+            let _ = sync.sync_file_from_source(&dest, &cache_file, Some(input_key), false);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
-/// Generates `<ProductName>.app/Contents/Resources/AppIcon.icns` in pure Rust from the project's
-/// default icon (works identically on Linux, Windows, and macOS without `iconutil`).
-fn stage_macos_app_icon(
+/// Content-hash-cached incremental generator for `<ProductName>.app/Contents/Resources/AppIcon.icns`.
+fn stage_macos_app_icon_incremental(
     project_root: &Path,
     project: &Project,
     resources_dir: &Path,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
 ) -> Option<String> {
     let guid = project.settings.default_icon_guid.as_deref()?;
     let src_icon = resolve_icon_path_by_guid(project_root, guid)?;
+    let src_hash = hash_file_blake3(&src_icon).ok()?;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&DESKTOP_ICON_CACHE_VERSION.to_le_bytes());
+    hasher.update(b"macos_icns\0");
+    hasher.update(src_hash.as_bytes());
+    let input_key = hasher.finalize().to_hex().to_string();
+
     let icns_path = resources_dir.join("AppIcon.icns");
-    match write_icns_from_path(&src_icon, &icns_path) {
-        Ok(()) => Some("AppIcon".to_string()),
+    if sync.is_dest_up_to_date_for_input_key(&icns_path, &input_key, false)
+        && sync.retain_unchanged(&icns_path).is_ok()
+    {
+        return Some("AppIcon".to_string());
+    }
+
+    let cache_file = cache.icons_dir.join(format!("AppIcon-{input_key}.icns"));
+    if cache_file.is_file() {
+        return sync
+            .sync_file_from_source(&icns_path, &cache_file, Some(input_key), false)
+            .ok()
+            .map(|_| "AppIcon".to_string());
+    }
+
+    let _ = fs::create_dir_all(&cache.icons_dir);
+    let tmp = cache.icons_dir.join(format!(
+        "AppIcon-{input_key}.tmp.{}.icns",
+        std::process::id()
+    ));
+    match write_icns_from_path(&src_icon, &tmp) {
+        Ok(()) => {
+            if fs::rename(&tmp, &cache_file).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+            if cache_file.is_file()
+                && sync
+                    .sync_file_from_source(&icns_path, &cache_file, Some(input_key), false)
+                    .is_ok()
+            {
+                return Some("AppIcon".to_string());
+            }
+            None
+        }
         Err(err) => {
+            let _ = fs::remove_file(&tmp);
             tracing::warn!(
                 "failed to encode macOS AppIcon.icns from {}: {err:#}",
                 src_icon.display()
@@ -4531,25 +6367,33 @@ pub fn write_macos_bundle_metadata(
     Ok(())
 }
 
-fn copy_single_file_if_new(src: &Path, dst: &Path, copied: &mut BTreeSet<PathBuf>) -> Result<()> {
-    if !copied.insert(dst.to_path_buf()) {
-        return Ok(());
-    }
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    fs::copy(src, dst)
-        .with_context(|| format!("copying {} -> {}", src.display(), dst.display()))?;
+fn write_macos_bundle_metadata_incremental(
+    paths: &DesktopOutputPaths,
+    plist_meta: &MacosPlistMetadata,
+    sync: &mut BundleSyncSession,
+) -> Result<()> {
+    let contents = paths
+        .contents_dir
+        .as_ref()
+        .ok_or_else(|| anyhow!("missing Contents directory for macOS bundle"))?;
+    fs::create_dir_all(contents)?;
+    sync.sync_file_from_bytes(
+        &contents.join("Info.plist"),
+        generate_macos_info_plist(plist_meta).as_bytes(),
+        None,
+        false,
+    )?;
+    sync.sync_file_from_bytes(&contents.join("PkgInfo"), b"APPL????", None, false)?;
     Ok(())
 }
 
-fn copy_tree_filtered(
+fn collect_tree_filtered(
     allowed_root: &Path,
     src_dir: &Path,
     dst_dir: &Path,
     skip_editor_and_tests: bool,
     skip_meta_and_pdb: bool,
-    copied: &mut BTreeSet<PathBuf>,
+    out: &mut Vec<(PathBuf, PathBuf)>,
 ) -> Result<()> {
     let canon_root = fs::canonicalize(allowed_root).unwrap_or_else(|_| allowed_root.to_path_buf());
     for entry in WalkDir::new(src_dir)
@@ -4584,7 +6428,7 @@ fn copy_tree_filtered(
         {
             continue;
         }
-        copy_single_file_if_new(path, &dst_dir.join(rel), copied)?;
+        out.push((path.to_path_buf(), dst_dir.join(rel)));
     }
     Ok(())
 }
@@ -5402,6 +7246,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             no_build_player_handler: true,
             run_build_callbacks: false,
             no_build_callbacks: true,
+            clean: false,
         })
         .unwrap();
 
@@ -5528,6 +7373,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             no_build_player_handler: true,
             run_build_callbacks: false,
             no_build_callbacks: true,
+            clean: false,
         })
         .unwrap();
         let dev_pe = fs::read(&dev_report.executable_path).unwrap();
@@ -5583,6 +7429,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             no_build_player_handler: true,
             run_build_callbacks: false,
             no_build_callbacks: true,
+            clean: false,
         })
         .unwrap();
 
@@ -5903,6 +7750,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             no_build_player_handler: true,
             run_build_callbacks: false,
             no_build_callbacks: true,
+            clean: false,
         })
         .unwrap_err()
         .to_string();
@@ -6054,6 +7902,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             no_build_player_handler: true,
             run_build_callbacks: false,
             no_build_callbacks: true,
+            clean: false,
         })
         .expect("strict unbound player build must skip non-player com.unity.* packages");
 
@@ -6121,6 +7970,7 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
             no_build_player_handler: true,
             run_build_callbacks: false,
             no_build_callbacks: true,
+            clean: false,
         })
         .unwrap();
 
@@ -6402,19 +8252,22 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         assert!(!runtime_rid_matches_target("unix", DesktopTarget::Windows));
         assert!(runtime_rid_matches_target("unix", DesktopTarget::Linux));
 
-        let base = std::env::temp_dir().join(format!(
-            "unbound-ds10-prune-runtimes-{}",
-            std::process::id()
+        assert!(!managed_rel_matches_target(
+            Path::new("runtimes/win/lib/net10.0/WinOnly.dll"),
+            DesktopTarget::Linux
         ));
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(base.join("runtimes/win/lib/net10.0")).unwrap();
-        fs::create_dir_all(base.join("runtimes/linux-x64/native")).unwrap();
-        fs::write(base.join("runtimes/win/lib/net10.0/WinOnly.dll"), b"win").unwrap();
-        fs::write(base.join("runtimes/linux-x64/native/libfoo.so"), b"lin").unwrap();
-        prune_mismatched_managed_runtimes(&base, DesktopTarget::Linux);
-        assert!(!base.join("runtimes/win").exists());
-        assert!(base.join("runtimes/linux-x64/native/libfoo.so").is_file());
-        let _ = fs::remove_dir_all(&base);
+        assert!(managed_rel_matches_target(
+            Path::new("runtimes/linux-x64/native/libfoo.so"),
+            DesktopTarget::Linux
+        ));
+        assert!(managed_rel_matches_target(
+            Path::new("Unbound.PlayerHost.dll"),
+            DesktopTarget::Linux
+        ));
+        assert!(!managed_rel_matches_target(
+            Path::new("runtimes/osx-arm64/native/libbar.dylib"),
+            DesktopTarget::Windows
+        ));
     }
 
     #[test]
@@ -6522,5 +8375,492 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
         ));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn snapshot_bundle_tree_blake3(root: &Path) -> BTreeMap<String, String> {
+        let mut out = BTreeMap::new();
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let digest = hash_file_blake3(entry.path()).unwrap();
+            out.insert(rel, digest);
+        }
+        out
+    }
+
+    fn snapshot_bundle_mtimes(root: &Path) -> BTreeMap<String, std::time::SystemTime> {
+        let mut out = BTreeMap::new();
+        for entry in WalkDir::new(root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let mtime = entry.metadata().unwrap().modified().unwrap();
+            out.insert(rel, mtime);
+        }
+        out
+    }
+
+    fn assert_no_incremental_metadata_leaked(bundle_root: &Path) {
+        for entry in WalkDir::new(bundle_root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let rel = entry
+                .path()
+                .strip_prefix(bundle_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            assert!(
+                !rel.contains("desktop-build")
+                    && !rel.ends_with(".udoccache")
+                    && !rel.ends_with(".uac")
+                    && !rel.contains(".tmp."),
+                "incremental cache/manifest artifact leaked into shipped bundle: {rel}"
+            );
+        }
+    }
+
+    fn write_rich_incremental_fixture(proj_dir: &Path) {
+        write_cross_os_project_fixture(proj_dir, "Inc Demo", "Unbound", "1.0.0", true);
+
+        // Add a prefab instantiated by the scene, a texture, TagManager, and StreamingAssets.
+        let prefab_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tex_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mat_guid = "cccccccccccccccccccccccccccccccc";
+
+        fs::create_dir_all(proj_dir.join("Assets/Prefabs")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Textures")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/Materials")).unwrap();
+        fs::create_dir_all(proj_dir.join("Assets/StreamingAssets/sub")).unwrap();
+
+        fs::write(
+            proj_dir.join("Assets/Prefabs/Hero.prefab"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: HeroV1\n  m_Component:\n  - component: {fileID: 101}\n--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n  m_LocalPosition: {x: 1, y: 2, z: 3}\n",
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Prefabs/Hero.prefab.meta"),
+            format!("fileFormatVersion: 2\nguid: {prefab_guid}\n"),
+        )
+        .unwrap();
+
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 40, 20, 255]));
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(
+                    &mut std::io::Cursor::new(&mut png_bytes),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+        }
+        fs::write(proj_dir.join("Assets/Textures/Albedo.png"), &png_bytes).unwrap();
+        fs::write(
+            proj_dir.join("Assets/Textures/Albedo.png.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {tex_guid}\nTextureImporter:\n  sRGBTexture: 1\n  filterMode: 1\n  textureCompression: 1\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("Assets/Materials/HeroMat.mat"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000\nMaterial:\n  m_Name: HeroMat\n  m_SavedProperties:\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {{fileID: 2800000, guid: {tex_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            proj_dir.join("Assets/Materials/HeroMat.mat.meta"),
+            format!("fileFormatVersion: 2\nguid: {mat_guid}\n"),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("Assets/Scenes/Main.unity"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &10\nGameObject:\n  m_Name: Root\n--- !u!23 &20\nMeshRenderer:\n  m_GameObject: {{fileID: 10}}\n  m_Materials:\n  - {{fileID: 2100000, guid: {mat_guid}, type: 2}}\n--- !u!1001 &30\nPrefabInstance:\n  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid}, type: 3}}\n  m_Modification:\n    m_Modifications: []\n"
+            ),
+        )
+        .unwrap();
+
+        fs::write(
+            proj_dir.join("ProjectSettings/TagManager.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!78 &1\nTagManager:\n  tags:\n  - Player\n",
+        )
+        .unwrap();
+        fs::write(proj_dir.join("Assets/StreamingAssets/keep.txt"), b"keep-v1").unwrap();
+        fs::write(
+            proj_dir.join("Assets/StreamingAssets/sub/stale.txt"),
+            b"stale-v1",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn incremental_desktop_build_noop_invalidation_pruning_and_clean_equivalence() {
+        let base =
+            std::env::temp_dir().join(format!("unbound-inc-desktop-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_dir = base.join("Templates/windows-x86_64");
+        let out_inc = base.join("OutInc");
+        let out_clean = base.join("OutClean");
+
+        write_rich_incremental_fixture(&proj_dir);
+        let minimal_pe =
+            crate::desktop_pe::tests::build_minimal_pe32_plus(PeSubsystem::WindowsCui, true, false);
+        write_synthetic_playback_engine(&tpl_dir, PlaybackPlatform::WindowsX86_64, &minimal_pe);
+
+        let make_args = |out: &Path, clean: bool| DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out.to_path_buf(),
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_dir.clone()),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+            clean,
+        };
+
+        // 1. Cold incremental build.
+        let r1 = build_desktop(&make_args(&out_inc, false)).unwrap();
+        let bundle_inc = r1.artifact_path.clone();
+        assert_no_incremental_metadata_leaked(&bundle_inc);
+        let manifests_dir = unbound_project::unbound_dir(&proj_dir)
+            .join("desktop-build")
+            .join("manifests");
+        assert!(
+            fs::read_dir(&manifests_dir).unwrap().flatten().any(|e| e
+                .path()
+                .extension()
+                .and_then(|s| s.to_str())
+                == Some("json")),
+            "expected bundle manifest inside <project-data>/desktop-build/manifests/"
+        );
+
+        let mtimes_cold = snapshot_bundle_mtimes(&bundle_inc);
+        let hashes_cold = snapshot_bundle_tree_blake3(&bundle_inc);
+
+        // 2. No-op incremental rebuild: ZERO files rewritten (every mtime preserved) + identical tree.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        let mtimes_noop = snapshot_bundle_mtimes(&bundle_inc);
+        let hashes_noop = snapshot_bundle_tree_blake3(&bundle_inc);
+        assert_eq!(
+            hashes_cold, hashes_noop,
+            "no-op rebuild changed file contents"
+        );
+        assert_eq!(
+            mtimes_cold, mtimes_noop,
+            "no-op rebuild rewrote files unnecessarily"
+        );
+
+        // 3. Prefab edit: invalidates transitive scene .udoc + prefab .udoc, leaves unrelated files untouched.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(
+            proj_dir.join("Assets/Prefabs/Hero.prefab"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: HeroV2\n  m_Component:\n  - component: {fileID: 101}\n--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n  m_LocalPosition: {x: 9, y: 8, z: 7}\n",
+        )
+        .unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        let mtimes_prefab = snapshot_bundle_mtimes(&bundle_inc);
+        let hashes_prefab = snapshot_bundle_tree_blake3(&bundle_inc);
+        let scene_key = "Inc-Demo_Data/scenes/0.unity.udoc";
+        let prefab_key = "Inc-Demo_Data/assets/Assets/Prefabs/Hero.prefab.udoc";
+        let tex_key = "Inc-Demo_Data/assets/Assets/Textures/Albedo.png.utex";
+        let exe_key = "Inc-Demo.exe";
+        let keep_sa_key = "Inc-Demo_Data/StreamingAssets/keep.txt";
+        assert_ne!(
+            hashes_cold.get(scene_key),
+            hashes_prefab.get(scene_key),
+            "scene .udoc must invalidate when referenced prefab changes"
+        );
+        assert_ne!(
+            hashes_cold.get(prefab_key),
+            hashes_prefab.get(prefab_key),
+            "prefab .udoc must invalidate when prefab changes"
+        );
+        assert_eq!(
+            mtimes_noop.get(tex_key),
+            mtimes_prefab.get(tex_key),
+            "unchanged texture .utex should not be rewritten on prefab edit"
+        );
+        assert_eq!(
+            mtimes_noop.get(exe_key),
+            mtimes_prefab.get(exe_key),
+            "unchanged player binary should not be rewritten on prefab edit"
+        );
+        assert_eq!(
+            mtimes_noop.get(keep_sa_key),
+            mtimes_prefab.get(keep_sa_key),
+            "unchanged StreamingAsset should not be rewritten on prefab edit"
+        );
+
+        // 4. Texture .meta edit: invalidates .utex + pack_index.json, leaves scene & player binary untouched.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(
+            proj_dir.join("Assets/Textures/Albedo.png.meta"),
+            "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nTextureImporter:\n  sRGBTexture: 0\n  filterMode: 0\n  textureCompression: 0\n",
+        )
+        .unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        let mtimes_meta = snapshot_bundle_mtimes(&bundle_inc);
+        let hashes_meta = snapshot_bundle_tree_blake3(&bundle_inc);
+        assert_ne!(
+            hashes_prefab.get(tex_key),
+            hashes_meta.get(tex_key),
+            "texture .utex must invalidate when .meta changes"
+        );
+        assert_eq!(
+            mtimes_prefab.get(scene_key),
+            mtimes_meta.get(scene_key),
+            "scene .udoc should stay untouched when only texture .meta changes"
+        );
+        assert_eq!(
+            mtimes_prefab.get(exe_key),
+            mtimes_meta.get(exe_key),
+            "player binary should stay untouched when only texture .meta changes"
+        );
+
+        // 5. ProjectSettings edit (TagManager + bundleVersion): updates TagManager.asset.udoc + Windows PE version info.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(
+            proj_dir.join("ProjectSettings/TagManager.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!78 &1\nTagManager:\n  tags:\n  - Player\n  - Boss\n",
+        )
+        .unwrap();
+        let ps_path = proj_dir.join("ProjectSettings/ProjectSettings.asset");
+        let ps_updated = fs::read_to_string(&ps_path)
+            .unwrap()
+            .replace("bundleVersion: 1.0.0", "bundleVersion: 2.3.4");
+        fs::write(&ps_path, ps_updated).unwrap();
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        let hashes_settings = snapshot_bundle_tree_blake3(&bundle_inc);
+        let mtimes_settings = snapshot_bundle_mtimes(&bundle_inc);
+        let tag_key = "Inc-Demo_Data/ProjectSettings/TagManager.asset.udoc";
+        assert_ne!(
+            hashes_meta.get(tag_key),
+            hashes_settings.get(tag_key),
+            "ProjectSettings/TagManager.asset.udoc must invalidate on edit"
+        );
+        assert_ne!(
+            hashes_meta.get(exe_key),
+            hashes_settings.get(exe_key),
+            "Windows PE player binary must re-patch when bundleVersion changes"
+        );
+        assert_eq!(
+            mtimes_meta.get(tex_key),
+            mtimes_settings.get(tex_key),
+            "unchanged texture .utex must not be rewritten on ProjectSettings edit"
+        );
+
+        // 6. Deletion & stale file pruning + external tamper recovery.
+        fs::remove_file(proj_dir.join("Assets/StreamingAssets/sub/stale.txt")).unwrap();
+        fs::remove_dir(proj_dir.join("Assets/StreamingAssets/sub")).unwrap();
+        let rogue_file = bundle_inc.join("Inc-Demo_Data/rogue_dir/rogue.txt");
+        fs::create_dir_all(rogue_file.parent().unwrap()).unwrap();
+        fs::write(&rogue_file, b"should-be-pruned").unwrap();
+        // Tamper with keep.txt inside the output bundle and verify incremental sync restores it.
+        fs::write(bundle_inc.join(keep_sa_key), b"CORRUPTED-LENGTH").unwrap();
+
+        build_desktop(&make_args(&out_inc, false)).unwrap();
+        assert!(
+            !bundle_inc
+                .join("Inc-Demo_Data/StreamingAssets/sub/stale.txt")
+                .exists(),
+            "deleted StreamingAsset must be pruned from bundle"
+        );
+        assert!(
+            !bundle_inc
+                .join("Inc-Demo_Data/StreamingAssets/sub")
+                .exists(),
+            "empty parent directory of deleted StreamingAsset must be pruned"
+        );
+        assert!(!rogue_file.exists(), "rogue stale file must be pruned");
+        assert!(
+            !bundle_inc.join("Inc-Demo_Data/rogue_dir").exists(),
+            "empty rogue directory must be pruned"
+        );
+        assert_eq!(
+            fs::read(bundle_inc.join(keep_sa_key)).unwrap(),
+            b"keep-v1",
+            "externally tampered bundle file must be restored"
+        );
+
+        // 7. Exact file-tree & BLAKE3 equivalence between incremental bundle and fresh `--clean` bundle.
+        let r_clean = build_desktop(&make_args(&out_clean, true)).unwrap();
+        assert_no_incremental_metadata_leaked(&bundle_inc);
+        assert_no_incremental_metadata_leaked(&r_clean.artifact_path);
+        let inc_tree = snapshot_bundle_tree_blake3(&bundle_inc);
+        let clean_tree = snapshot_bundle_tree_blake3(&r_clean.artifact_path);
+        assert_eq!(
+            inc_tree, clean_tree,
+            "incremental desktop bundle must be byte-for-byte identical to a fresh --clean build"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn incremental_desktop_build_isolates_cross_target_caches_and_clean_is_target_scoped() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-inc-desktop-cross-target-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_dir = base.join("Proj");
+        let tpl_root = base.join("Templates");
+        let out_win = base.join("OutWin");
+        let out_mac = base.join("OutMac");
+
+        write_rich_incremental_fixture(&proj_dir);
+        let minimal_pe =
+            crate::desktop_pe::tests::build_minimal_pe32_plus(PeSubsystem::WindowsCui, true, false);
+        write_synthetic_playback_engine(
+            &tpl_root.join("windows-x86_64"),
+            PlaybackPlatform::WindowsX86_64,
+            &minimal_pe,
+        );
+        write_synthetic_playback_engine(
+            &tpl_root.join("macos-arm64"),
+            PlaybackPlatform::MacosArm64,
+            b"\xcf\xfa\xed\xfeMACOS_FAKE_BIN",
+        );
+
+        let win_args = |clean: bool| DesktopBuildArgs {
+            target: DesktopTarget::Windows,
+            project: proj_dir.clone(),
+            out: out_win.clone(),
+            release: true,
+            development: false,
+            bundle_id: None,
+            product_name: None,
+            min_macos_version: None,
+            playback_engine_dir: Some(tpl_root.clone()),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+            clean,
+        };
+        let mac_args = DesktopBuildArgs {
+            target: DesktopTarget::Macos,
+            project: proj_dir.clone(),
+            out: out_mac.clone(),
+            release: true,
+            development: false,
+            bundle_id: Some("com.unbound.incmac".into()),
+            product_name: None,
+            min_macos_version: Some("14.0".into()),
+            playback_engine_dir: Some(tpl_root.clone()),
+            scenes: Vec::new(),
+            skip_scripts: true,
+            extra_scripting_defines: Vec::new(),
+            no_build_player_handler: true,
+            run_build_callbacks: false,
+            no_build_callbacks: true,
+            clean: false,
+        };
+
+        let r_win = build_desktop(&win_args(false)).unwrap();
+        let r_mac = build_desktop(&mac_args).unwrap();
+        assert_no_incremental_metadata_leaked(&r_win.artifact_path);
+        assert_no_incremental_metadata_leaked(&r_mac.artifact_path);
+
+        let cache_root = unbound_project::unbound_dir(&proj_dir)
+            .join("desktop-build")
+            .join("cache");
+        assert!(cache_root.join("windows").is_dir());
+        assert!(cache_root.join("macos").is_dir());
+
+        // Add a sentinel inside macOS cache dir to confirm `--clean` on Windows only wipes Windows.
+        let mac_sentinel = cache_root.join("macos/keep-sentinel");
+        fs::write(&mac_sentinel, b"ok").unwrap();
+        let mac_mtimes_before = snapshot_bundle_mtimes(&r_mac.artifact_path);
+
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        build_desktop(&win_args(true)).unwrap();
+        assert!(
+            mac_sentinel.is_file(),
+            "`--clean` for Windows must not wipe macOS target cache"
+        );
+
+        // Rebuild macOS incrementally and verify its bundle was untouched.
+        build_desktop(&mac_args).unwrap();
+        let mac_mtimes_after = snapshot_bundle_mtimes(&r_mac.artifact_path);
+        assert_eq!(
+            mac_mtimes_before, mac_mtimes_after,
+            "macOS incremental build should remain fully warm after Windows --clean"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn udoc_cache_dep_validation_invalidates_on_change_addition_and_removal() {
+        let header = UdocCacheHeader {
+            format_version: DESKTOP_UDOC_CACHE_VERSION,
+            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+            is_lighting_skip: false,
+            is_empty_skip: false,
+            prefab_root_id: 100,
+            prefab_root_name: None,
+            deps: vec![
+                ("aaaa".to_string(), Some("hash1".to_string())),
+                ("bbbb".to_string(), None),
+            ],
+        };
+        let mut current: HashMap<String, String> = HashMap::new();
+        current.insert("aaaa".to_string(), "hash1".to_string());
+        let k1 = validate_udoc_deps_and_key("src1", &header, &current);
+        assert!(k1.is_some());
+
+        // Modifying existing dependency invalidates.
+        let mut modified = current.clone();
+        modified.insert("aaaa".to_string(), "hash2".to_string());
+        assert!(validate_udoc_deps_and_key("src1", &header, &modified).is_none());
+
+        // Deleting existing dependency invalidates.
+        let empty = HashMap::new();
+        assert!(validate_udoc_deps_and_key("src1", &header, &empty).is_none());
+
+        // Adding a previously missing dependency invalidates.
+        let mut added = current;
+        added.insert("bbbb".to_string(), "now_present".to_string());
+        assert!(validate_udoc_deps_and_key("src1", &header, &added).is_none());
     }
 }

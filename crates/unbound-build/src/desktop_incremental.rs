@@ -1,0 +1,1202 @@
+//! Content-hash-keyed incremental caching and surgical output bundle diff-sync for
+//! standalone desktop player builds (`unbound build <linux|macos|windows>`).
+//!
+//! Design invariants:
+//! - **Zero metadata leakage**: All incremental caches and bundle manifests live strictly under
+//!   `<project-data>/desktop-build/` (resolved via `Project::unbound_dir()`). The shipped output
+//!   bundle directory (`<OutDir>/<ProductName>[.app]`) contains ZERO cache/manifest metadata files.
+//! - **Content-hash soundness**: Every cache entry is keyed by a BLAKE3 content hash of ALL its
+//!   inputs (source bytes, `.meta` bytes, transitive dependencies, target OS, configuration,
+//!   color-space/lighting flags, Unity version, and explicit `*_CACHE_VERSION` format constants).
+//!   File mtime+size checks are used ONLY to verify that a destination file already produced by a
+//!   previous manifest with a matching content-hash `input_key` was not externally modified.
+//! - **Exact equivalence to clean builds**: At the end of every build, every file inside
+//!   `bundle_root` not claimed by the current build is pruned (along with empty non-structural
+//!   directories), so incremental builds produce the exact same file tree and byte contents as a
+//!   clean build.
+
+use crate::build_desktop::DesktopTarget;
+use crate::il_passes::{
+    MobileAssemblyBootMetadata, MobileIlRewriteReport, MobilePluginScriptMetadata,
+    MobileRuntimeInitMethodMetadata,
+};
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Component, Path, PathBuf};
+use std::time::UNIX_EPOCH;
+use walkdir::WalkDir;
+
+/// Manifest schema version for `<project-data>/desktop-build/manifests/*.json`.
+pub(crate) const DESKTOP_INCREMENTAL_FORMAT_VERSION: u32 = 1;
+
+/// Cache format version for per-asset `.udoc` scene/YAML/prefab cache entries.
+pub(crate) const DESKTOP_UDOC_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for `ProjectSettings/*.asset.udoc` cache entries.
+pub(crate) const DESKTOP_PROJECT_SETTINGS_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for Cecil IL-rewritten + PE-normalized game/plugin assembly batches.
+pub(crate) const DESKTOP_IL_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for stripped/PE-patched desktop player executables and stripped PhysX libs.
+pub(crate) const DESKTOP_PLAYER_BIN_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for desktop window/app icons (`app_icon.png`, `AppIcon.icns`).
+pub(crate) const DESKTOP_ICON_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for extracted built-in resources (`LegacyRuntime.ttf`, `ui_default_theme.bin`).
+pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for Editor `RenderPipelineGlobalSettings` baking.
+pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 1;
+
+/// Cache format version for Editor `ScriptedImporter` baking.
+pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 1;
+
+const UDOC_CACHE_MAGIC: &[u8; 4] = b"UDC1";
+
+/// Computes the BLAKE3 hex digest of a file on disk using streaming I/O.
+pub(crate) fn hash_file_blake3(path: &Path) -> Result<String> {
+    let mut f =
+        fs::File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f
+            .read(&mut buf)
+            .with_context(|| format!("reading {} for hashing", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Computes the BLAKE3 hex digest of an in-memory byte slice.
+pub(crate) fn hash_bytes_blake3(bytes: &[u8]) -> String {
+    blake3::hash(bytes).to_hex().to_string()
+}
+
+/// Computes BLAKE3 hex digests for a list of unique file paths in parallel.
+pub(crate) fn hash_files_parallel(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
+    let unique: BTreeSet<&PathBuf> = paths.iter().collect();
+    let unique_vec: Vec<&PathBuf> = unique.into_iter().collect();
+    unique_vec
+        .into_par_iter()
+        .filter_map(|p| hash_file_blake3(p).ok().map(|h| (p.clone(), h)))
+        .collect()
+}
+
+/// Returns a file's modification timestamp in nanoseconds since `UNIX_EPOCH`, or 0 on error.
+fn metadata_mtime_nanos(meta: &fs::Metadata) -> i128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i128)
+        .unwrap_or(0)
+}
+
+fn metadata_is_executable(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn set_file_executable(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(path)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(path, perms)?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` to `dest` atomically (temporary sibling file + rename) so interrupted builds
+/// never leave truncated cache or bundle files behind.
+pub(crate) fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dest.with_file_name(format!(
+        ".{}.tmp.{}",
+        dest.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unbound"),
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&tmp, bytes) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("writing temporary file {}", tmp.display()));
+    }
+    fs::rename(&tmp, dest).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("renaming {} -> {}", tmp.display(), dest.display())
+    })
+}
+
+/// Per-target cache directories under `<project-data>/desktop-build/cache/<target>/`.
+#[derive(Debug, Clone)]
+pub(crate) struct DesktopCacheLayout {
+    pub(crate) target_cache_dir: PathBuf,
+    pub(crate) manifests_dir: PathBuf,
+    pub(crate) udoc_dir: PathBuf,
+    pub(crate) umesh_dir: PathBuf,
+    pub(crate) utex_dir: PathBuf,
+    pub(crate) audio_dir: PathBuf,
+    pub(crate) il_passes_dir: PathBuf,
+    pub(crate) project_settings_dir: PathBuf,
+    pub(crate) player_bin_dir: PathBuf,
+    pub(crate) icons_dir: PathBuf,
+    pub(crate) resources_dir: PathBuf,
+    pub(crate) rp_globals_dir: PathBuf,
+    pub(crate) scripted_importers_dir: PathBuf,
+}
+
+impl DesktopCacheLayout {
+    pub(crate) fn new(unbound_dir: &Path, target: DesktopTarget) -> Self {
+        let root = unbound_dir.join("desktop-build");
+        let target_cache_dir = root.join("cache").join(target.as_str());
+        let manifests_dir = root.join("manifests");
+        Self {
+            udoc_dir: target_cache_dir.join("udoc"),
+            umesh_dir: target_cache_dir.join("umesh"),
+            utex_dir: target_cache_dir.join("utex"),
+            audio_dir: target_cache_dir.join("audio"),
+            il_passes_dir: target_cache_dir.join("il-passes"),
+            project_settings_dir: target_cache_dir.join("project-settings"),
+            player_bin_dir: target_cache_dir.join("player-bin"),
+            icons_dir: target_cache_dir.join("icons"),
+            resources_dir: target_cache_dir.join("resources"),
+            rp_globals_dir: target_cache_dir.join("rp-globals"),
+            scripted_importers_dir: target_cache_dir.join("scripted-importers"),
+            target_cache_dir,
+            manifests_dir,
+        }
+    }
+
+    /// Removes the per-target incremental cache directory (used by `--clean`).
+    pub(crate) fn wipe_target_cache(&self) -> Result<()> {
+        if self.target_cache_dir.exists() {
+            fs::remove_dir_all(&self.target_cache_dir).with_context(|| {
+                format!(
+                    "clearing desktop incremental cache at {}",
+                    self.target_cache_dir.display()
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn manifest_path_for_bundle(&self, canonical_bundle_root: &Path) -> PathBuf {
+        let key = hash_bytes_blake3(canonical_bundle_root.to_string_lossy().as_bytes());
+        self.manifests_dir.join(format!("{}.json", &key[..32]))
+    }
+}
+
+/// Recorded metadata for one file owned by a standalone desktop output bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BundleFileRecord {
+    /// BLAKE3 hex digest of the exact file bytes written to disk.
+    pub(crate) content_hash: String,
+    /// Optional content-hash key of the inputs that produced this derived file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) input_key: Option<String>,
+    pub(crate) size: u64,
+    pub(crate) mtime_nanos: i128,
+    #[serde(default)]
+    pub(crate) executable: bool,
+}
+
+/// Persisted output bundle manifest stored in `<project-data>/desktop-build/manifests/`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BundleManifest {
+    pub(crate) format_version: u32,
+    pub(crate) target: String,
+    pub(crate) bundle_root: String,
+    pub(crate) product_name: String,
+    pub(crate) executable_name: String,
+    pub(crate) development: bool,
+    pub(crate) unity_version: String,
+    pub(crate) files: BTreeMap<String, BundleFileRecord>,
+}
+
+/// Statistics accumulated during one incremental bundle sync pass.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BundleSyncStats {
+    pub(crate) reused_files: usize,
+    pub(crate) written_files: usize,
+    pub(crate) pruned_files: usize,
+    pub(crate) pruned_dirs: usize,
+}
+
+/// Manages surgical diff-sync of every file inside `bundle_root` while persisting the manifest
+/// strictly outside `bundle_root` under `<project-data>/desktop-build/manifests/`.
+pub(crate) struct BundleSyncSession {
+    bundle_root: PathBuf,
+    canonical_bundle_root: PathBuf,
+    manifest_path: PathBuf,
+    target: DesktopTarget,
+    product_name: String,
+    executable_name: String,
+    development: bool,
+    unity_version: String,
+    prev_files: BTreeMap<String, BundleFileRecord>,
+    current_files: BTreeMap<String, BundleFileRecord>,
+    bundle_mutated: bool,
+    incremental_reused_bundle: bool,
+    pub(crate) stats: BundleSyncStats,
+}
+
+impl BundleSyncSession {
+    /// Opens an incremental sync session for `bundle_root`.
+    ///
+    /// If `clean` is true, or `bundle_root` has no matching valid manifest (e.g. first build,
+    /// switched target OS, upgraded manifest format, or corrupt manifest), any existing
+    /// `bundle_root` directory is cleanly wiped first (refusing symlinks).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open(
+        cache: &DesktopCacheLayout,
+        bundle_root: &Path,
+        canonical_bundle_root: &Path,
+        target: DesktopTarget,
+        product_name: &str,
+        executable_name: &str,
+        development: bool,
+        unity_version: &str,
+        clean: bool,
+    ) -> Result<Self> {
+        let manifest_path = cache.manifest_path_for_bundle(canonical_bundle_root);
+
+        if let Ok(meta) = fs::symlink_metadata(bundle_root)
+            && meta.file_type().is_symlink()
+        {
+            bail!(
+                "refusing to remove symlink at output bundle path '{}'",
+                bundle_root.display()
+            );
+        }
+
+        if clean && manifest_path.is_file() {
+            let _ = fs::remove_file(&manifest_path);
+        }
+
+        let canonical_str = canonical_bundle_root.to_string_lossy().into_owned();
+        let prev_manifest: Option<BundleManifest> =
+            if !clean && bundle_root.is_dir() && manifest_path.is_file() {
+                fs::read_to_string(&manifest_path)
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<BundleManifest>(&s).ok())
+                    .filter(|m| {
+                        m.format_version == DESKTOP_INCREMENTAL_FORMAT_VERSION
+                            && m.target == target.as_str()
+                            && m.bundle_root == canonical_str
+                    })
+            } else {
+                None
+            };
+
+        let (prev_files, incremental_reused_bundle) = match prev_manifest {
+            Some(m) => (m.files, true),
+            None => {
+                if bundle_root.exists() {
+                    fs::remove_dir_all(bundle_root).with_context(|| {
+                        format!("removing previous bundle at {}", bundle_root.display())
+                    })?;
+                }
+                (BTreeMap::new(), false)
+            }
+        };
+
+        Ok(Self {
+            bundle_root: bundle_root.to_path_buf(),
+            canonical_bundle_root: canonical_bundle_root.to_path_buf(),
+            manifest_path,
+            target,
+            product_name: product_name.to_string(),
+            executable_name: executable_name.to_string(),
+            development,
+            unity_version: unity_version.to_string(),
+            prev_files,
+            current_files: BTreeMap::new(),
+            bundle_mutated: !incremental_reused_bundle,
+            incremental_reused_bundle,
+            stats: BundleSyncStats::default(),
+        })
+    }
+
+    pub(crate) fn is_incremental_reuse(&self) -> bool {
+        self.incremental_reused_bundle
+    }
+
+    pub(crate) fn bundle_mutated(&self) -> bool {
+        self.bundle_mutated
+    }
+
+    /// Converts an absolute path inside `bundle_root` into a normalized forward-slash relative key.
+    pub(crate) fn rel_key(&self, abs_path: &Path) -> Result<String> {
+        let rel = abs_path.strip_prefix(&self.bundle_root).with_context(|| {
+            format!(
+                "path '{}' is outside bundle root '{}'",
+                abs_path.display(),
+                self.bundle_root.display()
+            )
+        })?;
+        normalize_rel_path(rel)
+    }
+
+    /// Returns true if `abs_dest` has already been staged during the current build.
+    pub(crate) fn has_staged(&self, abs_dest: &Path) -> bool {
+        self.rel_key(abs_dest)
+            .ok()
+            .is_some_and(|k| self.current_files.contains_key(&k))
+    }
+
+    fn verify_dest_matches_record(&self, abs_dest: &Path, rec: &BundleFileRecord) -> bool {
+        let Ok(meta) = fs::symlink_metadata(abs_dest) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        if meta.len() != rec.size || metadata_mtime_nanos(&meta) != rec.mtime_nanos {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            if metadata_is_executable(&meta) != rec.executable {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns true if the destination file on disk still matches the previous manifest record
+    /// for `input_key` and `executable` (same input hash, size, mtime, and exec bit).
+    pub(crate) fn is_dest_up_to_date_for_input_key(
+        &self,
+        abs_dest: &Path,
+        input_key: &str,
+        executable: bool,
+    ) -> bool {
+        let Ok(key) = self.rel_key(abs_dest) else {
+            return false;
+        };
+        let Some(prev) = self.prev_files.get(&key) else {
+            return false;
+        };
+        if prev.input_key.as_deref() != Some(input_key) || prev.executable != executable {
+            return false;
+        }
+        self.verify_dest_matches_record(abs_dest, prev)
+    }
+
+    /// Retains an unchanged file from the previous manifest into the current manifest without
+    /// touching disk.
+    pub(crate) fn retain_unchanged(&mut self, abs_dest: &Path) -> Result<()> {
+        let key = self.rel_key(abs_dest)?;
+        let prev = self.prev_files.get(&key).cloned().with_context(|| {
+            format!("cannot retain '{key}': missing from previous bundle manifest")
+        })?;
+        self.current_files.insert(key, prev);
+        self.stats.reused_files += 1;
+        Ok(())
+    }
+
+    /// Syncs a source file on disk to `abs_dest` using its precomputed BLAKE3 `src_hash`.
+    /// Skips copying if `abs_dest` already matches in content hash, size, mtime, and permissions.
+    pub(crate) fn sync_file_from_source_with_hash(
+        &mut self,
+        abs_dest: &Path,
+        src_path: &Path,
+        src_hash: &str,
+        input_key: Option<String>,
+        executable: bool,
+    ) -> Result<bool> {
+        let key = self.rel_key(abs_dest)?;
+        let effective_executable = if cfg!(unix) {
+            executable
+                || fs::metadata(src_path)
+                    .map(|m| metadata_is_executable(&m))
+                    .unwrap_or(false)
+        } else {
+            executable
+        };
+        if let Some(prev) = self.prev_files.get(&key)
+            && prev.content_hash == src_hash
+            && prev.executable == effective_executable
+            && self.verify_dest_matches_record(abs_dest, prev)
+        {
+            let mut retained = prev.clone();
+            if input_key.is_some() {
+                retained.input_key = input_key;
+            }
+            self.current_files.insert(key, retained);
+            self.stats.reused_files += 1;
+            return Ok(false);
+        }
+
+        if let Some(parent) = abs_dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(abs_dest)
+            && meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_file(abs_dest);
+        }
+        fs::copy(src_path, abs_dest)
+            .with_context(|| format!("copying {} -> {}", src_path.display(), abs_dest.display()))?;
+        if executable {
+            set_file_executable(abs_dest)?;
+        }
+        let meta = fs::symlink_metadata(abs_dest)?;
+        self.current_files.insert(
+            key,
+            BundleFileRecord {
+                content_hash: src_hash.to_string(),
+                input_key,
+                size: meta.len(),
+                mtime_nanos: metadata_mtime_nanos(&meta),
+                executable: if cfg!(unix) {
+                    metadata_is_executable(&meta)
+                } else {
+                    executable
+                },
+            },
+        );
+        self.bundle_mutated = true;
+        self.stats.written_files += 1;
+        Ok(true)
+    }
+
+    /// Syncs a source file on disk to `abs_dest`, hashing `src_path` with BLAKE3 first.
+    /// Returns `Ok(true)` if the file was written/updated, `Ok(false)` if skipped unchanged.
+    pub(crate) fn sync_file_from_source(
+        &mut self,
+        abs_dest: &Path,
+        src_path: &Path,
+        input_key: Option<String>,
+        executable: bool,
+    ) -> Result<bool> {
+        let src_hash = hash_file_blake3(src_path)?;
+        self.sync_file_from_source_with_hash(abs_dest, src_path, &src_hash, input_key, executable)
+    }
+
+    /// Syncs an in-memory byte buffer to `abs_dest`. Skips writing if `abs_dest` already has
+    /// identical BLAKE3 content hash, size, mtime, and permissions.
+    pub(crate) fn sync_file_from_bytes(
+        &mut self,
+        abs_dest: &Path,
+        bytes: &[u8],
+        input_key: Option<String>,
+        executable: bool,
+    ) -> Result<bool> {
+        let key = self.rel_key(abs_dest)?;
+        let content_hash = hash_bytes_blake3(bytes);
+        if let Some(prev) = self.prev_files.get(&key)
+            && prev.content_hash == content_hash
+            && prev.executable == executable
+            && self.verify_dest_matches_record(abs_dest, prev)
+        {
+            let mut retained = prev.clone();
+            if input_key.is_some() {
+                retained.input_key = input_key;
+            }
+            self.current_files.insert(key, retained);
+            self.stats.reused_files += 1;
+            return Ok(false);
+        }
+
+        if let Some(parent) = abs_dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(abs_dest)
+            && (meta.file_type().is_symlink() || (!executable && metadata_is_executable(&meta)))
+        {
+            let _ = fs::remove_file(abs_dest);
+        }
+        fs::write(abs_dest, bytes).with_context(|| format!("writing {}", abs_dest.display()))?;
+        if executable {
+            set_file_executable(abs_dest)?;
+        }
+        let meta = fs::symlink_metadata(abs_dest)?;
+        self.current_files.insert(
+            key,
+            BundleFileRecord {
+                content_hash,
+                input_key,
+                size: meta.len(),
+                mtime_nanos: metadata_mtime_nanos(&meta),
+                executable: if cfg!(unix) {
+                    metadata_is_executable(&meta)
+                } else {
+                    executable
+                },
+            },
+        );
+        self.bundle_mutated = true;
+        self.stats.written_files += 1;
+        Ok(true)
+    }
+
+    /// Records a file that was written directly to `abs_dest` by an external helper (such as
+    /// `precompile_project_shaders` or `codesign`), comparing its BLAKE3 content hash against any
+    /// previous record to track whether bundle content actually changed.
+    pub(crate) fn record_written_file(
+        &mut self,
+        abs_dest: &Path,
+        input_key: Option<String>,
+        executable: bool,
+    ) -> Result<()> {
+        let key = self.rel_key(abs_dest)?;
+        let content_hash = hash_file_blake3(abs_dest)?;
+        let meta = fs::symlink_metadata(abs_dest)?;
+        let changed = self
+            .prev_files
+            .get(&key)
+            .is_none_or(|prev| prev.content_hash != content_hash);
+        if changed {
+            self.bundle_mutated = true;
+            self.stats.written_files += 1;
+        } else {
+            self.stats.reused_files += 1;
+        }
+        self.current_files.insert(
+            key,
+            BundleFileRecord {
+                content_hash,
+                input_key,
+                size: meta.len(),
+                mtime_nanos: metadata_mtime_nanos(&meta),
+                executable: if cfg!(unix) {
+                    metadata_is_executable(&meta)
+                } else {
+                    executable
+                },
+            },
+        );
+        Ok(())
+    }
+
+    /// Removes every file (and symlink) inside `bundle_root` that is NOT present in
+    /// `current_files` (plus any empty non-structural directories left behind).
+    ///
+    /// Pass `preserve_paths` for any relative paths that will be handled after pruning (e.g.
+    /// `Contents/_CodeSignature/CodeResources` on macOS when the bundle was not mutated).
+    pub(crate) fn prune_stale_files(
+        &mut self,
+        structural_dirs: &[PathBuf],
+        preserve_rel_keys: &[&str],
+    ) -> Result<()> {
+        let preserve_set: BTreeSet<&str> = preserve_rel_keys.iter().copied().collect();
+        let mut stale_files: Vec<PathBuf> = Vec::new();
+        let mut all_dirs: Vec<PathBuf> = Vec::new();
+
+        for entry in WalkDir::new(&self.bundle_root)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            let path = entry.path();
+            if path == self.bundle_root {
+                continue;
+            }
+            if entry.file_type().is_dir() {
+                all_dirs.push(path.to_path_buf());
+                continue;
+            }
+            let Ok(key) = self.rel_key(path) else {
+                continue;
+            };
+            if !self.current_files.contains_key(&key) && !preserve_set.contains(key.as_str()) {
+                stale_files.push(path.to_path_buf());
+            }
+        }
+
+        for file in stale_files {
+            if fs::remove_file(&file).is_ok() {
+                self.bundle_mutated = true;
+                self.stats.pruned_files += 1;
+            }
+        }
+
+        // Preserve required structural directories (and all their ancestors up to bundle_root).
+        let mut keep_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        keep_dirs.insert(self.bundle_root.clone());
+        for dir in structural_dirs {
+            let mut cur = dir.as_path();
+            while cur.starts_with(&self.bundle_root) {
+                keep_dirs.insert(cur.to_path_buf());
+                let Some(parent) = cur.parent() else {
+                    break;
+                };
+                if parent == cur {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+
+        // Sort deepest directories first so nested empty trees collapse in one pass.
+        all_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
+        for dir in all_dirs {
+            if keep_dirs.contains(&dir) {
+                continue;
+            }
+            if fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
+                && fs::remove_dir(&dir).is_ok()
+            {
+                self.stats.pruned_dirs += 1;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Persists the updated bundle manifest atomically into `<project-data>/desktop-build/manifests/`.
+    pub(crate) fn save_manifest(&self) -> Result<()> {
+        let manifest = BundleManifest {
+            format_version: DESKTOP_INCREMENTAL_FORMAT_VERSION,
+            target: self.target.as_str().to_string(),
+            bundle_root: self.canonical_bundle_root.to_string_lossy().into_owned(),
+            product_name: self.product_name.clone(),
+            executable_name: self.executable_name.clone(),
+            development: self.development,
+            unity_version: self.unity_version.clone(),
+            files: self.current_files.clone(),
+        };
+        let bytes = serde_json::to_vec(&manifest)?;
+        write_bytes_atomic(&self.manifest_path, &bytes)
+    }
+}
+
+fn normalize_rel_path(rel: &Path) -> Result<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("unsafe relative path '{}'", rel.display());
+            }
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+// ---------------------------------------------------------------------------
+// Per-asset .udoc cache (scenes, prefabs, materials, ScriptableObjects)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UdocCacheHeader {
+    pub(crate) format_version: u32,
+    pub(crate) binary_format_version: u32,
+    pub(crate) is_lighting_skip: bool,
+    pub(crate) is_empty_skip: bool,
+    pub(crate) prefab_root_id: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prefab_root_name: Option<String>,
+    /// Sorted list of `(guid_hex, Option<file_blake3_hex>)` for every transitive prefab dependency
+    /// queried during flattening (including missing prefabs recorded as `None`).
+    pub(crate) deps: Vec<(String, Option<String>)>,
+}
+
+/// Encodes a `.udoc` cache entry: `UDC1` + `header_len: u32 LE` + JSON header + `.udoc` bytes.
+pub(crate) fn encode_udoc_cache_entry(
+    header: &UdocCacheHeader,
+    udoc_payload: &[u8],
+) -> Result<Vec<u8>> {
+    let header_json = serde_json::to_vec(header)?;
+    let header_len: u32 = header_json
+        .len()
+        .try_into()
+        .context("udoc cache header exceeds u32::MAX")?;
+    let mut out = Vec::with_capacity(8 + header_json.len() + udoc_payload.len());
+    out.extend_from_slice(UDOC_CACHE_MAGIC);
+    out.extend_from_slice(&header_len.to_le_bytes());
+    out.extend_from_slice(&header_json);
+    out.extend_from_slice(udoc_payload);
+    Ok(out)
+}
+
+/// Reads ONLY the JSON header (and payload byte offset) from a `.udoc` cache file without
+/// loading the compressed `.udoc` payload into memory.
+pub(crate) fn read_udoc_cache_header(path: &Path) -> Option<(UdocCacheHeader, u64)> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut prefix = [0u8; 8];
+    f.read_exact(&mut prefix).ok()?;
+    if &prefix[..4] != UDOC_CACHE_MAGIC {
+        return None;
+    }
+    let header_len = u32::from_le_bytes(prefix[4..8].try_into().ok()?) as usize;
+    if header_len > 16 * 1024 * 1024 {
+        return None;
+    }
+    let mut header_buf = vec![0u8; header_len];
+    f.read_exact(&mut header_buf).ok()?;
+    let header: UdocCacheHeader = serde_json::from_slice(&header_buf).ok()?;
+    if header.format_version != DESKTOP_UDOC_CACHE_VERSION
+        || header.binary_format_version != unbound_scene::BINARY_FORMAT_VERSION
+    {
+        return None;
+    }
+    Some((header, 8u64 + header_len as u64))
+}
+
+/// Reads the `.udoc` payload starting at `payload_offset` from a `.udoc` cache file.
+pub(crate) fn read_udoc_cache_payload(path: &Path, payload_offset: u64) -> Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut f = fs::File::open(path)?;
+    f.seek(io::SeekFrom::Start(payload_offset))?;
+    let mut payload = Vec::new();
+    f.read_to_end(&mut payload)?;
+    Ok(payload)
+}
+
+/// Validates that every recorded transitive dependency in `header.deps` still has the exact same
+/// presence and BLAKE3 content hash in `current_dep_hashes`, and computes a combined input key
+/// incorporating `src_key` and all dependency hashes.
+pub(crate) fn validate_udoc_deps_and_key(
+    src_key: &str,
+    header: &UdocCacheHeader,
+    current_dep_hashes: &HashMap<String, String>,
+) -> Option<String> {
+    let mut h = blake3::Hasher::new();
+    h.update(src_key.as_bytes());
+    h.update(b"\0deps\0");
+    for (dep_guid, recorded_hash) in &header.deps {
+        let current = current_dep_hashes.get(dep_guid).map(String::as_str);
+        if current != recorded_hash.as_deref() {
+            return None;
+        }
+        h.update(dep_guid.as_bytes());
+        h.update(b"=");
+        if let Some(ch) = current {
+            h.update(ch.as_bytes());
+        } else {
+            h.update(b"<missing>");
+        }
+        h.update(b"\0");
+    }
+    Some(h.finalize().to_hex().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Cecil IL Pass Cache (avoids re-running 11 Cecil passes when DLLs didn't change)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedPluginScriptMetadata {
+    pub(crate) file_id: i64,
+    pub(crate) type_full_name: String,
+    pub(crate) is_script_class: bool,
+    pub(crate) is_plugin_asset: bool,
+    pub(crate) is_nested: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedAssemblyBootMetadata {
+    pub(crate) identity_name: String,
+    pub(crate) identity_version: String,
+    pub(crate) is_reference_assembly: bool,
+    pub(crate) plugin_scripts: Vec<CachedPluginScriptMetadata>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedRuntimeInitMethodMetadata {
+    pub(crate) assembly_file_name: String,
+    pub(crate) type_full_name: String,
+    pub(crate) method_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedIlPassManifest {
+    pub(crate) format_version: u32,
+    pub(crate) rewritten: usize,
+    pub(crate) passes_executed: Vec<String>,
+    pub(crate) engine_math_dll: Option<String>,
+    pub(crate) has_boot_metadata: bool,
+    pub(crate) assembly_metadata: BTreeMap<String, CachedAssemblyBootMetadata>,
+    pub(crate) runtime_init_methods: Vec<CachedRuntimeInitMethodMetadata>,
+    /// Output DLLs stored in `<entry_dir>/dlls/<file_name>` with their BLAKE3 content hashes.
+    pub(crate) output_dlls: BTreeMap<String, String>,
+}
+
+impl CachedIlPassManifest {
+    pub(crate) fn from_report(
+        report: &MobileIlRewriteReport,
+        output_dlls: BTreeMap<String, String>,
+    ) -> Self {
+        let assembly_metadata = report
+            .assembly_metadata
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    CachedAssemblyBootMetadata {
+                        identity_name: v.identity_name.clone(),
+                        identity_version: v.identity_version.clone(),
+                        is_reference_assembly: v.is_reference_assembly,
+                        plugin_scripts: v
+                            .plugin_scripts
+                            .iter()
+                            .map(|ps| CachedPluginScriptMetadata {
+                                file_id: ps.file_id,
+                                type_full_name: ps.type_full_name.clone(),
+                                is_script_class: ps.is_script_class,
+                                is_plugin_asset: ps.is_plugin_asset,
+                                is_nested: ps.is_nested,
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        let runtime_init_methods = report
+            .runtime_init_methods
+            .iter()
+            .map(|m| CachedRuntimeInitMethodMetadata {
+                assembly_file_name: m.assembly_file_name.clone(),
+                type_full_name: m.type_full_name.clone(),
+                method_name: m.method_name.clone(),
+            })
+            .collect();
+        Self {
+            format_version: DESKTOP_IL_CACHE_VERSION,
+            rewritten: report.rewritten,
+            passes_executed: report.passes_executed.clone(),
+            engine_math_dll: report.engine_math_dll.clone(),
+            has_boot_metadata: report.has_boot_metadata,
+            assembly_metadata,
+            runtime_init_methods,
+            output_dlls,
+        }
+    }
+
+    pub(crate) fn to_report(&self) -> MobileIlRewriteReport {
+        let assembly_metadata = self
+            .assembly_metadata
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    MobileAssemblyBootMetadata {
+                        identity_name: v.identity_name.clone(),
+                        identity_version: v.identity_version.clone(),
+                        is_reference_assembly: v.is_reference_assembly,
+                        plugin_scripts: v
+                            .plugin_scripts
+                            .iter()
+                            .map(|ps| MobilePluginScriptMetadata {
+                                file_id: ps.file_id,
+                                type_full_name: ps.type_full_name.clone(),
+                                is_script_class: ps.is_script_class,
+                                is_plugin_asset: ps.is_plugin_asset,
+                                is_nested: ps.is_nested,
+                            })
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
+        let runtime_init_methods = self
+            .runtime_init_methods
+            .iter()
+            .map(|m| MobileRuntimeInitMethodMetadata {
+                assembly_file_name: m.assembly_file_name.clone(),
+                type_full_name: m.type_full_name.clone(),
+                method_name: m.method_name.clone(),
+            })
+            .collect();
+        MobileIlRewriteReport {
+            rewritten: self.rewritten,
+            passes_executed: self.passes_executed.clone(),
+            engine_math_dll: self.engine_math_dll.clone(),
+            has_boot_metadata: self.has_boot_metadata,
+            assembly_metadata,
+            runtime_init_methods,
+        }
+    }
+}
+
+/// Validates and loads a cached IL-pass entry from `<il_passes_dir>/<il_key>/`.
+pub(crate) fn try_load_il_cache_entry(entry_dir: &Path) -> Option<(CachedIlPassManifest, PathBuf)> {
+    let manifest_path = entry_dir.join("manifest.json");
+    let dlls_dir = entry_dir.join("dlls");
+    let text = fs::read_to_string(&manifest_path).ok()?;
+    let manifest: CachedIlPassManifest = serde_json::from_str(&text).ok()?;
+    if manifest.format_version != DESKTOP_IL_CACHE_VERSION {
+        return None;
+    }
+    for file_name in manifest.output_dlls.keys() {
+        if !dlls_dir.join(file_name).is_file() {
+            return None;
+        }
+    }
+    Some((manifest, dlls_dir))
+}
+
+/// Computes a deterministic BLAKE3 fingerprint of all `.dll` files directly inside `dir`.
+pub(crate) fn fingerprint_dll_directory(dir: &Path) -> Result<String> {
+    if !dir.is_dir() {
+        return Ok(String::new());
+    }
+    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(dir)
+        .with_context(|| format!("reading DLL directory {}", dir.display()))?
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            if !name.to_ascii_lowercase().ends_with(".dll") {
+                return None;
+            }
+            Some((name, p))
+        })
+        .collect();
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
+    let hashes = hash_files_parallel(&paths);
+    let mut h = blake3::Hasher::new();
+    for (name, p) in entries {
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        if let Some(digest) = hashes.get(&p) {
+            h.update(digest.as_bytes());
+        }
+        h.update(b"\0");
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Editor RPGlobalSettings & ScriptedImporter Caches
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedSynthesizedRpGlobal {
+    pub(crate) pipeline_type: String,
+    pub(crate) guid: String,
+    pub(crate) file_id: i64,
+    pub(crate) rel_file: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedRpGlobalsManifest {
+    pub(crate) format_version: u32,
+    /// Map of `guid -> rel_file` under `<cache_entry>/populated/` for populated RPGlobalSettings.
+    pub(crate) populated: BTreeMap<String, String>,
+    pub(crate) synthesized: Vec<CachedSynthesizedRpGlobal>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum CachedScriptedItemOutcome {
+    Skipped,
+    BakedYaml {
+        rel_file: String,
+        main_file_id: i64,
+    },
+    BakedSico {
+        sico_rel_file: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hierarchy_rel_file: Option<String>,
+        main_file_id: i64,
+        external_guids: Vec<String>,
+    },
+    /// `.shadergraph` / `.shadersubgraph`: records all files present in `GeneratedShaders/`
+    /// matching this shader graph (or the entire `GeneratedShaders/` snapshot) so cache hits
+    /// verify the generated `.shader` outputs still exist with identical content hashes.
+    BakedShaderGraph {
+        generated_shaders: BTreeMap<String, String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CachedScriptedItemManifest {
+    pub(crate) format_version: u32,
+    pub(crate) outcome: CachedScriptedItemOutcome,
+}
+
+/// Computes a BLAKE3 fingerprint of a project's Editor C# / package environment so any change to
+/// scripts, asmdefs, packages, or compiled assemblies invalidates Editor ScriptedImporter and
+/// RenderPipelineGlobalSettings caches.
+pub(crate) fn compute_editor_bake_env_fingerprint(
+    project: &unbound_project::Project,
+    compiled_assemblies_dir: &Path,
+) -> String {
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for rel in [
+        "ProjectSettings/ProjectVersion.txt",
+        "Packages/manifest.json",
+        "Packages/packages-lock.json",
+    ] {
+        let p = project.root.join(rel);
+        if p.is_file() {
+            files.push((rel.to_string(), p));
+        }
+    }
+    // Include all staged player assemblies (already compiled/rewritten for this build).
+    if compiled_assemblies_dir.is_dir()
+        && let Ok(rd) = fs::read_dir(compiled_assemblies_dir)
+    {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && name.to_ascii_lowercase().ends_with(".dll")
+            {
+                files.push((format!("asm/{name}"), p));
+            }
+        }
+    }
+    // Include all Editor `.cs`, `.asmdef`, `.asmref`, and `.dll` files under `Assets/` so edits to
+    // custom `ScriptedImporter` or `RenderPipelineGlobalSettings` Editor scripts always invalidate.
+    let assets_dir = project.root.join("Assets");
+    if assets_dir.is_dir() {
+        for entry in WalkDir::new(&assets_dir)
+            .follow_links(false)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let is_code = p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "cs" | "asmdef" | "asmref" | "dll"
+                )
+            });
+            if !is_code {
+                continue;
+            }
+            if let Ok(rel) = p.strip_prefix(&project.root) {
+                files.push((rel.to_string_lossy().replace('\\', "/"), p.to_path_buf()));
+            }
+        }
+    }
+    files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let paths: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
+    let hashes = hash_files_parallel(&paths);
+
+    let mut h = blake3::Hasher::new();
+    h.update(project.version.to_string().as_bytes());
+    h.update(b"\0");
+    for (rel, p) in files {
+        h.update(rel.as_bytes());
+        h.update(b"\0");
+        if let Some(digest) = hashes.get(&p) {
+            h.update(digest.as_bytes());
+        }
+        h.update(b"\0");
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Snapshots all files under `<project-data>/GeneratedShaders/` as `rel_path -> blake3_hex`.
+pub(crate) fn snapshot_generated_shaders(unbound_dir: &Path) -> BTreeMap<String, String> {
+    let dir = unbound_dir.join("GeneratedShaders");
+    if !dir.is_dir() {
+        return BTreeMap::new();
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in WalkDir::new(&dir)
+        .follow_links(false)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        if let Ok(rel) = entry.path().strip_prefix(&dir) {
+            entries.push((
+                rel.to_string_lossy().replace('\\', "/"),
+                entry.path().to_path_buf(),
+            ));
+        }
+    }
+    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
+    let hashes = hash_files_parallel(&paths);
+    let mut out = BTreeMap::new();
+    for (rel, p) in entries {
+        if let Some(digest) = hashes.get(&p) {
+            out.insert(rel, digest.clone());
+        }
+    }
+    out
+}
+
+/// Reads only the metadata header (`DesktopPackedAudioMeta`, `ext_suffix`) and payload byte offset
+/// from a `.uac` desktop audio cache file without reading the audio payload bytes.
+pub(crate) fn read_audio_cache_header(
+    path: &Path,
+    magic: &[u8; 4],
+) -> Option<(
+    unbound_runtime::standalone_pack::DesktopPackedAudioMeta,
+    String,
+    u64,
+)> {
+    let mut f = fs::File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    f.read_exact(&mut head).ok()?;
+    if &head[..4] != magic {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(head[4..8].try_into().ok()?) as usize;
+    if meta_len > 1024 * 1024 {
+        return None;
+    }
+    let mut meta_buf = vec![0u8; meta_len];
+    f.read_exact(&mut meta_buf).ok()?;
+    let meta: unbound_runtime::standalone_pack::DesktopPackedAudioMeta =
+        serde_json::from_slice(&meta_buf).ok()?;
+    let mut ext_len_buf = [0u8; 2];
+    f.read_exact(&mut ext_len_buf).ok()?;
+    let ext_len = u16::from_le_bytes(ext_len_buf) as usize;
+    let mut ext_buf = vec![0u8; ext_len];
+    f.read_exact(&mut ext_buf).ok()?;
+    let ext_suffix = String::from_utf8(ext_buf).ok()?;
+    let offset = 8u64 + meta_len as u64 + 2u64 + ext_len as u64;
+    Some((meta, ext_suffix, offset))
+}
+
+/// Reads the audio payload bytes from a `.uac` file starting at `payload_offset`.
+pub(crate) fn read_audio_cache_payload(path: &Path, payload_offset: u64) -> Result<Vec<u8>> {
+    use std::io::Seek;
+    let mut f = fs::File::open(path)?;
+    f.seek(io::SeekFrom::Start(payload_offset))?;
+    let mut payload = Vec::new();
+    f.read_to_end(&mut payload)?;
+    Ok(payload)
+}

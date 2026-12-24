@@ -9,6 +9,10 @@
 //!   the binary `UBC1` desktop boot configuration.
 
 use crate::asset_discovery::DiscoveredAssets;
+use crate::build_desktop::desktop_incremental::{
+    BundleSyncSession, DESKTOP_RESOURCE_CACHE_VERSION, DesktopCacheLayout, hash_file_blake3,
+    write_bytes_atomic,
+};
 use crate::build_desktop::{
     DesktopPackResult, is_desktop_shader_source, scan_yaml_guid_references,
     stage_desktop_asset_entry,
@@ -98,6 +102,7 @@ pub(crate) fn project_uses_custom_render_pipeline(project: &Project) -> bool {
 /// Stages a set of seed GUIDs (and any GUIDs transitively referenced inside their YAML/prefab
 /// documents) into `pack_result.assets` and `extra_shader_files`. Returns the number of newly
 /// staged assets.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_transitive_guids(
     project: &Project,
     asset_db: &AssetDb,
@@ -106,6 +111,7 @@ pub(crate) fn stage_transitive_guids(
     seed_guids: impl IntoIterator<Item = String>,
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<usize> {
     let mut seen_guids: BTreeSet<String> = pack_result
         .assets
@@ -141,6 +147,7 @@ pub(crate) fn stage_transitive_guids(
             standalone_lighting,
             &mut seen_guids,
             pack_result,
+            sync.as_deref_mut(),
         )? {
             staged += 1;
             if is_desktop_shader_source(disk_path)
@@ -151,7 +158,8 @@ pub(crate) fn stage_transitive_guids(
             if let Some(last) = pack_result.assets.last()
                 && matches!(last.kind.as_str(), "yaml" | "prefab")
                 && !last.pack_path.is_empty()
-                && let Ok(yaml) = fs::read_to_string(data_dir.join(&last.pack_path))
+                && let Ok(yaml) =
+                    fs::read_to_string(pack_result.source_path_for(&last.pack_path, data_dir))
             {
                 for ref_guid in scan_yaml_guid_references(&yaml) {
                     if !seen_guids.contains(&ref_guid) {
@@ -168,6 +176,7 @@ pub(crate) fn stage_transitive_guids(
 /// `bake-rp-global-settings` into `pack_result.assets`, stages all their transitive YAML GUID
 /// references (shaders, textures, resources), and returns `(pipeline_type, guid, file_id)` pairs
 /// for injection into `boot.ubc`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_synthesized_rp_globals(
     project: &Project,
     asset_db: &AssetDb,
@@ -176,6 +185,7 @@ pub(crate) fn stage_synthesized_rp_globals(
     synthesized: &[SynthesizedRpGlobal],
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    sync: Option<&mut BundleSyncSession>,
 ) -> Result<Vec<(String, String, i64)>> {
     let mut overrides = Vec::new();
     let mut ref_guids = Vec::new();
@@ -196,14 +206,20 @@ pub(crate) fn stage_synthesized_rp_globals(
             .unwrap_or_else(|| {
                 format!("assets/UnboundGenerated/RPGlobalSettings/{lower_guid}.asset")
             });
-        let target_path = data_dir.join(&rel_pack);
-        if target_path != disk_path {
-            if let Some(parent) = target_path.parent() {
-                fs::create_dir_all(parent)?;
+        if sync.is_some() {
+            pack_result
+                .staged_sources
+                .insert(rel_pack.clone(), disk_path.clone());
+        } else {
+            let target_path = data_dir.join(&rel_pack);
+            if target_path != disk_path {
+                if let Some(parent) = target_path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&disk_path, &target_path)?;
             }
-            fs::copy(&disk_path, &target_path)?;
         }
-        if let Ok(yaml) = fs::read_to_string(&target_path) {
+        if let Ok(yaml) = fs::read_to_string(&disk_path) {
             ref_guids.extend(scan_yaml_guid_references(&yaml));
         }
         if !pack_result
@@ -248,6 +264,7 @@ pub(crate) fn stage_synthesized_rp_globals(
         ref_guids,
         pack_result,
         extra_shader_files,
+        sync,
     )?;
     if !overrides.is_empty() || extra_staged > 0 {
         pack_result
@@ -321,6 +338,7 @@ pub(crate) fn reconcile_shadergraph_entries(pack_result: &mut DesktopPackResult)
 /// Applies baked `SICO`/`SICZ` ScriptedImporter results onto `pack_result.assets`, stages any
 /// newly referenced external GUIDs, and returns a map of `Guid -> hierarchy_yaml_path` for
 /// Prefab Variant flattening in `bake_desktop_yaml_documents`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_baked_sico_assets(
     project: &Project,
     asset_db: &AssetDb,
@@ -329,6 +347,7 @@ pub(crate) fn apply_baked_sico_assets(
     baked_sico: &[BakedSicoAsset],
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<HashMap<Guid, PathBuf>> {
     let mut hierarchy_overrides = HashMap::new();
     let mut external_seeds = Vec::new();
@@ -348,13 +367,36 @@ pub(crate) fn apply_baked_sico_assets(
         if !sico_disk.is_file() {
             continue;
         }
-        let Ok(rel) = sico_disk.strip_prefix(data_dir) else {
+        let new_pack = if let Ok(rel) = sico_disk.strip_prefix(data_dir) {
+            rel.to_string_lossy().replace('\\', "/")
+        } else if !entry.pack_path.is_empty() {
+            if entry.pack_path.ends_with(".sico") {
+                entry.pack_path.clone()
+            } else {
+                format!("{}.sico", entry.pack_path)
+            }
+        } else {
             continue;
         };
-        let new_pack = rel.to_string_lossy().replace('\\', "/");
+        let dest_path = data_dir.join(&new_pack);
+        if let Some(ref mut session) = sync {
+            if dest_path != sico_disk {
+                session.sync_file_from_source(&dest_path, &sico_disk, None, false)?;
+            } else {
+                session.record_written_file(&dest_path, None, false)?;
+            }
+        } else if dest_path != sico_disk {
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&sico_disk, &dest_path)?;
+        }
         let old_pack = entry.pack_path.clone();
         if !old_pack.is_empty() && old_pack != new_pack {
-            let _ = fs::remove_file(data_dir.join(&old_pack));
+            pack_result.staged_sources.remove(&old_pack);
+            if sync.is_none() {
+                let _ = fs::remove_file(data_dir.join(&old_pack));
+            }
         }
         entry.pack_path = new_pack;
         entry.kind = "sico".to_string();
@@ -383,6 +425,7 @@ pub(crate) fn apply_baked_sico_assets(
         external_seeds,
         pack_result,
         extra_shader_files,
+        sync,
     )?;
     if extra_staged > 0 {
         pack_result
@@ -410,17 +453,67 @@ pub(crate) fn is_ui_toolkit_asset_path(unity_path: &str) -> bool {
         || lower.contains("panelsettings")
 }
 
-/// Stages the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) whenever the
-/// standalone pack contains UI Toolkit assets (`.tss`, `.uss`, `.uxml`, or `PanelSettings`).
-pub(crate) fn stage_ui_default_theme(
+/// Content-hash-cached incremental staging of the baked UI Toolkit default theme
+/// (`Resources/ui_default_theme.bin`) integrated with [`BundleSyncSession`].
+pub(crate) fn stage_ui_default_theme_incremental(
     project: &Project,
     assets: &[DesktopPackedAsset],
     data_dir: &Path,
+    cache: &DesktopCacheLayout,
+    sync: &mut BundleSyncSession,
 ) -> Result<bool> {
     let uses_uitk = assets
         .iter()
         .any(|a| is_ui_toolkit_asset_path(&a.unity_path));
-    stage_ui_default_theme_if_needed(project, uses_uitk, data_dir)
+    if !uses_uitk {
+        return Ok(false);
+    }
+    let editor_res = project
+        .install
+        .data
+        .join("Resources/unity editor resources");
+    if !editor_res.is_file() {
+        tracing::warn!(
+            "skipping baked UI Toolkit default theme: {} not found",
+            editor_res.display()
+        );
+        return Ok(false);
+    }
+    let dest = data_dir.join(unbound_runtime::editor_resources::BAKED_UI_THEME_REL_PATH);
+    let src_hash = hash_file_blake3(&editor_res)?;
+    let mut h = blake3::Hasher::new();
+    h.update(&DESKTOP_RESOURCE_CACHE_VERSION.to_le_bytes());
+    h.update(b"ui_default_theme\0");
+    h.update(project.version.to_string().as_bytes());
+    h.update(b"\0");
+    h.update(DEFAULT_UI_THEME_PATH.as_bytes());
+    h.update(b"\0");
+    h.update(src_hash.as_bytes());
+    let input_key = h.finalize().to_hex().to_string();
+
+    if sync.is_dest_up_to_date_for_input_key(&dest, &input_key, false) {
+        sync.retain_unchanged(&dest)?;
+        return Ok(true);
+    }
+
+    let cache_file = cache.resources_dir.join(format!("uitheme-{input_key}.bin"));
+    if cache_file.is_file() {
+        sync.sync_file_from_source(&dest, &cache_file, Some(input_key), false)?;
+        return Ok(true);
+    }
+
+    let bytes = unbound_runtime::editor_resources::export_baked_subset(
+        &project.install.data,
+        &[DEFAULT_UI_THEME_PATH],
+    )
+    .context("exporting baked UI Toolkit default theme subset")?;
+    let _ = write_bytes_atomic(&cache_file, &bytes);
+    sync.sync_file_from_bytes(&dest, &bytes, Some(input_key), false)?;
+    println!(
+        "Baked UI Toolkit default theme subset ({:.1} KB)",
+        bytes.len() as f64 / 1024.0
+    );
+    Ok(true)
 }
 
 /// Stages the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) under `data_dir`
@@ -464,6 +557,7 @@ pub(crate) fn stage_ui_default_theme_if_needed(
 /// Scans all staged `.tss`, `.uss`, and `.uxml` assets for `@import`, `url(...)`, and `src="..."`
 /// references, resolves them against the project's `AssetDb`, and stages them (transitively,
 /// including any YAML GUID references) before `.udoc` / `.utex` baking.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_ui_toolkit_text_references(
     project: &Project,
     asset_db: &AssetDb,
@@ -471,6 +565,7 @@ pub(crate) fn stage_ui_toolkit_text_references(
     data_dir: &Path,
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    mut sync: Option<&mut BundleSyncSession>,
 ) -> Result<usize> {
     let mut unity_path_to_file: HashMap<String, PathBuf> = HashMap::new();
     for (disk_path, unity_path) in &discovered.path_to_unity {
@@ -493,7 +588,10 @@ pub(crate) fn stage_ui_toolkit_text_references(
     let mut yaml_queue: VecDeque<PathBuf> = VecDeque::new();
     for a in &pack_result.assets {
         if is_ui_toolkit_text_path(&a.unity_path) && !a.pack_path.is_empty() {
-            ui_queue.push_back((a.unity_path.clone(), data_dir.join(&a.pack_path)));
+            ui_queue.push_back((
+                a.unity_path.clone(),
+                pack_result.source_path_for(&a.pack_path, data_dir),
+            ));
         }
     }
 
@@ -504,7 +602,8 @@ pub(crate) fn stage_ui_toolkit_text_references(
                           ui_queue: &mut VecDeque<(String, PathBuf)>,
                           yaml_queue: &mut VecDeque<PathBuf>,
                           extra_shader_files: &mut Vec<PathBuf>,
-                          staged_count: &mut usize|
+                          staged_count: &mut usize,
+                          sync: Option<&mut BundleSyncSession>|
      -> Result<()> {
         if stage_desktop_asset_entry(
             project,
@@ -514,6 +613,7 @@ pub(crate) fn stage_ui_toolkit_text_references(
             standalone_lighting,
             seen_guids,
             pack_result,
+            sync,
         )? {
             *staged_count += 1;
             if is_desktop_shader_source(disk_path)
@@ -523,11 +623,14 @@ pub(crate) fn stage_ui_toolkit_text_references(
             }
             if let Some(last) = pack_result.assets.last() {
                 if is_ui_toolkit_text_path(&last.unity_path) && !last.pack_path.is_empty() {
-                    ui_queue.push_back((last.unity_path.clone(), data_dir.join(&last.pack_path)));
+                    ui_queue.push_back((
+                        last.unity_path.clone(),
+                        pack_result.source_path_for(&last.pack_path, data_dir),
+                    ));
                 } else if matches!(last.kind.as_str(), "yaml" | "prefab")
                     && !last.pack_path.is_empty()
                 {
-                    yaml_queue.push_back(data_dir.join(&last.pack_path));
+                    yaml_queue.push_back(pack_result.source_path_for(&last.pack_path, data_dir));
                 }
             }
         }
@@ -556,6 +659,7 @@ pub(crate) fn stage_ui_toolkit_text_references(
                             &mut yaml_queue,
                             extra_shader_files,
                             &mut staged_count,
+                            sync.as_deref_mut(),
                         )?;
                         continue;
                     }
@@ -571,6 +675,7 @@ pub(crate) fn stage_ui_toolkit_text_references(
                             &mut yaml_queue,
                             extra_shader_files,
                             &mut staged_count,
+                            sync.as_deref_mut(),
                         )?;
                     }
                 }
@@ -603,6 +708,7 @@ pub(crate) fn stage_ui_toolkit_text_references(
                     &mut yaml_queue,
                     extra_shader_files,
                     &mut staged_count,
+                    sync.as_deref_mut(),
                 )?;
             }
         }
@@ -623,6 +729,7 @@ pub(crate) fn stage_ui_toolkit_text_references(
 /// `LocalizationSettings` without flushing `ProjectSettings.asset` to disk), stages any newly
 /// registered preloaded assets + their transitive YAML GUID dependencies, and returns the updated
 /// `(guid, file_id)` list for `boot.ubc`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_post_preprocess_preloaded_assets(
     project: &Project,
     asset_db: &AssetDb,
@@ -631,6 +738,7 @@ pub(crate) fn stage_post_preprocess_preloaded_assets(
     callback_preloaded: &[(String, i64)],
     pack_result: &mut DesktopPackResult,
     extra_shader_files: &mut Vec<PathBuf>,
+    sync: Option<&mut BundleSyncSession>,
 ) -> Result<Vec<(String, i64)>> {
     let mut preloaded: Vec<(String, i64)> = Vec::new();
     let mut seen_pairs: BTreeSet<(String, i64)> = BTreeSet::new();
@@ -660,6 +768,7 @@ pub(crate) fn stage_post_preprocess_preloaded_assets(
         preloaded.iter().map(|(g, _)| g.clone()),
         pack_result,
         extra_shader_files,
+        sync,
     )?;
 
     if staged > 0 {
@@ -1118,6 +1227,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            staged_sources: HashMap::new(),
         };
 
         reconcile_shadergraph_entries(&mut pack);

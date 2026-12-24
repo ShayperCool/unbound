@@ -691,6 +691,9 @@ enum Command {
         /// Skip invoking registered `BuildPlayerWindow.RegisterBuildPlayerHandler` custom build pipelines.
         #[arg(long)]
         no_build_player_handler: bool,
+        /// Wipe incremental desktop build caches and output staging before building cleanly.
+        #[arg(long, visible_alias = "no-incremental")]
+        clean: bool,
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
         #[arg(last = true)]
         unity_args: Vec<String>,
@@ -800,6 +803,9 @@ struct DesktopBuildCliArgs {
     /// Disable Editor build callbacks even if Editor scripts/plugins implement them.
     #[arg(long)]
     no_build_callbacks: bool,
+    /// Wipe incremental desktop build caches and output staging before building cleanly.
+    #[arg(long, visible_alias = "no-incremental")]
+    clean: bool,
     /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
     #[arg(last = true)]
     unity_args: Vec<String>,
@@ -1652,6 +1658,7 @@ fn main() -> anyhow::Result<()> {
             export_xcode,
             execute_method,
             no_build_player_handler,
+            clean,
             unity_args,
         } => {
             if list_targets {
@@ -1716,6 +1723,7 @@ fn main() -> anyhow::Result<()> {
                                             skip_scripts: a.skip_scripts,
                                             run_build_callbacks: a.run_build_callbacks,
                                             no_build_callbacks: a.no_build_callbacks,
+                                            clean: a.clean,
                                             ..Default::default()
                                         },
                                 },
@@ -1750,6 +1758,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_player_handler: a.no_build_player_handler,
                                 run_build_callbacks: a.run_build_callbacks,
                                 no_build_callbacks: a.no_build_callbacks,
+                                clean: a.clean,
                             },
                         )?;
                         Ok(())
@@ -1775,6 +1784,7 @@ fn main() -> anyhow::Result<()> {
                                             skip_scripts: a.skip_scripts,
                                             run_build_callbacks: a.run_build_callbacks,
                                             no_build_callbacks: a.no_build_callbacks,
+                                            clean: a.clean,
                                             ..Default::default()
                                         },
                                 },
@@ -1809,6 +1819,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_player_handler: a.no_build_player_handler,
                                 run_build_callbacks: a.run_build_callbacks,
                                 no_build_callbacks: a.no_build_callbacks,
+                                clean: a.clean,
                             },
                         )?;
                         Ok(())
@@ -1834,6 +1845,7 @@ fn main() -> anyhow::Result<()> {
                                             skip_scripts: a.skip_scripts,
                                             run_build_callbacks: a.run_build_callbacks,
                                             no_build_callbacks: a.no_build_callbacks,
+                                            clean: a.clean,
                                             ..Default::default()
                                         },
                                 },
@@ -1868,6 +1880,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_player_handler: a.no_build_player_handler,
                                 run_build_callbacks: a.run_build_callbacks,
                                 no_build_callbacks: a.no_build_callbacks,
+                                clean: a.clean,
                             },
                         )?;
                         Ok(())
@@ -2181,6 +2194,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_player_handler,
                                 run_build_callbacks: false,
                                 no_build_callbacks: false,
+                                clean,
                             },
                         )?;
                         Ok(())
@@ -2203,6 +2217,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_player_handler,
                                 run_build_callbacks: false,
                                 no_build_callbacks: false,
+                                clean,
                             },
                         )?;
                         Ok(())
@@ -2225,6 +2240,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_player_handler,
                                 run_build_callbacks: false,
                                 no_build_callbacks: false,
+                                clean,
                             },
                         )?;
                         Ok(())
@@ -3502,5 +3518,74 @@ mod cli_tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn desktop_clean_and_no_incremental_flags_parse_cleanly() {
+        // Default is incremental (`clean == false`).
+        let default_linux =
+            Cli::try_parse_from(["unbound", "build", "linux", "-p", "/proj", "-o", "/out"])
+                .unwrap();
+        assert!(matches!(
+            default_linux.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Linux(ref a)),
+                ..
+            }) if !a.clean
+        ));
+
+        // `--clean` sets `clean == true`.
+        let clean_linux = Cli::try_parse_from([
+            "unbound", "build", "linux", "-p", "/proj", "-o", "/out", "--clean",
+        ])
+        .unwrap();
+        assert!(matches!(
+            clean_linux.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Linux(ref a)),
+                ..
+            }) if a.clean
+        ));
+
+        // `--no-incremental` alias sets `clean == true` across macOS, Windows, and `--target`.
+        let no_inc_mac = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "macos",
+            "-p",
+            "/proj",
+            "-o",
+            "/out",
+            "--no-incremental",
+        ])
+        .unwrap();
+        assert!(matches!(
+            no_inc_mac.command,
+            Some(Command::Build {
+                subcommand: Some(BuildCommand::Macos(ref a)),
+                ..
+            }) if a.clean
+        ));
+
+        let no_inc_target = Cli::try_parse_from([
+            "unbound",
+            "build",
+            "--target",
+            "windows",
+            "-p",
+            "/proj",
+            "-o",
+            "/out",
+            "--no-incremental",
+        ])
+        .unwrap();
+        assert!(matches!(
+            no_inc_target.command,
+            Some(Command::Build {
+                target: Some(ref t),
+                clean: true,
+                ..
+            }) if t == "windows"
+        ));
     }
 }

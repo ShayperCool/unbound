@@ -79,6 +79,7 @@ pub struct BuildContextOverrides {
     pub skip_scripts: bool,
     pub no_build_callbacks: bool,
     pub run_build_callbacks: bool,
+    pub clean: bool,
     // iOS-specific overrides
     pub simulator: bool,
     pub device: bool,
@@ -505,6 +506,7 @@ fn handle_native_build_player_request(
                 no_build_player_handler: true,
                 run_build_callbacks: ctx.overrides.run_build_callbacks,
                 no_build_callbacks: ctx.overrides.no_build_callbacks,
+                clean: ctx.overrides.clean,
             };
             let report = build_desktop_with_runtime(
                 &desktop_args,
