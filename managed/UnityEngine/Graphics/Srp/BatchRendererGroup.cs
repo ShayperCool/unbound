@@ -368,6 +368,17 @@ namespace UnityEngine.Rendering
             if (m_Handle.IsAllocated) m_Handle.Free();
         }
 
+        internal static void ClearDomainState()
+        {
+            for (int i = 0; i < s_Groups.Count; i++)
+            {
+                var group = s_Groups[i];
+                group.m_Disposed = true;
+                if (group.m_Handle.IsAllocated) group.m_Handle.Free();
+            }
+            s_Groups.Clear();
+        }
+
         public ThreadedBatchContext GetThreadedBatchContext() => new ThreadedBatchContext { batchRendererGroup = GCHandle.ToIntPtr(m_Handle) };
 
         // The Editor's answers on the run's device (measured on both: CapsProbe).

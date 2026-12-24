@@ -144,6 +144,7 @@ namespace Unbound.UIElements
             s_GenericConverters = null;
             s_Members.Clear();
             s_ConverterInstances.Clear();
+            UxmlAttributeValues.ClearDomainState();
         }
 
         static UxmlTypeIndex()
@@ -423,6 +424,8 @@ namespace Unbound.UIElements
 
         static readonly Dictionary<Type, (MethodInfo FromString, MethodInfo FromLong)> s_LocalizationTableRefMethods =
             new Dictionary<Type, (MethodInfo, MethodInfo)>();
+
+        internal static void ClearDomainState() => s_LocalizationTableRefMethods.Clear();
 
         static bool TryReadLocalizationTableRef(string text, Type type, out object result, out string error)
         {

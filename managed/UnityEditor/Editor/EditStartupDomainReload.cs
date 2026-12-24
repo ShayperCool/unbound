@@ -574,9 +574,12 @@ namespace UnityEditor
             EditorGUIUtility.ClearDomainState();
             ObjectChangeEvents.ClearPendingForDomainReload();
             Unbound.UIElements.UxmlTypeIndex.ClearDomainCaches();
+            Unbound.UIElements.UxmlAttributeValues.ClearDomainState();
             UnityEngine.UIElements.UxmlSerializedDataUtility.ClearDomainCaches(oldContext);
             Unbound.UIElements.UxmlBuilder.ClearDomainCaches();
             UnityEngine.UIElements.EventDispatcher.ClearEditorDispatcher();
+            UnityEngine.Rendering.BatchRendererGroup.ClearDomainState();
+            UnityEngine.CullingGroup.ClearDomainState();
             // Release Marshal.GetFunctionPointerForDelegate roots (e.g. Burst / managed pointers)
             // while keeping [DllImport] P/Invoke callback roots pinned in NativeCallbackRoots so
             // native plugins that remain loaded across domain reloads never call freed thunks.
@@ -608,6 +611,7 @@ namespace UnityEditor
             Unity.Properties.TypeConversion.ClearDomainCaches(oldContext);
             UnityEngine.UIElements.UxmlDescriptionCache.ClearDomainCaches(oldContext);
             UnityEngine.UIElements.VisualElement.ClearDomainCaches(oldContext);
+            UnityEngine.AsyncOperation.ClearDomainCaches(oldContext);
             UnityEngine.UIElements.UaDataBindingSystem.ClearDomainCaches(oldContext);
             EditorIcons.ClearDomainCaches();
             UnityEditorInternal.InternalEditorUtility.ClearExpandedDomainTypes(oldContext);

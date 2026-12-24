@@ -89,10 +89,27 @@ namespace UnityEngine
             Check();
             m_Disposed = true;
             int slot = s_Groups.IndexOf(this);
-            int last = s_Groups.Count - 1;
-            s_Groups[slot] = s_Groups[last];
-            s_Groups.RemoveAt(last);
+            if (slot >= 0)
+            {
+                int last = s_Groups.Count - 1;
+                s_Groups[slot] = s_Groups[last];
+                s_Groups.RemoveAt(last);
+            }
             m_Spheres = null;
+        }
+
+        internal static void ClearDomainState()
+        {
+            for (int i = 0; i < s_Groups.Count; i++)
+            {
+                var group = s_Groups[i];
+                group.m_Disposed = true;
+                group.m_Spheres = null;
+                group.m_OnStateChanged = null;
+                group.m_TargetCamera = null;
+                group.m_ReferenceTransform = null;
+            }
+            s_Groups.Clear();
         }
 
         public StateChanged onStateChanged
