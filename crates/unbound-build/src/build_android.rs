@@ -1048,7 +1048,11 @@ pub(crate) fn build_android_with_runtime(
     // Preserve staging & incremental caches across builds unless `--clean` or format mismatch.
     let stage = project.unbound_dir().join("android-build");
     if args.clean {
-        for cache_name in ["android-model-cache", "android-tex-cache"] {
+        for cache_name in [
+            "android-model-cache",
+            "android-tex-cache",
+            "GeneratedShaders",
+        ] {
             let p = project.unbound_dir().join(cache_name);
             if p.exists() {
                 let _ = fs::remove_dir_all(&p);
@@ -1100,7 +1104,6 @@ pub(crate) fn build_android_with_runtime(
                     template,
                     abi,
                     &mut stage_sync,
-                    &stage.join("runtime-jars"),
                     idx == 0,
                 )?;
             native_sizes.insert(abi.android_name().to_string(), raw_bytes);
@@ -1147,7 +1150,6 @@ pub(crate) fn build_android_with_runtime(
                 abi.dotnet_rid(),
                 abi.android_name(),
                 &mut stage_sync,
-                &stage.join("runtime-jars"),
                 idx == 0,
             )?;
             if idx == 0 {
@@ -1219,22 +1221,8 @@ pub(crate) fn build_android_with_runtime(
                     normalize_for_coreclr,
                     single_abi_machine,
                 )?;
-                let mut staged_dlls: Vec<(String, PathBuf)> = fs::read_dir(&rewritten_dll_dir)?
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_file()
-                            && p.extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                    })
-                    .filter_map(|p| {
-                        let name = p.file_name()?.to_str()?.to_string();
-                        Some((name, p))
-                    })
-                    .collect();
-                staged_dlls.sort_by(|a, b| a.0.cmp(&b.0));
-                for (name, p) in staged_dlls {
+                for name in report.output_dll_hashes.keys() {
+                    let p = rewritten_dll_dir.join(name);
                     stage_sync.add_file(&format!("assets/unbound/game/{name}"), &p)?;
                 }
 
@@ -1435,7 +1423,6 @@ pub(crate) fn build_android_with_runtime(
     //     `assets/unbound/assets/Assets/StreamingAssets/...`.
     let mut addressables_count = stage_additional_android_streaming_assets_into_sync(
         &additional_streaming_assets,
-        &cache_dir,
         &mut stage_sync,
         &mut packed_assets,
     )?;
@@ -1621,7 +1608,7 @@ pub(crate) fn build_android_with_runtime(
 
     // Optional Gradle project export (`--export-gradle`).
     let mut post_generate_gradle_ran_on: Option<PathBuf> = None;
-    let mut exported_gradle_tree_hash: Option<String> = None;
+    let mut exported_gradle_sync: Option<build_android_gradle::GradleSyncSummary> = None;
     if let Some(gradle_out) = &args.export_gradle {
         let gradle_sync = build_android_gradle::generate_gradle_project_incremental(
             &GradleProjectConfig {
@@ -1653,7 +1640,7 @@ pub(crate) fn build_android_with_runtime(
             },
             args.clean,
         )?;
-        exported_gradle_tree_hash = Some(gradle_sync.tree_hash);
+        exported_gradle_sync = Some(gradle_sync);
         if callbacks_state.has_post_generate_gradle() {
             let rt = managed_runtime.get_or_init()?;
             let module_dir = gradle_out.join("app");
@@ -1715,8 +1702,8 @@ pub(crate) fn build_android_with_runtime(
                 .export_gradle
                 .clone()
                 .unwrap_or_else(|| stage.join("gradle-project"));
-            let gradle_tree_hash = if let Some(h) = exported_gradle_tree_hash {
-                h
+            let gradle_sync = if let Some(s) = exported_gradle_sync {
+                s
             } else {
                 let gradle_sync = build_android_gradle::generate_gradle_project_incremental(
                     &GradleProjectConfig {
@@ -1752,7 +1739,7 @@ pub(crate) fn build_android_with_runtime(
                     "Synced Gradle project: written={}, unchanged={}, removed={}",
                     gradle_sync.written, gradle_sync.unchanged, gradle_sync.removed
                 );
-                gradle_sync.tree_hash
+                gradle_sync
             };
             if callbacks_state.has_post_generate_gradle()
                 && post_generate_gradle_ran_on.as_deref() != Some(gradle_work_dir.as_path())
@@ -1786,7 +1773,8 @@ pub(crate) fn build_android_with_runtime(
                 is_aab,
                 &args.out,
                 &cache_dir,
-                &gradle_tree_hash,
+                &gradle_sync.tree_hash,
+                &gradle_sync.external_local_maven_repos,
                 &keystore,
                 can_cache_gradle,
                 args.clean,
@@ -1871,6 +1859,7 @@ pub(crate) fn build_android_with_runtime(
     let signed_stamp_path = apk_cache_dir.join("last-signed.stamp.json");
     let cached_signed_apk = apk_cache_dir.join("last-signed.apk");
     let apk_input_hash = compute_direct_apk_input_hash(
+        &toolchain.aapt2,
         &base_apk,
         &dex_dir,
         &stage_manifest,
@@ -2295,7 +2284,6 @@ fn stage_android_abi_from_template_into_sync(
     template: &crate::modules::AndroidPlaybackTemplate,
     abi: AndroidAbi,
     stage_sync: &mut SurgicalSync,
-    runtime_jars_dir: &Path,
     copy_managed_dlls: bool,
 ) -> Result<(
     u64,
@@ -2330,7 +2318,6 @@ fn stage_android_abi_from_template_into_sync(
             abi.dotnet_rid(),
             abi_name,
             stage_sync,
-            runtime_jars_dir,
             copy_managed_dlls,
         )?;
 
@@ -2350,7 +2337,6 @@ fn stage_android_managed_runtime_from_dir_into_sync(
     rid: &str,
     abi_name: &str,
     stage_sync: &mut SurgicalSync,
-    _runtime_jars_dir: &Path,
     copy_managed_dlls: bool,
 ) -> Result<(Vec<String>, Vec<(String, PathBuf)>, Vec<PathBuf>)> {
     let (so_files, dll_files, jar_files) =
@@ -2460,7 +2446,6 @@ fn ensure_android_managed_runtime_published(
         .or_else(|| home_dir().map(|h| h.join(".cache")))
         .unwrap_or_else(|| workspace_root.join("target"));
     let runtime_root = cache_root.join("unbound/android-runtime");
-    let publish_dir = runtime_root.join(format!("{rid}-{mode_tag}"));
 
     let dotnet = unbound_host::dotnet_sdk_root()
         .map(|root| root.join(exe("dotnet")))
@@ -2480,6 +2465,9 @@ fn ensure_android_managed_runtime_published(
         enable_r2r,
         &dotnet_version,
     )?;
+    // Immutable content-addressed directory per fingerprint so concurrent builds and branch
+    // switches never race on or overwrite a shared slot.
+    let publish_dir = runtime_root.join(format!("{rid}-{mode_tag}-{}", &fingerprint[..16]));
 
     let runtime_kind = if abi.uses_coreclr() {
         if enable_r2r {
@@ -2502,7 +2490,11 @@ fn ensure_android_managed_runtime_published(
     }
 
     fs::create_dir_all(&runtime_root)?;
-    let tmp_dir = runtime_root.join(format!(".tmp-{rid}-{mode_tag}-{}", std::process::id()));
+    let tmp_dir = runtime_root.join(format!(
+        ".tmp-{rid}-{mode_tag}-{}-{}",
+        &fingerprint[..8],
+        std::process::id()
+    ));
     if tmp_dir.exists() {
         let _ = fs::remove_dir_all(&tmp_dir);
     }
@@ -2547,17 +2539,26 @@ fn ensure_android_managed_runtime_published(
         &tmp_dir.join(".unbound-fingerprint"),
         format!("{fingerprint}\n").as_bytes(),
     )?;
-    if publish_dir.exists() {
-        let _ = fs::remove_dir_all(&publish_dir);
+    match fs::rename(&tmp_dir, &publish_dir) {
+        Ok(()) => Ok(publish_dir),
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            // If a concurrent build installed the exact same immutable fingerprint dir, reuse it.
+            if publish_dir.join("libcoreclr.so").is_file()
+                && fs::read_to_string(&stamp_path)
+                    .ok()
+                    .is_some_and(|s| s.trim() == fingerprint)
+            {
+                return Ok(publish_dir);
+            }
+            Err(err).with_context(|| {
+                format!(
+                    "installing cached Android runtime at {}",
+                    publish_dir.display()
+                )
+            })
+        }
     }
-    fs::rename(&tmp_dir, &publish_dir).with_context(|| {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        format!(
-            "installing cached Android runtime at {}",
-            publish_dir.display()
-        )
-    })?;
-    Ok(publish_dir)
 }
 
 const ANDROID_OPENSSL_VERSION: &str = "3.4.1";
@@ -3673,6 +3674,14 @@ fn rewrite_and_normalize_game_dlls_cached(
         hasher.update(h.as_bytes());
         hasher.update(b"\n");
     }
+    // `LifetimeChecks.Load(facadeDir)` reads `checked-members.txt` from `facade_cache_dir`.
+    if let Some(fdir) = facade_cache_dir {
+        let checked_members = fdir.join("checked-members.txt");
+        if checked_members.is_file() {
+            hasher.update(b"\0checked-members\0");
+            hasher.update(android_incremental::hash_file_blake3(&checked_members)?.as_bytes());
+        }
+    }
     hasher.update(b"\0runtime\0");
     for item in runtime_hashes {
         let (name, h) = item?;
@@ -3694,8 +3703,13 @@ fn rewrite_and_normalize_game_dlls_cached(
         && !cached.output_dll_hashes.is_empty()
         && cached
             .output_dll_hashes
-            .keys()
-            .all(|name| entry_dlls_dir.join(name).is_file())
+            .par_iter()
+            .all(|(name, expected_hash)| {
+                let p = entry_dlls_dir.join(name);
+                p.is_file()
+                    && android_incremental::hash_file_blake3(&p).ok().as_deref()
+                        == Some(expected_hash.as_str())
+            })
     {
         println!(
             "Using cached Cecil IL passes + PE normalization ({} game/plugin assembly(ies))",
@@ -3710,56 +3724,66 @@ fn rewrite_and_normalize_game_dlls_cached(
         let _ = fs::remove_dir_all(&tmp_dir);
     }
     let tmp_dlls = tmp_dir.join("dlls");
-    fs::create_dir_all(&tmp_dlls)?;
-
-    for (name, src, _) in raw_game_dlls {
-        fs::copy(src, tmp_dlls.join(name))
-            .with_context(|| format!("copying {} into IL rewrite workspace", src.display()))?;
-    }
-
-    let mut search_dirs = Vec::new();
-    if let Some(dir) = managed_runtime_dir {
-        search_dirs.push(dir.to_path_buf());
-    }
-    if let Some(dir) = facade_cache_dir {
-        search_dirs.push(dir.to_path_buf());
-    }
-    let rt = runtime_slot.get_or_init()?;
-    let report = crate::il_passes::rewrite_mobile_assemblies(
-        rt,
-        "Android",
-        &tmp_dlls,
-        facade_cache_dir,
-        unity_release,
-        &search_dirs,
-        plugin_dll_names,
-    )?;
-    if normalize_for_coreclr {
-        let normalized = normalize_staged_game_dlls(&tmp_dlls, single_abi_machine)?;
-        if normalized > 0 {
-            println!(
-                "Normalized {normalized} managed game/plugin assembly PE header(s) for 64-bit CoreCLR"
-            );
+    let build_res = (|| -> Result<CachedIlRewriteReport> {
+        fs::create_dir_all(&tmp_dlls)?;
+        for (name, src, _) in raw_game_dlls {
+            fs::copy(src, tmp_dlls.join(name))
+                .with_context(|| format!("copying {} into IL rewrite workspace", src.display()))?;
         }
-    }
 
-    let mut output_dll_hashes = BTreeMap::new();
-    for entry in fs::read_dir(&tmp_dlls)?.flatten() {
-        let p = entry.path();
-        if p.is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-            && let Some(name) = p.file_name().and_then(|n| n.to_str())
-        {
-            output_dll_hashes.insert(name.to_string(), android_incremental::hash_file_blake3(&p)?);
+        let mut search_dirs = Vec::new();
+        if let Some(dir) = managed_runtime_dir {
+            search_dirs.push(dir.to_path_buf());
         }
-    }
-    let cached_report = CachedIlRewriteReport::from_report(report, output_dll_hashes);
-    android_incremental::atomic_write_bytes(
-        &tmp_dir.join("report.json"),
-        &serde_json::to_vec(&cached_report)?,
-    )?;
+        if let Some(dir) = facade_cache_dir {
+            search_dirs.push(dir.to_path_buf());
+        }
+        let rt = runtime_slot.get_or_init()?;
+        let report = crate::il_passes::rewrite_mobile_assemblies(
+            rt,
+            "Android",
+            &tmp_dlls,
+            facade_cache_dir,
+            unity_release,
+            &search_dirs,
+            plugin_dll_names,
+        )?;
+        if normalize_for_coreclr {
+            let normalized = normalize_staged_game_dlls(&tmp_dlls, single_abi_machine)?;
+            if normalized > 0 {
+                println!(
+                    "Normalized {normalized} managed game/plugin assembly PE header(s) for 64-bit CoreCLR"
+                );
+            }
+        }
+
+        let mut output_dll_hashes = BTreeMap::new();
+        for entry in fs::read_dir(&tmp_dlls)?.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+            {
+                output_dll_hashes
+                    .insert(name.to_string(), android_incremental::hash_file_blake3(&p)?);
+            }
+        }
+        let cached_report = CachedIlRewriteReport::from_report(report, output_dll_hashes);
+        android_incremental::atomic_write_bytes(
+            &tmp_dir.join("report.json"),
+            &serde_json::to_vec(&cached_report)?,
+        )?;
+        Ok(cached_report)
+    })();
+    let cached_report = match build_res {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+    };
 
     if entry_dir.exists() {
         let _ = fs::remove_dir_all(&entry_dir);
@@ -4475,9 +4499,20 @@ fn bake_android_yaml_documents_incremental(
                 .map(|h| (p, h))
         })
         .collect();
+    // Fold the file stem into each GUID's dependency fingerprint because `DocumentLoader::expand`
+    // derives a prefab root GameObject's `m_Name` from `file.file_stem()` (so renaming a prefab
+    // with identical bytes & GUID must invalidate scenes and outer prefabs that instantiate it).
     let current_guid_hashes: HashMap<Guid, String> = by_guid
         .iter()
-        .filter_map(|(&g, p)| path_hashes.get(p).map(|h| (g, h.clone())))
+        .filter_map(|(&g, p)| {
+            let content_hash = path_hashes.get(p)?;
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let mut h = blake3::Hasher::new();
+            h.update(content_hash.as_bytes());
+            h.update(b"\0");
+            h.update(stem.as_bytes());
+            Some((g, h.finalize().to_hex().to_string()))
+        })
         .collect();
 
     let by_guid = Arc::new(by_guid);
@@ -4529,38 +4564,51 @@ fn bake_android_yaml_documents_incremental(
                     .produced_udoc
                     .then(|| (idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path));
             }
-            let (docs, dep_guids) = match loader.load_with_deps(&src) {
-                Ok((d, deps)) if !d.is_empty() => (d, deps),
-                _ => (unbound_scene::read_documents(&src).ok()?, Vec::new()),
+            let (docs, dep_guids, cacheable) = match loader.load_with_deps(&src) {
+                Ok((d, deps)) if !d.is_empty() => (d, deps, true),
+                Ok((_, deps)) => (unbound_scene::read_documents(&src).ok()?, deps, true),
+                Err(_) => (unbound_scene::read_documents(&src).ok()?, Vec::new(), false),
             };
             if docs.is_empty() {
                 return None;
             }
-            let mut deps: Vec<(String, Option<String>)> = dep_guids
-                .into_iter()
-                .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
-                .collect();
-            deps.sort_by(|a, b| a.0.cmp(&b.0));
-            deps.dedup_by(|a, b| a.0 == b.0);
             let encoded =
                 unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
-            let meta = UdocCacheEntryMeta {
-                format_version: UDOC_CACHE_FORMAT_VERSION,
-                udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                deps,
-                produced_udoc: true,
-                prefab_root_id: 0,
-                prefab_root_name: None,
-            };
-            android_incremental::store_udoc_cache_entry(
-                &udoc_cache_dir,
-                &key,
-                &meta,
-                Some(&encoded),
-            )
-            .ok()?;
-            Some((idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path))
+            if cacheable {
+                let mut deps: Vec<(String, Option<String>)> = dep_guids
+                    .into_iter()
+                    .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
+                    .collect();
+                deps.sort_by(|a, b| a.0.cmp(&b.0));
+                deps.dedup_by(|a, b| a.0 == b.0);
+                let meta = UdocCacheEntryMeta {
+                    format_version: UDOC_CACHE_FORMAT_VERSION,
+                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                    deps,
+                    produced_udoc: true,
+                    udoc_hash: None,
+                    prefab_root_id: 0,
+                    prefab_root_name: None,
+                };
+                android_incremental::store_udoc_cache_entry(
+                    &udoc_cache_dir,
+                    &key,
+                    &meta,
+                    Some(&encoded),
+                )
+                .ok()?;
+                Some((idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path))
+            } else {
+                let uncached_path = udoc_cache_dir.join(format!("uncached-{key}.udoc"));
+                android_incremental::atomic_write_bytes(&uncached_path, &encoded).ok()?;
+                Some((
+                    idx,
+                    old_pack.clone(),
+                    format!("{old_pack}.udoc"),
+                    uncached_path,
+                ))
+            }
         })
         .collect();
 
@@ -4629,9 +4677,10 @@ fn bake_android_yaml_documents_incremental(
                 });
             }
 
-            let (docs, dep_guids) = match loader.load_with_deps(&src) {
-                Ok((d, deps)) if !d.is_empty() => (d, deps),
-                _ => (unbound_scene::read_documents(&src).ok()?, Vec::new()),
+            let (docs, dep_guids, cacheable) = match loader.load_with_deps(&src) {
+                Ok((d, deps)) if !d.is_empty() => (d, deps, true),
+                Ok((_, deps)) => (unbound_scene::read_documents(&src).ok()?, deps, true),
+                Err(_) => (unbound_scene::read_documents(&src).ok()?, Vec::new(), false),
             };
             if docs.is_empty() {
                 return None;
@@ -4649,17 +4698,24 @@ fn bake_android_yaml_documents_incremental(
                 d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
                     || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
             }) {
-                let meta = UdocCacheEntryMeta {
-                    format_version: UDOC_CACHE_FORMAT_VERSION,
-                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                    deps,
-                    produced_udoc: false,
-                    prefab_root_id: 0,
-                    prefab_root_name: None,
-                };
-                let _ =
-                    android_incremental::store_udoc_cache_entry(&udoc_cache_dir, &key, &meta, None);
+                if cacheable {
+                    let meta = UdocCacheEntryMeta {
+                        format_version: UDOC_CACHE_FORMAT_VERSION,
+                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        deps,
+                        produced_udoc: false,
+                        udoc_hash: None,
+                        prefab_root_id: 0,
+                        prefab_root_name: None,
+                    };
+                    let _ = android_incremental::store_udoc_cache_entry(
+                        &udoc_cache_dir,
+                        &key,
+                        &meta,
+                        None,
+                    );
+                }
                 return None;
             }
 
@@ -4680,27 +4736,35 @@ fn bake_android_yaml_documents_incremental(
             };
             let encoded =
                 unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
-            let meta = UdocCacheEntryMeta {
-                format_version: UDOC_CACHE_FORMAT_VERSION,
-                udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                deps,
-                produced_udoc: true,
-                prefab_root_id,
-                prefab_root_name: prefab_root_name.clone(),
+            let out_cache_path = if cacheable {
+                let meta = UdocCacheEntryMeta {
+                    format_version: UDOC_CACHE_FORMAT_VERSION,
+                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                    deps,
+                    produced_udoc: true,
+                    udoc_hash: None,
+                    prefab_root_id,
+                    prefab_root_name: prefab_root_name.clone(),
+                };
+                android_incremental::store_udoc_cache_entry(
+                    &udoc_cache_dir,
+                    &key,
+                    &meta,
+                    Some(&encoded),
+                )
+                .ok()?;
+                udoc_path
+            } else {
+                let uncached_path = udoc_cache_dir.join(format!("uncached-{key}.udoc"));
+                android_incremental::atomic_write_bytes(&uncached_path, &encoded).ok()?;
+                uncached_path
             };
-            android_incremental::store_udoc_cache_entry(
-                &udoc_cache_dir,
-                &key,
-                &meta,
-                Some(&encoded),
-            )
-            .ok()?;
             Some(BakedAssetResult {
                 idx,
                 old_pack: old_pack.clone(),
                 new_pack: format!("{old_pack}.udoc"),
-                cache_path: udoc_path,
+                cache_path: out_cache_path,
                 prefab_root_id,
                 prefab_root_name,
             })
@@ -4861,7 +4925,7 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 15;
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 16;
     const SKIP_MARKER: &[u8] = b"v15-skip";
     let lighting = project.settings.lighting_encodings("Android");
     let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
@@ -4992,10 +5056,18 @@ fn compress_android_textures_incremental(
             let use_importer = job.requires_host_decode || is_psd_magic;
             let meta_bytes = fs::read(PathBuf::from(format!("{}.meta", job.source_path.display())))
                 .unwrap_or_default();
+            let ext_lower = job
+                .source_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             let mut hasher = blake3::Hasher::new();
             hasher.update(&ANDROID_UTEX_CACHE_VERSION.to_le_bytes());
             hasher.update(&UTEX_FORMAT_VERSION.to_le_bytes());
             hasher.update(mode.cache_tag().as_bytes());
+            hasher.update(b"\0");
+            hasher.update(ext_lower.as_bytes());
             hasher.update(&[
                 u8::from(job.srgb),
                 u8::from(job.dilate),
@@ -5012,6 +5084,7 @@ fn compress_android_textures_incremental(
             }
             let hash_hex = hasher.finalize().to_hex().to_string();
             let cache_file = cache_dir.join(format!("{hash_hex}.utex"));
+            let stats_file = cache_dir.join(format!("{hash_hex}.stats"));
             let skip_file = cache_dir.join(format!("{hash_hex}.skip"));
 
             if fs::read(&skip_file)
@@ -5022,20 +5095,28 @@ fn compress_android_textures_incremental(
                 return None;
             }
 
-            if let Ok(hit) = fs::read(&cache_file)
-                && unbound_bundle::utex::is_utex(&hit)
-                && let Ok(parsed) = unbound_bundle::utex::decode(&hit)
-            {
-                cached_hits.fetch_add(1, Ordering::Relaxed);
-                total_rgba_bytes.fetch_add(
-                    (parsed.width as usize) * (parsed.height as usize) * 4,
-                    Ordering::Relaxed,
-                );
-                total_compressed_bytes.fetch_add(parsed.blocks().len(), Ordering::Relaxed);
-                let new_pack_path = format!("{}.utex", job.old_pack_path);
-                return Some((job.index, job.old_pack_path, new_pack_path, cache_file));
+            if let Ok(mut f) = fs::File::open(&cache_file) {
+                let mut header = [0u8; 8];
+                if std::io::Read::read_exact(&mut f, &mut header).is_ok()
+                    && unbound_bundle::utex::is_utex(&header)
+                {
+                    cached_hits.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(sb) = fs::read(&stats_file)
+                        && sb.len() == 16
+                    {
+                        let rgba = u64::from_le_bytes(sb[0..8].try_into().unwrap()) as usize;
+                        let comp = u64::from_le_bytes(sb[8..16].try_into().unwrap()) as usize;
+                        total_rgba_bytes.fetch_add(rgba, Ordering::Relaxed);
+                        total_compressed_bytes.fetch_add(comp, Ordering::Relaxed);
+                    } else if let Ok(meta) = f.metadata() {
+                        total_compressed_bytes.fetch_add(meta.len() as usize, Ordering::Relaxed);
+                    }
+                    let new_pack_path = format!("{}.utex", job.old_pack_path);
+                    return Some((job.index, job.old_pack_path, new_pack_path, cache_file));
+                }
             }
 
+            let mut encoded_stats: Option<(u64, u64)> = None;
             let maybe_encoded: Option<Vec<u8>> = (|| {
                 let encoded = if use_importer {
                     let meta_val = std::str::from_utf8(&meta_bytes)
@@ -5184,10 +5265,9 @@ fn compress_android_textures_incremental(
                                 (UtexFormat::Rgba8, out_subs)
                             };
                         let packed_len: usize = subs.iter().map(|s| s.2.len()).sum();
-                        total_rgba_bytes.fetch_add(
-                            (tw as usize) * (th as usize) * 4 * (layer_count as usize),
-                            Ordering::Relaxed,
-                        );
+                        let rgba_len = (tw as usize) * (th as usize) * 4 * (layer_count as usize);
+                        encoded_stats = Some((rgba_len as u64, packed_len as u64));
+                        total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
                         total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
                         match unbound_bundle::utex::encode_layered(
                             fmt,
@@ -5284,8 +5364,11 @@ fn compress_android_textures_incremental(
                         return None;
                     };
                     let (wrap_u, wrap_v, wrap_w, filter_mode) = read_meta_sampler(&meta_bytes);
-                    total_rgba_bytes.fetch_add((w as usize) * (h as usize) * 4, Ordering::Relaxed);
-                    total_compressed_bytes.fetch_add(blocks.len(), Ordering::Relaxed);
+                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    let comp_len = blocks.len();
+                    encoded_stats = Some((rgba_len as u64, comp_len as u64));
+                    total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                    total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
                     match unbound_bundle::utex::encode_layered(
                         fmt,
                         job.srgb,
@@ -5316,6 +5399,12 @@ fn compress_android_textures_incremental(
             match maybe_encoded {
                 Some(encoded) => {
                     android_incremental::atomic_write_bytes(&cache_file, &encoded).ok()?;
+                    if let Some((rgba, comp)) = encoded_stats {
+                        let mut sb = [0u8; 16];
+                        sb[0..8].copy_from_slice(&rgba.to_le_bytes());
+                        sb[8..16].copy_from_slice(&comp.to_le_bytes());
+                        let _ = android_incremental::atomic_write_bytes(&stats_file, &sb);
+                    }
                     let new_pack_path = format!("{}.utex", job.old_pack_path);
                     Some((job.index, job.old_pack_path, new_pack_path, cache_file))
                 }
@@ -5417,7 +5506,6 @@ pub(crate) fn resolve_unity_source_path(project: &Project, unity_path: &str) -> 
 
 fn stage_additional_android_streaming_assets_into_sync(
     entries: &[crate::build_callbacks::AdditionalStreamingAsset],
-    _cache_dir: &Path,
     stage_sync: &mut SurgicalSync,
     packed_assets: &mut Vec<String>,
 ) -> Result<usize> {
@@ -5684,6 +5772,10 @@ struct ScriptedCacheMeta {
     format_version: u32,
     baked: bool,
     main_file_id: i64,
+    /// Snapshot of `<project-data>/GeneratedShaders/` filenames + BLAKE3 hashes produced by
+    /// shadergraph/VFX baking so hits verify and restore them if `GeneratedShaders/` was cleared.
+    #[serde(default)]
+    generated_shaders: Vec<(String, String)>,
 }
 
 /// Content-hash-cached Editor `ScriptedImporter` baker. Only prepares the Editor CoreCLR domain
@@ -5707,6 +5799,7 @@ fn bake_scripted_importer_assets_cached(
         pack_path: String,
         source_path: PathBuf,
         is_shadergraph: bool,
+        generates_shaders: bool,
     }
 
     let mut candidates = Vec::new();
@@ -5720,6 +5813,7 @@ fn bake_scripted_importer_assets_cached(
         let lower_path = entry.unity_path.to_ascii_lowercase();
         let is_shadergraph =
             lower_path.ends_with(".shadergraph") || lower_path.ends_with(".shadersubgraph");
+        let generates_shaders = is_shadergraph || lower_path.ends_with(".vfx");
         candidates.push(ScriptedCandidate {
             idx,
             guid: entry.guid.clone(),
@@ -5727,6 +5821,7 @@ fn bake_scripted_importer_assets_cached(
             pack_path: entry.pack_path.clone(),
             source_path,
             is_shadergraph,
+            generates_shaders,
         });
     }
     if candidates.is_empty() {
@@ -5744,37 +5839,80 @@ fn bake_scripted_importer_assets_cached(
         hasher.update(host_managed_fingerprint().as_bytes());
         hasher.update(b"\0");
         let plugins = unbound_runtime::prepare_plugins(project);
-        if let Ok(editor_graph) =
-            project.script_graph_with_plugins(CompileMode::EditorPlayMode, "Android", &plugins)
-        {
-            let mut env_files: BTreeSet<PathBuf> = BTreeSet::new();
-            for asm in &editor_graph.assemblies {
-                for src in &asm.sources {
-                    env_files.insert(src.file.clone());
-                }
-                for dll in &asm.plugins {
-                    env_files.insert(dll.clone());
-                }
+        let editor_graph = project
+            .script_graph_with_plugins(CompileMode::EditorPlayMode, "Android", &plugins)
+            .context("building Editor script graph for ScriptedImporter cache key")?;
+        let mut env_files: BTreeSet<PathBuf> = BTreeSet::new();
+        for asm in &editor_graph.assemblies {
+            for src in &asm.sources {
+                env_files.insert(src.file.clone());
             }
-            let env_vec: Vec<PathBuf> = env_files.into_iter().collect();
-            let hashed: Vec<(String, String)> = env_vec
-                .into_par_iter()
-                .filter_map(|p| {
-                    let h = android_incremental::hash_file_blake3(&p).ok()?;
-                    Some((p.to_string_lossy().into_owned(), h))
-                })
-                .collect();
-            for (path_s, h) in hashed {
-                hasher.update(path_s.as_bytes());
-                hasher.update(b"=");
-                hasher.update(h.as_bytes());
-                hasher.update(b"\n");
+            for dll in &asm.plugins {
+                env_files.insert(dll.clone());
             }
+        }
+        let env_vec: Vec<PathBuf> = env_files.into_iter().collect();
+        let hashed: Vec<Result<(String, String)>> = env_vec
+            .into_par_iter()
+            .map(|p| {
+                let h = android_incremental::hash_file_blake3(&p)?;
+                Ok((p.to_string_lossy().into_owned(), h))
+            })
+            .collect();
+        for item in hashed {
+            let (path_s, h) = item?;
+            hasher.update(path_s.as_bytes());
+            hasher.update(b"=");
+            hasher.update(h.as_bytes());
+            hasher.update(b"\n");
         }
         hasher.finalize().to_hex().to_string()
     };
 
+    // For `.shadergraph` / `.shadersubgraph` / `.vfx` assets, fold all shader include/subgraph
+    // files across the project so edits to a `.shadersubgraph` or Custom Function `.hlsl`/`.cginc`
+    // immediately invalidate every dependent graph.
+    let shader_deps_hash = if candidates.iter().any(|c| c.generates_shaders) {
+        let mut dep_files: Vec<(String, PathBuf)> = asset_db
+            .iter()
+            .filter_map(|entry| {
+                let ext = entry
+                    .file
+                    .extension()
+                    .and_then(|e| e.to_str())?
+                    .to_ascii_lowercase();
+                if matches!(
+                    ext.as_str(),
+                    "shadersubgraph" | "hlsl" | "cginc" | "glslinc"
+                ) && entry.file.is_file()
+                {
+                    Some((entry.path.clone(), entry.file.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        dep_files.sort_by(|a, b| a.0.cmp(&b.0));
+        let hashed: Vec<Result<(String, String)>> = dep_files
+            .into_par_iter()
+            .map(|(up, p)| Ok((up, android_incremental::hash_file_blake3(&p)?)))
+            .collect();
+        let mut h = blake3::Hasher::new();
+        for item in hashed {
+            let (up, fh) = item?;
+            h.update(up.as_bytes());
+            h.update(b"=");
+            h.update(fh.as_bytes());
+            h.update(b"\n");
+        }
+        h.finalize().to_hex().to_string()
+    } else {
+        String::new()
+    };
+
     let scripted_cache_dir = cache_dir.join("scripted");
+    let gen_shaders_cache_dir = scripted_cache_dir.join("gen-shaders");
+    let live_gen_shaders_dir = project.unbound_dir().join("GeneratedShaders");
     fs::create_dir_all(&scripted_cache_dir)?;
 
     let mut misses: Vec<(ScriptedCandidate, String, PathBuf, PathBuf)> = Vec::new();
@@ -5782,10 +5920,10 @@ fn bake_scripted_importer_assets_cached(
     let mut cached_unbaked = 0usize;
 
     for cand in candidates {
-        let src_hash = android_incremental::hash_file_blake3(&cand.source_path).unwrap_or_default();
+        let src_hash = android_incremental::hash_file_blake3(&cand.source_path)?;
         let meta_path = PathBuf::from(format!("{}.meta", cand.source_path.display()));
         let meta_hash = if meta_path.is_file() {
-            android_incremental::hash_file_blake3(&meta_path).unwrap_or_default()
+            android_incremental::hash_file_blake3(&meta_path)?
         } else {
             String::new()
         };
@@ -5799,6 +5937,10 @@ fn bake_scripted_importer_assets_cached(
         h.update(src_hash.as_bytes());
         h.update(b"\0");
         h.update(meta_hash.as_bytes());
+        if cand.generates_shaders {
+            h.update(b"\0shader_deps\0");
+            h.update(shader_deps_hash.as_bytes());
+        }
         let key = h.finalize().to_hex().to_string();
         let meta_cache = scripted_cache_dir.join(format!("{key}.meta.json"));
         let payload_cache = scripted_cache_dir.join(format!("{key}.payload"));
@@ -5807,17 +5949,50 @@ fn bake_scripted_importer_assets_cached(
             && let Ok(meta) = serde_json::from_slice::<ScriptedCacheMeta>(&meta_bytes)
             && meta.format_version == SCRIPTED_CACHE_FORMAT_VERSION
         {
-            if meta.baked && payload_cache.is_file() {
-                staged_asset_sources.insert(cand.pack_path.clone(), payload_cache);
-                if !cand.is_shadergraph {
-                    asset_index[cand.idx].kind = "yaml".to_string();
-                    asset_index[cand.idx].main_file_id = meta.main_file_id;
+            // Verify and restore any cached `GeneratedShaders/` side-effects before accepting hit.
+            let mut gen_ok = true;
+            if cand.generates_shaders {
+                for (fname, expected_hash) in &meta.generated_shaders {
+                    let live_path = live_gen_shaders_dir.join(fname);
+                    let live_valid = live_path.is_file()
+                        && android_incremental::hash_file_blake3(&live_path)
+                            .ok()
+                            .as_deref()
+                            == Some(expected_hash.as_str());
+                    if !live_valid {
+                        let cached_gs = gen_shaders_cache_dir.join(fname);
+                        if cached_gs.is_file()
+                            && android_incremental::hash_file_blake3(&cached_gs)
+                                .ok()
+                                .as_deref()
+                                == Some(expected_hash.as_str())
+                        {
+                            if android_incremental::atomic_copy_file(&cached_gs, &live_path)
+                                .is_err()
+                            {
+                                gen_ok = false;
+                                break;
+                            }
+                        } else {
+                            gen_ok = false;
+                            break;
+                        }
+                    }
                 }
-                cached_baked += 1;
-                continue;
-            } else if !meta.baked {
-                cached_unbaked += 1;
-                continue;
+            }
+            if gen_ok {
+                if meta.baked && payload_cache.is_file() {
+                    staged_asset_sources.insert(cand.pack_path.clone(), payload_cache);
+                    if !cand.is_shadergraph {
+                        asset_index[cand.idx].kind = "yaml".to_string();
+                        asset_index[cand.idx].main_file_id = meta.main_file_id;
+                    }
+                    cached_baked += 1;
+                    continue;
+                } else if !meta.baked {
+                    cached_unbaked += 1;
+                    continue;
+                }
             }
         }
         misses.push((cand, key, meta_cache, payload_cache));
@@ -5871,20 +6046,65 @@ fn bake_scripted_importer_assets_cached(
         tmp_outputs.push(out_file);
     }
 
-    let resp: BakeScriptedAssetsResponse = rt
-        .call("bake-scripted-assets", &json!({ "assets": items }))
-        .unwrap_or(BakeScriptedAssetsResponse {
-            baked_guids: Vec::new(),
-        });
+    let resp: BakeScriptedAssetsResponse =
+        match rt.call("bake-scripted-assets", &json!({ "assets": items })) {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&tmp_bake_dir);
+                tracing::warn!(
+                    "bake-scripted-assets RPC failed (skipping negative cache write): {err:#}"
+                );
+                return Ok(());
+            }
+        };
     let baked: BTreeSet<String> = resp
         .baked_guids
         .into_iter()
         .map(|g| g.to_ascii_lowercase())
         .collect();
 
+    // Snapshot `<project-data>/GeneratedShaders/` after baking if any shadergraph/VFX candidate
+    // was baked so future cache hits can verify and restore generated shader files.
+    let any_shader_miss = misses.iter().any(|(c, _, _, _)| c.generates_shaders);
+    let mut generated_shader_snapshot: Vec<(String, String)> = Vec::new();
+    if any_shader_miss && live_gen_shaders_dir.is_dir() {
+        fs::create_dir_all(&gen_shaders_cache_dir)?;
+        let mut entries: Vec<(String, PathBuf)> = fs::read_dir(&live_gen_shaders_dir)?
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                if p.is_file() {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    Some((name, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (fname, path) in entries {
+            let fh = android_incremental::hash_file_blake3(&path)?;
+            let cached_gs = gen_shaders_cache_dir.join(&fname);
+            let already_cached = cached_gs.is_file()
+                && android_incremental::hash_file_blake3(&cached_gs)
+                    .ok()
+                    .as_deref()
+                    == Some(fh.as_str());
+            if !already_cached {
+                android_incremental::atomic_copy_file(&path, &cached_gs)?;
+            }
+            generated_shader_snapshot.push((fname, fh));
+        }
+    }
+
     let mut newly_baked = 0usize;
     for ((cand, _key, meta_cache, payload_cache), tmp_out) in misses.into_iter().zip(tmp_outputs) {
         let lower = cand.guid.to_ascii_lowercase();
+        let gen_shaders = if cand.generates_shaders {
+            generated_shader_snapshot.clone()
+        } else {
+            Vec::new()
+        };
         if baked.contains(&lower) && tmp_out.is_file() {
             android_incremental::atomic_copy_file(&tmp_out, &payload_cache)?;
             let main_file_id = if !cand.is_shadergraph {
@@ -5896,6 +6116,7 @@ fn bake_scripted_importer_assets_cached(
                 format_version: SCRIPTED_CACHE_FORMAT_VERSION,
                 baked: true,
                 main_file_id,
+                generated_shaders: gen_shaders,
             };
             android_incremental::atomic_write_bytes(&meta_cache, &serde_json::to_vec(&meta)?)?;
             staged_asset_sources.insert(cand.pack_path.clone(), payload_cache);
@@ -5909,6 +6130,7 @@ fn bake_scripted_importer_assets_cached(
                 format_version: SCRIPTED_CACHE_FORMAT_VERSION,
                 baked: false,
                 main_file_id: 0,
+                generated_shaders: gen_shaders,
             };
             let _ =
                 android_incremental::atomic_write_bytes(&meta_cache, &serde_json::to_vec(&meta)?);
@@ -6403,8 +6625,15 @@ fn compile_java_and_dex_cached(
         let _ = fs::remove_dir_all(&tmp_parent);
     }
     let tmp_dex = tmp_parent.join("dex");
-    compile_java_and_dex(toolchain, java_root, plugin_jars, min_sdk, &tmp_dex)?;
-    android_incremental::atomic_write_bytes(&tmp_dex.join(".complete"), b"ok\n")?;
+    let build_res = (|| -> Result<()> {
+        compile_java_and_dex(toolchain, java_root, plugin_jars, min_sdk, &tmp_dex)?;
+        android_incremental::atomic_write_bytes(&tmp_dex.join(".complete"), b"ok\n")?;
+        Ok(())
+    })();
+    if let Err(err) = build_res {
+        let _ = fs::remove_dir_all(&tmp_parent);
+        return Err(err);
+    }
 
     if entry_dir.exists() {
         let _ = fs::remove_dir_all(&entry_dir);
@@ -6482,16 +6711,23 @@ fn compile_and_link_resources_cached(
     fs::create_dir_all(&tmp_dir)?;
     let tmp_compiled = tmp_dir.join("compiled-res");
     let tmp_base = tmp_dir.join("base.apk");
-    compile_and_link_resources(
-        toolchain,
-        manifest_path,
-        res_dir,
-        extra_res_dirs,
-        &tmp_compiled,
-        &tmp_base,
-    )?;
-    let _ = fs::remove_dir_all(&tmp_compiled);
-    android_incremental::atomic_write_bytes(&tmp_dir.join(".complete"), b"ok\n")?;
+    let build_res = (|| -> Result<()> {
+        compile_and_link_resources(
+            toolchain,
+            manifest_path,
+            res_dir,
+            extra_res_dirs,
+            &tmp_compiled,
+            &tmp_base,
+        )?;
+        let _ = fs::remove_dir_all(&tmp_compiled);
+        android_incremental::atomic_write_bytes(&tmp_dir.join(".complete"), b"ok\n")?;
+        Ok(())
+    })();
+    if let Err(err) = build_res {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return Err(err);
+    }
 
     if entry_dir.exists() {
         let _ = fs::remove_dir_all(&entry_dir);
@@ -6505,7 +6741,9 @@ fn compile_and_link_resources_cached(
     Ok(cached_base_apk)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_direct_apk_input_hash(
+    build_tools_marker: &Path,
     base_apk: &Path,
     dex_dir: &Path,
     stage_manifest: &android_incremental::StageManifest,
@@ -6517,6 +6755,8 @@ fn compute_direct_apk_input_hash(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"unbound-android-direct-apk-v");
     hasher.update(&APK_PACK_CACHE_FORMAT_VERSION.to_le_bytes());
+    hasher.update(b"\0tools\0");
+    hasher.update(build_tools_marker.to_string_lossy().as_bytes());
     hasher.update(b"\0base\0");
     hasher.update(android_incremental::hash_file_blake3(base_apk)?.as_bytes());
     hasher.update(b"\0dex\0");
@@ -7041,7 +7281,6 @@ mod tests {
         let mut sync = SurgicalSync::open(&stage_dir, ".unbound-stage-manifest.json").unwrap();
         let count = stage_additional_android_streaming_assets_into_sync(
             &entries,
-            &dir.join("cache"),
             &mut sync,
             &mut packed_assets,
         )
@@ -8940,6 +9179,270 @@ mod tests {
         .unwrap();
         let umesh_3 = run_models();
         assert_ne!(umesh_3, umesh_1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn udoc_incremental_cache_invalidates_on_prefab_rename_and_missing_parent_variant() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_udoc_rename_variant_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Assets/Prefabs")).unwrap();
+
+        let inner_guid = "11111111111111111111111111111111";
+        let parent_guid = "22222222222222222222222222222222";
+        let variant_guid = "33333333333333333333333333333333";
+
+        let write_with_meta = |path: &Path, guid: &str, yaml: &str| {
+            fs::write(path, yaml).unwrap();
+            fs::write(
+                format!("{}.meta", path.display()),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        // 1. Inner prefab whose root m_Name is derived from its filename stem (`Inner`).
+        let inner_yaml = "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &100\nGameObject:\n  m_Name: IgnoredOriginal\n  m_Component:\n  - component: {fileID: 101}\n--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n";
+        let inner_v1 = root.join("Assets/Prefabs/Inner.prefab");
+        write_with_meta(&inner_v1, inner_guid, inner_yaml);
+
+        // 2. Variant prefab whose root is an instance of `parent_guid` (initially missing!).
+        let variant_path = root.join("Assets/Prefabs/MissingParentVariant.prefab");
+        write_with_meta(
+            &variant_path,
+            variant_guid,
+            &format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &500\nPrefabInstance:\n  m_Modification:\n    m_Modifications: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {parent_guid}, type: 3}}\n"
+            ),
+        );
+
+        // 3. Scene referencing both `inner_guid` and `variant_guid`.
+        let scene_path = root.join("Assets/Scenes/Check.unity");
+        fs::write(
+            &scene_path,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1001 &600\nPrefabInstance:\n  m_Modification:\n    m_Modifications: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {inner_guid}, type: 3}}\n--- !u!1001 &601\nPrefabInstance:\n  m_Modification:\n    m_Modifications: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {variant_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+
+        let cache_dir = root.join("cache");
+        let run_bake = |inner_rel: &str,
+                        inner_abs: &Path,
+                        include_parent: bool|
+         -> BTreeMap<String, PathBuf> {
+            let assets_dir = root.join("Assets");
+            let db = unbound_project::AssetDb::scan(&[unbound_project::assetdb::Root {
+                dir: &assets_dir,
+                virtual_path: "Assets".to_string(),
+            }]);
+            let mut scenes = vec![PackedScene {
+                build_index: 0,
+                unity_path: "Assets/Scenes/Check.unity".into(),
+                pack_path: "scenes/0.unity".into(),
+            }];
+            let mut asset_index = vec![
+                PackedAssetEntry {
+                    guid: inner_guid.into(),
+                    unity_path: inner_rel.into(),
+                    pack_path: format!("assets/{inner_rel}"),
+                    kind: "prefab".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+                PackedAssetEntry {
+                    guid: variant_guid.into(),
+                    unity_path: "Assets/Prefabs/MissingParentVariant.prefab".into(),
+                    pack_path: "assets/Assets/Prefabs/MissingParentVariant.prefab".into(),
+                    kind: "prefab".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                },
+            ];
+            let mut sources = BTreeMap::new();
+            sources.insert("scenes/0.unity".into(), scene_path.clone());
+            sources.insert(format!("assets/{inner_rel}"), inner_abs.to_path_buf());
+            sources.insert(
+                "assets/Assets/Prefabs/MissingParentVariant.prefab".into(),
+                variant_path.clone(),
+            );
+            if include_parent {
+                let parent_path = root.join("Assets/Prefabs/LateParent.prefab");
+                asset_index.push(PackedAssetEntry {
+                    guid: parent_guid.into(),
+                    unity_path: "Assets/Prefabs/LateParent.prefab".into(),
+                    pack_path: "assets/Assets/Prefabs/LateParent.prefab".into(),
+                    kind: "prefab".into(),
+                    main_file_id: 0,
+                    main_name: None,
+                    shader_name: None,
+                    texture: None,
+                });
+                sources.insert(
+                    "assets/Assets/Prefabs/LateParent.prefab".into(),
+                    parent_path,
+                );
+            }
+            let mut packed_assets: Vec<String> =
+                asset_index.iter().map(|e| e.pack_path.clone()).collect();
+            bake_android_yaml_documents_incremental(
+                &db,
+                &cache_dir,
+                &mut scenes,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+            )
+            .unwrap();
+            sources
+        };
+
+        let decode_go_names = |udoc_path: &Path| -> Vec<String> {
+            let bytes = fs::read(udoc_path).unwrap();
+            let raw = unbound_bundle::udoc::decode(&bytes).unwrap();
+            let docs = unbound_scene::decode_documents(&raw).unwrap();
+            docs.into_iter()
+                .filter(|d| d.class_id == 1)
+                .map(|d| {
+                    d.body
+                        .get("m_Name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+                .collect()
+        };
+
+        // Run 1: Inner is named `Inner`; parent of variant is missing.
+        let s1 = run_bake("Assets/Prefabs/Inner.prefab", &inner_v1, false);
+        let names1 = decode_go_names(&s1["scenes/0.unity.udoc"]);
+        assert!(names1.contains(&"Inner".to_string()), "got {names1:?}");
+        assert!(!names1.contains(&"MissingParentVariant".to_string()));
+
+        // Run 2: Rename Inner.prefab -> RenamedInner.prefab with IDENTICAL bytes & GUID!
+        let inner_v2 = root.join("Assets/Prefabs/RenamedInner.prefab");
+        fs::rename(&inner_v1, &inner_v2).unwrap();
+        fs::rename(
+            format!("{}.meta", inner_v1.display()),
+            format!("{}.meta", inner_v2.display()),
+        )
+        .unwrap();
+        let s2 = run_bake("Assets/Prefabs/RenamedInner.prefab", &inner_v2, false);
+        let names2 = decode_go_names(&s2["scenes/0.unity.udoc"]);
+        assert!(
+            names2.contains(&"RenamedInner".to_string()),
+            "renaming prefab with identical bytes/GUID must invalidate scene .udoc; got {names2:?}"
+        );
+
+        // Run 3: Add the previously missing parent prefab (without editing the variant or scene!).
+        let parent_path = root.join("Assets/Prefabs/LateParent.prefab");
+        write_with_meta(
+            &parent_path,
+            parent_guid,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1 &700\nGameObject:\n  m_Name: LateParent\n  m_Component:\n  - component: {fileID: 701}\n--- !u!4 &701\nTransform:\n  m_GameObject: {fileID: 700}\n",
+        );
+        let s3 = run_bake("Assets/Prefabs/RenamedInner.prefab", &inner_v2, true);
+        let names3 = decode_go_names(&s3["scenes/0.unity.udoc"]);
+        assert!(
+            names3.contains(&"MissingParentVariant".to_string()),
+            "adding missing parent prefab must invalidate both variant and scene .udoc; got {names3:?}"
+        );
+        let variant_names3 =
+            decode_go_names(&s3["assets/Assets/Prefabs/MissingParentVariant.prefab.udoc"]);
+        assert!(
+            variant_names3.contains(&"MissingParentVariant".to_string()),
+            "adding missing parent prefab must invalidate variant .udoc; got {variant_names3:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_apk_input_hash_invalidates_on_signing_and_tool_changes() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_apk_hash_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let dex_dir = root.join("dex");
+        fs::create_dir_all(&dex_dir).unwrap();
+        let base_apk = root.join("base.apk");
+        let ks = root.join("debug.keystore");
+        fs::write(&base_apk, b"BASE").unwrap();
+        fs::write(dex_dir.join("classes.dex"), b"DEX").unwrap();
+        fs::write(&ks, b"KEYSTORE-V1").unwrap();
+        let manifest = android_incremental::StageManifest::default();
+
+        let h1 = compute_direct_apk_input_hash(
+            Path::new("/sdk/build-tools/34.0.0/aapt2"),
+            &base_apk,
+            &dex_dir,
+            &manifest,
+            &ks,
+            "pass1",
+            "alias1",
+            "kpass1",
+        )
+        .unwrap();
+        let h_alias = compute_direct_apk_input_hash(
+            Path::new("/sdk/build-tools/34.0.0/aapt2"),
+            &base_apk,
+            &dex_dir,
+            &manifest,
+            &ks,
+            "pass1",
+            "alias2",
+            "kpass1",
+        )
+        .unwrap();
+        let h_pass = compute_direct_apk_input_hash(
+            Path::new("/sdk/build-tools/34.0.0/aapt2"),
+            &base_apk,
+            &dex_dir,
+            &manifest,
+            &ks,
+            "pass2",
+            "alias1",
+            "kpass1",
+        )
+        .unwrap();
+        let h_tools = compute_direct_apk_input_hash(
+            Path::new("/sdk/build-tools/35.0.0/aapt2"),
+            &base_apk,
+            &dex_dir,
+            &manifest,
+            &ks,
+            "pass1",
+            "alias1",
+            "kpass1",
+        )
+        .unwrap();
+        fs::write(&ks, b"KEYSTORE-V2").unwrap();
+        let h_ks = compute_direct_apk_input_hash(
+            Path::new("/sdk/build-tools/34.0.0/aapt2"),
+            &base_apk,
+            &dex_dir,
+            &manifest,
+            &ks,
+            "pass1",
+            "alias1",
+            "kpass1",
+        )
+        .unwrap();
+
+        assert_ne!(h1, h_alias);
+        assert_ne!(h1, h_pass);
+        assert_ne!(h1, h_tools);
+        assert_ne!(h1, h_ks);
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -49,8 +49,9 @@ pub struct DocumentLoader<F> {
 #[derive(Default)]
 struct PrefabCache {
     entries: HashMap<Guid, (Arc<Vec<Document>>, Arc<Vec<Guid>>, usize, u64)>,
-    /// Variants found to have a missing parent: they do not load (until the content changes).
-    missing: std::collections::HashSet<Guid>,
+    /// Variants found to have a missing parent: they do not load (until the content changes),
+    /// paired with the transitive dependency GUIDs observed while attempting to expand them.
+    missing: HashMap<Guid, Arc<Vec<Guid>>>,
     bytes: usize,
     clock: u64,
     /// Monotonic counter incremented on every `clear()` so in-flight background expansions cannot
@@ -236,12 +237,16 @@ where
     /// Returns true if `guid` is currently present in the in-memory expanded prefab cache.
     pub fn is_prefab_cached(&self, guid: Guid) -> bool {
         let prefabs = self.prefabs.lock().unwrap();
-        prefabs.entries.contains_key(&guid) || prefabs.missing.contains(&guid)
+        prefabs.entries.contains_key(&guid) || prefabs.missing.contains_key(&guid)
     }
 
     /// Returns true if `guid` was recorded as a variant whose parent prefab is missing.
     pub fn is_prefab_missing(&self, guid: Guid) -> bool {
-        self.prefabs.lock().unwrap().missing.contains(&guid)
+        self.prefabs.lock().unwrap().missing.contains_key(&guid)
+    }
+
+    fn missing_prefab_deps(&self, guid: Guid) -> Option<Arc<Vec<Guid>>> {
+        self.prefabs.lock().unwrap().missing.get(&guid).cloned()
     }
 
     fn prefab_with_deps(
@@ -255,7 +260,7 @@ where
             if let Some(cached) = prefabs.get(&guid) {
                 return Ok(cached);
             }
-            if prefabs.missing.contains(&guid) {
+            if prefabs.missing.contains_key(&guid) {
                 return Err(MissingPrefab(format!("prefab {guid} is missing")).into());
             }
             prefabs.generation
@@ -264,7 +269,7 @@ where
         if root_is_missing_prefab(&expanded) {
             let mut prefabs = self.prefabs.lock().unwrap();
             if prefabs.generation == generation {
-                prefabs.missing.insert(guid);
+                prefabs.missing.insert(guid, Arc::new(deps));
             } else if allow_callbacks.is_some() {
                 return Err(NeedsMainThread.into());
             }
@@ -360,18 +365,36 @@ where
 {
     fn prefab(&self, guid: Guid, stack: &mut Vec<Guid>) -> Result<Arc<Vec<Document>>> {
         self.record(guid);
-        let (docs, child_deps) = self
+        match self
             .loader
-            .prefab_with_deps(guid, stack, self.allow_callbacks)?;
-        if !child_deps.is_empty() {
-            let mut deps = self.deps.lock().unwrap();
-            for &g in child_deps.iter() {
-                if !deps.contains(&g) {
-                    deps.push(g);
+            .prefab_with_deps(guid, stack, self.allow_callbacks)
+        {
+            Ok((docs, child_deps)) => {
+                if !child_deps.is_empty() {
+                    let mut deps = self.deps.lock().unwrap();
+                    for &g in child_deps.iter() {
+                        if !deps.contains(&g) {
+                            deps.push(g);
+                        }
+                    }
                 }
+                Ok(docs)
+            }
+            Err(err) => {
+                // Propagate transitive dependencies recorded when a nested variant failed due to
+                // a missing parent prefab so callers caching `.udoc` outputs invalidate if that
+                // missing parent is later added.
+                if let Some(missing_deps) = self.loader.missing_prefab_deps(guid) {
+                    let mut deps = self.deps.lock().unwrap();
+                    for &g in missing_deps.iter() {
+                        if !deps.contains(&g) {
+                            deps.push(g);
+                        }
+                    }
+                }
+                Err(err)
             }
         }
-        Ok(docs)
     }
 }
 

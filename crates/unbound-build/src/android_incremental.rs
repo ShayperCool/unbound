@@ -28,11 +28,11 @@ pub const ANDROID_STAGE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever [`StageManifest`] serialization or semantics change.
 pub const STAGE_MANIFEST_VERSION: u32 = 1;
 /// Bump whenever `.udoc` cache entry layout or baking logic changes.
-pub const UDOC_CACHE_FORMAT_VERSION: u32 = 1;
+pub const UDOC_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever ScriptedImporter cache layout changes.
-pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 1;
+pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever Cecil IL rewrite + PE normalization cache layout changes.
-pub const IL_REWRITE_CACHE_FORMAT_VERSION: u32 = 1;
+pub const IL_REWRITE_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever direct-mode `javac` + `d8` cache layout changes.
 pub const DEX_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode `aapt2` cache layout changes.
@@ -40,11 +40,11 @@ pub const AAPT2_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever resized Android app icon cache layout changes.
 pub const ICON_CACHE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever direct-mode incremental zip / signed APK cache layout changes.
-pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 1;
+pub const APK_PACK_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever Gradle no-op output cache layout changes.
-pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 1;
+pub const GRADLE_OUTPUT_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever `publish_android_managed_runtime` cache layout changes.
-pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 1;
+pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 2;
 /// Bump whenever AAR extraction cache stamp format changes.
 pub const AAR_EXTRACT_CACHE_FORMAT_VERSION: u32 = 1;
 
@@ -435,6 +435,22 @@ impl SurgicalSync {
 
         let mut new_files: BTreeMap<String, FileRecord> = BTreeMap::new();
         let mut stats = SyncStats::default();
+        let mut removed = 0usize;
+
+        // 1b. Prune obsolete previously-tracked files BEFORE writing so path transitions
+        //     between file and directory (`foo` <-> `foo/bar.txt`) never collide.
+        let desired_keys: BTreeSet<String> = resolved
+            .iter()
+            .filter_map(|item| item.as_ref().ok().map(|(rel, _, _, _)| rel.clone()))
+            .collect();
+        for old_rel in self.prev.files.keys() {
+            if !desired_keys.contains(old_rel) && !is_under_preserved(old_rel, &preserve_norm) {
+                let p = self.root.join(old_rel);
+                if p.is_file() && fs::remove_file(&p).is_ok() {
+                    removed += 1;
+                }
+            }
+        }
 
         // 2. Write only changed files (preserving mtime on unchanged files).
         for item in resolved {
@@ -472,8 +488,23 @@ impl SurgicalSync {
                 }
             }
 
+            // Clear any blocking file ancestor (`file -> dir/file`) or existing directory at
+            // `dest` (`dir/file -> file`) outside preserved directories.
             if let Some(parent) = dest.parent() {
+                clear_blocking_file_ancestors(&self.root, parent, &preserve_norm, &mut removed)?;
                 fs::create_dir_all(parent)?;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&dest)
+                && meta.is_dir()
+                && !is_under_preserved(&rel, &preserve_norm)
+            {
+                removed += count_files_under(&dest);
+                fs::remove_dir_all(&dest).with_context(|| {
+                    format!(
+                        "removing blocking directory {} before writing file",
+                        dest.display()
+                    )
+                })?;
             }
             match src {
                 PlannedSource::Bytes { data, .. } => {
@@ -496,17 +527,7 @@ impl SurgicalSync {
             stats.written += 1;
         }
 
-        // 3. Prune any previously tracked file no longer in `new_files` AND any stray untracked
-        //    file on disk outside `preserve_norm`.
-        let mut removed = 0usize;
-        for old_rel in self.prev.files.keys() {
-            if !new_files.contains_key(old_rel) && !is_under_preserved(old_rel, &preserve_norm) {
-                let p = self.root.join(old_rel);
-                if p.is_file() && fs::remove_file(&p).is_ok() {
-                    removed += 1;
-                }
-            }
-        }
+        // 3. Prune any stray untracked files and empty directories outside `preserve_norm`.
         removed +=
             prune_untracked_tree(&self.root, &self.manifest_rel, &new_files, &preserve_norm)?;
         stats.removed = removed;
@@ -578,6 +599,49 @@ fn is_under_preserved(rel: &str, preserve_norm: &[String]) -> bool {
         .any(|p| rel == p || rel.starts_with(&format!("{p}/")))
 }
 
+fn clear_blocking_file_ancestors(
+    root: &Path,
+    parent: &Path,
+    preserve_norm: &[String],
+    removed: &mut usize,
+) -> Result<()> {
+    let Ok(rel_parent) = parent.strip_prefix(root) else {
+        return Ok(());
+    };
+    let mut cur = root.to_path_buf();
+    let mut rel_parts = Vec::new();
+    for comp in rel_parent.components() {
+        if let Component::Normal(os) = comp {
+            cur.push(os);
+            rel_parts.push(os.to_string_lossy().into_owned());
+            let rel_str = rel_parts.join("/");
+            if is_under_preserved(&rel_str, preserve_norm) {
+                break;
+            }
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && !meta.is_dir()
+            {
+                fs::remove_file(&cur).with_context(|| {
+                    format!(
+                        "removing blocking file {} before creating directory",
+                        cur.display()
+                    )
+                })?;
+                *removed += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn count_files_under(dir: &Path) -> usize {
+    WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+        .count()
+}
+
 fn prune_untracked_tree(
     root: &Path,
     manifest_rel: &str,
@@ -640,6 +704,9 @@ pub struct UdocCacheEntryMeta {
     /// `(guid_hex, Option<dep_content_hash>)`. `None` records that the GUID was missing.
     pub deps: Vec<(String, Option<String>)>,
     pub produced_udoc: bool,
+    /// BLAKE3 digest of `{key}.udoc` when `produced_udoc` is `true`, verified on cache hit so a
+    /// crash between updating `.udoc` and `.meta.json` can never serve a torn pair.
+    pub udoc_hash: Option<String>,
     pub prefab_root_id: i64,
     pub prefab_root_name: Option<String>,
 }
@@ -686,11 +753,15 @@ pub fn load_udoc_cache_hit(
         }
     }
     if meta.produced_udoc {
+        let expected_hash = meta.udoc_hash.as_deref()?;
         let udoc_path = cache_dir.join(format!("{key}.udoc"));
         let mut f = File::open(&udoc_path).ok()?;
         let mut header = [0u8; 8];
         f.read_exact(&mut header).ok()?;
         if !unbound_bundle::udoc::is_udoc(&header) {
+            return None;
+        }
+        if hash_file_blake3(&udoc_path).ok().as_deref() != Some(expected_hash) {
             return None;
         }
         Some(UdocCacheHit { meta })
@@ -707,13 +778,18 @@ pub fn store_udoc_cache_entry(
     udoc_bytes: Option<&[u8]>,
 ) -> Result<()> {
     fs::create_dir_all(cache_dir)?;
+    let meta_path = cache_dir.join(format!("{key}.meta.json"));
+    // Remove any stale metadata first so an interrupted write between `.udoc` and `.meta.json`
+    // can never leave an older `.meta.json` paired with newer `.udoc` bytes.
+    let _ = fs::remove_file(&meta_path);
+    let mut stored_meta = meta.clone();
     if let Some(bytes) = udoc_bytes {
+        stored_meta.udoc_hash = Some(hash_bytes_blake3(bytes));
         atomic_write_bytes(&cache_dir.join(format!("{key}.udoc")), bytes)?;
+    } else {
+        stored_meta.udoc_hash = None;
     }
-    atomic_write_bytes(
-        &cache_dir.join(format!("{key}.meta.json")),
-        &serde_json::to_vec(meta)?,
-    )?;
+    atomic_write_bytes(&meta_path, &serde_json::to_vec(&stored_meta)?)?;
     Ok(())
 }
 
@@ -730,6 +806,8 @@ pub struct CachedZipEntry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CachedZipManifest {
     pub format_version: u32,
+    #[serde(default)]
+    pub archive_hash: String,
     pub entries: BTreeMap<String, CachedZipEntry>,
 }
 
@@ -739,10 +817,22 @@ pub struct ApkPackStats {
     pub recompressed: usize,
 }
 
+#[derive(Debug)]
+struct RawCopyError(String);
+
+impl std::fmt::Display for RawCopyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "raw_copy_file failed for {}", self.0)
+    }
+}
+
+impl std::error::Error for RawCopyError {}
+
 /// Packages `unaligned_apk` incrementally by raw-copying already-deflated entries from
 /// `prev_unaligned_apk` whenever an entry's content hash and compression mode match
 /// `prev_manifest_path`. Unchanged entries incur zero zlib re-compression while producing exact,
-/// deterministic APK entries matching a clean build.
+/// deterministic APK entries matching a clean build. If `prev_unaligned_apk` is corrupted
+/// mid-stream, aborts the temporary zip cleanly and retries from scratch without `prev_zip`.
 pub fn package_apk_incremental(
     base_apk: &Path,
     dex_dir: &Path,
@@ -758,13 +848,6 @@ pub fn package_apk_incremental(
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(|m: &CachedZipManifest| m.format_version == APK_PACK_CACHE_FORMAT_VERSION)
         .unwrap_or_default();
-    let mut prev_zip = if !prev_manifest.entries.is_empty() && prev_unaligned_apk.is_file() {
-        File::open(prev_unaligned_apk)
-            .ok()
-            .and_then(|f| ZipArchive::new(f).ok())
-    } else {
-        None
-    };
 
     if let Some(parent) = out_apk.parent() {
         fs::create_dir_all(parent)?;
@@ -775,10 +858,23 @@ pub fn package_apk_incremental(
         TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
 
-    let mut new_entries: BTreeMap<String, CachedZipEntry> = BTreeMap::new();
-    let mut stats = ApkPackStats::default();
+    let try_pack = |use_prev: bool| -> Result<(ApkPackStats, BTreeMap<String, CachedZipEntry>)> {
+        let mut prev_zip = if use_prev
+            && !prev_manifest.entries.is_empty()
+            && !prev_manifest.archive_hash.is_empty()
+            && prev_unaligned_apk.is_file()
+            && hash_file_blake3(prev_unaligned_apk).ok().as_deref()
+                == Some(prev_manifest.archive_hash.as_str())
+        {
+            File::open(prev_unaligned_apk)
+                .ok()
+                .and_then(|f| ZipArchive::new(f).ok())
+        } else {
+            None
+        };
+        let mut new_entries: BTreeMap<String, CachedZipEntry> = BTreeMap::new();
+        let mut stats = ApkPackStats::default();
 
-    let pack_res = (|| -> Result<()> {
         let base_file = File::open(base_apk)?;
         let mut base_zip = ZipArchive::new(base_file)?;
         let out_file = File::create(&tmp_out)?;
@@ -872,7 +968,10 @@ pub fn package_apk_incremental(
                 && let Ok(prev_entry) = pz.by_name(&zip_path)
             {
                 let prev_stored = prev_entry.compression() == CompressionMethod::Stored;
-                if prev_stored == is_stored && writer.raw_copy_file(prev_entry).is_ok() {
+                if prev_stored == is_stored {
+                    writer
+                        .raw_copy_file(prev_entry)
+                        .map_err(|_| anyhow::Error::new(RawCopyError(zip_path.clone())))?;
                     copied_raw = true;
                     stats.raw_copied += 1;
                 }
@@ -888,14 +987,27 @@ pub fn package_apk_incremental(
         }
 
         writer.finish()?;
-        Ok(())
-    })();
+        Ok((stats, new_entries))
+    };
 
-    if let Err(err) = pack_res {
-        let _ = fs::remove_file(&tmp_out);
-        return Err(err);
-    }
-    drop(prev_zip);
+    let (stats, new_entries) = match try_pack(true) {
+        Ok(res) => res,
+        Err(err) if err.is::<RawCopyError>() => {
+            let _ = fs::remove_file(&tmp_out);
+            match try_pack(false) {
+                Ok(res) => res,
+                Err(retry_err) => {
+                    let _ = fs::remove_file(&tmp_out);
+                    return Err(retry_err);
+                }
+            }
+        }
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_out);
+            return Err(err);
+        }
+    };
+
     fs::rename(&tmp_out, out_apk).with_context(|| {
         let _ = fs::remove_file(&tmp_out);
         format!("renaming {} -> {}", tmp_out.display(), out_apk.display())
@@ -905,8 +1017,10 @@ pub fn package_apk_incremental(
     if out_apk != prev_unaligned_apk {
         atomic_copy_file(out_apk, prev_unaligned_apk)?;
     }
+    let archive_hash = hash_file_blake3(prev_unaligned_apk)?;
     let manifest = CachedZipManifest {
         format_version: APK_PACK_CACHE_FORMAT_VERSION,
+        archive_hash,
         entries: new_entries,
     };
     atomic_write_bytes(prev_manifest_path, &serde_json::to_vec(&manifest)?)?;
@@ -980,8 +1094,9 @@ pub fn store_cached_artifact(
 }
 
 /// Hashes all source/project files under `workspace_root/managed/` (excluding `bin/`, `obj/`, and
-/// test projects) together with `rid`, `uses_coreclr`, `enable_r2r`, and `dotnet_version` so
-/// `publish_android_managed_runtime` can safely skip `dotnet publish` on repeated builds.
+/// test projects) and embedded profile tables under `workspace_root/data/profiles/` together with
+/// `rid`, `uses_coreclr`, `enable_r2r`, `dotnet_version`, and stub-generation environment overrides
+/// so `publish_android_managed_runtime` can safely skip `dotnet publish` on repeated builds.
 pub fn compute_android_managed_runtime_fingerprint(
     workspace_root: &Path,
     rid: &str,
@@ -1023,8 +1138,27 @@ pub fn compute_android_managed_runtime_fingerprint(
                     .unwrap_or(p)
                     .to_string_lossy()
                     .replace('\\', "/");
-                files.push((rel, p.to_path_buf()));
+                files.push((format!("managed/{rel}"), p.to_path_buf()));
             }
+        }
+    }
+    // `managed/UnityEngine/UnityEngine.csproj` embeds `data/profiles/*` as EmbeddedResources.
+    let profiles_root = workspace_root.join("data/profiles");
+    if profiles_root.is_dir() {
+        for entry in WalkDir::new(&profiles_root)
+            .into_iter()
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let p = entry.path();
+            let rel = p
+                .strip_prefix(&profiles_root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.push((format!("data/profiles/{rel}"), p.to_path_buf()));
         }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1041,6 +1175,14 @@ pub fn compute_android_managed_runtime_fingerprint(
     hasher.update(&[u8::from(uses_coreclr), u8::from(enable_r2r)]);
     hasher.update(dotnet_version.as_bytes());
     hasher.update(b"\0");
+    for env_key in ["UnboundStubFamily", "UNBOUND_UNITY"] {
+        hasher.update(env_key.as_bytes());
+        hasher.update(b"=");
+        if let Some(val) = std::env::var_os(env_key) {
+            hasher.update(val.to_string_lossy().as_bytes());
+        }
+        hasher.update(b"\0");
+    }
     for item in hashed {
         let (rel, fh) = item?;
         hasher.update(&(rel.len() as u64).to_le_bytes());
@@ -1320,6 +1462,162 @@ mod tests {
         // Corrupting cached file misses cache.
         fs::write(&cached, b"corrupted").unwrap();
         assert!(!try_reuse_cached_artifact(1, &stamp, &cached, "hash-a", &out).unwrap());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn surgical_sync_handles_file_to_dir_and_dir_to_file_transitions() {
+        let root = temp_test_dir("file_dir_transition");
+
+        // 1. Start with a regular file at `assets/node`.
+        let mut sync1 = SurgicalSync::open(&root, ".manifest.json").unwrap();
+        sync1
+            .add_bytes("assets/node", b"plain-file".to_vec())
+            .unwrap();
+        let (s1, _) = sync1.commit(&[]).unwrap();
+        assert_eq!(s1.written, 1);
+        assert!(root.join("assets/node").is_file());
+
+        // 2. Replace `assets/node` with a directory containing `assets/node/child.txt`.
+        let mut sync2 = SurgicalSync::open(&root, ".manifest.json").unwrap();
+        sync2
+            .add_bytes("assets/node/child.txt", b"nested-file".to_vec())
+            .unwrap();
+        let (s2, _) = sync2.commit(&[]).unwrap();
+        assert_eq!(s2.written, 1);
+        assert!(root.join("assets/node").is_dir());
+        assert_eq!(
+            fs::read_to_string(root.join("assets/node/child.txt")).unwrap(),
+            "nested-file"
+        );
+
+        // Also leave an untracked file inside `assets/node/` to verify directory -> file clears
+        // non-empty directories as well as tracked children.
+        fs::write(root.join("assets/node/untracked.txt"), b"stray").unwrap();
+
+        // 3. Replace directory `assets/node/` back with a regular file `assets/node`.
+        let mut sync3 = SurgicalSync::open(&root, ".manifest.json").unwrap();
+        sync3
+            .add_bytes("assets/node", b"back-to-file".to_vec())
+            .unwrap();
+        let (s3, _) = sync3.commit(&[]).unwrap();
+        assert_eq!(s3.written, 1);
+        assert!(root.join("assets/node").is_file());
+        assert_eq!(
+            fs::read_to_string(root.join("assets/node")).unwrap(),
+            "back-to-file"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_apk_incremental_recovers_cleanly_from_corrupt_prev_apk() {
+        let root = temp_test_dir("apk_corrupt_prev");
+        let base_apk = root.join("base.apk");
+        {
+            let f = File::create(&base_apk).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file(
+                "resources.arsc",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            z.write_all(b"ARSC").unwrap();
+            z.finish().unwrap();
+        }
+        let dex_dir = root.join("dex");
+        let lib_stage = root.join("lib");
+        let assets_stage = root.join("assets");
+        fs::create_dir_all(&dex_dir).unwrap();
+        fs::create_dir_all(lib_stage.join("arm64-v8a")).unwrap();
+        fs::create_dir_all(assets_stage.join("unbound")).unwrap();
+        fs::write(dex_dir.join("classes.dex"), b"DEX").unwrap();
+        fs::write(
+            lib_stage.join("arm64-v8a/libunbound.so"),
+            vec![0x55u8; 4096],
+        )
+        .unwrap();
+        fs::write(assets_stage.join("unbound/data.bin"), vec![0xAAu8; 4096]).unwrap();
+
+        let prev_apk = root.join("cache/last-unaligned.apk");
+        let prev_manifest = root.join("cache/last-entries.json");
+        let out1 = root.join("out1.apk");
+        package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &lib_stage,
+            &assets_stage,
+            &out1,
+            &prev_apk,
+            &prev_manifest,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        // Corrupt the cached previous APK's local header bytes while preserving its central
+        // directory so ZipArchive::new succeeds but raw_copy_file fails mid-entry.
+        let mut corrupt_bytes = fs::read(&prev_apk).unwrap();
+        for b in corrupt_bytes.iter_mut().take(128) {
+            *b ^= 0xFF;
+        }
+        fs::write(&prev_apk, &corrupt_bytes).unwrap();
+
+        let out2 = root.join("out2.apk");
+        let stats = package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &lib_stage,
+            &assets_stage,
+            &out2,
+            &prev_apk,
+            &prev_manifest,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(stats.raw_copied, 0);
+
+        // Verify the recovered APK is a completely valid zip with exact entry payloads.
+        let mut z = ZipArchive::new(File::open(&out2).unwrap()).unwrap();
+        let mut got = Vec::new();
+        z.by_name("assets/unbound/data.bin")
+            .unwrap()
+            .read_to_end(&mut got)
+            .unwrap();
+        assert_eq!(got, vec![0xAAu8; 4096]);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn managed_runtime_fingerprint_invalidates_on_data_profiles_edit() {
+        let root = temp_test_dir("rt_profiles");
+        fs::create_dir_all(root.join("managed/UnityEngine")).unwrap();
+        fs::create_dir_all(root.join("data/profiles")).unwrap();
+        fs::write(root.join("managed/UnityEngine/Core.cs"), b"class Core {}").unwrap();
+        fs::write(
+            root.join("data/profiles/class-ids-unity-6000.0.jsonl"),
+            b"{\"id\":1}\n",
+        )
+        .unwrap();
+
+        let fp1 =
+            compute_android_managed_runtime_fingerprint(&root, "android-arm64", true, true, "10.0")
+                .unwrap();
+
+        fs::write(
+            root.join("data/profiles/class-ids-unity-6000.0.jsonl"),
+            b"{\"id\":1}\n{\"id\":2}\n",
+        )
+        .unwrap();
+        let fp2 =
+            compute_android_managed_runtime_fingerprint(&root, "android-arm64", true, true, "10.0")
+                .unwrap();
+        assert_ne!(
+            fp1, fp2,
+            "editing embedded data/profiles/* must invalidate managed runtime fingerprint"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

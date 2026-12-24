@@ -691,7 +691,7 @@ enum Command {
         /// Skip invoking registered `BuildPlayerWindow.RegisterBuildPlayerHandler` custom build pipelines.
         #[arg(long)]
         no_build_player_handler: bool,
-        /// Wipe incremental desktop build caches and output staging before building cleanly.
+        /// Wipe incremental build caches and output staging before building cleanly.
         #[arg(long, visible_alias = "no-incremental")]
         clean: bool,
         /// Additional Unity-style arguments forwarded verbatim to `Environment.GetCommandLineArgs()` (after `--`).
@@ -2276,7 +2276,7 @@ fn main() -> anyhow::Result<()> {
                                 extra_scripting_defines: Vec::new(),
                                 no_build_player_handler,
                                 playback_engine_dir: playback_engine,
-                                clean: false,
+                                clean,
                             },
                         )?;
                         let resolved = std::fs::canonicalize(&artifact).unwrap_or(artifact);
@@ -3314,6 +3314,25 @@ mod cli_tests {
                     ..
                 }) => assert!(clean, "expected {flag} to set clean=true"),
                 _ => panic!("expected BuildCommand::Android"),
+            }
+
+            let target_cli = Cli::try_parse_from([
+                "unbound", "build", "--target", "android", "-p", "/proj", "-o", "/out.apk", flag,
+            ])
+            .unwrap();
+            match target_cli.command {
+                Some(Command::Build {
+                    target: Some(t),
+                    clean,
+                    ..
+                }) => {
+                    assert_eq!(t, "android");
+                    assert!(
+                        clean,
+                        "expected {flag} on --target android to set clean=true"
+                    );
+                }
+                _ => panic!("expected Command::Build --target android"),
             }
         }
 

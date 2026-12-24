@@ -539,7 +539,6 @@ pub fn collect_android_sdk_plugins_for_roots(
     //    then scan `Assets/` and resolved packages for Android-compatible plugins (`.so`, `.aar`,
     //    `.jar`, `.java`, `.kt`), skipping `Editor/`, `Tests/`, `Samples/`, `m2repository/`, and
     //    already-collected `.androidlib` subtrees.
-    let mut aar_index = 0usize;
     let android_dir = project_root.join("Assets/Plugins/Android");
     if android_dir.is_dir() {
         let direct_res = android_dir.join("res");
@@ -556,7 +555,7 @@ pub fn collect_android_sdk_plugins_for_roots(
 
     let mut seen_plugin_files: BTreeSet<PathBuf> = BTreeSet::new();
     for root in &scan_roots {
-        let mut iter = WalkDir::new(root).into_iter();
+        let mut iter = WalkDir::new(root).sort_by_file_name().into_iter();
         while let Some(Ok(entry)) = iter.next() {
             let path = entry.path();
             if entry.file_type().is_dir() {
@@ -682,11 +681,11 @@ pub fn collect_android_sdk_plugins_for_roots(
                 "kt" => out.kotlin_sources.push(path.to_path_buf()),
                 "aar" => {
                     out.aars.push(path.to_path_buf());
-                    let dir_name = format!("aar_{aar_index}");
-                    aar_index += 1;
+                    let aar_hash = android_incremental::hash_file_blake3(path)?;
+                    let dir_name = format!("aar_{}", &aar_hash[..16]);
                     used_aar_extract_dirs.insert(dir_name.clone());
                     let dir = aar_extract_root.join(dir_name);
-                    extract_aar_into_plugins(path, &dir, &wanted_abis, &mut out)?;
+                    extract_aar_into_plugins(path, &aar_hash, &dir, &wanted_abis, &mut out)?;
                 }
                 _ => {}
             }
@@ -759,7 +758,11 @@ fn collect_androidlib_module(
     let mut aars = Vec::new();
     let mut native_libs: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
 
-    for entry in WalkDir::new(dir).into_iter().filter_map(|e| e.ok()) {
+    for entry in WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
         if !entry.file_type().is_file() {
             continue;
         }
@@ -781,16 +784,23 @@ fn collect_androidlib_module(
             "kt" => kotlin_sources.push(p.to_path_buf()),
             "jar" => jars.push(p.to_path_buf()),
             "aar" => {
-                let sub_idx = aars.len();
                 aars.push(p.to_path_buf());
                 // Also inspect `.aar` inside `.androidlib` for native `.so` names.
-                let dir_name = format!("androidlib_{index}_aar_{sub_idx}");
-                used_aar_extract_dirs.insert(dir_name.clone());
-                let extract_dir = aar_extract_root.join(dir_name);
-                let mut temp = AndroidSdkPlugins::default();
-                let _ = extract_aar_into_plugins(p, &extract_dir, wanted_abis, &mut temp);
-                for (abi, libs) in temp.native_libs {
-                    native_libs.entry(abi).or_default().extend(libs);
+                if let Ok(aar_hash) = android_incremental::hash_file_blake3(p) {
+                    let dir_name = format!("aar_{}", &aar_hash[..16]);
+                    used_aar_extract_dirs.insert(dir_name.clone());
+                    let extract_dir = aar_extract_root.join(dir_name);
+                    let mut temp = AndroidSdkPlugins::default();
+                    let _ = extract_aar_into_plugins(
+                        p,
+                        &aar_hash,
+                        &extract_dir,
+                        wanted_abis,
+                        &mut temp,
+                    );
+                    for (abi, libs) in temp.native_libs {
+                        native_libs.entry(abi).or_default().extend(libs);
+                    }
                 }
             }
             "so" => {
@@ -825,11 +835,11 @@ fn collect_androidlib_module(
 
 fn extract_aar_into_plugins(
     aar_path: &Path,
+    aar_hash: &str,
     dest: &Path,
     wanted_abis: &BTreeSet<&str>,
     out: &mut AndroidSdkPlugins,
 ) -> Result<()> {
-    let aar_hash = android_incremental::hash_file_blake3(aar_path)?;
     let expected_stamp = format!("v{AAR_EXTRACT_CACHE_FORMAT_VERSION}:{aar_hash}\n");
     let stamp_path = dest.join(".unbound-aar-hash");
     let up_to_date = stamp_path.is_file()
@@ -2194,21 +2204,6 @@ pub(crate) fn resize_icon_to_png(
     Ok(())
 }
 
-/// Generates Android `res/mipmap-{mdpi..xxxhdpi}/ic_launcher.png` from the project's configured
-/// `ProjectSettings.asset` icon texture. Returns `Ok(true)` if icons were written, `Ok(false)`
-/// when no icon is configured or resolvable.
-#[allow(dead_code)]
-pub(crate) fn stage_android_app_icons(project: &Project, res_stage: &Path) -> Result<bool> {
-    let Some(guid) = project.settings.icon_guid_for("Android") else {
-        return Ok(false);
-    };
-    let Some(src) = resolve_icon_path_by_guid(&project.root, guid) else {
-        return Ok(false);
-    };
-    stage_android_app_icons_from_file(&src, res_stage)?;
-    Ok(true)
-}
-
 /// Generates (or reuses from content-hash cache under `cache_dir/icons/`) Android launcher icon
 /// PNGs and schedules them into `sync` under `res_prefix` (e.g. `"res"`). Returns `Ok(true)` if
 /// app icons were scheduled.
@@ -2240,11 +2235,18 @@ pub(crate) fn stage_android_app_icons_cached(
         if tmp_dir.exists() {
             let _ = fs::remove_dir_all(&tmp_dir);
         }
-        stage_android_app_icons_from_file(&src, &tmp_dir)?;
+        let build_res = stage_android_app_icons_from_file(&src, &tmp_dir);
+        if let Err(err) = build_res {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
         if entry_dir.exists() {
             let _ = fs::remove_dir_all(&entry_dir);
         }
-        fs::rename(&tmp_dir, &entry_dir)?;
+        fs::rename(&tmp_dir, &entry_dir).with_context(|| {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            format!("installing cached icons at {}", entry_dir.display())
+        })?;
     }
     let mut keep = BTreeSet::new();
     keep.insert(key);
@@ -2314,6 +2316,9 @@ pub struct GradleSyncSummary {
     pub total: usize,
     /// Deterministic BLAKE3 digest over all Unbound-managed files in the Gradle project.
     pub tree_hash: String,
+    /// External `file://` local Maven directories referenced by `settings.gradle` (outside
+    /// `gradle-project/local-m2repository/`), hashed into Gradle's no-op cache key.
+    pub external_local_maven_repos: Vec<PathBuf>,
 }
 
 /// Generates (or surgically updates) a complete, standard Android Gradle project (root + `:app` +
@@ -2400,7 +2405,7 @@ pub fn generate_gradle_project_incremental(
     // 4b. `settings.gradle` (staging any Unity EDM4U `.srcaar` local Maven repos as real `.aar` repos)
     let agp_version = detect_agp_version();
     let kotlin_version = detect_kotlin_plugin_version();
-    let staged_repos =
+    let (staged_repos, external_local_maven_repos) =
         stage_local_maven_repositories(&mut sync, out_dir, &cfg.plugins.edm.repositories)?;
     let settings_gradle = generate_settings_gradle(cfg, &subproject_names, &staged_repos)?;
     sync.add_bytes("settings.gradle", settings_gradle)?;
@@ -2537,6 +2542,7 @@ pub fn generate_gradle_project_incremental(
         removed: stats.removed,
         total: stats.total,
         tree_hash,
+        external_local_maven_repos,
     })
 }
 
@@ -2775,16 +2781,17 @@ dependencies {{
 
 /// Converts any Unity EDM4U `.srcaar` local Maven repositories (`<packaging>srcaar</packaging>`)
 /// into a standard Gradle-consumable `.aar` Maven repository under `<gradle_out>/local-m2repository`,
-/// and returns the ordered repository URL list for `settings.gradle` with real `.aar` repos taking
-/// precedence over raw `.srcaar` repos.
+/// and returns `(ordered_repo_urls, external_local_maven_dirs)` for `settings.gradle` and cache
+/// invalidation.
 fn stage_local_maven_repositories(
     sync: &mut SurgicalSync,
     gradle_out: &Path,
     repositories: &BTreeSet<String>,
-) -> Result<Vec<String>> {
+) -> Result<(Vec<String>, Vec<PathBuf>)> {
     let staged_root = gradle_out.join("local-m2repository");
     let mut staged_any = false;
     let mut local_aar_repos = Vec::new();
+    let mut external_local_dirs = Vec::new();
     let mut remote_repos = Vec::new();
 
     for repo in repositories {
@@ -2797,6 +2804,7 @@ fn stage_local_maven_repositories(
                 stage_srcaar_repo_into(sync, &local_dir)?;
                 staged_any = true;
             } else {
+                external_local_dirs.push(local_dir);
                 local_aar_repos.push(repo.clone());
             }
         } else {
@@ -2813,7 +2821,9 @@ fn stage_local_maven_repositories(
     }
     ordered.extend(local_aar_repos);
     ordered.extend(remote_repos);
-    Ok(ordered)
+    external_local_dirs.sort();
+    external_local_dirs.dedup();
+    Ok((ordered, external_local_dirs))
 }
 
 fn dir_contains_srcaar(dir: &Path) -> bool {
@@ -3727,8 +3737,7 @@ fn sanitize_gradle_properties(content: &str) -> String {
 
 /// Runs Gradle (`assembleRelease`/`assembleDebug` or `bundleRelease`/`bundleDebug`) on the
 /// generated Gradle project and copies the resulting `.apk` or `.aab` to `out_path`, reusing a
-/// content-hash-verified cached artifact on true no-op rebuilds when `allow_noop_reuse` is true.
-#[allow(clippy::too_many_arguments)]
+/// content-hash-verified cached artifact on true no-op rebuilds when `can_cache` is true.
 #[allow(clippy::too_many_arguments)]
 pub fn invoke_gradle_build_incremental(
     gradle_dir: &Path,
@@ -3738,6 +3747,7 @@ pub fn invoke_gradle_build_incremental(
     out_path: &Path,
     cache_dir: &Path,
     tree_hash: &str,
+    external_local_maven_repos: &[PathBuf],
     keystore_path: &Path,
     can_cache: bool,
     clean: bool,
@@ -3775,6 +3785,8 @@ pub fn invoke_gradle_build_incremental(
             h.update(b"=");
             h.update(gbin_hash.as_bytes());
         }
+        h.update(b"\0build_tools\0");
+        h.update(toolchain.aapt2.to_string_lossy().as_bytes());
         h.update(b"\0");
         if let Some(ref jh) = java_home {
             h.update(jh.to_string_lossy().as_bytes());
@@ -3784,6 +3796,44 @@ pub fn invoke_gradle_build_incremental(
             && let Ok(ks_hash) = android_incremental::hash_file_blake3(keystore_path)
         {
             h.update(ks_hash.as_bytes());
+        }
+        h.update(b"\0local_maven\0");
+        let mut sorted_repos: Vec<&PathBuf> = external_local_maven_repos.iter().collect();
+        sorted_repos.sort();
+        for repo_dir in sorted_repos {
+            if !repo_dir.is_dir() {
+                continue;
+            }
+            h.update(repo_dir.to_string_lossy().as_bytes());
+            h.update(b"\n");
+            let mut repo_files: Vec<(String, PathBuf)> = Vec::new();
+            for entry in WalkDir::new(repo_dir)
+                .sort_by_file_name()
+                .into_iter()
+                .filter_map(|e| e.ok())
+            {
+                if !entry.file_type().is_file() {
+                    continue;
+                }
+                if let Some(name) = entry.file_name().to_str()
+                    && (name.ends_with(".meta") || name == ".DS_Store")
+                {
+                    continue;
+                }
+                if let Ok(rel) = entry.path().strip_prefix(repo_dir) {
+                    repo_files.push((
+                        rel.to_string_lossy().replace('\\', "/"),
+                        entry.path().to_path_buf(),
+                    ));
+                }
+            }
+            repo_files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (rel, path) in repo_files {
+                h.update(rel.as_bytes());
+                h.update(b"=");
+                h.update(android_incremental::hash_file_blake3(&path)?.as_bytes());
+                h.update(b"\n");
+            }
         }
         Some(h.finalize().to_hex().to_string())
     } else {
@@ -4672,9 +4722,11 @@ PluginImporter:
         repos.insert("https://maven.google.com".to_string());
 
         let mut sync = SurgicalSync::open(&gradle_out, ".test-manifest.json").unwrap();
-        let ordered = stage_local_maven_repositories(&mut sync, &gradle_out, &repos).unwrap();
+        let (ordered, external) =
+            stage_local_maven_repositories(&mut sync, &gradle_out, &repos).unwrap();
         sync.commit(&[]).unwrap();
         assert_eq!(ordered.len(), 2);
+        assert!(external.is_empty());
         assert!(ordered[0].contains("local-m2repository"));
         assert_eq!(ordered[1], "https://maven.google.com");
 
@@ -6411,6 +6463,92 @@ android {
         assert!(!gradle_out.join(".gradle/config.bin").exists());
         assert!(!gradle_out.join("app/build/intermediates/stamp").exists());
         assert_eq!(s4.tree_hash, s3.tree_hash);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_aar_into_plugins_caches_reextracts_on_change_and_prunes_stale() {
+        use std::io::Write;
+        use zip::ZipWriter;
+        use zip::write::SimpleFileOptions;
+
+        let dir =
+            std::env::temp_dir().join(format!("unbound_aar_cache_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let proj = dir.join("proj");
+        let plugins_dir = proj.join("Assets/Plugins/Android");
+        let extract_root = dir.join("aar-extracted");
+        fs::create_dir_all(&plugins_dir).unwrap();
+
+        let write_aar = |path: &Path, jar_payload: &[u8]| {
+            let f = File::create(path).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file("classes.jar", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(jar_payload).unwrap();
+            z.start_file("AndroidManifest.xml", SimpleFileOptions::default())
+                .unwrap();
+            z.write_all(b"<manifest package=\"com.example.sdk\"/>")
+                .unwrap();
+            z.finish().unwrap();
+        };
+
+        let aar_a = plugins_dir.join("sdk-a.aar");
+        let aar_b = plugins_dir.join("sdk-b.aar");
+        write_aar(&aar_a, b"JAR-A-V1");
+        write_aar(&aar_b, b"JAR-B-V1");
+
+        let abis = [AndroidAbi::Arm64V8a];
+        // 1. Initial collection extracts both AARs into content-addressed directories.
+        let p1 = collect_android_sdk_plugins_for_roots(&proj, &[], &abis, &extract_root).unwrap();
+        assert_eq!(p1.jars.len(), 2);
+        let jar_a_path = p1
+            .jars
+            .iter()
+            .find(|p| fs::read(p).unwrap() == b"JAR-A-V1")
+            .unwrap()
+            .clone();
+        let jar_b_path = p1
+            .jars
+            .iter()
+            .find(|p| fs::read(p).unwrap() == b"JAR-B-V1")
+            .unwrap()
+            .clone();
+        let jar_b_mtime = android_incremental::mtime_nanos(&fs::metadata(&jar_b_path).unwrap());
+
+        // 2. Second run with unchanged AARs reuses extracted jars without touching mtimes.
+        let p2 = collect_android_sdk_plugins_for_roots(&proj, &[], &abis, &extract_root).unwrap();
+        assert_eq!(p2.jars.len(), 2);
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(&jar_b_path).unwrap()),
+            jar_b_mtime
+        );
+
+        // 3. Removing sdk-a.aar prunes its extraction dir while keeping sdk-b.aar's dir & mtime!
+        fs::remove_file(&aar_a).unwrap();
+        let p3 = collect_android_sdk_plugins_for_roots(&proj, &[], &abis, &extract_root).unwrap();
+        assert_eq!(p3.jars.len(), 1);
+        assert!(
+            !jar_a_path.exists(),
+            "removed AAR extraction dir must be pruned"
+        );
+        assert!(jar_b_path.is_file());
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(&jar_b_path).unwrap()),
+            jar_b_mtime,
+            "removing another AAR must not shift index or re-extract unchanged AAR"
+        );
+
+        // 4. Updating sdk-b.aar content extracts into a new content-addressed dir and prunes old.
+        write_aar(&aar_b, b"JAR-B-V2");
+        let p4 = collect_android_sdk_plugins_for_roots(&proj, &[], &abis, &extract_root).unwrap();
+        assert_eq!(p4.jars.len(), 1);
+        assert!(
+            !jar_b_path.exists(),
+            "old AAR extraction dir must be pruned after edit"
+        );
+        assert_eq!(fs::read(&p4.jars[0]).unwrap(), b"JAR-B-V2");
 
         let _ = fs::remove_dir_all(&dir);
     }
