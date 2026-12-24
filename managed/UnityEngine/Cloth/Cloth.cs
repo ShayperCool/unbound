@@ -110,6 +110,8 @@ namespace UnityEngine
         bool m_Simulated;
         /// <summary>The native cloth is to be created at the next step (from the pose then).</summary>
         internal bool m_SetupPending;
+        /// <summary>Whether the native cloth is currently registered in the NvCloth solver.</summary>
+        internal bool m_NativeSimulated;
 
         public Cloth() { }
 
@@ -501,6 +503,7 @@ namespace UnityEngine
             m_Positions = (Vector3[])m_Targets.Clone();
             m_Normals = (Vector3[])m_TargetNormals.Clone();
             m_Simulated = false;
+            m_NativeSimulated = true;
             m_SetupPending = false;
             m_Dirty = m_ConstraintsDirty = m_CollidersDirty = true;
             m_Version++;
@@ -510,6 +513,7 @@ namespace UnityEngine
         {
             if (m_Native != 0) ClothNative.uac_cloth_destroy(m_Native);
             m_Native = 0;
+            m_NativeSimulated = false;
         }
 
         void Rebuild()
@@ -688,10 +692,25 @@ namespace UnityEngine
             // Virtual particles: the user's, else one per triangle at its centre.
             var indices = new List<uint>();
             List<Vector3> weights;
+            uint particleLimit = (uint)count;
             if (m_VirtualParticleIndices.Count > 0)
             {
-                indices.AddRange(m_VirtualParticleIndices);
                 weights = m_VirtualParticleWeights.Count > 0 ? m_VirtualParticleWeights : new List<Vector3>(s_DefaultWeights);
+                uint weightLimit = (uint)weights.Count;
+                for (int k = 0; k + 3 < m_VirtualParticleIndices.Count; k += 4)
+                {
+                    uint p0 = m_VirtualParticleIndices[k];
+                    uint p1 = m_VirtualParticleIndices[k + 1];
+                    uint p2 = m_VirtualParticleIndices[k + 2];
+                    uint wi = m_VirtualParticleIndices[k + 3];
+                    if (p0 < particleLimit && p1 < particleLimit && p2 < particleLimit && wi < weightLimit)
+                    {
+                        indices.Add(p0);
+                        indices.Add(p1);
+                        indices.Add(p2);
+                        indices.Add(wi);
+                    }
+                }
             }
             else
             {
@@ -718,7 +737,13 @@ namespace UnityEngine
             fixed (uint* pi = ia)
             fixed (float* pw = w)
                 ClothNative.uac_cloth_virtual_particles(m_Native, pi, ia.Length / 4, pw, weights.Count);
-            var self = m_SelfAndInterCollisionIndices.ToArray();
+            var validSelf = new List<uint>(m_SelfAndInterCollisionIndices.Count);
+            for (int i = 0; i < m_SelfAndInterCollisionIndices.Count; i++)
+            {
+                uint idx = m_SelfAndInterCollisionIndices[i];
+                if (idx < particleLimit) validSelf.Add(idx);
+            }
+            var self = validSelf.ToArray();
             fixed (uint* ps = self) ClothNative.uac_cloth_self_collision_indices(m_Native, ps, self.Length);
         }
 

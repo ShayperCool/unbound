@@ -139,7 +139,11 @@ namespace Unbound.Runtime
                         var cloth = s_StepCloths[i];
                         if (cloth.m_SetupPending && cloth.ShouldSimulate) cloth.Setup();
                         bool simulate = cloth.m_Native != 0 && cloth.ShouldSimulate;
-                        ClothNative.uac_cloth_set_simulated(cloth.m_Native, simulate ? 1 : 0);
+                        if (cloth.m_Native != 0 && cloth.m_NativeSimulated != simulate)
+                        {
+                            ClothNative.uac_cloth_set_simulated(cloth.m_Native, simulate ? 1 : 0);
+                            cloth.m_NativeSimulated = simulate;
+                        }
                         if (!simulate) continue;
                         cloth.BeforeStep();
                         any = true;

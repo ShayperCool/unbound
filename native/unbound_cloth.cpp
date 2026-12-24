@@ -129,6 +129,7 @@ struct Cloth
 	nv::cloth::Cloth* cloth = nullptr;
 	nv::cloth::Vector<int32_t>::Type phaseTypes;
 	int layer = 0;
+	bool simulated = true;
 };
 
 int32_t s_layer_matrix[32] = {
@@ -221,7 +222,7 @@ UAC_API uint64_t uac_cloth_create( const float* particles, int count, const uint
 								   uac_vec3 gravityIn, int geodesicTethers )
 {
 	PxVec3 gravity = gravityIn;
-	if ( !library() || count <= 0 )
+	if ( !library() || count <= 0 || particles == nullptr || triangleCount < 0 || ( triangleCount > 0 && triangles == nullptr ) )
 	{
 		return 0;
 	}
@@ -272,7 +273,11 @@ UAC_API void uac_cloth_destroy( uint64_t id )
 	{
 		return;
 	}
-	s_solver->removeCloth( c->cloth );
+	if ( c->simulated )
+	{
+		s_solver->removeCloth( c->cloth );
+		c->simulated = false;
+	}
 	NV_CLOTH_DELETE( c->cloth );
 	c->fabric->decRefCount();
 	s_cloths.erase( c );
@@ -442,13 +447,22 @@ UAC_API void uac_cloth_collision( uint64_t id, const float* spheres, int sphereC
 	{
 		return;
 	}
+	if ( sphereCount < 0 || ( sphereCount > 0 && spheres == nullptr ) )
+	{
+		sphereCount = 0;
+	}
+	if ( capsuleCount < 0 || ( capsuleCount > 0 && capsules == nullptr ) )
+	{
+		capsuleCount = 0;
+	}
 	std::vector<PxVec4> s( sphereCount );
 	for ( int i = 0; i < sphereCount; ++i )
 	{
 		s[i] = PxVec4( spheres[4 * i], spheres[4 * i + 1], spheres[4 * i + 2], spheres[4 * i + 3] );
 	}
 	c->cloth->setSpheres( nv::cloth::Range<const PxVec4>( s.data(), s.data() + s.size() ), 0, c->cloth->getNumSpheres() );
-	c->cloth->setCapsules( nv::cloth::Range<const uint32_t>( capsules, capsules + 2 * capsuleCount ), 0, c->cloth->getNumCapsules() );
+	const uint32_t* capBegin = capsuleCount > 0 ? capsules : nullptr;
+	c->cloth->setCapsules( nv::cloth::Range<const uint32_t>( capBegin, capBegin + 2 * capsuleCount ), 0, c->cloth->getNumCapsules() );
 }
 
 // Virtual particles: per particle 3 cloth particles and a weight index, and the weights.
@@ -459,24 +473,72 @@ UAC_API void uac_cloth_virtual_particles( uint64_t id, const uint32_t* indices, 
 	{
 		return;
 	}
-	typedef const uint32_t Index4[4];
-	const Index4* begin = reinterpret_cast<const Index4*>( indices );
+	typedef uint32_t Index4[4];
+	if ( count <= 0 || weightCount <= 0 || indices == nullptr || weights == nullptr )
+	{
+		c->cloth->setVirtualParticles( nv::cloth::Range<const uint32_t[4]>( nullptr, nullptr ),
+									   nv::cloth::Range<const PxVec3>( nullptr, nullptr ) );
+		return;
+	}
+	const uint32_t numParticles = c->cloth->getNumParticles();
+	const uint32_t numWeights = static_cast<uint32_t>( weightCount );
+	std::vector<uint32_t> valid;
+	valid.reserve( static_cast<size_t>( count ) * 4 );
+	for ( int i = 0; i < count; ++i )
+	{
+		const uint32_t p0 = indices[4 * i];
+		const uint32_t p1 = indices[4 * i + 1];
+		const uint32_t p2 = indices[4 * i + 2];
+		const uint32_t wi = indices[4 * i + 3];
+		if ( p0 < numParticles && p1 < numParticles && p2 < numParticles && wi < numWeights )
+		{
+			valid.push_back( p0 );
+			valid.push_back( p1 );
+			valid.push_back( p2 );
+			valid.push_back( wi );
+		}
+	}
+	if ( valid.empty() )
+	{
+		c->cloth->setVirtualParticles( nv::cloth::Range<const uint32_t[4]>( nullptr, nullptr ),
+									   nv::cloth::Range<const PxVec3>( nullptr, nullptr ) );
+		return;
+	}
+	const Index4* begin = reinterpret_cast<const Index4*>( valid.data() );
+	const size_t validCount = valid.size() / 4;
 	std::vector<PxVec3> w( weightCount );
 	for ( int i = 0; i < weightCount; ++i )
 	{
 		w[i] = PxVec3( weights[3 * i], weights[3 * i + 1], weights[3 * i + 2] );
 	}
-	c->cloth->setVirtualParticles( nv::cloth::Range<const uint32_t[4]>( begin, begin + count ),
+	c->cloth->setVirtualParticles( nv::cloth::Range<const uint32_t[4]>( begin, begin + validCount ),
 								   nv::cloth::Range<const PxVec3>( w.data(), w.data() + w.size() ) );
 }
 
 UAC_API void uac_cloth_self_collision_indices( uint64_t id, const uint32_t* indices, int count )
 {
 	Cloth* c = cloth_of( id );
-	if ( c != nullptr )
+	if ( c == nullptr )
 	{
-		c->cloth->setSelfCollisionIndices( nv::cloth::Range<const uint32_t>( indices, indices + count ) );
+		return;
 	}
+	if ( count <= 0 || indices == nullptr )
+	{
+		c->cloth->setSelfCollisionIndices( nv::cloth::Range<const uint32_t>( nullptr, nullptr ) );
+		return;
+	}
+	const uint32_t numParticles = c->cloth->getNumParticles();
+	std::vector<uint32_t> valid;
+	valid.reserve( static_cast<size_t>( count ) );
+	for ( int i = 0; i < count; ++i )
+	{
+		if ( indices[i] < numParticles )
+		{
+			valid.push_back( indices[i] );
+		}
+	}
+	const uint32_t* begin = valid.empty() ? nullptr : valid.data();
+	c->cloth->setSelfCollisionIndices( nv::cloth::Range<const uint32_t>( begin, begin + valid.size() ) );
 }
 
 // Overwrites the particles {x, y, z, inverse mass} (current, and previous when asked).
@@ -538,17 +600,26 @@ UAC_API void uac_cloth_set_simulated( uint64_t id, int simulated )
 	{
 		return;
 	}
-	s_solver->removeCloth( c->cloth );
-	if ( simulated )
+	const bool want = simulated != 0;
+	if ( c->simulated == want )
+	{
+		return;
+	}
+	if ( want )
 	{
 		s_solver->addCloth( c->cloth );
 	}
+	else
+	{
+		s_solver->removeCloth( c->cloth );
+	}
+	c->simulated = want;
 }
 
 // Steps every simulated cloth by a frame's time.
 UAC_API void uac_simulate( float dt )
 {
-	if ( s_solver == nullptr || dt <= 0.0f )
+	if ( s_solver == nullptr || !std::isfinite( dt ) || !( dt > 0.0f ) )
 	{
 		return;
 	}
@@ -558,8 +629,8 @@ UAC_API void uac_simulate( float dt )
 		{
 			s_solver->simulateChunk( i );
 		}
+		s_solver->endSimulation();
 	}
-	s_solver->endSimulation();
 }
 
 UAC_API void uac_cloth_set_layer( uint64_t id, int layer )
@@ -606,6 +677,14 @@ UAC_API void uac_cloth_collision_motion( uint64_t id, const float* start, const 
 	{
 		return;
 	}
+	if ( sphereCount < 0 || ( sphereCount > 0 && ( start == nullptr || target == nullptr ) ) )
+	{
+		sphereCount = 0;
+	}
+	if ( capsuleCount < 0 || ( capsuleCount > 0 && capsules == nullptr ) )
+	{
+		capsuleCount = 0;
+	}
 	std::vector<PxVec4> s( sphereCount ), t( sphereCount );
 	for ( int i = 0; i < sphereCount; ++i )
 	{
@@ -614,5 +693,6 @@ UAC_API void uac_cloth_collision_motion( uint64_t id, const float* start, const 
 	}
 	c->cloth->setSpheres( nv::cloth::Range<const PxVec4>( s.data(), s.data() + s.size() ),
 						  nv::cloth::Range<const PxVec4>( t.data(), t.data() + t.size() ) );
-	c->cloth->setCapsules( nv::cloth::Range<const uint32_t>( capsules, capsules + 2 * capsuleCount ), 0, c->cloth->getNumCapsules() );
+	const uint32_t* capBegin = capsuleCount > 0 ? capsules : nullptr;
+	c->cloth->setCapsules( nv::cloth::Range<const uint32_t>( capBegin, capBegin + 2 * capsuleCount ), 0, c->cloth->getNumCapsules() );
 }
