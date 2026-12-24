@@ -844,9 +844,9 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
         directory = client.call_tool("tool_search", {})
         assert directory["mode"] == "directory"
         assert directory["totalUnderlyingTools"] == 148
-        assert directory["totalDomainTools"] == 12
+        assert directory["totalDomainTools"] == 13
         domain_ids = {d["domain"] for d in directory["domains"]}
-        for d in ("settings", "build", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
+        for d in ("session", "settings", "build", "prefab", "navmesh", "terrain", "material", "asset", "physics", "audio", "animator", "sprite_2d", "scriptable_object"):
             assert d in domain_ids, f"Missing domain '{d}' from tool_search directory"
 
         build_search = client.call_tool("tool_search", {"query": "build"})
@@ -908,30 +908,24 @@ def run_compact_mode_e2e(unbound_bin: Path) -> int:
             assert isinstance(entry.get("artifactKind"), str) and entry["artifactKind"]
             if not entry["available"]:
                 assert isinstance(entry.get("unavailableReason"), str) and entry["unavailableReason"]
+        assert targets_by_name["macos"]["available"] is True
+        assert targets_by_name["macos"]["artifactKind"] == ".app"
+        assert targets_by_name["linux"]["available"] is True
+        assert targets_by_name["linux"]["artifactKind"] == "directory"
+        assert targets_by_name["windows"]["available"] is True
+        assert targets_by_name["windows"]["artifactKind"] == "directory"
         assert targets_by_name["ios-xcode"]["available"] is True
         assert targets_by_name["ios-xcode"]["artifactKind"] == "xcodeproj"
-        if sys.platform == "darwin":
-            assert targets_by_name["macos"]["available"] is True
-            assert targets_by_name["macos"]["artifactKind"] == ".app"
-            assert targets_by_name["linux"]["available"] is False
-            assert targets_by_name["windows"]["available"] is False
+        if sys.platform.startswith("linux"):
+            assert targets_by_name["ios"]["available"] is False
+            assert targets_by_name["ios-sim"]["available"] is False
+            assert "ios-xcode" in targets_by_name["ios"]["unavailableReason"]
             # Exercise `build(action="run")` negative path: unsupported cross-host target returns structured ok=False.
             cross_res = client.call_tool(
                 "tool_call",
-                {"name": "build", "arguments": {"action": "run", "target": "linux"}},
+                {"name": "build", "arguments": {"action": "run", "target": "ios"}},
             )
-            assert cross_res["ok"] is False and cross_res["target"] == "linux"
-            assert cross_res["exitCode"] != 0 and isinstance(cross_res.get("error"), str) and cross_res["error"]
-        elif sys.platform.startswith("linux"):
-            assert targets_by_name["linux"]["available"] is True
-            assert targets_by_name["macos"]["available"] is False
-            assert targets_by_name["ios"]["available"] is False
-            assert "ios-xcode" in targets_by_name["ios"]["unavailableReason"]
-            cross_res = client.call_tool(
-                "tool_call",
-                {"name": "build", "arguments": {"action": "run", "target": "macos"}},
-            )
-            assert cross_res["ok"] is False and cross_res["target"] == "macos"
+            assert cross_res["ok"] is False and cross_res["target"] == "ios"
             assert cross_res["exitCode"] != 0 and isinstance(cross_res.get("error"), str) and cross_res["error"]
 
         # Output path inside project Assets/ must be rejected before spawning a build.

@@ -340,6 +340,7 @@ impl EditSession {
         }
 
         let mut stepped_frames: u32 = 0;
+        let mut rendered_frames: u32 = 0;
 
         // Render/step one initial Edit frame so the scene and Edit camera are ready.
         if max_frames != Some(0) {
@@ -360,6 +361,9 @@ impl EditSession {
                 self.should_quit = true;
             } else {
                 stepped_frames = 1;
+                if frame_flags == 0 {
+                    rendered_frames = 1;
+                }
                 self.sync_status_from_managed();
                 if let Some(bridge) = self.gui_bridge.as_ref() {
                     bridge.set_hierarchy_revision(unbound_runtime::hierarchy_revision());
@@ -424,6 +428,9 @@ impl EditSession {
                 break;
             }
             stepped_frames = stepped_frames.saturating_add(1);
+            if frame_flags == 0 {
+                rendered_frames = rendered_frames.saturating_add(1);
+            }
 
             self.advance_pending_after_frame();
             self.sync_play_state_from_atomic();
@@ -449,19 +456,27 @@ impl EditSession {
         }
 
         let capture_result = if let Some(path) = screenshot.as_deref() {
-            match (self.headless_renderer.as_ref(), overlay.as_deref_mut()) {
-                (Some(renderer), Some(ov)) => renderer.capture_overlay_png(
-                    ov,
-                    self.width.max(1) as u32,
-                    self.height.max(1) as u32,
-                    path,
-                ),
-                (Some(renderer), None) => {
-                    renderer.capture_png(self.width.max(1) as u32, self.height.max(1) as u32, path)
+            if rendered_frames == 0 {
+                Err(anyhow::anyhow!(
+                    "no rendered frame available for headless screenshot (step at least 1 frame)"
+                ))
+            } else {
+                match (self.headless_renderer.as_ref(), overlay.as_deref_mut()) {
+                    (Some(renderer), Some(ov)) => renderer.capture_overlay_png(
+                        ov,
+                        self.width.max(1) as u32,
+                        self.height.max(1) as u32,
+                        path,
+                    ),
+                    (Some(renderer), None) => renderer.capture_png(
+                        self.width.max(1) as u32,
+                        self.height.max(1) as u32,
+                        path,
+                    ),
+                    (None, _) => Err(anyhow::anyhow!(
+                        "headless edit --screenshot requires an initialized offscreen GPU renderer"
+                    )),
                 }
-                (None, _) => Err(anyhow::anyhow!(
-                    "headless edit --screenshot requires an initialized offscreen GPU renderer"
-                )),
             }
         } else {
             Ok(())
