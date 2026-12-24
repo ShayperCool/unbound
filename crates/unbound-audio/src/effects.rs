@@ -788,7 +788,7 @@ const ECHO_HEADROOM_FRAMES: usize = 128;
 /// is a ring larger than the delay, read `frames` behind the write position.
 /// tests/projects/audiodistortion live `echo_delays` measures runtime delay changes.
 #[derive(Default)]
-struct Echo {
+pub(crate) struct Echo {
     history: Vec<[i16; 2]>,
     write: usize,
     read: usize,
@@ -801,7 +801,7 @@ struct Echo {
     rate: u32,
 }
 impl Echo {
-    fn frames(delay: f32, rate: u32) -> anyhow::Result<usize> {
+    pub(crate) fn frames(delay: f32, rate: u32) -> anyhow::Result<usize> {
         // MAX_HISTORY_BYTES is a backend resource limit, not a restriction of Unity's range.
         anyhow::ensure!(delay.is_finite(), "AudioMixer Echo delay must be finite");
         // Round to whole frames, then up to the measured eight-frame boundary.
@@ -832,53 +832,90 @@ impl Echo {
             (value * 32767.0) as i16
         }
     }
-    /// A new empty history at `delay`.
-    fn allocate(&mut self, delay: f32, rate: u32) -> anyhow::Result<()> {
+    /// Computes the ring buffer capacity for an echo `delay` at `rate`, if valid.
+    pub(crate) fn capacity_for_delay(delay: f32, rate: u32) -> Option<usize> {
+        let frames = Self::frames(delay, rate).ok()?;
+        Some(Self::capacity(frames, rate))
+    }
+    /// A new empty history at `delay`, reusing `spare` if its length already matches `capacity`.
+    fn allocate_with_spare(
+        &mut self,
+        delay: f32,
+        rate: u32,
+        spare: Option<Vec<[i16; 2]>>,
+    ) -> anyhow::Result<Option<Vec<[i16; 2]>>> {
         let frames = Self::frames(delay, rate)?;
         let capacity = Self::capacity(frames, rate);
-        let mut history = Vec::new();
-        history.try_reserve_exact(capacity)?;
-        history.resize(capacity, [0; 2]);
-        *self = Self {
-            history,
-            delay,
-            frames,
-            rate,
-            ..Self::default()
+        let history = match spare {
+            Some(mut buf) if buf.len() == capacity => {
+                buf.fill([0; 2]);
+                buf
+            }
+            _ => {
+                let mut history = Vec::new();
+                history.try_reserve_exact(capacity)?;
+                history.resize(capacity, [0; 2]);
+                history
+            }
         };
-        self.reset();
-        Ok(())
+        let old = std::mem::replace(&mut self.history, history);
+        self.delay = delay;
+        self.frames = frames;
+        self.rate = rate;
+        self.read = 0;
+        self.write = frames;
+        self.previous = 0;
+        self.crossfade = 0;
+        Ok((old.capacity() > 0).then_some(old))
     }
     /// Takes a submitted delay. A changed delay at the same rate keeps the history when the
     /// change is `measured`: the read position moves and the previous tap crossfades into the
     /// new one. A delay submitted during that crossfade is not applied (a later submission
     /// re-evaluates it). Unmeasured releases restart the history empty instead.
     fn tune(&mut self, delay: f32, rate: u32, measured: bool) -> anyhow::Result<()> {
+        let _ = self.tune_with_spare(delay, rate, measured, None)?;
+        Ok(())
+    }
+    /// Like [`Echo::tune`], optionally swapping in a caller-preallocated history buffer `spare`
+    /// and returning any displaced history buffer so the real-time audio thread allocates and
+    /// frees nothing.
+    fn tune_with_spare(
+        &mut self,
+        delay: f32,
+        rate: u32,
+        measured: bool,
+        spare: Option<Vec<[i16; 2]>>,
+    ) -> anyhow::Result<Option<Vec<[i16; 2]>>> {
         if self.history.is_empty() || self.rate != rate {
-            return self.allocate(delay, rate);
+            return self.allocate_with_spare(delay, rate, spare);
         }
         if delay == self.delay {
-            return Ok(());
+            return Ok(spare);
         }
         if measured && self.crossfade != 0 {
-            return self.reserve(delay);
+            if spare.is_some() {
+                // Keep any preallocated spare only if we didn't reserve inline; reserve only on non-RT.
+                return Ok(spare);
+            }
+            self.reserve(delay)?;
+            return Ok(None);
         }
         let frames = Self::frames(delay, rate)?;
         if !measured {
             return if frames == self.frames {
                 self.delay = delay;
-                Ok(())
+                Ok(spare)
             } else {
-                self.allocate(delay, rate)
+                self.allocate_with_spare(delay, rate, spare)
             };
         }
         let capacity = self.history.len();
-        let previous = if capacity >= frames + ECHO_HEADROOM_FRAMES {
+        let (previous, retired) = if capacity >= frames + ECHO_HEADROOM_FRAMES {
             let previous = self.read;
             self.read = (self.write + capacity - frames) % capacity;
-            previous
+            (previous, spare)
         } else {
-            self.grow(frames, rate)?
+            self.grow_with_spare(frames, rate, spare)?
         };
         self.previous = previous;
         self.crossfade = if previous != self.read {
@@ -888,18 +925,33 @@ impl Echo {
         };
         self.delay = delay;
         self.frames = frames;
-        Ok(())
+        Ok(retired)
     }
     /// Reallocates the ring for a delay beyond its headroom. The whole previous ring moves,
     /// oldest frame first, to end just before the new write position; its oldest frames fade
-    /// in and the remaining new frames start silent. Returns the previous tap's position.
-    fn grow(&mut self, frames: usize, rate: u32) -> anyhow::Result<usize> {
+    /// in and the remaining new frames start silent. Returns the previous tap's position and
+    /// any displaced buffer to retire off the audio thread.
+    fn grow_with_spare(
+        &mut self,
+        frames: usize,
+        rate: u32,
+        spare: Option<Vec<[i16; 2]>>,
+    ) -> anyhow::Result<(usize, Option<Vec<[i16; 2]>>)> {
         let (old, old_capacity) = (&self.history, self.history.len());
         let delay = (self.write + old_capacity - self.read) % old_capacity;
         let capacity = Self::capacity(frames, rate);
-        let mut history = Vec::new();
-        history.try_reserve_exact(capacity)?;
-        history.resize(capacity, [0; 2]);
+        let mut history = match spare {
+            Some(mut buf) if buf.len() == capacity => {
+                buf.fill([0; 2]);
+                buf
+            }
+            _ => {
+                let mut history = Vec::new();
+                history.try_reserve_exact(capacity)?;
+                history.resize(capacity, [0; 2]);
+                history
+            }
+        };
         let start = (frames + capacity - old_capacity % capacity) % capacity;
         for offset in 0..old_capacity {
             history[(start + offset) % capacity] = old[(self.write + offset) % old_capacity];
@@ -913,12 +965,15 @@ impl Echo {
             }
             gain += step;
         }
-        self.history = history;
+        let displaced = std::mem::replace(&mut self.history, history);
         self.read = 0;
         self.write = frames;
         // The headroom keeps the read position behind the write position.
         debug_assert!(delay > 0 && delay < frames);
-        Ok(frames - delay)
+        Ok((
+            frames - delay,
+            (displaced.capacity() > 0).then_some(displaced),
+        ))
     }
     /// Keeps room for the ring of a delay that waits, so a reset can take it without allocating.
     fn reserve(&mut self, delay: f32) -> anyhow::Result<()> {
@@ -1271,6 +1326,79 @@ impl Effect {
             ..Default::default()
         };
         self.update_with_plugin(spec, &config, None)
+    }
+
+    /// Pre-allocates an echo history buffer on the calling thread for `delay` at `rate`.
+    pub(crate) fn prealloc_echo_history(delay: f32, rate: u32) -> Option<Vec<[i16; 2]>> {
+        let cap = Echo::capacity_for_delay(delay, rate)?;
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(cap).ok()?;
+        buf.resize(cap, [0; 2]);
+        Some(buf)
+    }
+
+    /// Zero-allocation in-place parameter update for an existing source/listener component filter
+    /// of identical `(id, kind)` and matching `(rate, buffer)`. Preserves DSP histories and never
+    /// allocates `String`s or DSP structs on the real-time audio thread; any displaced or unused
+    /// echo history buffer is returned for off-thread retirement.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn update_source_filter_in_place(
+        &mut self,
+        bypass: bool,
+        cutoff: f32,
+        resonance: f32,
+        delay: f32,
+        decay: f32,
+        dry_mix: f32,
+        wet_mix: f32,
+        sfx: Option<SfxReverbSpec>,
+        distortion: Option<f32>,
+        chorus: Option<crate::chorus::ChorusSpec>,
+        transitions: bool,
+        rate: u32,
+        buffer: u32,
+        spare_echo: Option<Vec<[i16; 2]>>,
+    ) -> anyhow::Result<Option<Vec<[i16; 2]>>> {
+        let mut retired_echo = spare_echo;
+        if self.kind == Some(EffectKind::Echo)
+            && ((delay, decay, dry_mix, wet_mix)
+                != (
+                    self.spec.delay,
+                    self.spec.decay,
+                    self.spec.dry_mix,
+                    self.spec.wet_mix,
+                )
+                || rate != self.rate
+                || self.echo.history.is_empty())
+        {
+            retired_echo =
+                self.echo
+                    .tune_with_spare(delay, rate, transitions, retired_echo.take())?;
+        }
+        if let Some(sfx_spec) = &sfx
+            && let Some(reverb) = &mut self.reverb
+        {
+            if transitions {
+                reverb.tune(sfx_spec);
+            } else {
+                reverb.tune_immediate(sfx_spec);
+            }
+        }
+        self.buffer = buffer.max(1);
+        self.rate = rate;
+        self.spec.bypass = bypass;
+        self.spec.cutoff = cutoff;
+        self.spec.resonance = resonance;
+        self.spec.delay = delay;
+        self.spec.decay = decay;
+        self.spec.dry_mix = dry_mix;
+        self.spec.wet_mix = wet_mix;
+        self.spec.sfx = sfx;
+        self.spec.distortion = distortion;
+        self.spec.chorus = chorus;
+        self.spec.effect_transitions_measured = transitions;
+        self.tune();
+        Ok(retired_echo)
     }
 
     pub(crate) fn update_with_plugin(

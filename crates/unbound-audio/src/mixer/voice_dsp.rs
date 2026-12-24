@@ -173,14 +173,14 @@ pub(super) fn sfx_spec(r: &[f32; 14]) -> SfxReverbSpec {
 /// sends its output at its `reverbZoneMix` level; the reverb's output joins the final mix and
 /// outlives the sources. The frame's identity retains its histories until the managed zone
 /// lifetime ends, as measured by the lifecycle controls.
-pub(super) struct ZoneReverb {
+pub(crate) struct ZoneReverb {
     pub(super) id: u64,
     pub(super) measured_startup: bool,
     pub(super) spec: SfxReverbSpec,
     pub(super) reverb: SfxReverb,
 }
 
-pub(super) struct SourceFilter {
+pub(crate) struct SourceFilter {
     pub(super) id: u64,
     pub(super) kind: i32,
     pub(super) stage: i32,
@@ -195,10 +195,144 @@ pub(super) enum ListenerStep {
 /// A source's filter components, each with its own channel histories: no state is shared with
 /// another source (or another mixer source of the same GameObject).
 #[derive(Default)]
-pub(super) struct FilterChain {
+pub(crate) struct FilterChain {
     pub(super) filters: Vec<SourceFilter>,
     /// Samples went through since the last reset.
     pub(super) primed: bool,
+}
+
+/// Pre-allocated filter/DSP objects built on the calling thread so applying filter changes
+/// inside `drain_commands_locked` performs zero heap allocations and zero deallocations on
+/// the real-time audio thread.
+pub(crate) struct PreparedFilterSet {
+    pub(super) config_rate: u32,
+    pub(super) config_buffer: u32,
+    pub(super) extra_pairs: usize,
+    pub(super) main_new: Vec<SourceFilter>,
+    pub(super) lane_new: Vec<Vec<SourceFilter>>,
+    pub(super) main_vec: Vec<SourceFilter>,
+    pub(super) lane_vecs: Vec<Vec<SourceFilter>>,
+    pub(super) lanes_outer: Vec<FilterChain>,
+    pub(super) spare_echo_histories: Vec<(u64, Vec<[i16; 2]>)>,
+    pub(super) lane_spare_echo_histories: Vec<Vec<(u64, Vec<[i16; 2]>)>>,
+}
+
+/// Prepares all heap-owning filter objects (`Box<SfxReverb>`, Echo, Chorus, mirrored surround
+/// lanes, and chain `Vec`s) on the calling thread before enqueuing onto the audio command queue.
+pub(crate) fn prepare_filter_set(
+    filters: &[AudioFilterDescriptor],
+    known: &[(u64, i32, f32)],
+    rate: u32,
+    buffer: u32,
+    extra_pairs: usize,
+    transitions: bool,
+) -> anyhow::Result<PreparedFilterSet> {
+    FilterChain::validate(filters, rate, buffer)?;
+    let mut main_new = Vec::new();
+    let mut lane_new: Vec<Vec<SourceFilter>> = (0..extra_pairs).map(|_| Vec::new()).collect();
+    let mut spare_echo_histories = Vec::new();
+    let mut lane_spare_echo_histories: Vec<Vec<(u64, Vec<[i16; 2]>)>> =
+        (0..extra_pairs).map(|_| Vec::new()).collect();
+
+    for d in filters {
+        let existing = known
+            .iter()
+            .find(|&&(id, kind, _)| id == d.id && kind == d.kind);
+        match existing {
+            None => {
+                let spec = EffectSpec {
+                    effect_transitions_measured: transitions,
+                    ..effect_spec(d)
+                };
+                let effect = Effect::new(spec, rate, buffer)?;
+                for lane in &mut lane_new {
+                    lane.push(SourceFilter {
+                        id: d.id,
+                        kind: d.kind,
+                        stage: filter_stage::position(d.stage),
+                        effect: effect.mirror(rate, buffer)?,
+                    });
+                }
+                main_new.push(SourceFilter {
+                    id: d.id,
+                    kind: d.kind,
+                    stage: filter_stage::position(d.stage),
+                    effect,
+                });
+            }
+            Some(&(_, kind, prev_delay)) => {
+                if kind == filter_kind::ECHO && d.delay != prev_delay {
+                    if let Some(buf) = Effect::prealloc_echo_history(d.delay, rate) {
+                        spare_echo_histories.push((d.id, buf));
+                    }
+                    for lane_spares in &mut lane_spare_echo_histories {
+                        if let Some(buf) = Effect::prealloc_echo_history(d.delay, rate) {
+                            lane_spares.push((d.id, buf));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let main_vec = Vec::with_capacity(filters.len());
+    let lane_vecs = (0..extra_pairs)
+        .map(|_| Vec::with_capacity(filters.len()))
+        .collect();
+    let lanes_outer = (0..extra_pairs).map(|_| FilterChain::default()).collect();
+    Ok(PreparedFilterSet {
+        config_rate: rate,
+        config_buffer: buffer,
+        extra_pairs,
+        main_new,
+        lane_new,
+        main_vec,
+        lane_vecs,
+        lanes_outer,
+        spare_echo_histories,
+        lane_spare_echo_histories,
+    })
+}
+
+/// Pre-allocates a [`ZoneReverb`] (including its `SfxReverb`) on the calling thread so
+/// `AudioCommand::Frame` never allocates `SfxReverb` on the real-time audio thread.
+pub(crate) fn prepare_zone_reverb(
+    d: &AudioFilterDescriptor,
+    rate: u32,
+    buffer: u32,
+    measured_startup: bool,
+) -> Option<Box<ZoneReverb>> {
+    if d.kind != filter_kind::REVERB || !d.reverb.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let spec = sfx_spec(&d.reverb);
+    match SfxReverb::with_measured_response(rate, buffer, measured_startup) {
+        Ok(mut reverb) => {
+            if measured_startup {
+                reverb.initialize_zone_return();
+            }
+            reverb.tune(&spec);
+            Some(Box::new(ZoneReverb {
+                id: d.id,
+                measured_startup,
+                spec,
+                reverb,
+            }))
+        }
+        Err(error) => {
+            tracing::error!("AudioReverbZone reverb unavailable: {error:#}");
+            None
+        }
+    }
+}
+
+fn retire_prepared_filter_set(
+    prepared: Box<PreparedFilterSet>,
+    retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+) {
+    if let Some(retire) = retire {
+        retire.push(crate::queue::RetiredPayload::PreparedFilters(prepared));
+    }
 }
 
 impl std::fmt::Debug for FilterChain {
@@ -211,15 +345,43 @@ impl std::fmt::Debug for FilterChain {
 }
 
 impl FilterChain {
-    /// Checks every component at `rate` (the Echo history bound) without changing anything.
+    /// Checks every component at `rate` (the Echo history bound) without changing anything
+    /// or allocating on the real-time audio thread.
     pub(super) fn validate(
         filters: &[AudioFilterDescriptor],
         rate: u32,
         buffer: u32,
     ) -> anyhow::Result<()> {
-        filters
-            .iter()
-            .try_for_each(|d| effect_spec(d).validate(rate, buffer))
+        for d in filters {
+            match d.kind {
+                filter_kind::ECHO => {
+                    crate::effects::Echo::frames(d.delay, rate)?;
+                }
+                filter_kind::CHORUS => {
+                    crate::chorus::Chorus::frames(rate, buffer)?;
+                    let r = d.reverb;
+                    let chorus = crate::chorus::ChorusSpec {
+                        dry: r[0].clamp(0.0, 1.0),
+                        wet1: r[1].clamp(0.0, 1.0),
+                        wet2: r[2].clamp(0.0, 1.0),
+                        wet3: r[3].clamp(0.0, 1.0),
+                        delay: (r[4] <= 100.0).then_some(r[4].max(0.0)),
+                        rate: r[5].clamp(0.0, 20.0),
+                        depth: r[6].clamp(0.0, 1.0),
+                    };
+                    chorus.validate()?;
+                }
+                filter_kind::REVERB => {
+                    anyhow::ensure!(
+                        d.reverb.iter().all(|v| v.is_finite()),
+                        "AudioMixer SFX Reverb '{}' has a non-finite parameter",
+                        d.id
+                    );
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// Matches the components by identity and kind: an unchanged one keeps its histories, a
@@ -260,6 +422,97 @@ impl FilterChain {
             });
         }
         self.filters = chain;
+        Ok(())
+    }
+
+    /// Zero-allocation / zero-deallocation variant of [`Self::apply`] for the real-time audio
+    /// thread: existing filters are updated in place without allocating `String`s, newly added
+    /// filters are moved out of `pre_new`, and any displaced filters/buffers are sent to `retire`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn apply_prepared(
+        &mut self,
+        filters: &[AudioFilterDescriptor],
+        rate: u32,
+        buffer: u32,
+        transitions: bool,
+        mut chain: Vec<SourceFilter>,
+        pre_new: &mut Vec<SourceFilter>,
+        spare_echoes: &mut Vec<(u64, Vec<[i16; 2]>)>,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+    ) -> anyhow::Result<()> {
+        let mut old = std::mem::take(&mut self.filters);
+        chain.clear();
+        for d in filters {
+            let effect = match old.iter().position(|f| f.id == d.id && f.kind == d.kind) {
+                Some(index) => {
+                    let mut effect = old.swap_remove(index).effect;
+                    let spare = spare_echoes
+                        .iter()
+                        .position(|(id, _)| *id == d.id)
+                        .map(|idx| spare_echoes.swap_remove(idx).1);
+                    let r = d.reverb;
+                    let retired_echo = effect.update_source_filter_in_place(
+                        d.stage & filter_stage::BYPASSED != 0,
+                        d.cutoff,
+                        d.resonance,
+                        d.delay,
+                        d.decay,
+                        d.dry_mix,
+                        d.wet_mix,
+                        (d.kind == filter_kind::REVERB).then(|| sfx_spec(&r)),
+                        (d.kind == filter_kind::DISTORTION).then(|| d.cutoff.clamp(0.0, 1.0)),
+                        (d.kind == filter_kind::CHORUS).then(|| crate::chorus::ChorusSpec {
+                            dry: r[0].clamp(0.0, 1.0),
+                            wet1: r[1].clamp(0.0, 1.0),
+                            wet2: r[2].clamp(0.0, 1.0),
+                            wet3: r[3].clamp(0.0, 1.0),
+                            delay: (r[4] <= 100.0).then_some(r[4].max(0.0)),
+                            rate: r[5].clamp(0.0, 20.0),
+                            depth: r[6].clamp(0.0, 1.0),
+                        }),
+                        transitions,
+                        rate,
+                        buffer,
+                        spare,
+                    )?;
+                    if let (Some(retire), Some(buf)) = (retire, retired_echo) {
+                        retire.push(crate::queue::RetiredPayload::EchoHistory(buf));
+                    }
+                    if d.stage & filter_stage::RECREATED != 0 {
+                        effect.reset();
+                    } else if d.stage & filter_stage::RECONNECTED != 0 {
+                        effect.restart();
+                    }
+                    effect
+                }
+                None => {
+                    if let Some(pos) = pre_new
+                        .iter()
+                        .position(|f| f.id == d.id && f.kind == d.kind)
+                    {
+                        pre_new.swap_remove(pos).effect
+                    } else {
+                        let spec = EffectSpec {
+                            effect_transitions_measured: transitions,
+                            ..effect_spec(d)
+                        };
+                        Effect::new(spec, rate, buffer)?
+                    }
+                }
+            };
+            chain.push(SourceFilter {
+                id: d.id,
+                kind: d.kind,
+                stage: filter_stage::position(d.stage),
+                effect,
+            });
+        }
+        self.filters = chain;
+        if old.capacity() > 0 {
+            if let Some(retire) = retire {
+                retire.push(crate::queue::RetiredPayload::FilterChain(old));
+            }
+        }
         Ok(())
     }
 
@@ -746,49 +999,168 @@ impl Mixer {
         transitions: bool,
         surround: bool,
     ) -> Option<Result<Vec<AudioFilterDescriptor>, String>> {
+        self.update_listener_filters_prepared(filters, transitions, surround, None, None)
+    }
+
+    /// Zero-allocation / zero-deallocation listener filter update using a pre-allocated
+    /// [`PreparedFilterSet`] from the calling thread and retiring displaced DSP state to `retire`.
+    pub(crate) fn update_listener_filters_prepared(
+        &mut self,
+        filters: Result<Vec<AudioFilterDescriptor>, String>,
+        transitions: bool,
+        surround: bool,
+        prepared: Option<Box<PreparedFilterSet>>,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+    ) -> Option<Result<Vec<AudioFilterDescriptor>, String>> {
         let filters = match filters {
             Ok(filters) => filters,
             Err(error) => {
+                if let Some(prepared) = prepared {
+                    retire_prepared_filter_set(prepared, retire);
+                }
                 if !self.listener_rejected {
                     tracing::error!("AudioListener filter components rejected: {error}");
                 }
                 self.listener_rejected = true;
                 self.listener_filters.clear();
-                self.listener_chain = FilterChain::default();
-                self.listener_lanes.clear();
+                let old_chain = std::mem::take(&mut self.listener_chain.filters);
+                self.listener_chain.primed = false;
+                let old_lanes = std::mem::take(&mut self.listener_lanes);
+                if let Some(retire) = retire {
+                    if old_chain.capacity() > 0 {
+                        retire.push(crate::queue::RetiredPayload::FilterChain(old_chain));
+                    }
+                    if old_lanes.capacity() > 0 {
+                        retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                    }
+                }
                 return Some(Err(error));
             }
         };
         self.listener_rejected = false;
         if filters == self.listener_filters {
+            if let Some(prepared) = prepared {
+                retire_prepared_filter_set(prepared, retire);
+            }
             return (filters.capacity() > 0).then_some(Ok(filters));
         }
         let rate = self.config.sample_rate;
-        if let Err(error) =
-            FilterChain::validate(&filters, rate, self.config.buffer_size).and_then(|()| {
+        let buffer = self.config.buffer_size;
+        let pairs = self.config.extra_pairs();
+        let applied_prepared = match prepared {
+            Some(mut prep)
+                if prep.config_rate == rate
+                    && prep.config_buffer == buffer
+                    && prep.extra_pairs == pairs =>
+            {
+                let main_vec = std::mem::take(&mut prep.main_vec);
+                let res = self.listener_chain.apply_prepared(
+                    &filters,
+                    rate,
+                    buffer,
+                    transitions,
+                    main_vec,
+                    &mut prep.main_new,
+                    &mut prep.spare_echo_histories,
+                    retire,
+                );
+                if let Err(error) = res {
+                    tracing::error!("AudioListener filter components dropped: {error:#}");
+                    let old_chain = std::mem::take(&mut self.listener_chain.filters);
+                    self.listener_chain.primed = false;
+                    if let Some(retire) = retire
+                        && old_chain.capacity() > 0
+                    {
+                        retire.push(crate::queue::RetiredPayload::FilterChain(old_chain));
+                    }
+                }
+                if self.listener_lanes.len() != pairs {
+                    let old_lanes = std::mem::replace(
+                        &mut self.listener_lanes,
+                        std::mem::take(&mut prep.lanes_outer),
+                    );
+                    if let Some(retire) = retire
+                        && old_lanes.capacity() > 0
+                    {
+                        retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                    }
+                }
+                let mut lane_failed = false;
+                for (i, lane) in self.listener_lanes.iter_mut().enumerate() {
+                    let lane_vec = prep
+                        .lane_vecs
+                        .get_mut(i)
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    let lane_new = prep
+                        .lane_new
+                        .get_mut(i)
+                        .map(|v| v as &mut Vec<SourceFilter>);
+                    let lane_spares = prep
+                        .lane_spare_echo_histories
+                        .get_mut(i)
+                        .map(|v| v as &mut Vec<(u64, Vec<[i16; 2]>)>);
+                    let mut empty_new = Vec::new();
+                    let mut empty_spares = Vec::new();
+                    if lane
+                        .apply_prepared(
+                            &filters,
+                            rate,
+                            buffer,
+                            transitions,
+                            lane_vec,
+                            lane_new.unwrap_or(&mut empty_new),
+                            lane_spares.unwrap_or(&mut empty_spares),
+                            retire,
+                        )
+                        .is_err()
+                    {
+                        lane_failed = true;
+                        break;
+                    }
+                }
+                if lane_failed {
+                    let old_lanes = std::mem::take(&mut self.listener_lanes);
+                    if let Some(retire) = retire
+                        && old_lanes.capacity() > 0
+                    {
+                        retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                    }
+                }
+                retire_prepared_filter_set(prep, retire);
+                true
+            }
+            Some(prep) => {
+                retire_prepared_filter_set(prep, retire);
+                false
+            }
+            None => false,
+        };
+        if !applied_prepared {
+            if let Err(error) = FilterChain::validate(&filters, rate, buffer).and_then(|()| {
                 self.listener_chain
-                    .apply(&filters, rate, self.config.buffer_size, transitions)
-            })
-        {
-            tracing::error!("AudioListener filter components dropped: {error:#}");
-            self.listener_chain = FilterChain::default();
-        }
-        let failed = self.listener_lanes.iter_mut().any(|lane| {
-            lane.apply(&filters, rate, self.config.buffer_size, transitions)
-                .is_err()
-        });
-        if failed {
-            self.listener_lanes.clear();
-        }
-        if sync_lanes(
-            &mut self.listener_lanes,
-            &self.listener_chain,
-            self.config.extra_pairs(),
-            &self.config,
-        )
-        .is_err()
-        {
-            self.listener_lanes.clear();
+                    .apply(&filters, rate, buffer, transitions)
+            }) {
+                tracing::error!("AudioListener filter components dropped: {error:#}");
+                self.listener_chain = FilterChain::default();
+            }
+            let failed = self
+                .listener_lanes
+                .iter_mut()
+                .any(|lane| lane.apply(&filters, rate, buffer, transitions).is_err());
+            if failed {
+                self.listener_lanes.clear();
+            }
+            if sync_lanes(
+                &mut self.listener_lanes,
+                &self.listener_chain,
+                pairs,
+                &self.config,
+            )
+            .is_err()
+            {
+                self.listener_lanes.clear();
+            }
         }
         configure_chains(
             &mut self.listener_chain,
@@ -806,31 +1178,52 @@ impl Mixer {
     /// The reverb zones from the frame packet: none (kind 0) removes the zone reverb; the same
     /// `id` keeps its histories and retunes it when its parameters changed.
     pub fn update_zone(&mut self, d: &AudioFilterDescriptor, measured_startup: bool) {
+        self.update_zone_prepared(d, measured_startup, None, None);
+    }
+
+    /// Like [`Self::update_zone`], installing a caller-preallocated [`ZoneReverb`] and retiring
+    /// any displaced or unused [`ZoneReverb`] off the real-time audio thread.
+    pub(crate) fn update_zone_prepared(
+        &mut self,
+        d: &AudioFilterDescriptor,
+        measured_startup: bool,
+        prepared: Option<Box<ZoneReverb>>,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+    ) {
+        let retire_zone = |zone: Option<Box<ZoneReverb>>| {
+            if let (Some(retire), Some(zone)) = (retire, zone) {
+                retire.push(crate::queue::RetiredPayload::ZoneReverb(zone));
+            }
+        };
         if d.kind != filter_kind::REVERB {
-            self.zone = None;
+            retire_zone(prepared);
+            retire_zone(self.zone.take());
             return;
         }
         for source in self.sources.values() {
             say_plugin_zone_send(source);
         }
         if !d.reverb.iter().all(|v| v.is_finite()) {
+            retire_zone(prepared);
             if self.zone_rejected != Some(d.id) {
                 tracing::error!(
                     "AudioReverbZone parameters must be finite; the reverb zones are silent"
                 );
             }
             self.zone_rejected = Some(d.id);
-            self.zone = None;
+            retire_zone(self.zone.take());
             return;
         }
         self.zone_rejected = None;
         let spec = sfx_spec(&d.reverb);
         let rate = self.config.sample_rate;
+        let buffer = self.config.buffer_size.max(1);
         if let Some(zone) = &mut self.zone
             && zone.id == d.id
             && zone.measured_startup == measured_startup
-            && zone.reverb.configuration() == (rate, self.config.buffer_size.max(1))
+            && zone.reverb.configuration() == (rate, buffer)
         {
+            retire_zone(prepared);
             if zone.spec != spec {
                 if measured_startup {
                     zone.reverb.tune(&spec);
@@ -841,28 +1234,29 @@ impl Mixer {
             }
             return;
         }
-        self.zone = match SfxReverb::with_measured_response(
-            rate,
-            self.config.buffer_size,
-            measured_startup,
-        ) {
-            Ok(mut reverb) => {
-                if measured_startup {
-                    reverb.initialize_zone_return();
+        let next_zone = match prepared {
+            Some(mut zone)
+                if zone.id == d.id
+                    && zone.measured_startup == measured_startup
+                    && zone.reverb.configuration() == (rate, buffer) =>
+            {
+                if zone.spec != spec {
+                    if measured_startup {
+                        zone.reverb.tune(&spec);
+                    } else {
+                        zone.reverb.tune_immediate(&spec);
+                    }
+                    zone.spec = spec;
                 }
-                reverb.tune(&spec);
-                Some(ZoneReverb {
-                    id: d.id,
-                    measured_startup,
-                    spec,
-                    reverb,
-                })
+                Some(zone)
             }
-            Err(error) => {
-                tracing::error!("AudioReverbZone reverb unavailable: {error:#}");
-                None
+            other => {
+                retire_zone(other);
+                prepare_zone_reverb(d, rate, self.config.buffer_size, measured_startup)
             }
         };
+        let old = std::mem::replace(&mut self.zone, next_zone);
+        retire_zone(old);
     }
 
     pub(crate) fn output_data_from_ring(
@@ -1064,17 +1458,15 @@ impl Mixer {
                         // Reserve the furthest read plus one complete read-ahead chunk. Trimming
                         // can only reduce this bound; preparation performs no PCM reads.
                         let retained = (voice.position - stream.base as f64).max(0.0);
-                        let needed = ((retained + frames as f64 * step.abs()).ceil()
+                        let needed_frames = ((retained + frames as f64 * step.abs()).ceil()
                             + STREAM_CHUNK as f64
-                            + 2.0)
-                            * channels as f64;
+                            + 2.0) as usize;
+                        let needed = needed_frames as f64 * channels as f64;
                         anyhow::ensure!(
                             needed.is_finite() && needed <= capture::MAX_SAMPLES as f64,
                             "closing streamed output exceeds the supported allocation limit"
                         );
-                        stream
-                            .buffer
-                            .try_reserve((needed as usize).saturating_sub(stream.buffer.len()))?;
+                        stream.prepare_ring(needed_frames, channels)?;
                         prepare(STREAM_CHUNK.min(clip_frames).max(1) * channels)?;
                         prepare((clip_frames % STREAM_CHUNK) * channels)?;
                         prepare(
@@ -1266,7 +1658,7 @@ impl Mixer {
         for chunk in block.chunks(BLOCK * channels) {
             let frames = chunk.len() / channels;
             fold(chunk, &mut self.mix[..frames * 2], None);
-            self.listener_output.push(&self.mix[..frames * 2]);
+            self.push_ring(&self.listener_output, &self.mix[..frames * 2]);
         }
         self.capture_listener_batch = false;
     }
@@ -1401,7 +1793,7 @@ impl Mixer {
             }
         }
         if !self.capture_listener_batch {
-            self.listener_output.push(&self.mix[..n * 2]);
+            self.push_ring(&self.listener_output, &self.mix[..n * 2]);
         }
         deferred
     }

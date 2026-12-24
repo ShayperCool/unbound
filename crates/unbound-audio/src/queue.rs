@@ -5,7 +5,11 @@
 //! node pool). The audio thread drains commands once per render quantum with zero heap
 //! allocations and zero deallocations on the hot path.
 use super::{
-    mixer::{SharedRing, Source, SourceParams},
+    mixer::{
+        FilterChain, PreparedFilterSet, PreparedSourceResources, SharedRing, Source, SourceFilter,
+        SourceParams, StreamState, ZoneReverb,
+    },
+    plugin::PluginInstance,
     protocol::{AudioFilterDescriptor, AudioSourceCommand, Callback},
     spatial,
 };
@@ -70,7 +74,9 @@ pub(crate) struct FrameUpdate {
     pub flags: i32,
     pub listener_plan: u64,
     pub listener_filters: Result<Vec<AudioFilterDescriptor>, String>,
+    pub prepared_listener_filters: Option<Box<PreparedFilterSet>>,
     pub zone: AudioFilterDescriptor,
+    pub prepared_zone: Option<Box<ZoneReverb>>,
 }
 
 /// Commands sent from the main thread or re-entrant callbacks to the mixer without locking it.
@@ -79,10 +85,15 @@ pub(crate) enum AudioCommand {
         handle: u64,
         params: SourceParams,
         output_ring: Option<SharedRing>,
+        prepared: Option<Box<PreparedSourceResources>>,
     },
     SourceCommand {
         handle: u64,
         command: AudioSourceCommand,
+        prepared_stream: Option<Box<StreamState>>,
+        prepared_spatializer: Option<(PluginInstance, usize)>,
+        prepared_ambisonic: Option<(PluginInstance, usize)>,
+        prepared_buffers: Option<Box<PreparedSourceResources>>,
     },
     ReleaseSource {
         handle: u64,
@@ -90,6 +101,8 @@ pub(crate) enum AudioCommand {
     SourceSetSpatialize {
         handle: u64,
         spatialize: bool,
+        prepared_spatializer: Option<(PluginInstance, usize)>,
+        prepared_buffers: Option<Box<PreparedSourceResources>>,
     },
     AttachOutputRing {
         handle: u64,
@@ -112,6 +125,15 @@ pub(crate) enum RetiredPayload {
     Params(SourceParams),
     Filters(Result<Vec<AudioFilterDescriptor>, String>),
     Ring(SharedRing),
+    ZoneReverb(Box<ZoneReverb>),
+    Plugin(PluginInstance),
+    FilterChain(Vec<SourceFilter>),
+    FilterLanes(Vec<FilterChain>),
+    EchoHistory(Vec<[i16; 2]>),
+    VecF32(Vec<f32>),
+    Stream(Box<StreamState>),
+    PreparedFilters(Box<PreparedFilterSet>),
+    PreparedSource(Box<PreparedSourceResources>),
 }
 
 /// Result of a single non-blocking pop from [`LockFreeQueue`].
@@ -124,7 +146,7 @@ pub(crate) enum Pop<T> {
 
 const POOL_CAP: usize = 1024;
 const POOL_MASK: usize = POOL_CAP - 1;
-const POOL_PREALLOC: usize = 128;
+const POOL_PREALLOC: usize = 256;
 
 struct Node<T> {
     next: AtomicPtr<Node<T>>,

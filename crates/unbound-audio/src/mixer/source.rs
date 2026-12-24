@@ -617,7 +617,7 @@ pub(super) struct CompletedVoice {
 }
 
 #[derive(Debug)]
-pub(super) struct Voice {
+pub(crate) struct Voice {
     pub(super) clip: u64,
     /// In clip frames; for a streamed clip, frames played since it started.
     pub(super) position: f64,
@@ -639,7 +639,7 @@ pub(super) struct Voice {
     pub(super) fade_delta: Matrix,
     /// Accumulated gain for the next sample.
     pub(super) fade_matrix: Matrix,
-    pub(super) stream: Option<StreamState>,
+    pub(super) stream: Option<Box<StreamState>>,
     pub(super) zone_send: ZoneSendState,
     /// Set after the first rendered frame; gain changes do not make a voice new again.
     pub(super) rendered: bool,
@@ -806,7 +806,166 @@ impl Source {
     }
 }
 
+/// Pre-allocated per-source DSP/filter/plugin/scratch resources constructed on the calling
+/// thread so applying `UpdateSource` / `SourceCommand` / `SourceSetSpatialize` inside
+/// `drain_commands_locked` performs zero heap allocations and zero deallocations on the
+/// real-time audio thread.
+pub(crate) struct PreparedSourceResources {
+    pub(crate) config_rate: u32,
+    pub(crate) config_buffer: u32,
+    pub(crate) config_channels: usize,
+    pub(crate) filters: Option<PreparedFilterSet>,
+    pub(crate) spatializer: Option<(PluginInstance, usize)>,
+    pub(crate) bypass_dry: Vec<f32>,
+    pub(crate) layout_scratch: Vec<f32>,
+    pub(crate) filtered: Vec<f32>,
+    pub(crate) gen_current: Vec<f32>,
+    pub(crate) gen_next: Vec<f32>,
+    pub(crate) filtered_extra: Vec<f32>,
+    pub(crate) bypass_extra: Vec<f32>,
+    pub(crate) plugin_in: Vec<f32>,
+    pub(crate) plugin_out: Vec<f32>,
+    pub(crate) ambi_in: Vec<f32>,
+    pub(crate) ambi_out: Vec<f32>,
+}
+
+impl PreparedSourceResources {
+    /// Pre-allocates the scratch buffers that `Source::reserve_buffers` / `update_source` would
+    /// otherwise allocate on the audio thread.
+    pub(crate) fn with_buffers(
+        config: &MixerConfig,
+        want_filter_buffers: bool,
+        want_spatializer_buffers: bool,
+        want_ambisonic_buffers: bool,
+    ) -> Self {
+        let channels = config.output_channels();
+        let frames = config.buffer_size.max(1) as usize;
+        let block_frames = config.buffer_size.max(BLOCK as u32) as usize;
+        let pairs = config.extra_pairs();
+        let want_common = want_filter_buffers || want_spatializer_buffers || want_ambisonic_buffers;
+        let want_plugin = want_spatializer_buffers || want_ambisonic_buffers;
+        let plugin_len = if want_plugin {
+            frames * channels.max(2)
+        } else {
+            0
+        };
+        let ambi_len = if want_ambisonic_buffers {
+            frames * MAX_INPUT_CHANNELS.max(MAX_OUTPUT_CHANNELS)
+        } else {
+            0
+        };
+        Self {
+            config_rate: config.sample_rate,
+            config_buffer: config.buffer_size,
+            config_channels: channels,
+            filters: None,
+            spatializer: None,
+            bypass_dry: if want_filter_buffers {
+                vec![0.0; block_frames * 2]
+            } else {
+                Vec::new()
+            },
+            layout_scratch: if want_common {
+                Vec::with_capacity(block_frames * channels)
+            } else {
+                Vec::new()
+            },
+            filtered: if want_common {
+                Vec::with_capacity(frames * 2)
+            } else {
+                Vec::new()
+            },
+            gen_current: if want_common {
+                Vec::with_capacity(frames * channels)
+            } else {
+                Vec::new()
+            },
+            gen_next: if want_common {
+                Vec::with_capacity(frames * channels)
+            } else {
+                Vec::new()
+            },
+            filtered_extra: if want_common && pairs > 0 {
+                vec![0.0; pairs * frames * 2]
+            } else {
+                Vec::new()
+            },
+            bypass_extra: if want_common && pairs > 0 {
+                vec![0.0; pairs * block_frames * 2]
+            } else {
+                Vec::new()
+            },
+            plugin_in: if plugin_len > 0 {
+                vec![0.0; plugin_len]
+            } else {
+                Vec::new()
+            },
+            plugin_out: if plugin_len > 0 {
+                vec![0.0; plugin_len]
+            } else {
+                Vec::new()
+            },
+            ambi_in: if ambi_len > 0 {
+                vec![0.0; ambi_len]
+            } else {
+                Vec::new()
+            },
+            ambi_out: if ambi_len > 0 {
+                vec![0.0; ambi_len]
+            } else {
+                Vec::new()
+            },
+        }
+    }
+}
+
 impl Source {
+    /// Installs caller-preallocated scratch buffers whose capacity exceeds this source's current
+    /// buffers, retiring any displaced non-empty buffers off the real-time audio thread.
+    pub(super) fn install_prepared_buffers(
+        &mut self,
+        prep: &mut PreparedSourceResources,
+        config: &MixerConfig,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+    ) {
+        if prep.config_rate != config.sample_rate
+            || prep.config_buffer != config.buffer_size
+            || prep.config_channels != config.output_channels()
+        {
+            return;
+        }
+        let swap_cap = |dst: &mut Vec<f32>, src: &mut Vec<f32>, keep_len: bool| {
+            let needs_replace = if keep_len {
+                dst.len() < src.len()
+            } else {
+                dst.capacity() < src.capacity()
+            };
+            if needs_replace && src.capacity() > 0 {
+                if !keep_len && !dst.is_empty() && src.capacity() >= dst.len() {
+                    src.clear();
+                    src.extend_from_slice(dst);
+                }
+                let old = std::mem::replace(dst, std::mem::take(src));
+                if old.capacity() > 0
+                    && let Some(retire) = retire
+                {
+                    retire.push(crate::queue::RetiredPayload::VecF32(old));
+                }
+            }
+        };
+        swap_cap(&mut self.bypass_dry, &mut prep.bypass_dry, true);
+        swap_cap(&mut self.layout_scratch, &mut prep.layout_scratch, false);
+        swap_cap(&mut self.filtered, &mut prep.filtered, false);
+        swap_cap(&mut self.generator.current, &mut prep.gen_current, false);
+        swap_cap(&mut self.generator.next, &mut prep.gen_next, false);
+        swap_cap(&mut self.filtered_extra, &mut prep.filtered_extra, true);
+        swap_cap(&mut self.bypass_extra, &mut prep.bypass_extra, true);
+        swap_cap(&mut self.plugin_in, &mut prep.plugin_in, true);
+        swap_cap(&mut self.plugin_out, &mut prep.plugin_out, true);
+        swap_cap(&mut self.ambi_in, &mut prep.ambi_in, true);
+        swap_cap(&mut self.ambi_out, &mut prep.ambi_out, true);
+    }
+
     pub(super) fn tracked_stream_tokens(&self) -> usize {
         usize::from(self.main.as_ref().is_some_and(|v| v.stream_token != 0))
             + usize::from(
@@ -1035,6 +1194,17 @@ impl Source {
 
     pub(super) fn active(&self) -> bool {
         self.main.as_ref().is_some_and(|v| !v.paused) || self.one_shots.iter().any(|v| !v.paused)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn main_stream_ring_stats(&self) -> Option<(usize, usize, usize)> {
+        self.main.as_ref()?.stream.as_ref().map(|s| {
+            (
+                s.ring_capacity_frames(),
+                s.ring_read_frame(),
+                s.ring_len_frames(),
+            )
+        })
     }
 }
 
@@ -1292,6 +1462,7 @@ pub(super) fn voice_finishes_before(
 pub(super) fn render_ambisonic_voice_locked(
     voice: &mut Voice,
     clip_store: &RwLock<ClipStore>,
+    nonblocking: bool,
     n: usize,
     t0: u64,
     pitch: PlaybackPitch,
@@ -1305,7 +1476,7 @@ pub(super) fn render_ambisonic_voice_locked(
 ) -> Option<u64> {
     if voice.stream.is_some() {
         let clip = {
-            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            let store = read_clip_store_guard(clip_store, nonblocking)?;
             store.clips.get(&voice.clip).map(stream_clip_snapshot)
         };
         let clip = clip.as_ref()?;
@@ -1324,7 +1495,7 @@ pub(super) fn render_ambisonic_voice_locked(
             callback,
         );
     }
-    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+    let store = read_clip_store_guard(clip_store, nonblocking)?;
     let clip = store.clips.get(&voice.clip)?;
     render_ambisonic_voice(
         voice,
@@ -1509,6 +1680,7 @@ pub(super) fn voice_target(
 pub(super) fn render_voice_locked(
     voice: &mut Voice,
     clip_store: &RwLock<ClipStore>,
+    nonblocking: bool,
     n: usize,
     t0: u64,
     pitch: PlaybackPitch,
@@ -1527,7 +1699,7 @@ pub(super) fn render_voice_locked(
 ) -> Option<u64> {
     if voice.stream.is_some() {
         let clip = {
-            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            let store = read_clip_store_guard(clip_store, nonblocking)?;
             store.clips.get(&voice.clip).map(stream_clip_snapshot)
         };
         return render_voice(
@@ -1551,7 +1723,7 @@ pub(super) fn render_voice_locked(
             extra,
         );
     }
-    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+    let store = read_clip_store_guard(clip_store, nonblocking)?;
     render_voice(
         voice,
         store.clips.get(&voice.clip),
@@ -1579,6 +1751,7 @@ pub(super) fn render_voice_locked(
 pub(super) fn render_one_shot_voices(
     source: &mut Source,
     clip_store: &RwLock<ClipStore>,
+    nonblocking: bool,
     out: &mut [f32],
     n: usize,
     t0: u64,
@@ -1596,7 +1769,10 @@ pub(super) fn render_one_shot_voices(
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
     source.one_shots.retain_mut(|voice| {
         let target_info = {
-            let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+            let Some(store) = read_clip_store_guard(clip_store, nonblocking) else {
+                // Contended clip store on the RT thread: keep voice intact and retry next block.
+                return true;
+            };
             voice_target(&gains, store.clips.get(&voice.clip))
         };
         let Some((target, entries, inputs)) = target_info else {
@@ -1614,6 +1790,7 @@ pub(super) fn render_one_shot_voices(
         let finished = render_voice_locked(
             voice,
             clip_store,
+            nonblocking,
             n,
             t0,
             pitch,
@@ -1651,6 +1828,7 @@ pub(super) fn render_one_shot_voices(
 pub(super) fn render_source_voices(
     source: &mut Source,
     clip_store: &RwLock<ClipStore>,
+    nonblocking: bool,
     out: &mut [f32],
     n: usize,
     t0: u64,
@@ -1667,11 +1845,15 @@ pub(super) fn render_source_voices(
     let mut finished_at: Option<u64> = None;
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+    let mut store_contended = false;
     let main_target = source.main.as_ref().and_then(|voice| {
-        let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = read_clip_store_guard(clip_store, nonblocking) else {
+            store_contended = true;
+            return None;
+        };
         voice_target(&gains, store.clips.get(&voice.clip))
     });
-    if source.main.is_some() && main_target.is_none() {
+    if source.main.is_some() && main_target.is_none() && !store_contended {
         let rejected_token = source.main.take().map_or(0, |v| v.stream_token);
         source.pending_position = 0.0;
         source.saved_seek_position = 0.0;
@@ -1690,6 +1872,7 @@ pub(super) fn render_source_voices(
         if let Some(end) = render_voice_locked(
             main,
             clip_store,
+            nonblocking,
             n,
             t0,
             pitch,
@@ -1708,8 +1891,11 @@ pub(super) fn render_source_voices(
         ) {
             finished_at = Some(end);
             let end_position = if stream_completion {
-                let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
-                main.completion_position(store.clips.get(&main.clip))
+                if let Some(store) = read_clip_store_guard(clip_store, nonblocking) {
+                    main.completion_position(store.clips.get(&main.clip))
+                } else {
+                    main.completion_position(None)
+                }
             } else {
                 main.position
             };
@@ -1732,6 +1918,7 @@ pub(super) fn render_source_voices(
     let shots_end = render_one_shot_voices(
         source,
         clip_store,
+        nonblocking,
         out,
         n,
         t0,
@@ -2666,17 +2853,46 @@ impl Mixer {
     /// `spatialize = false; spatialize = true;` transitions release the previous spatializer DSP
     /// before attaching the currently selected spatializer plugin.
     pub fn source_set_spatialize(&mut self, handle: u64, spatialize: bool) {
+        self.source_set_spatialize_prepared(handle, spatialize, None, None, None);
+    }
+
+    /// Zero-allocation / zero-deallocation variant of [`Self::source_set_spatialize`] for the
+    /// real-time audio thread: installs caller-prepared plugin instance & scratch buffers and
+    /// retires displaced or unused heap payloads to `retire`.
+    pub(crate) fn source_set_spatialize_prepared(
+        &mut self,
+        handle: u64,
+        spatialize: bool,
+        mut prepared_spatializer: Option<(PluginInstance, usize)>,
+        mut prepared_buffers: Option<Box<PreparedSourceResources>>,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+    ) {
         self.prepare_source(handle);
         let active_def = spatialize
             .then(|| self.plugins.active_spatializer())
             .flatten();
+        let active_id = active_def
+            .as_ref()
+            .map(|def| std::sync::Arc::as_ptr(def) as usize);
         let config = self.config;
         let zone_exists = self.zone.is_some();
         let source = self.sources.entry(handle).or_default();
         // Changing `spatialize` tries a plugin that failed to create again.
         source.spatializer_failed = None;
+        if let Some(prep) = prepared_buffers.as_deref_mut() {
+            source.install_prepared_buffers(prep, &config, retire);
+        }
         if spatialize {
             source.params.flags |= source_flags::SPATIALIZE;
+            if source.spatializer_dsp.is_none()
+                && let Some((inst, id)) = prepared_spatializer.take()
+            {
+                if active_id == Some(id) {
+                    source.spatializer_dsp = Some(inst);
+                } else if let Some(retire) = retire {
+                    retire.push(crate::queue::RetiredPayload::Plugin(inst));
+                }
+            }
             source.attach_spatializer(active_def, &config);
             say_generator_spatializer(source);
             if zone_exists {
@@ -2684,11 +2900,25 @@ impl Mixer {
             }
         } else {
             source.params.flags &= !source_flags::SPATIALIZE;
-            source.spatializer_dsp = None;
+            if let Some(old_dsp) = source.spatializer_dsp.take()
+                && let Some(retire) = retire
+            {
+                retire.push(crate::queue::RetiredPayload::Plugin(old_dsp));
+            }
             if !source.params.has(source_flags::FILTER) && source.ambisonic_dsp.is_none() {
                 source.filtered.clear();
                 source.filtered_offset = 0;
             }
+        }
+        if let Some((unused, _)) = prepared_spatializer
+            && let Some(retire) = retire
+        {
+            retire.push(crate::queue::RetiredPayload::Plugin(unused));
+        }
+        if let Some(prep) = prepared_buffers
+            && let Some(retire) = retire
+        {
+            retire.push(crate::queue::RetiredPayload::PreparedSource(prep));
         }
     }
 
@@ -2821,21 +3051,28 @@ impl Mixer {
     }
 
     /// Snapshots only sources whose published state may have changed since the last publish into
-    /// `out` under a lazy `clip_store.read()`, releasing `clip_store` before returning so callers
-    /// never nest `PublishedState` and `ClipStore`.
+    /// `out` under a lazy `clip_store` read, releasing `clip_store` before returning so callers
+    /// never nest `PublishedState` and `ClipStore`. Returns `false` if `rt_nonblocking` is active
+    /// and `clip_store` is contended.
     pub(crate) fn snapshot_source_states_changed(
         &mut self,
         out: &mut Vec<PublishedSourceSnapshot>,
-    ) {
+    ) -> bool {
         out.clear();
         let frames = self.frames;
+        let nonblocking = self.rt_nonblocking;
         let mut store_guard = None;
         for (&handle, source) in &mut self.sources {
             if !source.needs_publish_check() {
                 continue;
             }
-            let store = store_guard
-                .get_or_insert_with(|| self.clip_store.read().unwrap_or_else(|e| e.into_inner()));
+            if store_guard.is_none() {
+                let Some(guard) = read_clip_store_guard(&self.clip_store, nonblocking) else {
+                    return false;
+                };
+                store_guard = Some(guard);
+            }
+            let store = store_guard.as_ref().unwrap();
             let snap = Self::build_source_snapshot(frames, handle, source, &store.clips);
             source.state_may_have_changed = false;
             if source
@@ -2847,23 +3084,27 @@ impl Mixer {
                 out.push(snap);
             }
         }
+        true
     }
 
-    /// Snapshots only the listed `handles` into `out` under `clip_store.read()`. When `force_emit`
+    /// Snapshots only the listed `handles` into `out` under `clip_store` read. When `force_emit`
     /// is true (e.g. after draining commands whose optimistic state was written on the control
     /// thread), every live listed handle is emitted even if its state matches `last_published`.
+    /// Returns `false` if `rt_nonblocking` is active and `clip_store` is contended.
     pub(crate) fn snapshot_source_states_for_handles(
         &mut self,
         handles: &[u64],
         force_emit: bool,
         out: &mut Vec<PublishedSourceSnapshot>,
-    ) {
+    ) -> bool {
         out.clear();
         if handles.is_empty() {
-            return;
+            return true;
         }
         let frames = self.frames;
-        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = read_clip_store_guard(&self.clip_store, self.rt_nonblocking) else {
+            return false;
+        };
         for &handle in handles {
             let Some(source) = self.sources.get_mut(&handle) else {
                 continue;
@@ -2879,6 +3120,7 @@ impl Mixer {
                 out.push(snap);
             }
         }
+        true
     }
 
     /// Snapshots one live source handle under `clip_store.read()` and updates its cached
@@ -2925,17 +3167,41 @@ impl Mixer {
     pub(crate) fn update_source_replacing(
         &mut self,
         handle: u64,
+        params: SourceParams,
+    ) -> (i32, Option<SourceParams>) {
+        self.update_source_prepared(handle, params, None, None)
+    }
+
+    /// Zero-allocation / zero-deallocation source update for the real-time audio thread:
+    /// installs caller-prepared filter DSP objects, plugin instances, and scratch buffers, and
+    /// retires displaced or unused heap payloads to `retire`.
+    pub(crate) fn update_source_prepared(
+        &mut self,
+        handle: u64,
         mut params: SourceParams,
+        mut prepared: Option<Box<PreparedSourceResources>>,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
     ) -> (i32, Option<SourceParams>) {
         self.prepare_source(handle);
         let rate = self.config.sample_rate;
+        let buffer = self.config.buffer_size;
+        let pairs = self.config.extra_pairs();
+        let config = self.config;
+        let active_spat_def = self.plugins.active_spatializer();
+        let active_spat_id = active_spat_def
+            .as_ref()
+            .map(|def| std::sync::Arc::as_ptr(def) as usize);
         let source = self.sources.entry(handle).or_default();
         source.state_may_have_changed = true;
+        if let Some(prep) = prepared.as_deref_mut() {
+            source.install_prepared_buffers(prep, &config, retire);
+        }
         if params.has(source_flags::FILTER) || !params.filters.is_empty() {
-            source
-                .bypass_dry
-                .resize(self.config.buffer_size.max(BLOCK as u32) as usize * 2, 0.0);
-            source.reserve_buffers(&self.config);
+            let bypass_len = config.buffer_size.max(BLOCK as u32) as usize * 2;
+            if source.bypass_dry.len() < bypass_len {
+                source.bypass_dry.resize(bypass_len, 0.0);
+            }
+            source.reserve_buffers(&config);
         }
         if params.has(source_flags::KEEP_OUTPUT) && source.output.is_none() {
             source.output = Some(SharedRing::new());
@@ -2946,49 +3212,131 @@ impl Mixer {
             tracing::error!("AudioSource {handle}: filter components rejected: {error}");
             params.filters = source.params.filters.clone();
         } else if params.filters != source.params.filters {
-            if let Err(error) =
-                FilterChain::validate(&params.filters, rate, self.config.buffer_size)
-            {
+            if let Err(error) = FilterChain::validate(&params.filters, rate, buffer) {
                 tracing::error!("AudioSource {handle}: filter components rejected: {error:#}");
                 params.filters = source.params.filters.clone();
-            } else if let Err(error) = source.chain.apply(
-                &params.filters,
-                rate,
-                self.config.buffer_size,
-                params.has(source_flags::EFFECT_TRANSITIONS),
-            ) {
-                tracing::error!("AudioSource {handle}: filter components dropped: {error:#}");
-                params.filters = Vec::new();
             } else {
-                // The extra channel pairs take the same components, each keeping its state;
-                // a pair that cannot rebuilds every pair from the front chain.
-                let failed = source.lanes.iter_mut().any(|lane| {
-                    lane.apply(
-                        &params.filters,
-                        rate,
-                        self.config.buffer_size,
-                        params.has(source_flags::EFFECT_TRANSITIONS),
-                    )
-                    .is_err()
-                });
-                if failed {
-                    source.lanes.clear();
+                let transitions = params.has(source_flags::EFFECT_TRANSITIONS);
+                let mut applied_prepared = false;
+                if let Some(prep) = prepared.as_deref_mut()
+                    && let Some(mut fprep) = prep.filters.take()
+                {
+                    if fprep.config_rate == rate
+                        && fprep.config_buffer == buffer
+                        && fprep.extra_pairs == pairs
+                    {
+                        let main_vec = std::mem::take(&mut fprep.main_vec);
+                        if let Err(error) = source.chain.apply_prepared(
+                            &params.filters,
+                            rate,
+                            buffer,
+                            transitions,
+                            main_vec,
+                            &mut fprep.main_new,
+                            &mut fprep.spare_echo_histories,
+                            retire,
+                        ) {
+                            tracing::error!(
+                                "AudioSource {handle}: filter components dropped: {error:#}"
+                            );
+                            params.filters = Vec::new();
+                        } else {
+                            if source.lanes.len() != pairs {
+                                let old_lanes = std::mem::replace(
+                                    &mut source.lanes,
+                                    std::mem::take(&mut fprep.lanes_outer),
+                                );
+                                if let Some(retire) = retire
+                                    && old_lanes.capacity() > 0
+                                {
+                                    retire
+                                        .push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                                }
+                            }
+                            let mut failed = false;
+                            for (i, lane) in source.lanes.iter_mut().enumerate() {
+                                let lane_vec = fprep
+                                    .lane_vecs
+                                    .get_mut(i)
+                                    .map(std::mem::take)
+                                    .unwrap_or_default();
+                                let mut empty_new = Vec::new();
+                                let mut empty_spares = Vec::new();
+                                let lane_new = fprep.lane_new.get_mut(i).unwrap_or(&mut empty_new);
+                                let lane_spares = fprep
+                                    .lane_spare_echo_histories
+                                    .get_mut(i)
+                                    .unwrap_or(&mut empty_spares);
+                                if lane
+                                    .apply_prepared(
+                                        &params.filters,
+                                        rate,
+                                        buffer,
+                                        transitions,
+                                        lane_vec,
+                                        lane_new,
+                                        lane_spares,
+                                        retire,
+                                    )
+                                    .is_err()
+                                {
+                                    failed = true;
+                                    break;
+                                }
+                            }
+                            if failed {
+                                let old_lanes = std::mem::take(&mut source.lanes);
+                                if let Some(retire) = retire
+                                    && old_lanes.capacity() > 0
+                                {
+                                    retire
+                                        .push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                                }
+                            }
+                        }
+                        applied_prepared = true;
+                    }
+                    // Put remaining unused fields back into `prep.filters` so retiring `prepared`
+                    // drops them off the audio thread without an extra Box allocation.
+                    prep.filters = Some(fprep);
+                }
+                if !applied_prepared {
+                    if let Err(error) =
+                        source
+                            .chain
+                            .apply(&params.filters, rate, buffer, transitions)
+                    {
+                        tracing::error!(
+                            "AudioSource {handle}: filter components dropped: {error:#}"
+                        );
+                        params.filters = Vec::new();
+                    } else {
+                        // The extra channel pairs take the same components, each keeping its
+                        // state; a pair that cannot rebuilds every pair from the front chain.
+                        let failed = source.lanes.iter_mut().any(|lane| {
+                            lane.apply(&params.filters, rate, buffer, transitions)
+                                .is_err()
+                        });
+                        if failed {
+                            source.lanes.clear();
+                        }
+                    }
                 }
             }
         }
-        if let Err(error) = sync_lanes(
-            &mut source.lanes,
-            &source.chain,
-            self.config.extra_pairs(),
-            &self.config,
-        ) {
+        if let Err(error) = sync_lanes(&mut source.lanes, &source.chain, pairs, &config) {
             tracing::error!("AudioSource {handle}: surround components dropped: {error:#}");
-            source.lanes.clear();
+            let old_lanes = std::mem::take(&mut source.lanes);
+            if let Some(retire) = retire
+                && old_lanes.capacity() > 0
+            {
+                retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+            }
         }
         configure_chains(
             &mut source.chain,
             &mut source.lanes,
-            &self.config,
+            &config,
             params.has(source_flags::SURROUND_EFFECTS),
         );
         let previous_params = std::mem::replace(&mut source.params, params);
@@ -3000,15 +3348,34 @@ impl Mixer {
         .then_some(previous_params);
         source.cached_spatial_epoch = 0;
         if source.params.has(source_flags::SPATIALIZE) {
-            source.attach_spatializer(self.plugins.active_spatializer(), &self.config);
+            if source.spatializer_dsp.is_none()
+                && let Some(prep) = prepared.as_deref_mut()
+                && let Some((inst, id)) = prep.spatializer.take()
+            {
+                if active_spat_id == Some(id) && source.spatializer_failed != Some(id) {
+                    source.spatializer_dsp = Some(inst);
+                } else {
+                    prep.spatializer = Some((inst, id));
+                }
+            }
+            source.attach_spatializer(active_spat_def, &config);
             say_generator_spatializer(source);
         } else {
-            source.spatializer_dsp = None;
+            if let Some(old_dsp) = source.spatializer_dsp.take()
+                && let Some(retire) = retire
+            {
+                retire.push(crate::queue::RetiredPayload::Plugin(old_dsp));
+            }
             source.spatializer_failed = None;
             if !source.params.has(source_flags::FILTER) && source.ambisonic_dsp.is_none() {
                 source.filtered.clear();
                 source.filtered_offset = 0;
             }
+        }
+        if let Some(prep) = prepared
+            && let Some(retire) = retire
+        {
+            retire.push(crate::queue::RetiredPayload::PreparedSource(prep));
         }
         if self.zone.is_some() {
             say_plugin_zone_send(source);
@@ -3030,19 +3397,21 @@ impl Mixer {
         if !self.defer_stream_completion_callbacks {
             self.completed_stream_tokens.clear();
         }
-        {
-            let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = read_clip_store_guard(&self.clip_store, self.rt_nonblocking) {
             if source
                 .main
                 .as_ref()
                 .is_some_and(|voice| rejects(store.clips.get(&voice.clip)))
             {
-                if let Some(main) = source.main.take()
-                    && main.stream_token != 0
-                {
-                    self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
-                    self.completed_stream_tokens
-                        .push((handle, main.stream_token));
+                if let Some(mut main) = source.main.take() {
+                    if main.stream_token != 0 {
+                        self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
+                        self.completed_stream_tokens
+                            .push((handle, main.stream_token));
+                    }
+                    if let (Some(retire), Some(stream)) = (retire, main.stream.take()) {
+                        retire.push(crate::queue::RetiredPayload::Stream(stream));
+                    }
                 }
                 source.pending_position = 0.0;
                 source.saved_seek_position = 0.0;
@@ -3054,7 +3423,7 @@ impl Mixer {
                 }
                 rejected = true;
             }
-            source.one_shots.retain(|voice| {
+            source.one_shots.retain_mut(|voice| {
                 let keep = !rejects(store.clips.get(&voice.clip));
                 if !keep {
                     rejected = true;
@@ -3062,6 +3431,9 @@ impl Mixer {
                         self.tracked_stream_tokens = self.tracked_stream_tokens.saturating_sub(1);
                         self.completed_stream_tokens
                             .push((handle, voice.stream_token));
+                    }
+                    if let (Some(retire), Some(stream)) = (retire, voice.stream.take()) {
+                        retire.push(crate::queue::RetiredPayload::Stream(stream));
                     }
                 }
                 keep
@@ -3112,7 +3484,9 @@ impl Mixer {
             self.config.speaker_mode,
         );
         let has_active_ambi = self.plugins.active_ambisonic().is_some();
-        let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = read_clip_store_guard(&self.clip_store, self.rt_nonblocking) else {
+            return 0;
+        };
         let rejects = |handle| {
             let clip = store.clips.get(&handle);
             if has_active_ambi && clip.is_some_and(|c| c.ambisonic) {
@@ -3138,7 +3512,50 @@ impl Mixer {
 
     /// Reports admission before a later render can change the source's voice counts.
     pub fn command(&mut self, handle: u64, cmd: &AudioSourceCommand) -> bool {
+        self.command_prepared(handle, cmd, None, None, None, None, None)
+    }
+
+    /// Zero-allocation / zero-deallocation variant of [`Self::command`] for the real-time audio
+    /// thread: consumes caller-prepared stream ring buffer, plugin instances, and scratch buffers,
+    /// and retires any displaced or unused heap payloads to `retire`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn command_prepared(
+        &mut self,
+        handle: u64,
+        cmd: &AudioSourceCommand,
+        mut prepared_stream: Option<Box<StreamState>>,
+        mut prepared_spatializer: Option<(PluginInstance, usize)>,
+        mut prepared_ambisonic: Option<(PluginInstance, usize)>,
+        mut prepared_buffers: Option<Box<PreparedSourceResources>>,
+        retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+    ) -> bool {
+        let retire_unused =
+            |stream: Option<Box<StreamState>>,
+             spat: Option<(PluginInstance, usize)>,
+             ambi: Option<(PluginInstance, usize)>,
+             bufs: Option<Box<PreparedSourceResources>>| {
+                if let Some(retire) = retire {
+                    if let Some(s) = stream {
+                        retire.push(crate::queue::RetiredPayload::Stream(s));
+                    }
+                    if let Some((p, _)) = spat {
+                        retire.push(crate::queue::RetiredPayload::Plugin(p));
+                    }
+                    if let Some((p, _)) = ambi {
+                        retire.push(crate::queue::RetiredPayload::Plugin(p));
+                    }
+                    if let Some(b) = bufs {
+                        retire.push(crate::queue::RetiredPayload::PreparedSource(b));
+                    }
+                }
+            };
         if self.command_error(handle, cmd) != 0 {
+            retire_unused(
+                prepared_stream,
+                prepared_spatializer,
+                prepared_ambisonic,
+                prepared_buffers,
+            );
             return false;
         }
         self.prepare_source(handle);
@@ -3147,9 +3564,16 @@ impl Mixer {
         let output_rules = self.output_rules;
         let callback = self.callback;
         let active_ambi_def = self.plugins.active_ambisonic();
+        let active_ambi_id = active_ambi_def
+            .as_ref()
+            .map(|def| std::sync::Arc::as_ptr(def) as usize);
         let active_spat_def = self.plugins.active_spatializer();
+        let active_spat_id = active_spat_def
+            .as_ref()
+            .map(|def| std::sync::Arc::as_ptr(def) as usize);
         let config = self.config;
         let zone_exists = self.zone.is_some();
+        let nonblocking = self.rt_nonblocking;
         let Self {
             sources,
             clip_store,
@@ -3161,6 +3585,9 @@ impl Mixer {
         } = self;
         let source = sources.entry(handle).or_default();
         source.state_may_have_changed = true;
+        if let Some(prep) = prepared_buffers.as_deref_mut() {
+            source.install_prepared_buffers(prep, &config, retire);
+        }
         let deferred = *defer_voice_submission
             || group_nodes
                 .get(&source.params.group)
@@ -3173,6 +3600,12 @@ impl Mixer {
                 output_rules.scheduled_frame(time, rate).max(now)
             }
         };
+        let retire_voice_stream = |voice: &mut Voice| {
+            if let (Some(retire), Some(stream)) = (retire, voice.stream.take()) {
+                retire.push(crate::queue::RetiredPayload::Stream(stream));
+            }
+        };
+        let mut admitted = true;
         match cmd.kind {
             command::PLAY => {
                 // Play on a paused source resumes it (as UnPause does).
@@ -3193,6 +3626,12 @@ impl Mixer {
                     }
                     source.filter_paused = false;
                     source.one_shots.iter_mut().for_each(|v| v.paused = false);
+                    retire_unused(
+                        prepared_stream,
+                        prepared_spatializer,
+                        prepared_ambisonic,
+                        prepared_buffers,
+                    );
                     return true;
                 }
                 source.played = true;
@@ -3210,10 +3649,11 @@ impl Mixer {
                 }
                 let clip_handle = source.params.clip;
                 if clip_handle == 0 && source.params.has(source_flags::FILTER) {
-                    if let Some(old) = source.main.take()
-                        && old.stream_token != 0
-                    {
-                        *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                    if let Some(mut old) = source.main.take() {
+                        if old.stream_token != 0 {
+                            *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                        }
+                        retire_voice_stream(&mut old);
                     }
                     source.generator =
                         GeneratorState::restarted(std::mem::take(&mut source.generator));
@@ -3222,29 +3662,61 @@ impl Mixer {
                     voice.submitted = !deferred;
                     source.main = Some(voice);
                     say_generator_spatializer(source);
+                    retire_unused(
+                        prepared_stream,
+                        prepared_spatializer,
+                        prepared_ambisonic,
+                        prepared_buffers,
+                    );
                     return true;
                 }
                 let clip_meta = {
-                    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
-                    store
-                        .clips
-                        .get(&clip_handle)
-                        .map(|c| (c.frames, c.stream, c.ambisonic, c.disallows_negative_pitch))
+                    read_clip_store_guard(clip_store, nonblocking).and_then(|store| {
+                        store
+                            .clips
+                            .get(&clip_handle)
+                            .map(|c| (c.frames, c.stream, c.ambisonic, c.disallows_negative_pitch))
+                    })
                 };
                 let Some((clip_frames, clip_stream, clip_ambisonic, clip_disallows_negative_pitch)) =
                     clip_meta
                 else {
-                    if let Some(old) = source.main.take()
-                        && old.stream_token != 0
-                    {
-                        *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                    if let Some(mut old) = source.main.take() {
+                        if old.stream_token != 0 {
+                            *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                        }
+                        retire_voice_stream(&mut old);
                     }
+                    retire_unused(
+                        prepared_stream,
+                        prepared_spatializer,
+                        prepared_ambisonic,
+                        prepared_buffers,
+                    );
                     return false;
                 };
                 if source.params.has(source_flags::SPATIALIZE) {
+                    if source.spatializer_dsp.is_none()
+                        && let Some((inst, id)) = prepared_spatializer.take()
+                    {
+                        if active_spat_id == Some(id) && source.spatializer_failed != Some(id) {
+                            source.spatializer_dsp = Some(inst);
+                        } else {
+                            prepared_spatializer = Some((inst, id));
+                        }
+                    }
                     source.attach_spatializer(active_spat_def.clone(), &config);
                 }
                 if clip_ambisonic {
+                    if source.ambisonic_dsp.is_none()
+                        && let Some((inst, id)) = prepared_ambisonic.take()
+                    {
+                        if active_ambi_id == Some(id) && source.ambisonic_failed != Some(id) {
+                            source.ambisonic_dsp = Some(inst);
+                        } else {
+                            prepared_ambisonic = Some((inst, id));
+                        }
+                    }
                     if source.ambisonic_dsp.is_none()
                         && let Some(def) = active_ambi_def.clone()
                     {
@@ -3266,8 +3738,10 @@ impl Mixer {
                         }
                         source.reserve_buffers(&config);
                     }
-                } else {
-                    source.ambisonic_dsp = None;
+                } else if let Some(old_ambi) = source.ambisonic_dsp.take()
+                    && let Some(retire) = retire
+                {
+                    retire.push(crate::queue::RetiredPayload::Plugin(old_ambi));
                 }
                 let mut position = if output_rules.stream_completion {
                     source.pending_position.clamp(0.0, clip_frames as f64)
@@ -3291,10 +3765,16 @@ impl Mixer {
                 // Play following playOnAwake on enable. The independent submission probe
                 // distinguishes replay, Stop/Play, two Play calls and disable/enable.
                 let restart_pending = source.main.as_ref().is_some_and(|v| !v.submitted);
-                if let Some(old) = source.main.take()
-                    && old.stream_token != 0
-                {
-                    *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                let mut reused_stream: Option<Box<StreamState>> = None;
+                if let Some(mut old) = source.main.take() {
+                    if old.stream_token != 0 {
+                        *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                    }
+                    if clip_stream && prepared_stream.is_none() {
+                        reused_stream = old.stream.take();
+                    } else {
+                        retire_voice_stream(&mut old);
+                    }
                 }
                 let mut voice = Voice::new(clip_handle, position, start_frame(cmd.time), 1.0);
                 voice.submitted = !deferred || restart_pending;
@@ -3304,8 +3784,20 @@ impl Mixer {
                     *tracked_stream_tokens += 1;
                 }
                 if clip_stream {
+                    let origin = (position as usize).min(clip_frames);
                     voice.position = 0.0;
-                    voice.stream = Some(StreamState::at((position as usize).min(clip_frames)));
+                    let mut stream = if let Some(mut s) = prepared_stream.take() {
+                        s.reset_to(origin);
+                        s
+                    } else if let Some(mut s) = reused_stream.take() {
+                        s.reset_to(origin);
+                        s
+                    } else {
+                        Box::new(StreamState::at(origin))
+                    };
+                    stream.origin = origin;
+                    stream.cursor = origin;
+                    voice.stream = Some(stream);
                     if let Some(cb) = callback {
                         invoke_callback(
                             cb,
@@ -3318,13 +3810,20 @@ impl Mixer {
                         );
                     }
                 }
+                if let (Some(retire), Some(unused)) = (retire, reused_stream) {
+                    retire.push(crate::queue::RetiredPayload::Stream(unused));
+                }
                 source.main = Some(voice);
             }
             command::STOP => {
                 *tracked_stream_tokens =
                     tracked_stream_tokens.saturating_sub(source.tracked_stream_tokens());
-                source.main = None;
-                source.one_shots.clear();
+                if let Some(mut old) = source.main.take() {
+                    retire_voice_stream(&mut old);
+                }
+                for mut shot in source.one_shots.drain(..) {
+                    retire_voice_stream(&mut shot);
+                }
                 source.completed_shots.clear();
                 source.completed_main = None;
                 source.pending_position = 0.0;
@@ -3355,10 +3854,11 @@ impl Mixer {
                 {
                     *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
                 }
-                if let Some(old) = source.main.take()
-                    && old.stream_token != 0
-                {
-                    *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                if let Some(mut old) = source.main.take() {
+                    if old.stream_token != 0 {
+                        *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
+                    }
+                    retire_voice_stream(&mut old);
                 }
                 source.pending_position = 0.0;
                 source.saved_seek_position = 0.0;
@@ -3380,14 +3880,21 @@ impl Mixer {
             command::PLAY_ONE_SHOT => {
                 source.components_stopped = false;
                 let clip_meta = {
-                    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
-                    store
-                        .clips
-                        .get(&cmd.clip)
-                        .map(|c| (c.frames, c.stream, c.disallows_negative_pitch))
+                    read_clip_store_guard(clip_store, nonblocking).and_then(|store| {
+                        store
+                            .clips
+                            .get(&cmd.clip)
+                            .map(|c| (c.frames, c.stream, c.disallows_negative_pitch))
+                    })
                 };
                 let Some((clip_frames, clip_stream, clip_disallows_negative_pitch)) = clip_meta
                 else {
+                    retire_unused(
+                        prepared_stream,
+                        prepared_spatializer,
+                        prepared_ambisonic,
+                        prepared_buffers,
+                    );
                     return false;
                 };
                 let effective_pitch = if output_rules.stream_completion
@@ -3412,17 +3919,22 @@ impl Mixer {
                     *tracked_stream_tokens += 1;
                 }
                 if clip_stream {
-                    voice.stream = Some(StreamState::default());
+                    voice.stream = Some(match prepared_stream.take() {
+                        Some(mut s) => {
+                            s.reset_to(0);
+                            s
+                        }
+                        None => Box::new(StreamState::default()),
+                    });
                 }
                 source.one_shots.push(voice);
                 source.completed_shots.reserve(source.one_shots.len());
             }
             command::SEEK => {
                 let clip_handle = source.main.as_ref().map_or(source.params.clip, |v| v.clip);
-                let frames = {
-                    let store = clip_store.read().unwrap_or_else(|e| e.into_inner());
-                    store.clips.get(&clip_handle).map_or(0, |c| c.frames) as f64
-                };
+                let frames = read_clip_store_guard(clip_store, nonblocking)
+                    .and_then(|store| store.clips.get(&clip_handle).map(|c| c.frames))
+                    .unwrap_or(0) as f64;
                 let position = cmd.time.clamp(0.0, frames);
                 if output_rules.stream_completion {
                     source.saved_seek_position = position;
@@ -3430,7 +3942,8 @@ impl Mixer {
                 match &mut source.main {
                     Some(main) => {
                         if let Some(stream) = &mut main.stream {
-                            *stream = StreamState::at(position as usize);
+                            // Reset in place so seeking a streamed clip allocates and frees nothing.
+                            stream.reset_to(position as usize);
                             main.position = 0.0;
                             if let Some(cb) = callback {
                                 invoke_callback(
@@ -3465,12 +3978,21 @@ impl Mixer {
                     main.end_at = (cmd.time.max(0.0) * rate as f64) as u64;
                 }
             }
-            _ => return false,
+            _ => admitted = false,
         }
-        if cmd.stream_token != 0 && completed_stream_tokens.capacity() < *tracked_stream_tokens {
+        retire_unused(
+            prepared_stream,
+            prepared_spatializer,
+            prepared_ambisonic,
+            prepared_buffers,
+        );
+        if admitted
+            && cmd.stream_token != 0
+            && completed_stream_tokens.capacity() < *tracked_stream_tokens
+        {
             completed_stream_tokens.reserve(*tracked_stream_tokens - completed_stream_tokens.len());
         }
-        true
+        admitted
     }
 
     pub fn source_state(&self, handle: u64) -> AudioSourceState {

@@ -32,10 +32,13 @@ use anyhow::Result;
 pub use mixer::{
     Clip, ClipStore, Mixer, MixerConfig, PreparedClipPcm, SourceParams, StreamProvider,
 };
-use mixer::{PublishedSourceSnapshot, SharedRing};
+use mixer::{
+    PreparedSourceResources, PublishedSourceSnapshot, SharedRing, StreamState, prepare_filter_set,
+    prepare_zone_reverb,
+};
 use protocol::{
     AudioFramePacket, AudioSourceCommand, AudioSourceState, AudioStatus, Callback, callback,
-    command, frame_flags, source_flags, voice_state,
+    command, filter_kind, frame_flags, source_flags, voice_state,
 };
 use queue::{
     AudioCommand, FrameUpdate, LockFreeQueue, Pop, RetiredPayload, in_audio_callback,
@@ -231,6 +234,7 @@ struct ConfigSnapshot {
     playing_sources: AtomicUsize,
     has_multichannel_clips: AtomicBool,
     has_active_ambisonic: AtomicBool,
+    config_epoch: AtomicU64,
 }
 
 impl Default for ConfigSnapshot {
@@ -244,6 +248,7 @@ impl Default for ConfigSnapshot {
             playing_sources: AtomicUsize::new(0),
             has_multichannel_clips: AtomicBool::new(false),
             has_active_ambisonic: AtomicBool::new(false),
+            config_epoch: AtomicU64::new(1),
         }
     }
 }
@@ -264,6 +269,19 @@ impl ConfigSnapshot {
             mixer.plugins.active_ambisonic().is_some(),
             Ordering::Release,
         );
+        self.config_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn mixer_config(&self) -> (MixerConfig, u64) {
+        let epoch = self.config_epoch.load(Ordering::Acquire);
+        let cfg = MixerConfig {
+            sample_rate: self.sample_rate.load(Ordering::Acquire).max(1),
+            buffer_size: self.buffer_size.load(Ordering::Acquire).max(1),
+            speaker_mode: self.speaker_mode.load(Ordering::Acquire),
+            real_voices: self.real_voices.load(Ordering::Acquire).max(1) as usize,
+            ..MixerConfig::default()
+        };
+        (cfg, epoch)
     }
 }
 
@@ -309,6 +327,16 @@ struct PublishedSource {
     spatial_blend_scalar: Option<f32>,
     spatial_blend_curve_has_3d: bool,
     released: bool,
+    /// Filter `(id, kind, echo_delay)` last sent for this source so the calling thread only
+    /// pre-allocates newly added filters or resized Echo histories.
+    known_filters: Vec<(u64, i32, f32)>,
+    filters_epoch: u64,
+    buffers_epoch: u64,
+    has_filter_buffers: bool,
+    has_spatializer_buffers: bool,
+    has_ambisonic_buffers: bool,
+    spatializer_def_id: usize,
+    ambisonic_def_id: usize,
 }
 
 impl PublishedSource {
@@ -330,8 +358,8 @@ impl PublishedSource {
 }
 
 /// Leaf-locked snapshot of registered audio plugin metadata so queries (e.g. `AudioMixer.Build`
-/// reading `mixer_effect_params`) never acquire `Engine::mixer` and cannot deadlock inside
-/// audio callbacks.
+/// reading `mixer_effect_params`) and calling-thread plugin instantiation never acquire
+/// `Engine::mixer` and cannot deadlock inside audio callbacks.
 #[derive(Default)]
 struct PluginMetadataCache {
     spatializer_names: Vec<String>,
@@ -339,6 +367,8 @@ struct PluginMetadataCache {
     mixer_effect_names: Vec<String>,
     mixer_effect_params: HashMap<String, Vec<plugin::ParamDef>>,
     sidechain_targets: HashSet<String>,
+    active_spatializer: Option<Arc<plugin::EffectDef>>,
+    active_ambisonic: Option<Arc<plugin::EffectDef>>,
 }
 
 impl PluginMetadataCache {
@@ -360,6 +390,8 @@ impl PluginMetadataCache {
             mixer_effect_names,
             mixer_effect_params,
             sidechain_targets,
+            active_spatializer: plugins.active_spatializer(),
+            active_ambisonic: plugins.active_ambisonic(),
         }
     }
 }
@@ -372,6 +404,9 @@ struct PublishedState {
     sources: HashMap<u64, PublishedSource>,
     source_rings: HashMap<u64, SharedRing>,
     completed_stream_tokens: Vec<(u64, i32)>,
+    known_listener_filters: Vec<(u64, i32, f32)>,
+    listener_filters_epoch: u64,
+    known_zone: Option<(u64, bool, u64)>,
 }
 
 impl Default for PublishedState {
@@ -380,6 +415,9 @@ impl Default for PublishedState {
             sources: HashMap::with_capacity(64),
             source_rings: HashMap::with_capacity(16),
             completed_stream_tokens: Vec::with_capacity(64),
+            known_listener_filters: Vec::new(),
+            listener_filters_epoch: 0,
+            known_zone: None,
         }
     }
 }
@@ -391,6 +429,10 @@ struct DrainScratch {
     released: Vec<u64>,
     dirty_handles: Vec<u64>,
     state_snapshot: Vec<PublishedSourceSnapshot>,
+    /// Carried over across RT quanta if `published.try_write()` was briefly contended.
+    pending_in_flight: Vec<u64>,
+    pending_released: Vec<u64>,
+    publish_retry: bool,
 }
 
 impl DrainScratch {
@@ -400,6 +442,9 @@ impl DrainScratch {
             released: Vec::with_capacity(16),
             dirty_handles: Vec::with_capacity(128),
             state_snapshot: Vec::with_capacity(256),
+            pending_in_flight: Vec::with_capacity(128),
+            pending_released: Vec::with_capacity(16),
+            publish_retry: false,
         }
     }
 }
@@ -426,15 +471,22 @@ fn apply_frame_update(
     mixer.listener_plan = frame.listener_plan;
     mixer.surround_effects = frame.flags & frame_flags::SURROUND_EFFECTS != 0;
     mixer.listener_chain_measured = frame.flags & frame_flags::LISTENER_CHAIN != 0;
-    let displaced = mixer.update_listener_filters_replacing(
+    let displaced = mixer.update_listener_filters_prepared(
         frame.listener_filters,
         frame.flags & frame_flags::EFFECT_TRANSITIONS != 0,
         frame.flags & frame_flags::SURROUND_EFFECTS != 0,
+        frame.prepared_listener_filters,
+        retire,
     );
     if let (Some(retire), Some(filters)) = (retire, displaced) {
         retire.push(RetiredPayload::Filters(filters));
     }
-    mixer.update_zone(&frame.zone, frame.flags & frame_flags::ZONE_STARTUP != 0);
+    mixer.update_zone_prepared(
+        &frame.zone,
+        frame.flags & frame_flags::ZONE_STARTUP != 0,
+        frame.prepared_zone,
+        retire,
+    );
     mixer.update_suspension();
 }
 
@@ -476,6 +528,7 @@ fn drain_commands_locked(
                         handle,
                         params,
                         output_ring,
+                        prepared,
                     } => {
                         if let Some(ring) = output_ring
                             && let Some(unused) =
@@ -484,15 +537,31 @@ fn drain_commands_locked(
                         {
                             retire.push(RetiredPayload::Ring(unused));
                         }
-                        let (_, displaced) = mixer.update_source_replacing(handle, params);
+                        let (_, displaced) =
+                            mixer.update_source_prepared(handle, params, prepared, retire);
                         if let (Some(retire), Some(old_params)) = (retire, displaced) {
                             retire.push(RetiredPayload::Params(old_params));
                         }
                         scratch.in_flight.push(handle);
                         scratch.dirty_handles.push(handle);
                     }
-                    AudioCommand::SourceCommand { handle, command } => {
-                        let _ = mixer.command(handle, &command);
+                    AudioCommand::SourceCommand {
+                        handle,
+                        command,
+                        prepared_stream,
+                        prepared_spatializer,
+                        prepared_ambisonic,
+                        prepared_buffers,
+                    } => {
+                        let _ = mixer.command_prepared(
+                            handle,
+                            &command,
+                            prepared_stream,
+                            prepared_spatializer,
+                            prepared_ambisonic,
+                            prepared_buffers,
+                            retire,
+                        );
                         scratch.in_flight.push(handle);
                         scratch.dirty_handles.push(handle);
                     }
@@ -504,8 +573,19 @@ fn drain_commands_locked(
                         scratch.in_flight.push(handle);
                         scratch.released.push(handle);
                     }
-                    AudioCommand::SourceSetSpatialize { handle, spatialize } => {
-                        mixer.source_set_spatialize(handle, spatialize);
+                    AudioCommand::SourceSetSpatialize {
+                        handle,
+                        spatialize,
+                        prepared_spatializer,
+                        prepared_buffers,
+                    } => {
+                        mixer.source_set_spatialize_prepared(
+                            handle,
+                            spatialize,
+                            prepared_spatializer,
+                            prepared_buffers,
+                            retire,
+                        );
                         scratch.dirty_handles.push(handle);
                     }
                     AudioCommand::AttachOutputRing { handle, ring } => {
@@ -562,6 +642,7 @@ fn drain_commands_locked(
             true,
             retire,
             blocking_on_inconsistent,
+            !blocking_on_inconsistent,
         );
     }
     drained_any
@@ -571,7 +652,8 @@ fn drain_commands_locked(
 /// Snapshots only changed or dirty source states under `ClipStore::read()` FIRST and drops it
 /// before acquiring `PublishedState::write()`, preserving the strict non-nesting leaf-lock DAG.
 /// When `allow_insert` is `false` (real-time audio thread and reset worker), does zero heap
-/// allocations by only updating pre-registered source entries.
+/// allocations by only updating pre-registered source entries. When `nonblocking` is `true`,
+/// uses `try_write()` so the real-time audio thread never blocks on control-thread updates.
 #[allow(clippy::too_many_arguments)]
 fn publish_after_mixer_update(
     mixer: &mut Mixer,
@@ -584,19 +666,31 @@ fn publish_after_mixer_update(
     apply_drained: bool,
     retire: Option<&LockFreeQueue<RetiredPayload>>,
     allow_insert: bool,
+    nonblocking: bool,
 ) {
     clock.store(mixer);
     config_snapshot
         .playing_sources
         .store(mixer.playing_sources(), Ordering::Release);
-    match scope {
-        PublishScope::DirtyHandles => {
-            mixer.snapshot_source_states_for_handles(
-                &scratch.dirty_handles,
-                apply_drained,
-                &mut scratch.state_snapshot,
-            );
-        }
+    if apply_drained {
+        scratch
+            .pending_in_flight
+            .extend_from_slice(&scratch.in_flight);
+        scratch
+            .pending_released
+            .extend_from_slice(&scratch.released);
+    }
+    let effective_scope = if scratch.publish_retry {
+        PublishScope::Changed
+    } else {
+        scope
+    };
+    let snapshot_ok = match effective_scope {
+        PublishScope::DirtyHandles => mixer.snapshot_source_states_for_handles(
+            &scratch.dirty_handles,
+            apply_drained,
+            &mut scratch.state_snapshot,
+        ),
         PublishScope::Changed => {
             if apply_drained {
                 for &handle in &scratch.dirty_handles {
@@ -605,23 +699,44 @@ fn publish_after_mixer_update(
                     }
                 }
             }
-            mixer.snapshot_source_states_changed(&mut scratch.state_snapshot);
+            mixer.snapshot_source_states_changed(&mut scratch.state_snapshot)
         }
+    };
+    if !snapshot_ok {
+        scratch.publish_retry = true;
     }
     let has_tokens = mixer.has_completed_stream_tokens();
-    let has_drained_bookkeeping =
-        apply_drained && (!scratch.in_flight.is_empty() || !scratch.released.is_empty());
-    if !has_drained_bookkeeping && scratch.state_snapshot.is_empty() && !has_tokens {
+    let has_pending_bookkeeping =
+        !scratch.pending_in_flight.is_empty() || !scratch.pending_released.is_empty();
+    if !has_pending_bookkeeping && scratch.state_snapshot.is_empty() && !has_tokens {
         return;
     }
-    let mut pub_state = published.write().unwrap_or_else(|e| e.into_inner());
-    if apply_drained {
-        for &handle in &scratch.in_flight {
+    let mut pub_state = if nonblocking {
+        match published.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Keep pending bookkeeping and force a fresh Changed snapshot on the next quantum.
+                for snap in &scratch.state_snapshot {
+                    if let Some(source) = mixer.source_mut(snap.handle) {
+                        source.force_republish();
+                    }
+                }
+                scratch.publish_retry = true;
+                return;
+            }
+        }
+    } else {
+        published.write().unwrap_or_else(|e| e.into_inner())
+    };
+    if has_pending_bookkeeping {
+        for &handle in &scratch.pending_in_flight {
             if let Some(entry) = pub_state.sources.get_mut(&handle) {
                 entry.in_flight = entry.in_flight.saturating_sub(1);
             }
         }
-        for &handle in &scratch.released {
+        scratch.pending_in_flight.clear();
+        for &handle in &scratch.pending_released {
             let remove = pub_state
                 .sources
                 .get(&handle)
@@ -635,6 +750,10 @@ fn publish_after_mixer_update(
                 }
             }
         }
+        scratch.pending_released.clear();
+    }
+    if snapshot_ok {
+        scratch.publish_retry = false;
     }
     if has_tokens {
         mixer.drain_completed_stream_tokens(&mut pub_state.completed_stream_tokens);
@@ -753,6 +872,7 @@ impl ResetWorker {
                             PublishScope::Changed,
                             false,
                             None,
+                            false,
                             false,
                         );
                     }
@@ -945,7 +1065,7 @@ impl Engine {
             listener_output_wanted,
             meter_enabled,
             cmd_queue: Arc::new(LockFreeQueue::new()),
-            retire_queue: Arc::new(LockFreeQueue::with_prealloc(32)),
+            retire_queue: Arc::new(LockFreeQueue::with_prealloc(256)),
             retire_drain_lock: Mutex::new(()),
             control_scratch,
             published,
@@ -1061,6 +1181,7 @@ impl Engine {
 
     fn build_render_fn(&self) -> RenderFn {
         let mixer = self.mixer.clone();
+        let clip_store = self.clip_store.clone();
         let cmd_queue = self.cmd_queue.clone();
         let retire_queue = self.retire_queue.clone();
         let published = self.published.clone();
@@ -1069,14 +1190,43 @@ impl Engine {
         let clock = self.clock.clone();
         let capturing = self.capturing.clone();
         let mut drain_scratch = DrainScratch::new();
+        struct RtNonBlockingGuard<'a>(&'a mut Mixer);
+        impl Drop for RtNonBlockingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.rt_nonblocking = false;
+            }
+        }
         Box::new(move |out, channels| {
-            let mut mixer = mixer.lock().unwrap_or_else(|e| e.into_inner());
             if capturing.load(Ordering::Acquire) {
                 out.fill(0.0);
                 return;
             }
+            // Never block the OS real-time audio callback on main-thread control locks or
+            // clip-store writes: output silence for this quantum if contended.
+            let mut mixer = match mixer.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    out.fill(0.0);
+                    return;
+                }
+            };
+            if capturing.load(Ordering::Acquire) {
+                out.fill(0.0);
+                return;
+            }
+            match clip_store.try_read() {
+                Ok(guard) => drop(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => drop(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    out.fill(0.0);
+                    return;
+                }
+            }
+            mixer.rt_nonblocking = true;
+            let guard = RtNonBlockingGuard(&mut mixer);
             drain_commands_locked(
-                &mut mixer,
+                guard.0,
                 &cmd_queue,
                 Some(&retire_queue),
                 &published,
@@ -1086,9 +1236,9 @@ impl Engine {
                 &mut drain_scratch,
                 false,
             );
-            mixer.render(out, channels);
+            guard.0.render(out, channels);
             publish_after_mixer_update(
-                &mut mixer,
+                guard.0,
                 &published,
                 &has_completed_stream_tokens,
                 &config_snapshot,
@@ -1098,6 +1248,7 @@ impl Engine {
                 false,
                 Some(&retire_queue),
                 false,
+                true,
             );
         })
     }
@@ -1156,6 +1307,7 @@ impl Engine {
                 false,
                 None,
                 true,
+                false,
             );
         }
         let prev = {
@@ -1223,6 +1375,7 @@ impl Engine {
                         false,
                         None,
                         true,
+                        false,
                     );
                 }
                 let prev = {
@@ -1425,10 +1578,13 @@ impl Engine {
                 .has_multichannel_clips
                 .store(true, Ordering::Release);
         }
-        self.clip_store
+        // Drop any displaced clip PCM outside the write lock so RT audio never sees a long write.
+        let displaced = self
+            .clip_store
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .add_clip(handle, clip);
+            .add_clip_replacing(handle, clip);
+        drop(displaced);
     }
 
     pub fn add_clip_pcm(&self, handle: u64, clip: Clip, pcm: PreparedClipPcm) {
@@ -1437,10 +1593,12 @@ impl Engine {
                 .has_multichannel_clips
                 .store(true, Ordering::Release);
         }
-        self.clip_store
+        let displaced = self
+            .clip_store
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .add_clip_pcm(handle, clip, pcm);
+            .add_clip_pcm_replacing(handle, clip, pcm);
+        drop(displaced);
     }
 
     pub fn add_backed_clip(&self, handle: u64, clip: Clip, backing: String) {
@@ -1449,10 +1607,12 @@ impl Engine {
                 .has_multichannel_clips
                 .store(true, Ordering::Release);
         }
-        self.clip_store
+        let displaced = self
+            .clip_store
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .add_backed_clip(handle, clip, backing);
+            .add_backed_clip_replacing(handle, clip, backing);
+        drop(displaced);
     }
 
     pub fn set_clip_provider(&self, handle: u64, provider: StreamProvider) -> bool {
@@ -1511,10 +1671,12 @@ impl Engine {
     pub fn release_clip(&self, handle: u64) {
         // Stop any microphone recording targeting this clip BEFORE touching clip storage.
         self.microphone.on_clip_released(handle);
-        self.clip_store
+        let displaced = self
+            .clip_store
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .release_clip(handle);
+            .release_clip_returning(handle);
+        drop(displaced);
     }
 
     // ------------------------------------------------------------------ lock-free source & group ops
@@ -1634,6 +1796,142 @@ impl Engine {
                 }
             }
         }
+        // Prepare heavy heap resources (`SharedRing`, filter DSP objects, C-plugin spatializer,
+        // scratch buffers) on the calling thread OUTSIDE all locks so the real-time audio thread
+        // never allocates or instantiates DSP/plugins inside `drain_commands_locked`.
+        let (cfg, config_epoch) = self.config_snapshot.mixer_config();
+        let on_callback = in_audio_callback();
+        let mut prepared_ring: Option<SharedRing> = None;
+        let mut prepared_resources: Option<Box<PreparedSourceResources>> = None;
+        let mut prepared_known_filters: Option<Vec<(u64, i32, f32)>> = None;
+        let mut prepared_spat_id: Option<usize> = None;
+        let mut prepared_has_filter_bufs = false;
+        let mut prepared_has_spat_bufs = false;
+        if !on_callback {
+            let (
+                need_ring,
+                prev_filters,
+                prev_filters_epoch,
+                prev_buffers_epoch,
+                prev_has_filter_bufs,
+                prev_has_spat_bufs,
+                prev_spat_id,
+            ) = {
+                let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+                let entry = pub_state.sources.get(&handle);
+                let was_released = entry.is_none_or(|e| e.released);
+                let need_ring = params.has(source_flags::KEEP_OUTPUT)
+                    && (was_released || !pub_state.source_rings.contains_key(&handle));
+                match entry.filter(|e| !e.released) {
+                    Some(e) => (
+                        need_ring,
+                        e.known_filters.clone(),
+                        e.filters_epoch,
+                        e.buffers_epoch,
+                        e.has_filter_buffers,
+                        e.has_spatializer_buffers,
+                        e.spatializer_def_id,
+                    ),
+                    None => (need_ring, Vec::new(), 0, 0, false, false, 0),
+                }
+            };
+            if need_ring {
+                prepared_ring = Some(SharedRing::new());
+            }
+            let want_filter_bufs = (params.has(source_flags::FILTER) || !params.filters.is_empty())
+                && (!prev_has_filter_bufs || prev_buffers_epoch != config_epoch);
+            let active_spat_def = if params.has(source_flags::SPATIALIZE) {
+                self.plugin_meta
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .active_spatializer
+                    .clone()
+            } else {
+                None
+            };
+            let active_spat_id = active_spat_def
+                .as_ref()
+                .map_or(0, |def| Arc::as_ptr(def) as usize);
+            let need_spat_inst = active_spat_def.is_some() && active_spat_id != prev_spat_id;
+            let want_spat_bufs = active_spat_def.is_some()
+                && (!prev_has_spat_bufs || prev_buffers_epoch != config_epoch);
+
+            let filters_changed =
+                params.filters_rejected.is_none()
+                    && (prev_filters_epoch != config_epoch
+                        || params.filters.len() != prev_filters.len()
+                        || params.filters.iter().zip(&prev_filters).any(
+                            |(d, &(id, kind, delay))| {
+                                d.id != id
+                                    || d.kind != kind
+                                    || (d.kind == filter_kind::ECHO && d.delay != delay)
+                            },
+                        ));
+            let prepared_filters = if filters_changed && !params.filters.is_empty() {
+                let known_slice: &[(u64, i32, f32)] = if prev_filters_epoch == config_epoch {
+                    &prev_filters
+                } else {
+                    &[]
+                };
+                match prepare_filter_set(
+                    &params.filters,
+                    known_slice,
+                    cfg.sample_rate,
+                    cfg.buffer_size,
+                    cfg.extra_pairs(),
+                    params.has(source_flags::EFFECT_TRANSITIONS),
+                ) {
+                    Ok(set) => {
+                        prepared_known_filters = Some(
+                            params
+                                .filters
+                                .iter()
+                                .map(|d| (d.id, d.kind, d.delay))
+                                .collect(),
+                        );
+                        Some(set)
+                    }
+                    Err(_) => None,
+                }
+            } else if filters_changed && params.filters.is_empty() {
+                prepared_known_filters = Some(Vec::new());
+                None
+            } else {
+                None
+            };
+
+            let prepared_spat = if need_spat_inst && let Some(def) = active_spat_def {
+                let inst =
+                    plugin::PluginInstance::new(def, plugin::InstanceKind::Spatializer, &cfg);
+                if let Some(inst) = inst {
+                    prepared_spat_id = Some(active_spat_id);
+                    Some((inst, active_spat_id))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if want_filter_bufs
+                || want_spat_bufs
+                || prepared_filters.is_some()
+                || prepared_spat.is_some()
+            {
+                let mut res = PreparedSourceResources::with_buffers(
+                    &cfg,
+                    want_filter_bufs,
+                    want_spat_bufs,
+                    false,
+                );
+                res.filters = prepared_filters;
+                res.spatializer = prepared_spat;
+                prepared_has_filter_bufs = want_filter_bufs;
+                prepared_has_spat_bufs = want_spat_bufs;
+                prepared_resources = Some(Box::new(res));
+            }
+        }
+        let mut unused_ring_to_drop: Option<SharedRing> = None;
         {
             let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
             let entry = pub_state.sources.entry(handle).or_default();
@@ -1644,6 +1942,35 @@ impl Engine {
             entry.spatial_blend = params.spatial_blend;
             entry.spatial_blend_scalar = params.spatial_blend_scalar;
             let was_released = entry.released;
+            if was_released {
+                entry.known_filters.clear();
+                entry.filters_epoch = 0;
+                entry.buffers_epoch = 0;
+                entry.has_filter_buffers = false;
+                entry.has_spatializer_buffers = false;
+                entry.has_ambisonic_buffers = false;
+                entry.spatializer_def_id = 0;
+                entry.ambisonic_def_id = 0;
+            }
+            if let Some(known) = prepared_known_filters {
+                entry.known_filters = known;
+                entry.filters_epoch = config_epoch;
+            }
+            if prepared_has_filter_bufs || prepared_has_spat_bufs {
+                if entry.buffers_epoch != config_epoch {
+                    entry.buffers_epoch = config_epoch;
+                    entry.has_filter_buffers = false;
+                    entry.has_spatializer_buffers = false;
+                    entry.has_ambisonic_buffers = false;
+                }
+                entry.has_filter_buffers |= prepared_has_filter_bufs;
+                entry.has_spatializer_buffers |= prepared_has_spat_bufs;
+            }
+            if !params.has(source_flags::SPATIALIZE) {
+                entry.spatializer_def_id = 0;
+            } else if let Some(id) = prepared_spat_id {
+                entry.spatializer_def_id = id;
+            }
             entry.spatial_blend_curve_has_3d =
                 params.spatial_blend_curve.iter().any(|v| !(*v <= 0.0));
             entry.released = false;
@@ -1651,19 +1978,22 @@ impl Engine {
             let output_ring = if params.has(source_flags::KEEP_OUTPUT)
                 && (was_released || !pub_state.source_rings.contains_key(&handle))
             {
-                let ring = SharedRing::new();
-                if let Some(old_ring) = pub_state.source_rings.insert(handle, ring.clone())
-                    && in_audio_callback()
-                {
-                    self.retire_queue.push(RetiredPayload::Ring(old_ring));
+                let ring = prepared_ring.take().unwrap_or_else(SharedRing::new);
+                if let Some(old_ring) = pub_state.source_rings.insert(handle, ring.clone()) {
+                    if on_callback {
+                        self.retire_queue.push(RetiredPayload::Ring(old_ring));
+                    } else {
+                        unused_ring_to_drop = Some(old_ring);
+                    }
                 }
                 Some(ring)
             } else {
-                if was_released
-                    && let Some(old_ring) = pub_state.source_rings.remove(&handle)
-                    && in_audio_callback()
-                {
-                    self.retire_queue.push(RetiredPayload::Ring(old_ring));
+                if was_released && let Some(old_ring) = pub_state.source_rings.remove(&handle) {
+                    if on_callback {
+                        self.retire_queue.push(RetiredPayload::Ring(old_ring));
+                    } else {
+                        unused_ring_to_drop = Some(old_ring);
+                    }
                 }
                 None
             };
@@ -1672,8 +2002,11 @@ impl Engine {
                 handle,
                 params,
                 output_ring,
+                prepared: prepared_resources,
             });
         }
+        drop(prepared_ring);
+        drop(unused_ring_to_drop);
         if rejected {
             mixer::INPUT_UNSUPPORTED
         } else {
@@ -1730,23 +2063,41 @@ impl Engine {
         // Lock-free path for real-time audio mode and re-entrant audio callbacks:
         // validate admission against ClipStore + PublishedState (without nesting locks), update
         // optimistic state, and enqueue onto `cmd_queue` atomically under `published.write()`.
-        let speaker_mode = self.config_snapshot.speaker_mode.load(Ordering::Acquire);
+        let (cfg, config_epoch) = self.config_snapshot.mixer_config();
+        let speaker_mode = cfg.speaker_mode;
         let has_active_ambi = self
             .config_snapshot
             .has_active_ambisonic
             .load(Ordering::Acquire);
-        let rate = self
-            .config_snapshot
-            .sample_rate
-            .load(Ordering::Acquire)
-            .max(1);
+        let rate = cfg.sample_rate;
         let now = self.clock.frames();
+        let on_callback = in_audio_callback();
+        let mut prepared_stream: Option<Box<StreamState>> = None;
+        let mut prepared_spatializer: Option<(plugin::PluginInstance, usize)> = None;
+        let mut prepared_ambisonic: Option<(plugin::PluginInstance, usize)> = None;
+        let mut prepared_buffers: Option<Box<PreparedSourceResources>> = None;
         loop {
-            let (admission_params, main_clip) = {
+            let (
+                admission_params,
+                main_clip,
+                prev_spat_id,
+                prev_ambi_id,
+                prev_buf_epoch,
+                prev_has_spat_bufs,
+                prev_has_ambi_bufs,
+            ) = {
                 let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
                 match pub_state.sources.get(&handle) {
-                    Some(entry) if !entry.released => (entry.as_admission_params(), entry.clip),
-                    _ => (SourceParams::default(), 0),
+                    Some(entry) if !entry.released => (
+                        entry.as_admission_params(),
+                        entry.clip,
+                        entry.spatializer_def_id,
+                        entry.ambisonic_def_id,
+                        entry.buffers_epoch,
+                        entry.has_spatializer_buffers,
+                        entry.has_ambisonic_buffers,
+                    ),
+                    _ => (SourceParams::default(), 0, 0, 0, 0, false, false),
                 }
             };
             let target_clip = match cmd.kind {
@@ -1754,7 +2105,14 @@ impl Engine {
                 command::PLAY | command::SEEK | command::UNPAUSE => main_clip,
                 _ => 0,
             };
-            let (clip_exists, clip_frames, clip_channels, clip_rejected) = if target_clip != 0 {
+            let (
+                clip_exists,
+                clip_frames,
+                clip_channels,
+                clip_stream,
+                clip_ambisonic,
+                clip_rejected,
+            ) = if target_clip != 0 {
                 let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
                 let clip = store.clip(target_clip);
                 let rejected = match cmd.kind {
@@ -1773,11 +2131,75 @@ impl Engine {
                     clip.is_some(),
                     clip.map_or(0, |c| c.frames),
                     clip.map_or(0, |c| c.channels),
+                    clip.is_some_and(|c| c.stream),
+                    clip.is_some_and(|c| c.ambisonic),
                     rejected,
                 )
             } else {
-                (false, 0, 0, false)
+                (false, 0, 0, false, false, false)
             };
+            if !on_callback && !clip_rejected && clip_exists {
+                if clip_stream
+                    && matches!(cmd.kind, command::PLAY | command::PLAY_ONE_SHOT)
+                    && prepared_stream.is_none()
+                {
+                    prepared_stream =
+                        Some(Box::new(StreamState::preallocated(0, clip_channels.max(1))));
+                }
+                if cmd.kind == command::PLAY {
+                    let (active_spat, active_ambi) = {
+                        let meta = self.plugin_meta.read().unwrap_or_else(|e| e.into_inner());
+                        (
+                            (admission_params.flags & source_flags::SPATIALIZE != 0)
+                                .then(|| meta.active_spatializer.clone())
+                                .flatten(),
+                            clip_ambisonic
+                                .then(|| meta.active_ambisonic.clone())
+                                .flatten(),
+                        )
+                    };
+                    let mut want_spat_bufs = false;
+                    let mut want_ambi_bufs = false;
+                    if let Some(def) = active_spat {
+                        let id = Arc::as_ptr(&def) as usize;
+                        if id != prev_spat_id && prepared_spatializer.is_none() {
+                            if let Some(inst) = plugin::PluginInstance::new(
+                                def,
+                                plugin::InstanceKind::Spatializer,
+                                &cfg,
+                            ) {
+                                prepared_spatializer = Some((inst, id));
+                            }
+                        }
+                        if !prev_has_spat_bufs || prev_buf_epoch != config_epoch {
+                            want_spat_bufs = true;
+                        }
+                    }
+                    if let Some(def) = active_ambi {
+                        let id = Arc::as_ptr(&def) as usize;
+                        if id != prev_ambi_id && prepared_ambisonic.is_none() {
+                            if let Some(inst) = plugin::PluginInstance::new(
+                                def,
+                                plugin::InstanceKind::Ambisonic,
+                                &cfg,
+                            ) {
+                                prepared_ambisonic = Some((inst, id));
+                            }
+                        }
+                        if !prev_has_ambi_bufs || prev_buf_epoch != config_epoch {
+                            want_ambi_bufs = true;
+                        }
+                    }
+                    if (want_spat_bufs || want_ambi_bufs) && prepared_buffers.is_none() {
+                        prepared_buffers = Some(Box::new(PreparedSourceResources::with_buffers(
+                            &cfg,
+                            false,
+                            want_spat_bufs,
+                            want_ambi_bufs,
+                        )));
+                    }
+                }
+            }
             let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
             // Re-verify `clip` / 2D status did not change between `ClipStore` read and `published.write()`.
             let current_clip = pub_state
@@ -1798,6 +2220,10 @@ impl Engine {
             ) && current_two_d != (admission_params.spatial_blend <= 0.0);
             if clip_changed || two_d_changed {
                 drop(pub_state);
+                prepared_stream = None;
+                prepared_spatializer = None;
+                prepared_ambisonic = None;
+                prepared_buffers = None;
                 continue;
             }
             if clip_rejected {
@@ -1823,6 +2249,24 @@ impl Engine {
             };
             entry.in_flight += 1;
             entry.released = false;
+            if let Some((_, id)) = &prepared_spatializer {
+                entry.spatializer_def_id = *id;
+            }
+            if let Some((_, id)) = &prepared_ambisonic {
+                entry.ambisonic_def_id = *id;
+            } else if cmd.kind == command::PLAY && !clip_ambisonic {
+                entry.ambisonic_def_id = 0;
+            }
+            if let Some(bufs) = &prepared_buffers {
+                if entry.buffers_epoch != config_epoch {
+                    entry.buffers_epoch = config_epoch;
+                    entry.has_filter_buffers = false;
+                    entry.has_spatializer_buffers = false;
+                    entry.has_ambisonic_buffers = false;
+                }
+                entry.has_spatializer_buffers |= !bufs.plugin_in.is_empty();
+                entry.has_ambisonic_buffers |= !bufs.ambi_in.is_empty();
+            }
             match cmd.kind {
                 command::PLAY if admitted => {
                     if entry.state.main == voice_state::PAUSED {
@@ -1891,6 +2335,10 @@ impl Engine {
             self.cmd_queue.push(AudioCommand::SourceCommand {
                 handle,
                 command: cmd,
+                prepared_stream,
+                prepared_spatializer,
+                prepared_ambisonic,
+                prepared_buffers,
             });
             return i32::from(admitted);
         }
@@ -1965,20 +2413,26 @@ impl Engine {
         let ring = match ring {
             Some(ring) => ring,
             None => {
+                // Allocate the 128 KB ring buffer outside `published.write()`.
+                let candidate = SharedRing::new();
                 let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
                 if !pub_state.sources.get(&handle).is_some_and(|e| !e.released) {
+                    drop(pub_state);
+                    drop(candidate);
                     return false;
                 }
                 if let Some(existing) = pub_state.source_rings.get(&handle) {
-                    existing.clone()
+                    let existing = existing.clone();
+                    drop(pub_state);
+                    drop(candidate);
+                    existing
                 } else {
-                    let ring = SharedRing::new();
-                    pub_state.source_rings.insert(handle, ring.clone());
+                    pub_state.source_rings.insert(handle, candidate.clone());
                     self.cmd_queue.push(AudioCommand::AttachOutputRing {
                         handle,
-                        ring: ring.clone(),
+                        ring: candidate.clone(),
                     });
-                    ring
+                    candidate
                 }
             }
         };
@@ -2096,8 +2550,55 @@ impl Engine {
     }
 
     pub fn source_set_spatialize(&self, handle: u64, spatialize: bool) {
-        self.cmd_queue
-            .push(AudioCommand::SourceSetSpatialize { handle, spatialize });
+        let mut prepared_spatializer = None;
+        let mut prepared_buffers = None;
+        let (cfg, config_epoch) = self.config_snapshot.mixer_config();
+        if spatialize && !in_audio_callback() {
+            let active_def = self
+                .plugin_meta
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_spatializer
+                .clone();
+            if let Some(def) = active_def {
+                let id = Arc::as_ptr(&def) as usize;
+                if let Some(inst) =
+                    plugin::PluginInstance::new(def, plugin::InstanceKind::Spatializer, &cfg)
+                {
+                    prepared_spatializer = Some((inst, id));
+                }
+                prepared_buffers = Some(Box::new(PreparedSourceResources::with_buffers(
+                    &cfg, false, true, false,
+                )));
+            }
+        }
+        {
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let entry = pub_state.sources.entry(handle).or_default();
+            if spatialize {
+                entry.flags |= source_flags::SPATIALIZE;
+                if let Some((_, id)) = &prepared_spatializer {
+                    entry.spatializer_def_id = *id;
+                }
+                if prepared_buffers.is_some() {
+                    if entry.buffers_epoch != config_epoch {
+                        entry.buffers_epoch = config_epoch;
+                        entry.has_filter_buffers = false;
+                        entry.has_ambisonic_buffers = false;
+                    }
+                    entry.has_spatializer_buffers = true;
+                }
+            } else {
+                entry.flags &= !source_flags::SPATIALIZE;
+                entry.spatializer_def_id = 0;
+            }
+            self.cmd_queue.push(AudioCommand::SourceSetSpatialize {
+                handle,
+                spatialize,
+                prepared_spatializer,
+                prepared_buffers,
+            });
+        }
     }
 
     pub fn set_spatializer_float(&self, handle: u64, index: i32, value: f32) -> bool {
@@ -2240,6 +2741,7 @@ impl Engine {
             false,
             None,
             true,
+            false,
         );
         Ok(output)
     }
@@ -2276,6 +2778,7 @@ impl Engine {
                 false,
                 None,
                 true,
+                false,
             );
         }
     }
@@ -2286,6 +2789,74 @@ impl Engine {
         // SAFETY: native_api passes a packet whose pointers are valid for this call.
         let listener_filters =
             unsafe { mixer::decode_listener_filters(packet) }.map_err(|e| format!("{e:#}"));
+        let on_callback = in_audio_callback();
+        let (cfg, config_epoch) = self.config_snapshot.mixer_config();
+        let zone_startup = packet.flags & frame_flags::ZONE_STARTUP != 0;
+        let mut prepared_listener_filters = None;
+        let mut prepared_zone = None;
+        let mut next_known_listener_filters: Option<Vec<(u64, i32, f32)>> = None;
+        let mut next_known_zone: Option<Option<(u64, bool, u64)>> = None;
+        if !virtual_device && !on_callback {
+            let (prev_filters, prev_epoch, prev_zone) = {
+                let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+                (
+                    pub_state.known_listener_filters.clone(),
+                    pub_state.listener_filters_epoch,
+                    pub_state.known_zone,
+                )
+            };
+            if let Ok(ref list) = listener_filters {
+                let changed = prev_epoch != config_epoch
+                    || list.len() != prev_filters.len()
+                    || list
+                        .iter()
+                        .zip(&prev_filters)
+                        .any(|(d, &(id, kind, delay))| {
+                            d.id != id
+                                || d.kind != kind
+                                || (d.kind == filter_kind::ECHO && d.delay != delay)
+                        });
+                if changed {
+                    if !list.is_empty() {
+                        let known_slice: &[(u64, i32, f32)] = if prev_epoch == config_epoch {
+                            &prev_filters
+                        } else {
+                            &[]
+                        };
+                        if let Ok(set) = prepare_filter_set(
+                            list,
+                            known_slice,
+                            cfg.sample_rate,
+                            cfg.buffer_size,
+                            cfg.extra_pairs(),
+                            packet.flags & frame_flags::EFFECT_TRANSITIONS != 0,
+                        ) {
+                            prepared_listener_filters = Some(Box::new(set));
+                            next_known_listener_filters =
+                                Some(list.iter().map(|d| (d.id, d.kind, d.delay)).collect());
+                        }
+                    } else {
+                        next_known_listener_filters = Some(Vec::new());
+                    }
+                }
+            } else {
+                next_known_listener_filters = Some(Vec::new());
+            }
+            if packet.zone.kind == filter_kind::REVERB {
+                let key = (packet.zone.id, zone_startup, config_epoch);
+                if prev_zone != Some(key) {
+                    prepared_zone = prepare_zone_reverb(
+                        &packet.zone,
+                        cfg.sample_rate,
+                        cfg.buffer_size,
+                        zone_startup,
+                    );
+                    next_known_zone = Some(prepared_zone.is_some().then_some(key));
+                }
+            } else if prev_zone.is_some() {
+                next_known_zone = Some(None);
+            }
+        }
         let update = FrameUpdate {
             listener: spatial::Listener {
                 position: packet.listener_position,
@@ -2298,9 +2869,11 @@ impl Engine {
             flags: packet.flags,
             listener_plan: u64::from(packet.listener_plan),
             listener_filters,
+            prepared_listener_filters,
             zone: packet.zone,
+            prepared_zone,
         };
-        if virtual_device && !in_audio_callback() {
+        if virtual_device && !on_callback {
             let status = {
                 let mut mixer = self.mixer();
                 apply_frame_update(&mut mixer, update, None);
@@ -2319,6 +2892,7 @@ impl Engine {
                     false,
                     None,
                     true,
+                    false,
                 );
                 AudioStatus {
                     dsp_time: mixer.dsp_time(),
@@ -2339,8 +2913,20 @@ impl Engine {
             );
             return status;
         }
-        self.cmd_queue.push(AudioCommand::Frame(update));
-        if !in_audio_callback() {
+        if next_known_listener_filters.is_some() || next_known_zone.is_some() {
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(known) = next_known_listener_filters {
+                pub_state.known_listener_filters = known;
+                pub_state.listener_filters_epoch = config_epoch;
+            }
+            if let Some(zone) = next_known_zone {
+                pub_state.known_zone = zone;
+            }
+            self.cmd_queue.push(AudioCommand::Frame(update));
+        } else {
+            self.cmd_queue.push(AudioCommand::Frame(update));
+        }
+        if !on_callback {
             self.cmd_queue.reclaim_overflow();
             self.reclaim_retired_payloads();
             dispatch_completed_stream_tokens(

@@ -36,11 +36,16 @@ mod source;
 mod tests;
 mod voice_dsp;
 
+pub(crate) use clip::StreamState;
 pub use clip::{Clip, ClipStore, PreparedClipPcm, STREAM_CHUNK, StreamProvider, prepare_clip_pcm};
 pub use routing::Group;
+pub(crate) use source::PreparedSourceResources;
 pub use source::{INPUT_UNSUPPORTED, Source, SourceParams};
 pub use voice_dsp::decode_listener_filters;
-pub(crate) use voice_dsp::{MAX_EXTRA_PAIRS, MAX_OUTPUT_CHANNELS};
+pub(crate) use voice_dsp::{
+    FilterChain, MAX_EXTRA_PAIRS, MAX_OUTPUT_CHANNELS, PreparedFilterSet, SourceFilter, ZoneReverb,
+    prepare_filter_set, prepare_zone_reverb,
+};
 
 use clip::*;
 use graph::*;
@@ -134,6 +139,16 @@ impl SharedRing {
             .push(stereo);
     }
 
+    /// Non-blocking variant for the real-time audio callback: skips the ring update if a reader
+    /// on the main thread currently holds the lock so the OS audio thread never blocks.
+    pub(crate) fn try_push(&self, stereo: &[f32]) {
+        match self.0.try_lock() {
+            Ok(mut guard) => guard.push(stereo),
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().push(stereo),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+
     pub(crate) fn latest(&self, channel: usize, out: &mut [f32]) {
         self.0
             .lock()
@@ -220,6 +235,10 @@ pub struct Mixer {
     /// When true (`Engine`-owned mixer), `STREAM_VOICE_COMPLETED` tokens are buffered for the
     /// main thread to dispatch outside the mixer lock instead of invoking `self.callback` inline.
     pub defer_stream_completion_callbacks: bool,
+    /// When true (only inside the OS real-time audio callback), `ClipStore` reads and
+    /// `SharedRing` writes use non-blocking `try_read`/`try_lock` so the audio thread never
+    /// blocks on main-thread asset loading or ring readers.
+    pub(crate) rt_nonblocking: bool,
     frames: u64,
     clip_store: Arc<RwLock<ClipStore>>,
     sources: HashMap<u64, Source>,
@@ -254,7 +273,7 @@ pub struct Mixer {
     listener_filters: Vec<AudioFilterDescriptor>,
     listener_chain: FilterChain,
     listener_rejected: bool,
-    zone: Option<ZoneReverb>,
+    zone: Option<Box<ZoneReverb>>,
     /// The zone id whose non-finite parameters were reported (once).
     zone_rejected: Option<u64>,
     zone_input: Vec<f32>,
@@ -350,6 +369,7 @@ impl Mixer {
             output_rules: Default::default(),
             defer_voice_submission: false,
             defer_stream_completion_callbacks: false,
+            rt_nonblocking: false,
             frames: 0,
             clip_store,
             sources: HashMap::with_capacity(64),
@@ -653,5 +673,30 @@ impl Mixer {
             groups.push((handle, node.peak_left, node.peak_right));
         }
         (self.master_peak_left, self.master_peak_right, groups)
+    }
+
+    #[inline]
+    pub(super) fn push_ring(&self, ring: &SharedRing, stereo: &[f32]) {
+        if self.rt_nonblocking {
+            ring.try_push(stereo);
+        } else {
+            ring.push(stereo);
+        }
+    }
+}
+
+#[inline]
+pub(super) fn read_clip_store_guard(
+    clip_store: &RwLock<ClipStore>,
+    nonblocking: bool,
+) -> Option<std::sync::RwLockReadGuard<'_, ClipStore>> {
+    if nonblocking {
+        match clip_store.try_read() {
+            Ok(guard) => Some(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    } else {
+        Some(clip_store.read().unwrap_or_else(|e| e.into_inner()))
     }
 }

@@ -1758,3 +1758,494 @@ fn rt_component_source_publishes_virtual_state_after_natural_completion() {
         mix_after_tick2.position.to_bits()
     );
 }
+
+#[test]
+fn rt_heavy_command_drain_reverb_echo_ring_zone_and_plugin_allocate_and_free_nothing_on_rt() {
+    use crate::plugin::{
+        UnityAudioEffectDefinition, UnityAudioEffectState, UnityAudioParameterDefinition,
+        definition_flags,
+    };
+    use std::ffi::{c_char, c_void};
+    use std::sync::atomic::AtomicUsize;
+
+    static CREATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static RELEASE_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static PROCESS_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn create_rt_spat(_state: *mut UnityAudioEffectState) -> i32 {
+        CREATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    unsafe extern "C" fn release_rt_spat(_state: *mut UnityAudioEffectState) -> i32 {
+        RELEASE_CALLS.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    unsafe extern "C" fn process_rt_spat(
+        _state: *mut UnityAudioEffectState,
+        in_buf: *mut f32,
+        out_buf: *mut f32,
+        length: u32,
+        in_ch: i32,
+        out_ch: i32,
+    ) -> i32 {
+        PROCESS_CALLS.fetch_add(1, Ordering::Relaxed);
+        let n = (length as usize) * (in_ch.min(out_ch).max(0) as usize);
+        unsafe {
+            std::ptr::copy_nonoverlapping(in_buf, out_buf, n);
+        }
+        0
+    }
+    static mut DEF: UnityAudioEffectDefinition = unsafe { std::mem::zeroed() };
+    static mut PTRS: [*mut UnityAudioEffectDefinition; 1] = [std::ptr::null_mut(); 1];
+    unsafe extern "C" fn get_rt_spat_defs(out: *mut *mut *mut UnityAudioEffectDefinition) -> i32 {
+        unsafe {
+            let name = b"RtZeroAllocSpat\0";
+            DEF.structsize = std::mem::size_of::<UnityAudioEffectDefinition>() as u32;
+            DEF.paramstructsize = std::mem::size_of::<UnityAudioParameterDefinition>() as u32;
+            DEF.numparameters = 0;
+            DEF.flags = definition_flags::IS_SPATIALIZER;
+            DEF.create = Some(create_rt_spat);
+            DEF.release = Some(release_rt_spat);
+            DEF.process = Some(process_rt_spat);
+            for (i, &b) in name.iter().enumerate() {
+                DEF.name[i] = b as c_char;
+            }
+            PTRS[0] = &raw mut DEF;
+            *out = (&raw mut PTRS).cast();
+        }
+        1
+    }
+
+    CREATE_CALLS.store(0, Ordering::Relaxed);
+    RELEASE_CALLS.store(0, Ordering::Relaxed);
+    PROCESS_CALLS.store(0, Ordering::Relaxed);
+
+    let settings = ProjectAudioSettings {
+        spatializer_plugin: "RtZeroAllocSpat".into(),
+        ..Default::default()
+    };
+    let engine = Engine::new(settings, false);
+    assert_eq!(
+        unsafe { engine.register_audio_plugin(get_rt_spat_defs as *const c_void) },
+        1
+    );
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.add_clip(1, Clip::new(2, 48000, vec![0.25; 4096 * 2]));
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 1024 * 2];
+    render(&mut out, 2);
+
+    let reverb_desc = protocol::AudioFilterDescriptor {
+        id: 101,
+        kind: protocol::filter_kind::REVERB,
+        reverb: [
+            0.0, -1000.0, -100.0, 1.49, 0.83, -2602.0, 0.007, 200.0, 0.011, 100.0, 100.0, 5000.0,
+            0.0, 250.0,
+        ],
+        ..Default::default()
+    };
+    let echo_desc = protocol::AudioFilterDescriptor {
+        id: 102,
+        kind: protocol::filter_kind::ECHO,
+        delay: 120.0,
+        decay: 0.5,
+        dry_mix: 1.0,
+        wet_mix: 0.5,
+        ..Default::default()
+    };
+    let lp_desc = protocol::AudioFilterDescriptor {
+        id: 103,
+        kind: protocol::filter_kind::LOWPASS,
+        cutoff: 2000.0,
+        resonance: 1.0,
+        ..Default::default()
+    };
+
+    // 1) Calling thread prepares SharedRing (128 KB), SfxReverb, Echo, LowPass, and C-plugin
+    // spatializer; RT drain & render must perform ZERO allocations and ZERO C-plugin create/release.
+    let creates_before = CREATE_CALLS.load(Ordering::Relaxed);
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            spatial_blend: 1.0,
+            flags: source_flags::KEEP_OUTPUT
+                | source_flags::SPATIALIZE
+                | source_flags::LOOP
+                | source_flags::EFFECT_TRANSITIONS,
+            filters: vec![reverb_desc, echo_desc, lp_desc],
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        CREATE_CALLS.load(Ordering::Relaxed),
+        creates_before + 1,
+        "C spatializer plugin must be instantiated on the calling thread"
+    );
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+
+    // Also activate listener reverb + reverb zone on the calling thread via `frame()`.
+    let listener_filters = [reverb_desc];
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER | frame_flags::ZONE_STARTUP,
+        filters: listener_filters.as_ptr(),
+        filter_count: listener_filters.len() as i32,
+        zone: reverb_desc,
+        ..Default::default()
+    };
+    let _ = engine.frame(&frame_pkt);
+
+    let creates_on_rt_start = CREATE_CALLS.load(Ordering::Relaxed);
+    let releases_on_rt_start = RELEASE_CALLS.load(Ordering::Relaxed);
+    allocations::start();
+    render(&mut out, 2);
+    let allocs_activate = allocations::finish();
+    assert_eq!(
+        allocs_activate, 0,
+        "RT drain of SharedRing + SfxReverb + Echo + LowPass + ZoneReverb + C-plugin allocated"
+    );
+    assert_eq!(
+        CREATE_CALLS.load(Ordering::Relaxed),
+        creates_on_rt_start,
+        "C-plugin create must not run on the RT audio thread"
+    );
+    assert_eq!(
+        RELEASE_CALLS.load(Ordering::Relaxed),
+        releases_on_rt_start,
+        "C-plugin release must not run on the RT audio thread"
+    );
+    assert!(
+        PROCESS_CALLS.load(Ordering::Relaxed) > 0,
+        "spatializer plugin should have processed audio"
+    );
+    assert!(
+        out.iter().any(|&s| s.abs() > 1e-4),
+        "expected audible output"
+    );
+
+    // 2) Grow Echo delay & retune reverb/lowpass: preallocated spare Echo history + zero-alloc
+    // in-place filter update must allocate nothing on RT and retire the old Echo history off-RT.
+    let mut grown_echo = echo_desc;
+    grown_echo.delay = 400.0;
+    let mut retuned_lp = lp_desc;
+    retuned_lp.cutoff = 800.0;
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 0.8,
+            pitch: 1.0,
+            spatial_blend: 1.0,
+            flags: source_flags::KEEP_OUTPUT
+                | source_flags::SPATIALIZE
+                | source_flags::LOOP
+                | source_flags::EFFECT_TRANSITIONS,
+            filters: vec![reverb_desc, grown_echo, retuned_lp],
+            ..Default::default()
+        },
+    );
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish(),
+        0,
+        "RT Echo delay growth & filter retune allocated"
+    );
+
+    // 3) Tear down spatializer, source filters, listener filters, and zone reverb: RT must push
+    // displaced DSP/plugins to `retire_queue` instead of calling C-plugin release on RT.
+    engine.source_set_spatialize(1, false);
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::LOOP,
+            filters: Vec::new(),
+            ..Default::default()
+        },
+    );
+    let clear_frame = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    let _ = engine.frame(&clear_frame);
+
+    let releases_before_teardown = RELEASE_CALLS.load(Ordering::Relaxed);
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(allocations::finish(), 0, "RT teardown allocated");
+    assert_eq!(
+        RELEASE_CALLS.load(Ordering::Relaxed),
+        releases_before_teardown,
+        "C-plugin release must be deferred off the RT audio thread via retire_queue"
+    );
+
+    // Calling thread reclaims retired payloads on the next `frame()`.
+    let _ = engine.frame(&clear_frame);
+    assert!(
+        RELEASE_CALLS.load(Ordering::Relaxed) > releases_before_teardown,
+        "retired C-plugin must be released on the control thread"
+    );
+}
+
+#[test]
+fn stream_state_ring_wraparound_and_seek_allocate_nothing_and_preserve_samples() {
+    use std::sync::atomic::AtomicUsize;
+
+    let engine = Engine::new(ProjectAudioSettings::default(), false);
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+
+    // Deterministic stereo ramp across 65,536 frames (4 full STREAM_RING_FRAMES wraps).
+    let total_frames = mixer::STREAM_CHUNK * 16;
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let provider_cursor = cursor.clone();
+    let provider = StreamProvider(Arc::new(move |dst: &mut [f32]| {
+        let mut idx = provider_cursor.load(Ordering::Relaxed);
+        for frame in dst.chunks_exact_mut(2) {
+            let v = (idx % 1024) as f32 / 1024.0;
+            frame[0] = v;
+            frame[1] = -v;
+            idx += 1;
+        }
+        provider_cursor.store(idx, Ordering::Relaxed);
+    }));
+
+    let mut clip = Clip {
+        channels: 2,
+        rate: 48000,
+        frames: total_frames,
+        samples: Vec::new(),
+        stream: true,
+        provider: Some(provider),
+        ambisonic: false,
+        disallows_negative_pitch: false,
+    };
+    clip.stream = true;
+    engine.add_clip(10, clip);
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 1024 * 2];
+    render(&mut out, 2);
+
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 10,
+            volume: 1.0,
+            pitch: 1.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    let _ = engine.frame(&frame_pkt);
+
+    // Render 48 blocks (49,152 frames = 3 full wraps of the 16,384-frame ring) with ZERO RT allocs.
+    let mut checked_samples = 0usize;
+    for block in 0..48usize {
+        allocations::start();
+        render(&mut out, 2);
+        let allocs = allocations::finish();
+        assert_eq!(
+            allocs, 0,
+            "streamed ring block {block} allocated on RT thread"
+        );
+        // After the 64-frame startup gain ramp completes (block >= 1), samples must match the
+        // deterministic ramp bit-for-bit across ring wraparound boundaries.
+        if block >= 1 {
+            for (f, pair) in out.chunks_exact(2).enumerate() {
+                let global_frame = block * 1024 + f;
+                let expected = (global_frame % 1024) as f32 / 1024.0;
+                assert!(
+                    (pair[0] - expected).abs() < 1e-6 && (pair[1] + expected).abs() < 1e-6,
+                    "ring wraparound mismatch at block {block} frame {f}: got {:?}, expected ({expected}, {})",
+                    pair,
+                    -expected
+                );
+                checked_samples += 1;
+            }
+        }
+    }
+    assert_eq!(checked_samples, 47 * 1024);
+
+    // Verify ring state actually wrapped cleanly without reallocating.
+    {
+        let mixer = engine.mixer();
+        let (cap, _read_frame, len_frames) = mixer
+            .source(1)
+            .and_then(mixer::Source::main_stream_ring_stats)
+            .expect("stream voice still active");
+        assert!(cap >= mixer::STREAM_CHUNK * 4);
+        assert!(len_frames <= cap);
+    }
+
+    // Mid-stream SEEK must reuse the ring in place with zero RT allocations.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::SEEK,
+                time: 4096.0,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish(),
+        0,
+        "stream SEEK allocated on RT thread"
+    );
+}
+
+#[test]
+fn rt_callback_never_blocks_on_contended_locks_and_survives_concurrent_clip_registration() {
+    let engine = Arc::new(Engine::new(ProjectAudioSettings::default(), false));
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.add_clip(1, Clip::new(2, 48000, vec![0.4; 48000 * 2]));
+
+    let mut render = engine.build_render_fn();
+    let mut out = vec![0.0f32; 512 * 2];
+    render(&mut out, 2);
+
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::LOOP,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let _ = engine.frame(&AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    });
+    render(&mut out, 2);
+    assert!(out.iter().any(|&s| s.abs() > 0.1));
+
+    // 1) While `mixer` mutex is held by another thread, RT callback returns silence immediately.
+    {
+        let _hold_mixer = engine.mixer.lock().unwrap();
+        out.fill(1.0);
+        let t0 = std::time::Instant::now();
+        render(&mut out, 2);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "RT callback blocked on mixer lock"
+        );
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+
+    // 2) While `clip_store.write()` is held (e.g. asset loading), RT callback returns silence
+    // immediately AND does not evict the active voice.
+    {
+        let _hold_store = engine.clip_store.write().unwrap();
+        out.fill(1.0);
+        let t0 = std::time::Instant::now();
+        render(&mut out, 2);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "RT callback blocked on clip_store write lock"
+        );
+        assert!(out.iter().all(|&s| s == 0.0));
+    }
+    // After releasing clip_store, the voice continues playing cleanly!
+    render(&mut out, 2);
+    assert!(
+        out.iter().any(|&s| s.abs() > 0.1),
+        "voice must survive temporary clip_store contention without eviction"
+    );
+
+    // 3) While `published.write()` is held, RT callback still renders audio without blocking
+    // and flushes pending state on the next uncontended quantum.
+    {
+        let _hold_pub = engine.published.write().unwrap();
+        out.fill(0.0);
+        let t0 = std::time::Instant::now();
+        render(&mut out, 2);
+        assert!(
+            t0.elapsed() < std::time::Duration::from_millis(50),
+            "RT callback blocked on published write lock"
+        );
+        assert!(
+            out.iter().any(|&s| s.abs() > 0.1),
+            "RT callback should still produce audio when only PublishedState is contended"
+        );
+    }
+
+    // 4) Concurrent clip registration / release storm while RT audio renders continuously.
+    let stop = Arc::new(AtomicBool::new(false));
+    let bg_engine = engine.clone();
+    let bg_stop = stop.clone();
+    let loader = std::thread::spawn(move || {
+        let mut handle = 1000u64;
+        while !bg_stop.load(Ordering::Relaxed) {
+            bg_engine.add_clip(handle, Clip::new(2, 48000, vec![0.1; 4096]));
+            if handle > 1008 {
+                bg_engine.release_clip(handle - 8);
+            }
+            handle += 1;
+        }
+    });
+
+    let mut audible_blocks = 0usize;
+    for _ in 0..200 {
+        render(&mut out, 2);
+        if out.iter().any(|&s| s.abs() > 0.1) {
+            audible_blocks += 1;
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    loader.join().unwrap();
+    assert!(
+        audible_blocks > 50,
+        "expected continuous audio rendering during concurrent clip loads (got {audible_blocks}/200 audible blocks)"
+    );
+}
