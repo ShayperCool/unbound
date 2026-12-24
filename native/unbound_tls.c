@@ -34,9 +34,8 @@
 #endif
 #if defined(__APPLE__)
 #include <TargetConditionals.h>
-#if !TARGET_OS_IPHONE
+#include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
-#endif
 #endif
 
 #if defined(_WIN32)
@@ -291,7 +290,8 @@ static void load_system_roots(void) {
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++)
         if (mbedtls_x509_crt_parse_path(&s_system_roots, dirs[i]) >= 0 && s_system_roots.version != 0) break;
 #elif defined(__APPLE__) && TARGET_OS_IPHONE
-    // iOS does not expose SecTrustCopyAnchorCertificates; explicit CAs provided by callers are used.
+    // iOS does not expose SecTrustCopyAnchorCertificates; system root trust is evaluated per
+    // handshake in ios_verify_system_trust via SecTrustCreateWithCertificates / SecTrustEvaluateWithError.
 #else
     static const char *bundles[] = {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
                                     "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem", "/etc/ssl/cert.pem"};
@@ -299,6 +299,70 @@ static void load_system_roots(void) {
         if (mbedtls_x509_crt_parse_file(&s_system_roots, bundles[i]) >= 0 && s_system_roots.version != 0) break;
 #endif
 }
+
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+// Evaluates a peer certificate chain against iOS's system trust store via Security.framework
+// when the client did not supply an explicit CA bundle. Mbed TLS runs this callback from the
+// top of the chain down to depth 0 (the leaf) against an empty ca_chain: because no system
+// anchors are loaded into Mbed TLS, chain-level checks at depth > 0 cannot terminate early at
+// a trusted root (and would spuriously flag SHA-1-signed roots or expired cross-signers sent
+// by public servers). Clear depth > 0 flags and delegate full chain validation to iOS's
+// SecTrustEvaluateWithError with SecPolicyCreateSSL(true, NULL) at depth 0, while preserving
+// Mbed TLS's leaf checks (CN_MISMATCH, EXPIRED, FUTURE, key/algorithm checks) on depth 0.
+static int ios_verify_system_trust(void *user, mbedtls_x509_crt *crt, int depth, uint32_t *flags) {
+    (void)user;
+    if (flags == NULL) return 0;
+    if (depth > 0) {
+        *flags = 0;
+        return 0;
+    }
+    int trusted = 0;
+    CFMutableArrayRef certs = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+    if (certs != NULL) {
+        int leaf_ok = 0;
+        for (const mbedtls_x509_crt *cur = crt; cur != NULL; cur = cur->next) {
+            if (cur->raw.p == NULL || cur->raw.len == 0 || cur->raw.len > (size_t)INT32_MAX) {
+                if (cur == crt) break;
+                continue;
+            }
+            CFDataRef der = CFDataCreate(kCFAllocatorDefault, cur->raw.p, (CFIndex)cur->raw.len);
+            if (der == NULL) {
+                if (cur == crt) break;
+                continue;
+            }
+            SecCertificateRef sec_cert = SecCertificateCreateWithData(kCFAllocatorDefault, der);
+            CFRelease(der);
+            if (sec_cert == NULL) {
+                if (cur == crt) break;
+                continue;
+            }
+            if (cur == crt) leaf_ok = 1;
+            CFArrayAppendValue(certs, sec_cert);
+            CFRelease(sec_cert);
+        }
+        if (leaf_ok && CFArrayGetCount(certs) > 0) {
+            SecPolicyRef policy = SecPolicyCreateSSL(true, NULL);
+            if (policy != NULL) {
+                SecTrustRef trust = NULL;
+                if (SecTrustCreateWithCertificates(certs, policy, &trust) == errSecSuccess && trust != NULL) {
+                    CFErrorRef err = NULL;
+                    if (SecTrustEvaluateWithError(trust, &err)) trusted = 1;
+                    if (err != NULL) CFRelease(err);
+                    CFRelease(trust);
+                }
+                CFRelease(policy);
+            }
+        }
+        CFRelease(certs);
+    }
+    if (trusted) {
+        *flags &= ~(uint32_t)MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    } else {
+        *flags |= (uint32_t)MBEDTLS_X509_BADCERT_NOT_TRUSTED;
+    }
+    return 0;
+}
+#endif
 
 #if defined(MBEDTLS_PSA_CRYPTO_C)
 static psa_status_t s_psa_status = PSA_ERROR_BAD_STATE;
@@ -392,6 +456,9 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
     if (!server && !has(config->caPEM)) {
         unbound_once(&s_system_roots_once, load_system_roots);
         mbedtls_ssl_conf_ca_chain(&tls->conf, &s_system_roots, NULL);
+#if defined(__APPLE__) && TARGET_OS_IPHONE
+        mbedtls_ssl_conf_verify(&tls->conf, ios_verify_system_trust, client);
+#endif
     } else {
         mbedtls_ssl_conf_ca_chain(&tls->conf, &tls->ca, NULL);
     }
