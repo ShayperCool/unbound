@@ -664,6 +664,7 @@ namespace UnityEngine.Tests
                 if (camGo != null) Object.DestroyImmediate(camGo);
                 if (cube != null) Object.DestroyImmediate(cube);
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                RenderPipelineManager.CleanupRenderPipeline();
                 if (asset != null) Object.DestroyImmediate(asset);
                 EditorSession.IsPlaying = prevPlaying;
                 bootedField.SetValue(null, prevBooted);
@@ -796,6 +797,138 @@ namespace UnityEngine.Tests
                 QualitySettings.shadows = prevShadows;
                 QualitySettings.shadowDistance = prevShadowDist;
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                RenderPipelineManager.CleanupRenderPipeline();
+                if (asset != null) Object.DestroyImmediate(asset);
+                EditorSession.IsPlaying = prevPlaying;
+                bootedField.SetValue(null, prevBooted);
+                PlayerLoopDriver.CurrentLoop = prevLoop;
+            }
+        }
+
+        sealed class LightMutatingVisibilityCallback : MonoBehaviour
+        {
+            public Camera ObservedCamera;
+            public int VisibleCount;
+            public GameObject SpawnedLightGo;
+            public Camera CameraToDisable;
+            public bool SpawnLight;
+
+            void OnBecameVisible()
+            {
+                VisibleCount++;
+                ObservedCamera = Camera.current;
+                if (SpawnLight && SpawnedLightGo == null)
+                {
+                    SpawnedLightGo = new GameObject("CallbackSpawnedLight");
+                    var l = SpawnedLightGo.AddComponent<Light>();
+                    l.type = LightType.Directional;
+                    l.shadows = LightShadows.Hard;
+                }
+                if (CameraToDisable != null)
+                    CameraToDisable.enabled = false;
+            }
+        }
+
+        [Fact]
+        public void SkipRenderTickHardensCallbacksVertexLitAndPipelineSwitch()
+        {
+            var bootedField = typeof(PlayerLoopDriver).GetField("s_Booted", StaticPrivate);
+            var prevBooted = bootedField.GetValue(null);
+            var prevLoop = PlayerLoopDriver.CurrentLoop;
+            bool prevPlaying = EditorSession.IsPlaying;
+            var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevShadows = QualitySettings.shadows;
+            float prevShadowDist = QualitySettings.shadowDistance;
+            CountingPipelineAsset asset = null;
+            GameObject camGo = null;
+            GameObject lightGo = null;
+            GameObject casterGo = null;
+            GameObject inViewGo = null;
+            LightMutatingVisibilityCallback casterCb = null;
+            Mesh cube = null;
+            try
+            {
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowDistance = 30f;
+                // Simulate switching back from SRP to Built-In without invoking RenderPipelineManager.Render().
+                asset = ScriptableObject.CreateInstance<CountingPipelineAsset>();
+                GraphicsSettings.defaultRenderPipeline = asset;
+                Assert.True(RenderPipelineManager.TryPrepareRenderPipeline(asset));
+                GraphicsSettings.defaultRenderPipeline = null;
+                Assert.NotNull(RenderPipelineManager.currentPipeline);
+
+                FrameBuilder.EnsureRegistered();
+                CanvasSystem.EnsureRegistered();
+                PlayerLoopDriver.CurrentLoop = PlayerLoopDriver.DefaultLoop();
+                bootedField.SetValue(null, true);
+                EditorSession.IsPlaying = true;
+
+                camGo = new GameObject("Main Camera") { tag = "MainCamera" };
+                var cam = camGo.AddComponent<Camera>();
+                cam.transform.position = new Vector3(0f, 0f, -10f);
+                cam.transform.rotation = Quaternion.identity;
+                cam.nearClipPlane = 0.3f;
+                cam.farClipPlane = 100f;
+                cam.fieldOfView = 60f;
+
+                lightGo = new GameObject("Sun");
+                lightGo.transform.rotation = Quaternion.Euler(90f, 0f, 0f);
+                var sun = lightGo.AddComponent<Light>();
+                sun.type = LightType.Directional;
+                sun.intensity = 1f;
+                sun.shadows = LightShadows.Soft;
+
+                cube = CreateUnitCubeMesh();
+                casterGo = new GameObject("CallbackShadowCaster");
+                casterGo.transform.position = new Vector3(0f, 12f, 0f);
+                casterGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                var casterRenderer = casterGo.AddComponent<MeshRenderer>();
+                casterCb = casterGo.AddComponent<LightMutatingVisibilityCallback>();
+                casterCb.SpawnLight = true;
+
+                // VertexLit cameras skip shadows in Built-In RP, so off-camera caster must stay invisible.
+                cam.renderingPath = RenderingPath.VertexLit;
+                var keys = new byte[64];
+                StepSkippedFrames(keys, 2);
+                Assert.False(casterRenderer.isVisible, "VertexLit camera must not mark off-camera shadow casters visible");
+                Assert.Equal(0, casterCb.VisibleCount);
+
+                // Switching to Forward enables Built-In shadow culling; spawning a Light inside
+                // OnBecameVisible must not throw InvalidOperationException, and Camera.current must be bound.
+                cam.renderingPath = RenderingPath.Forward;
+                StepSkippedFrames(keys, 2);
+                Assert.True(casterRenderer.isVisible, "Forward camera must mark off-camera shadow caster visible after SRP->Built-In switch");
+                Assert.Equal(1, casterCb.VisibleCount);
+                Assert.Same(cam, casterCb.ObservedCamera);
+                Assert.NotNull(casterCb.SpawnedLightGo);
+                Assert.Null(Camera.current);
+
+                // Disabling the camera inside OnBecameVisible during camera culling must not throw
+                // when transitioning into the shadow pass.
+                inViewGo = new GameObject("DisablingCameraInCallback");
+                inViewGo.transform.position = Vector3.zero;
+                inViewGo.AddComponent<MeshFilter>().sharedMesh = cube;
+                inViewGo.AddComponent<MeshRenderer>();
+                var disableCb = inViewGo.AddComponent<LightMutatingVisibilityCallback>();
+                disableCb.CameraToDisable = cam;
+                StepSkippedFrames(keys, 1);
+                Assert.Equal(1, disableCb.VisibleCount);
+                Assert.Same(cam, disableCb.ObservedCamera);
+                Assert.False(cam.enabled);
+                Assert.Null(Camera.current);
+            }
+            finally
+            {
+                if (casterCb?.SpawnedLightGo != null) Object.DestroyImmediate(casterCb.SpawnedLightGo);
+                if (inViewGo != null) Object.DestroyImmediate(inViewGo);
+                if (casterGo != null) Object.DestroyImmediate(casterGo);
+                if (lightGo != null) Object.DestroyImmediate(lightGo);
+                if (camGo != null) Object.DestroyImmediate(camGo);
+                if (cube != null) Object.DestroyImmediate(cube);
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowDistance = prevShadowDist;
+                GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                RenderPipelineManager.CleanupRenderPipeline();
                 if (asset != null) Object.DestroyImmediate(asset);
                 EditorSession.IsPlaying = prevPlaying;
                 bootedField.SetValue(null, prevBooted);

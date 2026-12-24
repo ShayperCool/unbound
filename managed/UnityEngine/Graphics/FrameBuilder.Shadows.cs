@@ -467,7 +467,8 @@ namespace Unbound.Runtime
         /// collecting draws, skinning, or allocating shadow maps.</summary>
         internal static void CullBuiltinShadowVisibilityForSkipRender(CameraContext context)
         {
-            if (QualitySettings.shadows == ShadowQuality.Disable) return;
+            if (QualitySettings.shadows == ShadowQuality.Disable || LightingGlobals.UseSceneHeadlight) return;
+            if (context.Camera != null && context.Camera.actualRenderingPath == RenderingPath.VertexLit) return;
             float shadowDist = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             bool dirEnabled = shadowDist > context.NearClip;
             ulong activeLightSceneMask = context.Camera != null ? context.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
@@ -475,80 +476,54 @@ namespace Unbound.Runtime
             Camera.BuiltinCullingPlanes(in context.Projection, in context.View, context.Position, context.Forward,
                 context.NearClip, context.FarClip, context.HasExactCullingClips, camPlanes);
 
-            bool nativeSynced = RenderRegistry.Renderers.EnsureNativeSynced();
-            int frameCount = Time.frameCount;
-            foreach (var light in Light.s_Enabled)
+            // Snapshot eligible lights before dispatching OnBecameVisible callbacks so scripts
+            // enabling/disabling/spawning Lights cannot mutate Light.s_Enabled mid-enumeration.
+            s_SkipRenderLights.Clear();
+            foreach (var l in Light.s_Enabled)
             {
-                if (!light || !light.isActiveAndEnabled || light.IsFullyBaked) continue;
-                if (light.shadows == LightShadows.None || light.renderMode == LightRenderMode.ForceVertex
-                    || light.shadowStrength <= 0f || light.intensity < LightImportance.MinimumVisibleIntensity)
+                if (!l || !l.isActiveAndEnabled || l.IsFullyBaked) continue;
+                if (l.shadows == LightShadows.None || l.renderMode == LightRenderMode.ForceVertex
+                    || l.shadowStrength <= 0f || l.intensity < LightImportance.MinimumVisibleIntensity)
                     continue;
-                if (light.m_GameObject != null && (light.m_GameObject.EffectiveStageSceneCullingMask & activeLightSceneMask) == 0UL)
+                if (l.m_GameObject != null && (l.m_GameObject.EffectiveStageSceneCullingMask & activeLightSceneMask) == 0UL)
                     continue;
-                uint combinedMask = (uint)(light.cullingMask & context.CullingMask);
-                if (combinedMask == 0) continue;
+                if ((l.cullingMask & context.CullingMask) == 0) continue;
 
-                var type = light.type;
+                var type = l.type;
                 if (type == LightType.Directional)
                 {
                     if (!dirEnabled) continue;
                 }
                 else if (type == LightType.Spot || type == LightType.Point)
                 {
-                    if (!ShadowCasterCulling.LightVisible(light, camPlanes)) continue;
+                    if (!ShadowCasterCulling.LightVisible(l, camPlanes)) continue;
                 }
                 else
                 {
                     continue;
                 }
+                s_SkipRenderLights.Add(l);
+            }
+            if (s_SkipRenderLights.Count == 0) return;
 
-                if (nativeSynced)
+            bool nativeSynced = RenderRegistry.Renderers.EnsureNativeSynced();
+            int frameCount = Time.frameCount;
+            try
+            {
+                for (int li = 0; li < s_SkipRenderLights.Count; li++)
                 {
-                    RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: true, prepare: true);
-                    var np = BuildBuiltinShadowCullParams(light, context, frameCount);
-                    var counts = RenderWorldNative.CullBuiltinShadowCasters(in np, out var visBuf, out var newVisBuf);
-                    int visCount = (int)counts.VisibleCount;
-                    int newCount = (int)counts.NewlyVisibleCount;
-                    if (newCount > 0)
+                    var light = s_SkipRenderLights[li];
+                    if (!light || !light.isActiveAndEnabled) continue;
+                    if (context.Camera != null && (!context.Camera || !context.Camera.isActiveAndEnabled)) break;
+                    uint combinedMask = (uint)(light.cullingMask & context.CullingMask);
+                    if (combinedMask == 0) continue;
+
+                    if (nativeSynced)
                     {
-                        var snapNew = RenderWorldNative.RentRendererList();
-                        try
-                        {
-                            for (int i = 0; i < visCount; i++)
-                            {
-                                uint entry = visBuf[i];
-                                var r = RenderRegistry.Renderers.SlotAt((int)(entry & RenderWorldNative.SlotMask));
-                                if (!r) continue;
-                                bool seen = (entry & RenderWorldNative.BuiltinInViewBit) != 0;
-                                if (!seen) continue;
-                                if (BakedLighting.CastsRealtimeShadow(light, r))
-                                    r.m_RenderedFrame = frameCount;
-                                else
-                                    RenderWorldNative.UpdateRendererVisibility(r);
-                            }
-                            for (int i = 0; i < newCount; i++)
-                            {
-                                var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
-                                if (!r) continue;
-                                if (BakedLighting.CastsRealtimeShadow(light, r))
-                                    snapNew.Add(r);
-                                else
-                                    RenderWorldNative.UpdateRendererVisibility(r);
-                            }
-                            RenderWorldNative.InvalidateDynamicSync();
-                            for (int i = 0; i < snapNew.Count; i++)
-                            {
-                                var r = snapNew[i];
-                                if (r) r.DeliverVisibleFromNative(frameCount);
-                            }
-                        }
-                        finally
-                        {
-                            RenderWorldNative.ReturnRendererList(snapNew);
-                        }
-                    }
-                    else
-                    {
+                        RenderWorldNative.SyncDynamicRenderers(combinedMask, useCullingBounds: true, prepare: true);
+                        var np = BuildBuiltinShadowCullParams(light, context, frameCount);
+                        var counts = RenderWorldNative.CullBuiltinShadowCasters(in np, out var visBuf, out var newVisBuf);
+                        int visCount = (int)counts.VisibleCount;
                         for (int i = 0; i < visCount; i++)
                         {
                             uint entry = visBuf[i];
@@ -561,23 +536,49 @@ namespace Unbound.Runtime
                             else
                                 RenderWorldNative.UpdateRendererVisibility(r);
                         }
+                        int newCount = (int)counts.NewlyVisibleCount;
+                        if (newCount > 0)
+                        {
+                            var snapNew = RenderWorldNative.RentRendererList();
+                            try
+                            {
+                                for (int i = 0; i < newCount; i++)
+                                {
+                                    var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
+                                    if (!r) continue;
+                                    if (BakedLighting.CastsRealtimeShadow(light, r))
+                                        snapNew.Add(r);
+                                    else
+                                        RenderWorldNative.UpdateRendererVisibility(r);
+                                }
+                                DeliverNewlyVisibleFromNative(snapNew, frameCount);
+                            }
+                            finally
+                            {
+                                RenderWorldNative.ReturnRendererList(snapNew);
+                            }
+                        }
                     }
-                }
-                else
-                {
-                    var culling = Culler.ForContext(context);
-                    foreach (var renderer in RenderRegistry.Renderers)
+                    else
                     {
-                        if (!renderer || !(IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer) || renderer.forceRenderingOff) continue;
-                        if (!renderer.enabled || !renderer.m_GameObject.activeInHierarchy || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
-                        if ((renderer.m_GameObject.EffectiveSceneCullingMask & activeLightSceneMask) == 0UL) continue;
-                        if (!BakedLighting.CastsRealtimeShadow(light, renderer)) continue;
-                        int layer = 1 << renderer.m_GameObject.m_Layer;
-                        if ((combinedMask & (uint)layer) == 0) continue;
-                        if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
-                        if (culling.SeesCaster(renderer, light)) renderer.MarkRendered();
+                        var culling = Culler.ForContext(context);
+                        foreach (var renderer in RenderRegistry.Renderers)
+                        {
+                            if (!renderer || !(IsMeshLike(renderer) || renderer is LineRenderer || renderer is TrailRenderer) || renderer.forceRenderingOff) continue;
+                            if (!renderer.enabled || !renderer.m_GameObject.activeInHierarchy || renderer.shadowCastingMode == ShadowCastingMode.Off) continue;
+                            if ((renderer.m_GameObject.EffectiveSceneCullingMask & activeLightSceneMask) == 0UL) continue;
+                            if (!BakedLighting.CastsRealtimeShadow(light, renderer)) continue;
+                            int layer = 1 << renderer.m_GameObject.m_Layer;
+                            if ((combinedMask & (uint)layer) == 0) continue;
+                            if (!LODGroup.Drawn(renderer, in context.LodParams)) continue;
+                            if (culling.SeesCaster(renderer, light)) renderer.MarkRendered();
+                        }
                     }
                 }
+            }
+            finally
+            {
+                s_SkipRenderLights.Clear();
             }
         }
 
@@ -629,12 +630,7 @@ namespace Unbound.Runtime
                                 else
                                     RenderWorldNative.UpdateRendererVisibility(r);
                             }
-                            RenderWorldNative.InvalidateDynamicSync();
-                            for (int i = 0; i < snapNew.Count; i++)
-                            {
-                                var r = snapNew[i];
-                                if (r) r.DeliverVisibleFromNative(frameCount);
-                            }
+                            DeliverNewlyVisibleFromNative(snapNew, frameCount);
                             if (SkinningNative.HasBatch && snapVis.Count >= 2)
                             {
                                 s_BuiltinSkinBatch.Clear();

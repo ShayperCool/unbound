@@ -623,6 +623,18 @@ namespace Unbound.Runtime
         static Type s_CachedSrpAssetType;
         static SrpShadowConfigAccessors s_CachedSrpShadowAccessors;
 
+        static System.Reflection.PropertyInfo FindPublicInstanceProperty(Type assetType, string propertyName)
+        {
+            const System.Reflection.BindingFlags Flags =
+                System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.DeclaredOnly;
+            for (var t = assetType; t != null && typeof(RenderPipelineAsset).IsAssignableFrom(t); t = t.BaseType)
+            {
+                var prop = t.GetProperty(propertyName, Flags);
+                if (prop != null) return prop;
+            }
+            return null;
+        }
+
         static Func<RenderPipelineAsset, TVal> WrapPipelineGetter<TAsset, TVal>(System.Reflection.MethodInfo m)
             where TAsset : RenderPipelineAsset
         {
@@ -640,10 +652,12 @@ namespace Unbound.Runtime
 
         static Func<RenderPipelineAsset, TVal> CreatePipelineGetter<TVal>(Type assetType, string propertyName)
         {
-            var prop = assetType.GetProperty(propertyName, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            var prop = FindPublicInstanceProperty(assetType, propertyName);
             var m = prop?.GetGetMethod(false);
             if (m == null || m.ReturnType != typeof(TVal) || m.DeclaringType == null
                 || !typeof(RenderPipelineAsset).IsAssignableFrom(m.DeclaringType)) return null;
+            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+                return asset => (TVal)m.Invoke(asset, null);
             var helper = typeof(FrameBuilder).GetMethod(nameof(WrapPipelineGetter), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
                 ?.MakeGenericMethod(m.DeclaringType, typeof(TVal));
             return (Func<RenderPipelineAsset, TVal>)helper?.Invoke(null, new object[] { m });
@@ -651,13 +665,37 @@ namespace Unbound.Runtime
 
         static Func<RenderPipelineAsset, bool> CreatePipelineNonZeroEnumGetter(Type assetType, string propertyName)
         {
-            var prop = assetType.GetProperty(propertyName, System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+            var prop = FindPublicInstanceProperty(assetType, propertyName);
             var m = prop?.GetGetMethod(false);
             if (m == null || !m.ReturnType.IsEnum || m.DeclaringType == null
                 || !typeof(RenderPipelineAsset).IsAssignableFrom(m.DeclaringType)) return null;
+            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+                return asset => Convert.ToInt64(m.Invoke(asset, null)) != 0L;
             var helper = typeof(FrameBuilder).GetMethod(nameof(WrapPipelineNonZeroEnumGetter), System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
                 ?.MakeGenericMethod(m.DeclaringType, m.ReturnType);
             return (Func<RenderPipelineAsset, bool>)helper?.Invoke(null, new object[] { m });
+        }
+
+        /// <summary>Dispatches <c>OnBecameVisible</c> for newly visible renderers collected from a
+        /// native cull and invalidates the dynamic sync cache afterward so subsequent culls pick up
+        /// any mutations made by user visibility callbacks.</summary>
+        internal static bool DeliverNewlyVisibleFromNative(List<Renderer> snapNew, int frameCount)
+        {
+            bool anyDelivered = false;
+            try
+            {
+                for (int i = 0; i < snapNew.Count; i++)
+                {
+                    var r = snapNew[i];
+                    if (r && r.DeliverVisibleFromNative(frameCount))
+                        anyDelivered = true;
+                }
+            }
+            finally
+            {
+                RenderWorldNative.InvalidateDynamicSync();
+            }
+            return anyDelivered;
         }
 
         static void GetSrpShadowConfig(
@@ -710,7 +748,8 @@ namespace Unbound.Runtime
         {
             RenderWorldNative.InvalidateDynamicSync();
             Screen.BeginRendering();
-            CullVisibilityForSkipRender();
+            if (Application.IsPlayingRuntime)
+                CullVisibilityForSkipRender();
             Immediate.Queued.Clear();
             Culling.EndFrame();
             RenderTexture.CollectTemporaries();
@@ -757,7 +796,8 @@ namespace Unbound.Runtime
                     }
                 }
 
-                bool isSrp = GraphicsSettings.currentRenderPipeline != null || RenderPipelineManager.currentPipeline != null;
+                bool isSrp = GraphicsSettings.currentRenderPipeline != null;
+                var previousCamera = Camera.current;
                 Destruction.ImmediateForbiddenDepth++;
                 try
                 {
@@ -765,9 +805,11 @@ namespace Unbound.Runtime
                     {
                         var camera = s_SkipRenderCameras[i];
                         if (!camera || !camera.isActiveAndEnabled) continue;
+                        Camera.Internal_SetCurrent(camera);
                         camera.UpdateVelocity();
                         if (Compat.TerrainAutoConnectMeasured && !camera.m_EnvironmentCapture) Terrain.ConnectTiles();
                         CullingGroup.EvaluateForCamera(camera);
+                        if (!camera || !camera.isActiveAndEnabled) continue;
                         if (isSrp)
                         {
                             CullSrpCameraVisibility(camera);
@@ -777,12 +819,14 @@ namespace Unbound.Runtime
                             using var scope = RentContext(camera);
                             var context = scope.Context;
                             CullBuiltinCameraVisibility(context, camera, context.CullingMask);
-                            CullBuiltinShadowVisibilityForSkipRender(context);
+                            if (camera && camera.isActiveAndEnabled)
+                                CullBuiltinShadowVisibilityForSkipRender(context);
                         }
                     }
                 }
                 finally
                 {
+                    Camera.Internal_SetCurrent(previousCamera);
                     Destruction.ImmediateForbiddenDepth--;
                 }
             }
@@ -856,12 +900,8 @@ namespace Unbound.Runtime
                             var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
                             if (r) snapNew.Add(r);
                         }
-                        RenderWorldNative.InvalidateDynamicSync();
-                        for (int i = 0; i < snapNew.Count; i++)
-                        {
-                            var r = snapNew[i];
-                            if (r) r.DeliverVisibleFromNative(frameCount);
-                        }
+                        if (DeliverNewlyVisibleFromNative(snapNew, frameCount) && camera && camera.isActiveAndEnabled)
+                            lodParams = LODGroup.CameraLodParams.For(camera);
                     }
                     finally
                     {
@@ -884,6 +924,7 @@ namespace Unbound.Runtime
                     {
                         if (renderer.MarkRendered())
                         {
+                            if (!camera || !camera.isActiveAndEnabled) return;
                             lodParams = LODGroup.CameraLodParams.For(camera);
                             lodPass = LODGroup.NextCullPass();
                         }
@@ -909,12 +950,14 @@ namespace Unbound.Runtime
                     }
                     if (inView && renderer.MarkRendered())
                     {
+                        if (!camera || !camera.isActiveAndEnabled) return;
                         lodParams = LODGroup.CameraLodParams.For(camera);
                         lodPass = LODGroup.NextCullPass();
                     }
                 }
             }
 
+            if (!camera || !camera.isActiveAndEnabled) return;
             CullSrpShadowVisibility(camera, in cp, in lodParams, cameraSceneMask);
         }
 
@@ -1007,13 +1050,13 @@ namespace Unbound.Runtime
                     float rangeSq = light.range * light.range;
 
                     int volumeCount = 0;
-                    if (isSpot)
+                    if (renderingMeasured && isSpot)
                     {
                         ShadowCasterCulling.FillSpotPoints(light, spotPts);
                         volumeCount = ShadowCasterCulling.FillPyramidPlanes(spotPts, volumeBuf);
                     }
                     int hullCount = 0;
-                    if (!renderingMeasured || light.useViewFrustumForShadowCasterCull)
+                    if (renderingMeasured && light.useViewFrustumForShadowCasterCull)
                     {
                         hullCount = ltype == LightType.Directional
                             ? ShadowCasterCulling.SweepTowardLight(shadowFaces, shadowCorners, ShadowCasterCulling.Edges, frustumCenter, light.transform.forward, positional: false, hullBuf)
@@ -1088,11 +1131,7 @@ namespace Unbound.Runtime
                                     var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
                                     if (r) snapNew.Add(r);
                                 }
-                                for (int i = 0; i < snapNew.Count; i++)
-                                {
-                                    var r = snapNew[i];
-                                    if (r) r.DeliverVisibleFromNative(frameCount);
-                                }
+                                DeliverNewlyVisibleFromNative(snapNew, frameCount);
                             }
                             finally
                             {
@@ -1117,12 +1156,15 @@ namespace Unbound.Runtime
                             int layer = go.m_Layer;
                             if ((combinedMask & (1u << layer)) == 0) continue;
                             if (renderer.m_LODGroup is { } lodGroup && lodGroup && !lodGroup.Draws(renderer, in lodParams, lodPass)) continue;
-                            renderer.PrepareCullingBounds();
-                            var b = renderer.bounds;
-                            if (renderingMeasured && !ShadowCasterCulling.WithinLayerDistance(camSpan, spherical, light, layer, in b, camPos, camFwd)) continue;
-                            if (isPoint && b.SqrDistanceUnchecked(lightPos) > rangeSq) continue;
-                            if (volumeCount > 0 && ShadowCasterCulling.BoxOutside(volume, b)) continue;
-                            if (hullCount > 0 && ShadowCasterCulling.BoxOutside(hull, b)) continue;
+                            if (renderingMeasured)
+                            {
+                                renderer.PrepareCullingBounds();
+                                var b = renderer.bounds;
+                                if (!ShadowCasterCulling.WithinLayerDistance(camSpan, spherical, light, layer, in b, camPos, camFwd)) continue;
+                                if (isPoint && b.SqrDistanceUnchecked(lightPos) > rangeSq) continue;
+                                if (volumeCount > 0 && ShadowCasterCulling.BoxOutside(volume, b)) continue;
+                                if (hullCount > 0 && ShadowCasterCulling.BoxOutside(hull, b)) continue;
+                            }
                             renderer.MarkRendered();
                         }
                     }
@@ -8457,11 +8499,7 @@ namespace Unbound.Runtime
                             var r = RenderRegistry.Renderers.SlotAt((int)newVisBuf[i]);
                             if (r) snap.Add(r);
                         }
-                        for (int i = 0; i < snap.Count; i++)
-                        {
-                            var r = snap[i];
-                            if (r) r.DeliverVisibleFromNative(frameCount);
-                        }
+                        DeliverNewlyVisibleFromNative(snap, frameCount);
                     }
                     finally
                     {
