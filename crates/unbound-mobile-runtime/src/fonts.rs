@@ -92,6 +92,7 @@ impl LoadedFont {
 struct FontRegistry {
     next_handle: u64,
     faces: HashMap<u64, Arc<LoadedFont>>,
+    ref_counts: HashMap<u64, usize>,
     data_cache: HashMap<(u64, u64, usize, u32), u64>,
     path_cache: HashMap<(PathBuf, u32), (u64, u128, u64)>,
 }
@@ -109,7 +110,7 @@ fn file_stamp(path: &Path) -> Option<(u64, u128)> {
 
 impl FontRegistry {
     fn lookup_by_path(
-        &self,
+        &mut self,
         path: &Path,
         face_index: u32,
         stamp: (u64, u128),
@@ -120,11 +121,12 @@ impl FontRegistry {
         }
         let face = self.faces.get(&handle)?.clone();
         face.touch();
+        *self.ref_counts.entry(handle).or_insert(0) += 1;
         Some((handle, face))
     }
 
     fn lookup_by_data(
-        &self,
+        &mut self,
         key: (u64, u64, usize, u32),
         bytes: &[u8],
     ) -> Option<(u64, Arc<LoadedFont>)> {
@@ -134,6 +136,7 @@ impl FontRegistry {
             return None;
         }
         face.touch();
+        *self.ref_counts.entry(handle).or_insert(0) += 1;
         Some((handle, face))
     }
 
@@ -162,13 +165,24 @@ impl FontRegistry {
                 .insert((path, face_index), (len, mtime_ns, handle));
         }
         self.faces.insert(handle, loaded.clone());
+        self.ref_counts.insert(handle, 1);
         (handle, loaded)
     }
 
     fn release(&mut self, handle: u64) -> bool {
+        if !self.faces.contains_key(&handle) {
+            return false;
+        }
+        if let Some(count) = self.ref_counts.get_mut(&handle)
+            && *count > 1
+        {
+            *count -= 1;
+            return true;
+        }
         let Some(removed) = self.faces.remove(&handle) else {
             return false;
         };
+        self.ref_counts.remove(&handle);
         if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
             self.data_cache.remove(&removed.data_key);
         }
@@ -179,6 +193,7 @@ impl FontRegistry {
     fn release_all(&mut self) -> usize {
         let count = self.faces.len();
         self.faces.clear();
+        self.ref_counts.clear();
         self.data_cache.clear();
         self.path_cache.clear();
         count
@@ -193,20 +208,34 @@ impl FontRegistry {
     }
 
     fn evict_lru_to_budget(&mut self, max_bytes: usize) -> usize {
+        let mut total_bytes = self.loaded_font_bytes();
+        if total_bytes <= max_bytes {
+            return 0;
+        }
+        let mut candidates: Vec<(u64, u64, usize)> = self
+            .faces
+            .iter()
+            .map(|(&h, f)| (f.last_used.load(Ordering::Relaxed), h, f.data().len()))
+            .collect();
+        candidates.sort_unstable_by_key(|&(used, h, _)| (used, h));
+
         let mut evicted = 0usize;
-        while self.loaded_font_bytes() > max_bytes {
-            let Some((&oldest_handle, _)) = self
-                .faces
-                .iter()
-                .min_by_key(|(h, f)| (f.last_used.load(Ordering::Relaxed), **h))
-            else {
-                break;
-            };
-            if self.release(oldest_handle) {
-                evicted += 1;
-            } else {
+        for (_, handle, len) in candidates {
+            if total_bytes <= max_bytes {
                 break;
             }
+            if let Some(removed) = self.faces.remove(&handle) {
+                self.ref_counts.remove(&handle);
+                if self.data_cache.get(&removed.data_key).copied() == Some(handle) {
+                    self.data_cache.remove(&removed.data_key);
+                }
+                total_bytes = total_bytes.saturating_sub(len);
+                evicted += 1;
+            }
+        }
+        if evicted > 0 {
+            self.path_cache
+                .retain(|_, (_, _, h)| self.faces.contains_key(h));
         }
         evicted
     }
@@ -554,7 +583,7 @@ pub fn open(
 
         if let Some(stamp) = file_stamp(&path) {
             if let Some((handle, face)) = {
-                let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
                 reg.lookup_by_path(&path, req.face_index, stamp)
             } {
                 return Ok(open_response(handle, &face, found));
@@ -1816,7 +1845,7 @@ mod tests {
         assert_eq!(reg.loaded_font_count(), 2);
         assert_eq!(reg.loaded_font_bytes(), len_a + len_b);
 
-        // Touch A so B is least-recently-used.
+        // Touch A so B is least-recently-used (note: lookup_by_data increments A's ref_count).
         let _ = reg.lookup_by_data(key_a, &bytes_a).expect("touch A");
         let evicted = reg.evict_lru_to_budget(len_a);
         assert_eq!(evicted, 1);
@@ -1828,9 +1857,21 @@ mod tests {
         );
         assert!(!reg.faces.contains_key(&h_b), "LRU font B must be evicted");
 
-        // Explicit release frees backing buffer and clears data/path caches.
+        // Explicit release is reference-counted across deduplicated opens (h_a1 opened 5 times:
+        // insert_or_reuse + lookup_by_path + lookup_by_data + insert_or_reuse + touch lookup).
+        for _ in 0..4 {
+            assert!(reg.release(h_a1));
+            assert_eq!(
+                reg.loaded_font_count(),
+                1,
+                "shared font handle must stay live while other references remain"
+            );
+        }
         assert!(reg.release(h_a1));
-        assert!(!reg.release(h_a1), "second release must return false");
+        assert!(
+            !reg.release(h_a1),
+            "release after ref_count reaches 0 must return false"
+        );
         assert_eq!(reg.loaded_font_count(), 0);
         assert_eq!(reg.loaded_font_bytes(), 0);
         assert!(reg.lookup_by_path(&font_a_path, 0, stamp_a).is_none());
@@ -1838,7 +1879,8 @@ mod tests {
 
         // 2) Public API end-to-end: use a unique padded copy so this test never contends with
         // sibling tests sharing the global registry. Verify base64 `data` + `file` dedup to the
-        // same handle, and `font-release` RPC releases cleanly so re-opening yields a fresh handle.
+        // same handle with reference counting, and releasing both opens frees it so re-opening
+        // yields a fresh handle.
         let mut unique_bytes = bytes_b.clone();
         unique_bytes.extend_from_slice(&[0u8; 4]);
         let tmp_font_path = std::env::temp_dir().join(format!(
@@ -1863,7 +1905,8 @@ mod tests {
         );
         assert!(describe(h1).is_ok());
 
-        let released = handle_font_call(
+        // First release decrements ref_count from 2 -> 1; second caller's handle stays valid.
+        let released_first = handle_font_call(
             "font-release",
             &json!({ "handle": h1 }).to_string(),
             |_| None,
@@ -1871,10 +1914,25 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        assert_eq!(released, "true");
+        assert_eq!(released_first, "true");
+        assert!(
+            describe(h2).is_ok(),
+            "shared handle must remain valid after only one of two deduplicated opens releases"
+        );
+
+        // Second release drops ref_count to 0 and frees the face.
+        let released_second = handle_font_call(
+            "font-release",
+            &json!({ "handle": h2 }).to_string(),
+            |_| None,
+            |_| None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(released_second, "true");
         assert!(
             describe(h1).is_err(),
-            "released font handle must no longer resolve"
+            "released font handle must no longer resolve once ref_count hits 0"
         );
         let released_again = handle_font_call(
             "font-close",
