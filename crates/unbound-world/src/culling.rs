@@ -1485,12 +1485,7 @@ fn renderer_obb_inside_spot_planes<const N: usize>(
         let flags_atomic =
             &*std::ptr::addr_of!((*header).flags).cast::<std::sync::atomic::AtomicU32>();
         let hf = flags_atomic.load(std::sync::atomic::Ordering::Acquire);
-        if (hf & hierarchy::HIERARCHY_FLAG_PROPAGATING) != 0 {
-            return true;
-        }
-        if (hf & hierarchy::HIERARCHY_FLAG_DIRTY) != 0
-            && (*(*header).node_flags.add(tslot as usize) & NODE_FLAG_WORLD_DIRTY) != 0
-        {
+        if (hf & (hierarchy::HIERARCHY_FLAG_DIRTY | hierarchy::HIERARCHY_FLAG_PROPAGATING)) != 0 {
             return true;
         }
         *(*header).local_to_world.add(tslot as usize)

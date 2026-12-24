@@ -292,16 +292,20 @@ namespace UnityEngine.Tests
                 };
                 ulong shape = B3.ua3_shape_box(body, shapeDef, Vector3.zero, zeroQuat, new Vector3(0.5f, 0.5f, 0.5f));
                 Assert.NotEqual(0UL, shape);
+                ulong capsule = B3.ua3_shape_capsule_geometry(body, shapeDef, Vector3.zero, nanQuat, 0.25f, 0.5f);
+                Assert.NotEqual(0UL, capsule);
 
                 B3.Hit rawHit;
                 Assert.Equal(0, B3.ua3_raycast(world, Vector3.zero, nanDir, ~0UL, 0, 1, &rawHit, 1));
                 Assert.Equal(0, B3.ua3_shapecast(world, (int)B3.Proxy.Box, Vector3.zero, Vector3.one, zeroQuat, 0f, nanDir, ~0UL, 0, 1, &rawHit, 1));
+                Assert.Equal(0, B3.ua3_shapecast(world, (int)B3.Proxy.Sphere, Vector3.zero, Vector3.zero, Quaternion.identity, float.NaN, Vector3.forward, ~0UL, 0, 1, &rawHit, 1));
                 Assert.Equal(0, B3.ua3_shape_raycast(shape, Vector3.zero, nanDir, 0, out rawHit));
 
                 // Control: valid native raycast hits the box whose zero/NaN rotations were normalized to identity.
                 Assert.Equal(1, B3.ua3_raycast(world, new Vector3(1f, 2f, 0f), new Vector3(0f, 0f, 10f), ~0UL, 0, 1, &rawHit, 1));
-                Assert.Equal(shape, rawHit.Shape);
+                Assert.True(rawHit.Shape == shape || rawHit.Shape == capsule);
 
+                B3.ua3_shape_destroy(capsule, 0);
                 B3.ua3_shape_destroy(shape, 0);
                 B3.ua3_body_destroy(body);
             }

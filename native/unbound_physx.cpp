@@ -3657,7 +3657,7 @@ UA3_API uint64_t ua3_shape_capsule_geometry( uint64_t body, const ua3_shape_def*
     ua3_vec3 centerIn, ua3_quat rotationIn, float radius, float halfHeight )
 {
     return attach( body, def, PxCapsuleGeometry( PxMax( radius, 1e-5f ), halfHeight ),
-        PxTransform( PxVec3( centerIn ), PxQuat( rotationIn ) ) );
+        PxTransform( PxVec3( centerIn ), safe_normalized_quat( rotationIn ) ) );
 }
 
 UA3_API uint64_t ua3_shape_capsule( uint64_t body, const ua3_shape_def* def, ua3_vec3 center1In, ua3_vec3 center2In, float radius )
@@ -4321,7 +4321,8 @@ UA3_API int ua3_shapecast( uint32_t id, int kind, ua3_vec3 aIn, ua3_vec3 bIn, ua
 	PxQuat rotation = rotationIn;
 	PxVec3 translation = translationIn;
 	float length = translation.magnitude();
-	if ( !a.isFinite() || !b.isFinite() || !( length > 0.0f ) || !std::isfinite( length ) )
+	if ( !a.isFinite() || !b.isFinite() || !( length > 0.0f ) || !std::isfinite( length )
+		|| ( ( kind == 0 || kind == 1 ) && ( !( radius >= 0.0f ) || !std::isfinite( radius ) ) ) )
 	{
 		return 0;
 	}

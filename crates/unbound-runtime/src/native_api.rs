@@ -1358,6 +1358,10 @@ extern "C" fn image_encode(
                     reset();
                     return 0;
                 };
+                if byte_len > isize::MAX as usize {
+                    reset();
+                    return 0;
+                }
                 // SAFETY: caller passes `count` packed little-endian `f32` channels (`count * 4`
                 // bytes) without requiring 4-byte pointer alignment.
                 let raw = unsafe { std::slice::from_raw_parts(pixels, byte_len) };
@@ -1378,6 +1382,10 @@ extern "C" fn image_encode(
                     encode_rgba8(encoding_of(encoding, quality), w, h, &bytes)
                 }
             } else {
+                if count > isize::MAX as usize {
+                    reset();
+                    return 0;
+                }
                 let data = unsafe { std::slice::from_raw_parts(pixels, count) };
                 encode_rgba8(encoding_of(encoding, quality), w, h, data)
             };

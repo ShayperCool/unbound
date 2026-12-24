@@ -653,29 +653,27 @@ pub unsafe fn propagate_hierarchy_concurrent(
     }
     // SAFETY: `header` is valid and `flags` is a 4-byte-aligned `u32`.
     let flags_atomic = unsafe { &*ptr::addr_of!((*header).flags).cast::<AtomicU32>() };
-    let cur = flags_atomic.load(Ordering::Acquire);
+    let mut cur = flags_atomic.load(Ordering::Acquire);
     if (cur & (HIERARCHY_FLAG_DIRTY | HIERARCHY_FLAG_PROPAGATING)) == 0 {
         return;
     }
     loop {
-        let cur = flags_atomic.load(Ordering::Acquire);
         if (cur & HIERARCHY_FLAG_PROPAGATING) != 0 {
             std::hint::spin_loop();
+            cur = flags_atomic.load(Ordering::Acquire);
             continue;
         }
         if (cur & HIERARCHY_FLAG_DIRTY) == 0 {
             return;
         }
-        if flags_atomic
-            .compare_exchange_weak(
-                cur,
-                cur | HIERARCHY_FLAG_PROPAGATING,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            break;
+        match flags_atomic.compare_exchange_weak(
+            cur,
+            cur | HIERARCHY_FLAG_PROPAGATING,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
         }
     }
 
@@ -843,30 +841,28 @@ pub unsafe fn ensure_world_concurrent(
 
     // SAFETY: `header` is valid and `flags` is a 4-byte-aligned `u32`.
     let flags_atomic = unsafe { &*ptr::addr_of!((*header).flags).cast::<AtomicU32>() };
-    let cur = flags_atomic.load(Ordering::Acquire);
+    let mut cur = flags_atomic.load(Ordering::Acquire);
     if (cur & (HIERARCHY_FLAG_DIRTY | HIERARCHY_FLAG_PROPAGATING)) == 0 {
         return;
     }
 
     let acquired_flags = loop {
-        let cur = flags_atomic.load(Ordering::Acquire);
         if (cur & HIERARCHY_FLAG_PROPAGATING) != 0 {
             std::hint::spin_loop();
+            cur = flags_atomic.load(Ordering::Acquire);
             continue;
         }
         if (cur & HIERARCHY_FLAG_DIRTY) == 0 {
             return;
         }
-        if flags_atomic
-            .compare_exchange_weak(
-                cur,
-                cur | HIERARCHY_FLAG_PROPAGATING,
-                Ordering::Acquire,
-                Ordering::Relaxed,
-            )
-            .is_ok()
-        {
-            break cur;
+        match flags_atomic.compare_exchange_weak(
+            cur,
+            cur | HIERARCHY_FLAG_PROPAGATING,
+            Ordering::Acquire,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break cur,
+            Err(observed) => cur = observed,
         }
     };
 

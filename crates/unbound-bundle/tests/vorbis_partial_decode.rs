@@ -124,4 +124,49 @@ fn uav_decode_partial_buffer_preserves_all_samples() {
         full.len().saturating_sub(partial.len())
     );
     assert_eq!(partial, full);
+
+    // Invalid argument guards must fail cleanly with -1, while cap == 0 is a valid no-op.
+    let dec = unsafe {
+        uav_decoder_new(
+            ident.as_ptr(),
+            ident.len() as i32,
+            setup.as_ptr(),
+            setup.len() as i32,
+        )
+    };
+    assert!(!dec.is_null());
+    let mut dummy = [0.0f32; 4];
+    unsafe {
+        assert_eq!(
+            uav_decode(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                0,
+                dummy.as_mut_ptr(),
+                1
+            ),
+            -1
+        );
+        assert_eq!(
+            uav_decode(dec, std::ptr::null(), -1, dummy.as_mut_ptr(), 1),
+            -1
+        );
+        assert_eq!(
+            uav_decode(dec, std::ptr::null(), 4, dummy.as_mut_ptr(), 1),
+            -1
+        );
+        assert_eq!(
+            uav_decode(dec, std::ptr::null(), 0, dummy.as_mut_ptr(), -1),
+            -1
+        );
+        assert_eq!(
+            uav_decode(dec, std::ptr::null(), 0, std::ptr::null_mut(), 1),
+            -1
+        );
+        assert_eq!(
+            uav_decode(dec, std::ptr::null(), 0, std::ptr::null_mut(), 0),
+            0
+        );
+        uav_decoder_free(dec);
+    }
 }

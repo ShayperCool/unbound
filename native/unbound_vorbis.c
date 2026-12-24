@@ -111,7 +111,7 @@ int uav_decode(void *decoder, const unsigned char *data, int len, float *out, in
     uav_decoder *d = decoder;
     float **pcm;
     int frames, written = 0, channels;
-    if (!d || cap < 0 || (cap > 0 && !out)) return -1;
+    if (!d || len < 0 || (len > 0 && !data) || cap < 0 || (cap > 0 && !out)) return -1;
     channels = d->vi.channels;
     if (data != NULL && len > 0) {
         ogg_packet p;
