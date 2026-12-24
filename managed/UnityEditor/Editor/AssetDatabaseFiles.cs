@@ -1081,7 +1081,7 @@ namespace UnityEditor
                         var renamed = AssetPaths.WithMainObjectName(text, rootId.ToString(System.Globalization.CultureInfo.InvariantCulture), name);
                         if (renamed != null)
                         {
-                            File.WriteAllText(file, renamed);
+                            WriteAllTextAtomic(file, renamed);
                             ProjectImports.Wrote(file);
                         }
                     }
@@ -1090,7 +1090,7 @@ namespace UnityEditor
                 {
                     var renamed = AssetPaths.WithMainObjectName(File.ReadAllText(file), main.Groups[1].Value, name);
                     if (renamed == null) return;
-                    File.WriteAllText(file, renamed);
+                    WriteAllTextAtomic(file, renamed);
                     ProjectImports.Wrote(file);
                 }
             }
@@ -1371,6 +1371,7 @@ namespace UnityEditor
                 "scene" => typeof(SceneAsset),
                 "script" => typeof(MonoScript),
                 "shader" => typeof(Shader),
+                "material" => typeof(Material),
                 "texture" => typeof(Texture2D),
                 "audio" => typeof(AudioClip),
                 "model" => typeof(GameObject),

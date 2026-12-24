@@ -265,6 +265,7 @@ namespace UnityEditor.SceneManagement
         internal override bool Save()
         {
             if (!isValid || string.IsNullOrEmpty(m_AssetPath)) return false;
+            Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
             prefabSaving?.Invoke(m_ContentsRoot);
             bool saved;
             if (m_HasContextPoseOverride && m_ContentsRoot != null && !m_ContentsRoot.m_Destroyed)
@@ -619,7 +620,7 @@ namespace UnityEditor.SceneManagement
             {
                 var removed = mgr.m_NavigationHistory.ClearHistory();
                 mgr.m_NavigationHistory.TrySetToIndexOfItem(mgr.mainStage);
-                if (mgr.autoSave && !Unbound.Editor.EditorSession.IsPlaying && !ProjectInfo.ReadOnly)
+                if (mgr.autoSave && !Unbound.Editor.EditorSession.IsPlaying && !Unbound.Editor.EditorSession.IsEnteringPlayMode && !ProjectInfo.ReadOnly)
                 {
                     for (int i = removed.Count - 1; i >= 0; i--)
                     {

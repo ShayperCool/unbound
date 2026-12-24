@@ -152,10 +152,11 @@ namespace UnityEditor
             var removedComponents = new List<RemovedComponentUndoRecord>();
             foreach (var (go, asset) in plan.RemovedComponents)
             {
+                RemovedComponentUndoRecord pendingRecord = null;
                 if (mode == InteractionMode.UserAction && asset != null && !asset.m_Destroyed && asset.m_GameObject != null)
                 {
                     var srcGo = asset.m_GameObject;
-                    removedComponents.Add(new RemovedComponentUndoRecord
+                    pendingRecord = new RemovedComponentUndoRecord
                     {
                         OriginalAsset = asset,
                         CurrentAsset = null,
@@ -164,10 +165,13 @@ namespace UnityEditor
                         SourceFileId = PrefabAssets.IdOf(file, asset),
                         ComponentIndex = srcGo.m_Components.IndexOf(asset),
                         Fields = PrefabValues.Flatten(PrefabValues.Fields(asset, x => x, refs)),
-                    });
+                        Refs = refs,
+                    };
                 }
                 snapshot.Removed.Remove(asset);
                 Object.DestroyImmediate(asset, true);
+                if (pendingRecord != null && asset.m_Destroyed)
+                    removedComponents.Add(pendingRecord);
                 ObjectChangeEvents.NoteInstanceProperties(data.Handle, go.scene);
             }
             var madeObjects = new List<AddedGameObjectUndoRecord>();
@@ -231,7 +235,7 @@ namespace UnityEditor
                         rec.Map = null;
                     }
                 }
-                for (int i = 0; i < removedComponents.Count; i++)
+                for (int i = removedComponents.Count - 1; i >= 0; i--)
                 {
                     var rec = removedComponents[i];
                     if (rec.SourceGo == null || rec.SourceGo.m_Destroyed) continue;
@@ -244,7 +248,7 @@ namespace UnityEditor
                         : rec.SourceGo.m_Components.Count;
                     rec.SourceGo.m_Components.Insert(idx, recreated);
                     if (rec.Fields != null && rec.Fields.Count > 0)
-                        PrefabValues.Write(recreated, rec.Fields, undoChange.Refs);
+                        PrefabValues.Write(recreated, rec.Fields, rec.Refs ?? undoChange.Refs);
                     if (rec.SourceFileId != 0)
                         file.Objects[rec.SourceFileId] = recreated;
                     undoOverrides.Removed.Remove(rec.OriginalAsset);
@@ -340,6 +344,7 @@ namespace UnityEditor
             internal long SourceFileId;
             internal int ComponentIndex;
             internal List<(string Path, YText Value)> Fields;
+            internal ValueReferences Refs;
         }
 
         sealed class AddedGameObjectUndoRecord

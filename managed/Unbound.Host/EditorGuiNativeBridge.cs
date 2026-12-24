@@ -287,6 +287,7 @@ public static unsafe partial class EditorGuiNativeBridge
         EditorSession.OnClearCustomEditorCache += ClearCustomEditorCache;
         Unbound.Editor.EditorPreviewHooks.BeforeSceneSerializeOrTransition += RestoreAnimPreviewPose;
         EditorSceneManager.sceneSaving += OnSceneSavingRestoreAnimPreview;
+        PrefabStage.prefabSaving += OnPrefabSavingRestoreAnimPreview;
         EditorApplication.playModeStateChanged += OnPlayModeStateChangedRestoreAnimPreview;
         AssemblyReloadEvents.beforeAssemblyReload += RestoreAnimPreviewPose;
     }
@@ -294,10 +295,21 @@ public static unsafe partial class EditorGuiNativeBridge
     static void OnSceneSavingRestoreAnimPreview(UnityEngine.SceneManagement.Scene scene, string path)
         => RestoreAnimPreviewPose();
 
+    static void OnPrefabSavingRestoreAnimPreview(GameObject prefabRoot)
+        => RestoreAnimPreviewPose();
+
     static void OnPlayModeStateChangedRestoreAnimPreview(PlayModeStateChange change)
     {
         if (change == PlayModeStateChange.ExitingEditMode)
+        {
             RestoreAnimPreviewPose();
+            var snm = StageNavigationManager.instance;
+            if (snm.currentStage is not MainStage)
+            {
+                bool autoSavePrefabs = snm.autoSave && !ProjectInfo.ReadOnly;
+                Unbound.Mcp.EditMcpBridge.CloseAllPrefabEditSessions(save: autoSavePrefabs);
+            }
+        }
     }
 
     internal static void ClearDomainCaches()

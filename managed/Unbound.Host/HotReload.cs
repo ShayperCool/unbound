@@ -208,9 +208,9 @@ internal static class HotReload
                 updated.GroupBy(a => a.Name).ToDictionary(g => g.Key, g => g.First().Dll));
 
             Unbound.Editor.EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
-            var snapshot = EditorSession.CaptureOpenScenesSnapshot("DomainReloadSnapshots");
             bool autoSavePrefabs = UnityEditor.SceneManagement.StageNavigationManager.instance.autoSave && !ProjectInfo.ReadOnly;
             Unbound.Mcp.EditMcpBridge.CloseAllPrefabEditSessions(save: autoSavePrefabs);
+            var snapshot = EditorSession.CaptureOpenScenesSnapshot("DomainReloadSnapshots");
             try
             {
                 UnityEditor.AssemblyReloadEvents.RaiseBefore();

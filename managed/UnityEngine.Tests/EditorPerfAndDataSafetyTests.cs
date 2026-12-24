@@ -25,6 +25,7 @@ namespace UnityEngine.Tests
         readonly string m_PreviousProject = ProjectInfo.ProjectPath;
         readonly bool m_PreviousPlaying = Unbound.Editor.EditorSession.IsPlaying;
         readonly bool m_PreviousInteractive = Unbound.Editor.EditorSession.InteractiveEditMode;
+        readonly bool m_PreviousStartedInEdit = Unbound.Editor.EditorSession.StartedInEditMode;
         readonly SceneData m_PreviousActiveScene = SceneRegistry.Active;
         readonly bool m_PreviousAutoSave = StageNavigationManager.instance.autoSave;
         readonly List<Object> m_Made = new List<Object>();
@@ -39,6 +40,7 @@ namespace UnityEngine.Tests
             AssetDatabase.Invalidate();
             Unbound.Editor.EditorSession.IsPlaying = false;
             Unbound.Editor.EditorSession.InteractiveEditMode = true;
+            Unbound.Editor.EditorSession.StartedInEditMode = true;
             EditorGuiNativeBridge.EnsureHooksRegistered();
 
             m_MainScene = SceneRegistry.Create("PerfSafetyScene", "Assets/PerfSafetyScene.unity", 0);
@@ -65,6 +67,7 @@ namespace UnityEngine.Tests
             AssetDatabase.Invalidate();
             Unbound.Editor.EditorSession.IsPlaying = m_PreviousPlaying;
             Unbound.Editor.EditorSession.InteractiveEditMode = m_PreviousInteractive;
+            Unbound.Editor.EditorSession.StartedInEditMode = m_PreviousStartedInEdit;
             try { if (Directory.Exists(m_Project)) Directory.Delete(m_Project, true); } catch { }
             m_Release.Dispose();
         }
@@ -374,6 +377,17 @@ namespace UnityEngine.Tests
             EditorGuiNativeBridge.NativeRuntimeStats s3;
             Assert.Equal(0, EditorGuiNativeBridge.ReadRuntimeStatsCore(&s3));
             Assert.Equal(s1.GameObjectCount + 1u, s3.GameObjectCount);
+
+            // Component-level add/remove on an existing GameObject also refreshes cached structural counts.
+            var addedRb = extraGo.AddComponent<Rigidbody>();
+            EditorGuiNativeBridge.NativeRuntimeStats s4;
+            Assert.Equal(0, EditorGuiNativeBridge.ReadRuntimeStatsCore(&s4));
+            Assert.Equal(s3.RigidbodyCount + 1u, s4.RigidbodyCount);
+
+            Object.DestroyImmediate(addedRb);
+            EditorGuiNativeBridge.NativeRuntimeStats s5;
+            Assert.Equal(0, EditorGuiNativeBridge.ReadRuntimeStatsCore(&s5));
+            Assert.Equal(s3.RigidbodyCount, s5.RigidbodyCount);
         }
 
         [Fact]
@@ -436,6 +450,134 @@ namespace UnityEngine.Tests
             Assert.True(assetCount > 5050u, $"Expected >5050 assets without 5,000 clip, got {assetCount}");
             Assert.False(AssetDatabaseRuntime.IsMainLoaded(customGuid),
                 "ReadAssetList must not synchronously load custom-extension assets on the main thread");
+        }
+
+        [Fact]
+        public void PrefabUtility_ApplyMultipleRemovedComponents_UndoPreservesOrderAndObjectReferences()
+        {
+            const string prefabPath = "Assets/MultiRemoveHero.prefab";
+            var file = CreatePrefabAsset(prefabPath, "MultiRemoveHero", root =>
+            {
+                var holder = root.AddComponent<PrefabTestHolder>();
+                holder.link = root.transform;
+                holder.count = 42;
+                root.AddComponent<SphereCollider>();
+            });
+            var prefabAsset = (GameObject)file.MainObject;
+            Assert.Equal(3, prefabAsset.m_Components.Count);
+            var origHolder = Assert.IsType<PrefabTestHolder>(prefabAsset.m_Components[1]);
+            Assert.IsType<SphereCollider>(prefabAsset.m_Components[2]);
+            Assert.Same(prefabAsset.transform, origHolder.link);
+
+            var inst = (GameObject)PrefabUtility.InstantiatePrefab(prefabAsset, new Scene(m_MainScene.Handle));
+            m_Made.Add(inst);
+
+            Object.DestroyImmediate(inst.GetComponent<PrefabTestHolder>());
+            Object.DestroyImmediate(inst.GetComponent<SphereCollider>());
+            Assert.Equal(2, PrefabUtility.GetRemovedComponents(inst).Count);
+
+            PrefabUtility.ApplyPrefabInstance(inst, InteractionMode.UserAction);
+            Assert.Single(prefabAsset.m_Components);
+
+            // Undo must restore BOTH removed components in their exact original order [Transform, PrefabTestHolder, SphereCollider]
+            // AND preserve the Object reference (PrefabTestHolder.link -> prefabAsset.transform)!
+            Undo.PerformUndo();
+            Assert.Equal(3, prefabAsset.m_Components.Count);
+            var restoredHolder = Assert.IsType<PrefabTestHolder>(prefabAsset.m_Components[1]);
+            Assert.IsType<SphereCollider>(prefabAsset.m_Components[2]);
+            Assert.Same(prefabAsset.transform, restoredHolder.link);
+            Assert.Equal(42, restoredHolder.count);
+            Assert.Equal(2, PrefabUtility.GetRemovedComponents(inst).Count);
+
+            Undo.PerformRedo();
+            Assert.Single(prefabAsset.m_Components);
+            Assert.Empty(PrefabUtility.GetRemovedComponents(inst));
+        }
+
+        [Fact]
+        public void AnimationPreviewPose_RestoredBeforePrefabStageSave()
+        {
+            const string prefabPath = "Assets/AnimPreviewPrefab.prefab";
+            CreatePrefabAsset(prefabPath, "AnimPreviewPrefab");
+
+            var stage = PrefabStageUtility.OpenPrefab(prefabPath);
+            Assert.NotNull(stage);
+            var root = stage.prefabContentsRoot;
+            root.transform.localPosition = new Vector3(2f, 3f, 4f);
+
+            EditorGuiNativeBridge.CaptureAnimPreviewPoseForTests(root);
+            root.transform.localPosition = new Vector3(555f, 666f, 777f);
+            EditorSceneManager.MarkSceneDirty(stage.scene);
+
+            Assert.True(stage.Save());
+            Assert.False(EditorGuiNativeBridge.HasActiveAnimPreviewForTests);
+            Assert.Equal(new Vector3(2f, 3f, 4f), root.transform.localPosition);
+            string savedText = File.ReadAllText(Path.Combine(m_Project, prefabPath));
+            Assert.DoesNotContain("555", savedText);
+        }
+
+        [Fact]
+        public void PlayEntry_WithDisableDomainReload_ClosesOpenPrefabStageAndRespectsAutoSave()
+        {
+            const string prefabPath = "Assets/PlayClosePrefab.prefab";
+            CreatePrefabAsset(prefabPath, "PlayClosePrefab");
+
+            // Case 1: autoSave = true -> entering play mode with disableDomainReload saves & closes stage.
+            StageNavigationManager.instance.autoSave = true;
+            using var open1 = ExecMcp("prefab_edit_open", new { assetPath = prefabPath });
+            Assert.True(open1.RootElement.GetProperty("ok").GetBoolean(), open1.RootElement.ToString());
+            var stage1 = PrefabStageUtility.GetCurrentPrefabStage();
+            Assert.NotNull(stage1);
+            stage1.prefabContentsRoot.transform.localPosition = new Vector3(111f, 222f, 333f);
+            EditorSceneManager.MarkSceneDirty(stage1.scene);
+
+            using var play1 = ExecMcp("play_enter", new { disableDomainReload = true });
+            Assert.True(play1.RootElement.GetProperty("ok").GetBoolean(), play1.RootElement.ToString());
+            Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
+            Assert.Contains("111", File.ReadAllText(Path.Combine(m_Project, prefabPath)));
+            using var stop1 = ExecMcp("play_stop", new { });
+            Assert.True(stop1.RootElement.GetProperty("ok").GetBoolean(), stop1.RootElement.ToString());
+
+            // Case 2 (control): autoSave = false -> entering play mode closes stage WITHOUT baking edits.
+            StageNavigationManager.instance.autoSave = false;
+            using var open2 = ExecMcp("prefab_edit_open", new { assetPath = prefabPath });
+            Assert.True(open2.RootElement.GetProperty("ok").GetBoolean(), open2.RootElement.ToString());
+            var stage2 = PrefabStageUtility.GetCurrentPrefabStage();
+            Assert.NotNull(stage2);
+            stage2.prefabContentsRoot.transform.localPosition = new Vector3(888f, 999f, 444f);
+            EditorSceneManager.MarkSceneDirty(stage2.scene);
+
+            using var play2 = ExecMcp("play_enter", new { disableDomainReload = true });
+            Assert.True(play2.RootElement.GetProperty("ok").GetBoolean(), play2.RootElement.ToString());
+            Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
+            Assert.DoesNotContain("888", File.ReadAllText(Path.Combine(m_Project, prefabPath)));
+            using var stop2 = ExecMcp("play_stop", new { });
+            Assert.True(stop2.RootElement.GetProperty("ok").GetBoolean(), stop2.RootElement.ToString());
+        }
+
+        [Fact]
+        public void PrefabEditSaveWithoutSessionId_TargetsActiveNestedGuiStage()
+        {
+            const string pathA = "Assets/StageA.prefab";
+            const string pathB = "Assets/StageB.prefab";
+            CreatePrefabAsset(pathA, "StageA");
+            CreatePrefabAsset(pathB, "StageB");
+
+            // MCP opens StageA, then GUI opens nested StageB on top.
+            using var openA = ExecMcp("prefab_edit_open", new { assetPath = pathA });
+            Assert.True(openA.RootElement.GetProperty("ok").GetBoolean());
+
+            var stageB = PrefabStageUtility.OpenPrefab(pathB);
+            Assert.NotNull(stageB);
+            stageB.prefabContentsRoot.transform.localPosition = new Vector3(42f, 43f, 44f);
+            EditorSceneManager.MarkSceneDirty(stageB.scene);
+
+            // Calling prefab_edit_save with no sessionId must target active StageB, not background StageA.
+            using var saveDoc = ExecMcp("prefab_edit_save", new { });
+            Assert.True(saveDoc.RootElement.GetProperty("ok").GetBoolean(), saveDoc.RootElement.ToString());
+            Assert.Equal(pathB, saveDoc.RootElement.GetProperty("result").GetProperty("assetPath").GetString());
+            Assert.Contains("42", File.ReadAllText(Path.Combine(m_Project, pathB)));
+            Assert.DoesNotContain("42", File.ReadAllText(Path.Combine(m_Project, pathA)));
         }
     }
 }

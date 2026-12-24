@@ -2054,9 +2054,19 @@ impl EditorState {
     }
 
     /// O(1) lookup for a `.cs` script asset path matching `short_name` (case-insensitive stem),
-    /// using the cached index built on `AssetList` refresh.
+    /// using the cached index built on `AssetList` refresh without allocating on the hot path
+    /// for ASCII script names up to 128 bytes.
     pub fn find_script_asset_path(&self, short_name: &str) -> Option<&str> {
         if !self.script_assets_by_stem.is_empty() {
+            if short_name.is_ascii() && short_name.len() <= 128 {
+                let mut stack_buf = [0u8; 128];
+                for (dst, &b) in stack_buf.iter_mut().zip(short_name.as_bytes()) {
+                    *dst = b.to_ascii_lowercase();
+                }
+                if let Ok(lower) = std::str::from_utf8(&stack_buf[..short_name.len()]) {
+                    return self.script_assets_by_stem.get(lower).map(String::as_str);
+                }
+            }
             return self
                 .script_assets_by_stem
                 .get(&short_name.to_ascii_lowercase())
@@ -2106,26 +2116,30 @@ impl EditorState {
     }
 
     /// Finds a GameObject node by its MCP handle ID anywhere in the cached scene hierarchy.
-    /// Uses the ID-indexed path cache in O(depth) when built, falling back to a tree walk if
-    /// `scenes` was populated directly without calling [`Self::rebuild_hierarchy_index`].
+    /// Uses the ID-indexed path cache in O(depth) when built (including O(1) misses), falling
+    /// back to a tree walk only when `scenes` was populated directly without calling
+    /// [`Self::rebuild_hierarchy_index`].
     pub fn find_gameobject(&self, id: &str) -> Option<&GameObjectNode> {
-        if let Some(path) = self.gameobjects_by_id.get(id)
-            && path.len() >= 2
-            && let Some(scene) = self.scenes.get(path[0])
-            && let Some(mut node) = scene.roots.get(path[1])
-        {
-            let mut valid = true;
-            for &child_idx in &path[2..] {
-                if let Some(next) = node.children.get(child_idx) {
-                    node = next;
-                } else {
-                    valid = false;
-                    break;
+        if !self.gameobjects_by_id.is_empty() {
+            if let Some(path) = self.gameobjects_by_id.get(id)
+                && path.len() >= 2
+                && let Some(scene) = self.scenes.get(path[0])
+                && let Some(mut node) = scene.roots.get(path[1])
+            {
+                let mut valid = true;
+                for &child_idx in &path[2..] {
+                    if let Some(next) = node.children.get(child_idx) {
+                        node = next;
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && node.id == id {
+                    return Some(node);
                 }
             }
-            if valid && node.id == id {
-                return Some(node);
-            }
+            return None;
         }
         fn visit<'a>(nodes: &'a [GameObjectNode], id: &str) -> Option<&'a GameObjectNode> {
             for n in nodes {
