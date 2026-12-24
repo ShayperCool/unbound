@@ -4,6 +4,10 @@
 use crate::value::{Map, Value};
 use anyhow::{Result, bail};
 
+/// Maximum nesting depth for block mappings/sequences and flow collections so malicious or
+/// corrupt YAML cannot overflow the call stack.
+const MAX_RECURSION_DEPTH: usize = 256;
+
 #[derive(Clone, Copy)]
 struct Line<'a> {
     indent: usize,
@@ -93,6 +97,7 @@ pub(crate) struct Parser<'a> {
     lines: Vec<Line<'a>>,
     pos: usize,
     tag_manager_lines: Option<Vec<&'a str>>,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -124,7 +129,18 @@ impl<'a> Parser<'a> {
             lines,
             pos: 0,
             tag_manager_lines,
+            depth: 0,
         }
+    }
+
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_RECURSION_DEPTH {
+            bail!("YAML nesting depth exceeds maximum ({MAX_RECURSION_DEPTH})");
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
     }
 
     fn peek_content(&mut self) -> Option<Line<'a>> {
@@ -180,6 +196,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_map(&mut self, indent: usize) -> Result<Value> {
+        self.with_depth(|this| this.parse_map_inner(indent))
+    }
+
+    fn parse_map_inner(&mut self, indent: usize) -> Result<Value> {
         let mut map = Map::default();
         while let Some(line) = self.peek_content() {
             if line.is_document_end()
@@ -292,6 +312,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_seq(&mut self, indent: usize, kind: SequenceKind) -> Result<Value> {
+        self.with_depth(|this| this.parse_seq_inner(indent, kind))
+    }
+
+    fn parse_seq_inner(&mut self, indent: usize, kind: SequenceKind) -> Result<Value> {
         let mut items = Vec::new();
         let mut resumed_indent = None;
         while let Some(line) = self.peek_content() {
@@ -548,7 +572,9 @@ impl<'a> Parser<'a> {
         let quote = opening.as_bytes()[0];
         let physical = self.tag_manager_lines.as_deref();
         let mut text = opening.to_string();
-        while !quoted_closed(&text, quote, physical.is_some()) {
+        let mut scanner = QuotedScanner::new(quote);
+        scanner.feed(&opening.as_bytes()[1..]);
+        while !scanner.is_closed() {
             let Some(next) = self.lines.get(self.pos) else {
                 bail!("line {}: unterminated quoted scalar", number + 1);
             };
@@ -558,8 +584,11 @@ impl<'a> Parser<'a> {
                 text.push(quote as char);
                 break;
             }
+            let line = physical.map_or(next.text, |lines| lines[self.pos]);
             text.push('\n');
-            text.push_str(physical.map_or(next.text, |lines| lines[self.pos]));
+            text.push_str(line);
+            scanner.feed(b"\n");
+            scanner.feed(line.as_bytes());
             self.pos += 1;
         }
         let (value, closing) = read_quoted(&text, 0, quote, physical.is_some())?;
@@ -590,8 +619,10 @@ impl<'a> Parser<'a> {
                     ))
                 );
                 let mut text = self.physical_suffix(rest).to_owned();
+                let mut scanner = FlowScanner::new(physical.is_some());
+                scanner.feed(text.as_bytes());
                 loop {
-                    let boundary = flow_boundary(&text, physical.is_some());
+                    let boundary = scanner.boundary();
                     match boundary {
                         FlowBoundary::Complete => break,
                         FlowBoundary::StopsBlock if typed_item => {
@@ -630,11 +661,16 @@ impl<'a> Parser<'a> {
                         bail!("line {}: unterminated flow collection", number + 1);
                     }
                     if let Some(lines) = physical {
+                        let line = lines[self.pos];
                         text.push('\n');
-                        text.push_str(lines[self.pos]);
+                        text.push_str(line);
+                        scanner.feed(b"\n");
+                        scanner.feed(line.as_bytes());
                     } else if !next.comment {
                         text.push(' ');
                         text.push_str(next.text);
+                        scanner.feed(b" ");
+                        scanner.feed(next.text.as_bytes());
                     }
                     self.pos += 1;
                 }
@@ -643,6 +679,7 @@ impl<'a> Parser<'a> {
                     pos: 0,
                     text: &text,
                     literal_strings: self.tag_manager_lines.is_some(),
+                    depth: self.depth,
                 };
                 let value = flow.value(false)?;
                 Ok(value)
@@ -1019,88 +1056,195 @@ enum FlowBoundary {
     StopsBlock,
 }
 
-fn flow_boundary(text: &str, tag_manager: bool) -> FlowBoundary {
-    let mut depth = 0i32;
-    let mut quote: Option<u8> = None;
-    let mut scalar_start = true;
-    let mut collections = Vec::new();
-    let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
-        match quote {
-            Some(b'"') if c == b'\\' => i += 1,
-            Some(q) if c == q => {
-                if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
-                    i += 1;
-                } else {
-                    quote = None;
-                }
-            }
-            Some(_) => {}
-            None => {
-                match c {
-                    b'{' | b'[' => {
-                        depth += 1;
-                        if tag_manager {
-                            collections.push((c == b'{').then_some(true));
-                        }
-                    }
-                    b'}' | b']' => {
-                        depth -= 1;
-                        if tag_manager && depth == 0 {
-                            return FlowBoundary::Complete;
-                        }
-                        collections.pop();
-                    }
-                    b'\'' | b'"' if !tag_manager || scalar_start => quote = Some(c),
-                    _ => {}
-                }
-                if tag_manager {
-                    match c {
-                        b'{' | b'[' => scalar_start = true,
-                        b',' => {
-                            if let Some(Some(key)) = collections.last_mut() {
-                                *key = true;
-                            }
-                            scalar_start = true;
-                        }
-                        b':' if matches!(collections.last(), Some(Some(true))) => {
-                            *collections.last_mut().unwrap() = Some(false);
-                            scalar_start = true;
-                        }
-                        b' ' | b'\t' | b'\n' => {}
-                        _ => scalar_start = false,
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    if depth <= 0 && quote.is_none() {
-        return FlowBoundary::Complete;
-    }
-    // Within a block item, a bare sequence opener or a break in a plain map value
-    // ends this settings body. A quoted value and a completed entry can wrap.
-    let last = text
-        .trim_end_matches(|c: char| c.is_ascii_whitespace())
-        .as_bytes()
-        .last();
-    let unfinished_map_value = matches!(collections.last(), Some(Some(false)))
-        && !matches!(last, Some(b'\'' | b'"' | b']' | b'}'));
-    if tag_manager {
-        if quote.is_some() {
-            return FlowBoundary::ContinuesQuote;
-        }
-        if last == Some(&b'[') || unfinished_map_value {
-            return FlowBoundary::StopsBlock;
-        }
-    }
-    FlowBoundary::Continues
+/// Incremental O(N) scanner tracking flow-collection balance, quotes, and TagManager boundary
+/// state as continuation lines are appended (replacing O(L^2) full-prefix rescans).
+struct FlowScanner {
+    tag_manager: bool,
+    depth: i32,
+    quote: Option<u8>,
+    pending_escape: bool,
+    scalar_start: bool,
+    collections: Vec<Option<bool>>,
+    complete: bool,
+    last_non_ws: Option<u8>,
 }
 
-fn quoted_closed(text: &str, quote: u8, tag_manager: bool) -> bool {
-    read_quoted(text, 0, quote, tag_manager).is_ok()
+impl FlowScanner {
+    fn new(tag_manager: bool) -> Self {
+        Self {
+            tag_manager,
+            depth: 0,
+            quote: None,
+            pending_escape: false,
+            scalar_start: true,
+            collections: Vec::new(),
+            complete: false,
+            last_non_ws: None,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.complete {
+            return;
+        }
+        if let Some(&b) = bytes.iter().rev().find(|b| !b.is_ascii_whitespace()) {
+            self.last_non_ws = Some(b);
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            if self.pending_escape {
+                self.pending_escape = false;
+                i += 1;
+                continue;
+            }
+            let c = bytes[i];
+            match self.quote {
+                Some(b'"') if c == b'\\' => {
+                    if i + 1 < bytes.len() {
+                        i += 1;
+                    } else {
+                        self.pending_escape = true;
+                    }
+                }
+                Some(q) if c == q => {
+                    if q == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        self.quote = None;
+                    }
+                }
+                Some(_) => {}
+                None => {
+                    match c {
+                        b'{' | b'[' => {
+                            self.depth += 1;
+                            if self.tag_manager {
+                                self.collections.push((c == b'{').then_some(true));
+                            }
+                        }
+                        b'}' | b']' => {
+                            self.depth -= 1;
+                            if self.tag_manager && self.depth == 0 {
+                                self.complete = true;
+                                return;
+                            }
+                            self.collections.pop();
+                        }
+                        b'\'' | b'"' if !self.tag_manager || self.scalar_start => {
+                            self.quote = Some(c);
+                        }
+                        _ => {}
+                    }
+                    if self.tag_manager {
+                        match c {
+                            b'{' | b'[' => self.scalar_start = true,
+                            b',' => {
+                                if let Some(Some(key)) = self.collections.last_mut() {
+                                    *key = true;
+                                }
+                                self.scalar_start = true;
+                            }
+                            b':' if matches!(self.collections.last(), Some(Some(true))) => {
+                                *self.collections.last_mut().unwrap() = Some(false);
+                                self.scalar_start = true;
+                            }
+                            b' ' | b'\t' | b'\n' => {}
+                            _ => self.scalar_start = false,
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    fn boundary(&self) -> FlowBoundary {
+        if self.complete || (self.depth <= 0 && self.quote.is_none()) {
+            return FlowBoundary::Complete;
+        }
+        // Within a block item, a bare sequence opener or a break in a plain map value
+        // ends this settings body. A quoted value and a completed entry can wrap.
+        let unfinished_map_value = matches!(self.collections.last(), Some(Some(false)))
+            && !matches!(self.last_non_ws, Some(b'\'' | b'"' | b']' | b'}'));
+        if self.tag_manager {
+            if self.quote.is_some() {
+                return FlowBoundary::ContinuesQuote;
+            }
+            if self.last_non_ws == Some(b'[') || unfinished_map_value {
+                return FlowBoundary::StopsBlock;
+            }
+        }
+        FlowBoundary::Continues
+    }
+}
+
+/// Incremental O(N) scanner tracking whether a single- or double-quoted scalar has reached its
+/// closing delimiter across appended continuation lines (replacing O(L^2) `read_quoted` rescans).
+struct QuotedScanner {
+    quote: u8,
+    closed: bool,
+    pending_escape: bool,
+    pending_hex: u8,
+    invalid_escape: bool,
+}
+
+impl QuotedScanner {
+    fn new(quote: u8) -> Self {
+        Self {
+            quote,
+            closed: false,
+            pending_escape: false,
+            pending_hex: 0,
+            invalid_escape: false,
+        }
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.closed || self.invalid_escape {
+            return;
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            let c = bytes[i];
+            if self.pending_hex > 0 {
+                if !c.is_ascii_hexdigit() {
+                    self.invalid_escape = true;
+                    return;
+                }
+                self.pending_hex -= 1;
+                i += 1;
+                continue;
+            }
+            if self.pending_escape {
+                self.pending_escape = false;
+                match c {
+                    b'x' => self.pending_hex = 2,
+                    b'u' => self.pending_hex = 4,
+                    b'U' => self.pending_hex = 8,
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            if c == self.quote {
+                if self.quote == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                self.closed = true;
+                return;
+            }
+            if self.quote == b'"' && c == b'\\' {
+                self.pending_escape = true;
+            }
+            i += 1;
+        }
+    }
 }
 
 /// Reads the quoted scalar starting at `start`; returns its value and the index after it.
@@ -1213,6 +1357,7 @@ struct Flow<'t> {
     pos: usize,
     text: &'t str,
     literal_strings: bool,
+    depth: usize,
 }
 
 impl Flow<'_> {
@@ -1222,75 +1367,85 @@ impl Flow<'_> {
         }
     }
 
+    fn with_depth<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.depth >= MAX_RECURSION_DEPTH {
+            bail!("YAML nesting depth exceeds maximum ({MAX_RECURSION_DEPTH})");
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn value(&mut self, key: bool) -> Result<Value> {
         self.skip_ws();
         match self.chars.get(self.pos) {
-            Some(b'{') => {
-                self.pos += 1;
-                let cap = count_flow_entries(self.chars, self.pos, b'}');
+            Some(b'{') => self.with_depth(|this| {
+                this.pos += 1;
+                let cap = count_flow_entries(this.chars, this.pos, b'}');
                 let mut map = Map::from(Vec::with_capacity(cap));
                 loop {
-                    self.skip_ws();
-                    match self.chars.get(self.pos) {
+                    this.skip_ws();
+                    match this.chars.get(this.pos) {
                         Some(b'}') => {
-                            self.pos += 1;
+                            this.pos += 1;
                             break;
                         }
                         Some(b',') => {
-                            self.pos += 1;
+                            this.pos += 1;
                             continue;
                         }
                         None => bail!("unterminated flow mapping"),
                         _ => {}
                     }
-                    let at = self.pos;
-                    let key = match self.value(true)? {
+                    let at = this.pos;
+                    let key = match this.value(true)? {
                         Value::Scalar(s) => s,
                         Value::Null => String::new(),
                         _ => bail!("flow mapping key is a collection"),
                     };
-                    self.skip_ws();
-                    let value = if self.chars.get(self.pos) == Some(&b':') {
-                        self.pos += 1;
-                        self.value(false)?
+                    this.skip_ws();
+                    let value = if this.chars.get(this.pos) == Some(&b':') {
+                        this.pos += 1;
+                        this.value(false)?
                     } else {
                         Value::Null
                     };
-                    if self.pos == at {
+                    if this.pos == at {
                         bail!("expected a flow mapping entry");
                     }
                     map.0.push((key, value));
                 }
                 map.0.shrink_to_fit();
                 Ok(Value::Map(map))
-            }
-            Some(b'[') => {
-                self.pos += 1;
-                let cap = count_flow_entries(self.chars, self.pos, b']');
+            }),
+            Some(b'[') => self.with_depth(|this| {
+                this.pos += 1;
+                let cap = count_flow_entries(this.chars, this.pos, b']');
                 let mut items = Vec::with_capacity(cap);
                 let mut implicit_items = false;
                 loop {
-                    self.skip_ws();
-                    match self.chars.get(self.pos) {
+                    this.skip_ws();
+                    match this.chars.get(this.pos) {
                         Some(b']') => {
-                            self.pos += 1;
+                            this.pos += 1;
                             break;
                         }
                         Some(b',') => {
-                            self.pos += 1;
+                            this.pos += 1;
                             continue;
                         }
                         None => bail!("unterminated flow sequence"),
                         Some(b)
-                            if self.literal_strings && !matches!(b, b'{' | b'[' | b'\'' | b'"') =>
+                            if this.literal_strings && !matches!(b, b'{' | b'[' | b'\'' | b'"') =>
                         {
-                            let start = self.pos;
-                            self.skip_plain(false);
-                            if self.pos == start {
+                            let start = this.pos;
+                            this.skip_plain(false);
+                            if this.pos == start {
                                 bail!("expected a flow sequence item");
                             }
-                            let plain = &self.text[start..self.pos];
-                            let terminal = self.chars.get(self.pos) == Some(&b']');
+                            let plain = &this.text[start..this.pos];
+                            let terminal = this.chars.get(this.pos) == Some(&b']');
                             let count = items.len();
                             read_tag_manager_flow_names(
                                 plain,
@@ -1300,9 +1455,9 @@ impl Flow<'_> {
                             implicit_items |= items.len() - count > 1;
                         }
                         _ => {
-                            let at = self.pos;
-                            let value = self.value(false)?;
-                            if self.pos == at {
+                            let at = this.pos;
+                            let value = this.value(false)?;
+                            if this.pos == at {
                                 bail!("expected a flow sequence item");
                             }
                             items.push(value);
@@ -1311,7 +1466,7 @@ impl Flow<'_> {
                 }
                 items.shrink_to_fit();
                 Ok(Value::Seq(items))
-            }
+            }),
             Some(&q @ (b'\'' | b'"')) => {
                 let (value, end) = read_quoted(self.text, self.pos, q, self.literal_strings)?;
                 self.pos = end;
@@ -1463,4 +1618,120 @@ fn count_flow_entries(bytes: &[u8], mut pos: usize, close: u8) -> usize {
         }
     }
     if has_token { entries + 1 } else { entries }
+}
+
+#[cfg(test)]
+mod parser_perf_and_depth_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_deeply_nested_yaml_without_stack_overflow() {
+        // Run on a modest 2 MiB stack to prove recursion is bounded cleanly.
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                // 1. Deeply nested flow sequence `[[[...]]]`
+                let depth = 5000;
+                let flow_seq = format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+                let mut p = Parser::new(&flow_seq, 0, false);
+                let err = p.parse_block(0).unwrap_err();
+                assert!(
+                    err.to_string().contains("nesting depth"),
+                    "flow seq unexpected error: {err}"
+                );
+
+                // 2. Deeply nested flow mapping `{a: {a: ...}}`
+                let flow_map = format!("{}{}", "{a: ".repeat(depth), "}".repeat(depth));
+                let mut p = Parser::new(&flow_map, 0, false);
+                let err = p.parse_block(0).unwrap_err();
+                assert!(
+                    err.to_string().contains("nesting depth"),
+                    "flow map unexpected error: {err}"
+                );
+
+                // 3. Deeply nested block mappings
+                let mut block_map = String::new();
+                for i in 0..512 {
+                    for _ in 0..i {
+                        block_map.push_str("  ");
+                    }
+                    block_map.push_str("k:\n");
+                }
+                let mut p = Parser::new(&block_map, 0, false);
+                let err = p.parse_block(0).unwrap_err();
+                assert!(
+                    err.to_string().contains("nesting depth"),
+                    "block map unexpected error: {err}"
+                );
+
+                // 4. Deeply nested compact block sequences `- - - ...`
+                let block_seq = "- ".repeat(512) + "1\n";
+                let mut p = Parser::new(&block_seq, 0, false);
+                let err = p.parse_block(0).unwrap_err();
+                assert!(
+                    err.to_string().contains("nesting depth"),
+                    "block seq unexpected error: {err}"
+                );
+
+                // Control: moderate nesting (32 levels) still parses fine.
+                let ok_flow = format!("{}{}", "[".repeat(32), "]".repeat(32));
+                let mut p = Parser::new(&ok_flow, 0, false);
+                assert!(p.parse_block(0).is_ok());
+            })
+            .expect("spawn thread");
+        handle.join().expect("thread panicked or overflowed stack");
+    }
+
+    #[test]
+    fn multiline_quoted_and_flow_scan_is_linear_and_accurate() {
+        // 4,000-line double-quoted scalar with escapes, line continuations, and quotes.
+        let mut quoted_doc = String::from("k: \"start");
+        for i in 0..4_000 {
+            if i % 3 == 0 {
+                quoted_doc.push_str(" line \\\"escaped\\\" \\\n  cont");
+            } else {
+                quoted_doc.push_str("\n  word");
+            }
+        }
+        quoted_doc.push_str("\"\n");
+        let start = std::time::Instant::now();
+        let mut p = Parser::new(&quoted_doc, 0, false);
+        let Value::Map(m) = p.parse_block(0).expect("multiline quoted") else {
+            panic!("expected map");
+        };
+        let elapsed_q = start.elapsed();
+        let Value::Scalar(s) = &m.0[0].1 else {
+            panic!("expected scalar");
+        };
+        assert!(s.starts_with("start line \"escaped\" cont"));
+        assert!(
+            elapsed_q < std::time::Duration::from_secs(2),
+            "multiline quoted parse took too long ({elapsed_q:?})"
+        );
+
+        // 4,000-line flow sequence with nested quotes and escapes.
+        let mut flow_doc = String::from("arr: [\n");
+        for i in 0..4_000 {
+            flow_doc.push_str("  \"item_");
+            flow_doc.push_str(&i.to_string());
+            flow_doc.push_str("_\\\"q\\\"\",\n");
+        }
+        flow_doc.push_str("]\n");
+        let start = std::time::Instant::now();
+        let mut p = Parser::new(&flow_doc, 0, false);
+        let Value::Map(m) = p.parse_block(0).expect("multiline flow") else {
+            panic!("expected map");
+        };
+        let elapsed_f = start.elapsed();
+        let Value::Seq(items) = &m.0[0].1 else {
+            panic!("expected seq");
+        };
+        assert_eq!(items.len(), 4_000);
+        assert_eq!(items[0], Value::Scalar("item_0_\"q\"".into()));
+        assert_eq!(items[3_999], Value::Scalar("item_3999_\"q\"".into()));
+        assert!(
+            elapsed_f < std::time::Duration::from_secs(2),
+            "multiline flow parse took too long ({elapsed_f:?})"
+        );
+    }
 }
