@@ -10555,7 +10555,7 @@ struct XcodeProjectSpec<'a> {
 // Native iOS PhysX 4.1 + NvCloth 1.1 + libtess2 + Mbed TLS Static Library Builder
 // =============================================================================
 
-const IOS_PHYSX_CACHE_VERSION: u32 = 3;
+const IOS_PHYSX_CACHE_VERSION: u32 = 4;
 
 fn collect_dirs_recursive_ios(dir: &Path, into: &mut Vec<PathBuf>) -> Result<()> {
     into.push(dir.to_path_buf());
@@ -10617,6 +10617,7 @@ struct IosPhysxSources {
     physx_shim: PathBuf,
     cloth_shim: PathBuf,
     tls_shim: PathBuf,
+    tess_shim: PathBuf,
 }
 
 fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
@@ -10667,7 +10668,6 @@ fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
     let tess_includes = vec![tess.join("Include"), tess.join("Source")];
     let mut tess_sources = Vec::new();
     collect_ext_recursive_ios(&tess.join("Source"), "c", &mut tess_sources)?;
-    tess_sources.push(native.join("unbound_tess.c"));
 
     let mut headers = Vec::new();
     for dir in ["source", "include", "pxshared"] {
@@ -10695,6 +10695,7 @@ fn gather_ios_physx_sources(workspace_root: &Path) -> Result<IosPhysxSources> {
         physx_shim: native.join("unbound_physx.cpp"),
         cloth_shim: native.join("unbound_cloth.cpp"),
         tls_shim: native.join("unbound_tls.c"),
+        tess_shim: native.join("unbound_tess.c"),
     })
 }
 
@@ -10722,7 +10723,12 @@ fn compute_ios_physx_fingerprint(
         .chain(sources.mbedtls_sources.iter())
         .chain(sources.tess_sources.iter())
         .chain(sources.headers.iter())
-        .chain([&sources.physx_shim, &sources.cloth_shim, &sources.tls_shim])
+        .chain([
+            &sources.physx_shim,
+            &sources.cloth_shim,
+            &sources.tls_shim,
+            &sources.tess_shim,
+        ])
         .map(|path| {
             let rel = crate::asset_discovery::relative_source_hash_key(
                 repo_root,
@@ -10766,6 +10772,133 @@ fn resolve_xcode_tool(sdk: IosSdk, tool: &str) -> Result<PathBuf> {
         );
     }
     Ok(PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+struct IosNativeCompileFlags {
+    physx: Vec<String>,
+    nvcloth: Vec<String>,
+    mbedtls: Vec<String>,
+    tess: Vec<String>,
+    physx_shim: Vec<String>,
+    cloth_shim: Vec<String>,
+    tls_shim: Vec<String>,
+    tess_shim: Vec<String>,
+}
+
+fn build_ios_native_compile_flags(
+    target_triple: &str,
+    sysroot: &str,
+    sources: &IosPhysxSources,
+) -> IosNativeCompileFlags {
+    let base_common = vec![
+        "-target".to_string(),
+        target_triple.to_string(),
+        "-arch".to_string(),
+        "arm64".to_string(),
+        "-isysroot".to_string(),
+        sysroot.to_string(),
+        "-O2".to_string(),
+        "-DNDEBUG".to_string(),
+        "-fvisibility=hidden".to_string(),
+    ];
+
+    let append_includes = |flags: &mut Vec<String>, includes: &[PathBuf], as_system: bool| {
+        for inc in includes {
+            if as_system {
+                flags.push("-isystem".to_string());
+                flags.push(inc.display().to_string());
+            } else {
+                flags.push(format!("-I{}", inc.display()));
+            }
+        }
+    };
+
+    let make_physx = |is_shim: bool| {
+        let mut f = base_common.clone();
+        if is_shim {
+            f.extend(["-Wall".to_string(), "-Wextra".to_string()]);
+        } else {
+            f.push("-w".to_string());
+        }
+        f.extend([
+            "-std=c++17".to_string(),
+            "-fvisibility-inlines-hidden".to_string(),
+            "-fno-rtti".to_string(),
+            "-fno-exceptions".to_string(),
+            "-fno-strict-aliasing".to_string(),
+            "-ffp-contract=off".to_string(),
+            "-DPX_SUPPORT_PVD=0".to_string(),
+            "-DPX_PHYSX_STATIC_LIB".to_string(),
+            "-DDISABLE_CUDA_PHYSX".to_string(),
+            "-DPX_NVTX=0".to_string(),
+            "-DPX_COOKING".to_string(),
+        ]);
+        append_includes(&mut f, &sources.physx_includes, is_shim);
+        f
+    };
+
+    let make_nvcloth = |is_shim: bool| {
+        let mut f = base_common.clone();
+        if is_shim {
+            f.extend(["-Wall".to_string(), "-Wextra".to_string()]);
+        } else {
+            f.push("-w".to_string());
+        }
+        f.extend([
+            "-std=c++17".to_string(),
+            "-fvisibility-inlines-hidden".to_string(),
+            "-fno-rtti".to_string(),
+            "-fno-exceptions".to_string(),
+            "-fno-strict-aliasing".to_string(),
+            "-ffp-contract=off".to_string(),
+            "-DNV_CLOTH_ENABLE_CUDA=0".to_string(),
+            "-DNV_CLOTH_ENABLE_DX11=0".to_string(),
+            "-U__ARM_NEON".to_string(),
+            "-U__ARM_NEON__".to_string(),
+        ]);
+        append_includes(&mut f, &sources.nvcloth_includes, is_shim);
+        f
+    };
+
+    let make_mbedtls = |is_shim: bool| {
+        let mut f = base_common.clone();
+        if is_shim {
+            f.extend(["-Wall".to_string(), "-Wextra".to_string()]);
+        } else {
+            f.push("-w".to_string());
+        }
+        f.extend([
+            "-std=c11".to_string(),
+            "-fno-strict-aliasing".to_string(),
+            "-DMBEDTLS_THREADING_C".to_string(),
+            "-DMBEDTLS_THREADING_PTHREAD".to_string(),
+        ]);
+        append_includes(&mut f, &sources.mbedtls_includes, is_shim);
+        f
+    };
+
+    let make_tess = |is_shim: bool| {
+        let mut f = base_common.clone();
+        if is_shim {
+            f.extend(["-Wall".to_string(), "-Wextra".to_string()]);
+        } else {
+            f.push("-w".to_string());
+        }
+        f.extend(["-std=c11".to_string(), "-ffp-contract=off".to_string()]);
+        append_includes(&mut f, &sources.tess_includes, is_shim);
+        f
+    };
+
+    IosNativeCompileFlags {
+        physx: make_physx(false),
+        nvcloth: make_nvcloth(false),
+        mbedtls: make_mbedtls(false),
+        tess: make_tess(false),
+        physx_shim: make_physx(true),
+        cloth_shim: make_nvcloth(true),
+        tls_shim: make_mbedtls(true),
+        tess_shim: make_tess(true),
+    }
 }
 
 /// Cross-compiles and content-hash caches static `libunbound_physx.a` (PhysX 4.1, NvCloth 1.1,
@@ -10825,57 +10958,7 @@ pub fn stage_ios_physx(
 
         let build_result: Result<()> = (|| {
             let sysroot = toolchain.sdk_path.to_string_lossy().into_owned();
-            let base_common = vec![
-                "-target".to_string(),
-                target_triple.clone(),
-                "-arch".to_string(),
-                "arm64".to_string(),
-                "-isysroot".to_string(),
-                sysroot,
-                "-O2".to_string(),
-                "-DNDEBUG".to_string(),
-                "-fvisibility=hidden".to_string(),
-                "-w".to_string(),
-            ];
-
-            let mut physx_flags = base_common.clone();
-            physx_flags.extend([
-                "-std=c++17".to_string(),
-                "-fvisibility-inlines-hidden".to_string(),
-                "-DPX_SUPPORT_PVD=0".to_string(),
-                "-DPX_PHYSX_STATIC_LIB".to_string(),
-                "-DDISABLE_CUDA_PHYSX".to_string(),
-                "-DPX_NVTX=0".to_string(),
-                "-DPX_COOKING".to_string(),
-            ]);
-            for inc in &sources.physx_includes {
-                physx_flags.push(format!("-I{}", inc.display()));
-            }
-
-            let mut nvcloth_flags = base_common.clone();
-            nvcloth_flags.extend([
-                "-std=c++17".to_string(),
-                "-fvisibility-inlines-hidden".to_string(),
-                "-DNV_CLOTH_ENABLE_CUDA=0".to_string(),
-                "-DNV_CLOTH_ENABLE_DX11=0".to_string(),
-                "-U__ARM_NEON".to_string(),
-                "-U__ARM_NEON__".to_string(),
-            ]);
-            for inc in &sources.nvcloth_includes {
-                nvcloth_flags.push(format!("-I{}", inc.display()));
-            }
-
-            let mut mbedtls_flags = base_common.clone();
-            mbedtls_flags.push("-std=c11".to_string());
-            for inc in &sources.mbedtls_includes {
-                mbedtls_flags.push(format!("-I{}", inc.display()));
-            }
-
-            let mut tess_flags = base_common;
-            tess_flags.extend(["-std=c11".to_string(), "-ffp-contract=off".to_string()]);
-            for inc in &sources.tess_includes {
-                tess_flags.push(format!("-I{}", inc.display()));
-            }
+            let flags = build_ios_native_compile_flags(&target_triple, &sysroot, &sources);
 
             let jobs = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -10923,7 +11006,11 @@ pub fn stage_ios_physx(
                                     .arg(obj)
                                     .output();
                                 match out {
-                                    Ok(o) if o.status.success() => {}
+                                    Ok(o) if o.status.success() => {
+                                        if !o.stderr.is_empty() {
+                                            eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                                        }
+                                    }
                                     Ok(o) => {
                                         let mut guard = first_err.lock().unwrap();
                                         if guard.is_none() {
@@ -10960,44 +11047,50 @@ pub fn stage_ios_physx(
             all_objs.extend(compile_group(
                 "physx",
                 &clangxx,
-                &physx_flags,
+                &flags.physx,
                 &sources.physx_sources,
             )?);
             all_objs.extend(compile_group(
                 "nvcloth",
                 &clangxx,
-                &nvcloth_flags,
+                &flags.nvcloth,
                 &sources.nvcloth_sources,
             )?);
             all_objs.extend(compile_group(
                 "mbedtls",
                 &clang,
-                &mbedtls_flags,
+                &flags.mbedtls,
                 &sources.mbedtls_sources,
             )?);
             all_objs.extend(compile_group(
                 "tess",
                 &clang,
-                &tess_flags,
+                &flags.tess,
                 &sources.tess_sources,
             )?);
             all_objs.extend(compile_group(
                 "shim_physx",
                 &clangxx,
-                &physx_flags,
+                &flags.physx_shim,
                 std::slice::from_ref(&sources.physx_shim),
             )?);
             all_objs.extend(compile_group(
                 "shim_cloth",
                 &clangxx,
-                &nvcloth_flags,
+                &flags.cloth_shim,
                 std::slice::from_ref(&sources.cloth_shim),
             )?);
             all_objs.extend(compile_group(
                 "shim_tls",
                 &clang,
-                &mbedtls_flags,
+                &flags.tls_shim,
                 std::slice::from_ref(&sources.tls_shim),
+            )?);
+            all_objs.extend(compile_group(
+                "shim_tess",
+                &clang,
+                &flags.tess_shim,
+                std::slice::from_ref(&sources.tess_shim),
             )?);
 
             let filelist_path = work.join("physx_objs.txt");
@@ -13441,6 +13534,66 @@ PluginImporter:
         assert!(sources.physx_shim.is_file());
         assert!(sources.cloth_shim.is_file());
         assert!(sources.tls_shim.is_file());
+        assert!(sources.tess_shim.is_file());
+        assert!(
+            !sources.tess_sources.contains(&sources.tess_shim),
+            "native/unbound_tess.c must be compiled as a shim, not with vendored -w"
+        );
+
+        let flags = build_ios_native_compile_flags("arm64-apple-ios15.0", "/sdk", &sources);
+        for required in [
+            "-fno-strict-aliasing",
+            "-ffp-contract=off",
+            "-fno-exceptions",
+            "-fno-rtti",
+        ] {
+            assert!(
+                flags.physx.iter().any(|f| f == required),
+                "missing PhysX flag {required}"
+            );
+            assert!(
+                flags.physx_shim.iter().any(|f| f == required),
+                "missing PhysX shim flag {required}"
+            );
+            assert!(
+                flags.nvcloth.iter().any(|f| f == required),
+                "missing NvCloth flag {required}"
+            );
+            assert!(
+                flags.cloth_shim.iter().any(|f| f == required),
+                "missing NvCloth shim flag {required}"
+            );
+        }
+        for required in [
+            "-fno-strict-aliasing",
+            "-DMBEDTLS_THREADING_C",
+            "-DMBEDTLS_THREADING_PTHREAD",
+        ] {
+            assert!(
+                flags.mbedtls.iter().any(|f| f == required),
+                "missing MbedTLS flag {required}"
+            );
+            assert!(
+                flags.tls_shim.iter().any(|f| f == required),
+                "missing TLS shim flag {required}"
+            );
+        }
+        for vendored in [&flags.physx, &flags.nvcloth, &flags.mbedtls, &flags.tess] {
+            assert!(vendored.iter().any(|f| f == "-w"));
+        }
+        for shim in [
+            &flags.physx_shim,
+            &flags.cloth_shim,
+            &flags.tls_shim,
+            &flags.tess_shim,
+        ] {
+            assert!(
+                !shim.iter().any(|f| f == "-w"),
+                "own native shims must not suppress warnings with -w"
+            );
+            assert!(shim.iter().any(|f| f == "-Wall"));
+            assert!(shim.iter().any(|f| f == "-Wextra"));
+        }
 
         let fp_dev =
             compute_ios_physx_fingerprint(&root, &sources, IosSdk::Device, "15.0", "clang-17")
