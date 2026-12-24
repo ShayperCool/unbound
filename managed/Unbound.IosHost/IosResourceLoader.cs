@@ -60,7 +60,7 @@ namespace Unbound.IosHost
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
             AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
-            AssetDatabaseRuntime.Importers["compute"] = ImportPackedComputeShader;
+            AssetDatabaseRuntime.Importers["compute"] = ComputeShaderImporter.Import;
 
             // Seed standard Unity default InputManager axes first so uGUI StandaloneInputModule
             // does not throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset
@@ -435,21 +435,6 @@ namespace Unbound.IosHost
             var clip = AudioClip.FromImport(info.Guid, name);
             var file = new LoadedFile { MainObject = clip };
             file.Objects[AudioClipImporter.AudioClipFileId] = clip;
-            return file;
-        }
-
-        static LoadedFile ImportPackedComputeShader(AssetDatabaseRuntime.AssetInfo info)
-        {
-            string path = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
-            string name = Path.GetFileNameWithoutExtension(path);
-            string source = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
-                ? h
-                : (!string.IsNullOrEmpty(info.File) && File.Exists(info.File)
-                    ? File.ReadAllText(info.File)
-                    : "");
-            var shader = UnityEngine.ComputeShader.FromFile(path, name, source);
-            var file = new LoadedFile { MainObject = shader };
-            file.Objects[ComputeShaderImporter.FileId] = shader;
             return file;
         }
 

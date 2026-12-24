@@ -119,5 +119,57 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(shader);
             }
         }
+
+        [Fact]
+        public void PackedComputeShaderImporterResolvesRawBinAndPackedHeaderFallback()
+        {
+            string tmpDir = System.IO.Path.Combine(
+                System.IO.Path.GetTempPath(),
+                $"unbound-packed-compute-test-{System.Guid.NewGuid():N}");
+            System.IO.Directory.CreateDirectory(tmpDir);
+            var prevLookup = Unbound.Runtime.BuiltinShaders.PackedSourceLookup;
+            try
+            {
+                string rawBin = System.IO.Path.Combine(tmpDir, "0123456789abcdef0123456789abcdef.bin");
+                System.IO.File.WriteAllText(rawBin, "#pragma kernel CSMain\n#pragma kernel CSFill\n");
+
+                var loaded = Unbound.Runtime.ComputeShaderImporter.Import(
+                    new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo
+                    {
+                        Guid = "0123456789abcdef0123456789abcdef",
+                        Path = "Assets/Shaders/Sim.compute",
+                        File = rawBin,
+                        Kind = "compute",
+                    });
+                var cs = Assert.IsType<ComputeShader>(loaded.MainObject);
+                Assert.Same(cs, loaded.Objects[Unbound.Runtime.ComputeShaderImporter.FileId]);
+                Assert.Equal("Assets/Shaders/Sim.compute", cs.m_File);
+                Assert.Equal("Sim", cs.name);
+                Assert.True(cs.HasKernel("CSMain"));
+                Assert.True(cs.HasKernel("CSFill"));
+                Object.DestroyImmediate(cs);
+
+                // Fallback control: when raw file is absent, BuiltinShaders.PackedSourceLookup supplies headers.
+                Unbound.Runtime.BuiltinShaders.PackedSourceLookup = p =>
+                    p == "Assets/Shaders/HeaderOnly.compute" ? "#pragma kernel HeaderKernel\n" : null;
+                var fallback = Unbound.Runtime.ComputeShaderImporter.Import(
+                    new Unbound.Runtime.AssetDatabaseRuntime.AssetInfo
+                    {
+                        Guid = "fedcba9876543210fedcba9876543210",
+                        Path = "Assets/Shaders/HeaderOnly.compute",
+                        File = System.IO.Path.Combine(tmpDir, "missing.bin"),
+                        Kind = "compute",
+                    });
+                var csFallback = Assert.IsType<ComputeShader>(fallback.MainObject);
+                Assert.Equal("Assets/Shaders/HeaderOnly.compute", csFallback.m_File);
+                Assert.True(csFallback.HasKernel("HeaderKernel"));
+                Object.DestroyImmediate(csFallback);
+            }
+            finally
+            {
+                Unbound.Runtime.BuiltinShaders.PackedSourceLookup = prevLookup;
+                try { System.IO.Directory.Delete(tmpDir, true); } catch { }
+            }
+        }
     }
 }

@@ -26,45 +26,18 @@ const IOS_UDOC_CACHE_VERSION: u32 = 3;
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     IDENTITY.get_or_init(|| {
-        struct IdentityProbe;
-        impl unbound_assets::Importer for IdentityProbe {
-            type Output = ();
-            const KIND: &'static str = "ios-identity-probe";
-            const VERSION: u32 = 1;
-            fn import(
-                &self,
-                _source: &Path,
-                _bytes: &[u8],
-                _meta: &unbound_yaml::Value,
-            ) -> Result<()> {
-                Ok(())
-            }
-        }
         let mut h = blake3::Hasher::new();
-        h.update(b"unbound-ios-source-identity\0");
-        h.update(unbound_shaders::COMPILER.as_bytes());
-        h.update(b"\0");
-        h.update(unbound_shaders::precache::BUILTIN_SHADERS_IDENTITY.as_bytes());
-        h.update(b"\0");
-        // Extract `unbound_source_identity::ASSET_IMPORTERS` + `IMPORTER_FORMAT_VERSION`
-        // via `AssetCache::entry_key` so importer/decoder/bundle source changes invalidate iOS
-        // asset caches without requiring a direct crate dependency edge.
-        let probe_dir =
-            std::env::temp_dir().join(format!("unbound-ios-src-id-{}", std::process::id()));
-        if fs::create_dir_all(&probe_dir).is_ok() {
-            let probe_file = probe_dir.join("probe.bin");
-            if fs::write(&probe_file, b"").is_ok() {
-                let cache_dir = probe_dir.join("cache");
-                let cache = unbound_assets::AssetCache::new(&cache_dir);
-                if let Ok(key) = cache.entry_key(&IdentityProbe, &probe_file, Path::new("")) {
-                    h.update(key.as_bytes());
-                }
-                drop(cache);
-            }
-            let _ = fs::remove_dir_all(&probe_dir);
-        }
+        h.update(b"unbound-ios-importer-identity-v2\0");
+        h.update(&unbound_assets::IMPORTER_FORMAT_VERSION.to_le_bytes());
+        h.update(unbound_assets::IMPORTER_SOURCE_IDENTITY.as_bytes());
         h.finalize().to_hex().to_string()
     })
+}
+
+fn has_hidden_unity_segment(unity_rel: &str) -> bool {
+    unity_rel
+        .split('/')
+        .any(|seg| !seg.is_empty() && unbound_project::assetdb::is_hidden(seg))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -833,6 +806,10 @@ pub(crate) fn pack_ios_assets_incremental(
         if assets_root.is_dir() {
             WalkDir::new(&assets_root)
                 .into_iter()
+                .filter_entry(|e| {
+                    e.depth() == 0
+                        || !unbound_project::assetdb::is_hidden(&e.file_name().to_string_lossy())
+                })
                 .filter_map(|e| e.ok())
                 .filter(|e| e.file_type().is_file())
                 .filter(|e| {
@@ -844,6 +821,9 @@ pub(crate) fn pack_ios_assets_incremental(
                         .unwrap_or_default();
                     !crate::asset_discovery::has_editor_segment(&rel)
                         && !crate::asset_discovery::has_test_segment(&rel, false)
+                        && !crate::asset_discovery::has_native_bundle_segment(&rel)
+                        && !crate::asset_discovery::is_streaming_assets_unity_path(&rel)
+                        && !has_hidden_unity_segment(&rel)
                 })
                 .map(|e| e.into_path())
                 .collect()
@@ -1049,7 +1029,12 @@ pub(crate) fn pack_ios_assets_incremental(
                         .map(|r| r.to_string_lossy().replace('\\', "/"))
                 })
                 .unwrap_or_default();
-            if rel_str.is_empty() || crate::asset_discovery::has_test_segment(&rel_str, false) {
+            if rel_str.is_empty()
+                || crate::asset_discovery::has_test_segment(&rel_str, false)
+                || crate::asset_discovery::has_native_bundle_segment(&rel_str)
+                || crate::asset_discovery::is_streaming_assets_unity_path(&rel_str)
+                || has_hidden_unity_segment(&rel_str)
+            {
                 continue;
             }
             let Some(ext) = path
@@ -6566,6 +6551,25 @@ InputManager:
         let (guid, _) = read_asset_guid_and_meta(&tex_path, "Assets/Textures/Broken.png").unwrap();
         assert_eq!(guid, "99aabbccdd00112233445566778899aa");
 
+        // 6) Control: Unity-ignored hidden paths, native Apple bundles, and StreamingAssets
+        // without `.meta` files must NOT fail `pack_ios_assets` in the fallback WalkDir scan.
+        fs::create_dir_all(dir.join("Assets/Plugins/iOS/Sdk.xcframework/ios-arm64")).unwrap();
+        fs::write(
+            dir.join("Assets/Plugins/iOS/Sdk.xcframework/Info.plist"),
+            "<plist></plist>",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("Assets/Docs~")).unwrap();
+        fs::write(dir.join("Assets/Docs~/README.md"), "# Ignored docs").unwrap();
+        fs::create_dir_all(dir.join("Assets/.vscode")).unwrap();
+        fs::write(dir.join("Assets/.vscode/settings.json"), "{}").unwrap();
+        fs::create_dir_all(dir.join("Assets/StreamingAssets")).unwrap();
+        fs::write(dir.join("Assets/StreamingAssets/config.json"), "{}").unwrap();
+        let project_ok = Project::open(&dir).unwrap();
+        let summary_ok = pack_ios_assets(&project_ok, &out)
+            .expect("meta-less native bundles, hidden dirs, and StreamingAssets must be skipped");
+        assert_eq!(summary_ok.texture_count, 1);
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6588,9 +6592,9 @@ InputManager:
         );
         assert!(
             loader_src.contains(
-                "AssetDatabaseRuntime.Importers[\"compute\"] = ImportPackedComputeShader;"
+                "AssetDatabaseRuntime.Importers[\"compute\"] = ComputeShaderImporter.Import;"
             ),
-            "IosResourceLoader must register packed compute shader importer"
+            "IosResourceLoader must wire compute assets to ComputeShaderImporter.Import"
         );
         assert!(
             !loader_src.contains("AudioClip.Create(name, 1, 1, 44100"),
