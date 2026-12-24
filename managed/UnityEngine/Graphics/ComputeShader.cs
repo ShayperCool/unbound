@@ -1,7 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
 
@@ -117,14 +118,453 @@ namespace UnityEngine
 
         ComputeShader() { }
 
-        static readonly Regex s_Kernel = new Regex(@"^[ \t]*#[ \t]*pragma[ \t]+kernel[ \t]+(\w+)", RegexOptions.Multiline);
+        const int MaxIncludeDepth = 64;
 
-        static string[] ParseKernels(string source)
+        static StringComparer PathComparer =>
+            OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+
+        static StringComparison PathComparison =>
+            OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+
+        /// <summary>Parses <c>#pragma kernel</c> declarations from <paramref name="source"/> and
+        /// any transitively included <c>#include_with_pragmas</c> files in preprocessing order,
+        /// stripping comments and guarding against include cycles (matches Unity 6000.0 and
+        /// <c>unbound-shaders</c>: plain <c>#include</c> files do not contribute pragmas).</summary>
+        internal static string[] ParseKernels(string source, string file = null)
         {
+            if (string.IsNullOrEmpty(source)) return Array.Empty<string>();
             var kernels = new List<string>();
-            foreach (Match m in s_Kernel.Matches(source))
-                if (!kernels.Contains(m.Groups[1].Value)) kernels.Add(m.Groups[1].Value);
+            var seenKernels = new HashSet<string>(StringComparer.Ordinal);
+            var visitedFiles = new HashSet<string>(PathComparer);
+            if (!string.IsNullOrEmpty(file))
+                visitedFiles.Add(NormalizePathKey(file));
+            ScanKernels(source, file, file, kernels, seenKernels, visitedFiles, 0);
             return kernels.ToArray();
+        }
+
+        static void ScanKernels(
+            string source,
+            string currentFile,
+            string rootFile,
+            List<string> kernels,
+            HashSet<string> seenKernels,
+            HashSet<string> visitedFiles,
+            int depth)
+        {
+            if (string.IsNullOrEmpty(source)) return;
+            foreach (var line in EnumerateLogicalLines(source))
+            {
+                if (!TryParseDirective(line, out var directive, out var rest)) continue;
+                if (directive == "pragma")
+                {
+                    if (TryParsePragmaKernel(rest, out var kernelName) && seenKernels.Add(kernelName))
+                        kernels.Add(kernelName);
+                }
+                else if (directive == "include_with_pragmas")
+                {
+                    if (depth >= MaxIncludeDepth) continue;
+                    if (!TryParseIncludeTarget(rest, out var includeTarget)) continue;
+                    var resolved = ResolveIncludePath(includeTarget, currentFile, rootFile);
+                    if (resolved == null) continue;
+                    var key = NormalizePathKey(resolved);
+                    if (!visitedFiles.Add(key)) continue;
+                    string includedSource;
+                    try
+                    {
+                        includedSource = File.ReadAllText(resolved);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        continue;
+                    }
+                    ScanKernels(includedSource, resolved, rootFile, kernels, seenKernels, visitedFiles, depth + 1);
+                }
+            }
+        }
+
+        static int NewlineLength(string source, int index)
+        {
+            char c = source[index];
+            if (c == '\n') return 1;
+            if (c == '\r') return index + 1 < source.Length && source[index + 1] == '\n' ? 2 : 1;
+            return 0;
+        }
+
+        static IEnumerable<string> EnumerateLogicalLines(string source)
+        {
+            int i = source.Length > 0 && source[0] == '\uFEFF' ? 1 : 0;
+            var sb = new StringBuilder();
+            bool inBlock = false;
+            char inString = '\0';
+
+            while (i < source.Length)
+            {
+                if (inBlock)
+                {
+                    if (source[i] == '*' && i + 1 < source.Length && source[i + 1] == '/')
+                    {
+                        i += 2;
+                        inBlock = false;
+                        sb.Append(' ');
+                    }
+                    else
+                    {
+                        i++;
+                    }
+                    continue;
+                }
+
+                if (inString != '\0')
+                {
+                    int nl = NewlineLength(source, i);
+                    if (nl > 0)
+                    {
+                        inString = '\0';
+                        if (sb.Length > 0)
+                        {
+                            yield return sb.ToString();
+                            sb.Clear();
+                        }
+                        i += nl;
+                        continue;
+                    }
+                    if (source[i] == '\\')
+                    {
+                        sb.Append('\\');
+                        i++;
+                        if (i < source.Length)
+                        {
+                            int nl2 = NewlineLength(source, i);
+                            if (nl2 > 0)
+                            {
+                                sb.Append('\n');
+                                i += nl2;
+                            }
+                            else
+                            {
+                                sb.Append(source[i]);
+                                i++;
+                            }
+                        }
+                        continue;
+                    }
+                    char sc = source[i++];
+                    sb.Append(sc);
+                    if (sc == inString) inString = '\0';
+                    continue;
+                }
+
+                char c = source[i];
+                if (c == '\\' && i + 1 < source.Length)
+                {
+                    int nl = NewlineLength(source, i + 1);
+                    if (nl > 0)
+                    {
+                        i += 1 + nl;
+                        continue;
+                    }
+                }
+                if (c == '/' && i + 1 < source.Length)
+                {
+                    char next = source[i + 1];
+                    if (next == '/')
+                    {
+                        i += 2;
+                        while (i < source.Length)
+                        {
+                            if (NewlineLength(source, i) > 0) break;
+                            if (source[i] == '\\' && i + 1 < source.Length)
+                            {
+                                int nl = NewlineLength(source, i + 1);
+                                if (nl > 0)
+                                {
+                                    i += 1 + nl;
+                                    continue;
+                                }
+                            }
+                            i++;
+                        }
+                        continue;
+                    }
+                    if (next == '*')
+                    {
+                        i += 2;
+                        inBlock = true;
+                        continue;
+                    }
+                }
+                if (c == '"' || c == '\'')
+                {
+                    inString = c;
+                    sb.Append(c);
+                    i++;
+                    continue;
+                }
+                int lineBreak = NewlineLength(source, i);
+                if (lineBreak > 0)
+                {
+                    if (sb.Length > 0)
+                    {
+                        yield return sb.ToString();
+                        sb.Clear();
+                    }
+                    i += lineBreak;
+                    continue;
+                }
+                sb.Append(c);
+                i++;
+            }
+
+            if (sb.Length > 0)
+                yield return sb.ToString();
+        }
+
+        static bool IsHorizontalWhiteSpace(char c) => c == ' ' || c == '\t';
+
+        static bool IsIdentifierStart(char c) =>
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_';
+
+        static bool IsIdentifierPart(char c) =>
+            IsIdentifierStart(c) || (c >= '0' && c <= '9');
+
+        static bool TryParseDirective(string line, out string directive, out string rest)
+        {
+            directive = null;
+            rest = null;
+            int i = 0;
+            while (i < line.Length && IsHorizontalWhiteSpace(line[i])) i++;
+            if (i >= line.Length || line[i] != '#') return false;
+            i++;
+            while (i < line.Length && IsHorizontalWhiteSpace(line[i])) i++;
+            int start = i;
+            if (i >= line.Length || !IsIdentifierStart(line[i])) return false;
+            i++;
+            while (i < line.Length && IsIdentifierPart(line[i])) i++;
+            directive = line.Substring(start, i - start);
+            rest = line.Substring(i);
+            return true;
+        }
+
+        static bool TryParsePragmaKernel(string rest, out string kernelName)
+        {
+            kernelName = null;
+            int i = 0;
+            while (i < rest.Length && IsHorizontalWhiteSpace(rest[i])) i++;
+            int start = i;
+            if (i >= rest.Length || !IsIdentifierStart(rest[i])) return false;
+            i++;
+            while (i < rest.Length && IsIdentifierPart(rest[i])) i++;
+            if (i - start != 6 || !string.Equals(rest.Substring(start, 6), "kernel", StringComparison.Ordinal))
+                return false;
+            int afterKeyword = i;
+            while (i < rest.Length && IsHorizontalWhiteSpace(rest[i])) i++;
+            if (i == afterKeyword || i >= rest.Length || !IsIdentifierStart(rest[i])) return false;
+            int nameStart = i;
+            i++;
+            while (i < rest.Length && IsIdentifierPart(rest[i])) i++;
+            if (i < rest.Length && !IsHorizontalWhiteSpace(rest[i])) return false;
+            kernelName = rest.Substring(nameStart, i - nameStart);
+            return true;
+        }
+
+        static bool TryParseIncludeTarget(string rest, out string includeTarget)
+        {
+            includeTarget = null;
+            int i = 0;
+            while (i < rest.Length && IsHorizontalWhiteSpace(rest[i])) i++;
+            if (i >= rest.Length) return false;
+            char open = rest[i];
+            char close;
+            if (open == '"') close = '"';
+            else if (open == '<') close = '>';
+            else return false;
+            int end = rest.IndexOf(close, i + 1);
+            if (end <= i + 1) return false;
+            string raw = rest.Substring(i + 1, end - i - 1);
+            if (string.IsNullOrWhiteSpace(raw)) return false;
+            includeTarget = raw;
+            return true;
+        }
+
+        static bool IsAbsoluteIncludePath(string target) =>
+            target.Length == 0
+            || target[0] == '/'
+            || target[0] == '\\'
+            || (target.Length >= 2 && target[1] == ':' && ((target[0] >= 'A' && target[0] <= 'Z') || (target[0] >= 'a' && target[0] <= 'z')))
+            || Path.IsPathRooted(target);
+
+        static string NormalizePathKey(string path)
+        {
+            try { return Path.GetFullPath(path); }
+            catch (Exception) { return path; }
+        }
+
+        static bool IsWithinRoot(string fullPath, string rootDir)
+        {
+            if (string.IsNullOrEmpty(rootDir)) return false;
+            string rootFull;
+            try { rootFull = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDir)); }
+            catch (Exception) { return false; }
+            if (string.Equals(fullPath, rootFull, PathComparison)) return true;
+            string prefix = rootFull + Path.DirectorySeparatorChar;
+            return fullPath.StartsWith(prefix, PathComparison);
+        }
+
+        static string FindEnclosingProjectRoot(string baseDir, string rootFile)
+        {
+            string baseFull;
+            try { baseFull = Path.GetFullPath(baseDir); }
+            catch (Exception) { return null; }
+
+            if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath) && IsWithinRoot(baseFull, ProjectInfo.ProjectPath))
+                return ProjectInfo.ProjectPath;
+            if (!string.IsNullOrEmpty(ProjectInfo.ProjectRootPath) && IsWithinRoot(baseFull, ProjectInfo.ProjectRootPath))
+                return ProjectInfo.ProjectRootPath;
+
+            foreach (var ancestorRoot in EnumerateInferredProjectRoots(rootFile))
+                if (IsWithinRoot(baseFull, ancestorRoot))
+                    return ancestorRoot;
+
+            return null;
+        }
+
+        static IEnumerable<string> EnumerateInferredProjectRoots(string file)
+        {
+            if (string.IsNullOrEmpty(file)) yield break;
+            string dir;
+            try { dir = Path.GetDirectoryName(Path.GetFullPath(file)); }
+            catch (Exception) { yield break; }
+
+            while (!string.IsNullOrEmpty(dir))
+            {
+                string leaf = Path.GetFileName(dir);
+                if (string.Equals(leaf, "Assets", PathComparison)
+                    || string.Equals(leaf, "Packages", PathComparison))
+                {
+                    string parent = Path.GetDirectoryName(dir);
+                    if (!string.IsNullOrEmpty(parent))
+                        yield return parent;
+                }
+                string next = Path.GetDirectoryName(dir);
+                if (string.IsNullOrEmpty(next) || string.Equals(next, dir, PathComparison))
+                    break;
+                dir = next;
+            }
+        }
+
+        static bool TryResolveRelative(string baseDir, string target, string rootFile, out string resolved)
+        {
+            resolved = null;
+            if (string.IsNullOrEmpty(baseDir)) return false;
+            string candidate;
+            try { candidate = Path.GetFullPath(Path.Combine(baseDir, target)); }
+            catch (Exception) { return false; }
+
+            string enclosing = FindEnclosingProjectRoot(baseDir, rootFile);
+            if (enclosing != null && !IsWithinRoot(candidate, enclosing))
+                return false;
+
+            if (!File.Exists(candidate)) return false;
+            resolved = candidate;
+            return true;
+        }
+
+        static bool TryResolveWithinRoot(string rootDir, string target, out string resolved)
+        {
+            resolved = null;
+            if (string.IsNullOrEmpty(rootDir)) return false;
+            string candidate;
+            try { candidate = Path.GetFullPath(Path.Combine(rootDir, target)); }
+            catch (Exception) { return false; }
+
+            if (!IsWithinRoot(candidate, rootDir)) return false;
+            if (!File.Exists(candidate)) return false;
+            resolved = candidate;
+            return true;
+        }
+
+        static bool TryCollapseRelativePath(string normalizedTarget, out string collapsed)
+        {
+            collapsed = null;
+            var stack = new List<string>();
+            foreach (var segment in normalizedTarget.Split('/'))
+            {
+                if (segment.Length == 0 || segment == ".") continue;
+                if (segment == "..")
+                {
+                    if (stack.Count == 0) return false;
+                    stack.RemoveAt(stack.Count - 1);
+                }
+                else
+                {
+                    stack.Add(segment);
+                }
+            }
+            if (stack.Count == 0) return false;
+            collapsed = string.Join("/", stack);
+            return true;
+        }
+
+        static bool IsUnityRootPrefixed(string path) =>
+            path.StartsWith("Assets/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("Packages/", StringComparison.OrdinalIgnoreCase);
+
+        static string ResolveIncludePath(string includeTarget, string currentFile, string rootFile)
+        {
+            string normalized = includeTarget.IndexOf('\\') >= 0 ? includeTarget.Replace('\\', '/') : includeTarget;
+            if (IsAbsoluteIncludePath(normalized)) return null;
+            bool isUnityRootPrefixed = IsUnityRootPrefixed(normalized);
+            bool escapesStart = !TryCollapseRelativePath(normalized, out var collapsed);
+            if (isUnityRootPrefixed && escapesStart) return null;
+
+            string currentDir = null;
+            if (!string.IsNullOrEmpty(currentFile))
+            {
+                try { currentDir = Path.GetDirectoryName(currentFile); }
+                catch (Exception) { currentDir = null; }
+                if (TryResolveRelative(currentDir, normalized, rootFile, out var fromCurrent))
+                    return fromCurrent;
+            }
+
+            if (!string.IsNullOrEmpty(rootFile))
+            {
+                string rootDir;
+                try { rootDir = Path.GetDirectoryName(rootFile); }
+                catch (Exception) { rootDir = null; }
+                if (!string.IsNullOrEmpty(rootDir)
+                    && !string.Equals(rootDir, currentDir, PathComparison)
+                    && TryResolveRelative(rootDir, normalized, rootFile, out var fromRoot))
+                    return fromRoot;
+            }
+
+            if (!escapesStart)
+            {
+                if (!string.IsNullOrEmpty(ProjectInfo.ProjectPath)
+                    && TryResolveWithinRoot(ProjectInfo.ProjectPath, collapsed, out var fromProjectView))
+                    return fromProjectView;
+
+                if (!string.IsNullOrEmpty(ProjectInfo.ProjectRootPath)
+                    && !string.Equals(ProjectInfo.ProjectRootPath, ProjectInfo.ProjectPath, PathComparison)
+                    && TryResolveWithinRoot(ProjectInfo.ProjectRootPath, collapsed, out var fromProjectRoot))
+                    return fromProjectRoot;
+
+                foreach (var inferredRoot in EnumerateInferredProjectRoots(rootFile))
+                {
+                    if (TryResolveWithinRoot(inferredRoot, collapsed, out var fromInferred))
+                        return fromInferred;
+                }
+
+                if ((Native.IsReady || Native.CallOverride != null)
+                    && IsUnityRootPrefixed(collapsed)
+                    && AssetDatabaseRuntime.TryInfoByPath(collapsed, out var info)
+                    && !string.IsNullOrEmpty(info?.File)
+                    && File.Exists(info.File))
+                {
+                    return NormalizePathKey(info.File);
+                }
+            }
+
+            return null;
         }
 
         internal static ComputeShader FromFile(string file, string name, string source)
@@ -132,15 +572,15 @@ namespace UnityEngine
             ComputeShader shader;
             using (ObjectRegistry.AsAssets())
                 shader = new ComputeShader { m_Name = name, m_File = file, IsPersistentAsset = true, hideFlags = HideFlags.NotEditable };
-            shader.m_Kernels = ParseKernels(source);
+            shader.m_Kernels = ParseKernels(source, file);
             return shader;
         }
 
         internal bool ReloadImported(string assetName)
         {
-            if (string.IsNullOrEmpty(m_File) || !System.IO.File.Exists(m_File)) return false;
-            var source = System.IO.File.ReadAllText(m_File);
-            m_Kernels = ParseKernels(source);
+            if (string.IsNullOrEmpty(m_File) || !File.Exists(m_File)) return false;
+            var source = File.ReadAllText(m_File);
+            m_Kernels = ParseKernels(source, m_File);
             m_Values.Clear();
             m_Bound.Clear();
             m_Keywords.Clear();
