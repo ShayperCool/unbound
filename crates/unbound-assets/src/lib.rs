@@ -111,6 +111,11 @@ use unbound_yaml::Value;
 /// Bumped whenever the layout of any cached output changes; part of every cache key.
 pub const IMPORTER_FORMAT_VERSION: u32 = 2;
 
+/// Content hash of the Rust asset-importer and bundle source trees, so downstream build caches
+/// can invalidate whenever importer code changes without performing filesystem probes.
+#[cfg(feature = "full")]
+pub const IMPORTER_SOURCE_IDENTITY: &str = unbound_source_identity::ASSET_IMPORTERS;
+
 /// An importer: a pure function of the source bytes, the parsed `.meta` and its own options.
 #[cfg(feature = "full")]
 pub trait Importer: Sync {
