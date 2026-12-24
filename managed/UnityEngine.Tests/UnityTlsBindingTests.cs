@@ -108,6 +108,7 @@ AwEHoUQDQgAEq+wLv09IthwvD5AKwWSfczgNiu7m8QF9p4l7PsLeQQ7f50mzNFqF
 zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
 -----END EC PRIVATE KEY-----";
 
+        static readonly object s_PipeLock = new();
         static readonly Dictionary<long, Queue<byte[]>> s_Inbound = new();
 
         static int s_Calls;
@@ -115,33 +116,40 @@ zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         static int Send(IntPtr user, byte* data, UIntPtr length, uint status)
         {
-            s_Calls++;
-            if (!s_Inbound.ContainsKey((long)user ^ 1)) return -0x7100;
+            System.Threading.Interlocked.Increment(ref s_Calls);
             var bytes = new byte[(int)length];
             Marshal.Copy((IntPtr)data, bytes, 0, bytes.Length);
-            s_Inbound[(long)user ^ 1].Enqueue(bytes);
+            lock (s_PipeLock)
+            {
+                if (!s_Inbound.TryGetValue((long)user ^ 1, out var queue)) return -0x7100;
+                queue.Enqueue(bytes);
+            }
             return bytes.Length;
         }
 
         [UnmanagedCallersOnly(CallConvs = new[] { typeof(CallConvCdecl) })]
         static int Receive(IntPtr user, byte* data, UIntPtr length, uint status)
         {
-            s_Calls++;
-            if (!s_Inbound.ContainsKey((long)user)) return -0x7100;
-            var queue = s_Inbound[(long)user];
-            if (queue.Count == 0) return -0x6900;
-            var packet = queue.Dequeue();
-            int take = Math.Min(packet.Length, (int)length);
-            Marshal.Copy(packet, 0, (IntPtr)data, take);
-            if (take < packet.Length)
+            System.Threading.Interlocked.Increment(ref s_Calls);
+            byte[] packet;
+            int take;
+            lock (s_PipeLock)
             {
-                var rest = new byte[packet.Length - take];
-                Array.Copy(packet, take, rest, 0, rest.Length);
-                var items = queue.ToArray();
-                queue.Clear();
-                queue.Enqueue(rest);
-                foreach (var item in items) queue.Enqueue(item);
+                if (!s_Inbound.TryGetValue((long)user, out var queue)) return -0x7100;
+                if (queue.Count == 0) return -0x6900;
+                packet = queue.Dequeue();
+                take = Math.Min(packet.Length, (int)length);
+                if (take < packet.Length)
+                {
+                    var rest = new byte[packet.Length - take];
+                    Array.Copy(packet, take, rest, 0, rest.Length);
+                    var items = queue.ToArray();
+                    queue.Clear();
+                    queue.Enqueue(rest);
+                    foreach (var item in items) queue.Enqueue(item);
+                }
             }
+            Marshal.Copy(packet, 0, (IntPtr)data, take);
             return take;
         }
 
@@ -675,6 +683,121 @@ zwOK2R02bZXxR7xFNY3IuasQVsBojT/12A==
                 CheckBeforeHandshake(expectInvalidStateError: false);
                 CheckAfterFail();
             }
+        }
+
+        [Fact]
+        public void ConcurrentTlsHandshakesCompleteWithoutCorruption()
+        {
+            const int Workers = 8;
+            const int RoundsPerWorker = 4;
+            var exceptions = new System.Collections.Concurrent.ConcurrentBag<Exception>();
+            using var start = new System.Threading.Barrier(Workers);
+            var threads = new System.Threading.Thread[Workers];
+            for (int w = 0; w < Workers; w++)
+            {
+                int workerId = w;
+                threads[w] = new System.Threading.Thread(() =>
+                {
+                    var localPins = new List<GCHandle>();
+                    Binding.unitytls_dataRef LocalRef(string text)
+                    {
+                        var h = GCHandle.Alloc(Encoding.ASCII.GetBytes(text), GCHandleType.Pinned);
+                        localPins.Add(h);
+                        return new Binding.unitytls_dataRef
+                        {
+                            dataPtr = (byte*)h.AddrOfPinnedObject(),
+                            dataLen = (UIntPtr)((byte[])h.Target).Length,
+                        };
+                    }
+                    try
+                    {
+                        start.SignalAndWait();
+                        for (int r = 0; r < RoundsPerWorker; r++)
+                        {
+                            long baseId = 200L + (workerId * 16L) + (r * 2L);
+                            uint protocol = (uint)((workerId + r) & 1);
+                            bool useSystemRoots = (r == RoundsPerWorker - 1);
+                            var serverCfg = (Binding.unitytls_client_config*)Marshal.AllocHGlobal(sizeof(Binding.unitytls_client_config));
+                            var clientCfg = (Binding.unitytls_client_config*)Marshal.AllocHGlobal(sizeof(Binding.unitytls_client_config));
+                            Binding.unitytls_client* server = null;
+                            Binding.unitytls_client* client = null;
+                            try
+                            {
+                                Binding.unitytls_client_init_config(serverCfg);
+                                Binding.unitytls_client_init_config(clientCfg);
+                                serverCfg->transportProtocol = protocol;
+                                clientCfg->transportProtocol = protocol;
+                                serverCfg->dataSendCB = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, byte*, UIntPtr, uint, int>)&Send;
+                                serverCfg->dataReceiveCB = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, byte*, UIntPtr, uint, int>)&Receive;
+                                clientCfg->dataSendCB = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, byte*, UIntPtr, uint, int>)&Send;
+                                clientCfg->dataReceiveCB = (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, byte*, UIntPtr, uint, int>)&Receive;
+                                serverCfg->transportUserData = (IntPtr)baseId;
+                                clientCfg->transportUserData = (IntPtr)(baseId ^ 1);
+                                serverCfg->handshakeReturnsOnStep = 0;
+                                clientCfg->handshakeReturnsOnStep = 0;
+                                serverCfg->serverPEM = LocalRef(ServerPem);
+                                serverCfg->privateKeyPEM = LocalRef(ServerKey);
+                                if (!useSystemRoots)
+                                    clientCfg->caPEM = LocalRef(CaPem);
+                                clientCfg->hostname = LocalRef("localhost\0").dataPtr;
+                                lock (s_PipeLock)
+                                {
+                                    s_Inbound[baseId] = new Queue<byte[]>();
+                                    s_Inbound[baseId ^ 1] = new Queue<byte[]>();
+                                }
+                                server = Binding.unitytls_client_create(Binding.UnityTLSRole_Server, serverCfg);
+                                client = Binding.unitytls_client_create(Binding.UnityTLSRole_Client, clientCfg);
+                                Assert.Equal(0, Binding.unitytls_client_init(server));
+                                Assert.Equal(0, Binding.unitytls_client_init(client));
+                                Handshake(client, server);
+                                if (useSystemRoots)
+                                {
+                                    // Self-signed test cert must fail untrusted against shared s_system_roots without racing.
+                                    ulong detail;
+                                    Assert.Equal((uint)Binding.UnityTLSClientState_Fail, Binding.unitytls_client_get_state(client));
+                                    Assert.Equal((uint)Binding.UNITYTLS_INTERNAL_ERROR, Binding.unitytls_client_get_errorsState(client, &detail));
+                                    Assert.Equal(8ul, detail);
+                                }
+                                else
+                                {
+                                    Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(client));
+                                    Assert.Equal((uint)Binding.UnityTLSClientState_Messaging, Binding.unitytls_client_get_state(server));
+                                    string payload = $"worker-{workerId}-round-{r}";
+                                    var msg = Encoding.ASCII.GetBytes(payload);
+                                    fixed (byte* mp = msg)
+                                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, Binding.unitytls_client_send_data(client, mp, (UIntPtr)msg.Length));
+                                    var buf = new byte[64];
+                                    UIntPtr read;
+                                    fixed (byte* bp = buf)
+                                        Assert.Equal((uint)Binding.UNITYTLS_SUCCESS, Binding.unitytls_client_read_data(server, bp, (UIntPtr)buf.Length, &read));
+                                    Assert.Equal(payload, Encoding.ASCII.GetString(buf, 0, (int)read));
+                                }
+                            }
+                            finally
+                            {
+                                if (client != null) Binding.unitytls_client_destroy(client);
+                                if (server != null) Binding.unitytls_client_destroy(server);
+                                Marshal.FreeHGlobal((IntPtr)clientCfg);
+                                Marshal.FreeHGlobal((IntPtr)serverCfg);
+                                lock (s_PipeLock)
+                                {
+                                    s_Inbound.Remove(baseId);
+                                    s_Inbound.Remove(baseId ^ 1);
+                                }
+                                foreach (var pin in localPins) pin.Free();
+                                localPins.Clear();
+                            }
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        exceptions.Add(ex);
+                    }
+                });
+                threads[w].Start();
+            }
+            foreach (var t in threads) t.Join();
+            Assert.Empty(exceptions);
         }
     }
 }

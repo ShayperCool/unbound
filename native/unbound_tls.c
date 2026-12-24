@@ -14,8 +14,12 @@
 #include <mbedtls/error.h>
 #include <mbedtls/pk.h>
 #include <mbedtls/ssl.h>
+#include <mbedtls/threading.h>
 #include <mbedtls/timing.h>
 #include <mbedtls/x509_crt.h>
+#if !defined(MBEDTLS_THREADING_C)
+#error "Mbed TLS must be compiled with MBEDTLS_THREADING_C enabled for thread-safe concurrent TLS"
+#endif
 #if defined(MBEDTLS_PSA_CRYPTO_C)
 #include <psa/crypto.h>
 #endif
@@ -23,7 +27,9 @@
 #include <stdlib.h>
 #include <string.h>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
+#endif
 #include <windows.h>
 #include <wincrypt.h>
 #pragma comment(lib, "crypt32.lib")
@@ -364,6 +370,38 @@ static int ios_verify_system_trust(void *user, mbedtls_x509_crt *crt, int depth,
 }
 #endif
 
+#if defined(_WIN32) && defined(MBEDTLS_THREADING_ALT)
+static void unbound_tls_mutex_init(mbedtls_threading_mutex_t *mutex) {
+    if (mutex == NULL) return;
+    InitializeCriticalSection(&mutex->cs);
+    mutex->is_valid = 1;
+}
+
+static void unbound_tls_mutex_free(mbedtls_threading_mutex_t *mutex) {
+    if (mutex == NULL || !mutex->is_valid) return;
+    DeleteCriticalSection(&mutex->cs);
+    mutex->is_valid = 0;
+}
+
+static int unbound_tls_mutex_lock(mbedtls_threading_mutex_t *mutex) {
+    if (mutex == NULL || !mutex->is_valid) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+    EnterCriticalSection(&mutex->cs);
+    return 0;
+}
+
+static int unbound_tls_mutex_unlock(mbedtls_threading_mutex_t *mutex) {
+    if (mutex == NULL || !mutex->is_valid) return MBEDTLS_ERR_THREADING_BAD_INPUT_DATA;
+    LeaveCriticalSection(&mutex->cs);
+    return 0;
+}
+
+static unbound_once_t s_threading_once = UNBOUND_ONCE_INIT;
+static void init_threading(void) {
+    mbedtls_threading_set_alt(unbound_tls_mutex_init, unbound_tls_mutex_free,
+                              unbound_tls_mutex_lock, unbound_tls_mutex_unlock);
+}
+#endif
+
 #if defined(MBEDTLS_PSA_CRYPTO_C)
 static psa_status_t s_psa_status = PSA_ERROR_BAD_STATE;
 static unbound_once_t s_psa_once = UNBOUND_ONCE_INIT;
@@ -400,6 +438,9 @@ UNITYTLS_API int unitytls_client_init(unitytls_client *client) {
     if (client->ctx != NULL) return UNITYTLS_INVALID_STATE;
     unitytls_client_config *config = client->config;
     int server = client->role == ROLE_SERVER;
+#if defined(_WIN32) && defined(MBEDTLS_THREADING_ALT)
+    unbound_once(&s_threading_once, init_threading);
+#endif
 #if defined(MBEDTLS_PSA_CRYPTO_C)
     unbound_once(&s_psa_once, init_psa);
     if (s_psa_status != PSA_SUCCESS) return init_failed(client, NULL, UNITYTLS_INTERNAL_ERROR, 0);
