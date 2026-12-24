@@ -310,6 +310,16 @@ impl ParsedHeader {
         let _size = r.i64()?;
         let compressed_info = r.u32()? as usize;
         let uncompressed_info = r.u32()? as usize;
+        if compressed_info > MAX_BUNDLE_INFO_BYTES {
+            bail!(
+                "bundle compressed info size {compressed_info} exceeds maximum {MAX_BUNDLE_INFO_BYTES}"
+            );
+        }
+        if uncompressed_info > MAX_BUNDLE_INFO_BYTES {
+            bail!(
+                "bundle uncompressed info size {uncompressed_info} exceeds maximum {MAX_BUNDLE_INFO_BYTES}"
+            );
+        }
         let flags = r.u32()?;
         if version >= 7 {
             r.align(16);
@@ -366,6 +376,10 @@ fn read_exact_at_offset(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> 
     }
 }
 
+/// Maximum compressed or uncompressed blocks-and-directory info table size (64 MiB).
+/// AssetBundle info tables store only block headers and directory paths; bounding them prevents
+/// multi-GiB OOM allocations from crafted or corrupt headers before decompression.
+const MAX_BUNDLE_INFO_BYTES: usize = 64 * 1024 * 1024;
 /// Minimum total uncompressed size before `Archive` uses lazy chunked reading instead of eager
 /// single-buffer decoding (for tiny archives eager decoding avoids holding an open file descriptor).
 const LAZY_ARCHIVE_THRESHOLD: u64 = 256 * 1024;
@@ -382,6 +396,15 @@ const PARALLEL_BYTES_THRESHOLD: usize = 512 * 1024;
 
 impl Layout {
     fn from_header_and_info(header: ParsedHeader, info_bytes: &[u8]) -> Result<Layout> {
+        if header.uncompressed_info > MAX_BUNDLE_INFO_BYTES {
+            bail!(
+                "bundle uncompressed info size {} exceeds maximum {MAX_BUNDLE_INFO_BYTES}",
+                header.uncompressed_info
+            );
+        }
+        if header.uncompressed_info > 0 && info_bytes.is_empty() {
+            bail!("truncated bundle");
+        }
         let info = decompress(info_bytes, header.flags & 0x3f, header.uncompressed_info)?;
         let mut ir = Reader {
             data: &info,
@@ -4299,5 +4322,66 @@ mod storage_tests {
             !layout(&[0, 2]).is_chunk_seekable(128 * 1024),
             "a tiny archive is decoded eagerly"
         );
+    }
+
+    fn craft_unityfs_header(
+        compressed_info: u32,
+        uncompressed_info: u32,
+        flags: u32,
+        trailing_bytes: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"UnityFS\0");
+        out.extend_from_slice(&7u32.to_be_bytes());
+        out.extend_from_slice(b"5.x.x\0");
+        out.extend_from_slice(b"6000.0.71f1\0");
+        out.extend_from_slice(&0i64.to_be_bytes()); // total size
+        out.extend_from_slice(&compressed_info.to_be_bytes());
+        out.extend_from_slice(&uncompressed_info.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        while out.len() % 16 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(trailing_bytes);
+        out
+    }
+
+    #[test]
+    fn rejects_oversized_info_header_before_allocating() {
+        // 4 GiB uncompressed_info with LZ4 (2) and LZMA (1) must error cleanly instead of OOMing.
+        for flags in [0u32, 1u32, 2u32, 3u32, 0x82u32] {
+            let crafted = craft_unityfs_header(16, u32::MAX, flags, &[0u8; 32]);
+            let err = Layout::read(&crafted).unwrap_err();
+            assert!(
+                err.to_string().contains("exceeds maximum"),
+                "flags={flags:#x}: unexpected error: {err}"
+            );
+        }
+
+        // Just above the 64 MiB cap must also be rejected.
+        let just_over = craft_unityfs_header(16, (MAX_BUNDLE_INFO_BYTES + 1) as u32, 2, &[0u8; 32]);
+        assert!(Layout::read(&just_over).is_err());
+
+        // Oversized compressed_info must also be rejected before any buffer allocation.
+        let huge_compressed = craft_unityfs_header(u32::MAX, 64, 2, &[0u8; 32]);
+        let err = Layout::read(&huge_compressed).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum"),
+            "unexpected error for huge compressed_info: {err}"
+        );
+
+        // Also verify `Layout::read_from_file` rejects before allocating `info_buf`.
+        let path = std::env::temp_dir().join(format!(
+            "unbound_bundle_oversized_info_{}.bundle",
+            std::process::id()
+        ));
+        let crafted = craft_unityfs_header(16, u32::MAX, 2, &[0u8; 32]);
+        std::fs::write(&path, &crafted).expect("write temp bundle");
+        let file = File::open(&path).expect("open temp bundle");
+        let res = Layout::read_from_file(&file, 0, crafted.len() as u64);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        let err = res.unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
     }
 }
