@@ -9,10 +9,12 @@ use crate::ios_incremental::{
     write_str_if_changed,
 };
 use anyhow::{Context, Result};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 use unbound_project::Project;
 use walkdir::WalkDir;
@@ -672,7 +674,10 @@ pub(crate) fn pack_ios_assets_incremental(
     let mut expected_scene_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut expected_ps_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut model_umesh_hashes: HashMap<String, String> = HashMap::new();
-    let mut file_hash_memo: HashMap<PathBuf, String> = HashMap::new();
+    let file_hash_memo = FileHashMemo::new();
+
+    // Warm the global importer source-identity cache once before parallel rayon passes.
+    let _ = asset_importers_source_identity();
 
     let asset_db = project.asset_db();
     let db_fingerprint = compute_model_db_fingerprint(&asset_db);
@@ -975,229 +980,161 @@ pub(crate) fn pack_ios_assets_incremental(
             src_path: path.to_path_buf(),
         });
     }
+    struct QueuedIosAsset {
+        path: PathBuf,
+        rel_str: String,
+        ext: String,
+        guid: String,
+        meta_val: unbound_yaml::Value,
+        main_file_id: i64,
+        resource_path: Option<String>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_packed_asset(
+        res_index: &mut PackedIosResourcesIndex,
+        summary: &mut IosAssetPackSummary,
+        guid: String,
+        rel_str: String,
+        kind: &'static str,
+        main_file_id: i64,
+        main_name: Option<String>,
+        doc_path: String,
+        raw_path: String,
+        resource_path: Option<String>,
+    ) {
+        res_index.assets.insert(
+            guid.clone(),
+            PackedIosAssetEntry {
+                guid: guid.clone(),
+                path: rel_str.clone(),
+                kind: kind.to_string(),
+                main_file_id,
+                main_name,
+                doc_path,
+                raw_path,
+            },
+        );
+        if let Some(res_path) = resource_path {
+            res_index.resources.push(PackedIosResourceEntry {
+                resource_path: res_path,
+                guid,
+                asset_path: rel_str,
+                kind: kind.to_string(),
+            });
+            summary.resource_count += 1;
+        }
+    }
+
     let mut pending_scripted: Vec<PendingScriptedEntry> = Vec::new();
     let mut seen_scripted_guids: BTreeSet<String> = BTreeSet::new();
+    let mut texture_jobs: Vec<QueuedIosAsset> = Vec::new();
+    let mut yaml_doc_jobs: Vec<QueuedIosAsset> = Vec::new();
+    let mut raw_copy_jobs: Vec<QueuedIosAsset> = Vec::new();
 
-    while let Some(path) = worklist.pop_front() {
-        let path = &path;
-        let rel_str = path_to_unity_rel
-            .get(path)
-            .cloned()
-            .or_else(|| {
-                path.strip_prefix(&project.root)
-                    .ok()
-                    .map(|r| r.to_string_lossy().replace('\\', "/"))
-            })
-            .unwrap_or_default();
-        if rel_str.is_empty() || crate::asset_discovery::has_test_segment(&rel_str, false) {
-            continue;
-        }
-        let Some(ext) = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-        else {
-            continue;
-        };
-        if ext == "meta" || ext == "cs" || ext == "unity" || ext == "dll" {
-            continue;
-        }
-        // Match `asset_discovery.rs`: keep explicitly referenced non-shader data assets under
-        // `Editor/` (such as built-in 2D default sprites), while excluding Editor-only shaders,
-        // compute/raytracing shaders, and scripts.
-        if crate::asset_discovery::has_editor_segment(&rel_str)
-            && matches!(
-                ext.as_str(),
-                "shader" | "shadergraph" | "shadersubgraph" | "compute" | "urtshader" | "raytrace"
-            )
-        {
-            continue;
-        }
+    // Phased wave discovery + parallel model packing: models must finish before YAML docs
+    // (prefabs/scenes) so `.umesh` containers exist for `doc_loader`, and each model wave can
+    // discover external `.mat`/texture/shader references that feed the next wave.
+    loop {
+        let mut wave_models: Vec<QueuedIosAsset> = Vec::new();
 
-        if crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&rel_str) {
-            summary.has_ui_toolkit_assets = true;
-        }
-
-        // Scan `.tss`, `.uss`, and `.uxml` text files for `@import`, `url(...)`, and `src="..."`
-        // asset references (including `project://database/...`, `/Assets/...`, relative paths, and
-        // percent-encoded names) and transitively enqueue targets BEFORE checking ScriptedImporter
-        // `.meta` entries so UI Toolkit theme/style/sprite dependencies are never dropped.
-        if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
-            && let Ok(text) = fs::read_to_string(path)
-        {
-            let mut ui_ref_guids: Vec<String> = Vec::new();
-            let mut fallback_paths: Vec<PathBuf> = Vec::new();
-            for target in
-                crate::desktop_pack_helpers::scan_ui_toolkit_text_references(&text, &rel_str)
-            {
-                let mut resolved: Option<PathBuf> = None;
-                if let Some(ref g) = target.guid {
-                    if let Some(p) = guid_map.get(g) {
-                        resolved = Some(p.clone());
-                    }
-                }
-                if resolved.is_none()
-                    && let Some(ref upath) = target.unity_path
-                {
-                    resolved = unity_rel_to_path.get(&upath.to_ascii_lowercase()).cloned();
-                }
-                let Some(disk_path) = resolved else {
-                    continue;
-                };
-                if !disk_path.is_file() || disk_path.starts_with(&project_settings_root) {
-                    continue;
-                }
-                let ref_rel = path_to_unity_rel
-                    .get(&disk_path)
-                    .cloned()
-                    .or_else(|| {
-                        disk_path
-                            .strip_prefix(&project.root)
-                            .ok()
-                            .map(|r| r.to_string_lossy().replace('\\', "/"))
-                    })
-                    .unwrap_or_default();
-                if !ref_rel.is_empty() {
-                    let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel)?;
-                    summary.reachable_guids.insert(ref_guid.clone());
-                    if guid_map.contains_key(&ref_guid) {
-                        ui_ref_guids.push(ref_guid);
-                        continue;
-                    }
-                }
-                fallback_paths.push(disk_path);
-            }
-            if !ui_ref_guids.is_empty() {
-                enqueue_discovered_model_guids(
-                    &ui_ref_guids,
-                    &guid_map,
-                    &project_settings_root,
-                    &mut summary.reachable_guids,
-                    &mut seen_files,
-                    &mut worklist,
-                    &mut discovered_shaders,
-                    &mut discovered_shaders_set,
-                );
-            }
-            for disk_path in fallback_paths {
-                if seen_files.insert(disk_path.clone()) {
-                    worklist.push_back(disk_path);
-                }
-            }
-        }
-
-        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
-        if !is_packable_ios_asset_ext(&ext) && !meta_path.is_file() {
-            continue;
-        }
-        let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str)?;
-        let mut main_file_id = meta_val
-            .get("mainObjectFileID")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
-        let mut main_name: Option<String> = None;
-        let resource_path = extract_resources_subpath(&rel_str);
-        let mut packed_kind: Option<&'static str> = None;
-        let mut doc_rel = String::new();
-        let mut raw_rel = String::new();
-
-        // Bake reachable `.shadergraph` / `.shadersubgraph` assets through the Editor
-        // `ScriptedImporter` (regardless of whether `.meta` uses `ScriptedImporter` or legacy
-        // `DefaultImporter`) so `ShaderGraphImporter` writes compiled `.shader` sources into
-        // `generated-shaders/` before `precompile_project_shaders` runs.
-        if is_shadergraph_ext(&ext) {
-            queue_shadergraph_scripted_entry(
-                &guid,
-                &rel_str,
-                &path,
-                &ext,
-                &meta_val,
-                &mut seen_scripted_guids,
-                &mut pending_scripted,
-            );
-            if ext == "shadersubgraph" {
+        while let Some(path) = worklist.pop_front() {
+            let path = &path;
+            let rel_str = path_to_unity_rel
+                .get(path)
+                .cloned()
+                .or_else(|| {
+                    path.strip_prefix(&project.root)
+                        .ok()
+                        .map(|r| r.to_string_lossy().replace('\\', "/"))
+                })
+                .unwrap_or_default();
+            if rel_str.is_empty() || crate::asset_discovery::has_test_segment(&rel_str, false) {
                 continue;
             }
-        }
-
-        // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
-        // certificate/key or data importers producing ScriptableObjects). UI Toolkit text assets
-        // (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at runtime by `UiImporters`.
-        if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
-            && !is_model_asset_ext(&ext)
-            && ext != "mat"
-            && ext != "prefab"
-            && !is_yaml_doc_asset_ext(&ext)
-            && !is_font_asset_ext(&ext)
-            && !is_audio_asset_ext(&ext)
-            && !is_shader_asset_ext(&ext)
-            && !is_compute_asset_ext(&ext)
-            && !crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
-            && let Some(si) = meta_val.get("ScriptedImporter")
-            && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
-            && !script_ref.guid.is_zero()
-        {
-            if seen_scripted_guids.insert(guid.clone()) {
-                pending_scripted.push(PendingScriptedEntry {
-                    req: ScriptedIosAssetRequest {
-                        guid,
-                        path: rel_str,
-                        file: path.to_string_lossy().into_owned(),
-                        importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
-                        importer_file_id: script_ref.file_id,
-                    },
-                    resource_path,
-                    ext,
-                    src_path: path.clone(),
-                });
+            let Some(ext) = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+            else {
+                continue;
+            };
+            if ext == "meta" || ext == "cs" || ext == "unity" || ext == "dll" {
+                continue;
             }
-            continue;
-        }
-
-        if unbound_assets::texture::EXTENSIONS.contains(&ext.as_str()) {
-            if let Err(err) = pack_single_texture(
-                path,
-                &guid,
-                &meta_val,
-                tex_ctx,
-                &tex_out,
-                Some(&tex_cache_dir),
-                &mut index,
-                &mut summary,
-            ) {
-                tracing::warn!("skipping iOS texture {}: {err:#}", rel_str);
-            } else {
-                expected_tex_files.insert(PathBuf::from(format!("{guid}.utex")));
-                packed_kind = Some("texture");
+            // Match `asset_discovery.rs`: keep explicitly referenced non-shader data assets under
+            // `Editor/` (such as built-in 2D default sprites), while excluding Editor-only shaders,
+            // compute/raytracing shaders, and scripts.
+            if crate::asset_discovery::has_editor_segment(&rel_str)
+                && matches!(
+                    ext.as_str(),
+                    "shader"
+                        | "shadergraph"
+                        | "shadersubgraph"
+                        | "compute"
+                        | "urtshader"
+                        | "raytrace"
+                )
+            {
+                continue;
             }
-        } else if is_model_asset_ext(&ext) {
-            match pack_single_model(
-                path,
-                &guid,
-                &rel_str,
-                &meta_val,
-                &project.version,
-                &asset_db,
-                &db_fingerprint,
-                &models_out,
-                Some(&model_cache_dir),
-                &mut summary,
-            ) {
-                Err(err) => {
-                    tracing::warn!("skipping iOS model {}: {err:#}", rel_str);
+
+            if crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&rel_str) {
+                summary.has_ui_toolkit_assets = true;
+            }
+
+            // Scan `.tss`, `.uss`, and `.uxml` text files for `@import`, `url(...)`, and `src="..."`
+            // asset references (including `project://database/...`, `/Assets/...`, relative paths, and
+            // percent-encoded names) and transitively enqueue targets BEFORE checking ScriptedImporter
+            // `.meta` entries so UI Toolkit theme/style/sprite dependencies are never dropped.
+            if crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
+                && let Ok(text) = fs::read_to_string(path)
+            {
+                let mut ui_ref_guids: Vec<String> = Vec::new();
+                let mut fallback_paths: Vec<PathBuf> = Vec::new();
+                for target in
+                    crate::desktop_pack_helpers::scan_ui_toolkit_text_references(&text, &rel_str)
+                {
+                    let mut resolved: Option<PathBuf> = None;
+                    if let Some(ref g) = target.guid {
+                        if let Some(p) = guid_map.get(g) {
+                            resolved = Some(p.clone());
+                        }
+                    }
+                    if resolved.is_none()
+                        && let Some(ref upath) = target.unity_path
+                    {
+                        resolved = unity_rel_to_path.get(&upath.to_ascii_lowercase()).cloned();
+                    }
+                    let Some(disk_path) = resolved else {
+                        continue;
+                    };
+                    if !disk_path.is_file() || disk_path.starts_with(&project_settings_root) {
+                        continue;
+                    }
+                    let ref_rel = path_to_unity_rel
+                        .get(&disk_path)
+                        .cloned()
+                        .or_else(|| {
+                            disk_path
+                                .strip_prefix(&project.root)
+                                .ok()
+                                .map(|r| r.to_string_lossy().replace('\\', "/"))
+                        })
+                        .unwrap_or_default();
+                    if !ref_rel.is_empty() {
+                        let (ref_guid, _) = read_asset_guid_and_meta(&disk_path, &ref_rel)?;
+                        summary.reachable_guids.insert(ref_guid.clone());
+                        if guid_map.contains_key(&ref_guid) {
+                            ui_ref_guids.push(ref_guid);
+                            continue;
+                        }
+                    }
+                    fallback_paths.push(disk_path);
                 }
-                Ok((model_main_fid, model_doc_rel, model_ref_guids, umesh_blake3)) => {
-                    if !model_doc_rel.is_empty() {
-                        expected_model_files.insert(PathBuf::from(format!("{guid}.umesh")));
-                        model_umesh_hashes.insert(guid.clone(), umesh_blake3);
-                    }
-                    if model_main_fid != 0 {
-                        main_file_id = model_main_fid;
-                    }
-                    doc_rel = model_doc_rel;
-                    packed_kind = Some("model");
+                if !ui_ref_guids.is_empty() {
                     enqueue_discovered_model_guids(
-                        &model_ref_guids,
+                        &ui_ref_guids,
                         &guid_map,
                         &project_settings_root,
                         &mut summary.reachable_guids,
@@ -1207,177 +1144,494 @@ pub(crate) fn pack_ios_assets_incremental(
                         &mut discovered_shaders_set,
                     );
                 }
-            }
-        } else if ext == "mat" {
-            let out_file = docs_out.join(format!("{guid}.udoc"));
-            match pack_cached_yaml_doc(
-                &doc_loader,
-                path,
-                &guid,
-                &rel_str,
-                &ext,
-                &out_file,
-                &doc_cache_dir,
-                &guid_map,
-                &alias_to_primary_guid,
-                &models_out,
-                &model_umesh_hashes,
-                &mut file_hash_memo,
-                &mut summary,
-            )? {
-                Some(doc_res) => {
-                    if let Some(mat) = doc_res.material_meta {
-                        index.materials.insert(guid.clone(), mat);
-                        summary.material_count += 1;
-                    }
-                    expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
-                    doc_rel = format!("docs/{guid}.udoc");
-                    packed_kind = Some("yaml");
-                }
-                None => {
-                    if let Ok(mat) = parse_unity_material(path) {
-                        index.materials.insert(guid.clone(), mat);
-                        summary.material_count += 1;
+                for disk_path in fallback_paths {
+                    if seen_files.insert(disk_path.clone()) {
+                        worklist.push_back(disk_path);
                     }
                 }
             }
-        } else if ext == "prefab" {
-            let out_file = docs_out.join(format!("{guid}.udoc"));
-            if let Some(doc_res) = pack_cached_yaml_doc(
-                &doc_loader,
-                path,
-                &guid,
-                &rel_str,
-                &ext,
-                &out_file,
-                &doc_cache_dir,
-                &guid_map,
-                &alias_to_primary_guid,
-                &models_out,
-                &model_umesh_hashes,
-                &mut file_hash_memo,
-                &mut summary,
-            )? {
-                if doc_res.main_file_id != 0 {
-                    main_file_id = doc_res.main_file_id;
-                }
-                main_name = doc_res.main_name;
-                summary
-                    .serialize_reference_types
-                    .extend(doc_res.serialize_reference_types);
-                expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
-                doc_rel = format!("docs/{guid}.udoc");
-                packed_kind = Some("prefab");
+
+            let meta_path = PathBuf::from(format!("{}.meta", path.display()));
+            if !is_packable_ios_asset_ext(&ext) && !meta_path.is_file() {
+                continue;
             }
-        } else if is_yaml_doc_asset_ext(&ext) {
-            let out_file = docs_out.join(format!("{guid}.udoc"));
-            if let Some(doc_res) = pack_cached_yaml_doc(
+            let (guid, meta_val) = read_asset_guid_and_meta(path, &rel_str)?;
+            let main_file_id = meta_val
+                .get("mainObjectFileID")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let resource_path = extract_resources_subpath(&rel_str);
+
+            // Bake reachable `.shadergraph` / `.shadersubgraph` assets through the Editor
+            // `ScriptedImporter` (regardless of whether `.meta` uses `ScriptedImporter` or legacy
+            // `DefaultImporter`) so `ShaderGraphImporter` writes compiled `.shader` sources into
+            // `generated-shaders/` before `precompile_project_shaders` runs.
+            if is_shadergraph_ext(&ext) {
+                queue_shadergraph_scripted_entry(
+                    &guid,
+                    &rel_str,
+                    path,
+                    &ext,
+                    &meta_val,
+                    &mut seen_scripted_guids,
+                    &mut pending_scripted,
+                );
+                if ext == "shadersubgraph" {
+                    continue;
+                }
+            }
+
+            // Check if this asset uses a custom `ScriptedImporter` in its `.meta` (for example custom
+            // certificate/key or data importers producing ScriptableObjects). UI Toolkit text assets
+            // (`.tss`, `.uss`, `.uxml`) are parsed directly from raw text at runtime by `UiImporters`.
+            if !unbound_assets::texture::EXTENSIONS.contains(&ext.as_str())
+                && !is_model_asset_ext(&ext)
+                && ext != "mat"
+                && ext != "prefab"
+                && !is_yaml_doc_asset_ext(&ext)
+                && !is_font_asset_ext(&ext)
+                && !is_audio_asset_ext(&ext)
+                && !is_shader_asset_ext(&ext)
+                && !is_compute_asset_ext(&ext)
+                && !crate::desktop_pack_helpers::is_ui_toolkit_text_path(&rel_str)
+                && let Some(si) = meta_val.get("ScriptedImporter")
+                && let Some(script_ref) = si.get("script").and_then(|v| v.as_ref())
+                && !script_ref.guid.is_zero()
+            {
+                if seen_scripted_guids.insert(guid.clone()) {
+                    pending_scripted.push(PendingScriptedEntry {
+                        req: ScriptedIosAssetRequest {
+                            guid,
+                            path: rel_str,
+                            file: path.to_string_lossy().into_owned(),
+                            importer_guid: script_ref.guid.to_string().to_ascii_lowercase(),
+                            importer_file_id: script_ref.file_id,
+                        },
+                        resource_path,
+                        ext,
+                        src_path: path.clone(),
+                    });
+                }
+                continue;
+            }
+
+            let job = QueuedIosAsset {
+                path: path.clone(),
+                rel_str,
+                ext,
+                guid,
+                meta_val,
+                main_file_id,
+                resource_path,
+            };
+            if unbound_assets::texture::EXTENSIONS.contains(&job.ext.as_str()) {
+                texture_jobs.push(job);
+            } else if is_model_asset_ext(&job.ext) {
+                wave_models.push(job);
+            } else if job.ext == "mat" || job.ext == "prefab" || is_yaml_doc_asset_ext(&job.ext) {
+                yaml_doc_jobs.push(job);
+            } else if is_text_asset_ext(&job.ext)
+                || is_font_asset_ext(&job.ext)
+                || is_audio_asset_ext(&job.ext)
+                || is_shader_asset_ext(&job.ext)
+                || is_compute_asset_ext(&job.ext)
+            {
+                raw_copy_jobs.push(job);
+            }
+        }
+
+        if wave_models.is_empty() {
+            break;
+        }
+
+        let model_results = run_parallel_grouped_by_key(
+            wave_models,
+            |job| job.guid.clone(),
+            |job| {
+                let res = pack_single_model_output(
+                    &job.path,
+                    &job.guid,
+                    &job.rel_str,
+                    &job.meta_val,
+                    &project.version,
+                    &asset_db,
+                    &db_fingerprint,
+                    &models_out,
+                    Some(&model_cache_dir),
+                );
+                (job, res)
+            },
+        );
+
+        for (job, res) in model_results {
+            match res {
+                Err(err) => {
+                    tracing::warn!("skipping iOS model {}: {err:#}", job.rel_str);
+                }
+                Ok(Some(out)) => {
+                    summary.model_count += 1;
+                    summary.packed_doc_count += 1;
+                    if out.cache_hit {
+                        summary.model_cache_hits += 1;
+                    }
+                    if !out.doc_rel.is_empty() {
+                        expected_model_files.insert(PathBuf::from(format!("{}.umesh", job.guid)));
+                        model_umesh_hashes.insert(job.guid.clone(), out.umesh_blake3);
+                    }
+                    let main_fid = if out.main_file_id != 0 {
+                        out.main_file_id
+                    } else {
+                        job.main_file_id
+                    };
+                    enqueue_discovered_model_guids(
+                        &out.ref_guids,
+                        &guid_map,
+                        &project_settings_root,
+                        &mut summary.reachable_guids,
+                        &mut seen_files,
+                        &mut worklist,
+                        &mut discovered_shaders,
+                        &mut discovered_shaders_set,
+                    );
+                    register_packed_asset(
+                        &mut res_index,
+                        &mut summary,
+                        job.guid,
+                        job.rel_str,
+                        "model",
+                        main_fid,
+                        None,
+                        out.doc_rel,
+                        String::new(),
+                        job.resource_path,
+                    );
+                }
+                Ok(None) => {
+                    register_packed_asset(
+                        &mut res_index,
+                        &mut summary,
+                        job.guid,
+                        job.rel_str,
+                        "model",
+                        job.main_file_id,
+                        None,
+                        String::new(),
+                        String::new(),
+                        job.resource_path,
+                    );
+                }
+            }
+        }
+    }
+
+    // Pack all discovered textures (ASTC / RGBA16F / RGBA8) in parallel, merging in deterministic
+    // discovery order.
+    let texture_results = run_parallel_grouped_by_key(
+        texture_jobs,
+        |job| job.guid.clone(),
+        |job| {
+            let res = pack_single_texture_output(
+                &job.path,
+                &job.guid,
+                &job.meta_val,
+                tex_ctx,
+                &tex_out,
+                Some(&tex_cache_dir),
+            );
+            (job, res)
+        },
+    );
+    for (job, res) in texture_results {
+        match res {
+            Err(err) => {
+                tracing::warn!("skipping iOS texture {}: {err:#}", job.rel_str);
+            }
+            Ok(out_opt) => {
+                if let Some(out) = out_opt {
+                    apply_packed_texture_output(&job.guid, out, &mut index, &mut summary);
+                }
+                expected_tex_files.insert(PathBuf::from(format!("{}.utex", job.guid)));
+                register_packed_asset(
+                    &mut res_index,
+                    &mut summary,
+                    job.guid,
+                    job.rel_str,
+                    "texture",
+                    job.main_file_id,
+                    None,
+                    String::new(),
+                    String::new(),
+                    job.resource_path,
+                );
+            }
+        }
+    }
+
+    // Pack all discovered YAML docs (`.mat`, `.prefab`, `.asset`, `.controller`, etc.) in
+    // parallel now that all `.umesh` model containers are finalized on disk.
+    struct PackedYamlJobOutcome {
+        packed_kind: Option<&'static str>,
+        main_file_id: i64,
+        main_name: Option<String>,
+        doc_rel: String,
+        raw_rel: String,
+        expected_doc_file: Option<PathBuf>,
+        expected_raw_file: Option<PathBuf>,
+        material_meta: Option<PackedIosMaterialMeta>,
+        serialize_reference_types: Vec<(String, String)>,
+        packed_doc: bool,
+        doc_cache_hit: bool,
+    }
+
+    let yaml_results = run_parallel_grouped_by_key(
+        yaml_doc_jobs,
+        |job| job.guid.clone(),
+        |job| -> Result<(QueuedIosAsset, PackedYamlJobOutcome)> {
+            let out_file = docs_out.join(format!("{}.udoc", job.guid));
+            let mut outcome = PackedYamlJobOutcome {
+                packed_kind: None,
+                main_file_id: job.main_file_id,
+                main_name: None,
+                doc_rel: String::new(),
+                raw_rel: String::new(),
+                expected_doc_file: None,
+                expected_raw_file: None,
+                material_meta: None,
+                serialize_reference_types: Vec::new(),
+                packed_doc: false,
+                doc_cache_hit: false,
+            };
+
+            if job.ext == "mat" {
+                match pack_cached_yaml_doc(
+                    &doc_loader,
+                    &job.path,
+                    &job.guid,
+                    &job.rel_str,
+                    &job.ext,
+                    &out_file,
+                    &doc_cache_dir,
+                    &guid_map,
+                    &alias_to_primary_guid,
+                    &models_out,
+                    &model_umesh_hashes,
+                    &file_hash_memo,
+                )? {
+                    Some(doc_res) => {
+                        outcome.packed_doc = true;
+                        outcome.doc_cache_hit = doc_res.cache_hit;
+                        outcome.material_meta = doc_res.material_meta;
+                        outcome.expected_doc_file =
+                            Some(PathBuf::from(format!("{}.udoc", job.guid)));
+                        outcome.doc_rel = format!("docs/{}.udoc", job.guid);
+                        outcome.packed_kind = Some("yaml");
+                    }
+                    None => {
+                        outcome.material_meta = parse_unity_material(&job.path).ok();
+                    }
+                }
+            } else if job.ext == "prefab" {
+                if let Some(doc_res) = pack_cached_yaml_doc(
+                    &doc_loader,
+                    &job.path,
+                    &job.guid,
+                    &job.rel_str,
+                    &job.ext,
+                    &out_file,
+                    &doc_cache_dir,
+                    &guid_map,
+                    &alias_to_primary_guid,
+                    &models_out,
+                    &model_umesh_hashes,
+                    &file_hash_memo,
+                )? {
+                    outcome.packed_doc = true;
+                    outcome.doc_cache_hit = doc_res.cache_hit;
+                    if doc_res.main_file_id != 0 {
+                        outcome.main_file_id = doc_res.main_file_id;
+                    }
+                    outcome.main_name = doc_res.main_name;
+                    outcome.serialize_reference_types = doc_res.serialize_reference_types;
+                    outcome.expected_doc_file = Some(PathBuf::from(format!("{}.udoc", job.guid)));
+                    outcome.doc_rel = format!("docs/{}.udoc", job.guid);
+                    outcome.packed_kind = Some("prefab");
+                }
+            } else if let Some(doc_res) = pack_cached_yaml_doc(
                 &doc_loader,
-                path,
-                &guid,
-                &rel_str,
-                &ext,
+                &job.path,
+                &job.guid,
+                &job.rel_str,
+                &job.ext,
                 &out_file,
                 &doc_cache_dir,
                 &guid_map,
                 &alias_to_primary_guid,
                 &models_out,
                 &model_umesh_hashes,
-                &mut file_hash_memo,
-                &mut summary,
+                &file_hash_memo,
             )? {
-                summary
-                    .serialize_reference_types
-                    .extend(doc_res.serialize_reference_types);
-                expected_doc_files.insert(PathBuf::from(format!("{guid}.udoc")));
-                doc_rel = format!("docs/{guid}.udoc");
-                packed_kind = Some("yaml");
+                outcome.packed_doc = true;
+                outcome.doc_cache_hit = doc_res.cache_hit;
+                outcome.serialize_reference_types = doc_res.serialize_reference_types;
+                outcome.expected_doc_file = Some(PathBuf::from(format!("{}.udoc", job.guid)));
+                outcome.doc_rel = format!("docs/{}.udoc", job.guid);
+                outcome.packed_kind = Some("yaml");
                 // Keep raw bytes for YAML LightingDataAsset / LightProbes so iOS `lighting-data`
                 // can decode them through the shared parser too.
                 if doc_res.is_lighting_data {
-                    let raw_file = raw_out.join(format!("{guid}.bin"));
-                    if copy_file_if_changed(path, &raw_file).is_ok() {
-                        expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
-                        raw_rel = format!("raw/{guid}.bin");
+                    let raw_file = raw_out.join(format!("{}.bin", job.guid));
+                    if copy_file_if_changed(&job.path, &raw_file).is_ok() {
+                        outcome.expected_raw_file =
+                            Some(PathBuf::from(format!("{}.bin", job.guid)));
+                        outcome.raw_rel = format!("raw/{}.bin", job.guid);
                     }
                 }
-            } else if ext == "asset"
-                && let Ok(bytes) = fs::read(path)
+            } else if job.ext == "asset"
+                && let Ok(bytes) = fs::read(&job.path)
                 && unbound_bundle::serialized::looks_like_binary_header(&bytes, bytes.len() as u64)
                 && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
             {
                 // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary `LightProbes`)
                 // cannot parse as YAML; pack raw bytes so iOS `lighting-data` decodes them at runtime.
-                let raw_file = raw_out.join(format!("{guid}.bin"));
+                let raw_file = raw_out.join(format!("{}.bin", job.guid));
                 let _ = write_bytes_if_changed(&raw_file, &bytes)?;
-                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
-                raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some("binary-asset");
+                outcome.expected_raw_file = Some(PathBuf::from(format!("{}.bin", job.guid)));
+                outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                outcome.packed_kind = Some("binary-asset");
             }
-        } else if is_text_asset_ext(&ext) {
-            let out_file = raw_out.join(format!("{guid}.bin"));
-            if copy_file_if_changed(path, &out_file).is_ok() {
-                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
-                raw_rel = format!("raw/{guid}.bin");
-                packed_kind = Some(text_asset_kind(&ext));
-            }
-        } else if is_font_asset_ext(&ext) {
-            let out_file = fonts_out.join(format!("{guid}.{ext}"));
-            if copy_file_if_changed(path, &out_file).is_ok() {
-                expected_font_files.insert(PathBuf::from(format!("{guid}.{ext}")));
-                raw_rel = format!("fonts/{guid}.{ext}");
-                packed_kind = Some("font");
-            }
-        } else if is_audio_asset_ext(&ext) {
-            if let Ok(meta) = fs::metadata(path) {
-                if should_pack_audio_bytes(
-                    walk.reachable.is_some(),
-                    resource_path.is_some(),
-                    meta.len(),
-                ) {
-                    let out_file = audio_out.join(format!("{guid}.{ext}"));
-                    if copy_file_if_changed(path, &out_file).is_ok() {
-                        expected_audio_files.insert(PathBuf::from(format!("{guid}.{ext}")));
-                        raw_rel = format!("audio/{guid}.{ext}");
-                    }
-                }
-                packed_kind = Some("audio");
-            }
-        } else if is_shader_asset_ext(&ext) {
-            main_file_id = 4_800_000;
-            packed_kind = Some("shader");
-        } else if is_compute_asset_ext(&ext) {
-            let out_file = raw_out.join(format!("{guid}.bin"));
-            if copy_file_if_changed(path, &out_file).is_ok() {
-                expected_raw_files.insert(PathBuf::from(format!("{guid}.bin")));
-                raw_rel = format!("raw/{guid}.bin");
-                main_file_id = 7_200_000;
-                packed_kind = Some("compute");
+
+            Ok((job, outcome))
+        },
+    );
+    for entry in yaml_results {
+        let (job, outcome) = entry?;
+        if outcome.packed_doc {
+            summary.packed_doc_count += 1;
+            if outcome.doc_cache_hit {
+                summary.doc_cache_hits += 1;
             }
         }
-
-        if let Some(kind) = packed_kind {
-            res_index.assets.insert(
-                guid.clone(),
-                PackedIosAssetEntry {
-                    guid: guid.clone(),
-                    path: rel_str.clone(),
-                    kind: kind.to_string(),
-                    main_file_id,
-                    main_name,
-                    doc_path: doc_rel,
-                    raw_path: raw_rel,
-                },
+        if let Some(mat) = outcome.material_meta {
+            index.materials.insert(job.guid.clone(), mat);
+            summary.material_count += 1;
+        }
+        summary
+            .serialize_reference_types
+            .extend(outcome.serialize_reference_types);
+        if let Some(f) = outcome.expected_doc_file {
+            expected_doc_files.insert(f);
+        }
+        if let Some(f) = outcome.expected_raw_file {
+            expected_raw_files.insert(f);
+        }
+        if let Some(kind) = outcome.packed_kind {
+            register_packed_asset(
+                &mut res_index,
+                &mut summary,
+                job.guid,
+                job.rel_str,
+                kind,
+                outcome.main_file_id,
+                outcome.main_name,
+                outcome.doc_rel,
+                outcome.raw_rel,
+                job.resource_path,
             );
-            if let Some(res_path) = resource_path {
-                res_index.resources.push(PackedIosResourceEntry {
-                    resource_path: res_path,
-                    guid,
-                    asset_path: rel_str,
-                    kind: kind.to_string(),
-                });
-                summary.resource_count += 1;
+        }
+    }
+
+    // Copy text, font, audio, shader, and compute assets in parallel, merging deterministically.
+    struct PackedRawJobOutcome {
+        packed_kind: Option<&'static str>,
+        main_file_id: i64,
+        raw_rel: String,
+        expected_raw_file: Option<PathBuf>,
+        expected_font_file: Option<PathBuf>,
+        expected_audio_file: Option<PathBuf>,
+    }
+
+    let has_reachability = walk.reachable.is_some();
+    let raw_results = run_parallel_grouped_by_key(
+        raw_copy_jobs,
+        |job| job.guid.clone(),
+        |job| {
+            let mut outcome = PackedRawJobOutcome {
+                packed_kind: None,
+                main_file_id: job.main_file_id,
+                raw_rel: String::new(),
+                expected_raw_file: None,
+                expected_font_file: None,
+                expected_audio_file: None,
+            };
+            if is_text_asset_ext(&job.ext) {
+                let out_file = raw_out.join(format!("{}.bin", job.guid));
+                if copy_file_if_changed(&job.path, &out_file).is_ok() {
+                    outcome.expected_raw_file = Some(PathBuf::from(format!("{}.bin", job.guid)));
+                    outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                    outcome.packed_kind = Some(text_asset_kind(&job.ext));
+                }
+            } else if is_font_asset_ext(&job.ext) {
+                let out_file = fonts_out.join(format!("{}.{}", job.guid, job.ext));
+                if copy_file_if_changed(&job.path, &out_file).is_ok() {
+                    outcome.expected_font_file =
+                        Some(PathBuf::from(format!("{}.{}", job.guid, job.ext)));
+                    outcome.raw_rel = format!("fonts/{}.{}", job.guid, job.ext);
+                    outcome.packed_kind = Some("font");
+                }
+            } else if is_audio_asset_ext(&job.ext) {
+                if let Ok(meta) = fs::metadata(&job.path) {
+                    if should_pack_audio_bytes(
+                        has_reachability,
+                        job.resource_path.is_some(),
+                        meta.len(),
+                    ) {
+                        let out_file = audio_out.join(format!("{}.{}", job.guid, job.ext));
+                        if copy_file_if_changed(&job.path, &out_file).is_ok() {
+                            outcome.expected_audio_file =
+                                Some(PathBuf::from(format!("{}.{}", job.guid, job.ext)));
+                            outcome.raw_rel = format!("audio/{}.{}", job.guid, job.ext);
+                        }
+                    }
+                    outcome.packed_kind = Some("audio");
+                }
+            } else if is_shader_asset_ext(&job.ext) {
+                outcome.main_file_id = 4_800_000;
+                outcome.packed_kind = Some("shader");
+            } else if is_compute_asset_ext(&job.ext) {
+                let out_file = raw_out.join(format!("{}.bin", job.guid));
+                if copy_file_if_changed(&job.path, &out_file).is_ok() {
+                    outcome.expected_raw_file = Some(PathBuf::from(format!("{}.bin", job.guid)));
+                    outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                    outcome.main_file_id = 7_200_000;
+                    outcome.packed_kind = Some("compute");
+                }
             }
+            (job, outcome)
+        },
+    );
+    for (job, outcome) in raw_results {
+        if let Some(f) = outcome.expected_raw_file {
+            expected_raw_files.insert(f);
+        }
+        if let Some(f) = outcome.expected_font_file {
+            expected_font_files.insert(f);
+        }
+        if let Some(f) = outcome.expected_audio_file {
+            expected_audio_files.insert(f);
+        }
+        if let Some(kind) = outcome.packed_kind {
+            register_packed_asset(
+                &mut res_index,
+                &mut summary,
+                job.guid,
+                job.rel_str,
+                kind,
+                outcome.main_file_id,
+                None,
+                String::new(),
+                outcome.raw_rel,
+                job.resource_path,
+            );
         }
     }
 
@@ -1533,30 +1787,55 @@ pub(crate) fn pack_ios_assets_incremental(
     }
 
     // Pack enabled build scenes (or discovered `.unity` scenes when none are listed in
-    // `EditorBuildSettings.asset`) into compact `YBinary` `.udoc` files so `Unbound.IosHost` and
-    // `SceneManager.LoadScene*` instantiate scenes with full prefab/UI/serialized-field fidelity.
+    // `EditorBuildSettings.asset`) into compact `YBinary` `.udoc` files in parallel so
+    // `Unbound.IosHost` and `SceneManager.LoadScene*` instantiate scenes with full
+    // prefab/UI/serialized-field fidelity.
+    let mut scene_jobs: Vec<(usize, &str, &Path, String)> = Vec::new();
     for (idx, (scene_rel, src)) in discovered_scenes.iter().enumerate() {
         if !src.is_file() {
             continue;
         }
         let (guid, _) = read_asset_guid_and_meta(src, scene_rel)?;
-        let rel_doc = format!("scenes/{idx}.udoc");
-        let out_file = unbound_data_dir.join(&rel_doc);
-        if let Some(doc_res) = pack_cached_yaml_doc(
-            &doc_loader,
-            src,
-            &guid,
-            scene_rel,
-            "unity",
-            &out_file,
-            &doc_cache_dir,
-            &guid_map,
-            &alias_to_primary_guid,
-            &models_out,
-            &model_umesh_hashes,
-            &mut file_hash_memo,
-            &mut summary,
-        )? {
+        scene_jobs.push((idx, scene_rel.as_str(), src.as_path(), guid));
+    }
+    let scene_results: Vec<
+        Result<(
+            usize,
+            &str,
+            &Path,
+            String,
+            String,
+            Option<PackedYamlDocResult>,
+        )>,
+    > = scene_jobs
+        .into_par_iter()
+        .map(|(idx, scene_rel, src, guid)| {
+            let rel_doc = format!("scenes/{idx}.udoc");
+            let out_file = unbound_data_dir.join(&rel_doc);
+            let doc_res = pack_cached_yaml_doc(
+                &doc_loader,
+                src,
+                &guid,
+                scene_rel,
+                "unity",
+                &out_file,
+                &doc_cache_dir,
+                &guid_map,
+                &alias_to_primary_guid,
+                &models_out,
+                &model_umesh_hashes,
+                &file_hash_memo,
+            )?;
+            Ok((idx, scene_rel, src, guid, rel_doc, doc_res))
+        })
+        .collect();
+    for entry in scene_results {
+        let (idx, scene_rel, src, guid, rel_doc, doc_res) = entry?;
+        if let Some(doc_res) = doc_res {
+            summary.packed_doc_count += 1;
+            if doc_res.cache_hit {
+                summary.doc_cache_hits += 1;
+            }
             summary
                 .serialize_reference_types
                 .extend(doc_res.serialize_reference_types);
@@ -1586,6 +1865,7 @@ pub(crate) fn pack_ios_assets_incremental(
         a.resource_path
             .cmp(&b.resource_path)
             .then(a.asset_path.cmp(&b.asset_path))
+            .then(a.guid.cmp(&b.guid))
     });
 
     // Register `unbound-compat.json` GUID aliases in the packed iOS texture, material, sprite,
@@ -1625,54 +1905,58 @@ pub(crate) fn pack_ios_assets_incremental(
     )?;
     // Record declared `Shader "<name>"` names, `.shader.meta` GUIDs, and stripped ShaderLab pass
     // headers from project and package `.shader` files discovered via `AssetDb`.
+    let parsed_shaders: Vec<Option<(String, Option<String>, Option<String>)>> = discovered_shaders
+        .par_iter()
+        .map(|shader_path| {
+            let ext_lower = shader_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext_lower == "shadergraph" {
+                let text_opt = fs::read_to_string(shader_path).ok();
+                let name = crate::shader_precompile::declared_shadergraph_name_from_text(
+                    shader_path,
+                    text_opt.as_deref(),
+                )
+                .unwrap_or_else(|| "Shader Graphs/Graph".to_string());
+                let header = text_opt
+                    .as_deref()
+                    .map(|text| synthesize_shadergraph_header(&name, text));
+                let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
+                let guid = fs::read_to_string(&meta_path)
+                    .ok()
+                    .and_then(|meta_text| extract_meta_guid(&meta_text));
+                return Some((name, header, guid));
+            }
+            if ext_lower != "shader" {
+                return None;
+            }
+            let text = fs::read_to_string(shader_path).ok()?;
+            let name = unbound_shaders::shader_tags::declared_shader_name(&text)?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let header = Some(compact_shaderlab_header(&text));
+            let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
+            let guid = fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|meta_text| extract_meta_guid(&meta_text));
+            Some((name.to_string(), header, guid))
+        })
+        .collect();
     let mut shader_names: BTreeSet<String> = BTreeSet::new();
     let mut shader_guids: BTreeMap<String, String> = BTreeMap::new();
     let mut shader_headers: BTreeMap<String, String> = BTreeMap::new();
-    for shader_path in &discovered_shaders {
-        let ext_lower = shader_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
-        if ext_lower == "shadergraph" {
-            let text_opt = fs::read_to_string(shader_path).ok();
-            let name = crate::shader_precompile::declared_shadergraph_name_from_text(
-                shader_path,
-                text_opt.as_deref(),
-            )
-            .unwrap_or_else(|| "Shader Graphs/Graph".to_string());
-            shader_names.insert(name.clone());
-            if let Some(ref text) = text_opt {
-                let synth = synthesize_shadergraph_header(&name, text);
-                shader_headers.entry(name.clone()).or_insert(synth);
-            }
-            let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
-            if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                && let Some(guid) = extract_meta_guid(&meta_text)
-            {
-                shader_guids.insert(guid, name);
-            }
-            continue;
+    for entry in parsed_shaders.into_iter().flatten() {
+        let (name, header, guid) = entry;
+        shader_names.insert(name.clone());
+        if let Some(hdr) = header {
+            shader_headers.entry(name.clone()).or_insert(hdr);
         }
-        if ext_lower != "shader" {
-            continue;
-        }
-        if let Ok(text) = fs::read_to_string(shader_path)
-            && let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text)
-        {
-            let name = name.trim();
-            if !name.is_empty() {
-                shader_names.insert(name.to_string());
-                shader_headers
-                    .entry(name.to_string())
-                    .or_insert_with(|| compact_shaderlab_header(&text));
-                let meta_path = PathBuf::from(format!("{}.meta", shader_path.display()));
-                if let Ok(meta_text) = fs::read_to_string(&meta_path)
-                    && let Some(guid) = extract_meta_guid(&meta_text)
-                {
-                    shader_guids.insert(guid, name.to_string());
-                }
-            }
+        if let Some(g) = guid {
+            shader_guids.insert(g, name);
         }
     }
     for (alias_guid, target_asset) in asset_db.guid_aliases() {
@@ -2082,6 +2366,71 @@ struct CachedIosDocSidecar {
     is_lighting_data: bool,
 }
 
+/// Groups items by `key_fn` (preserving original `0..items.len()` indices) so distinct keys
+/// execute concurrently via `rayon` without racing on identical output files, while items sharing
+/// a key execute sequentially in original order. Results are returned in exact original order.
+fn run_parallel_grouped_by_key<T, K, R, KF, F>(items: Vec<T>, key_fn: KF, work: F) -> Vec<R>
+where
+    T: Send,
+    K: Eq + std::hash::Hash + Send,
+    R: Send,
+    KF: Fn(&T) -> K,
+    F: Fn(T) -> R + Sync + Send,
+{
+    let total = items.len();
+    if total == 0 {
+        return Vec::new();
+    }
+    let mut group_idx: HashMap<K, usize> = HashMap::with_capacity(total);
+    let mut groups: Vec<Vec<(usize, T)>> = Vec::with_capacity(total);
+    for (idx, item) in items.into_iter().enumerate() {
+        let key = key_fn(&item);
+        if let Some(&gi) = group_idx.get(&key) {
+            groups[gi].push((idx, item));
+        } else {
+            let gi = groups.len();
+            group_idx.insert(key, gi);
+            groups.push(vec![(idx, item)]);
+        }
+    }
+    let grouped_results: Vec<Vec<(usize, R)>> = groups
+        .into_par_iter()
+        .map(|group| {
+            group
+                .into_iter()
+                .map(|(idx, item)| (idx, work(item)))
+                .collect()
+        })
+        .collect();
+    let mut results: Vec<(usize, R)> = Vec::with_capacity(total);
+    for group in grouped_results {
+        results.extend(group);
+    }
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, r)| r).collect()
+}
+
+struct FileHashMemo(RwLock<HashMap<PathBuf, Option<String>>>);
+
+impl FileHashMemo {
+    fn new() -> Self {
+        Self(RwLock::new(HashMap::new()))
+    }
+
+    fn get_or_hash(&self, path: &Path) -> Option<String> {
+        if let Ok(guard) = self.0.read()
+            && let Some(existing) = guard.get(path)
+        {
+            return existing.clone();
+        }
+        let computed = blake3_file_hex(path).ok();
+        if let Ok(mut guard) = self.0.write() {
+            guard.insert(path.to_path_buf(), computed.clone());
+        }
+        computed
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PackedYamlDocResult {
     main_file_id: i64,
@@ -2089,15 +2438,7 @@ struct PackedYamlDocResult {
     serialize_reference_types: Vec<(String, String)>,
     material_meta: Option<PackedIosMaterialMeta>,
     is_lighting_data: bool,
-}
-
-fn memoized_file_hash(path: &Path, memo: &mut HashMap<PathBuf, String>) -> Option<String> {
-    if let Some(existing) = memo.get(path) {
-        return Some(existing.clone());
-    }
-    let hash = blake3_file_hex(path).ok()?;
-    memo.insert(path.to_path_buf(), hash.clone());
-    Some(hash)
+    cache_hit: bool,
 }
 
 fn resolve_doc_dep_hash(
@@ -2106,7 +2447,7 @@ fn resolve_doc_dep_hash(
     alias_to_primary_guid: &HashMap<String, String>,
     models_out: &Path,
     model_umesh_hashes: &HashMap<String, String>,
-    file_hash_memo: &mut HashMap<PathBuf, String>,
+    file_hash_memo: &FileHashMemo,
 ) -> Option<String> {
     let dep_path = guid_map.get(dep_guid)?;
     if !dep_path.is_file() {
@@ -2131,11 +2472,15 @@ fn resolve_doc_dep_hash(
         }
         let umesh_path = models_out.join(format!("{umesh_guid}.umesh"));
         if umesh_path.is_file() {
-            return memoized_file_hash(&umesh_path, file_hash_memo).map(|h| format!("{fname}:{h}"));
+            return file_hash_memo
+                .get_or_hash(&umesh_path)
+                .map(|h| format!("{fname}:{h}"));
         }
         return None;
     }
-    memoized_file_hash(dep_path, file_hash_memo).map(|h| format!("{fname}:{h}"))
+    file_hash_memo
+        .get_or_hash(dep_path)
+        .map(|h| format!("{fname}:{h}"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2151,13 +2496,12 @@ fn pack_cached_yaml_doc<F>(
     alias_to_primary_guid: &HashMap<String, String>,
     models_out: &Path,
     model_umesh_hashes: &HashMap<String, String>,
-    file_hash_memo: &mut HashMap<PathBuf, String>,
-    summary: &mut IosAssetPackSummary,
+    file_hash_memo: &FileHashMemo,
 ) -> Result<Option<PackedYamlDocResult>>
 where
     F: Fn(unbound_yaml::Guid) -> Option<PathBuf> + Send + Sync,
 {
-    let Some(src_hash) = memoized_file_hash(path, file_hash_memo) else {
+    let Some(src_hash) = file_hash_memo.get_or_hash(path) else {
         return Ok(None);
     };
 
@@ -2210,14 +2554,13 @@ where
                 false
             };
             if cache_valid {
-                summary.packed_doc_count += 1;
-                summary.doc_cache_hits += 1;
                 return Ok(Some(PackedYamlDocResult {
                     main_file_id: sidecar.main_file_id,
                     main_name: sidecar.main_name,
                     serialize_reference_types: sidecar.serialize_reference_types,
                     material_meta: sidecar.material_meta,
                     is_lighting_data: sidecar.is_lighting_data,
+                    cache_hit: true,
                 }));
             }
         }
@@ -2275,7 +2618,6 @@ where
     let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
     let udoc_blake3 = blake3_hex(&bin);
     let _ = write_bytes_if_changed(out_file, &bin)?;
-    summary.packed_doc_count += 1;
 
     if let Some(raw_deps) = deps_opt {
         let mut dep_guids: BTreeSet<String> = BTreeSet::new();
@@ -2318,6 +2660,7 @@ where
         serialize_reference_types,
         material_meta,
         is_lighting_data,
+        cache_hit: false,
     }))
 }
 
@@ -2519,6 +2862,38 @@ pub(crate) fn flatten_imported_subresources<'a>(
     Ok((UtexDimension::Tex2D, 1, mip_count, subs))
 }
 
+struct PackedTextureOutput {
+    is_astc: bool,
+    cache_hit: bool,
+    meta: PackedIosTextureMeta,
+    sprites: Vec<(String, PackedIosSpriteMeta)>,
+}
+
+fn apply_packed_texture_output(
+    guid: &str,
+    out: PackedTextureOutput,
+    index: &mut PackedIosAssetIndex,
+    summary: &mut IosAssetPackSummary,
+) {
+    let raw_bytes = out.meta.raw_bytes;
+    let packed_bytes = out.meta.packed_bytes;
+    if out.is_astc {
+        summary.astc_texture_count += 1;
+    }
+    if out.cache_hit {
+        summary.texture_cache_hits += 1;
+    }
+    summary.sprite_count += out.sprites.len();
+    for (k, sp) in out.sprites {
+        index.sprites.insert(k, sp);
+    }
+    index.textures.insert(guid.to_string(), out.meta);
+    summary.texture_count += 1;
+    summary.texture_raw_bytes += raw_bytes;
+    summary.texture_packed_bytes += packed_bytes;
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn pack_single_texture(
     path: &Path,
@@ -2530,6 +2905,22 @@ fn pack_single_texture(
     index: &mut PackedIosAssetIndex,
     summary: &mut IosAssetPackSummary,
 ) -> Result<()> {
+    if let Some(out) =
+        pack_single_texture_output(path, guid, meta_val, tex_ctx, tex_out, cache_dir)?
+    {
+        apply_packed_texture_output(guid, out, index, summary);
+    }
+    Ok(())
+}
+
+fn pack_single_texture_output(
+    path: &Path,
+    guid: &str,
+    meta_val: &unbound_yaml::Value,
+    tex_ctx: IosTexturePackContext,
+    tex_out: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<Option<PackedTextureOutput>> {
     let bytes = fs::read(path)?;
     let meta_bytes =
         fs::read(PathBuf::from(format!("{}.meta", path.display()))).unwrap_or_default();
@@ -2601,21 +2992,12 @@ fn pack_single_texture(
                 false
             };
             if synced_ok {
-                let raw_bytes = sidecar.meta.raw_bytes;
-                let packed_bytes = sidecar.meta.packed_bytes;
-                if sidecar.is_astc {
-                    summary.astc_texture_count += 1;
-                }
-                summary.sprite_count += sidecar.sprites.len();
-                for (k, sp) in sidecar.sprites {
-                    index.sprites.insert(k, sp);
-                }
-                index.textures.insert(guid.to_string(), sidecar.meta);
-                summary.texture_count += 1;
-                summary.texture_cache_hits += 1;
-                summary.texture_raw_bytes += raw_bytes;
-                summary.texture_packed_bytes += packed_bytes;
-                return Ok(());
+                return Ok(Some(PackedTextureOutput {
+                    is_astc: sidecar.is_astc,
+                    cache_hit: true,
+                    meta: sidecar.meta,
+                    sprites: sidecar.sprites,
+                }));
             }
         }
     }
@@ -2629,7 +3011,7 @@ fn pack_single_texture(
     let mut imported = unbound_assets::texture::import_texture(path, &bytes, meta_val, settings)?;
     unbound_assets::texture::encode_lighting(&mut imported);
     let Some(top_mip) = imported.mips.first() else {
-        return Ok(());
+        return Ok(None);
     };
     let width = imported.width.max(1);
     let height = imported.height.max(1);
@@ -2727,7 +3109,6 @@ fn pack_single_texture(
             (_, true) => (UtexFormat::Astc8x8, "ASTC_8x8_sRGB"),
             (_, false) => (UtexFormat::Astc8x8, "ASTC_8x8"),
         };
-        summary.astc_texture_count += 1;
         (fmt, label, srgb, mips)
     } else {
         let mut mips = Vec::with_capacity(flat_subs.len().max(1));
@@ -2884,15 +3265,12 @@ fn pack_single_texture(
         }
     }
 
-    summary.sprite_count += sprites_out.len();
-    for (k, sp) in sprites_out {
-        index.sprites.insert(k, sp);
-    }
-    index.textures.insert(guid.to_string(), tex_meta);
-    summary.texture_count += 1;
-    summary.texture_raw_bytes += raw_bytes;
-    summary.texture_packed_bytes += packed_bytes;
-    Ok(())
+    Ok(Some(PackedTextureOutput {
+        is_astc: use_astc,
+        cache_hit: false,
+        meta: tex_meta,
+        sprites: sprites_out,
+    }))
 }
 
 fn single_sprite_alignment_pivot(alignment: i32, custom: [f32; 2]) -> [f32; 2] {
@@ -3044,6 +3422,15 @@ fn collect_doc_external_guids(docs: &[unbound_yaml::Document], out: &mut Vec<Str
     out.extend(set);
 }
 
+struct PackedModelOutput {
+    main_file_id: i64,
+    doc_rel: String,
+    ref_guids: Vec<String>,
+    umesh_blake3: String,
+    cache_hit: bool,
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn pack_single_model(
     path: &Path,
@@ -3057,10 +3444,50 @@ fn pack_single_model(
     cache_dir: Option<&Path>,
     summary: &mut IosAssetPackSummary,
 ) -> Result<(i64, String, Vec<String>, String)> {
+    match pack_single_model_output(
+        path,
+        guid,
+        unity_rel_path,
+        meta_val,
+        unity_version,
+        asset_db,
+        db_fingerprint,
+        models_out,
+        cache_dir,
+    )? {
+        Some(out) => {
+            summary.model_count += 1;
+            summary.packed_doc_count += 1;
+            if out.cache_hit {
+                summary.model_cache_hits += 1;
+            }
+            Ok((
+                out.main_file_id,
+                out.doc_rel,
+                out.ref_guids,
+                out.umesh_blake3,
+            ))
+        }
+        None => Ok((0, String::new(), Vec::new(), String::new())),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_single_model_output(
+    path: &Path,
+    guid: &str,
+    unity_rel_path: &str,
+    meta_val: &unbound_yaml::Value,
+    unity_version: &unbound_compat::UnityVersion,
+    asset_db: &unbound_project::AssetDb,
+    db_fingerprint: &[u8; 32],
+    models_out: &Path,
+    cache_dir: Option<&Path>,
+) -> Result<Option<PackedModelOutput>> {
     use unbound_assets::Importer as _;
 
     let Some(parsed_guid) = unbound_yaml::Guid::parse(guid) else {
-        return Ok((0, String::new(), Vec::new(), String::new()));
+        return Ok(None);
     };
     let bytes = fs::read(path)?;
     let meta_bytes =
@@ -3136,15 +3563,13 @@ fn pack_single_model(
                 false
             };
             if synced_ok {
-                summary.model_count += 1;
-                summary.model_cache_hits += 1;
-                summary.packed_doc_count += 1;
-                return Ok((
-                    sidecar.main_file_id,
+                return Ok(Some(PackedModelOutput {
+                    main_file_id: sidecar.main_file_id,
                     doc_rel,
-                    sidecar.ref_guids,
-                    sidecar.umesh_blake3,
-                ));
+                    ref_guids: sidecar.ref_guids,
+                    umesh_blake3: sidecar.umesh_blake3,
+                    cache_hit: true,
+                }));
             }
         }
     }
@@ -3153,7 +3578,7 @@ fn pack_single_model(
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
     let docs = unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
     if docs.is_empty() {
-        return Ok((0, String::new(), Vec::new(), String::new()));
+        return Ok(None);
     }
     let mut ref_guids = Vec::new();
     collect_doc_external_guids(&docs, &mut ref_guids);
@@ -3196,9 +3621,13 @@ fn pack_single_model(
             let _ = write_file_atomic(&cdir.join(format!("{key}.json")), sidecar_json.as_bytes());
         }
     }
-    summary.model_count += 1;
-    summary.packed_doc_count += 1;
-    Ok((main_file_id, doc_rel, ref_guids, umesh_blake3))
+    Ok(Some(PackedModelOutput {
+        main_file_id,
+        doc_rel,
+        ref_guids,
+        umesh_blake3,
+        cache_hit: false,
+    }))
 }
 
 /// Extracts `(assembly_name, full_type_name)` entries from Unity `[SerializeReference]`
@@ -6172,5 +6601,270 @@ InputManager:
                 && host_src.contains("Transform.SyncJobs();"),
             "IosHost.ShutdownCore must run PlayerLoopDriver.Quit() and Transform.SyncJobs()"
         );
+    }
+
+    #[test]
+    fn run_parallel_grouped_by_key_preserves_order_and_serializes_same_key() {
+        use std::sync::Mutex;
+
+        // Distinct keys + colliding keys interleaved: results must match input order exactly,
+        // and items sharing a key must execute in strict ascending original order without overlap.
+        let items: Vec<(u32, usize)> = (0..64usize).map(|i| ((i % 8) as u32, i)).collect();
+        let active_per_key: Vec<Mutex<Vec<usize>>> =
+            (0..8).map(|_| Mutex::new(Vec::new())).collect();
+
+        let outputs = run_parallel_grouped_by_key(
+            items,
+            |(key, _)| *key,
+            |(key, idx)| {
+                // Deliberately vary work duration so distinct keys finish out of order.
+                if idx % 3 == 0 {
+                    std::thread::yield_now();
+                }
+                {
+                    let mut log = active_per_key[key as usize].lock().unwrap();
+                    log.push(idx);
+                }
+                (key, idx * 10 + 1)
+            },
+        );
+
+        assert_eq!(outputs.len(), 64);
+        for (i, (key, val)) in outputs.iter().enumerate() {
+            assert_eq!(*key, (i % 8) as u32);
+            assert_eq!(*val, i * 10 + 1);
+        }
+        for (k, log_mtx) in active_per_key.iter().enumerate() {
+            let log = log_mtx.lock().unwrap();
+            let expected: Vec<usize> = (0..64).filter(|i| i % 8 == k).collect();
+            assert_eq!(
+                *log, expected,
+                "items sharing key {k} must execute sequentially in original order"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_ios_assets_parallel_packing_is_byte_deterministic_across_clean_runs() {
+        let create_project = |root: &Path| {
+            let _ = fs::remove_dir_all(root);
+            fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+            fs::create_dir_all(root.join("Assets/Models")).unwrap();
+            fs::create_dir_all(root.join("Assets/Materials")).unwrap();
+            fs::create_dir_all(root.join("Assets/Textures")).unwrap();
+            fs::create_dir_all(root.join("Assets/Prefabs")).unwrap();
+            fs::create_dir_all(root.join("Assets/Resources/Data")).unwrap();
+            fs::create_dir_all(root.join("Assets/Shaders")).unwrap();
+            fs::create_dir_all(root.join("Packages")).unwrap();
+            fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+
+            fs::write(
+                root.join("Packages/manifest.json"),
+                r#"{"dependencies":{}}"#,
+            )
+            .unwrap();
+            fs::write(
+                root.join("ProjectSettings/ProjectVersion.txt"),
+                "m_EditorVersion: 6000.0.71f1\n",
+            )
+            .unwrap();
+
+            let mut scene_entries = String::new();
+            for s in 0..3 {
+                let s_guid = format!("9100000000000000000000000000000{s}");
+                scene_entries.push_str(&format!(
+                    "  - enabled: 1\n    path: Assets/Scenes/Level{s}.unity\n    guid: {s_guid}\n"
+                ));
+                let prefab_guid = format!("9200000000000000000000000000000{s}");
+                let model_guid = format!("9300000000000000000000000000000{s}");
+                let mat_guid = format!("9400000000000000000000000000000{s}");
+                let tex_guid = format!("9500000000000000000000000000000{s}");
+                let shader_guid = format!("9600000000000000000000000000000{s}");
+
+                fs::write(
+                    root.join(format!("Assets/Scenes/Level{s}.unity")),
+                    format!(
+                        "%YAML 1.1\n--- !u!1001 &100\nPrefabInstance:\n  m_Modification:\n    m_TransformParent: {{fileID: 0}}\n    m_Modifications: []\n    m_RemovedComponents: []\n  m_SourcePrefab: {{fileID: 100100000, guid: {prefab_guid}, type: 3}}\n--- !u!33 &200\nMeshFilter:\n  m_Mesh: {{fileID: 4300000, guid: {model_guid}, type: 3}}\n--- !u!23 &201\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {mat_guid}, type: 2}}\n"
+                    ),
+                )
+                .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Scenes/Level{s}.unity.meta")),
+                    format!("fileFormatVersion: 2\nguid: {s_guid}\n"),
+                )
+                .unwrap();
+
+                fs::write(
+                    root.join(format!("Assets/Prefabs/Prop{s}.prefab")),
+                    format!(
+                        "%YAML 1.1\n--- !u!1 &100100000\nGameObject:\n  m_Name: Prop{s}\n  m_Component:\n  - component: {{fileID: 400100000}}\n--- !u!4 &400100000\nTransform:\n  m_GameObject: {{fileID: 100100000}}\n  m_LocalPosition: {{x: {s}, y: 0, z: 0}}\n"
+                    ),
+                )
+                .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Prefabs/Prop{s}.prefab.meta")),
+                    format!("fileFormatVersion: 2\nguid: {prefab_guid}\n"),
+                )
+                .unwrap();
+
+                fs::write(
+                    root.join(format!("Assets/Models/Mesh{s}.obj")),
+                    format!(
+                        "v 0 0 0\nv {} 0 0\nv 0 {} 0\nvn 0 0 1\nvt 0 0\nvt 1 0\nvt 0 1\nf 1/1/1 2/2/1 3/3/1\n",
+                        s + 1,
+                        s + 1
+                    ),
+                )
+                .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Models/Mesh{s}.obj.meta")),
+                    format!(
+                        "fileFormatVersion: 2\nguid: {model_guid}\nModelImporter:\n  isReadable: 1\n"
+                    ),
+                )
+                .unwrap();
+
+                fs::write(
+                    root.join(format!("Assets/Shaders/Custom{s}.shader")),
+                    format!("Shader \"Custom/Parallel{s}\" {{ SubShader {{ Pass {{}} }} }}\n"),
+                )
+                .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Shaders/Custom{s}.shader.meta")),
+                    format!("fileFormatVersion: 2\nguid: {shader_guid}\n"),
+                )
+                .unwrap();
+
+                fs::write(
+                    root.join(format!("Assets/Materials/Mat{s}.mat")),
+                    format!(
+                        "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Name: Mat{s}\n  m_Shader: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n  m_SavedProperties:\n    m_TexEnvs:\n    - _MainTex:\n        m_Texture: {{fileID: 2800000, guid: {tex_guid}, type: 3}}\n        m_Scale: {{x: 1, y: 1}}\n        m_Offset: {{x: 0, y: 0}}\n"
+                    ),
+                )
+                .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Materials/Mat{s}.mat.meta")),
+                    format!("fileFormatVersion: 2\nguid: {mat_guid}\n"),
+                )
+                .unwrap();
+
+                let mut img = image::RgbaImage::new(16, 16);
+                for y in 0..16 {
+                    for x in 0..16 {
+                        img.put_pixel(
+                            x,
+                            y,
+                            image::Rgba([
+                                ((x * 16 + s as u32 * 31) % 256) as u8,
+                                ((y * 16 + s as u32 * 53) % 256) as u8,
+                                (80 + s as u32 * 40) as u8,
+                                255,
+                            ]),
+                        );
+                    }
+                }
+                img.save(root.join(format!("Assets/Textures/Tex{s}.png")))
+                    .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Textures/Tex{s}.png.meta")),
+                    format!(
+                        "fileFormatVersion: 2\nguid: {tex_guid}\nTextureImporter:\n  textureType: 8\n  mipmapEnabled: 1\n"
+                    ),
+                )
+                .unwrap();
+            }
+
+            // Extra textures + Resources text assets to exercise concurrent rayon batches.
+            for i in 0..8u32 {
+                let res_tex_guid = format!("970000000000000000000000000000{i:02}");
+                let img = image::RgbaImage::from_pixel(
+                    16,
+                    16,
+                    image::Rgba([(i * 29) as u8, (i * 47) as u8, (i * 71) as u8, 255]),
+                );
+                img.save(root.join(format!("Assets/Resources/Data/Icon{i}.png")))
+                    .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Resources/Data/Icon{i}.png.meta")),
+                    format!(
+                        "fileFormatVersion: 2\nguid: {res_tex_guid}\nTextureImporter:\n  textureType: 8\n  mipmapEnabled: 0\n"
+                    ),
+                )
+                .unwrap();
+
+                let txt_guid = format!("980000000000000000000000000000{i:02}");
+                fs::write(
+                    root.join(format!("Assets/Resources/Data/Note{i}.txt")),
+                    format!("payload-{i}"),
+                )
+                .unwrap();
+                fs::write(
+                    root.join(format!("Assets/Resources/Data/Note{i}.txt.meta")),
+                    format!("fileFormatVersion: 2\nguid: {txt_guid}\n"),
+                )
+                .unwrap();
+            }
+
+            fs::write(
+                root.join("ProjectSettings/EditorBuildSettings.asset"),
+                format!(
+                    "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n{scene_entries}"
+                ),
+            )
+            .unwrap();
+        };
+
+        let base = std::env::temp_dir().join(format!(
+            "unbound-ios-parallel-det-{}-{}",
+            std::process::id(),
+            TEST_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let proj_a = base.join("proj_a");
+        let proj_b = base.join("proj_b");
+        let out_a = base.join("out_a");
+        let out_b = base.join("out_b");
+        create_project(&proj_a);
+        create_project(&proj_b);
+
+        let pa = Project::open(&proj_a).unwrap();
+        let pb = Project::open(&proj_b).unwrap();
+        let sa = pack_ios_assets(&pa, &out_a).unwrap();
+        let sb = pack_ios_assets(&pb, &out_b).unwrap();
+
+        assert_eq!(sa.texture_count, 11);
+        assert_eq!(sa.astc_texture_count, 11);
+        assert_eq!(sa.model_count, 3);
+        assert_eq!(sa.material_count, 3);
+        assert_eq!(sa.sprite_count, 11);
+        assert_eq!(sa.resource_count, 16);
+        assert_eq!(sa.texture_count, sb.texture_count);
+        assert_eq!(sa.astc_texture_count, sb.astc_texture_count);
+        assert_eq!(sa.model_count, sb.model_count);
+        assert_eq!(sa.material_count, sb.material_count);
+        assert_eq!(sa.sprite_count, sb.sprite_count);
+        assert_eq!(sa.resource_count, sb.resource_count);
+        assert_eq!(sa.packed_doc_count, sb.packed_doc_count);
+        assert_eq!(sa.texture_raw_bytes, sb.texture_raw_bytes);
+        assert_eq!(sa.texture_packed_bytes, sb.texture_packed_bytes);
+        assert_eq!(sa.reachable_guids, sb.reachable_guids);
+
+        // Compare full directory content hashes (every JSON, .utex, .umesh, .udoc, and raw file).
+        let hash_a = crate::ios_incremental::hash_dir_contents(&out_a, false).unwrap();
+        let hash_b = crate::ios_incremental::hash_dir_contents(&out_b, false).unwrap();
+        assert_eq!(
+            hash_a, hash_b,
+            "two independent parallel iOS asset packs must produce byte-identical outputs"
+        );
+        assert_eq!(
+            fs::read_to_string(out_a.join("assets/index.json")).unwrap(),
+            fs::read_to_string(out_b.join("assets/index.json")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(out_a.join("resources.json")).unwrap(),
+            fs::read_to_string(out_b.join("resources.json")).unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
