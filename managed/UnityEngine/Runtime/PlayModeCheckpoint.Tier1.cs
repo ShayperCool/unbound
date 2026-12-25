@@ -162,11 +162,21 @@ namespace Unbound.Runtime
                     m_CoroutineAddedManagedObjs.Add(obj);
             }
 
-            internal void CommitCoroutineCapture()
+            internal void CommitCoroutineCapture(List<object> passAddedObjs = null)
             {
+                if (passAddedObjs != null && m_CoroutineAddedManagedObjs.Count > 0)
+                    passAddedObjs.AddRange(m_CoroutineAddedManagedObjs);
                 InCoroutineCapture = false;
                 CoroutineCaptureFailed = false;
                 m_CoroutineAddedManagedObjs.Clear();
+            }
+
+            internal void RollbackManagedObjects(List<object> addedObjs, uint savedNextManagedId)
+            {
+                for (int i = 0; i < addedObjs.Count; i++)
+                    ManagedObjIds.Remove(addedObjs[i]);
+                addedObjs.Clear();
+                NextManagedId = savedNextManagedId;
             }
 
             internal void RollbackCoroutineCapture()
@@ -323,6 +333,7 @@ namespace Unbound.Runtime
             internal readonly Dictionary<uint, Coroutine> RestoredCoroutines = new Dictionary<uint, Coroutine>();
             internal readonly Dictionary<uint, CoroutineState> RestoredCoroutineStates = new Dictionary<uint, CoroutineState>();
             internal bool InCoroutineRestore;
+            internal bool CoroutineRestoreFailed;
 
             internal RestoreContext(RestoreTables tables, RestoreReport report, uint flags)
             {
@@ -2089,6 +2100,7 @@ namespace Unbound.Runtime
                 throw new System.IO.InvalidDataException($"Checkpoint Animation state count {rawCount} out of bounds.");
 
             var liveStates = anim.SnapshotStates;
+            anim.ResetStepTrackingForRestore();
             for (int i = 0; i < liveStates.Count; i++)
             {
                 var ls = liveStates[i];

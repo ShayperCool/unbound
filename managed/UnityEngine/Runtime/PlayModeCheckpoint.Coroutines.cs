@@ -89,107 +89,136 @@ namespace Unbound.Runtime
             if (ctx.ActiveCoroutines.Count == 0)
                 return entries;
 
+            var excludedCids = new HashSet<uint>();
+            var passAddedObjs = new List<object>();
             var buf = new BinWriter(512);
-            for (int i = 0; i < ctx.ActiveCoroutines.Count; i++)
+
+            // Capture in a pass; if fixed-point pruning drops any coroutine that depended on a failed
+            // target coroutine, roll back all managed object IDs registered during this pass and
+            // re-capture only the surviving set so no ValManagedObject definition is orphaned behind
+            // a dangling ValManagedBackRef in a later coroutine.
+            while (true)
             {
-                var (cid, ownerCompId, state) = ctx.ActiveCoroutines[i];
-                var stack = state.SnapshotStack();
-                string ownerName = state.Owner != null ? state.Owner.GetType().Name : "MonoBehaviour";
-                string methodLabel = !string.IsNullOrEmpty(state.MethodName)
-                    ? state.MethodName
-                    : (stack.Length > 0 ? stack[0].GetType().Name : "Coroutine");
+                entries.Clear();
+                passAddedObjs.Clear();
+                uint passBaselineNextManagedId = ctx.NextManagedId;
 
-                if (stack.Length == 0 || stack.Length > MaxCoroutineStackDepth)
+                for (int i = 0; i < ctx.ActiveCoroutines.Count; i++)
                 {
-                    ctx.RecordSkipped("coroutine_non_serializable", ownerName, $"{ownerName}.{methodLabel} (invalid stack depth {stack.Length})");
-                    continue;
-                }
+                    var (cid, ownerCompId, state) = ctx.ActiveCoroutines[i];
+                    if (excludedCids.Contains(cid))
+                        continue;
 
-                buf.Reset();
-                ctx.BeginCoroutineCapture();
-                uint waitingOnCid = 0;
-                try
-                {
-                    // 1. Serialize wait condition first so non-serializable waits (AsyncOperation,
-                    //    unrestorable WaitUntil predicate, etc.) reject immediately.
-                    if (!TryWriteCoroutineWait(ctx, state, buf, out waitingOnCid))
+                    var stack = state.SnapshotStack();
+                    string ownerName = state.Owner != null ? state.Owner.GetType().Name : "MonoBehaviour";
+                    string methodLabel = !string.IsNullOrEmpty(state.MethodName)
+                        ? state.MethodName
+                        : (stack.Length > 0 ? stack[0].GetType().Name : "Coroutine");
+
+                    if (stack.Length == 0 || stack.Length > MaxCoroutineStackDepth)
                     {
+                        excludedCids.Add(cid);
+                        ctx.RecordSkipped("coroutine_non_serializable", ownerName, $"{ownerName}.{methodLabel} (invalid stack depth {stack.Length})");
+                        continue;
+                    }
+
+                    buf.Reset();
+                    ctx.BeginCoroutineCapture();
+                    uint waitingOnCid = 0;
+                    try
+                    {
+                        // 1. Serialize wait condition first so non-serializable waits (AsyncOperation,
+                        //    unrestorable WaitUntil predicate, etc.) reject immediately.
+                        if (!TryWriteCoroutineWait(ctx, state, buf, out waitingOnCid))
+                        {
+                            if (!ctx.CoroutineCaptureFailed)
+                                ctx.FailCoroutineCapture("coroutine_non_serializable_wait", state.Waiting?.GetType().Name ?? "wait", $"{ownerName}.{methodLabel}");
+                        }
+
+                        // 2. Serialize every IEnumerator frame on the call stack [bottom..top].
                         if (!ctx.CoroutineCaptureFailed)
-                            ctx.FailCoroutineCapture("coroutine_non_serializable_wait", state.Waiting?.GetType().Name ?? "wait", $"{ownerName}.{methodLabel}");
-                    }
-
-                    // 2. Serialize every IEnumerator frame on the call stack [bottom..top].
-                    if (!ctx.CoroutineCaptureFailed)
-                    {
-                        buf.WriteVarU32((uint)stack.Length);
-                        for (int s = 0; s < stack.Length; s++)
                         {
-                            var frame = stack[s];
-                            if (frame == null)
+                            buf.WriteVarU32((uint)stack.Length);
+                            for (int s = 0; s < stack.Length; s++)
                             {
-                                ctx.FailCoroutineCapture("null_enumerator_frame", "IEnumerator", $"{ownerName}.{methodLabel}[{s}]");
-                                break;
+                                var frame = stack[s];
+                                if (frame == null)
+                                {
+                                    ctx.FailCoroutineCapture("null_enumerator_frame", "IEnumerator", $"{ownerName}.{methodLabel}[{s}]");
+                                    break;
+                                }
+                                WriteValue(ctx, frame, typeof(object), buf, depth: 0, $"{ownerName}.{methodLabel}[{s}]");
+                                if (ctx.CoroutineCaptureFailed) break;
                             }
-                            WriteValue(ctx, frame, typeof(object), buf, depth: 0, $"{ownerName}.{methodLabel}[{s}]");
-                            if (ctx.CoroutineCaptureFailed) break;
                         }
                     }
-                }
-                catch (Exception ex)
-                {
-                    ctx.FailCoroutineCapture("coroutine_capture_exception", ex.GetType().Name, $"{ownerName}.{methodLabel}: {ex.Message}");
-                }
-
-                if (ctx.CoroutineCaptureFailed)
-                {
-                    string reason = ctx.CoroutineFailReason ?? "coroutine_non_serializable";
-                    string failType = ctx.CoroutineFailType ?? (stack[0]?.GetType().Name ?? "Coroutine");
-                    string failField = ctx.CoroutineFailField ?? $"{ownerName}.{methodLabel}";
-                    ctx.RollbackCoroutineCapture();
-                    ctx.RecordSkipped("coroutine_non_serializable", failType, $"{ownerName}.{methodLabel}: {reason} ({failField})");
-                    continue;
-                }
-
-                ctx.CommitCoroutineCapture();
-                entries.Add(new CapturedCoroutineEntry
-                {
-                    Cid = cid,
-                    OwnerCompId = ownerCompId,
-                    MethodNameIdx = ctx.Tables.InternString(state.MethodName ?? ""),
-                    WaitingOnCid = waitingOnCid,
-                    OwnerTypeName = ownerName,
-                    MethodName = methodLabel,
-                    Payload = buf.ToArray(),
-                });
-            }
-
-            // Fixed-point prune: if coroutine A was waiting on coroutine B (yield return StartCoroutine(B))
-            // and B failed serialization, skip A cleanly rather than leaving it stalled forever.
-            if (entries.Count > 0)
-            {
-                var capturedIds = new HashSet<uint>();
-                for (int i = 0; i < entries.Count; i++) capturedIds.Add(entries[i].Cid);
-
-                bool removedAny;
-                do
-                {
-                    removedAny = false;
-                    for (int i = entries.Count - 1; i >= 0; i--)
+                    catch (Exception ex)
                     {
-                        var e = entries[i];
-                        if (e.WaitingOnCid != 0 && !capturedIds.Contains(e.WaitingOnCid))
-                        {
-                            capturedIds.Remove(e.Cid);
-                            entries.RemoveAt(i);
-                            ctx.RecordSkipped("coroutine_non_serializable", e.OwnerTypeName,
-                                $"{e.OwnerTypeName}.{e.MethodName}: waiting_on_skipped_coroutine");
-                            removedAny = true;
-                        }
+                        ctx.FailCoroutineCapture("coroutine_capture_exception", ex.GetType().Name, $"{ownerName}.{methodLabel}: {ex.Message}");
                     }
-                } while (removedAny);
-            }
 
-            return entries;
+                    if (ctx.CoroutineCaptureFailed)
+                    {
+                        string reason = ctx.CoroutineFailReason ?? "coroutine_non_serializable";
+                        string failType = ctx.CoroutineFailType ?? (stack[0]?.GetType().Name ?? "Coroutine");
+                        string failField = ctx.CoroutineFailField ?? $"{ownerName}.{methodLabel}";
+                        ctx.RollbackCoroutineCapture();
+                        excludedCids.Add(cid);
+                        ctx.RecordSkipped("coroutine_non_serializable", failType, $"{ownerName}.{methodLabel}: {reason} ({failField})");
+                        continue;
+                    }
+
+                    ctx.CommitCoroutineCapture(passAddedObjs);
+                    entries.Add(new CapturedCoroutineEntry
+                    {
+                        Cid = cid,
+                        OwnerCompId = ownerCompId,
+                        MethodNameIdx = ctx.Tables.InternString(state.MethodName ?? ""),
+                        WaitingOnCid = waitingOnCid,
+                        OwnerTypeName = ownerName,
+                        MethodName = methodLabel,
+                        Payload = buf.ToArray(),
+                    });
+                }
+
+                // Fixed-point prune: if coroutine A was waiting on coroutine B (yield return StartCoroutine(B))
+                // and B failed serialization, exclude A cleanly rather than leaving it stalled forever.
+                bool prunedAny = false;
+                if (entries.Count > 0)
+                {
+                    var capturedIds = new HashSet<uint>();
+                    for (int i = 0; i < entries.Count; i++) capturedIds.Add(entries[i].Cid);
+
+                    bool removedInRound;
+                    do
+                    {
+                        removedInRound = false;
+                        for (int i = entries.Count - 1; i >= 0; i--)
+                        {
+                            var e = entries[i];
+                            if (e.WaitingOnCid != 0 && !capturedIds.Contains(e.WaitingOnCid))
+                            {
+                                capturedIds.Remove(e.Cid);
+                                entries.RemoveAt(i);
+                                excludedCids.Add(e.Cid);
+                                ctx.RecordSkipped("coroutine_non_serializable", e.OwnerTypeName,
+                                    $"{e.OwnerTypeName}.{e.MethodName}: waiting_on_skipped_coroutine");
+                                removedInRound = true;
+                                prunedAny = true;
+                            }
+                        }
+                    } while (removedInRound);
+                }
+
+                if (!prunedAny)
+                    return entries;
+
+                // Roll back managed object IDs registered during this pass and re-capture surviving
+                // coroutines cleanly so shared managed objects are defined in a surviving coroutine.
+                ctx.RollbackManagedObjects(passAddedObjs, passBaselineNextManagedId);
+                if (entries.Count == 0)
+                    return entries;
+            }
         }
 
         static bool TryWriteCoroutineWait(CaptureContext ctx, CoroutineState state, BinWriter w, out uint waitingOnCid)
@@ -383,7 +412,8 @@ namespace Unbound.Runtime
             {
                 timeoutMode = (WaitTimeoutMode)r.ReadU8();
                 double remaining = r.ReadF64();
-                maxExecutionTime = Coroutines.WaitTimeoutClock(timeoutMode) + remaining;
+                double deadline = Coroutines.WaitTimeoutClock(timeoutMode) + remaining;
+                maxExecutionTime = deadline == -1.0 ? Math.BitDecrement(-1.0) : deadline;
                 bool hasCb = r.ReadBool();
                 if (hasCb)
                 {
@@ -430,11 +460,13 @@ namespace Unbound.Runtime
                 return false;
             }
 
+            bool hasTarget = del.Target != null;
             w.WriteBool(true);
             w.WriteVarU32(ctx.Tables.InternType(del.GetType()));
             w.WriteVarU32(ctx.Tables.InternType(method.DeclaringType));
             w.WriteVarU32(ctx.Tables.InternString(method.Name));
             w.WriteBool(method.IsStatic);
+            w.WriteBool(hasTarget);
             w.WriteVarU32((uint)parameters.Length);
             for (int i = 0; i < parameters.Length; i++)
                 w.WriteVarU32(ctx.Tables.InternType(parameters[i].ParameterType));
@@ -442,7 +474,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < genericArgs.Length; i++)
                 w.WriteVarU32(ctx.Tables.InternType(genericArgs[i]));
 
-            if (!method.IsStatic)
+            if (hasTarget)
             {
                 WriteValue(ctx, del.Target, typeof(object), w, depth + 1, $"{fieldPath}.Target");
                 if (ctx.CoroutineCaptureFailed) return false;
@@ -463,6 +495,7 @@ namespace Unbound.Runtime
             var declaringType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
             string methodName = ctx.Tables.GetString(r.ReadVarU32());
             bool isStatic = r.ReadBool();
+            bool hasTarget = r.ReadBool();
 
             uint rawParamCount = r.ReadVarU32();
             if (rawParamCount > (uint)MaxDelegateParams)
@@ -490,10 +523,10 @@ namespace Unbound.Runtime
 
             object target = null;
             bool targetSkipped = false;
-            if (!isStatic)
+            if (hasTarget)
                 target = ReadValue(ctx, ref r, typeof(object), existingTarget: null, instCache, statCache, out targetSkipped);
 
-            if (delegateType == null || declaringType == null || !paramsOk || !gensOk || targetSkipped || (!isStatic && target == null))
+            if (delegateType == null || declaringType == null || !paramsOk || !gensOk || targetSkipped || (hasTarget && target == null))
                 return null;
 
             var method = FindExactDelegateMethod(declaringType, methodName, isStatic, paramTypes, genArgs);
@@ -501,9 +534,9 @@ namespace Unbound.Runtime
 
             try
             {
-                return isStatic
-                    ? Delegate.CreateDelegate(delegateType, method, throwOnBindFailure: false)
-                    : Delegate.CreateDelegate(delegateType, target, method, throwOnBindFailure: false);
+                return hasTarget
+                    ? Delegate.CreateDelegate(delegateType, target, method, throwOnBindFailure: false)
+                    : Delegate.CreateDelegate(delegateType, method, throwOnBindFailure: false);
             }
             catch (Exception)
             {
@@ -576,13 +609,15 @@ namespace Unbound.Runtime
             {
                 w.WriteU8(ValYieldInstruction);
                 w.WriteU8(YieldSubWaitUntil);
-                return TryWriteWaitPredicateBody(ctx, wu.Predicate, wu.TimeoutCallback, wu.TimeoutMode, wu.MaxExecutionTime, w, depth, fieldPath);
+                TryWriteWaitPredicateBody(ctx, wu.Predicate, wu.TimeoutCallback, wu.TimeoutMode, wu.MaxExecutionTime, w, depth, fieldPath);
+                return true;
             }
             if (ctx.InCoroutineCapture && val is WaitWhile ww)
             {
                 w.WriteU8(ValYieldInstruction);
                 w.WriteU8(YieldSubWaitWhile);
-                return TryWriteWaitPredicateBody(ctx, ww.Predicate, ww.TimeoutCallback, ww.TimeoutMode, ww.MaxExecutionTime, w, depth, fieldPath);
+                TryWriteWaitPredicateBody(ctx, ww.Predicate, ww.TimeoutCallback, ww.TimeoutMode, ww.MaxExecutionTime, w, depth, fieldPath);
+                return true;
             }
             return false;
         }
@@ -647,30 +682,57 @@ namespace Unbound.Runtime
                 throw new InvalidDataException($"Checkpoint coroutine count {rawCount} out of bounds (remaining {r.Remaining}).");
             int count = (int)rawCount;
             var records = new RestoredCoroutineRecord[count];
-            for (int i = 0; i < count; i++)
+            var seenCids = new HashSet<uint>();
+            try
             {
-                uint cid = r.ReadVarU32();
-                uint ownerCompId = r.ReadVarU32();
-                string methodName = ctx.Tables.GetString(r.ReadVarU32());
-                var payload = r.ReadSubSlice();
+                for (int i = 0; i < count; i++)
+                {
+                    uint cid = r.ReadVarU32();
+                    if (cid == 0 || !seenCids.Add(cid))
+                        throw new InvalidDataException($"Invalid or duplicate checkpoint coroutine id {cid}.");
+                    uint ownerCompId = r.ReadVarU32();
+                    string methodName = ctx.Tables.GetString(r.ReadVarU32());
+                    var payload = r.ReadSubSlice();
 
-                CoroutineState shell = null;
-                if (ctx.IdToObject.TryGetValue(ownerCompId, out var obj) && obj is MonoBehaviour owner && !owner.m_Destroyed)
-                {
-                    var handle = Coroutines.CreateRestoredShell(owner, string.IsNullOrEmpty(methodName) ? null : methodName, out shell);
-                    ctx.RestoredCoroutines[cid] = handle;
-                    ctx.RestoredCoroutineStates[cid] = shell;
+                    CoroutineState shell = null;
+                    if (ctx.IdToObject.TryGetValue(ownerCompId, out var obj) && obj is MonoBehaviour owner && !owner.m_Destroyed)
+                    {
+                        var handle = Coroutines.CreateRestoredShell(owner, string.IsNullOrEmpty(methodName) ? null : methodName, out shell);
+                        ctx.RestoredCoroutines[cid] = handle;
+                        ctx.RestoredCoroutineStates[cid] = shell;
+                    }
+                    records[i] = new RestoredCoroutineRecord
+                    {
+                        Cid = cid,
+                        OwnerCompId = ownerCompId,
+                        MethodName = methodName,
+                        Payload = payload,
+                        Shell = shell,
+                    };
                 }
-                records[i] = new RestoredCoroutineRecord
-                {
-                    Cid = cid,
-                    OwnerCompId = ownerCompId,
-                    MethodName = methodName,
-                    Payload = payload,
-                    Shell = shell,
-                };
+            }
+            catch
+            {
+                DiscardPreallocatedCoroutines(ctx, records);
+                throw;
             }
             return records;
+        }
+
+        static void DiscardPreallocatedCoroutines(RestoreContext ctx, RestoredCoroutineRecord[] records)
+        {
+            if (records == null) return;
+            for (int i = 0; i < records.Length; i++)
+            {
+                var shell = records[i].Shell;
+                if (shell != null && !shell.Done)
+                    Coroutines.DiscardRestoredShell(shell);
+                if (records[i].Cid != 0)
+                {
+                    ctx.RestoredCoroutineStates.Remove(records[i].Cid);
+                    ctx.RestoredCoroutines.Remove(records[i].Cid);
+                }
+            }
         }
 
         static void PopulateAndEnqueueCoroutines(
@@ -682,7 +744,7 @@ namespace Unbound.Runtime
             if (records == null || records.Length == 0) return;
 
             // Track failed/discarded shells so any coroutine waiting on a failed shell is skipped cleanly.
-            var ready = new List<CoroutineState>(records.Length);
+            var ready = new List<(uint Cid, CoroutineState Shell)>(records.Length);
             var waiterLinks = new List<(CoroutineState Waiter, CoroutineState Target)>();
 
             ctx.InCoroutineRestore = true;
@@ -709,7 +771,7 @@ namespace Unbound.Runtime
 
                     if (ok)
                     {
-                        ready.Add(rec.Shell);
+                        ready.Add((rec.Cid, rec.Shell));
                     }
                     else
                     {
@@ -722,7 +784,39 @@ namespace Unbound.Runtime
             finally
             {
                 ctx.InCoroutineRestore = false;
+                ctx.CoroutineRestoreFailed = false;
             }
+
+            // Fixed-point prune BEFORE wiring waiter links or enqueuing: handles multi-level chains
+            // (e.g. A waits on B, B waits on C, C failed -> both B and A are discarded cleanly).
+            bool pruned;
+            do
+            {
+                pruned = false;
+                for (int i = ready.Count - 1; i >= 0; i--)
+                {
+                    var (cid, st) = ready[i];
+                    if (st.Done || st.Owner == null || st.Owner.m_Destroyed)
+                    {
+                        if (!st.Done) Coroutines.DiscardRestoredShell(st);
+                        ctx.RestoredCoroutineStates.Remove(cid);
+                        ctx.RestoredCoroutines.Remove(cid);
+                        ready.RemoveAt(i);
+                        pruned = true;
+                        continue;
+                    }
+                    if (st.Waiting is CoroutineState waitTarget && waitTarget.Done)
+                    {
+                        Coroutines.DiscardRestoredShell(st);
+                        ctx.RestoredCoroutineStates.Remove(cid);
+                        ctx.RestoredCoroutines.Remove(cid);
+                        ctx.Report.RecordSkipped("coroutine_restore_failed", st.Owner.GetType().Name,
+                            $"{st.MethodName}: target_coroutine_failed");
+                        ready.RemoveAt(i);
+                        pruned = true;
+                    }
+                }
+            } while (pruned);
 
             // Wire up direct waiter links only for surviving target shells, and enqueue in exact captured order!
             for (int i = 0; i < waiterLinks.Count; i++)
@@ -733,15 +827,8 @@ namespace Unbound.Runtime
             }
             for (int i = 0; i < ready.Count; i++)
             {
-                var st = ready[i];
+                var st = ready[i].Shell;
                 if (st.Done || st.Owner == null || st.Owner.m_Destroyed) continue;
-                if (st.Waiting is CoroutineState waitTarget && waitTarget.Done)
-                {
-                    Coroutines.DiscardRestoredShell(st);
-                    ctx.Report.RecordSkipped("coroutine_restore_failed", st.Owner.GetType().Name,
-                        $"{st.MethodName}: target_coroutine_failed");
-                    continue;
-                }
                 Coroutines.EnqueueRestored(st);
             }
         }
@@ -755,6 +842,7 @@ namespace Unbound.Runtime
             out CoroutineState directWaitTarget)
         {
             directWaitTarget = null;
+            ctx.CoroutineRestoreFailed = false;
             byte waitKind = r.ReadU8();
             object waiting = null;
             FrameTimedWait timed = default;
@@ -804,7 +892,8 @@ namespace Unbound.Runtime
                 }
                 case CoroutineWaitUntil:
                 {
-                    if (!TryReadWaitPredicateBody(ctx, ref r, instCache, statCache, out var pred, out var cb, out var mode, out var maxTime))
+                    if (!TryReadWaitPredicateBody(ctx, ref r, instCache, statCache, out var pred, out var cb, out var mode, out var maxTime)
+                        || ctx.CoroutineRestoreFailed)
                     {
                         ctx.Report.RecordSkipped("coroutine_restore_failed", "WaitUntil", $"{shell.MethodName}: predicate restore failed");
                         return false;
@@ -815,7 +904,8 @@ namespace Unbound.Runtime
                 }
                 case CoroutineWaitWhile:
                 {
-                    if (!TryReadWaitPredicateBody(ctx, ref r, instCache, statCache, out var pred, out var cb, out var mode, out var maxTime))
+                    if (!TryReadWaitPredicateBody(ctx, ref r, instCache, statCache, out var pred, out var cb, out var mode, out var maxTime)
+                        || ctx.CoroutineRestoreFailed)
                     {
                         ctx.Report.RecordSkipped("coroutine_restore_failed", "WaitWhile", $"{shell.MethodName}: predicate restore failed");
                         return false;
@@ -828,7 +918,7 @@ namespace Unbound.Runtime
                 {
                     object custom = ReadValue(ctx, ref r, typeof(object), existingTarget: null, instCache, statCache, out bool skipped);
                     waitFrame = Time.s_FrameCount + r.ReadZigZag32();
-                    if (skipped || custom is not CustomYieldInstruction)
+                    if (skipped || ctx.CoroutineRestoreFailed || custom is not CustomYieldInstruction)
                     {
                         ctx.Report.RecordSkipped("coroutine_restore_failed", "CustomYieldInstruction", $"{shell.MethodName}: custom yield restore failed");
                         return false;
@@ -848,7 +938,7 @@ namespace Unbound.Runtime
             for (int s = 0; s < stackCount; s++)
             {
                 object frameObj = ReadValue(ctx, ref r, typeof(object), existingTarget: null, instCache, statCache, out bool frameSkipped);
-                if (frameSkipped || frameObj is not IEnumerator enumerator)
+                if (frameSkipped || ctx.CoroutineRestoreFailed || frameObj is not IEnumerator enumerator)
                 {
                     ctx.Report.RecordSkipped("coroutine_restore_failed", shell.Owner?.GetType().Name ?? "Coroutine",
                         $"{shell.MethodName}: state machine frame[{s}] missing or invalid");

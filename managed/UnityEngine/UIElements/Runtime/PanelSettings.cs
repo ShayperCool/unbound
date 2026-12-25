@@ -362,20 +362,32 @@ namespace UnityEngine.UIElements
                     RemoveFromHierarchy();
                     m_RootVisualElement = null;
                 }
+                RefreshParentUI();
                 m_PanelSettings = targetSettings;
                 sourceAsset = targetAsset;
                 m_SortingOrder = targetOrder;
                 return;
             }
 
+            var currentParent = FindParentUI();
+            bool parentChanged = !ReferenceEquals(m_ParentUI, currentParent);
+            PanelSettings resolvedSettings = targetSettings ?? currentParent?.m_PanelSettings;
             bool assetChanged = !ReferenceEquals(sourceAsset, targetAsset);
-            bool settingsChanged = !ReferenceEquals(m_PanelSettings, targetSettings);
+            bool settingsChanged = !ReferenceEquals(m_PanelSettings, resolvedSettings);
             bool orderChanged = m_SortingOrder != targetOrder;
 
             if (assetChanged)
             {
+                // Detach BEFORE overwriting m_PanelSettings/m_ParentUI so the old PanelSettings
+                // drops this document from m_AttachedUIDocuments cleanly.
+                if (m_RootVisualElement != null)
+                {
+                    RemoveFromHierarchy();
+                    m_RootVisualElement = null;
+                }
+                m_ParentUI = currentParent;
                 sourceAsset = targetAsset;
-                m_PanelSettings = targetSettings;
+                m_PanelSettings = resolvedSettings;
                 m_SortingOrder = targetOrder;
                 RecreateUI();
                 ResolveRuntimePanel();
@@ -384,18 +396,41 @@ namespace UnityEngine.UIElements
 
             if (m_RootVisualElement == null)
             {
-                m_PanelSettings = targetSettings;
+                m_ParentUI = currentParent;
+                m_PanelSettings = resolvedSettings;
                 m_SortingOrder = targetOrder;
                 RecreateUI();
                 ResolveRuntimePanel();
                 return;
             }
 
+            if (parentChanged)
+            {
+                RemoveFromHierarchy();
+                m_ParentUI = currentParent;
+                m_PanelSettings = resolvedSettings;
+                m_SortingOrder = targetOrder;
+                m_RootVisualElement.EnableInClassList("unity-ui-document__root", m_ParentUI == null);
+                AddRootVisualElementToTree();
+                ResolveRuntimePanel();
+                return;
+            }
+
             if (settingsChanged)
-                panelSettings = targetSettings;
+                panelSettings = resolvedSettings;
             if (orderChanged)
                 sortingOrder = targetOrder;
-            if (m_RootVisualElement.hierarchy.parent == null && (m_ParentUI != null || m_PanelSettings != null))
+            if (m_ParentUI != null)
+            {
+                if (m_ParentUI.m_RootVisualElement != null
+                    && !ReferenceEquals(m_RootVisualElement.hierarchy.parent, m_ParentUI.m_RootVisualElement))
+                {
+                    m_RootVisualElement.RemoveFromHierarchy();
+                    AddRootVisualElementToTree();
+                    ResolveRuntimePanel();
+                }
+            }
+            else if (m_RootVisualElement.hierarchy.parent == null && m_PanelSettings != null)
             {
                 AddRootVisualElementToTree();
                 ResolveRuntimePanel();
@@ -429,11 +464,15 @@ namespace UnityEngine.UIElements
             }
         }
 
-        void Awake()
+        UIDocument FindParentUI()
         {
             var parent = transform.parent;
-            m_ParentUI = parent != null ? parent.GetComponentInParent<UIDocument>(true) : null;
+            return parent != null ? parent.GetComponentInParent<UIDocument>(true) : null;
         }
+
+        void RefreshParentUI() => m_ParentUI = FindParentUI();
+
+        void Awake() => RefreshParentUI();
 
         void OnEnable()
         {

@@ -1499,80 +1499,89 @@ namespace Unbound.Runtime
             // 4. Parse and pre-allocate active Coroutine shells so MonoBehaviour/Static/SO fields
             //    holding ValCoroutineRef(cid) bind to the live restored Coroutine handles!
             var coroutineRecords = ParseAndPreallocateCoroutines(ctx, ref r);
-
-            // 5. Read capture-time skipped-field summary & warnings into RestoreReport.
-            if (!r.AtEnd)
+            bool coroutinesFinalized = false;
+            try
             {
-                int skipCount = (int)r.ReadVarU32();
-                for (int i = 0; i < skipCount; i++)
+                // 5. Read capture-time skipped-field summary & warnings into RestoreReport.
+                if (!r.AtEnd)
                 {
-                    string reason = ctx.Tables.GetString(r.ReadVarU32());
-                    string typeName = ctx.Tables.GetString(r.ReadVarU32());
-                    string sample = ctx.Tables.GetString(r.ReadVarU32());
-                    uint cnt = r.ReadVarU32();
-                    ctx.Report.RecordSkipped(reason, typeName, sample, cnt);
+                    int skipCount = (int)r.ReadVarU32();
+                    for (int i = 0; i < skipCount; i++)
+                    {
+                        string reason = ctx.Tables.GetString(r.ReadVarU32());
+                        string typeName = ctx.Tables.GetString(r.ReadVarU32());
+                        string sample = ctx.Tables.GetString(r.ReadVarU32());
+                        uint cnt = r.ReadVarU32();
+                        ctx.Report.RecordSkipped(reason, typeName, sample, cnt);
+                    }
                 }
-            }
-            if (!r.AtEnd)
-            {
-                int warnCount = (int)r.ReadVarU32();
-                for (int i = 0; i < warnCount; i++)
-                    ctx.Report.AddWarning(ctx.Tables.GetString(r.ReadVarU32()));
-            }
-
-            // 6. Apply MonoBehaviour instance fields
-            for (int i = 0; i < mbRecords.Length; i++)
-            {
-                var rec = mbRecords[i];
-                if (!ctx.IdToObject.TryGetValue(rec.CompId, out var obj) || obj is not MonoBehaviour mb || mb.m_Destroyed)
-                    continue;
-                var sub = rec.Payload;
-                uint applied = ApplyFieldBag(ctx, mb, rec.SchemaId, isStatic: false, ref sub, schemaFieldCache, schemaStaticCache);
-                ctx.Report.Tier2BehavioursRestored++;
-                ctx.Report.Tier2FieldsRestored += applied;
-
-                // Mark uGUI Graphics dirty so restored text/color/fillAmount re-meshes immediately!
-                var plan = GetTypePlan(mb.GetType());
-                if (plan.UiSetAllDirty != null)
+                if (!r.AtEnd)
                 {
-                    try { plan.UiSetAllDirty.Invoke(mb, null); } catch (Exception) { }
+                    int warnCount = (int)r.ReadVarU32();
+                    for (int i = 0; i < warnCount; i++)
+                        ctx.Report.AddWarning(ctx.Tables.GetString(r.ReadVarU32()));
                 }
-            }
 
-            // 7. Apply Static fields BEFORE ScriptableObject fields — matching CaptureTier2 order
-            //    (MonoBehaviours -> Statics -> ScriptableObjects -> Coroutines) so every ValManagedBackRef
-            //    resolves deterministically!
-            if ((ctx.Flags & FlagIncludeStatics) != 0)
-            {
-                for (int i = 0; i < staticRecords.Length; i++)
+                // 6. Apply MonoBehaviour instance fields
+                for (int i = 0; i < mbRecords.Length; i++)
                 {
-                    var rec = staticRecords[i];
+                    var rec = mbRecords[i];
+                    if (!ctx.IdToObject.TryGetValue(rec.CompId, out var obj) || obj is not MonoBehaviour mb || mb.m_Destroyed)
+                        continue;
                     var sub = rec.Payload;
-                    uint applied = ApplyFieldBag(ctx, target: null, rec.SchemaId, isStatic: true, ref sub, schemaFieldCache, schemaStaticCache);
-                    ctx.Report.Tier2StaticFieldsRestored += applied;
-                }
-            }
-
-            // 8. Apply ScriptableObject fields
-            if ((ctx.Flags & FlagIncludeScriptableObjects) != 0)
-            {
-                for (int i = 0; i < soRecords.Length; i++)
-                {
-                    var rec = soRecords[i];
-                    if (rec.So == null || rec.So.m_Destroyed) continue;
-                    var sub = rec.Payload;
-                    uint applied = ApplyFieldBag(ctx, rec.So, rec.SchemaId, isStatic: false, ref sub, schemaFieldCache, schemaStaticCache);
-                    ctx.Report.Tier2ScriptableObjectsRestored++;
+                    uint applied = ApplyFieldBag(ctx, mb, rec.SchemaId, isStatic: false, ref sub, schemaFieldCache, schemaStaticCache);
+                    ctx.Report.Tier2BehavioursRestored++;
                     ctx.Report.Tier2FieldsRestored += applied;
-                }
-            }
 
-            // 9. Populate active Coroutine state machines & enqueue in exact captured resume order.
-            //    Use a separate schema field cache so coroutine-mode plans never pollute normal plans.
-            if (coroutineRecords.Length > 0)
+                    // Mark uGUI Graphics dirty so restored text/color/fillAmount re-meshes immediately!
+                    var plan = GetTypePlan(mb.GetType());
+                    if (plan.UiSetAllDirty != null)
+                    {
+                        try { plan.UiSetAllDirty.Invoke(mb, null); } catch (Exception) { }
+                    }
+                }
+
+                // 7. Apply Static fields BEFORE ScriptableObject fields — matching CaptureTier2 order
+                //    (MonoBehaviours -> Statics -> ScriptableObjects -> Coroutines) so every ValManagedBackRef
+                //    resolves deterministically!
+                if ((ctx.Flags & FlagIncludeStatics) != 0)
+                {
+                    for (int i = 0; i < staticRecords.Length; i++)
+                    {
+                        var rec = staticRecords[i];
+                        var sub = rec.Payload;
+                        uint applied = ApplyFieldBag(ctx, target: null, rec.SchemaId, isStatic: true, ref sub, schemaFieldCache, schemaStaticCache);
+                        ctx.Report.Tier2StaticFieldsRestored += applied;
+                    }
+                }
+
+                // 8. Apply ScriptableObject fields
+                if ((ctx.Flags & FlagIncludeScriptableObjects) != 0)
+                {
+                    for (int i = 0; i < soRecords.Length; i++)
+                    {
+                        var rec = soRecords[i];
+                        if (rec.So == null || rec.So.m_Destroyed) continue;
+                        var sub = rec.Payload;
+                        uint applied = ApplyFieldBag(ctx, rec.So, rec.SchemaId, isStatic: false, ref sub, schemaFieldCache, schemaStaticCache);
+                        ctx.Report.Tier2ScriptableObjectsRestored++;
+                        ctx.Report.Tier2FieldsRestored += applied;
+                    }
+                }
+
+                // 9. Populate active Coroutine state machines & enqueue in exact captured resume order.
+                //    Use a separate schema field cache so coroutine-mode plans never pollute normal plans.
+                if (coroutineRecords.Length > 0)
+                {
+                    var coroFieldCache = new FieldInfo[ctx.Tables.Schemas.Length][];
+                    PopulateAndEnqueueCoroutines(ctx, coroutineRecords, coroFieldCache, schemaStaticCache);
+                }
+                coroutinesFinalized = true;
+            }
+            finally
             {
-                var coroFieldCache = new FieldInfo[ctx.Tables.Schemas.Length][];
-                PopulateAndEnqueueCoroutines(ctx, coroutineRecords, coroFieldCache, schemaStaticCache);
+                if (!coroutinesFinalized)
+                    DiscardPreallocatedCoroutines(ctx, coroutineRecords);
             }
         }
 
@@ -1615,6 +1624,7 @@ namespace Unbound.Runtime
             var targetType = ctx.Tables.GetTypeByIndex(schema.TypeIdx);
             if (targetType == null)
             {
+                if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                 ctx.Report.RecordSkipped("schema_missing_type", ctx.Tables.GetTypeName(schema.TypeIdx), isStatic ? "(static)" : "(instance)");
                 return 0;
             }
@@ -1639,10 +1649,14 @@ namespace Unbound.Runtime
                                 fi.SetValue(target, fi.FieldType.IsValueType ? Activator.CreateInstance(fi.FieldType) : null);
                             restored++;
                         }
-                        catch (Exception) { }
+                        catch (Exception)
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
+                        }
                     }
                     else
                     {
+                        if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                         ctx.Report.RecordSkipped("schema_missing_field", targetType.Name, schema.FieldNames[i]);
                     }
                     continue;
@@ -1665,10 +1679,15 @@ namespace Unbound.Runtime
                 object parsed = ReadValue(ctx, ref r, fi?.FieldType, existing, instCache, statCache, out wasSkipped);
                 if (fi == null)
                 {
+                    if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                     ctx.Report.RecordSkipped("schema_missing_field", targetType.Name, schema.FieldNames[i]);
                     continue;
                 }
-                if (wasSkipped) continue;
+                if (wasSkipped)
+                {
+                    if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
+                    continue;
+                }
 
                 // If ReadValue restored the exact live reference object in-place, skip redundant SetValue.
                 if (existing != null && !fi.FieldType.IsValueType && ReferenceEquals(existing, parsed))
@@ -1683,6 +1702,7 @@ namespace Unbound.Runtime
                 }
                 else
                 {
+                    if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                     ctx.Report.RecordSkipped("schema_type_mismatch",
                         $"{targetType.Name}.{fi.Name}",
                         $"expected={fi.FieldType.Name}, got={parsed?.GetType().Name ?? "null"}");
@@ -1889,8 +1909,11 @@ namespace Unbound.Runtime
                     for (int i = 0; i < len; i++)
                     {
                         object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
+                        if (elemSkip && ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                         if (arr != null && !elemSkip && TryCoerceForType(elem, elemType, out object coerced))
                             arr.SetValue(coerced, i);
+                        else if (ctx.InCoroutineRestore)
+                            ctx.CoroutineRestoreFailed = true;
                     }
                     if (arr == null) { wasSkipped = true; return null; }
                     return arr;
@@ -1933,6 +1956,8 @@ namespace Unbound.Runtime
                         object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
                         if (arr != null && !elemSkip && TryCoerceForType(elem, elemType, out object coerced))
                             arr.SetValue(coerced, indices);
+                        else if (ctx.InCoroutineRestore)
+                            ctx.CoroutineRestoreFailed = true;
                         for (int d = rank - 1; d >= 0; d--)
                         {
                             indices[d]++;
@@ -1973,13 +1998,16 @@ namespace Unbound.Runtime
                     for (int i = 0; i < count; i++)
                     {
                         object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
-                        if (list == null) continue;
+                        if (list == null) { if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true; continue; }
                         if (elemSkip || !TryCoerceForType(elem, elemType, out object coerced))
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                             coerced = CreateDefaultValue(elemType);
+                        }
                         if (coerced != null || !elemType.IsValueType || Nullable.GetUnderlyingType(elemType) != null)
                         {
                             try { list.Add(coerced); }
-                            catch (Exception) { }
+                            catch (Exception) { if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true; }
                         }
                     }
                     if (list == null) { wasSkipped = true; return null; }
@@ -2019,13 +2047,19 @@ namespace Unbound.Runtime
                         object k = ReadValue(ctx, ref r, kType, existingTarget: null, instCache, statCache, out bool kSkip);
                         object v = ReadValue(ctx, ref r, vType, existingTarget: null, instCache, statCache, out bool vSkip);
                         if (dict == null || kSkip || !TryCoerceForType(k, kType, out object ck) || ck == null)
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                             continue;
+                        }
                         if (vSkip || !TryCoerceForType(v, vType, out object cv))
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                             cv = CreateDefaultValue(vType);
+                        }
                         if (cv != null || !vType.IsValueType || Nullable.GetUnderlyingType(vType) != null)
                         {
                             try { dict[ck] = cv; }
-                            catch (Exception) { }
+                            catch (Exception) { if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true; }
                         }
                     }
                     if (dict == null) { wasSkipped = true; return null; }
@@ -2065,12 +2099,24 @@ namespace Unbound.Runtime
                     for (int i = 0; i < count; i++)
                     {
                         object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
-                        if (set == null || elemSkip || addMethod == null) continue;
-                        if (!TryCoerceForType(elem, elemType, out object ce)) continue;
-                        if (ce == null && elemType.IsValueType && Nullable.GetUnderlyingType(elemType) == null) continue;
+                        if (set == null || elemSkip || addMethod == null)
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
+                            continue;
+                        }
+                        if (!TryCoerceForType(elem, elemType, out object ce))
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
+                            continue;
+                        }
+                        if (ce == null && elemType.IsValueType && Nullable.GetUnderlyingType(elemType) == null)
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
+                            continue;
+                        }
                         argArr[0] = ce;
                         try { addMethod.Invoke(set, argArr); }
-                        catch (Exception) { }
+                        catch (Exception) { if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true; }
                     }
                     if (set == null) { wasSkipped = true; return null; }
                     return set;
@@ -2109,14 +2155,21 @@ namespace Unbound.Runtime
                     for (int i = 0; i < count; i++)
                     {
                         object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
-                        if (linked == null || addLastMethod == null) continue;
+                        if (linked == null || addLastMethod == null)
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
+                            continue;
+                        }
                         if (elemSkip || !TryCoerceForType(elem, elemType, out object coerced))
+                        {
+                            if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true;
                             coerced = CreateDefaultValue(elemType);
+                        }
                         if (coerced != null || !elemType.IsValueType || Nullable.GetUnderlyingType(elemType) != null)
                         {
                             argArr[0] = coerced;
                             try { addLastMethod.Invoke(linked, argArr); }
-                            catch (Exception) { }
+                            catch (Exception) { if (ctx.InCoroutineRestore) ctx.CoroutineRestoreFailed = true; }
                         }
                     }
                     if (linked == null) { wasSkipped = true; return null; }

@@ -393,7 +393,7 @@ namespace Unbound.Runtime
                     UiUserDataFloat => r.ReadF32(),
                     UiUserDataBool => r.ReadBool(),
                     UiUserDataUnityObject => ctx.ReadObjectRef(ref r),
-                    _ => null,
+                    _ => throw new InvalidDataException($"Unknown UI userData kind {udKind}."),
                 };
             }
 
@@ -550,7 +550,7 @@ namespace Unbound.Runtime
                             break;
                         }
                     }
-                    if (byName != null) resolved = byName;
+                    resolved = byName;
                 }
             }
 

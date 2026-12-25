@@ -531,7 +531,8 @@ namespace Unbound.Runtime
 
         static object ReadNativeArrayValue(RestoreContext ctx, ref BinReader r, object existingTarget, out bool wasSkipped)
         {
-            var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
+            uint elemTypeIdx = r.ReadVarU32();
+            var elemType = ctx.Tables.GetTypeByIndex(elemTypeIdx);
             if (elemType == null || !IsSafeNativeElementType(elemType))
             {
                 // Drain payload safely so stream stays aligned!
@@ -550,6 +551,10 @@ namespace Unbound.Runtime
                 {
                     throw new InvalidDataException($"Unknown NativeArray state byte {state}.");
                 }
+                ctx.Report.RecordSkipped(
+                    elemType == null ? "native_element_type_missing" : "native_element_unsafe",
+                    elemType != null ? SafeTypeName(elemType) : ctx.Tables.GetTypeName(elemTypeIdx),
+                    "NativeArray<T>");
                 wasSkipped = true;
                 return null;
             }
@@ -560,12 +565,17 @@ namespace Unbound.Runtime
         static object ReadNativeListValue(RestoreContext ctx, ref BinReader r, object existingTarget, out bool wasSkipped)
         {
             wasSkipped = false;
-            var listType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
+            uint listTypeIdx = r.ReadVarU32();
+            var listType = ctx.Tables.GetTypeByIndex(listTypeIdx);
             byte state = r.ReadU8();
 
             if (listType == null || !IsNativeListType(listType))
             {
                 DrainNativeListPayload(ref r, state);
+                ctx.Report.RecordSkipped(
+                    listType == null ? "native_list_type_missing" : "native_list_unsupported",
+                    listType != null ? SafeTypeName(listType) : ctx.Tables.GetTypeName(listTypeIdx),
+                    "NativeList<T>");
                 wasSkipped = true;
                 return null;
             }
@@ -573,6 +583,7 @@ namespace Unbound.Runtime
             if (!desc.Supported)
             {
                 DrainNativeListPayload(ref r, state);
+                ctx.Report.RecordSkipped("native_list_unsupported", SafeTypeName(listType), "NativeList<T>");
                 wasSkipped = true;
                 return null;
             }

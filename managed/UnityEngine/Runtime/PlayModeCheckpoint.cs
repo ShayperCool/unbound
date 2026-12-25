@@ -252,6 +252,7 @@ namespace Unbound.Runtime
             internal unsafe void WriteNativeBytes(void* src, int byteCount)
             {
                 if (byteCount <= 0) return;
+                if (src == null) throw new ArgumentNullException(nameof(src));
                 Ensure(byteCount);
                 new ReadOnlySpan<byte>(src, byteCount).CopyTo(m_Buf.AsSpan(m_Pos, byteCount));
                 m_Pos += byteCount;
@@ -341,6 +342,7 @@ namespace Unbound.Runtime
             internal unsafe void CopyBytesToNative(void* dst, int byteCount)
             {
                 if (byteCount <= 0) return;
+                if (dst == null) throw new ArgumentNullException(nameof(dst));
                 Require(byteCount);
                 m_Buf.AsSpan(m_Pos, byteCount).CopyTo(new Span<byte>(dst, byteCount));
                 m_Pos += byteCount;

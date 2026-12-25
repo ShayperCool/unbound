@@ -986,6 +986,14 @@ namespace UnityEngine
 
         float m_CulledTime;
 
+        internal void ResetStepTrackingForRestore()
+        {
+            m_CulledTime = 0f;
+            m_CatchUp = false;
+            m_DisabledPlaying = false;
+            m_LastStepTime = -1.0;
+        }
+
         /// <summary>
         /// Whether the player loop's update skips this Animation. Documented (6000.0
         /// AnimationCullingType): BasedOnRenderers, "Animation is disabled when renderers are not

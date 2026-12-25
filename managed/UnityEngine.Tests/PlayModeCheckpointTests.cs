@@ -1022,6 +1022,7 @@ namespace UnityEngine.Tests
                 Assert.DoesNotContain(report.SkippedGroups, g => g.Reason == "coroutine_non_serializable" || g.Reason == "coroutine_restore_failed");
                 Assert.Equal(7, Coroutines.ActiveCount);
                 Assert.Equal(0, host.SecondsCompleted);
+                Assert.Equal(0, host.RealtimeCompleted);
                 Assert.Equal(0, host.FixedCompleted);
                 Assert.Equal(0, host.EndOfFrameCompleted);
                 Assert.Equal(2, host.NestedInnerTicks);
@@ -1031,13 +1032,15 @@ namespace UnityEngine.Tests
                 Assert.NotNull(host.SecondsHandle);
                 Assert.NotNull(host.CachedFixedYield);
 
-                // Frame 102, +0.30s game time (total +0.70s < 1.0s): WaitForSeconds MUST NOT wake yet!
+                // Frame 102, +0.30s game time (total +0.70s < 1.0s): WaitForSeconds and WaitForSecondsRealtime
+                // MUST NOT wake immediately on restore!
                 // Nested coroutine (yield return null) and Child coroutine (yield return null) WILL tick.
                 Time.s_FrameCount = 102;
                 Time.s_Time = 10.7;
                 Time.s_UnscaledTime = 10.7;
                 Coroutines.Run(Coroutines.Phase.Update);
                 Assert.Equal(0, host.SecondsCompleted);
+                Assert.Equal(0, host.RealtimeCompleted);
                 Assert.Equal(0, host.FixedCompleted);
                 Assert.Equal(3, host.NestedInnerTicks);
                 Assert.Equal(1, host.NestedOuterCompleted);
@@ -1057,13 +1060,15 @@ namespace UnityEngine.Tests
                 Coroutines.Run(Coroutines.Phase.EndOfFrame);
                 Assert.Equal(1, host.EndOfFrameCompleted);
 
-                // Flip WaitUntil/WaitWhile gates and advance game time past 1.0s (11.05s):
+                // Flip WaitUntil/WaitWhile gates and advance game time past 1.0s (11.05s) + real time past 0.12s:
+                System.Threading.Thread.Sleep(160);
                 host.GateOpen = true;
                 Time.s_FrameCount = 103;
                 Time.s_Time = 11.05;
-                Time.s_UnscaledTime = 11.05f;
+                Time.s_UnscaledTime = 11.05;
                 Coroutines.Run(Coroutines.Phase.Update);
                 Assert.Equal(1, host.SecondsCompleted);
+                Assert.Equal(1, host.RealtimeCompleted);
                 Assert.Equal(99, host.SecondsLocalSum); // state-machine local preserved!
                 Assert.Equal(1, host.WaitUntilCompleted);
                 Assert.Equal(0, host.WaitWhileCompleted);
@@ -1389,19 +1394,155 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void Coroutines_MultiLevelWaitChainPrune_PreservesSharedBackRef_And_SupportsDelegatesAndVisualElements()
+        {
+            double origTime = Time.s_Time;
+            int origFrame = Time.s_FrameCount;
+            try
+            {
+                Time.s_FrameCount = 70;
+                Time.s_Time = 7.0;
+
+                var settings = Track(ScriptableObject.CreateInstance<PanelSettings>());
+                var uiGo = Track(new GameObject("CoroUiDoc"));
+                var doc = uiGo.AddComponent<UIDocument>();
+                doc.panelSettings = settings;
+                var liveLabel = new Label("Initial") { name = "coro-label" };
+                doc.rootVisualElement.Add(liveLabel);
+
+                var go = Track(new GameObject("ChainAndDelegateHost"));
+                var host = go.AddComponent<CheckpointChainAndDelegateBehaviour>();
+                host.StartChainAndDelegates(liveLabel);
+                // 5 active coroutines: ChainA -> ChainB -> BadC, SurvivorD (shares payload with ChainA!), DelegateAndUiRoutine.
+                Assert.Equal(5, Coroutines.ActiveCount);
+
+                byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+                liveLabel.text = "Mutated";
+                host.SurvivorSawSharedCount = -1;
+                host.DelegateSum = -1;
+                host.UiLabelTextSeen = null;
+
+                var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+                // ChainA, ChainB, BadC were all pruned via fixed-point pruning; SurvivorD + DelegateAndUiRoutine survived!
+                Assert.Equal(2, Coroutines.ActiveCount);
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "coroutine_non_serializable" && g.TypeName.Contains("MemoryStream"));
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "coroutine_non_serializable" && g.SampleField.Contains("waiting_on_skipped_coroutine"));
+
+                Time.s_FrameCount = 71;
+                Time.s_Time = 7.1;
+                Coroutines.Run(Coroutines.Phase.Update);
+
+                // SurvivorD MUST still hold the non-null shared list (re-captured after ChainA was pruned!).
+                Assert.Equal(2, host.SurvivorSawSharedCount);
+                // Open instance delegate (7*10=70) + closed static bound delegate (5+100=105) + live VisualElement ref!
+                Assert.Equal(175, host.DelegateSum);
+                Assert.Equal("Initial", host.UiLabelTextSeen);
+                Assert.Equal("UpdatedByCoroutine", liveLabel.text);
+            }
+            finally
+            {
+                Time.s_Time = origTime;
+                Time.s_FrameCount = origFrame;
+            }
+        }
+
+        [Fact]
+        public void UIDocument_PanelSettingsSwap_DisabledTransition_ChildParentUI_And_RemovedNamedSibling()
+        {
+            var settingsA = Track(ScriptableObject.CreateInstance<PanelSettings>());
+            var settingsB = Track(ScriptableObject.CreateInstance<PanelSettings>());
+            var assetA = Track(ScriptableObject.CreateInstance<VisualTreeAsset>());
+            var assetB = Track(ScriptableObject.CreateInstance<VisualTreeAsset>());
+
+            var parentGo = Track(new GameObject("ParentHud"));
+            var parentDoc = parentGo.AddComponent<UIDocument>();
+            parentDoc.panelSettings = settingsA;
+            parentDoc.visualTreeAsset = assetA;
+
+            var childGo = Track(new GameObject("ChildHud"));
+            childGo.transform.SetParent(parentGo.transform, false);
+            var childDoc = childGo.AddComponent<UIDocument>();
+            // Child inherits parent's PanelSettings via m_ParentUI.
+            Assert.NotNull(childDoc.rootVisualElement);
+
+            var badge = new Label("Badge T0") { name = "deleted-badge" };
+            var survivor = new Label("Survivor T0") { name = "survivor-label" };
+            parentDoc.rootVisualElement.Add(badge);
+            parentDoc.rootVisualElement.Add(survivor);
+
+            var disabledGo = Track(new GameObject("DisabledHud"));
+            var disabledDoc = disabledGo.AddComponent<UIDocument>();
+            disabledDoc.panelSettings = settingsA;
+            disabledDoc.enabled = false;
+            Assert.Null(disabledDoc.rootVisualElement);
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Mutate post-T0:
+            // 1. Swap BOTH visualTreeAsset AND panelSettings on parentDoc to settingsB/assetB.
+            parentDoc.visualTreeAsset = assetB;
+            parentDoc.panelSettings = settingsB;
+            Assert.Contains(parentDoc, settingsB.m_AttachedUIDocuments);
+            Assert.DoesNotContain(parentDoc, settingsA.m_AttachedUIDocuments);
+
+            // 2. Enable disabledDoc post-T0 so it attaches a root tree.
+            disabledDoc.enabled = true;
+            Assert.NotNull(disabledDoc.rootVisualElement);
+
+            // Restore!
+            PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            // Old settingsB MUST have detached parentDoc cleanly (no leak!), and settingsA re-attached!
+            Assert.Same(settingsA, parentDoc.panelSettings);
+            Assert.Same(assetA, parentDoc.visualTreeAsset);
+            Assert.DoesNotContain(parentDoc, settingsB.m_AttachedUIDocuments);
+            Assert.Contains(parentDoc, settingsA.m_AttachedUIDocuments);
+
+            // disabledDoc restored back to disabled & detached!
+            Assert.False(disabledDoc.enabled);
+            Assert.Null(disabledDoc.rootVisualElement);
+
+            // Child UIDocument stayed attached under parentDoc's root!
+            Assert.NotNull(childDoc.rootVisualElement);
+            Assert.Same(parentDoc.rootVisualElement, childDoc.rootVisualElement.hierarchy.parent);
+
+            // Now test removed named sibling fallback:
+            // Capture a clean snapshot with [badge("deleted-badge"), survivor("survivor-label")],
+            // remove badge post-T0 so survivor shifts into index 0, and verify restore does NOT
+            // overwrite survivor with badge's text!
+            var freshRoot = parentDoc.rootVisualElement;
+            freshRoot.Clear();
+            var badge2 = new Label("Badge T0") { name = "deleted-badge" };
+            var survivor2 = new Label("Survivor T0") { name = "survivor-label" };
+            freshRoot.Add(badge2);
+            freshRoot.Add(survivor2);
+            byte[] siblingSnap = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            freshRoot.Remove(badge2);
+            survivor2.text = "Survivor Mutated";
+            Assert.Equal(1, freshRoot.hierarchy.childCount);
+            Assert.Same(survivor2, freshRoot.hierarchy[0]);
+
+            PlayModeCheckpoint.Restore(siblingSnap, PlayModeCheckpoint.DefaultFlags);
+            Assert.Equal("Survivor T0", survivor2.text);
+        }
+
+        [Fact]
         public void LegacyAnimation_MidClipPlaybackState_RestoresExactTimeAndResumesPlaying()
         {
             // Regression test: legacy UnityEngine.Animation clips (e.g. intro camera zoom clips)
-            // that finish after T0 must rewind back to their exact T0 time/enabled/playing state
-            // and continue animating forward when restored.
+            // that finish after T0 must rewind back to their exact T0 time/enabled/playing state,
+            // clear stale culled time, and continue animating forward when restored.
             var go = Track(new GameObject("LegacyAnimHost"));
             var anim = go.AddComponent<Animation>();
             var clip = Track(new AnimationClip { name = "ZoomClip", legacy = true });
             clip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 2f, 10f));
             anim.AddClip(clip, "ZoomClip");
             anim.clip = clip;
-            anim.playAutomatically = false;
+            anim.playAutomatically = true;
             Assert.True(anim.Play("ZoomClip"));
+            anim.Step(0f); // clear initial m_Fresh tick (simulating mid-playback clip)
 
             // Advance to t=0.5s (mid-clip: x=2.5)
             var state = anim["ZoomClip"];
@@ -1412,7 +1553,10 @@ namespace UnityEngine.Tests
 
             byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
 
-            // Finish & stop clip post-T0 (x=10.0, isPlaying=false)
+            // Simulate post-T0 culled time accumulation AND finish/stop clip (x=10.0, isPlaying=false).
+            anim.cullingType = AnimationCullingType.BasedOnRenderers;
+            anim.Step(0.1f); // fresh step
+            anim.Step(0.75f); // culled time accumulated on invisible GO
             state.time = 2.0f;
             anim.Sample();
             anim.Stop();
@@ -1423,8 +1567,61 @@ namespace UnityEngine.Tests
 
             // Exact mid-clip playback state restored!
             Assert.True(anim.isPlaying);
+            Assert.Equal(AnimationCullingType.AlwaysAnimate, anim.cullingType);
             Assert.Equal(0.5f, anim["ZoomClip"].time, 3);
             Assert.Equal(2.5f, go.transform.localPosition.x, 2);
+
+            // Stepping forward by 0.25s must advance from 0.50s -> 0.75s (x=3.75), NOT jump by stale 0.75s culled time!
+            anim.Step(0.25f);
+            Assert.Equal(0.75f, anim["ZoomClip"].time, 3);
+            Assert.Equal(3.75f, go.transform.localPosition.x, 2);
+        }
+
+        [Fact]
+        public void CorruptUBCKv2_DuplicateCoroutineIdAndMidRestoreFailure_RejectWithoutLeakingShells()
+        {
+            double origTime = Time.s_Time;
+            int origFrame = Time.s_FrameCount;
+            try
+            {
+                Time.s_FrameCount = 10;
+                Time.s_Time = 1.0;
+
+                var go = Track(new GameObject("CorruptCoroHost"));
+                var host = go.AddComponent<CheckpointMixedCoroutinesBehaviour>();
+                host.GoodBeforeHandle = host.StartCoroutine(SimpleCoro());
+                var second = host.StartCoroutine(SimpleCoro());
+                Assert.NotNull(second);
+                Assert.Equal(2, Coroutines.ActiveCount);
+
+                byte[] validSnap = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+                // Patch Tier 2's trailing skipped-fields count (at the very end of the UBCK buffer,
+                // right AFTER ParseAndPreallocateCoroutines has preallocated all 2 shells!) to a
+                // huge invalid varint so Restore throws AFTER Step 4 -> finally block must discard
+                // all preallocated shells with 0 leaks in Coroutines.s_ByPtr!
+                byte[] corruptAfterPrealloc = (byte[])validSnap.Clone();
+                // Last 2 bytes of validSnap are skipCount=0, warnCount=0 inside the Tier 2 section.
+                // Corrupting skipCount to 120 causes ReadVarU32 string reads to hit EOF mid-Tier 2!
+                corruptAfterPrealloc[corruptAfterPrealloc.Length - 2] = 120;
+                Assert.Throws<InvalidDataException>(() => PlayModeCheckpoint.Restore(corruptAfterPrealloc, PlayModeCheckpoint.DefaultFlags));
+                Assert.Equal(0, Coroutines.ActiveCount);
+
+                // Sanity: restoring the untouched valid snapshot still succeeds cleanly!
+                PlayModeCheckpoint.Restore(validSnap, PlayModeCheckpoint.DefaultFlags);
+                Assert.Equal(2, Coroutines.ActiveCount);
+            }
+            finally
+            {
+                Time.s_Time = origTime;
+                Time.s_FrameCount = origFrame;
+            }
+
+            static IEnumerator SimpleCoro()
+            {
+                yield return null;
+                yield return null;
+            }
         }
 
         static int IndexOfBytes(byte[] haystack, byte[] needle)
@@ -1664,7 +1861,7 @@ namespace UnityEngine.Tests
 
         IEnumerator RealtimeRoutine()
         {
-            yield return new WaitForSecondsRealtime(0.5f);
+            yield return new WaitForSecondsRealtime(0.12f);
             RealtimeCompleted++;
         }
 
@@ -1762,6 +1959,82 @@ namespace UnityEngine.Tests
             yield return null;
             GoodAfterTicks++;
             ResumeOrder.Add("after");
+        }
+    }
+
+    public sealed class CheckpointDelegateTarget
+    {
+        public int Scale;
+        public int ComputeScaled(int x) => x * Scale;
+        public static int StaticOffset(CheckpointDelegateTarget self) => self.Scale + 100;
+    }
+
+    public sealed class CheckpointChainAndDelegateBehaviour : MonoBehaviour
+    {
+        public int SurvivorSawSharedCount;
+        public int DelegateSum;
+        public string UiLabelTextSeen;
+        Coroutine m_ChainB;
+        Coroutine m_BadC;
+
+        public void StartChainAndDelegates(Label liveLabel)
+        {
+            // Shared object created exclusively inside coroutines (not stored on MonoBehaviour):
+            // ChainA is started BEFORE SurvivorD, so ChainA defines ValManagedObject(shared)
+            // during pass 1 while SurvivorD emits ValManagedBackRef(shared).
+            // ChainA waits on ChainB -> BadC (MemoryStream fails), so both ChainA and ChainB
+            // get pruned; pass 2 must re-capture SurvivorD with a valid definition of shared!
+            var shared = new List<string> { "alpha", "beta" };
+
+            m_BadC = StartCoroutine(BadLeafRoutine());
+            m_ChainB = StartCoroutine(ChainBRoutine());
+            StartCoroutine(ChainARoutine(shared));
+            StartCoroutine(SurvivorDRoutine(shared));
+            StartCoroutine(DelegateAndUiRoutine(liveLabel));
+        }
+
+        IEnumerator BadLeafRoutine()
+        {
+            var s = new MemoryStream(new byte[] { 9, 8, 7 });
+            yield return null;
+            s.Dispose();
+        }
+
+        IEnumerator ChainBRoutine()
+        {
+            yield return m_BadC;
+        }
+
+        IEnumerator ChainARoutine(List<string> shared)
+        {
+            yield return m_ChainB;
+            GC.KeepAlive(shared);
+        }
+
+        IEnumerator SurvivorDRoutine(List<string> shared)
+        {
+            yield return null;
+            SurvivorSawSharedCount = shared != null ? shared.Count : -99;
+        }
+
+        IEnumerator DelegateAndUiRoutine(Label liveLabel)
+        {
+            var targetA = new CheckpointDelegateTarget { Scale = 10 };
+            var targetB = new CheckpointDelegateTarget { Scale = 5 };
+            // Open instance delegate (IsStatic=false, Target=null)
+            var openInst = (Func<CheckpointDelegateTarget, int, int>)Delegate.CreateDelegate(
+                typeof(Func<CheckpointDelegateTarget, int, int>),
+                typeof(CheckpointDelegateTarget).GetMethod(nameof(CheckpointDelegateTarget.ComputeScaled))!);
+            // Closed static delegate bound to first argument (IsStatic=true, Target=targetB)
+            var closedStatic = (Func<int>)Delegate.CreateDelegate(
+                typeof(Func<int>),
+                targetB,
+                typeof(CheckpointDelegateTarget).GetMethod(nameof(CheckpointDelegateTarget.StaticOffset))!);
+
+            yield return null;
+            DelegateSum = openInst(targetA, 7) + closedStatic();
+            UiLabelTextSeen = liveLabel.text;
+            liveLabel.text = "UpdatedByCoroutine";
         }
     }
 
