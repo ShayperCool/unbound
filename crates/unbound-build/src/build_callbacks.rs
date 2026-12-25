@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use unbound_compat::CompileMode;
 use unbound_project::Project;
-use unbound_yaml::Guid;
 
 /// Process-lifetime native callback table registered with CoreCLR's static `Native.s_Api`,
 /// matching `unbound_runtime::state::initialize`'s `'static` process lifetime so managed code
@@ -338,6 +337,9 @@ pub fn editor_plugins_mention_build_callbacks(
     false
 }
 
+use crate::pack::parse_meta_guid;
+use crate::pack::streaming::collect_additional_streaming_assets_rel;
+
 pub fn ensure_managed_runtime(
     slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<&unbound_host::ManagedRuntime> {
@@ -345,15 +347,6 @@ pub fn ensure_managed_runtime(
         *slot = Some(unbound_host::ManagedRuntime::start()?);
     }
     Ok(slot.as_ref().expect("managed runtime initialized"))
-}
-
-fn parse_meta_guid(meta_text: &str) -> Option<Guid> {
-    for line in meta_text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("guid:") {
-            return Guid::parse(rest.trim());
-        }
-    }
-    None
 }
 
 fn collect_scripts_by_assembly(
@@ -691,75 +684,15 @@ pub fn stage_additional_streaming_assets(
     entries: &[AdditionalStreamingAsset],
     streaming_assets_root: &Path,
 ) -> Result<usize> {
+    let collected = collect_additional_streaming_assets_rel(entries);
     let mut copied = 0usize;
-    for entry in entries {
-        if !entry.source_path.exists() {
-            continue;
+    for (rel_under_sa, src) in collected {
+        let dst = streaming_assets_root.join(rel_under_sa);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
         }
-        let target_base = if entry.target_relative_path.is_empty() {
-            streaming_assets_root.to_path_buf()
-        } else {
-            let normalized = entry.target_relative_path.replace('\\', "/");
-            let rel = Path::new(&normalized);
-            let mut safe = true;
-            for comp in rel.components() {
-                if !matches!(
-                    comp,
-                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                ) {
-                    safe = false;
-                    break;
-                }
-            }
-            if !safe {
-                continue;
-            }
-            streaming_assets_root.join(rel)
-        };
-        if entry.source_path.is_file() {
-            let dst = if entry.target_relative_path.is_empty() {
-                match entry.source_path.file_name() {
-                    Some(name) => target_base.join(name),
-                    None => continue,
-                }
-            } else {
-                target_base
-            };
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(&entry.source_path, &dst)?;
-            copied += 1;
-        } else if entry.source_path.is_dir() {
-            for item in walkdir::WalkDir::new(&entry.source_path)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !item.file_type().is_file() {
-                    continue;
-                }
-                let p = item.path();
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".meta"))
-                {
-                    continue;
-                }
-                let Ok(rel) = p.strip_prefix(&entry.source_path) else {
-                    continue;
-                };
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.starts_with("AddressablesLink/") {
-                    continue;
-                }
-                let dst = target_base.join(rel);
-                if let Some(parent) = dst.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::copy(p, &dst)?;
-                copied += 1;
-            }
-        }
+        fs::copy(&src, &dst)?;
+        copied += 1;
     }
     Ok(copied)
 }

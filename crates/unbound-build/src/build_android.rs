@@ -14,6 +14,29 @@ use crate::build_android_gradle::{
     self, AndroidDisplayManifestConfig, GradleProjectConfig, GradleSigningConfig,
     ManifestMergeOptions,
 };
+use crate::pack::docs::{
+    DocumentLoadOutcome, build_umesh_document_loader, extract_prefab_root_info,
+    is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
+};
+use crate::pack::models::{collect_scoped_model_db_entries, encode_imported_model_umesh};
+use crate::pack::shaders::{
+    extract_compute_kernel_pragmas, extract_packed_shader_metadata,
+    merge_precompiled_shader_headers,
+};
+use crate::pack::streaming::{
+    DEFAULT_UI_THEME_PATH, collect_additional_streaming_assets_rel,
+    collect_addressables_files_from_root, export_baked_ui_default_theme,
+    find_editor_resources_for_ui_theme,
+};
+use crate::pack::textures::{
+    ANDROID_TEXTURE_META_POLICY, encode_hdr_subresources_rgba16f, flatten_imported_subresources,
+    hdr_encoding_tag, is_all_subresources_opaque, parse_texture_meta,
+};
+use crate::pack::{
+    ESSENTIAL_PROJECT_SETTINGS_FILES, is_editor_path, is_excluded_player_assembly,
+    is_scripted_importer_meta, packed_asset_kind, parse_meta_guid, replace_packed_paths,
+    resolve_unity_source_path,
+};
 use android_incremental::{
     AAPT2_CACHE_FORMAT_VERSION, APK_PACK_CACHE_FORMAT_VERSION, DEX_CACHE_FORMAT_VERSION,
     IL_REWRITE_CACHE_FORMAT_VERSION, SCRIPTED_CACHE_FORMAT_VERSION, SurgicalSync,
@@ -4189,145 +4212,6 @@ fn discover_android_scenes_and_assets(
     ))
 }
 
-/// Reads the first `--- !u!<class> &<fileID>` header from a Unity YAML file (scanning only the
-/// leading 8 KiB) so Android does not need to open or parse every packed YAML file at startup.
-pub(crate) fn read_yaml_first_file_id(path: &Path) -> i64 {
-    use std::io::Read;
-    let Ok(mut file) = fs::File::open(path) else {
-        return 0;
-    };
-    let mut buf = [0u8; 8192];
-    let n = file.read(&mut buf).unwrap_or(0);
-    let text = String::from_utf8_lossy(&buf[..n]);
-    for line in text.lines() {
-        if let Some(idx) = line.find('&')
-            && line.starts_with("--- !u!")
-        {
-            let rest = &line[idx + 1..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit() && c != '-')
-                .unwrap_or(rest.len());
-            if let Ok(id) = rest[..end].parse::<i64>() {
-                return id;
-            }
-        }
-    }
-    0
-}
-
-/// Extracts the declared shader name and compact ShaderLab header from a `.shader` or
-/// `.shadergraph` source file, storing the header in `shader_headers`.
-pub(crate) fn extract_packed_shader_metadata(
-    asset_path: &Path,
-    shader_headers: &mut BTreeMap<String, String>,
-) -> Option<String> {
-    let ext = asset_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .unwrap_or_default();
-    if ext == "shadergraph" {
-        let stem = asset_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Graph");
-        let text = fs::read_to_string(asset_path).ok();
-        let name = crate::shader_precompile::declared_shadergraph_name_from_text(
-            asset_path,
-            text.as_deref(),
-        )
-        .unwrap_or_else(|| format!("Shader Graphs/{stem}"));
-        if let Some(text) = text {
-            shader_headers.entry(name.clone()).or_insert_with(|| {
-                crate::build_ios_assets::synthesize_shadergraph_header(&name, &text)
-            });
-        }
-        return Some(name);
-    }
-    if ext != "shader" {
-        return None;
-    }
-    let text = fs::read_to_string(asset_path).ok()?;
-    let name = unbound_shaders::shader_tags::declared_shader_name(&text)?
-        .trim()
-        .to_string();
-    if name.is_empty() {
-        return None;
-    }
-    shader_headers
-        .entry(name.clone())
-        .or_insert_with(|| crate::build_ios_assets::compact_shaderlab_header(&text));
-    Some(name)
-}
-
-/// Extracts `#pragma kernel ...` declarations from a `.compute` source file so Android's
-/// `ImportPackedComputeShader` can resolve kernel indices via `ComputeShader.FindKernel` without
-/// extracting raw HLSL source files.
-pub(crate) fn extract_compute_kernel_pragmas(path: &Path) -> String {
-    let Ok(text) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#pragma")
-            && rest.trim_start().starts_with("kernel")
-        {
-            out.push_str(trimmed);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// Populates compact ShaderLab headers (Properties, Tags, Pass render state, Fallback) for
-/// precompiled built-in and package shaders and `#pragma kernel` stubs for precompiled compute
-/// shaders stored in `shaders.ushader` so Android's managed `Shader` / `ComputeShader` objects
-/// expose their declared properties and kernels without shipping full shader source trees.
-pub(crate) fn merge_precompiled_shader_headers(
-    shader_bundle_path: &Path,
-    shader_headers: &mut BTreeMap<String, String>,
-) -> Result<()> {
-    let bytes = fs::read(shader_bundle_path)
-        .with_context(|| format!("reading {}", shader_bundle_path.display()))?;
-    let bundle = unbound_shaders::bundle::PrecompiledShaderBundle::decode(&bytes)
-        .with_context(|| format!("decoding {}", shader_bundle_path.display()))?;
-    for entry in &bundle.shaders {
-        if entry.name.is_empty() || shader_headers.contains_key(&entry.name) {
-            continue;
-        }
-        let header = crate::build_ios_assets::compact_shaderlab_header(&entry.stripped_shaderlab);
-        if !header.is_empty() {
-            shader_headers.insert(entry.name.clone(), header);
-        }
-    }
-    let mut compute_kernels_by_file: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for k in &bundle.compute_kernels {
-        if !k.file.is_empty() && !k.kernel.is_empty() {
-            compute_kernels_by_file
-                .entry(k.file.as_str())
-                .or_default()
-                .insert(k.kernel.as_str());
-        }
-    }
-    for (file, kernels) in compute_kernels_by_file {
-        if shader_headers.contains_key(file) {
-            continue;
-        }
-        let mut stub = String::new();
-        for kernel in kernels {
-            stub.push_str("#pragma kernel ");
-            stub.push_str(kernel);
-            stub.push('\n');
-        }
-        if !stub.is_empty() {
-            shader_headers.insert(file.to_string(), stub);
-        }
-    }
-    Ok(())
-}
-
-const ANDROID_DEFAULT_UI_THEME_PATH: &str = "StyleSheets/Generated/Default.tss.asset";
 const ANDROID_UI_THEME_CACHE_VERSION: u32 = 1;
 
 /// Caches and returns the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) for
@@ -4336,23 +4220,15 @@ fn stage_android_ui_default_theme_cached(
     project: &Project,
     cache_dir: &Path,
 ) -> Result<Option<PathBuf>> {
-    let editor_res = project
-        .install
-        .data
-        .join("Resources/unity editor resources");
-    if !editor_res.is_file() {
-        tracing::warn!(
-            "skipping baked UI Toolkit default theme for Android: {} not found",
-            editor_res.display()
-        );
+    let Some(editor_res) = find_editor_resources_for_ui_theme(project, "Android") else {
         return Ok(None);
-    }
+    };
     let src_hash = android_incremental::hash_file_blake3(&editor_res)?;
     let mut h = blake3::Hasher::new();
     h.update(&ANDROID_UI_THEME_CACHE_VERSION.to_le_bytes());
     hash_len_prefixed(&mut h, b"android_ui_default_theme");
     hash_len_prefixed(&mut h, project.version.to_string().as_bytes());
-    hash_len_prefixed(&mut h, ANDROID_DEFAULT_UI_THEME_PATH.as_bytes());
+    hash_len_prefixed(&mut h, DEFAULT_UI_THEME_PATH.as_bytes());
     hash_len_prefixed(&mut h, src_hash.as_bytes());
     let key = h.finalize().to_hex().to_string();
 
@@ -4361,11 +4237,8 @@ fn stage_android_ui_default_theme_cached(
         return Ok(Some(cache_file));
     }
 
-    let bytes = unbound_runtime::editor_resources::export_baked_subset(
-        &project.install.data,
-        &[ANDROID_DEFAULT_UI_THEME_PATH],
-    )
-    .context("exporting baked UI Toolkit default theme subset for Android")?;
+    let bytes = export_baked_ui_default_theme(project)
+        .context("exporting baked UI Toolkit default theme subset for Android")?;
     android_incremental::atomic_write_bytes(&cache_file, &bytes)?;
     println!(
         "Baked Android UI Toolkit default theme subset ({:.1} KB)",
@@ -4378,36 +4251,16 @@ fn stage_android_ui_default_theme_cached(
 /// (textures, `.mat` materials, and `.mask` `AvatarMask` file contents), using length-framed fields
 /// so unrelated `.cs` / `.unity` changes never invalidate `.umesh` caches while `.mask` content edits do.
 fn compute_android_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
-    let mut entries: Vec<(&str, String, Option<PathBuf>)> = db
-        .iter()
-        .filter(|a| !a.is_folder)
-        .filter_map(|a| {
-            let ext = a
-                .file
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let is_mask = ext == "mask";
-            let is_tex_or_mat = ext == "mat" || packed_asset_kind(&a.file) == "texture";
-            (is_mask || is_tex_or_mat).then(|| {
-                (
-                    a.path.as_str(),
-                    a.guid.to_string(),
-                    is_mask.then(|| a.file.clone()),
-                )
-            })
-        })
-        .collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let entries =
+        collect_scoped_model_db_entries(db, |file, _| packed_asset_kind(file) == "texture");
     let mut h = blake3::Hasher::new();
     h.update(b"android-model-db-v3");
     h.update(&(entries.len() as u64).to_le_bytes());
-    for (p, g, mask_path) in entries {
-        hash_len_prefixed(&mut h, p.as_bytes());
-        hash_len_prefixed(&mut h, g.as_bytes());
-        if let Some(mp) = mask_path {
-            match android_incremental::hash_file_blake3(&mp) {
+    for entry in entries {
+        hash_len_prefixed(&mut h, entry.unity_path.as_bytes());
+        hash_len_prefixed(&mut h, entry.guid.as_bytes());
+        if let Some(mp) = entry.mask_file {
+            match android_incremental::hash_file_blake3(mp) {
                 Ok(mask_hash) => {
                     h.update(&[1u8]);
                     hash_len_prefixed(&mut h, mask_hash.as_bytes());
@@ -4463,21 +4316,6 @@ fn android_tex_cache_key(
     hash_len_prefixed(&mut hasher, source_hash.as_bytes());
     hash_len_prefixed(&mut hasher, meta_bytes);
     hasher.finalize().to_hex().to_string()
-}
-
-/// Excludes Editor-only and test-framework assemblies from Android player builds so runtime
-/// reflection does not trip on missing `nunit.framework` or `UnityEditor` dependencies.
-pub(crate) fn is_excluded_player_assembly(name: &str) -> bool {
-    let lower = name.trim_end_matches(".dll").to_ascii_lowercase();
-    lower == "nunit.framework"
-        || lower == "unityengine.testrunner"
-        || lower == "unityeditor.testrunner"
-        || lower == "unity.performancetesting"
-        || lower.ends_with(".editor")
-        || lower.ends_with(".tests")
-        || lower.ends_with(".test")
-        || lower.ends_with(".testframework")
-        || lower.starts_with("unityeditor")
 }
 
 /// Imports reachable `.fbx`/`.obj`/`.dae` models on the host into compact `.umesh` binary blobs
@@ -4588,38 +4426,11 @@ fn bake_android_models_incremental(
                 let imported = importer
                     .import(&job.source_path, &source_bytes, &meta_val)
                     .with_context(|| format!("importing model {}", job.unity_path))?;
-                let docs =
-                    unbound_runtime::models::documents(job.guid, &job.unity_path, &imported, &db);
-                let main_file_id = docs
-                    .iter()
-                    .find(|d| d.class_id == 1)
-                    .or_else(|| docs.first())
-                    .map(|d| d.file_id)
-                    .unwrap_or(919132149155446097);
-                let docs_blob = unbound_scene::encode_documents(&docs);
-                let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
-                for mesh in &imported.meshes {
-                    let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
-                        mesh,
-                        imported.settings.is_readable,
-                    ))?;
-                    let payload = unbound_bundle::umesh::encode_binary_mesh(
-                        &unbound_bundle::umesh::BinaryMeshInput {
-                            positions: &mesh.positions,
-                            normals: &mesh.normals,
-                            tangents: &mesh.tangents,
-                            colors: &mesh.colors,
-                            uvs: &mesh.uvs,
-                            submeshes: &mesh.submeshes,
-                            meta_json: &meta_json,
-                        },
-                    )?;
-                    mesh_payloads.push(payload);
-                }
                 let encoded =
-                    unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
-                android_incremental::atomic_write_bytes(&cache_file, &encoded)?;
-                main_file_id
+                    encode_imported_model_umesh(job.guid, &job.unity_path, &imported, db, false)?
+                        .expect("skip_if_empty_docs=false always returns Some");
+                android_incremental::atomic_write_bytes(&cache_file, &encoded.bytes)?;
+                encoded.main_file_id
             };
             let new_pack_path = format!("{}.umesh", job.old_pack_path);
             Ok((
@@ -4649,15 +4460,7 @@ fn bake_android_models_incremental(
             }
         }
     }
-    if !replaced.is_empty() {
-        for p in packed_assets.iter_mut() {
-            if let Some(new_p) = replaced.get(p) {
-                *p = new_p.clone();
-            }
-        }
-        packed_assets.sort();
-        packed_assets.dedup();
-    }
+    replace_packed_paths(packed_assets, &replaced);
     if baked > 0 {
         println!(
             "Baked {baked} model(s) into Android .umesh blobs ({} cached)",
@@ -4777,25 +4580,7 @@ fn bake_android_yaml_documents_incremental(
         })
         .collect();
 
-    let by_guid = Arc::new(by_guid);
-    let loader = {
-        let map = by_guid.clone();
-        unbound_scene::DocumentLoader::new(move |g: Guid| map.get(&g).cloned()).with_synthesizer(
-            Box::new(|_g: Guid, file: &Path| {
-                if !file
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
-                {
-                    return None;
-                }
-                Some(
-                    unbound_bundle::umesh::read_docs_blob_from_file(file)
-                        .and_then(|blob| unbound_scene::decode_documents(&blob)),
-                )
-            }),
-        )
-    };
+    let loader = build_umesh_document_loader(Arc::new(by_guid));
 
     let cached_hits = AtomicUsize::new(0);
 
@@ -4826,14 +4611,14 @@ fn bake_android_yaml_documents_incremental(
                     .produced_udoc
                     .then(|| (idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path));
             }
-            let (docs, dep_guids, cacheable) = match loader.load_with_deps(&src) {
-                Ok((d, deps)) if !d.is_empty() => (d, deps, true),
-                Ok((_, deps)) => (unbound_scene::read_documents(&src).ok()?, deps, true),
-                Err(_) => (unbound_scene::read_documents(&src).ok()?, Vec::new(), false),
-            };
-            if docs.is_empty() {
+            let DocumentLoadOutcome::Loaded {
+                docs,
+                dep_guids,
+                deps_tracked: cacheable,
+            } = load_documents_with_fallback(&loader, &src)
+            else {
                 return None;
-            }
+            };
             let encoded =
                 unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
             if cacheable {
@@ -4939,14 +4724,14 @@ fn bake_android_yaml_documents_incremental(
                 });
             }
 
-            let (docs, dep_guids, cacheable) = match loader.load_with_deps(&src) {
-                Ok((d, deps)) if !d.is_empty() => (d, deps, true),
-                Ok((_, deps)) => (unbound_scene::read_documents(&src).ok()?, deps, true),
-                Err(_) => (unbound_scene::read_documents(&src).ok()?, Vec::new(), false),
-            };
-            if docs.is_empty() {
+            let DocumentLoadOutcome::Loaded {
+                docs,
+                dep_guids,
+                deps_tracked: cacheable,
+            } = load_documents_with_fallback(&loader, &src)
+            else {
                 return None;
-            }
+            };
             let mut deps: Vec<(String, Option<String>)> = dep_guids
                 .into_iter()
                 .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
@@ -4956,10 +4741,7 @@ fn bake_android_yaml_documents_incremental(
 
             // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML so the
             // `lighting-data` native RPC can read them with the shared YAML/binary parser.
-            if docs.iter().any(|d| {
-                d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
-                    || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
-            }) {
+            if is_lighting_or_probes_doc(&docs) {
                 if cacheable {
                     let meta = UdocCacheEntryMeta {
                         format_version: UDOC_CACHE_FORMAT_VERSION,
@@ -4982,17 +4764,7 @@ fn bake_android_yaml_documents_incremental(
             }
 
             let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
-                if let Some((fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
-                    let stem = Path::new(&unity_path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    let custom_name =
-                        (!root_name.is_empty() && root_name != stem).then(|| root_name.to_string());
-                    (fid, custom_name)
-                } else {
-                    (0, None)
-                }
+                extract_prefab_root_info(&unity_path, &docs)
             } else {
                 (0, None)
             };
@@ -5055,15 +4827,7 @@ fn bake_android_yaml_documents_incremental(
         replaced.insert(item.old_pack, item.new_pack);
         baked_assets += 1;
     }
-    if !replaced.is_empty() {
-        for p in packed_assets.iter_mut() {
-            if let Some(new_p) = replaced.get(p) {
-                *p = new_p.clone();
-            }
-        }
-        packed_assets.sort();
-        packed_assets.dedup();
-    }
+    replace_packed_paths(packed_assets, &replaced);
     if baked_scenes > 0 || baked_assets > 0 {
         println!(
             "Baked {baked_scenes} scene(s) and {baked_assets} YAML asset(s) into Android .udoc binaries ({} cached)",
@@ -5194,13 +4958,6 @@ fn compress_android_textures_incremental(
     let measured_import_encoders =
         unbound_compat::TextureCompressionRules::for_version(project.version)
             .measured_import_encoders;
-    let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
-        match enc {
-            unbound_compat::HdrEncoding::Native => 0,
-            unbound_compat::HdrEncoding::DoubleLdr => 1,
-            unbound_compat::HdrEncoding::Rgbm => 2,
-        }
-    };
 
     fn has_psd_magic(path: &Path) -> bool {
         let Ok(mut f) = fs::File::open(path) else {
@@ -5425,7 +5182,7 @@ fn compress_android_textures_incremental(
                     let tw = top.width.max(1);
                     let th = top.height.max(1);
                     let (dim, layer_count, mip_count, flat_subs) =
-                        match crate::build_ios_assets::flatten_imported_subresources(&imported) {
+                        match flatten_imported_subresources(&imported) {
                             Ok(v) => v,
                             Err(err) => {
                                 tracing::warn!(
@@ -5442,21 +5199,7 @@ fn compress_android_textures_incremental(
 
                     if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
                         // Preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3).
-                        let mut subs = Vec::with_capacity(flat_subs.len());
-                        let mut total_bytes = 0usize;
-                        for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                            let half = unbound_bundle::utex::rgba32f_to_rgba16f(slice_data);
-                            total_bytes += half.len();
-                            subs.push((mw, mh, half));
-                        }
-                        total_rgba_bytes.fetch_add(
-                            (tw as usize) * (th as usize) * 8 * (layer_count as usize),
-                            Ordering::Relaxed,
-                        );
-                        total_compressed_bytes.fetch_add(total_bytes, Ordering::Relaxed);
-                        match unbound_bundle::utex::encode_layered(
-                            UtexFormat::Rgba16F,
-                            false,
+                        match encode_hdr_subresources_rgba16f(
                             dim,
                             tw,
                             th,
@@ -5466,9 +5209,16 @@ fn compress_android_textures_incremental(
                             wrap_v,
                             wrap_w,
                             filter_mode,
-                            &subs,
+                            &flat_subs,
                         ) {
-                            Ok(b) => b,
+                            Ok((b, total_bytes)) => {
+                                total_rgba_bytes.fetch_add(
+                                    (tw as usize) * (th as usize) * 8 * (layer_count as usize),
+                                    Ordering::Relaxed,
+                                );
+                                total_compressed_bytes.fetch_add(total_bytes, Ordering::Relaxed);
+                                b
+                            }
                             Err(err) => {
                                 tracing::warn!(
                                     "Android HDR .utex encode failed for {}: {err:#}",
@@ -5478,9 +5228,7 @@ fn compress_android_textures_incremental(
                             }
                         }
                     } else {
-                        let opaque = flat_subs
-                            .iter()
-                            .all(|&(_, _, _, d)| d.chunks_exact(4).all(|p| p[3] == 255));
+                        let opaque = is_all_subresources_opaque(&flat_subs);
                         let can_block_compress = dim != UtexDimension::Tex3D
                             && mode != AndroidTextureCompression::None
                             && !job.uncompressed
@@ -5694,15 +5442,7 @@ fn compress_android_textures_incremental(
         replaced.insert(old_pack, new_pack);
         compressed_count += 1;
     }
-    if !replaced.is_empty() {
-        for p in packed_assets.iter_mut() {
-            if let Some(new_p) = replaced.get(p) {
-                *p = new_p.clone();
-            }
-        }
-        packed_assets.sort();
-        packed_assets.dedup();
-    }
+    replace_packed_paths(packed_assets, &replaced);
     if compressed_count > 0 {
         let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         let gpu_mb = total_compressed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -5758,20 +5498,6 @@ fn compress_android_textures(
     Ok(())
 }
 
-/// Resolves a Unity asset path (`Assets/...` or `Packages/<name>/...`) to its source file on disk.
-pub(crate) fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
-    if let Some(rest) = unity_path.strip_prefix("Packages/")
-        && let Some((pkg_name, rel)) = rest.split_once('/')
-        && let Some(pkg) = project.packages.iter().find(|p| {
-            p.name == pkg_name
-                || (p.virtual_path_alias() && p.replaces.as_deref() == Some(pkg_name))
-        })
-    {
-        return pkg.root.join(rel);
-    }
-    project.root.join(unity_path)
-}
-
 fn stage_additional_android_streaming_assets_into_sync(
     entries: &[crate::build_callbacks::AdditionalStreamingAsset],
     stage_sync: &mut SurgicalSync,
@@ -5780,78 +5506,16 @@ fn stage_additional_android_streaming_assets_into_sync(
     if entries.is_empty() {
         return Ok(0);
     }
+    let collected = collect_additional_streaming_assets_rel(entries);
     let mut existing: BTreeSet<String> = packed_assets.iter().cloned().collect();
     let mut staged = 0usize;
-    for entry in entries {
-        if !entry.source_path.exists() {
-            continue;
+    for (rel_under_sa, src_path) in collected {
+        let pack_rel = format!("assets/Assets/StreamingAssets/{rel_under_sa}");
+        stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), &src_path)?;
+        if existing.insert(pack_rel.clone()) {
+            packed_assets.push(pack_rel);
         }
-        let target_rel_prefix = if entry.target_relative_path.is_empty() {
-            String::new()
-        } else {
-            let normalized = entry.target_relative_path.replace('\\', "/");
-            let rel = Path::new(&normalized);
-            let safe = rel.components().all(|c| {
-                matches!(
-                    c,
-                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                )
-            });
-            if !safe {
-                continue;
-            }
-            normalized.trim_start_matches("./").to_string()
-        };
-        if entry.source_path.is_file() {
-            let rel_under_sa = if target_rel_prefix.is_empty() {
-                match entry.source_path.file_name().and_then(|n| n.to_str()) {
-                    Some(name) => name.to_string(),
-                    None => continue,
-                }
-            } else {
-                target_rel_prefix
-            };
-            let pack_rel = format!("assets/Assets/StreamingAssets/{rel_under_sa}");
-            stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), &entry.source_path)?;
-            if existing.insert(pack_rel.clone()) {
-                packed_assets.push(pack_rel);
-            }
-            staged += 1;
-        } else if entry.source_path.is_dir() {
-            for item in WalkDir::new(&entry.source_path)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !item.file_type().is_file() {
-                    continue;
-                }
-                let p = item.path();
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".meta"))
-                {
-                    continue;
-                }
-                let Ok(rel) = p.strip_prefix(&entry.source_path) else {
-                    continue;
-                };
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.starts_with("AddressablesLink/") {
-                    continue;
-                }
-                let rel_under_sa = if target_rel_prefix.is_empty() {
-                    rel_str
-                } else {
-                    format!("{target_rel_prefix}/{rel_str}")
-                };
-                let pack_rel = format!("assets/Assets/StreamingAssets/{rel_under_sa}");
-                stage_sync.add_file(&format!("assets/unbound/{pack_rel}"), p)?;
-                if existing.insert(pack_rel.clone()) {
-                    packed_assets.push(pack_rel);
-                }
-                staged += 1;
-            }
-        }
+        staged += 1;
     }
     if staged > 0 {
         packed_assets.sort();
@@ -5878,29 +5542,7 @@ fn collect_addressables_files(
     } else {
         return Ok(Vec::new());
     };
-    let mut files = Vec::new();
-    for entry in WalkDir::new(&src_root).into_iter().filter_map(|e| e.ok()) {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let p = entry.path();
-        if p.file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.ends_with(".meta"))
-        {
-            continue;
-        }
-        let Ok(rel) = p.strip_prefix(&src_root) else {
-            continue;
-        };
-        let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if rel_str.starts_with("AddressablesLink/") {
-            continue;
-        }
-        files.push((rel_str, p.to_path_buf()));
-    }
-    files.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(files)
+    collect_addressables_files_from_root(&src_root)
 }
 
 /// Schedules prebuilt Addressables data into `stage_sync` at
@@ -5955,15 +5597,6 @@ fn stage_addressables(
     }
     packed_assets.sort();
     Ok(count)
-}
-
-/// Returns true when `<asset>.meta` declares a `ScriptedImporter` (commonly used for custom
-/// text/certificate/config extensions that emit a `TextAsset` or `ScriptableObject` in Unity builds).
-pub(crate) fn is_scripted_importer_meta(asset_path: &Path) -> bool {
-    let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
-    fs::read_to_string(&meta_path)
-        .ok()
-        .is_some_and(|t| t.contains("\nScriptedImporter:") || t.starts_with("ScriptedImporter:"))
 }
 
 #[derive(Deserialize)]
@@ -6420,93 +6053,42 @@ fn parse_packed_texture_meta(
     asset_path: &Path,
     lighting: unbound_compat::LightingEncodings,
 ) -> Option<PackedTextureMeta> {
-    let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
-    let meta_text = fs::read_to_string(&meta_path).ok()?;
-    let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
-    let settings = unbound_assets::texture::TextureSettings::read(&meta, "Android");
-    let mut sprites = Vec::new();
-    let mut secondary_textures = Vec::new();
-    if let Some(imp) = meta.get("TextureImporter") {
-        let is_sprite = settings.texture_type == unbound_assets::texture::TextureType::Sprite;
-        if is_sprite {
-            let dims = fs::read(asset_path)
-                .ok()
-                .and_then(|bytes| unbound_assets::texture::guid_only_image_size(asset_path, &bytes))
-                .unwrap_or((1, 1));
-            let tex_name = asset_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("");
-            let defs =
-                unbound_assets::sprite::read_sprites(imp, &settings.sprite, tex_name, dims, dims);
-            let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
-            if let Some(first) = defs.first() {
-                secondary_textures = first
-                    .secondary_textures
-                    .iter()
-                    .map(|t| PackedSecondaryTexture {
-                        name: t.name.clone(),
-                        guid: t.guid.clone(),
-                    })
-                    .collect();
-            }
-            sprites.reserve(defs.len());
-            for d in defs {
-                sprites.push(PackedSpriteMeta {
-                    file_id: d.file_id,
-                    name: d.name,
-                    sprite_id: d.sprite_id,
-                    rect: [d.rect.x, d.rect.y, d.rect.width, d.rect.height],
-                    pivot: d.pivot,
-                    border: d.border,
-                    pixels_per_unit: d.pixels_per_unit,
-                    mesh_type: d.mesh_type as i32,
-                    polygon: is_polygon,
-                });
-            }
-        }
-    }
-    let is_cubemap = settings.shape == unbound_assets::texture::TextureShape::Cube;
-    let hdr_encoding = settings.resolve_hdr_encoding(lighting);
-    let is_hdr_source = asset_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("exr") || e.eq_ignore_ascii_case("hdr"));
-    let usage_mode = match settings.texture_type {
-        unbound_assets::texture::TextureType::NormalMap => {
-            unbound_assets::texture::usage_mode::NORMALMAP_PLAIN
-        }
-        unbound_assets::texture::TextureType::Lightmap => match hdr_encoding {
-            unbound_compat::HdrEncoding::DoubleLdr => {
-                unbound_assets::texture::usage_mode::LIGHTMAP_DOUBLE_LDR
-            }
-            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::LIGHTMAP_RGBM,
-            unbound_compat::HdrEncoding::Native => 0,
-        },
-        _ if is_cubemap && is_hdr_source => match hdr_encoding {
-            unbound_compat::HdrEncoding::DoubleLdr => {
-                unbound_assets::texture::usage_mode::DOUBLE_LDR
-            }
-            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::RGBM,
-            unbound_compat::HdrEncoding::Native => 0,
-        },
-        _ => 0,
-    };
+    let parsed = parse_texture_meta(asset_path, lighting, ANDROID_TEXTURE_META_POLICY)?;
     Some(PackedTextureMeta {
-        srgb: settings.srgb,
-        filter_mode: settings.filter as i32,
-        wrap_u: settings.wrap_u as i32,
-        wrap_v: settings.wrap_v as i32,
-        wrap_w: settings.wrap_w as i32,
-        aniso_level: settings.aniso,
-        readable: settings.is_readable,
-        alpha_is_transparency: settings.alpha_is_transparency
-            && settings.format_alpha != Some(false),
-        is_cubemap,
-        usage_mode,
-        ignore_mipmap_limit: settings.ignore_mipmap_limit,
-        sprites,
-        secondary_textures,
+        srgb: parsed.srgb,
+        filter_mode: parsed.filter_mode,
+        wrap_u: parsed.wrap_u,
+        wrap_v: parsed.wrap_v,
+        wrap_w: parsed.wrap_w,
+        aniso_level: parsed.aniso_level,
+        readable: parsed.readable,
+        alpha_is_transparency: parsed.alpha_is_transparency,
+        is_cubemap: parsed.is_cubemap,
+        usage_mode: parsed.usage_mode,
+        ignore_mipmap_limit: parsed.ignore_mipmap_limit,
+        sprites: parsed
+            .sprites
+            .into_iter()
+            .map(|s| PackedSpriteMeta {
+                file_id: s.file_id,
+                name: s.name,
+                sprite_id: s.sprite_id,
+                rect: s.rect,
+                pivot: s.pivot,
+                border: s.border,
+                pixels_per_unit: s.pixels_per_unit,
+                mesh_type: s.mesh_type,
+                polygon: s.polygon,
+            })
+            .collect(),
+        secondary_textures: parsed
+            .secondary_textures
+            .into_iter()
+            .map(|t| PackedSecondaryTexture {
+                name: t.name,
+                guid: t.guid,
+            })
+            .collect(),
     })
 }
 
@@ -6528,20 +6110,9 @@ fn stage_project_settings_into_sync(
     stage_sync: &mut SurgicalSync,
     packed_assets: &mut Vec<String>,
 ) -> Result<ProjectRuntimeSettings> {
-    const FILES: &[&str] = &[
-        "TagManager.asset",
-        "Physics2DSettings.asset",
-        "DynamicsManager.asset",
-        "AudioManager.asset",
-        "TimeManager.asset",
-        "GraphicsSettings.asset",
-        "QualitySettings.asset",
-        "InputManager.asset",
-        "ProjectSettings.asset",
-    ];
     let src_dir = project_root.join("ProjectSettings");
     if src_dir.is_dir() {
-        for name in FILES {
+        for name in ESSENTIAL_PROJECT_SETTINGS_FILES {
             let src = src_dir.join(name);
             if src.is_file() {
                 let rel = format!("ProjectSettings/{name}");
@@ -6626,64 +6197,6 @@ fn stage_project_settings_into_sync(
     }
 
     Ok(out)
-}
-
-pub(crate) fn packed_asset_kind(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("prefab") => "prefab",
-        Some("unity") => "scene",
-        Some(
-            "mat" | "asset" | "controller" | "anim" | "overridecontroller" | "physicmaterial"
-            | "physicsmaterial" | "physicsmaterial2d" | "mixer" | "spriteatlas" | "spriteatlasv2"
-            | "lighting" | "rendertexture" | "flare" | "guiskin" | "fontsettings" | "terrainlayer"
-            | "playable" | "signal" | "mask" | "brush" | "cubemap" | "shadervariants" | "giparams",
-        ) => "yaml",
-        Some(
-            "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "psd" | "tif" | "tiff" | "exr" | "hdr"
-            | "webp" | "iff" | "pict" | "dds" | "ktx" | "astc",
-        ) => "texture",
-        Some(
-            "txt" | "json" | "xml" | "bytes" | "yaml" | "yml" | "csv" | "html" | "htm" | "fnt"
-            | "md",
-        ) => "text",
-        Some("shader" | "cginc" | "hlsl" | "shadergraph") => "shader",
-        Some("compute") => "compute",
-        Some("vfx" | "vfxoperator" | "vfxblock") => "vfx",
-        Some("raytrace") => "raytrace",
-        Some("uxml") => "uxml",
-        Some("uss") => "uss",
-        Some("tss") => "tss",
-        Some("wav" | "ogg" | "mp3" | "aiff" | "aif" | "flac" | "mod" | "it" | "s3m" | "xm") => {
-            "audio"
-        }
-        Some("mp4" | "webm" | "mov" | "m4v") => "video",
-        Some("ttf" | "otf" | "ttc" | "dfont") => "font",
-        Some("fbx" | "obj" | "dae" | "3ds" | "blend" | "glb" | "gltf") => "model",
-        Some("cs") => "script",
-        _ => "unknown",
-    }
-}
-
-pub(crate) fn is_editor_path(path: &Path) -> bool {
-    path.components().any(|c| {
-        c.as_os_str()
-            .to_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("Editor"))
-    })
-}
-
-pub(crate) fn parse_meta_guid(meta_text: &str) -> Option<Guid> {
-    for line in meta_text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("guid:") {
-            return Guid::parse(rest.trim());
-        }
-    }
-    None
 }
 
 fn extract_camera_clear_color(scene_yaml: &str) -> Option<[f32; 4]> {

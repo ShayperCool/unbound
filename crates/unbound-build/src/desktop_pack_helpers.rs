@@ -14,8 +14,11 @@ use crate::build_desktop::desktop_incremental::{
     write_cache_bytes_atomic,
 };
 use crate::build_desktop::{
-    DesktopPackResult, is_desktop_shader_source, scan_yaml_guid_references,
-    stage_desktop_asset_entry,
+    DesktopPackResult, is_desktop_shader_source, stage_desktop_asset_entry,
+};
+use crate::pack::docs::scan_yaml_guid_references;
+use crate::pack::streaming::{
+    DEFAULT_UI_THEME_PATH, export_baked_ui_default_theme, find_editor_resources_for_ui_theme,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -441,8 +444,6 @@ pub(crate) fn apply_baked_sico_assets(
     Ok(hierarchy_overrides)
 }
 
-const DEFAULT_UI_THEME_PATH: &str = "StyleSheets/Generated/Default.tss.asset";
-
 /// Returns true when a Unity asset path indicates the project uses UI Toolkit (`.tss`, `.uss`,
 /// `.uxml`, or `PanelSettings`).
 pub(crate) fn is_ui_toolkit_asset_path(unity_path: &str) -> bool {
@@ -468,17 +469,9 @@ pub(crate) fn stage_ui_default_theme_incremental(
     if !uses_uitk {
         return Ok(false);
     }
-    let editor_res = project
-        .install
-        .data
-        .join("Resources/unity editor resources");
-    if !editor_res.is_file() {
-        tracing::warn!(
-            "skipping baked UI Toolkit default theme: {} not found",
-            editor_res.display()
-        );
+    let Some(editor_res) = find_editor_resources_for_ui_theme(project, "Desktop") else {
         return Ok(false);
-    }
+    };
     let dest = data_dir.join(unbound_runtime::editor_resources::BAKED_UI_THEME_REL_PATH);
     let src_hash = hash_file_blake3(&editor_res)?;
     let mut h = blake3::Hasher::new();
@@ -502,11 +495,7 @@ pub(crate) fn stage_ui_default_theme_incremental(
         return Ok(true);
     }
 
-    let bytes = unbound_runtime::editor_resources::export_baked_subset(
-        &project.install.data,
-        &[DEFAULT_UI_THEME_PATH],
-    )
-    .context("exporting baked UI Toolkit default theme subset")?;
+    let bytes = export_baked_ui_default_theme(project)?;
     let _ = write_cache_bytes_atomic(&cache_file, &bytes);
     sync.sync_file_from_bytes(&dest, &bytes, Some(input_key), false)?;
     println!(
@@ -526,22 +515,10 @@ pub(crate) fn stage_ui_default_theme_if_needed(
     if !uses_uitk {
         return Ok(false);
     }
-    let editor_res = project
-        .install
-        .data
-        .join("Resources/unity editor resources");
-    if !editor_res.is_file() {
-        tracing::warn!(
-            "skipping baked UI Toolkit default theme: {} not found",
-            editor_res.display()
-        );
+    if find_editor_resources_for_ui_theme(project, "standalone").is_none() {
         return Ok(false);
     }
-    let bytes = unbound_runtime::editor_resources::export_baked_subset(
-        &project.install.data,
-        &[DEFAULT_UI_THEME_PATH],
-    )
-    .context("exporting baked UI Toolkit default theme subset")?;
+    let bytes = export_baked_ui_default_theme(project)?;
     let dest = data_dir.join(unbound_runtime::editor_resources::BAKED_UI_THEME_REL_PATH);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;

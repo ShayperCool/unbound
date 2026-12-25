@@ -8,6 +8,13 @@ use crate::ios_incremental::{
     sync_file_from_cache_if_changed, write_bytes_if_changed, write_file_atomic,
     write_str_if_changed,
 };
+use crate::pack::docs::{extract_prefab_root_info, is_lighting_or_probes_doc};
+use crate::pack::models::{collect_scoped_model_db_entries, encode_imported_model_umesh};
+use crate::pack::shaders::{
+    compact_shaderlab_header, merge_precompiled_shader_headers, synthesize_shadergraph_header,
+};
+use crate::pack::textures::{flatten_imported_subresources, hdr_encoding_tag};
+use crate::pack::{ESSENTIAL_PROJECT_SETTINGS_FILES, parse_meta_guid};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -67,14 +74,6 @@ impl IosTexturePackContext {
             )
             .measured_import_encoders,
         }
-    }
-}
-
-fn hdr_encoding_tag(enc: unbound_compat::HdrEncoding) -> u8 {
-    match enc {
-        unbound_compat::HdrEncoding::Native => 0,
-        unbound_compat::HdrEncoding::DoubleLdr => 1,
-        unbound_compat::HdrEncoding::Rgbm => 2,
     }
 }
 
@@ -529,16 +528,7 @@ fn collect_reachable_assets(
 }
 
 fn extract_meta_guid(text: &str) -> Option<String> {
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("guid:") {
-            let g = rest.trim();
-            if g.len() == 32 && g.bytes().all(|b| b.is_ascii_hexdigit()) {
-                return Some(g.to_ascii_lowercase());
-            }
-        }
-    }
-    None
+    parse_meta_guid(text).map(|g| g.to_string())
 }
 
 /// Descriptor for a reachable project asset whose `.meta` selects a `ScriptedImporter`.
@@ -1991,10 +1981,7 @@ pub(crate) fn reconcile_ios_shader_bundle_in_memory(
     res_index: &mut PackedIosResourcesIndex,
     shader_bundle_path: &Path,
 ) -> Result<()> {
-    crate::build_android::merge_precompiled_shader_headers(
-        shader_bundle_path,
-        &mut res_index.shader_headers,
-    )?;
+    merge_precompiled_shader_headers(shader_bundle_path, &mut res_index.shader_headers)?;
 
     let base_to_hashed = crate::desktop_pack_helpers::build_hashed_shader_name_map(
         res_index.shader_headers.keys().map(String::as_str),
@@ -2066,82 +2053,6 @@ pub(crate) fn reconcile_ios_shader_bundle_into_resources(
     Ok(())
 }
 
-/// Strips CG/HLSL/GLSL program bodies from a `.shader` file while preserving ShaderLab
-/// SubShader/Pass commands and `#pragma surface` / `UnpackToVec2` hints for offline
-/// `ShaderLab.ParsePassState` + `ShaderLab.Queue` parsing on iOS.
-pub(crate) fn compact_shaderlab_header(source: &str) -> String {
-    let has_packed_uv = source.contains("UnpackToVec2");
-    let mut has_surface = false;
-    let mut out = String::with_capacity(512);
-    let mut in_program = false;
-    let mut in_block_comment = false;
-    for line in source.lines() {
-        // Strip `/* ... */` and `// ...` comments while tracking multiline block comments so
-        // commented-out `#pragma surface` or `CGPROGRAM` lines never trigger false positives.
-        let mut active = String::with_capacity(line.len());
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if in_block_comment {
-                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    in_block_comment = false;
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-                break;
-            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                in_block_comment = true;
-                i += 2;
-            } else {
-                let ch = line[i..].chars().next().unwrap();
-                active.push(ch);
-                i += ch.len_utf8();
-            }
-        }
-        let trimmed = active.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let upper = trimmed.to_ascii_uppercase();
-        if !in_program {
-            if upper.starts_with("CGPROGRAM")
-                || upper.starts_with("HLSLPROGRAM")
-                || upper.starts_with("GLSLPROGRAM")
-                || upper.starts_with("CGINCLUDE")
-                || upper.starts_with("HLSLINCLUDE")
-                || upper.starts_with("GLSLINCLUDE")
-            {
-                in_program = true;
-                continue;
-            }
-            out.push_str(trimmed);
-            out.push('\n');
-        } else {
-            if trimmed.to_ascii_lowercase().contains("#pragma surface") {
-                has_surface = true;
-            }
-            if upper.starts_with("ENDCG")
-                || upper.starts_with("ENDHLSL")
-                || upper.starts_with("ENDGLSL")
-            {
-                in_program = false;
-            }
-        }
-    }
-    if has_packed_uv {
-        out.push_str("// UnpackToVec2\n");
-    }
-    if has_surface {
-        // Emit inside a minimal non-comment program block so `ShaderLab.ParsePassState`
-        // preserves `#pragma surface` after stripping comments while still stripping the block
-        // before tokenizing ShaderLab commands.
-        out.push_str("CGPROGRAM\n#pragma surface surf Standard\nENDCG\n");
-    }
-    out
-}
-
 /// Stages essential `ProjectSettings/*.asset` YAML files into `Data/unbound/ProjectSettings/`
 /// and extracts runtime settings (tags, layers, sorting layers, time, color space, transparency
 /// sort mode/axis) for `Unbound.IosHost`.
@@ -2150,22 +2061,11 @@ fn stage_ios_project_settings(
     unbound_data_dir: &Path,
     expected_ps_files: &mut BTreeSet<PathBuf>,
 ) -> Result<PackedIosProjectSettings> {
-    const FILES: &[&str] = &[
-        "TagManager.asset",
-        "Physics2DSettings.asset",
-        "DynamicsManager.asset",
-        "AudioManager.asset",
-        "TimeManager.asset",
-        "GraphicsSettings.asset",
-        "QualitySettings.asset",
-        "InputManager.asset",
-        "ProjectSettings.asset",
-    ];
     let src_dir = project.root.join("ProjectSettings");
     let dst_dir = unbound_data_dir.join("ProjectSettings");
     if src_dir.is_dir() {
         fs::create_dir_all(&dst_dir)?;
-        for name in FILES {
+        for name in ESSENTIAL_PROJECT_SETTINGS_FILES {
             let src = src_dir.join(name);
             if src.is_file() {
                 if copy_file_if_changed(&src, &dst_dir.join(name)).is_ok() {
@@ -2567,20 +2467,11 @@ where
         }
     };
 
-    let mut main_file_id = 0i64;
-    let mut main_name = None;
-    if ext == "prefab"
-        && let Some((root_fid, root_name)) = unbound_scene::prefab_root_game_object(&docs)
-    {
-        main_file_id = root_fid;
-        let stem = Path::new(rel_str)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        if !root_name.is_empty() && root_name != stem {
-            main_name = Some(root_name.to_string());
-        }
-    }
+    let (main_file_id, main_name) = if ext == "prefab" {
+        extract_prefab_root_info(rel_str, &docs)
+    } else {
+        (0, None)
+    };
 
     let material_meta = if ext == "mat" {
         parse_unity_material(path).ok()
@@ -2588,11 +2479,7 @@ where
         None
     };
 
-    let is_lighting_data = ext == "asset"
-        && docs.iter().any(|d| {
-            d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
-                || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
-        });
+    let is_lighting_data = ext == "asset" && is_lighting_or_probes_doc(&docs);
 
     let mut sr_set = BTreeSet::new();
     if ext != "mat" {
@@ -2702,37 +2589,17 @@ struct CachedIosModelSidecar {
 /// as `.cs` scripts prevents unnecessary `.umesh` cache invalidation while guaranteeing cache
 /// invalidation whenever a `.mask` file's contents change.
 fn compute_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
-    let mut entries: Vec<(&str, String, Option<&Path>)> = db
-        .iter()
-        .filter(|a| !a.is_folder)
-        .filter_map(|a| {
-            let ext = a
-                .file
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let is_mask = ext == "mask";
-            let is_tex_or_mat =
-                ext == "mat" || unbound_assets::texture::EXTENSIONS.contains(&ext.as_str());
-            (is_mask || is_tex_or_mat).then(|| {
-                (
-                    a.path.as_str(),
-                    a.guid.to_string(),
-                    is_mask.then_some(a.file.as_path()),
-                )
-            })
-        })
-        .collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
+    let entries = collect_scoped_model_db_entries(db, |_, ext| {
+        unbound_assets::texture::EXTENSIONS.contains(&ext)
+    });
     let mut h = blake3::Hasher::new();
     h.update(b"ios-model-db-v2\0");
-    for (p, g, mask_path) in entries {
-        h.update(p.as_bytes());
+    for entry in entries {
+        h.update(entry.unity_path.as_bytes());
         h.update(b"\0");
-        h.update(g.as_bytes());
+        h.update(entry.guid.as_bytes());
         h.update(b"\0");
-        if let Some(mp) = mask_path {
+        if let Some(mp) = entry.mask_file {
             match blake3_file_hex(mp) {
                 Ok(mask_hash) => {
                     h.update(b"mask:");
@@ -2746,105 +2613,6 @@ fn compute_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 32] {
         }
     }
     *h.finalize().as_bytes()
-}
-
-/// Flattens an [`unbound_assets::texture::ImportedTexture`] into the `.utex` v3 subresource order
-/// `(dimension, layer_count, mip_count, Vec<(width, height, level_idx, slice_bytes)>)`.
-///
-/// For `Texture3D`, `unbound_assets::texture::volume_chain` packs each mip level's depth slices
-/// back-to-back in a single `MipLevel::data` buffer (`w * h * depth_at_mip * bpp`), which this
-/// helper splits into `depth_at_mip` individual 2D slices so `utex::encode_layered` receives the
-/// exact expected slice count.
-pub(crate) fn flatten_imported_subresources<'a>(
-    imported: &'a unbound_assets::texture::ImportedTexture,
-) -> Result<(UtexDimension, u32, u16, Vec<(u32, u32, u16, &'a [u8])>)> {
-    if imported.mips.is_empty() {
-        anyhow::bail!("imported texture has no mip levels");
-    }
-    match imported.settings.shape {
-        unbound_assets::texture::TextureShape::Cube => {
-            let layers = imported.layers.max(1);
-            if layers == 6 && imported.mips.len() % 6 == 0 {
-                let mip_count = (imported.mips.len() / 6).max(1) as u16;
-                let subs = imported
-                    .mips
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| {
-                        (
-                            m.width.max(1),
-                            m.height.max(1),
-                            (i % usize::from(mip_count)) as u16,
-                            m.data.as_slice(),
-                        )
-                    })
-                    .collect();
-                return Ok((UtexDimension::Cube, 6, mip_count, subs));
-            }
-        }
-        unbound_assets::texture::TextureShape::Texture2DArray => {
-            let layers = imported.layers.max(1);
-            if imported.mips.len() % (layers as usize) == 0 {
-                let mip_count = (imported.mips.len() / (layers as usize)).max(1) as u16;
-                let subs = imported
-                    .mips
-                    .iter()
-                    .enumerate()
-                    .map(|(i, m)| {
-                        (
-                            m.width.max(1),
-                            m.height.max(1),
-                            (i % usize::from(mip_count)) as u16,
-                            m.data.as_slice(),
-                        )
-                    })
-                    .collect();
-                return Ok((UtexDimension::Tex2DArray, layers, mip_count, subs));
-            }
-        }
-        unbound_assets::texture::TextureShape::Texture3D => {
-            let depth = imported.layers.max(1);
-            let mip_count = imported.mips.len().max(1) as u16;
-            let bpp: usize = match imported.format {
-                unbound_assets::texture::TextureFormat::Rgba32F => 16,
-                unbound_assets::texture::TextureFormat::Rgba8 => 4,
-            };
-            let mut subs = Vec::new();
-            for (level, mip) in imported.mips.iter().enumerate() {
-                let mw = mip.width.max(1);
-                let mh = mip.height.max(1);
-                let d_l = (depth >> level).max(1) as usize;
-                let slice_bytes = (mw as usize)
-                    .checked_mul(mh as usize)
-                    .and_then(|n| n.checked_mul(bpp))
-                    .ok_or_else(|| anyhow::anyhow!("Texture3D slice byte count overflow"))?;
-                let expected = slice_bytes
-                    .checked_mul(d_l)
-                    .ok_or_else(|| anyhow::anyhow!("Texture3D mip byte count overflow"))?;
-                if mip.data.len() != expected {
-                    anyhow::bail!(
-                        "Texture3D mip {level} ({mw}x{mh}x{d_l}) byte length {} != expected {expected}",
-                        mip.data.len()
-                    );
-                }
-                for z in 0..d_l {
-                    let start = z * slice_bytes;
-                    subs.push((mw, mh, level as u16, &mip.data[start..start + slice_bytes]));
-                }
-            }
-            return Ok((UtexDimension::Tex3D, depth, mip_count, subs));
-        }
-        unbound_assets::texture::TextureShape::Texture2D => {}
-    }
-
-    let mip_count = imported.mips.len().max(1) as u16;
-    let subs = imported
-        .mips
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.width.max(1), m.height.max(1), i as u16, m.data.as_slice()))
-        .collect();
-    Ok((UtexDimension::Tex2D, 1, mip_count, subs))
 }
 
 struct PackedTextureOutput {
@@ -3561,38 +3329,15 @@ fn pack_single_model_output(
 
     let mtl = unbound_compat::MtlRules::of(unity_version);
     let imported = unbound_assets::model::import_model(path, &bytes, meta_val, mtl)?;
-    let docs = unbound_runtime::models::documents(parsed_guid, unity_rel_path, &imported, asset_db);
-    if docs.is_empty() {
+    let Some(encoded_model) =
+        encode_imported_model_umesh(parsed_guid, unity_rel_path, &imported, asset_db, true)?
+    else {
         return Ok(None);
-    }
+    };
     let mut ref_guids = Vec::new();
-    collect_doc_external_guids(&docs, &mut ref_guids);
-    let main_file_id = docs
-        .iter()
-        .find(|d| d.class_id == 1)
-        .or_else(|| docs.first())
-        .map(|d| d.file_id)
-        .unwrap_or(919132149155446097);
-    let docs_blob = unbound_scene::encode_documents(&docs);
-    let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
-    for mesh in &imported.meshes {
-        let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
-            mesh,
-            imported.settings.is_readable,
-        ))?;
-        let payload =
-            unbound_bundle::umesh::encode_binary_mesh(&unbound_bundle::umesh::BinaryMeshInput {
-                positions: &mesh.positions,
-                normals: &mesh.normals,
-                tangents: &mesh.tangents,
-                colors: &mesh.colors,
-                uvs: &mesh.uvs,
-                submeshes: &mesh.submeshes,
-                meta_json: &meta_json,
-            })?;
-        mesh_payloads.push(payload);
-    }
-    let encoded = unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
+    collect_doc_external_guids(&encoded_model.docs, &mut ref_guids);
+    let main_file_id = encoded_model.main_file_id;
+    let encoded = encoded_model.bytes;
     let umesh_blake3 = blake3_hex(&encoded);
     let _ = write_bytes_if_changed(&models_out.join(&umesh_name), &encoded)?;
     if let (Some(cdir), Some(key)) = (cache_dir, cache_key.as_deref()) {
@@ -4017,57 +3762,6 @@ pub fn find_pod_executable() -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Reads an integer JSON field value regardless of whitespace around `:` (handles both
-/// pretty-printed and minified `.shadergraph` JSON payloads).
-fn json_int_field(text: &str, key: &str) -> Option<i32> {
-    let mut search = text;
-    while let Some(pos) = search.find(key) {
-        let after_key = &search[pos + key.len()..];
-        let trimmed = after_key.trim_start();
-        if let Some(after_colon) = trimmed.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            let end = val
-                .find(|c: char| !c.is_ascii_digit() && c != '-')
-                .unwrap_or(val.len());
-            if end > 0
-                && let Ok(parsed) = val[..end].parse::<i32>()
-            {
-                return Some(parsed);
-            }
-        }
-        search = after_key;
-    }
-    None
-}
-
-pub(crate) fn synthesize_shadergraph_header(name: &str, text: &str) -> String {
-    let is_unlit =
-        text.contains("UniversalUnlitSubTarget") && !text.contains("UniversalLitSubTarget");
-    let is_transparent = json_int_field(text, "\"m_SurfaceType\"") == Some(1);
-    let queue = if is_transparent {
-        "Tags { \"Queue\" = \"Transparent\" \"RenderType\" = \"Transparent\" } "
-    } else {
-        ""
-    };
-    let blend = if !is_transparent {
-        ""
-    } else {
-        match json_int_field(text, "\"m_BlendMode\"") {
-            Some(1) => "Blend One OneMinusSrcAlpha ZWrite Off ",
-            Some(2) => "Blend SrcAlpha One ZWrite Off ",
-            Some(3) => "Blend DstColor Zero ZWrite Off ",
-            _ => "Blend SrcAlpha OneMinusSrcAlpha ZWrite Off ",
-        }
-    };
-    if is_unlit {
-        format!("Shader \"{name}\" {{ SubShader {{ {queue}Lighting Off Pass {{ {blend}}} }} }}")
-    } else {
-        format!(
-            "Shader \"{name}\" {{ SubShader {{ {queue}Pass {{ Tags {{ \"LightMode\" = \"UniversalForward\" }} {blend}}} }} }}"
-        )
-    }
 }
 
 #[cfg(test)]

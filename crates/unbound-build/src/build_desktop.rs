@@ -33,11 +33,7 @@ use crate::asset_discovery::{
     AssetDiscoveryOptions, discover_mobile_assets_with_scenes, has_editor_segment,
     has_native_bundle_segment, has_test_segment, is_excluded_runtime_asset,
 };
-use crate::build_android::{
-    extract_packed_shader_metadata, is_editor_path, is_excluded_player_assembly,
-    is_scripted_importer_meta, merge_precompiled_shader_headers, normalize_staged_game_dlls,
-    packed_asset_kind, parse_meta_guid, read_yaml_first_file_id, resolve_unity_source_path,
-};
+use crate::build_android::normalize_staged_game_dlls;
 use crate::build_android_gradle::{resize_icon_to_png, resolve_icon_path_by_guid, xml_escape};
 use crate::build_ios::sanitize_bundle_id;
 use crate::desktop_icns::write_icns_from_path;
@@ -47,6 +43,25 @@ use crate::desktop_pe::{
 use crate::desktop_templates::{
     PLAYBACK_ENGINES_ENV, PlaybackPlatform, TemplateResolveOptions, TemplateSource,
     resolve_playback_engine,
+};
+use crate::pack::docs::{
+    DocumentLoadOutcome, build_umesh_document_loader, extract_prefab_root_info,
+    is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
+    scan_yaml_guid_references,
+};
+use crate::pack::models::encode_imported_model_umesh;
+use crate::pack::shaders::{
+    extract_compute_kernel_pragmas, extract_packed_shader_metadata,
+    merge_precompiled_shader_headers,
+};
+use crate::pack::streaming::collect_additional_streaming_assets_rel;
+use crate::pack::textures::{
+    DESKTOP_TEXTURE_META_POLICY, encode_hdr_subresources_rgba16f, flatten_imported_subresources,
+    hdr_encoding_tag, is_all_subresources_opaque, is_valid_utex_cache_file, parse_texture_meta,
+};
+use crate::pack::{
+    ESSENTIAL_PROJECT_SETTINGS_FILES, is_editor_path, is_excluded_player_assembly,
+    is_scripted_importer_meta, packed_asset_kind, parse_meta_guid, resolve_unity_source_path,
 };
 use crate::shader_precompile::{PrecompileTarget, precompile_project_shaders};
 use crate::targets::current_host_os;
@@ -1592,25 +1607,6 @@ pub(crate) fn is_desktop_shader_source(path: &Path) -> bool {
     matches!(ext.as_str(), "shader" | "shadergraph" | "compute")
 }
 
-/// Extracts only `#pragma kernel ...` declaration lines from a `.compute` shader source so
-/// standalone players register kernel names without shipping raw HLSL source files.
-fn extract_compute_kernel_pragmas(path: &Path) -> String {
-    let Ok(text) = fs::read_to_string(path) else {
-        return String::new();
-    };
-    let mut out = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#pragma")
-            && rest.trim_start().starts_with("kernel")
-        {
-            out.push_str(trimmed);
-            out.push('\n');
-        }
-    }
-    out
-}
-
 pub(crate) struct DesktopPackResult {
     pub(crate) scenes: Vec<DesktopPackedScene>,
     pub(crate) assets: Vec<DesktopPackedAsset>,
@@ -2879,135 +2875,46 @@ fn bake_desktop_rp_global_settings_incremental(
     )
 }
 
-/// Scans a Unity YAML document for 32-hex `guid: <hex>` asset references.
-pub(crate) fn scan_yaml_guid_references(text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i + 37 <= bytes.len() {
-        if &bytes[i..i + 5] == b"guid:" {
-            let mut j = i + 5;
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            if j + 32 <= bytes.len()
-                && bytes[j..j + 32].iter().all(|b| b.is_ascii_hexdigit())
-                && (j + 32 == bytes.len() || !bytes[j + 32].is_ascii_hexdigit())
-            {
-                if let Ok(s) = std::str::from_utf8(&bytes[j..j + 32]) {
-                    out.insert(s.to_ascii_lowercase());
-                }
-                i = j + 32;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
 fn parse_desktop_texture_meta(
     asset_path: &Path,
     lighting: unbound_compat::LightingEncodings,
 ) -> Option<DesktopPackedTextureMeta> {
-    let meta_path = PathBuf::from(format!("{}.meta", asset_path.display()));
-    let meta_text = fs::read_to_string(&meta_path).ok()?;
-    let meta = unbound_yaml::parse_meta_value(&meta_text).ok()?;
-    let settings = unbound_assets::texture::TextureSettings::read(&meta, "Standalone");
-    let mut sprites = Vec::new();
-    let mut secondary_textures = Vec::new();
-    if let Some(imp) = meta.get("TextureImporter")
-        && settings.texture_type == unbound_assets::texture::TextureType::Sprite
-    {
-        let dims = fs::read(asset_path)
-            .ok()
-            .and_then(|bytes| unbound_assets::texture::guid_only_image_size(asset_path, &bytes))
-            .unwrap_or((1, 1));
-        let imported_dims =
-            unbound_assets::texture::imported_2d_dimensions(dims.0, dims.1, &settings);
-        let tex_name = asset_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let defs = unbound_assets::sprite::read_sprites(
-            imp,
-            &settings.sprite,
-            tex_name,
-            dims,
-            imported_dims,
-        );
-        let is_polygon = settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
-        if let Some(first) = defs.first() {
-            secondary_textures = first
-                .secondary_textures
-                .iter()
-                .map(|t| DesktopPackedSecondaryTexture {
-                    name: t.name.clone(),
-                    guid: t.guid.clone(),
-                })
-                .collect();
-        }
-        sprites.reserve(defs.len());
-        for d in defs {
-            sprites.push(DesktopPackedSpriteMeta {
-                file_id: d.file_id,
-                name: d.name,
-                sprite_id: d.sprite_id,
-                rect: [
-                    d.texture_rect.x,
-                    d.texture_rect.y,
-                    d.texture_rect.width,
-                    d.texture_rect.height,
-                ],
-                pivot: d.pivot,
-                border: d.border,
-                pixels_per_unit: d.texture_pixels_per_unit,
-                mesh_type: d.mesh_type as i32,
-                polygon: is_polygon,
-            });
-        }
-    }
-    let is_cubemap = settings.shape == unbound_assets::texture::TextureShape::Cube;
-    let hdr_encoding = settings.resolve_hdr_encoding(lighting);
-    let is_hdr_source = asset_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("exr") || e.eq_ignore_ascii_case("hdr"));
-    let usage_mode = match settings.texture_type {
-        unbound_assets::texture::TextureType::NormalMap => {
-            unbound_assets::texture::usage_mode::NORMALMAP_DXT5NM
-        }
-        unbound_assets::texture::TextureType::Lightmap => match hdr_encoding {
-            unbound_compat::HdrEncoding::DoubleLdr => {
-                unbound_assets::texture::usage_mode::LIGHTMAP_DOUBLE_LDR
-            }
-            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::LIGHTMAP_RGBM,
-            unbound_compat::HdrEncoding::Native => 0,
-        },
-        _ if is_cubemap && is_hdr_source => match hdr_encoding {
-            unbound_compat::HdrEncoding::DoubleLdr => {
-                unbound_assets::texture::usage_mode::DOUBLE_LDR
-            }
-            unbound_compat::HdrEncoding::Rgbm => unbound_assets::texture::usage_mode::RGBM,
-            unbound_compat::HdrEncoding::Native => 0,
-        },
-        _ => 0,
-    };
+    let parsed = parse_texture_meta(asset_path, lighting, DESKTOP_TEXTURE_META_POLICY)?;
     Some(DesktopPackedTextureMeta {
-        srgb: settings.srgb,
-        filter_mode: settings.filter as i32,
-        wrap_u: settings.wrap_u as i32,
-        wrap_v: settings.wrap_v as i32,
-        wrap_w: settings.wrap_w as i32,
-        aniso_level: settings.aniso,
-        readable: settings.is_readable,
-        alpha_is_transparency: settings.alpha_is_transparency
-            && settings.format_alpha != Some(false),
-        is_cubemap,
-        usage_mode,
-        ignore_mipmap_limit: settings.ignore_mipmap_limit,
-        sprites,
-        secondary_textures,
+        srgb: parsed.srgb,
+        filter_mode: parsed.filter_mode,
+        wrap_u: parsed.wrap_u,
+        wrap_v: parsed.wrap_v,
+        wrap_w: parsed.wrap_w,
+        aniso_level: parsed.aniso_level,
+        readable: parsed.readable,
+        alpha_is_transparency: parsed.alpha_is_transparency,
+        is_cubemap: parsed.is_cubemap,
+        usage_mode: parsed.usage_mode,
+        ignore_mipmap_limit: parsed.ignore_mipmap_limit,
+        sprites: parsed
+            .sprites
+            .into_iter()
+            .map(|s| DesktopPackedSpriteMeta {
+                file_id: s.file_id,
+                name: s.name,
+                sprite_id: s.sprite_id,
+                rect: s.rect,
+                pivot: s.pivot,
+                border: s.border,
+                pixels_per_unit: s.pixels_per_unit,
+                mesh_type: s.mesh_type,
+                polygon: s.polygon,
+            })
+            .collect(),
+        secondary_textures: parsed
+            .secondary_textures
+            .into_iter()
+            .map(|t| DesktopPackedSecondaryTexture {
+                name: t.name,
+                guid: t.guid,
+            })
+            .collect(),
     })
 }
 
@@ -3142,38 +3049,11 @@ fn bake_desktop_models_inner(
                 let imported = importer
                     .import(&job.source_path, &source_bytes, &meta_val)
                     .with_context(|| format!("importing model {}", job.unity_path))?;
-                let docs =
-                    unbound_runtime::models::documents(job.guid, &job.unity_path, &imported, db);
-                let main_file_id = docs
-                    .iter()
-                    .find(|d| d.class_id == 1)
-                    .or_else(|| docs.first())
-                    .map(|d| d.file_id)
-                    .unwrap_or(919132149155446097);
-                let docs_blob = unbound_scene::encode_documents(&docs);
-                let mut mesh_payloads = Vec::with_capacity(imported.meshes.len());
-                for mesh in &imported.meshes {
-                    let meta_json = serde_json::to_vec(&unbound_runtime::models::mesh_meta_json(
-                        mesh,
-                        imported.settings.is_readable,
-                    ))?;
-                    let payload = unbound_bundle::umesh::encode_binary_mesh(
-                        &unbound_bundle::umesh::BinaryMeshInput {
-                            positions: &mesh.positions,
-                            normals: &mesh.normals,
-                            tangents: &mesh.tangents,
-                            colors: &mesh.colors,
-                            uvs: &mesh.uvs,
-                            submeshes: &mesh.submeshes,
-                            meta_json: &meta_json,
-                        },
-                    )?;
-                    mesh_payloads.push(payload);
-                }
                 let encoded =
-                    unbound_bundle::umesh::encode(main_file_id, &docs_blob, &mesh_payloads)?;
-                write_cache_bytes_atomic(&cache_file, &encoded)?;
-                main_file_id
+                    encode_imported_model_umesh(job.guid, &job.unity_path, &imported, db, false)?
+                        .expect("skip_if_empty_docs=false always returns Some");
+                write_cache_bytes_atomic(&cache_file, &encoded.bytes)?;
+                encoded.main_file_id
             };
             let new_pack_path = format!("{}.umesh", job.old_pack_path);
             Ok(BakedModelResult {
@@ -3389,25 +3269,7 @@ fn bake_desktop_yaml_documents_inner(
         (HashMap::new(), HashMap::new())
     };
 
-    let by_guid = Arc::new(by_guid);
-    let loader = {
-        let map = by_guid.clone();
-        unbound_scene::DocumentLoader::new(move |g: Guid| map.get(&g).cloned()).with_synthesizer(
-            Box::new(|_g: Guid, file: &Path| {
-                if !file
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("umesh"))
-                {
-                    return None;
-                }
-                Some(
-                    unbound_bundle::umesh::read_docs_blob_from_file(file)
-                        .and_then(|blob| unbound_scene::decode_documents(&blob)),
-                )
-            }),
-        )
-    };
+    let loader = build_umesh_document_loader(Arc::new(by_guid));
 
     enum UdocPayloadSource {
         CacheHit {
@@ -3497,33 +3359,32 @@ fn bake_desktop_yaml_documents_inner(
                 });
             }
 
-            let (docs, dep_guids, deps_tracked) = match loader.load_with_deps(&src) {
-                Ok((d, deps)) if !d.is_empty() => (d, deps, true),
-                Ok((_, deps)) => match unbound_scene::read_documents(&src) {
-                    Ok(d) if !d.is_empty() => (d, deps, true),
-                    _ => {
-                        if let Some((_, ref cache_file)) = cache_info {
-                            let header = UdocCacheHeader {
-                                format_version: DESKTOP_UDOC_CACHE_VERSION,
-                                binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                                udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                                is_lighting_skip: false,
-                                is_empty_skip: true,
-                                prefab_root_id: 0,
-                                prefab_root_name: None,
-                                deps: build_sorted_deps(&deps),
-                            };
-                            if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
-                                let _ = write_bytes_atomic(cache_file, &entry);
-                            }
+            let (docs, dep_guids, deps_tracked) = match load_documents_with_fallback(&loader, &src)
+            {
+                DocumentLoadOutcome::Loaded {
+                    docs,
+                    dep_guids,
+                    deps_tracked,
+                } => (docs, dep_guids, deps_tracked),
+                DocumentLoadOutcome::EmptyTracked { dep_guids } => {
+                    if let Some((_, ref cache_file)) = cache_info {
+                        let header = UdocCacheHeader {
+                            format_version: DESKTOP_UDOC_CACHE_VERSION,
+                            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                            is_lighting_skip: false,
+                            is_empty_skip: true,
+                            prefab_root_id: 0,
+                            prefab_root_name: None,
+                            deps: build_sorted_deps(&dep_guids),
+                        };
+                        if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
+                            let _ = write_bytes_atomic(cache_file, &entry);
                         }
-                        return None;
                     }
-                },
-                Err(_) => match unbound_scene::read_documents(&src) {
-                    Ok(d) if !d.is_empty() => (d, Vec::new(), false),
-                    _ => return None,
-                },
+                    return None;
+                }
+                DocumentLoadOutcome::Unavailable => return None,
             };
             let encoded =
                 unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
@@ -3593,41 +3454,37 @@ fn bake_desktop_yaml_documents_inner(
                 });
             }
 
-            let (docs, dep_guids, deps_tracked) = match loader.load_with_deps(&src) {
-                Ok((d, deps)) if !d.is_empty() => (d, deps, true),
-                Ok((_, deps)) => match unbound_scene::read_documents(&src) {
-                    Ok(d) if !d.is_empty() => (d, deps, true),
-                    _ => {
-                        if let Some((_, ref cache_file)) = cache_info {
-                            let header = UdocCacheHeader {
-                                format_version: DESKTOP_UDOC_CACHE_VERSION,
-                                binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                                udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                                is_lighting_skip: false,
-                                is_empty_skip: true,
-                                prefab_root_id: 0,
-                                prefab_root_name: None,
-                                deps: build_sorted_deps(&deps),
-                            };
-                            if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
-                                let _ = write_bytes_atomic(cache_file, &entry);
-                            }
+            let (docs, dep_guids, deps_tracked) = match load_documents_with_fallback(&loader, &src)
+            {
+                DocumentLoadOutcome::Loaded {
+                    docs,
+                    dep_guids,
+                    deps_tracked,
+                } => (docs, dep_guids, deps_tracked),
+                DocumentLoadOutcome::EmptyTracked { dep_guids } => {
+                    if let Some((_, ref cache_file)) = cache_info {
+                        let header = UdocCacheHeader {
+                            format_version: DESKTOP_UDOC_CACHE_VERSION,
+                            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                            is_lighting_skip: false,
+                            is_empty_skip: true,
+                            prefab_root_id: 0,
+                            prefab_root_name: None,
+                            deps: build_sorted_deps(&dep_guids),
+                        };
+                        if let Ok(entry) = encode_udoc_cache_entry(&header, &[]) {
+                            let _ = write_bytes_atomic(cache_file, &entry);
                         }
-                        return None;
                     }
-                },
-                Err(_) => match unbound_scene::read_documents(&src) {
-                    Ok(d) if !d.is_empty() => (d, Vec::new(), false),
-                    _ => return None,
-                },
+                    return None;
+                }
+                DocumentLoadOutcome::Unavailable => return None,
             };
 
             // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML/binary so the
             // `lighting-data` native RPC parses them directly.
-            if docs.iter().any(|d| {
-                d.class_id == unbound_bundle::lighting::LIGHTING_DATA_ASSET_CLASS_ID
-                    || d.class_id == unbound_bundle::lighting::LIGHT_PROBES_CLASS_ID
-            }) {
+            if is_lighting_or_probes_doc(&docs) {
                 if deps_tracked && let Some((_, ref cache_file)) = cache_info {
                     let header = UdocCacheHeader {
                         format_version: DESKTOP_UDOC_CACHE_VERSION,
@@ -3647,17 +3504,7 @@ fn bake_desktop_yaml_documents_inner(
             }
 
             let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
-                if let Some((fid, root_name)) = unbound_scene::prefab_root_game_object(&docs) {
-                    let stem = Path::new(&unity_path)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
-                    let custom_name =
-                        (!root_name.is_empty() && root_name != stem).then(|| root_name.to_string());
-                    (fid, custom_name)
-                } else {
-                    (0, None)
-                }
+                extract_prefab_root_info(&unity_path, &docs)
             } else {
                 (0, None)
             };
@@ -3797,17 +3644,6 @@ fn bake_desktop_textures(
     )
 }
 
-fn is_valid_utex_cache_file(path: &Path) -> Option<u64> {
-    let mut f = fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    if len < 12 {
-        return None;
-    }
-    let mut head = [0u8; 4];
-    std::io::Read::read_exact(&mut f, &mut head).ok()?;
-    unbound_bundle::utex::is_utex(&head).then_some(len)
-}
-
 fn bake_desktop_textures_inner(
     project: &Project,
     data_dir: &Path,
@@ -3827,13 +3663,6 @@ fn bake_desktop_textures_inner(
     let measured_import_encoders =
         unbound_compat::TextureCompressionRules::for_version(project.version)
             .measured_import_encoders;
-    let hdr_encoding_tag = |enc: unbound_compat::HdrEncoding| -> u8 {
-        match enc {
-            unbound_compat::HdrEncoding::Native => 0,
-            unbound_compat::HdrEncoding::DoubleLdr => 1,
-            unbound_compat::HdrEncoding::Rgbm => 2,
-        }
-    };
 
     struct TexJob {
         index: usize,
@@ -3942,7 +3771,7 @@ fn bake_desktop_textures_inner(
                 let tw = top.width.max(1);
                 let th = top.height.max(1);
                 let (dim, layer_count, mip_count, flat_subs) =
-                    match crate::build_ios_assets::flatten_imported_subresources(&imported) {
+                    match flatten_imported_subresources(&imported) {
                         Ok(v) => v,
                         Err(err) => {
                             tracing::warn!(
@@ -3958,13 +3787,7 @@ fn bake_desktop_textures_inner(
                 let filter_mode = imported.filter as u32;
 
                 let encoded = if imported.format == TextureFormat::Rgba32F {
-                    let mut subs = Vec::with_capacity(flat_subs.len());
-                    for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                        subs.push((mw, mh, unbound_bundle::utex::rgba32f_to_rgba16f(slice_data)));
-                    }
-                    unbound_bundle::utex::encode_layered(
-                        UtexFormat::Rgba16F,
-                        false,
+                    encode_hdr_subresources_rgba16f(
                         dim,
                         tw,
                         th,
@@ -3974,14 +3797,12 @@ fn bake_desktop_textures_inner(
                         wrap_v,
                         wrap_w,
                         filter_mode,
-                        &subs,
+                        &flat_subs,
                     )
                     .ok()?
+                    .0
                 } else {
-                    let opaque = !is_normal_map
-                        && flat_subs
-                            .iter()
-                            .all(|&(_, _, _, d)| d.chunks_exact(4).all(|p| p[3] == 255));
+                    let opaque = !is_normal_map && is_all_subresources_opaque(&flat_subs);
                     let can_bcn = dim != UtexDimension::Tex3D
                         && allow_compression
                         && !imported.is_readable
@@ -4548,23 +4369,12 @@ fn bake_project_settings_docs_incremental(
     cache: &DesktopCacheLayout,
     sync: &mut BundleSyncSession,
 ) -> Result<BTreeMap<String, String>> {
-    const FILES: &[&str] = &[
-        "TagManager.asset",
-        "Physics2DSettings.asset",
-        "DynamicsManager.asset",
-        "AudioManager.asset",
-        "TimeManager.asset",
-        "GraphicsSettings.asset",
-        "QualitySettings.asset",
-        "InputManager.asset",
-        "ProjectSettings.asset",
-    ];
     let src_dir = project_root.join("ProjectSettings");
     let dst_dir = data_dir.join("ProjectSettings");
     fs::create_dir_all(&dst_dir)?;
     fs::create_dir_all(&cache.project_settings_dir)?;
     let mut map = BTreeMap::new();
-    for name in FILES {
+    for name in ESSENTIAL_PROJECT_SETTINGS_FILES {
         let src = src_dir.join(name);
         if !src.is_file() {
             continue;
@@ -4718,68 +4528,10 @@ fn collect_additional_streaming_assets(
     streaming_assets_root: &Path,
     dest_to_src: &mut BTreeMap<PathBuf, PathBuf>,
 ) -> usize {
-    let mut added = 0usize;
-    for entry in entries {
-        if !entry.source_path.exists() {
-            continue;
-        }
-        let target_base = if entry.target_relative_path.is_empty() {
-            streaming_assets_root.to_path_buf()
-        } else {
-            let normalized = entry.target_relative_path.replace('\\', "/");
-            let rel = Path::new(&normalized);
-            let mut safe = true;
-            for comp in rel.components() {
-                if !matches!(
-                    comp,
-                    std::path::Component::Normal(_) | std::path::Component::CurDir
-                ) {
-                    safe = false;
-                    break;
-                }
-            }
-            if !safe {
-                continue;
-            }
-            streaming_assets_root.join(rel)
-        };
-        if entry.source_path.is_file() {
-            let dst = if entry.target_relative_path.is_empty() {
-                match entry.source_path.file_name() {
-                    Some(name) => target_base.join(name),
-                    None => continue,
-                }
-            } else {
-                target_base
-            };
-            dest_to_src.insert(dst, entry.source_path.clone());
-            added += 1;
-        } else if entry.source_path.is_dir() {
-            for item in WalkDir::new(&entry.source_path)
-                .into_iter()
-                .filter_map(|e| e.ok())
-            {
-                if !item.file_type().is_file() {
-                    continue;
-                }
-                let p = item.path();
-                if p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.ends_with(".meta"))
-                {
-                    continue;
-                }
-                let Ok(rel) = p.strip_prefix(&entry.source_path) else {
-                    continue;
-                };
-                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str.starts_with("AddressablesLink/") {
-                    continue;
-                }
-                dest_to_src.insert(target_base.join(rel), p.to_path_buf());
-                added += 1;
-            }
-        }
+    let collected = collect_additional_streaming_assets_rel(entries);
+    let added = collected.len();
+    for (rel_under_sa, src) in collected {
+        dest_to_src.insert(streaming_assets_root.join(rel_under_sa), src);
     }
     added
 }
