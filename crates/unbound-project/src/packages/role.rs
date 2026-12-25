@@ -17,6 +17,24 @@ pub enum PackageBuildRole {
     EditorOnly,
 }
 
+/// Returns `true` for pure IDE integration, build-toolchain/sysroot, and Unity-hosted editor
+/// tooling packages (`com.unity.ide.*`, `com.unity.toolchain.*`, `com.unity.sysroot*`,
+/// `com.unity.multiplayer.center`, `com.unity.collab-proxy`) that Unity project templates include
+/// by default and that carry zero game-runtime APIs.
+///
+/// Even in default (non-`--player`) strict `--package-provider=unbound` opens, unreplaced packages
+/// in this set are skipped (unless explicitly overridden via `--package-override <pkg>=unbound`)
+/// so standard Unity projects open out of the box without manual edits to `Packages/manifest.json`.
+pub fn is_pure_editor_tooling_unity_package(name: &str) -> bool {
+    name.starts_with("com.unity.ide.")
+        || name.starts_with("com.unity.toolchain.")
+        || name.starts_with("com.unity.sysroot.")
+        || matches!(
+            name,
+            "com.unity.sysroot" | "com.unity.multiplayer.center" | "com.unity.collab-proxy"
+        )
+}
+
 /// Returns `true` for standard Unity Editor / IDE / test-runner / profiler / build-tooling
 /// packages that are routinely listed in `Packages/manifest.json` (or `packages-lock.json`)
 /// but are not required for player builds.
@@ -29,10 +47,8 @@ pub enum PackageBuildRole {
 /// `com.unity.purchasing`, `com.unity.cinemachine`, or `com.unity.ugui`) are intentionally
 /// excluded from this list.
 pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
-    if name.starts_with("com.unity.ide.")
+    if is_pure_editor_tooling_unity_package(name)
         || name.starts_with("com.unity.test-framework.")
-        || name.starts_with("com.unity.toolchain.")
-        || name.starts_with("com.unity.sysroot.")
         || name.starts_with("com.unity.feature.")
     {
         return true;
@@ -45,8 +61,6 @@ pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
             | "com.unity.memoryprofiler"
             | "com.unity.editorcoroutines"
             | "com.unity.searcher"
-            | "com.unity.collab-proxy"
-            | "com.unity.multiplayer.center"
             | "com.unity.recorder"
             | "com.unity.bindings.openimageio"
             | "com.unity.performance.profile-analyzer"
@@ -54,7 +68,6 @@ pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
             | "com.unity.device-simulator.devices"
             | "com.unity.assetbundlebrowser"
             | "com.unity.shaderanalysis"
-            | "com.unity.sysroot"
             | "com.unity.services.deployment"
             | "com.unity.services.deployment.api"
             | "com.unity.learn.iet-framework.authoring"

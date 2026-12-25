@@ -787,11 +787,13 @@ impl Project {
             let mut blocking = Vec::new();
             let mut skipped_non_player = Vec::new();
             for unreplaced in &resolution.unreplaced_unity {
-                if options.skip_non_player_unreplaced_unity
+                let skip_pure_tooling = !unreplaced.explicit_override
+                    && packages::is_pure_editor_tooling_unity_package(&unreplaced.name);
+                let skip_non_player = options.skip_non_player_unreplaced_unity
                     && !unreplaced.explicit_override
                     && packages::classify_unreplaced_unity_package(unreplaced)
-                        == packages::PackageBuildRole::EditorOnly
-                {
+                        == packages::PackageBuildRole::EditorOnly;
+                if skip_pure_tooling || skip_non_player {
                     skipped_non_player.push(unreplaced.name.clone());
                 } else {
                     blocking.push(unreplaced.clone());
@@ -3336,7 +3338,9 @@ mod tests {
             unbound_package_dirs: vec![root.join("empty-unbound-store")],
         };
 
-        // 1. Default strict open (skip_non_player_unreplaced_unity: false) still fails loudly.
+        // 1. Default strict open (skip_non_player_unreplaced_unity: false) skips pure IDE tooling
+        //    (`com.unity.ide.visualstudio`) but still fails loudly on other unreplaced non-player
+        //    packages (`com.unity.memoryprofiler`, `com.unity.test-framework`, etc.).
         let default_err = Project::open_with_options(
             &proj,
             &OpenOptions {
@@ -3349,7 +3353,12 @@ mod tests {
         .expect("default strict open must fail on unreplaced packages")
         .to_string();
         assert!(
-            default_err.contains("com.unity.ide.visualstudio"),
+            !default_err.contains("com.unity.ide.visualstudio"),
+            "pure IDE tooling should not block default strict open: {default_err}"
+        );
+        assert!(
+            default_err.contains("com.unity.memoryprofiler")
+                && default_err.contains("com.unity.test-framework"),
             "{default_err}"
         );
 
@@ -3454,6 +3463,144 @@ mod tests {
         assert!(
             !runtime_err.contains("com.unity.ide.visualstudio"),
             "non-player package should not be reported as blocking: {runtime_err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn default_strict_unbound_open_skips_pure_editor_tooling_but_rejects_runtime_and_overrides() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-pure-tooling-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("Assets/Scripts")).unwrap();
+        std::fs::create_dir_all(proj.join("ProjectSettings")).unwrap();
+        std::fs::create_dir_all(proj.join("Packages")).unwrap();
+        std::fs::write(
+            proj.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Assets/Scripts/Game.cs"),
+            "using UnityEngine;\npublic class Game : MonoBehaviour {}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Packages/manifest.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.rider": "3.0.39",
+    "com.unity.ide.visualstudio": "2.0.27",
+    "com.unity.ide.vscode": "1.2.5",
+    "com.unity.multiplayer.center": "1.0.1",
+    "com.unity.collab-proxy": "2.12.4",
+    "com.unity.toolchain.linux-x86_64": "2.0.10",
+    "com.unity.sysroot": "2.0.10",
+    "com.unity.sysroot.linux-x86_64": "2.0.9"
+  }
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Packages/packages-lock.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.rider": { "version": "3.0.39", "source": "registry" },
+    "com.unity.ide.visualstudio": { "version": "2.0.27", "source": "registry" },
+    "com.unity.ide.vscode": { "version": "1.2.5", "source": "registry" },
+    "com.unity.multiplayer.center": { "version": "1.0.1", "source": "builtin" },
+    "com.unity.collab-proxy": { "version": "2.12.4", "source": "registry" },
+    "com.unity.toolchain.linux-x86_64": { "version": "2.0.10", "source": "registry" },
+    "com.unity.sysroot": { "version": "2.0.10", "source": "registry" },
+    "com.unity.sysroot.linux-x86_64": { "version": "2.0.9", "source": "registry" }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let strict_policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![root.join("empty-unbound-store")],
+        };
+
+        // 1. Default strict Unbound open (skip_non_player_unreplaced_unity: false) succeeds when
+        //    only pure IDE/editor-tooling packages are unreplaced, without adding them to packages.
+        let opened = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(strict_policy.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("pure IDE/editor-tooling packages must not block default strict unbound open");
+        assert!(
+            !opened
+                .packages
+                .iter()
+                .any(|p| packages::is_replaceable_unity_package(&p.name)),
+            "skipped tooling packages must not enter Project::packages"
+        );
+
+        // 2. Control: explicit override `--package-override com.unity.ide.rider=unbound` still fails loudly.
+        let mut explicit_policy = strict_policy.clone();
+        explicit_policy
+            .overrides
+            .insert("com.unity.ide.rider".into(), PackageProvider::Unbound);
+        let override_err = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(explicit_policy),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("explicit override on IDE package must fail loudly")
+        .to_string();
+        assert!(
+            override_err.contains("com.unity.ide.rider"),
+            "{override_err}"
+        );
+
+        // 3. Control: adding a runtime Unity package (`com.unity.visualscripting`) must fail loudly
+        //    and must not report the skipped IDE/tooling packages as blocking.
+        std::fs::write(
+            proj.join("Packages/packages-lock.json"),
+            r#"{
+  "dependencies": {
+    "com.unity.ide.rider": { "version": "3.0.39", "source": "registry" },
+    "com.unity.collab-proxy": { "version": "2.12.4", "source": "registry" },
+    "com.unity.visualscripting": { "version": "1.9.11", "source": "registry" }
+  }
+}"#,
+        )
+        .unwrap();
+        let runtime_err = Project::open_with_options(
+            &proj,
+            &OpenOptions {
+                read_only: true,
+                package_policy: Some(strict_policy),
+                ..Default::default()
+            },
+        )
+        .err()
+        .expect("unreplaced runtime package must fail default strict unbound open")
+        .to_string();
+        assert!(
+            runtime_err.contains("com.unity.visualscripting"),
+            "{runtime_err}"
+        );
+        assert!(
+            !runtime_err.contains("com.unity.ide.rider")
+                && !runtime_err.contains("com.unity.collab-proxy"),
+            "skipped pure IDE/tooling packages must not be listed as blocking: {runtime_err}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -32,7 +32,7 @@ pub use resolver::{resolve, resolve_with_policy};
 pub use role::{
     PackageBuildRole, classify_active_package_role, classify_package_role,
     classify_unreplaced_unity_package, format_skipped_non_player_packages_log,
-    is_well_known_non_player_unity_package,
+    is_pure_editor_tooling_unity_package, is_well_known_non_player_unity_package,
 };
 pub use types::{
     FeatureLock, Package, PackageSource, PackageVersionUpgrade, Resolution, UnboundCompat,
