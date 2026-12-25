@@ -377,22 +377,6 @@ fn active_urp_pipeline_guid(project_root: &Path, target_name: &str) -> Option<St
     None
 }
 
-#[cfg(test)]
-fn collect_asset_guids(assets_root: &Path) -> HashMap<String, PathBuf> {
-    let mut map = HashMap::new();
-    for entry in WalkDir::new(assets_root)
-        .into_iter()
-        .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        maybe_record_urp_asset_guid(entry.path(), &mut map);
-    }
-    map
-}
-
 fn maybe_record_urp_asset_guid(path: &Path, map: &mut HashMap<String, PathBuf>) {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return;
@@ -471,50 +455,6 @@ fn detect_urp_precompile_profile_from_assets(
         }
     }
     profile
-}
-
-#[cfg(test)]
-fn detect_urp_precompile_profile(
-    project: &Project,
-    target_name: &str,
-    has_urp: bool,
-) -> UrpPrecompileProfile {
-    if !has_urp || !project.assets.is_dir() {
-        return UrpPrecompileProfile::default();
-    }
-    let asset_guids = collect_asset_guids(&project.assets);
-    let mut fallback_assets = Vec::new();
-    for entry in WalkDir::new(&project.assets)
-        .into_iter()
-        .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
-        .filter_map(|e| e.ok())
-    {
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let path = entry.path();
-        if !path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("asset"))
-        {
-            continue;
-        }
-        if entry
-            .metadata()
-            .is_ok_and(|m| m.len() > MAX_URP_ASSET_SCAN_BYTES)
-        {
-            continue;
-        }
-        fallback_assets.push(path.to_path_buf());
-    }
-    detect_urp_precompile_profile_from_assets(
-        project,
-        target_name,
-        has_urp,
-        &asset_guids,
-        &fallback_assets,
-    )
 }
 
 /// Resolves ShaderLab selection rules from `unbound-compat`'s measured release family
@@ -1135,8 +1075,11 @@ pub fn precompile_project_shaders(
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = bundle_cache_dir.join(format!("{bundle_key}.tmp.{}.{seq}", std::process::id()));
-        if fs::write(&tmp, &encoded).is_ok() {
-            let _ = fs::rename(&tmp, &cached_bundle_path);
+        if fs::write(&tmp, &encoded)
+            .and_then(|()| fs::rename(&tmp, &cached_bundle_path))
+            .is_err()
+        {
+            let _ = fs::remove_file(&tmp);
         }
     }
 
@@ -2682,118 +2625,6 @@ fn compile_job_variants(
     out
 }
 
-/// Discovers `.compute` shaders under `Assets/`, non-Editor/Test packages, `GeneratedShaders/`,
-/// and explicit extras, returning deterministic `(unity_relative_path, disk_path, raw_bytes)` triples.
-#[cfg(test)]
-fn collect_compute_shader_files(
-    project: &Project,
-    generated_dirs: &[PathBuf],
-    extra_files: &[PathBuf],
-) -> Vec<(String, PathBuf, Vec<u8>)> {
-    let mut by_key: BTreeMap<String, (PathBuf, Vec<u8>)> = BTreeMap::new();
-    let is_compute = |p: &Path| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("compute"))
-    };
-    let is_excluded_dir = |p: &Path| {
-        p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-            n.ends_with('~')
-                || n.eq_ignore_ascii_case("Editor")
-                || n.eq_ignore_ascii_case("Tests")
-                || n.eq_ignore_ascii_case("Test")
-        })
-    };
-
-    if project.assets.is_dir() {
-        for entry in WalkDir::new(&project.assets)
-            .into_iter()
-            .filter_entry(|e| {
-                !unbound_project::is_unbound_dir(e.path())
-                    && !(e.file_type().is_dir() && is_excluded_dir(e.path()))
-            })
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() || !is_compute(entry.path()) {
-                continue;
-            }
-            if let Ok(rel) = entry.path().strip_prefix(&project.assets)
-                && let Ok(bytes) = fs::read(entry.path())
-            {
-                let key = format!("Assets/{}", rel.to_string_lossy().replace('\\', "/"));
-                by_key.insert(key, (entry.path().to_path_buf(), bytes));
-            }
-        }
-    }
-
-    for pkg in &project.packages {
-        if !pkg.root.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(&pkg.root)
-            .into_iter()
-            .filter_entry(|e| {
-                !unbound_project::is_unbound_dir(e.path())
-                    && !(e.file_type().is_dir() && is_excluded_dir(e.path()))
-            })
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() || !is_compute(entry.path()) {
-                continue;
-            }
-            if let Ok(rel) = entry.path().strip_prefix(&pkg.root)
-                && let Ok(bytes) = fs::read(entry.path())
-            {
-                let rel_norm = rel.to_string_lossy().replace('\\', "/");
-                let key = format!("Packages/{}/{rel_norm}", pkg.name);
-                by_key.insert(key, (entry.path().to_path_buf(), bytes.clone()));
-                if pkg.virtual_path_alias()
-                    && let Some(orig) = &pkg.replaces
-                {
-                    let alias_key = format!("Packages/{orig}/{rel_norm}");
-                    by_key
-                        .entry(alias_key)
-                        .or_insert_with(|| (entry.path().to_path_buf(), bytes));
-                }
-            }
-        }
-    }
-
-    for gen_dir in generated_dirs {
-        if !gen_dir.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(gen_dir).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() || !is_compute(entry.path()) {
-                continue;
-            }
-            if let Ok(rel) = entry.path().strip_prefix(gen_dir)
-                && let Ok(bytes) = fs::read(entry.path())
-            {
-                let rel_norm = rel.to_string_lossy().replace('\\', "/");
-                let key = format!("GeneratedShaders/{rel_norm}");
-                by_key.insert(key, (entry.path().to_path_buf(), bytes));
-            }
-        }
-    }
-
-    for p in extra_files {
-        if p.is_file()
-            && is_compute(p)
-            && let Ok(bytes) = fs::read(p)
-        {
-            let key = if let Ok(rel) = p.strip_prefix(&project.root) {
-                rel.to_string_lossy().replace('\\', "/")
-            } else {
-                p.to_string_lossy().replace('\\', "/")
-            };
-            by_key.insert(key, (p.clone(), bytes));
-        }
-    }
-
-    by_key.into_iter().map(|(k, (p, b))| (k, p, b)).collect()
-}
-
 /// Builds bounded candidate keyword sets for a compute shader from its `#pragma multi_compile` /
 /// `#pragma shader_feature` sets (full product when <= 32 combinations, otherwise base + each
 /// individual branch keyword).
@@ -3002,73 +2833,6 @@ fn hash_collected_shader_includes(hasher: &mut blake3::Hasher, files: &BTreeMap<
     }
 }
 
-/// Hashes all shader include files (`.hlsl`, `.cginc`, `.glslinc`, `.hlslinc`) under `roots`
-/// (and any project-root-relative include files outside `Assets`/`Packages`, such as `Modules/...`)
-/// in deterministic path order so editing any project/package/built-in include invalidates the
-/// cached precompiled bundle.
-#[cfg(test)]
-fn hash_shader_includes(
-    hasher: &mut blake3::Hasher,
-    roots: &[PathBuf],
-    project_root: Option<&Path>,
-) {
-    let mut files: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for (root_idx, root) in roots.iter().enumerate() {
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(root)
-            .into_iter()
-            .filter_entry(|e| !unbound_project::is_unbound_dir(e.path()))
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if !is_shader_include_file(path) {
-                continue;
-            }
-            let rel = path.strip_prefix(root).unwrap_or(path);
-            files.insert(
-                format!("{root_idx}:{}", rel.to_string_lossy()),
-                path.to_path_buf(),
-            );
-        }
-    }
-    if let Some(proj) = project_root
-        && proj.is_dir()
-    {
-        for entry in WalkDir::new(proj)
-            .into_iter()
-            .filter_entry(|e| {
-                if unbound_project::is_unbound_dir(e.path()) {
-                    return false;
-                }
-                if e.depth() == 1 && e.file_type().is_dir() {
-                    return !skip_project_root_include_dir(e.file_name());
-                }
-                true
-            })
-            .filter_map(|e| e.ok())
-        {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if !is_shader_include_file(path) {
-                continue;
-            }
-            let rel = path.strip_prefix(proj).unwrap_or(path);
-            files.insert(
-                format!("project-root:{}", rel.to_string_lossy()),
-                path.to_path_buf(),
-            );
-        }
-    }
-    hash_collected_shader_includes(hasher, &files);
-}
-
 pub(crate) fn declared_shadergraph_name_from_text(
     path: &Path,
     text: Option<&str>,
@@ -3133,46 +2897,6 @@ fn add_compat_shader_guid_aliases(project: &Project, map: &mut HashMap<String, S
     }
 }
 
-#[cfg(test)]
-fn collect_shader_guids(roots: &[PathBuf]) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    for root in roots {
-        if !root.is_dir() {
-            continue;
-        }
-        for entry in WalkDir::new(root).into_iter().filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-            let is_shader = ext.eq_ignore_ascii_case("shader");
-            let is_shadergraph = ext.eq_ignore_ascii_case("shadergraph");
-            if !is_shader && !is_shadergraph {
-                continue;
-            }
-            let meta_path = PathBuf::from(format!("{}.meta", path.display()));
-            let Ok(meta_text) = fs::read_to_string(&meta_path) else {
-                continue;
-            };
-            let Some(guid) = extract_meta_guid(&meta_text) else {
-                continue;
-            };
-            if is_shader {
-                if let Ok(bytes) = fs::read(path) {
-                    let text = String::from_utf8_lossy(&bytes);
-                    if let Some(name) = unbound_shaders::shader_tags::declared_shader_name(&text) {
-                        map.insert(guid.to_ascii_lowercase(), name.to_string());
-                    }
-                }
-            } else if let Some(name) = declared_shadergraph_name(path) {
-                map.insert(guid.to_ascii_lowercase(), name);
-            }
-        }
-    }
-    map
-}
-
 fn extract_meta_guid(meta_text: &str) -> Option<String> {
     for line in meta_text.lines() {
         let trimmed = line.trim();
@@ -3184,60 +2908,6 @@ fn extract_meta_guid(meta_text: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// Collects `.shader` files inside any runtime `Resources/` directory of resolved UPM packages,
-/// skipping Unity hidden (`~` / `.`) directories as well as `Editor/` and `Tests/` folders.
-#[cfg(test)]
-fn collect_package_resources_shader_files(package_roots: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = BTreeSet::new();
-    for pkg_root in package_roots {
-        if !pkg_root.is_dir() {
-            continue;
-        }
-        let walker = WalkDir::new(pkg_root).into_iter().filter_entry(|entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if !entry.file_type().is_dir() {
-                return true;
-            }
-            let Some(name) = entry.file_name().to_str() else {
-                return true;
-            };
-            !name.starts_with('.')
-                && !name.ends_with('~')
-                && !name.eq_ignore_ascii_case("Editor")
-                && !name.eq_ignore_ascii_case("Tests")
-        });
-        for entry in walker.filter_map(|e| e.ok()) {
-            if !entry.file_type().is_file() {
-                continue;
-            }
-            let path = entry.path();
-            if !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("shader"))
-            {
-                continue;
-            }
-            let Ok(rel) = path.strip_prefix(pkg_root) else {
-                continue;
-            };
-            let in_resources = rel.parent().is_some_and(|parent| {
-                parent.components().any(|c| {
-                    c.as_os_str()
-                        .to_str()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("Resources"))
-                })
-            });
-            if in_resources {
-                out.insert(path.to_path_buf());
-            }
-        }
-    }
-    out.into_iter().collect()
 }
 
 /// Extracts shader names listed in `ProjectSettings/GraphicsSettings.asset` under
@@ -3621,6 +3291,13 @@ mod tests {
         let ps = tmp.join("ProjectSettings");
         fs::create_dir_all(&assets).unwrap();
         fs::create_dir_all(&ps).unwrap();
+        fs::create_dir_all(tmp.join("Packages")).unwrap();
+        fs::write(
+            ps.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(tmp.join("Packages/manifest.json"), "{}\n").unwrap();
 
         // 1. `.shadergraph` `.meta` GUIDs resolve to `"Shader Graphs/<stem>"` or `"<m_Path>/<stem>"`.
         let sg_default = assets.join("Triplanar.shadergraph");
@@ -3638,15 +3315,18 @@ mod tests {
         )
         .unwrap();
 
-        let guids = collect_shader_guids(&[assets.clone()]);
+        let project = Project::open(&tmp).expect("open temp project");
+        let scan1 = ProjectShaderScan::scan(&project, &[], &[], None, &[], false);
         assert_eq!(
-            guids
+            scan1
+                .guid_to_shader_name
                 .get("aaaa1111bbbb2222cccc3333dddd4444")
                 .map(String::as_str),
             Some("Shader Graphs/Triplanar")
         );
         assert_eq!(
-            guids
+            scan1
+                .guid_to_shader_name
                 .get("11112222333344445555666677778888")
                 .map(String::as_str),
             Some("Custom/Env/Water")
@@ -3673,10 +3353,16 @@ mod tests {
         let inc = assets.join("Common.hlsl");
         fs::write(&inc, "float foo() { return 1.0; }\n").unwrap();
         let mut h1 = blake3::Hasher::new();
-        hash_shader_includes(&mut h1, &[assets.clone()], Some(&tmp));
+        hash_collected_shader_includes(
+            &mut h1,
+            &ProjectShaderScan::scan(&project, &[], &[], None, &[], false).include_files,
+        );
         fs::write(&inc, "float foo() { return 2.0; }\n").unwrap();
         let mut h2 = blake3::Hasher::new();
-        hash_shader_includes(&mut h2, &[assets.clone()], Some(&tmp));
+        hash_collected_shader_includes(
+            &mut h2,
+            &ProjectShaderScan::scan(&project, &[], &[], None, &[], false).include_files,
+        );
         assert_ne!(h1.finalize(), h2.finalize());
 
         // 4. Editing a project-root-relative include under `Modules/` also invalidates the hash.
@@ -3684,11 +3370,17 @@ mod tests {
         fs::create_dir_all(mod_inc.parent().unwrap()).unwrap();
         fs::write(&mod_inc, "#define MOD_A 1\n").unwrap();
         let mut h3 = blake3::Hasher::new();
-        hash_shader_includes(&mut h3, &[assets.clone()], Some(&tmp));
+        hash_collected_shader_includes(
+            &mut h3,
+            &ProjectShaderScan::scan(&project, &[], &[], None, &[], false).include_files,
+        );
         assert_ne!(h2.finalize(), h3.finalize());
         fs::write(&mod_inc, "#define MOD_A 2\n").unwrap();
         let mut h4 = blake3::Hasher::new();
-        hash_shader_includes(&mut h4, &[assets.clone()], Some(&tmp));
+        hash_collected_shader_includes(
+            &mut h4,
+            &ProjectShaderScan::scan(&project, &[], &[], None, &[], false).include_files,
+        );
         assert_ne!(h3.finalize(), h4.finalize());
 
         let _ = fs::remove_dir_all(&tmp);
@@ -3849,6 +3541,23 @@ SubShader {
         fs::create_dir_all(pkg.join("Samples~/Demo/Resources")).unwrap();
         fs::create_dir_all(&ps).unwrap();
 
+        fs::create_dir_all(tmp.join("Assets")).unwrap();
+        fs::write(
+            ps.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"com.example.effects","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.example.effects":"file:com.example.effects"}}"#,
+        )
+        .unwrap();
+
         let runtime_res = pkg.join("Resources/Sub/Effect.shader");
         fs::write(&runtime_res, "Shader \"Hidden/Example/Effect\" {}").unwrap();
         fs::write(
@@ -3872,8 +3581,19 @@ SubShader {
         )
         .unwrap();
 
-        let found = collect_package_resources_shader_files(&[pkg.clone()]);
-        assert_eq!(found, vec![runtime_res]);
+        let project = Project::open_with_options(
+            &tmp,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let scan = ProjectShaderScan::scan(&project, &[], &[], None, &[], false);
+        assert_eq!(
+            scan.wanted_shader_names,
+            BTreeSet::from(["Hidden/Example/Effect".to_string()])
+        );
 
         // Also test GraphicsSettings.asset `m_AlwaysIncludedShaders`.
         fs::write(
@@ -4652,13 +4372,20 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         .unwrap();
 
         let project = Project::open(&dir).expect("open temp project");
+        let scan = ProjectShaderScan::scan(&project, &[], &[], None, &[], true);
 
         // Active Standalone tier picks Desktop pipeline + renderer and excludes inactive Mobile GRD/APV.
         assert_eq!(
             active_urp_pipeline_guid(&dir, "desktop").as_deref(),
             Some(pipe_desktop_guid)
         );
-        let desktop_profile = detect_urp_precompile_profile(&project, "desktop", true);
+        let desktop_profile = detect_urp_precompile_profile_from_assets(
+            &project,
+            "desktop",
+            true,
+            &scan.urp_asset_guids,
+            &scan.urp_fallback_assets,
+        );
         assert!(desktop_profile.forward_plus);
         assert!(desktop_profile.ssao);
         assert!(desktop_profile.reflection_probe_blending);
@@ -4678,7 +4405,13 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             active_urp_pipeline_guid(&dir, "android").as_deref(),
             Some(pipe_mobile_guid)
         );
-        let android_profile = detect_urp_precompile_profile(&project, "android", true);
+        let android_profile = detect_urp_precompile_profile_from_assets(
+            &project,
+            "android",
+            true,
+            &scan.urp_asset_guids,
+            &scan.urp_fallback_assets,
+        );
         assert!(android_profile.gpu_resident_drawer);
         assert!(android_profile.probe_volumes_l2);
         assert!(android_profile.soft_shadows_low);
@@ -4690,7 +4423,13 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             active_urp_pipeline_guid(&dir, "webgl").as_deref(),
             Some(pipe_fallback_guid)
         );
-        let webgl_profile = detect_urp_precompile_profile(&project, "webgl", true);
+        let webgl_profile = detect_urp_precompile_profile_from_assets(
+            &project,
+            "webgl",
+            true,
+            &scan.urp_asset_guids,
+            &scan.urp_fallback_assets,
+        );
         assert!(webgl_profile.reflection_probe_box_projection);
         assert!(!webgl_profile.gpu_resident_drawer);
         assert!(!webgl_profile.forward_plus);
@@ -4785,10 +4524,13 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 
         let project = Project::open(&dir).expect("open temp project");
 
-        let collected = collect_compute_shader_files(&project, &[gen_dir], &[]);
-        assert_eq!(collected.len(), 1);
-        assert_eq!(collected[0].0, "GeneratedShaders/vfx_sim_01.compute");
-        assert_eq!(collected[0].1, comp_path);
+        let scan = ProjectShaderScan::scan(&project, &[gen_dir], &[], None, &[], false);
+        assert_eq!(scan.compute_files.len(), 1);
+        assert_eq!(
+            scan.compute_files[0].0,
+            "GeneratedShaders/vfx_sim_01.compute"
+        );
+        assert_eq!(scan.compute_files[0].1, comp_path);
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5777,24 +5519,42 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             false,
         );
 
-        let mut roots = vec![project.assets.clone()];
-        roots.extend(project.packages.iter().map(|p| p.root.clone()));
-        roots.push(gen_dir.clone());
-
-        assert_eq!(scan.guid_to_shader_name, collect_shader_guids(&roots));
+        assert_eq!(
+            scan.guid_to_shader_name
+                .get("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                .map(String::as_str),
+            Some("Custom/TestOne")
+        );
+        assert_eq!(
+            scan.guid_to_shader_name
+                .get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+                .map(String::as_str),
+            Some("Pkg/RuntimeRes")
+        );
         assert!(scan.wanted_shader_names.contains("Custom/TestOne"));
         assert!(scan.wanted_shader_names.contains("Pkg/RuntimeRes"));
         assert!(!scan.wanted_shader_names.contains("Pkg/EditorOnly"));
 
-        let mut h_scan = blake3::Hasher::new();
-        hash_collected_shader_includes(&mut h_scan, &scan.include_files);
-        let mut h_old = blake3::Hasher::new();
-        hash_shader_includes(&mut h_old, &roots, Some(&project.root));
-        assert_eq!(h_scan.finalize(), h_old.finalize());
+        assert!(
+            scan.include_files
+                .values()
+                .any(|p| p == &tmp.join("Assets/Shaders/Common.hlsl"))
+        );
+        assert!(
+            scan.include_files
+                .values()
+                .any(|p| p == &tmp.join("Modules/Extra.cginc"))
+        );
 
+        let compute_keys: Vec<&str> = scan
+            .compute_files
+            .iter()
+            .map(|(k, _, _)| k.as_str())
+            .collect();
         assert_eq!(
-            scan.compute_files,
-            collect_compute_shader_files(&project, std::slice::from_ref(&gen_dir), &[])
+            compute_keys,
+            vec!["Assets/Shaders/Sim.compute", "GeneratedShaders/Gen.compute"],
+            "Editor/Ignored.compute must be excluded while Assets and GeneratedShaders compute files are kept"
         );
 
         let (mat_usage, instanced) = harvest_material_keywords_from_paths(

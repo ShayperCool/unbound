@@ -2689,10 +2689,14 @@ fn ensure_android_openssl_sos(
             println!(
                 "Downloading OpenSSL {ANDROID_OPENSSL_VERSION} source for Android TLS/crypto..."
             );
-            let tmp_tarball = src_dir.join(format!(
-                "openssl-{ANDROID_OPENSSL_VERSION}.tar.gz.tmp.{}",
-                std::process::id()
-            ));
+            let tmp_tarball = {
+                static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                src_dir.join(format!(
+                    "openssl-{ANDROID_OPENSSL_VERSION}.tar.gz.tmp.{}.{seq}",
+                    std::process::id()
+                ))
+            };
             let _ = fs::remove_file(&tmp_tarball);
             let mut dl = Command::new("curl");
             dl.args(["-fsSL", ANDROID_OPENSSL_URL, "-o"])
@@ -2705,20 +2709,27 @@ fn ensure_android_openssl_sos(
                 let _ = fs::remove_file(&tmp_tarball);
                 return Err(err);
             }
-            fs::rename(&tmp_tarball, &tarball).with_context(|| {
+            if let Err(err) = fs::rename(&tmp_tarball, &tarball).with_context(|| {
                 format!(
                     "moving verified OpenSSL tarball {} -> {}",
                     tmp_tarball.display(),
                     tarball.display()
                 )
-            })?;
+            }) {
+                let _ = fs::remove_file(&tmp_tarball);
+                return Err(err);
+            }
         }
 
-        let work = openssl_root.join(format!(
-            "build-api-{effective_api}-{}-{}",
-            abi.android_name(),
-            std::process::id()
-        ));
+        let work = {
+            static WORK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = WORK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            openssl_root.join(format!(
+                "build-api-{effective_api}-{}-{}.{seq}",
+                abi.android_name(),
+                std::process::id()
+            ))
+        };
         if work.exists() {
             fs::remove_dir_all(&work)?;
         }
@@ -2823,14 +2834,8 @@ fn ensure_android_openssl_sos(
                 .arg(&built_ssl)
                 .status();
         }
-        fs::create_dir_all(&abi_cache)?;
-        let pid = std::process::id();
-        let tmp_crypto = abi_cache.join(format!("libcrypto.so.tmp.{pid}"));
-        let tmp_ssl = abi_cache.join(format!("libssl.so.tmp.{pid}"));
-        fs::copy(&built_crypto, &tmp_crypto)?;
-        fs::copy(&built_ssl, &tmp_ssl)?;
-        fs::rename(&tmp_crypto, &cached_crypto)?;
-        fs::rename(&tmp_ssl, &cached_ssl)?;
+        android_incremental::atomic_copy_file(&built_crypto, &cached_crypto)?;
+        android_incremental::atomic_copy_file(&built_ssl, &cached_ssl)?;
         let _ = fs::remove_dir_all(&work);
     }
 
@@ -4150,6 +4155,12 @@ fn discover_android_scenes_and_assets(
             let shader_name = if kind == "shader" {
                 extract_packed_shader_metadata(asset_path, &mut shader_headers)
             } else {
+                if kind == "compute" {
+                    let kernel_stub = extract_compute_kernel_pragmas(asset_path);
+                    if !kernel_stub.is_empty() {
+                        shader_headers.insert(unity_path.clone(), kernel_stub);
+                    }
+                }
                 None
             };
             asset_index.push(PackedAssetEntry {
@@ -4249,10 +4260,30 @@ pub(crate) fn extract_packed_shader_metadata(
     Some(name)
 }
 
+/// Extracts `#pragma kernel ...` declarations from a `.compute` source file so Android's
+/// `ImportPackedComputeShader` can resolve kernel indices via `ComputeShader.FindKernel` without
+/// extracting raw HLSL source files.
+pub(crate) fn extract_compute_kernel_pragmas(path: &Path) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("#pragma")
+            && rest.trim_start().starts_with("kernel")
+        {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Populates compact ShaderLab headers (Properties, Tags, Pass render state, Fallback) for
-/// precompiled built-in and package shaders stored in `shaders.ushader` so Android's managed
-/// `Shader` objects expose their declared properties (e.g. `_SrcBlend`/`_DstBlend` on deferred
-/// shaders) without shipping full shader source trees.
+/// precompiled built-in and package shaders and `#pragma kernel` stubs for precompiled compute
+/// shaders stored in `shaders.ushader` so Android's managed `Shader` / `ComputeShader` objects
+/// expose their declared properties and kernels without shipping full shader source trees.
 pub(crate) fn merge_precompiled_shader_headers(
     shader_bundle_path: &Path,
     shader_headers: &mut BTreeMap<String, String>,
@@ -4268,6 +4299,29 @@ pub(crate) fn merge_precompiled_shader_headers(
         let header = crate::build_ios_assets::compact_shaderlab_header(&entry.stripped_shaderlab);
         if !header.is_empty() {
             shader_headers.insert(entry.name.clone(), header);
+        }
+    }
+    let mut compute_kernels_by_file: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for k in &bundle.compute_kernels {
+        if !k.file.is_empty() && !k.kernel.is_empty() {
+            compute_kernels_by_file
+                .entry(k.file.as_str())
+                .or_default()
+                .insert(k.kernel.as_str());
+        }
+    }
+    for (file, kernels) in compute_kernels_by_file {
+        if shader_headers.contains_key(file) {
+            continue;
+        }
+        let mut stub = String::new();
+        for kernel in kernels {
+            stub.push_str("#pragma kernel ");
+            stub.push_str(kernel);
+            stub.push('\n');
+        }
+        if !stub.is_empty() {
+            shader_headers.insert(file.to_string(), stub);
         }
     }
     Ok(())
@@ -9923,5 +9977,103 @@ mod tests {
             ),
             "AndroidEntry.cs must register the packed compute shader importer"
         );
+    }
+
+    #[test]
+    fn android_compute_shader_headers_populated_from_source_and_precompiled_bundle() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_compute_headers_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Resources")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+        let compute_src = root.join("Assets/Resources/Sim.compute");
+        fs::write(
+            &compute_src,
+            "// header\n#pragma kernel CSMain\n  #pragma kernel CSReset FOO\n[numthreads(8,1,1)]\nvoid CSMain() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Resources/Sim.compute.meta"),
+            "fileFormatVersion: 2\nguid: 77777777777777777777777777777777\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+        let (_, _, _, _, mut headers, _) =
+            discover_android_scenes_and_assets(&project, &db, &[]).unwrap();
+        assert_eq!(
+            headers
+                .get("Assets/Resources/Sim.compute")
+                .map(String::as_str),
+            Some("#pragma kernel CSMain\n#pragma kernel CSReset FOO\n"),
+            "Android asset discovery must record #pragma kernel headers for .compute assets"
+        );
+
+        let bundle = unbound_shaders::bundle::PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: Vec::new(),
+            variants: Vec::new(),
+            compute_kernels: vec![
+                unbound_shaders::bundle::PrecompiledComputeKernel {
+                    file: "GeneratedShaders/Vfx.compute".into(),
+                    kernel: "UpdateParticles".into(),
+                    keywords: Vec::new(),
+                    compiled: unbound_shaders::compute::CompiledKernel {
+                        wgsl: String::new(),
+                        entry: "UpdateParticles".into(),
+                        workgroup_size: [64, 1, 1],
+                        blocks: Vec::new(),
+                        resources: Vec::new(),
+                        keywords: Vec::new(),
+                    },
+                },
+                unbound_shaders::bundle::PrecompiledComputeKernel {
+                    file: "GeneratedShaders/Vfx.compute".into(),
+                    kernel: "InitParticles".into(),
+                    keywords: vec!["FOO".into()],
+                    compiled: unbound_shaders::compute::CompiledKernel {
+                        wgsl: String::new(),
+                        entry: "InitParticles".into(),
+                        workgroup_size: [64, 1, 1],
+                        blocks: Vec::new(),
+                        resources: Vec::new(),
+                        keywords: vec!["FOO".into()],
+                    },
+                },
+            ],
+        };
+        let bundle_path = root.join("shaders.ushader");
+        fs::write(&bundle_path, bundle.encode().unwrap()).unwrap();
+        merge_precompiled_shader_headers(&bundle_path, &mut headers).unwrap();
+        assert_eq!(
+            headers
+                .get("GeneratedShaders/Vfx.compute")
+                .map(String::as_str),
+            Some("#pragma kernel InitParticles\n#pragma kernel UpdateParticles\n")
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

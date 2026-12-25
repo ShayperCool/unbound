@@ -256,6 +256,9 @@ jobs:
           UNBOUND_CACHE: ${{ runner.temp }}/unbound-cache
           UNBOUND_OFFLINE: '1'
         run: |
+          # msvc-dev-cmd exports Platform=x64, which redirects MSBuild OutputPath under x64/
+          # and breaks the AnyCPU managed build layout expected by Unbound.StubGen.
+          Remove-Item Env:Platform -ErrorAction SilentlyContinue
           dotnet test managed/Unbound.ApiTools.Tests/Unbound.ApiTools.Tests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $smoke = Join-Path $env:RUNNER_TEMP "api-check-smoke"

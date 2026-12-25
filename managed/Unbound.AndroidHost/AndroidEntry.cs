@@ -1837,7 +1837,9 @@ public static unsafe class AndroidEntry
         string name = Path.GetFileNameWithoutExtension(path);
         string stub = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
             ? h
-            : "";
+            : (!string.IsNullOrEmpty(info.File) && File.Exists(info.File)
+                ? File.ReadAllText(info.File)
+                : "");
         var shader = UnityEngine.ComputeShader.FromFile(path, name, stub);
         var file = new LoadedFile { MainObject = shader };
         file.Objects[ComputeShaderImporter.FileId] = shader;
