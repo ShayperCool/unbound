@@ -224,6 +224,7 @@ namespace UnityEngine.Tests
                 var entry = Assert.Single(snapshot.Entries, e => e.Name == "PerfSafetyScene");
                 Assert.NotNull(entry.SnapshotFile);
                 string yaml = File.ReadAllText(entry.SnapshotFile);
+                Assert.Contains("m_LocalPosition: {x: 3, y: 4, z: 5}", yaml);
                 Assert.DoesNotContain("111", yaml);
                 Assert.DoesNotContain("222", yaml);
                 Assert.DoesNotContain("333", yaml);
@@ -236,7 +237,7 @@ namespace UnityEngine.Tests
 
             // 2. Active Animation window preview pose is also restored before Play-mode snapshot serialization.
             EditorGuiNativeBridge.CaptureAnimPreviewPoseForTests(go);
-            go.transform.localPosition = new Vector3(444f, 555f, 666f);
+            go.transform.localPosition = new Vector3(444f, 555f, 777f);
             Assert.True(EditorGuiNativeBridge.HasActiveAnimPreviewForTests);
             var animSnapshot = Unbound.Editor.EditorSession.CaptureOpenScenesSnapshot("AnimPreviewHookUnitTest");
             try
@@ -246,9 +247,10 @@ namespace UnityEngine.Tests
                 var entry = Assert.Single(animSnapshot.Entries, e => e.Name == "PerfSafetyScene");
                 Assert.NotNull(entry.SnapshotFile);
                 string yaml = File.ReadAllText(entry.SnapshotFile);
+                Assert.Contains("m_LocalPosition: {x: 3, y: 4, z: 5}", yaml);
                 Assert.DoesNotContain("444", yaml);
                 Assert.DoesNotContain("555", yaml);
-                Assert.DoesNotContain("666", yaml);
+                Assert.DoesNotContain("777", yaml);
             }
             finally
             {
