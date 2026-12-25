@@ -6,7 +6,7 @@
   "engine_paths": [
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-assets/src/texture/bcn.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/AssetDatabaseCreate.cs",
     "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",

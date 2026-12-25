@@ -6,7 +6,7 @@
   "engine_paths": [
     "managed/UnityEngine/Video/",
     "crates/unbound-runtime/src/video.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "tests/projects/videourl/",
     "tests/projects/video/",
     "tests/projects/videoaudio/Assets/Video/"

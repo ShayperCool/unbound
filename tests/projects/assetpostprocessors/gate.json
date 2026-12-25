@@ -11,7 +11,7 @@
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-assets/src/audio.rs",
     "crates/unbound-assets/src/model.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/ImporterSettings.cs",
     "managed/UnityEngine/Editor/EditorInitialization.cs",
     "managed/UnityEngine/Graphics/AssetImporters.cs",

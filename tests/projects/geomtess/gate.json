@@ -10,7 +10,7 @@
     "crates/unbound-shaders/src/targets.rs",
     "crates/unbound-shaders/src/lib.rs",
     "crates/unbound-render/src/commands.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "crates/unbound-app/src/shaderlab.rs",
     "crates/unbound-app/src/materials.rs",
     "crates/unbound-render/src/lib.rs",

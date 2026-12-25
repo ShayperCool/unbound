@@ -12,6 +12,6 @@
     "managed/UnityEngine/Editor/CompilationPipeline.cs",
     "managed/Unbound.Host/HotReload.cs",
     "crates/unbound-runtime/src/game.rs",
-    "crates/unbound-runtime/src/state.rs"
+    "crates/unbound-runtime/src/state/"
   ]
 }

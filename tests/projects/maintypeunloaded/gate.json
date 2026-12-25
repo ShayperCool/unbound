@@ -8,7 +8,7 @@
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-assets/src/texture/ihv.rs",
     "crates/unbound-assets/src/serialized.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/AssetDatabase.cs",
     "managed/UnityEngine/Editor/AssetDatabaseQueries.cs",
     "managed/UnityEngine/Editor/AssetImporterLookup.cs",

@@ -5,7 +5,7 @@
   "summary": "uitkimporters: .*",
   "engine_paths": [
     "crates/unbound-assets/src/new_meta.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/AssetImporterLookup.cs",
     "managed/UnityEngine/Editor/AssetImporterQueries.cs",
     "managed/UnityEngine/Editor/ScriptedImporter.cs",

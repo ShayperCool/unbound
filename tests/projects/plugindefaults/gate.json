@@ -12,7 +12,7 @@
     "crates/unbound-project/src/assetdb.rs",
     "crates/unbound-project/src/assemblies.rs",
     "crates/unbound-project/src/lib.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "tests/projects/plugindefaults/",
     "tests/projects/analyticssession/ProjectSettings/",
     "tests/projects/compilesetup/",

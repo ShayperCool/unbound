@@ -6,6 +6,6 @@
   "engine_paths": [
     "managed/UnityEngine/Graphics/Shader.cs",
     "managed/UnityEngine/Graphics/AssetImporters.cs",
-    "crates/unbound-runtime/src/state.rs"
+    "crates/unbound-runtime/src/state/"
   ]
 }

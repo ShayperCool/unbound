@@ -4,7 +4,7 @@
   "engine_paths": [
     "crates/unbound-assets/src/shader_tags.rs",
     "crates/unbound-app/src/shaderlab.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "crates/unbound-shaders/src/fit.rs",
     "crates/unbound-shaders/src/lib.rs",
     "crates/unbound/src/declarations.rs",

@@ -5,7 +5,7 @@
   "summary": "textureplatforms: .*",
   "engine_paths": [
     "crates/unbound-assets/src/texture.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/AssetImporterLookup.cs",
     "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
     "managed/UnityEngine/Editor/ImporterSettings.cs",

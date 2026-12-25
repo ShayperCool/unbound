@@ -8,7 +8,7 @@
     "crates/unbound-assets/src/new_meta.rs",
     "crates/unbound-assets/src/new_meta/",
     "crates/unbound-assets/src/texture.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/AssetDatabaseFiles.cs",
     "managed/UnityEngine/Editor/ImporterMetaFiles.cs",
     "managed/UnityEngine/Editor/ImporterSettings.cs"

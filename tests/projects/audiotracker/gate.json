@@ -8,7 +8,7 @@
     "crates/unbound-assets/src/audio_download.rs",
     "crates/unbound-assets/src/tracker.rs",
     "crates/unbound-audio/src/",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Audio/",
     "managed/UnityEngine/Networking/AudioDownloads.cs",
     "native/libxmp_lite/",

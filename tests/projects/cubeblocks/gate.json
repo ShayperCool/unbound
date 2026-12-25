@@ -6,7 +6,7 @@
   "engine_paths": [
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-render/src/resources.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Graphics/Cubemap.cs",
     "managed/UnityEngine/Graphics/Cubemap.Clone.cs",
     "managed/UnityEngine/Graphics/Texture2D.Blocks.cs",

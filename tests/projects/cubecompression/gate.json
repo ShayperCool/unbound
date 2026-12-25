@@ -7,7 +7,7 @@
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-assets/src/texture/bcn.rs",
     "crates/unbound-assets/src/texture/cubemap.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "crates/unbound-render/src/resources.rs",
     "managed/UnityEngine/Graphics/Cubemap.cs",
     "managed/UnityEngine/Graphics/Immediate.cs",

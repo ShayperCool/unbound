@@ -19,7 +19,7 @@
     "crates/unbound-assets/src/cache.rs",
     "crates/unbound-assets/src/texture.rs",
     "crates/unbound-runtime/src/shader_declarations.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "crates/unbound-shaders/",
     "crates/unbound/src/declarations.rs",
     "tests/projects/lifecycle/Packages/",

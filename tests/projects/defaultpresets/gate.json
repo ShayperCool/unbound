@@ -5,7 +5,7 @@
   "summary": "defaultpresets: .*",
   "engine_paths": [
     "crates/unbound/src/commands.rs",
-    "crates/unbound-runtime/src/state.rs",
+    "crates/unbound-runtime/src/state/",
     "managed/UnityEngine/Editor/Presets.cs",
     "managed/UnityEngine/Editor/ObjectFactory.cs",
     "managed/UnityEngine/Runtime/Components.cs",

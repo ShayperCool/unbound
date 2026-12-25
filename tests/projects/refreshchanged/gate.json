@@ -10,6 +10,6 @@
     "managed/UnityEngine/Editor/SessionImports.cs",
     "managed/UnityEngine/Editor/ScriptedImporter.cs",
     "managed/UnityEngine/Runtime/Loading.cs",
-    "crates/unbound-runtime/src/state.rs"
+    "crates/unbound-runtime/src/state/"
   ]
 }
