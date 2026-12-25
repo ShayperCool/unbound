@@ -142,13 +142,15 @@ impl PendingState {
                         if offset == 0 && (bytes.len() as u64) >= buf.size {
                             buf.writes.clear();
                             buf.writes.push((offset, bytes.to_vec()));
-                        } else if let Some(slot) = buf
-                            .writes
-                            .iter_mut()
-                            .find(|(off, existing)| *off == offset && existing.len() == bytes.len())
-                        {
-                            slot.1.copy_from_slice(bytes);
                         } else {
+                            // Remove any earlier write completely covered by `[offset, new_end)`
+                            // and append the new write at the back so newer writes always replay
+                            // after earlier overlapping writes of different sizes.
+                            let new_end = offset.saturating_add(bytes.len() as u64);
+                            buf.writes.retain(|(off, existing)| {
+                                let existing_end = off.saturating_add(existing.len() as u64);
+                                !(*off >= offset && existing_end <= new_end)
+                            });
                             if buf.writes.len() >= MAX_PENDING_BUFFER_WRITES {
                                 buf.writes.remove(0);
                             }
@@ -169,65 +171,75 @@ impl PendingState {
         }
     }
 
-    fn take_replay_batch(&mut self) -> Option<CommandBatch> {
-        let mut batch = CommandBatch::default();
+    /// Splits folded state into:
+    /// 1. `pre_uploads`: global render state + folded buffers (must run before retained commands
+    ///    and can run before texture/mesh uploads), and
+    /// 2. `post_uploads`: folded `SetShadowSamplingMode` commands (must run AFTER queued
+    ///    `UploadTexture` packets so the target textures exist, and BEFORE retained commands so
+    ///    any newer `SetShadowSamplingMode` in retained frames still takes precedence).
+    fn take_replay_batches(&mut self) -> (Option<CommandBatch>, Option<CommandBatch>) {
+        let mut pre = CommandBatch::default();
         if let Some(space) = self.color_space.take() {
-            batch.push(Command::ColorSpace(space));
+            pre.push(Command::ColorSpace(space));
         }
         if let Some(tag) = self.render_pipeline.take() {
-            batch.push(Command::RenderPipeline(tag));
+            pre.push(Command::RenderPipeline(tag));
         }
         if let Some((mode, forced_min, global_max)) = self.anisotropy.take() {
-            batch.push(Command::Anisotropy {
+            pre.push(Command::Anisotropy {
                 mode,
                 forced_min,
                 global_max,
             });
         }
         if let Some(limit) = self.mipmap_limit.take() {
-            batch.push(Command::MipmapLimit(limit));
+            pre.push(Command::MipmapLimit(limit));
         }
         if let Some(layer) = self.default_rendering_layer.take() {
-            batch.push(Command::DefaultRenderingLayer(layer));
+            pre.push(Command::DefaultRenderingLayer(layer));
         }
         if let Some(enabled) = self.srp_batching.take() {
-            batch.push(Command::SrpBatching(enabled));
+            pre.push(Command::SrpBatching(enabled));
         }
         for (name, value) in self.globals.drain() {
-            batch.push(Command::Global(name, value));
+            pre.push(Command::Global(name, value));
         }
         for (name, enabled) in self.keywords.drain() {
-            batch.push(Command::Keyword(name, enabled));
-        }
-        for (texture, (compare, filter)) in self.shadow_sampling.drain() {
-            batch.push(Command::SetShadowSamplingMode {
-                texture,
-                compare,
-                filter,
-            });
+            pre.push(Command::Keyword(name, enabled));
         }
         for (handle, buf) in self.buffers.drain() {
-            batch.push(Command::CreateBuffer {
+            pre.push(Command::CreateBuffer {
                 handle,
                 size: buf.size,
                 usage: buf.usage,
             });
             for (offset, bytes) in buf.writes {
-                let data = batch.push_bytes(&bytes);
-                batch.push(Command::BufferData {
+                let data = pre.push_bytes(&bytes);
+                pre.push(Command::BufferData {
                     handle,
                     offset,
                     data,
                 });
             }
             if let Some(value) = buf.counter {
-                batch.push(Command::SetCounter {
+                pre.push(Command::SetCounter {
                     buffer: handle,
                     value,
                 });
             }
         }
-        (!batch.is_empty()).then_some(batch)
+        let mut post = CommandBatch::default();
+        for (texture, (compare, filter)) in self.shadow_sampling.drain() {
+            post.push(Command::SetShadowSamplingMode {
+                texture,
+                compare,
+                filter,
+            });
+        }
+        (
+            (!pre.is_empty()).then_some(pre),
+            (!post.is_empty()).then_some(post),
+        )
     }
 }
 
@@ -801,11 +813,16 @@ enum BackendState<R> {
     Stopped,
 }
 
+/// Maximum orphan `Upload::ReleaseMesh` packets retained while [`BackendState::Pending`]
+/// (bounds memory if managed finalizers release never-uploaded meshes in `--no-render` mode).
+const MAX_PENDING_ORPHAN_RELEASES: usize = 64;
+
 struct Inner<R = UnityRenderer> {
     state: BackendState<R>,
     pending: Vec<Pending>,
     pending_tombstones: usize,
     pending_meshes: FxHashMap<u64, PendingMeshSlots>,
+    pending_orphan_releases: VecDeque<usize>,
     pending_textures: FxHashMap<u64, PendingTextureSlots>,
     pending_materials: FxHashMap<u64, usize>,
     pending_command_batches: VecDeque<(usize, bool)>,
@@ -831,6 +848,7 @@ impl<R> Default for Inner<R> {
             pending: Vec::new(),
             pending_tombstones: 0,
             pending_meshes: FxHashMap::default(),
+            pending_orphan_releases: VecDeque::new(),
             pending_textures: FxHashMap::default(),
             pending_materials: FxHashMap::default(),
             pending_command_batches: VecDeque::new(),
@@ -862,6 +880,7 @@ impl<R> Inner<R> {
         self.pending = Vec::with_capacity(live);
         self.pending_tombstones = 0;
         self.pending_meshes.clear();
+        self.pending_orphan_releases.clear();
         self.pending_textures.clear();
         self.pending_materials.clear();
         self.pending_command_batches.clear();
@@ -880,6 +899,9 @@ impl<R> Inner<R> {
                     | Upload::UploadMeshDeformedNative { handle, .. } => {
                         self.pending_meshes.entry(*handle).or_default().deformed = Some(idx);
                     }
+                    Upload::ReleaseMesh(_) => {
+                        self.pending_orphan_releases.push_back(idx);
+                    }
                     Upload::UploadTexture(h, _) => {
                         self.pending_textures.entry(*h).or_default().upload = Some(idx);
                     }
@@ -896,7 +918,6 @@ impl<R> Inner<R> {
                         self.pending_materials.insert(*h, idx);
                     }
                     Upload::UploadMeshPrepackedBatch(_)
-                    | Upload::ReleaseMesh(_)
                     | Upload::ReleaseTexture(_)
                     | Upload::ReleaseMaterial(_) => {}
                 },
@@ -997,9 +1018,14 @@ impl<R> Inner<R> {
                         self.tombstone(old);
                     }
                 } else {
+                    while self.pending_orphan_releases.len() >= MAX_PENDING_ORPHAN_RELEASES {
+                        if let Some(old) = self.pending_orphan_releases.pop_front() {
+                            self.tombstone(old);
+                        }
+                    }
                     let idx = self.pending.len();
                     self.pending.push(Pending::Upload(Upload::ReleaseMesh(h)));
-                    self.pending_meshes.entry(h).or_default().base = Some(idx);
+                    self.pending_orphan_releases.push_back(idx);
                 }
             }
             Upload::UploadTexture(h, tex) => {
@@ -1147,9 +1173,6 @@ impl<R> Inner<R> {
                     self.pending_pipeline_tag.clear();
                     self.pending_pipeline_tag.push_str(tag.as_str());
                 }
-                &Command::ReleaseBuffer(handle) => {
-                    self.pending_state.buffers.remove(&handle);
-                }
                 _ => {}
             }
         }
@@ -1196,6 +1219,7 @@ impl<R> Inner<R> {
     fn clear_pending_indices(&mut self) {
         self.pending_tombstones = 0;
         self.pending_meshes.clear();
+        self.pending_orphan_releases.clear();
         self.pending_textures.clear();
         self.pending_materials.clear();
         self.pending_command_batches.clear();
@@ -1528,11 +1552,15 @@ impl<R: Rendering> Backend<R> {
         let staging_flusher = self.staging_flusher.get().cloned();
         let mut inner = self.inner.lock().unwrap();
         let mut staged_bytes: usize = 0;
-        if let Some(folded) = inner.pending_state.take_replay_batch() {
-            renderer.execute(folded);
+        let (folded_pre_uploads, folded_post_uploads) = inner.pending_state.take_replay_batches();
+        if let Some(pre) = folded_pre_uploads {
+            renderer.execute(pre);
         }
         let pending_items = std::mem::take(&mut inner.pending);
         inner.clear_pending_indices();
+        // Phase 1: replay all surviving uploads before any retained command batches so superseded
+        // textures, meshes, and materials always exist when retained commands reference them.
+        let mut deferred_commands_and_warmups = Vec::new();
         for pending in pending_items {
             match pending {
                 Pending::Upload(u) => {
@@ -1547,6 +1575,20 @@ impl<R: Rendering> Backend<R> {
                         staged_bytes = 0;
                     }
                 }
+                other @ (Pending::Commands(_) | Pending::Warmup(_)) => {
+                    deferred_commands_and_warmups.push(other);
+                }
+                Pending::Tombstone => {}
+            }
+        }
+        // Phase 2: replay folded texture-dependent commands (SetShadowSamplingMode) AFTER queued
+        // texture uploads and BEFORE retained command batches so newer frames still win.
+        if let Some(post) = folded_post_uploads {
+            renderer.execute(post);
+        }
+        // Phase 3: replay retained command batches and warmups in original order.
+        for pending in deferred_commands_and_warmups {
+            match pending {
                 Pending::Commands(c) => {
                     let has_end_frame = c.iter().any(|cmd| matches!(cmd, Command::EndFrame));
                     renderer.execute(c);
@@ -1559,7 +1601,7 @@ impl<R: Rendering> Backend<R> {
                         .shader_warmup(request)
                         .unwrap_or_else(|why| panic!("startup shader warm-up failed: {why}"));
                 }
-                Pending::Tombstone => {}
+                Pending::Upload(_) | Pending::Tombstone => {}
             }
         }
         if staged_bytes > 0 {
@@ -3361,6 +3403,178 @@ SubShader {
         assert_eq!(
             uploads, 3,
             "only the 3 surviving live resources (texture 1, mesh 2, material 3) should upload"
+        );
+    }
+
+    #[test]
+    fn pending_fold_preserves_write_order_shadow_sampling_buffer_lifetime_and_upload_order() {
+        // 1. Overlapping BufferData writes of different sizes must preserve chronological order:
+        //    (0..4 = A), (0..8 = B), (0..4 = C) -> final bytes must be [C, B_hi], not [B_lo, B_hi].
+        let mut state = PendingState::default();
+        let mut b = CommandBatch::default();
+        b.push(Command::CreateBuffer {
+            handle: 10,
+            size: 16,
+            usage: 0,
+        });
+        let a = b.push_bytes(&[1, 1, 1, 1]);
+        b.push(Command::BufferData {
+            handle: 10,
+            offset: 0,
+            data: a,
+        });
+        let mid = b.push_bytes(&[2, 2, 2, 2, 3, 3, 3, 3]);
+        b.push(Command::BufferData {
+            handle: 10,
+            offset: 0,
+            data: mid,
+        });
+        let c = b.push_bytes(&[9, 9, 9, 9]);
+        b.push(Command::BufferData {
+            handle: 10,
+            offset: 0,
+            data: c,
+        });
+        state.fold_batch(&b);
+        let (pre, _post) = state.take_replay_batches();
+        let pre = pre.expect("folded buffer batch");
+        let mut mem = [0u8; 16];
+        for cmd in pre.commands() {
+            if let &Command::BufferData {
+                handle: 10,
+                offset,
+                data,
+            } = cmd
+            {
+                let bytes = pre.bytes(data);
+                let at = offset as usize;
+                mem[at..at + bytes.len()].copy_from_slice(bytes);
+            }
+        }
+        assert_eq!(
+            &mem[..8],
+            &[9, 9, 9, 9, 3, 3, 3, 3],
+            "newer overlapping write must not be clobbered by an earlier wider write"
+        );
+
+        // 2. Folded SetShadowSamplingMode must replay AFTER UploadTexture and BEFORE retained
+        //    commands; superseded uploads after a retained command batch must still replay BEFORE
+        //    retained commands; ReleaseBuffer in a retained batch must NOT erase a folded
+        //    CreateBuffer before the retained batch runs!
+        #[derive(Default)]
+        struct DetailedRecorder(Arc<Mutex<Vec<String>>>);
+        impl Rendering for DetailedRecorder {
+            fn apply(&mut self, upload: Upload) {
+                let tag = match upload {
+                    Upload::UploadTexture(h, _) => format!("upload_tex:{h}"),
+                    Upload::UploadMesh(h, _) => format!("upload_mesh:{h}"),
+                    Upload::UpdateMaterial(h, _) => format!("upload_mat:{h}"),
+                    Upload::ReleaseMesh(h) => format!("release_mesh:{h}"),
+                    _ => "upload_other".into(),
+                };
+                self.0.lock().unwrap().push(tag);
+            }
+            fn execute(&mut self, commands: CommandBatch) {
+                let mut log = self.0.lock().unwrap();
+                for cmd in commands.commands() {
+                    match cmd {
+                        Command::CreateBuffer { handle, .. } => {
+                            log.push(format!("create_buf:{handle}"))
+                        }
+                        Command::ReleaseBuffer(h) => log.push(format!("release_buf:{h}")),
+                        Command::SetShadowSamplingMode { texture, .. } => {
+                            log.push(format!("shadow_mode:{texture}"))
+                        }
+                        Command::ColorSpace(s) => log.push(format!("color_space:{s}")),
+                        Command::EndFrame => log.push("end_frame".into()),
+                        _ => {}
+                    }
+                }
+            }
+            fn shader_warmup(&mut self, _request: ShaderWarmupRequest) -> Result<String, String> {
+                Ok("{}".into())
+            }
+        }
+
+        let backend: Backend<DetailedRecorder> = Backend::default();
+        backend.upload(Upload::UploadTexture(
+            1,
+            owned::Texture {
+                width: 4,
+                height: 4,
+                data: vec![0; 64],
+                ..Default::default()
+            },
+        ));
+        // Frame 0 (will be folded when Frame 1 arrives): creates buffer 50 and sets shadow mode on tex 1.
+        let mut frame0 = CommandBatch::default();
+        frame0.push(Command::CreateBuffer {
+            handle: 50,
+            size: 64,
+            usage: 0,
+        });
+        frame0.push(Command::SetShadowSamplingMode {
+            texture: 1,
+            compare: true,
+            filter: None,
+        });
+        frame0.push(Command::EndFrame);
+        backend.submit(frame0);
+
+        // Frame 1 (retained in pending): uses and releases buffer 50, then ends frame.
+        let mut frame1 = CommandBatch::default();
+        frame1.push(Command::ColorSpace(1));
+        frame1.push(Command::ReleaseBuffer(50));
+        frame1.push(Command::EndFrame);
+        backend.submit(frame1);
+
+        // Supersede texture 1 AFTER retained Frame 1, and flood orphan ReleaseMesh calls.
+        backend.upload(Upload::UploadTexture(
+            1,
+            owned::Texture {
+                width: 4,
+                height: 4,
+                data: vec![1; 64],
+                ..Default::default()
+            },
+        ));
+        for orphan in 10_000u64..10_500 {
+            backend.upload(Upload::ReleaseMesh(orphan));
+        }
+        {
+            let inner = backend.inner.lock().unwrap();
+            assert!(
+                inner.pending_orphan_releases.len() <= MAX_PENDING_ORPHAN_RELEASES,
+                "orphan ReleaseMesh entries must be strictly bounded"
+            );
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        backend.install(DetailedRecorder(Arc::clone(&log)));
+        backend.flush();
+        let events = log.lock().unwrap().clone();
+
+        let pos = |needle: &str| {
+            events
+                .iter()
+                .position(|e| e == needle)
+                .unwrap_or_else(|| panic!("missing `{needle}` in {events:?}"))
+        };
+        assert!(
+            pos("create_buf:50") < pos("release_buf:50"),
+            "folded CreateBuffer(50) must survive and replay before retained ReleaseBuffer(50): {events:?}"
+        );
+        assert!(
+            pos("upload_tex:1") < pos("shadow_mode:1"),
+            "UploadTexture(1) must replay BEFORE folded SetShadowSamplingMode(1): {events:?}"
+        );
+        assert!(
+            pos("shadow_mode:1") < pos("color_space:1"),
+            "folded SetShadowSamplingMode(1) must replay BEFORE retained Frame 1 commands: {events:?}"
+        );
+        assert!(
+            pos("upload_tex:1") < pos("color_space:1"),
+            "superseded UploadTexture(1) must replay BEFORE retained Frame 1 commands: {events:?}"
         );
     }
 }

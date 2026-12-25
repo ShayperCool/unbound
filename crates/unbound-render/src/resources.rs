@@ -3018,7 +3018,7 @@ pub fn upload_texture_with_packed(
             && e.bind_ms == t.bind_ms
             && e.render_target == render_target
             && e.random_write == effective_random_write
-            && e.screen_order == t.screen_order
+            && e.screen_order == screen_order_for_storage
             && e.packed == t.packed
             && e.native_packed == native_packed
             && e.depth_format() == (t.depth_bits != 0).then(|| depth_format(device, t.depth_bits))
@@ -3336,7 +3336,7 @@ pub fn upload_texture_with_packed(
                 width,
                 height,
                 logical: t.logical,
-                screen_order: t.screen_order,
+                screen_order: screen_order_for_storage,
                 blue_first: t.blue_first,
                 packed: t.packed,
                 native_packed,
@@ -6108,8 +6108,11 @@ mod tests {
         assert!(storage.fallback.is_some());
 
         // End-to-end GPU allocation must not panic for RGB16_SNORM + random_write or bgra + random_write.
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let _gpu_lock = crate::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
         if let Ok(adapter) = crate::device::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         ) && let Ok((device, queue)) =
@@ -6120,11 +6123,15 @@ mod tests {
             assert!(gpu_tex.random_write);
 
             // A render target with random_write and screen_order=true when BGRA8UNORM_STORAGE is
-            // absent must stay on Rgba8Unorm instead of panicking in wgpu texture creation.
+            // absent must stay on Rgba8Unorm (with screen_order=false) instead of panicking.
             let mut bgra_rw = packet(0, true, true);
             bgra_rw.screen_order = true;
             let gpu_bgra = upload_texture(&device, &queue, None, &bgra_rw, 2);
             assert!(gpu_bgra.random_write);
+            assert_eq!(
+                gpu_bgra.screen_order,
+                gpu_bgra.texture.format() == F::Bgra8Unorm
+            );
         }
     }
 }

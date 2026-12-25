@@ -216,7 +216,7 @@ impl Mipmaps {
         let bind_group_layout = pipeline.get_bind_group_layout(0);
         if volume {
             let limits = device.limits();
-            let bpp = format.block_copy_size(None).unwrap_or(16).max(1);
+            let bpp = format.target_pixel_byte_cost().unwrap_or(16).max(1);
             let can_mrt4 = limits.max_color_attachments >= 4
                 && bpp.saturating_mul(4) <= limits.max_color_attachment_bytes_per_sample
                 && packed == wgpu::MetalPackedFormat::None;
@@ -429,8 +429,11 @@ mod tests {
 
     #[test]
     fn mipmaps_3d_batched_filter_matches_expected_average_and_releases_in_o1() {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let _gpu_lock = crate::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
         let Ok(adapter) = crate::device::block_on(
             instance.request_adapter(&wgpu::RequestAdapterOptions::default()),
         ) else {
@@ -552,6 +555,119 @@ mod tests {
         drop(mapped);
         readback.unmap();
         mipmaps.release(&tex);
+        assert!(mipmaps.levels.is_empty());
+
+        // Control: non-multiple-of-4 depth (8x8x10 -> mip 1 is 4x4x5: 1 MRT4 batch + 1 remainder).
+        let tex_odd = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("test 3d mip depth 10"),
+            size: wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 10,
+            },
+            mip_level_count: 4,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D3,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let mut data_odd = vec![0u8; 8 * 8 * 10 * 4];
+        for z in 0..10usize {
+            let val = ((z / 2 + 1) * 40) as u8;
+            for y in 0..8usize {
+                for x in 0..8usize {
+                    let i = ((z * 8 + y) * 8 + x) * 4;
+                    data_odd[i] = val;
+                    data_odd[i + 1] = 255 - val;
+                    data_odd[i + 2] = 64;
+                    data_odd[i + 3] = 255;
+                }
+            }
+        }
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex_odd,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &data_odd,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(8 * 4),
+                rows_per_image: Some(8),
+            },
+            wgpu::Extent3d {
+                width: 8,
+                height: 8,
+                depth_or_array_layers: 10,
+            },
+        );
+        mipmaps.prepare(&device, &tex_odd, format, wgpu::MetalPackedFormat::None);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        mipmaps.encode(
+            &mut encoder,
+            &tex_odd,
+            format,
+            wgpu::MetalPackedFormat::None,
+            0,
+            1,
+        );
+        let readback_odd = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("3d mip odd readback"),
+            size: 256 * 4 * 5,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex_odd,
+                mip_level: 1,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback_odd,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(4),
+                },
+            },
+            wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 5,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = readback_odd.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let mapped = slice.get_mapped_range().unwrap();
+        for z in 0..5usize {
+            let expected = ((z + 1) * 40) as u8;
+            let off = z * 4 * 256;
+            assert!(
+                (mapped[off] as i16 - expected as i16).abs() <= 1,
+                "slice {z}: got {} expected {expected}",
+                mapped[off]
+            );
+            assert!((mapped[off + 1] as i16 - (255 - expected) as i16).abs() <= 1);
+            assert!((mapped[off + 2] as i16 - 64).abs() <= 1);
+            assert_eq!(mapped[off + 3], 255);
+        }
+        drop(mapped);
+        readback_odd.unmap();
+        mipmaps.release(&tex_odd);
         assert!(mipmaps.levels.is_empty());
     }
 }

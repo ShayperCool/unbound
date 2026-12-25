@@ -872,6 +872,7 @@ impl UnityRenderer {
             })
         });
         let has_shadow = shadow.is_some();
+        self.shaders.compute_bindings.clear_shadow_dirty(handle);
         let prev = self.resources.buffers.insert(
             handle,
             GpuBuffer {
@@ -1411,6 +1412,10 @@ fn main() {
                     tracing::warn!(
                         "lazy constant buffer shadow sync failed for buffer {handle} (range {aligned_start}..{aligned_end}); skipped"
                     );
+                    if let Some(b) = self.resources.buffers.get_mut(&handle) {
+                        b.shadow_dirty_range = None;
+                    }
+                    self.shaders.compute_bindings.clear_shadow_dirty(handle);
                 }
             }
         }
@@ -4997,9 +5002,12 @@ fn GatherTest() {
         assert_eq!(validate_buffer_size(u64::MAX - 2, u64::MAX), None);
     }
 
-    fn make_test_renderer() -> Option<UnityRenderer> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    fn make_test_renderer() -> Option<(UnityRenderer, std::sync::MutexGuard<'static, ()>)> {
+        let guard = crate::gpu_test_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::PRIMARY,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
         let adapter =
             crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -5014,22 +5022,25 @@ fn GatherTest() {
         let presented = Arc::new(std::sync::Mutex::new(None));
         let conventions =
             crate::executor::DeviceConventions::of(unbound_compat::GraphicsDevice::Vulkan);
-        Some(UnityRenderer::new(
-            adapter,
-            device,
-            queue,
-            resolver,
-            compiled,
-            presented,
-            conventions,
-            true,
-            None,
+        Some((
+            UnityRenderer::new(
+                adapter,
+                device,
+                queue,
+                resolver,
+                compiled,
+                presented,
+                conventions,
+                true,
+                None,
+            ),
+            guard,
         ))
     }
 
     #[test]
     fn create_buffer_exceeding_max_buffer_size_skips_cleanly_without_panicking() {
-        let Some(mut renderer) = make_test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = make_test_renderer() else {
             return;
         };
         let max_size = renderer.gpu.device.limits().max_buffer_size;
@@ -5054,7 +5065,7 @@ fn GatherTest() {
 
     #[test]
     fn depth_copy_group_caches_by_layout_and_view_and_evicts_on_release() {
-        let Some(renderer) = make_test_renderer() else {
+        let Some((renderer, _gpu_lock)) = make_test_renderer() else {
             return;
         };
         let device = &renderer.gpu.device;
@@ -5109,7 +5120,7 @@ fn GatherTest() {
 
     #[test]
     fn copy_buffer_to_constant_uses_cpu_fast_path_and_lazy_gpu_sync() {
-        let Some(mut renderer) = make_test_renderer() else {
+        let Some((mut renderer, _gpu_lock)) = make_test_renderer() else {
             return;
         };
 
