@@ -1,0 +1,274 @@
+use super::{
+    gui_commands::encode_project_settings_get,
+    gui_encode::encode_native_gui_command,
+    gui_parsers::convert_native_scene,
+    resolve_edit_frame_limit,
+    session::{
+        apply_atomic_play_state_transition, apply_prewarm_phase, phase_from_play_state_flags,
+        play_state_flags_from_managed_status,
+    },
+};
+use unbound_editor_ui::{NativeGuiCommand, state::SceneTree};
+use unbound_mcp::{SessionPhase, SharedState};
+use unbound_runtime::{
+    FRAME_STATUS_ENTERING_PLAY, FRAME_STATUS_PAUSED, FRAME_STATUS_PLAYING,
+    editor_gui_ffi::GuiOpCode,
+};
+
+#[test]
+fn atomic_play_state_tracks_transitions_without_steady_state_polling() {
+    let shared = SharedState::new();
+    shared.set_phase(SessionPhase::Edit);
+    let mut last_flags = 0u8;
+    let mut full_sync_count = 0usize;
+
+    // 120 steady-state Edit frames -> 0 transitions, 0 JSON-FFI syncs
+    for _ in 0..120 {
+        if apply_atomic_play_state_transition(&mut last_flags, 0, false, &shared) {
+            full_sync_count += 1;
+        }
+    }
+    assert_eq!(full_sync_count, 0);
+    assert_eq!(shared.phase(), SessionPhase::Edit);
+
+    // Transition Edit -> EnteringPlay -> Play
+    assert!(apply_atomic_play_state_transition(
+        &mut last_flags,
+        FRAME_STATUS_ENTERING_PLAY,
+        false,
+        &shared
+    ));
+    full_sync_count += 1;
+    assert_eq!(shared.phase(), SessionPhase::EnteringPlay);
+
+    assert!(apply_atomic_play_state_transition(
+        &mut last_flags,
+        FRAME_STATUS_PLAYING,
+        false,
+        &shared
+    ));
+    full_sync_count += 1;
+    assert_eq!(shared.phase(), SessionPhase::Play);
+    assert!(shared.snapshot().is_playing);
+    assert!(!shared.snapshot().is_paused);
+
+    // 180 steady-state Play frames (3 seconds at 60 Hz) -> 0 transitions, 0 JSON-FFI syncs!
+    for _ in 0..180 {
+        if apply_atomic_play_state_transition(&mut last_flags, FRAME_STATUS_PLAYING, false, &shared)
+        {
+            full_sync_count += 1;
+        }
+    }
+    assert_eq!(full_sync_count, 2);
+
+    // Script or hotkey pauses Play mode -> 1 immediate transition
+    let paused_flags = FRAME_STATUS_PLAYING | FRAME_STATUS_PAUSED;
+    assert!(apply_atomic_play_state_transition(
+        &mut last_flags,
+        paused_flags,
+        false,
+        &shared
+    ));
+    full_sync_count += 1;
+    assert_eq!(shared.phase(), SessionPhase::Paused);
+    assert!(shared.snapshot().is_playing);
+    assert!(shared.snapshot().is_paused);
+
+    // 60 steady-state Paused frames -> 0 syncs
+    for _ in 0..60 {
+        assert!(!apply_atomic_play_state_transition(
+            &mut last_flags,
+            paused_flags,
+            false,
+            &shared
+        ));
+    }
+
+    // Script exits Play mode -> 1 immediate transition back to Edit
+    assert!(apply_atomic_play_state_transition(
+        &mut last_flags,
+        0,
+        false,
+        &shared
+    ));
+    full_sync_count += 1;
+    assert_eq!(shared.phase(), SessionPhase::Edit);
+    assert!(!shared.snapshot().is_playing);
+    assert!(!shared.snapshot().is_paused);
+    assert_eq!(full_sync_count, 4);
+
+    // Managed `EnteringPlay` status (isPlaying=false, phase="EnteringPlay") must map to
+    // `SessionPhase::EnteringPlay` rather than clobbering back to `Edit`.
+    let entering_flags = play_state_flags_from_managed_status(false, false, Some("EnteringPlay"));
+    assert_eq!(entering_flags, FRAME_STATUS_ENTERING_PLAY);
+    assert_eq!(
+        phase_from_play_state_flags(entering_flags, false),
+        SessionPhase::EnteringPlay
+    );
+
+    // Quitting forces ShuttingDown phase regardless of flags
+    assert_eq!(
+        phase_from_play_state_flags(FRAME_STATUS_PLAYING, true),
+        SessionPhase::ShuttingDown
+    );
+}
+
+#[test]
+fn encode_native_gui_commands_matches_binary_op_layout() {
+    let (op, bytes) = encode_native_gui_command(&NativeGuiCommand::GameObjectCreate {
+        name: "Sun".into(),
+        primitive: None,
+        parent_id: Some("go:1:10".into()),
+        scene: None,
+        position: Some([0.0, 3.0, 0.0]),
+        local_euler: Some([50.0, -30.0, 0.0]),
+        components: vec!["Light".into()],
+        light_type: Some(1),
+        select: true,
+        undo_group_name: Some("Create Light".into()),
+    });
+    assert_eq!(op, GuiOpCode::GameObjectCreate);
+    assert_eq!(&bytes[0..4], &0x3151_4255u32.to_le_bytes()); // "UBQ1"
+    assert!(bytes.len() > 20);
+
+    let (op_mod, mod_bytes) = encode_native_gui_command(&NativeGuiCommand::GameObjectModify {
+        id: "go:1:42".into(),
+        name: Some("Renamed".into()),
+        active: Some(false),
+        tag: None,
+        layer: Some(5),
+        is_static: Some(true),
+        parent_id: Some(None), // clear to root => parentMode = 1
+        world_position_stays: Some(true),
+        sibling_index: Some(0),
+        undo_group_name: None,
+    });
+    assert_eq!(op_mod, GuiOpCode::GameObjectModify);
+    assert_eq!(&mod_bytes[0..4], &0x3151_4255u32.to_le_bytes());
+
+    let (op_play, play_bytes) = encode_native_gui_command(&NativeGuiCommand::PlayEnter {
+        save_prefab_before_play: false,
+    });
+    assert_eq!(op_play, GuiOpCode::PlayEnter);
+    assert!(play_bytes.is_empty());
+
+    let ps_bytes = encode_project_settings_get("asset", Some("AudioManager"));
+    assert_eq!(&ps_bytes[0..4], &0x3151_4255u32.to_le_bytes());
+}
+
+#[test]
+fn read_status_active_selection_matches_decoded_hierarchy_and_resolves_in_editor_state() {
+    use unbound_runtime::editor_gui_ffi::{decode_hierarchy, decode_status};
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    // Encode a binary hierarchy ("UBH1") for session generation 3 with GO -500 and Light -501.
+    let mut hbuf = Vec::new();
+    hbuf.extend_from_slice(&0x3148_4255u32.to_le_bytes()); // "UBH1"
+    hbuf.extend_from_slice(&3u64.to_le_bytes()); // session_gen
+    hbuf.extend_from_slice(&2u32.to_le_bytes()); // string table len
+    push_str(&mut hbuf, "Untagged");
+    push_str(&mut hbuf, "UnityEngine.Light");
+    hbuf.extend_from_slice(&1u32.to_le_bytes()); // 1 scene
+    push_str(&mut hbuf, "Main");
+    push_str(&mut hbuf, "Assets/Main.unity");
+    hbuf.push(1 | 4); // loaded | active
+    hbuf.extend_from_slice(&1u32.to_le_bytes()); // 1 root
+    hbuf.extend_from_slice(&(-500i32).to_le_bytes());
+    push_str(&mut hbuf, "Directional Light");
+    hbuf.extend_from_slice(&0u32.to_le_bytes()); // tag
+    hbuf.extend_from_slice(&0i32.to_le_bytes()); // layer
+    hbuf.push(1 | 2); // activeSelf | activeInHierarchy
+    hbuf.extend_from_slice(&u32::MAX.to_le_bytes()); // no prefab path
+    hbuf.extend_from_slice(&1u32.to_le_bytes()); // 1 component
+    hbuf.extend_from_slice(&(-501i32).to_le_bytes());
+    hbuf.extend_from_slice(&1u32.to_le_bytes()); // UnityEngine.Light
+    hbuf.push(2); // enabled = true
+    hbuf.extend_from_slice(&0u32.to_le_bytes()); // 0 children
+
+    let decoded_scenes = decode_hierarchy(&hbuf).expect("decode hierarchy");
+    let scenes: Vec<SceneTree> = decoded_scenes
+        .into_iter()
+        .map(convert_native_scene)
+        .collect();
+    assert_eq!(scenes[0].roots[0].id, "go:3:-500");
+    assert_eq!(scenes[0].roots[0].components[0].id, "comp:3:-501");
+
+    // Encode a binary ReadStatus ("UBS1") carrying MakeObjectHandle("go:3:-500") selection.
+    let mut sbuf = Vec::new();
+    sbuf.extend_from_slice(&0x3153_4255u32.to_le_bytes()); // "UBS1"
+    push_str(&mut sbuf, "Edit");
+    sbuf.push(0); // flags
+    sbuf.extend_from_slice(&3u64.to_le_bytes()); // session_gen
+    sbuf.push(0); // open_scenes = null
+    sbuf.push(0); // undo = null
+    sbuf.push(0); // editor_camera = null
+    sbuf.extend_from_slice(&1u32.to_le_bytes()); // selected_ids len
+    push_str(&mut sbuf, "go:3:-500");
+    push_str(&mut sbuf, "go:3:-500"); // active_selection_id
+    push_str(&mut sbuf, "move");
+    push_str(&mut sbuf, "local");
+
+    let status = decode_status(&sbuf).expect("decode status");
+    let active_id = status
+        .active_selection_id
+        .as_deref()
+        .expect("active selection id");
+    assert_eq!(active_id, scenes[0].roots[0].id);
+
+    let mut state =
+        unbound_editor_ui::state::EditorState::new(unbound_editor_ui::ThemePreset::Noir);
+    state.scenes = scenes;
+    state.active_selection_id = status.active_selection_id.clone();
+    state.selected_ids = status.selected_ids.clone();
+
+    let found = state
+        .find_gameobject(active_id)
+        .expect("ReadStatus active_selection_id must resolve in EditorState::find_gameobject");
+    assert_eq!(found.name, "Directional Light");
+    assert_eq!(found.components[0].id, "comp:3:-501");
+}
+
+#[test]
+fn apply_prewarm_phase_pauses_during_play_and_compile_and_resumes_in_edit() {
+    let progress = unbound_runtime::prewarm::PrewarmProgress::new();
+    assert!(!progress.is_paused());
+    assert!(!progress.is_cancelled());
+
+    apply_prewarm_phase(&progress, SessionPhase::EnteringPlay);
+    assert!(progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::Play);
+    assert!(progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::Paused);
+    assert!(progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::ExitingPlay);
+    assert!(progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::Edit);
+    assert!(!progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::Compiling);
+    assert!(progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::Edit);
+    assert!(!progress.is_paused());
+
+    apply_prewarm_phase(&progress, SessionPhase::ShuttingDown);
+    assert!(progress.is_cancelled());
+}
+
+#[test]
+fn resolve_edit_frame_limit_defaults_to_five_for_screenshot_and_preserves_explicit_counts() {
+    let shot = std::path::Path::new("shot.png");
+    assert_eq!(resolve_edit_frame_limit(None, None), None);
+    assert_eq!(resolve_edit_frame_limit(None, Some(shot)), Some(5));
+    assert_eq!(resolve_edit_frame_limit(Some(20), Some(shot)), Some(20));
+    assert_eq!(resolve_edit_frame_limit(Some(10), None), Some(10));
+    assert_eq!(resolve_edit_frame_limit(Some(0), Some(shot)), Some(0));
+}
