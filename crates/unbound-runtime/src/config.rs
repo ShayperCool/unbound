@@ -371,6 +371,122 @@ fn mobile_target_hint(compiled: &CompileResponse, target: &str) -> Option<String
     ))
 }
 
+/// Resolves the managed `ScriptConfig` entries for every source file of one assembly, emitting any
+/// `unbound-compat.json` alias GUIDs before the primary `.meta` GUID so `GameDomain` indexes both
+/// in `s_ScriptsByGuid` while keeping the canonical `.meta` GUID in `guidByType`.
+fn resolve_assembly_scripts(
+    script: &unbound_project::assemblies::ScriptAssembly,
+    db: Option<&unbound_project::AssetDb>,
+    file_aliases: Option<&HashMap<PathBuf, Vec<String>>>,
+    class_cache: &mut ScriptClassCache,
+) -> Vec<Json> {
+    let resolved: Vec<(Vec<Json>, Option<(String, CachedScriptClass)>)> = script
+        .sources
+        .par_iter()
+        .filter_map(|s| {
+            let stem = s.file.file_stem()?.to_str()?.to_string();
+            let guid = db
+                .and_then(|db| db.by_path(&s.path))
+                .map(|a| a.guid.to_string())
+                .or_else(|| meta_guid(&s.file))?;
+            let key = s.file.to_string_lossy();
+            let stamp = script_file_stamp(&s.file);
+            let (class, update) = if let Some(stamp) = stamp
+                && let Some(cached) = class_cache.lookup(key.as_ref(), stamp)
+            {
+                (cached, None)
+            } else {
+                // The class the file declares (named like it, else its first type): the
+                // script is that class.
+                let parsed = unbound_project::script_class::read_source_text(&s.file)
+                    .and_then(|text| unbound_project::script_class::script_class(&text, &stem));
+                let update = stamp.map(|(mtime_ns, len, ino)| {
+                    (
+                        key.into_owned(),
+                        CachedScriptClass {
+                            mtime_ns,
+                            len,
+                            ino,
+                            class: parsed.clone(),
+                        },
+                    )
+                });
+                (parsed, update)
+            };
+            let (namespace, class_name) = match class {
+                Some((namespace, name)) => (Some(namespace), name),
+                None => (None, stem.clone()),
+            };
+            let mut entries = Vec::with_capacity(1);
+            if let Some(db) = db {
+                for alias in db.alias_guids_for_path(&s.path) {
+                    let alias_str = alias.to_string();
+                    if alias_str != guid {
+                        entries.push(json!({
+                            "fileName": stem,
+                            "className": class_name,
+                            "guid": alias_str,
+                            "namespace": namespace
+                        }));
+                    }
+                }
+            } else if let Some(aliases) = file_aliases.and_then(|m| {
+                m.get(&s.file)
+                    .or_else(|| m.get(&unbound_project::landing(&s.file)))
+            }) {
+                for alias_str in aliases {
+                    if alias_str != &guid {
+                        entries.push(json!({
+                            "fileName": stem,
+                            "className": class_name,
+                            "guid": alias_str,
+                            "namespace": namespace
+                        }));
+                    }
+                }
+            }
+            entries.push(json!({
+                "fileName": stem,
+                "className": class_name,
+                "guid": guid,
+                "namespace": namespace
+            }));
+            Some((entries, update))
+        })
+        .collect();
+    let mut scripts = Vec::with_capacity(resolved.len());
+    for (entries, update) in resolved {
+        scripts.extend(entries);
+        if let Some((key, cached)) = update {
+            class_cache.insert(key, cached);
+        }
+    }
+    scripts
+}
+
+/// Resolves the `ScriptConfig` list for every assembly in `graph` (including `unbound-compat.json`
+/// alias GUIDs and parsed `(namespace, className)` metadata) so offline analyzers such as
+/// `unbound doctor` resolve script GUIDs identically to Play mode.
+pub fn scripts_by_assembly(
+    project: &Project,
+    graph: &unbound_project::Graph,
+    db: Option<&unbound_project::AssetDb>,
+) -> BTreeMap<String, Vec<Json>> {
+    let mut class_cache = ScriptClassCache::load(&project.unbound_dir().join("Imports"));
+    let file_aliases = db.is_none().then(|| project.compat_guid_aliases_by_file());
+    let mut by_assembly = BTreeMap::new();
+    for script in &graph.assemblies {
+        let scripts = resolve_assembly_scripts(script, db, file_aliases.as_ref(), &mut class_cache);
+        by_assembly.insert(script.name.clone(), scripts);
+    }
+    if !project.open_options.read_only
+        && let Err(err) = class_cache.save()
+    {
+        tracing::warn!("cannot save the script class cache: {err:#}");
+    }
+    by_assembly
+}
+
 /// Builds the managed `AssemblyConfig` entries for every assembly in `entries` (paired with
 /// optional compiled `(dll, pdb)` paths) plus every referenced managed plugin assembly.
 pub(crate) fn assembly_configs<'a>(
@@ -408,90 +524,7 @@ pub(crate) fn assembly_configs<'a>(
                     .cloned(),
             );
         }
-        let resolved: Vec<(Vec<Json>, Option<(String, CachedScriptClass)>)> = script
-            .sources
-            .par_iter()
-            .filter_map(|s| {
-                let stem = s.file.file_stem()?.to_str()?.to_string();
-                let guid = db
-                    .and_then(|db| db.by_path(&s.path))
-                    .map(|a| a.guid.to_string())
-                    .or_else(|| meta_guid(&s.file))?;
-                let key = s.file.to_string_lossy();
-                let stamp = script_file_stamp(&s.file);
-                let (class, update) = if let Some(stamp) = stamp
-                    && let Some(cached) = class_cache.lookup(key.as_ref(), stamp)
-                {
-                    (cached, None)
-                } else {
-                    // The class the file declares (named like it, else its first type): the
-                    // script is that class.
-                    let parsed = unbound_project::script_class::read_source_text(&s.file)
-                        .and_then(|text| unbound_project::script_class::script_class(&text, &stem));
-                    let update = stamp.map(|(mtime_ns, len, ino)| {
-                        (
-                            key.into_owned(),
-                            CachedScriptClass {
-                                mtime_ns,
-                                len,
-                                ino,
-                                class: parsed.clone(),
-                            },
-                        )
-                    });
-                    (parsed, update)
-                };
-                let (namespace, class_name) = match class {
-                    Some((namespace, name)) => (Some(namespace), name),
-                    None => (None, stem.clone()),
-                };
-                // Emit `unbound-compat.json` alias GUIDs BEFORE the primary `.meta` GUID so
-                // `GameDomain.IndexSourceScripts` registers both in `s_ScriptsByGuid` while
-                // keeping the canonical `.meta` GUID in `guidByType`.
-                let mut entries = Vec::with_capacity(1);
-                if let Some(db) = db {
-                    for alias in db.alias_guids_for_path(&s.path) {
-                        let alias_str = alias.to_string();
-                        if alias_str != guid {
-                            entries.push(json!({
-                                "fileName": stem,
-                                "className": class_name,
-                                "guid": alias_str,
-                                "namespace": namespace
-                            }));
-                        }
-                    }
-                } else if let Some(aliases) = file_aliases.as_ref().and_then(|m| {
-                    m.get(&s.file)
-                        .or_else(|| m.get(&unbound_project::landing(&s.file)))
-                }) {
-                    for alias_str in aliases {
-                        if alias_str != &guid {
-                            entries.push(json!({
-                                "fileName": stem,
-                                "className": class_name,
-                                "guid": alias_str,
-                                "namespace": namespace
-                            }));
-                        }
-                    }
-                }
-                entries.push(json!({
-                    "fileName": stem,
-                    "className": class_name,
-                    "guid": guid,
-                    "namespace": namespace
-                }));
-                Some((entries, update))
-            })
-            .collect();
-        let mut scripts = Vec::with_capacity(resolved.len());
-        for (entries, update) in resolved {
-            scripts.extend(entries);
-            if let Some((key, cached)) = update {
-                class_cache.insert(key, cached);
-            }
-        }
+        let scripts = resolve_assembly_scripts(script, db, file_aliases.as_ref(), &mut class_cache);
         // What CompilationPipeline reports about it, with Unity's project-relative paths.
         let sources: Vec<&str> = script.sources.iter().map(|s| s.path.as_str()).collect();
         let compiled_references: Vec<String> = script
@@ -1997,6 +2030,28 @@ mod mobile_hint_tests {
             orders.get("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").copied(),
             Some(-75)
         );
+
+        // `scripts_by_assembly` (used by `unbound doctor`) must emit the exact same alias-before-
+        // primary entries and parsed `(namespace, className)` metadata both with and without `db`.
+        for by_asm in [
+            scripts_by_assembly(&project, &graph, Some(&db)),
+            scripts_by_assembly(&project, &graph, None),
+        ] {
+            let doc_scripts = &by_asm["Unity.Sample"];
+            let doc_guids: Vec<&str> = doc_scripts
+                .iter()
+                .map(|s| s["guid"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                doc_guids,
+                vec![
+                    "11111111111111111111111111111111",
+                    "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                ]
+            );
+            assert_eq!(doc_scripts[0]["className"], "Widget");
+            assert_eq!(doc_scripts[0]["namespace"], "SamplePkg");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

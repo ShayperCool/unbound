@@ -108,6 +108,7 @@ struct MessageCoverage {
 
 fn message_coverage(
     project: &Project,
+    db: Option<&unbound_project::AssetDb>,
     args: &ProjectArgs,
     target: &str,
     runtime: &unbound_host::ManagedRuntime,
@@ -136,10 +137,14 @@ fn message_coverage(
             "outputDir": facade_dir,
         }),
     )?;
+    let scripts_by_assembly = unbound_runtime::config::scripts_by_assembly(project, &graph, db);
     let _: serde_json::Value = runtime.call(
         "prepare-field-coverage",
         &json!({
-            "compilation": request, "release": project.version.to_string(), "facadeDir": facades["outputDir"],
+            "compilation": request,
+            "release": project.version.to_string(),
+            "facadeDir": facades["outputDir"],
+            "scriptsByAssembly": scripts_by_assembly,
         }),
     )?;
     let mut coverage: MessageCoverage = runtime
@@ -464,7 +469,7 @@ pub(crate) fn summarize_for_report(
             &json!({ "release": release, "classes": request }),
         )
         .context("classifying the project's classes")?;
-    let messages = message_coverage(project, args, target, runtime).unwrap_or_default();
+    let messages = message_coverage(project, Some(db), args, target, runtime).unwrap_or_default();
     let unimported_models = collect_unimported_models(&non_folders);
     let unimported_textures = collect_unimported_textures(&non_folders);
     let (shader_device, shader_subs) = shader_substitutions(project)?;
@@ -562,7 +567,7 @@ pub fn doctor(
         )
         .context("classifying the project's classes")?;
     let target = args.resolved_target();
-    let messages = message_coverage(&project, args, &target, &runtime)?;
+    let messages = message_coverage(&project, Some(&db), args, &target, &runtime)?;
     let message_seconds = message_start.elapsed().as_secs_f64();
     let unimported_models = collect_unimported_models(&non_folders);
     let unimported_textures = collect_unimported_textures(&non_folders);

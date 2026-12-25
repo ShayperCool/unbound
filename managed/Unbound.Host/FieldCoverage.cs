@@ -13,6 +13,7 @@ internal sealed class FieldCoverageSetup
     public CompileRequest Compilation { get; set; } = new();
     public string Release { get; set; } = "";
     public string FacadeDir { get; set; } = "";
+    public Dictionary<string, List<ScriptConfig>>? ScriptsByAssembly { get; set; }
 }
 
 internal static class FieldCoverageHost
@@ -32,10 +33,18 @@ internal static class FieldCoverageHost
             if (result.Dll == null) continue;
             var spec = setup.Compilation.Assemblies.First(a => a.Name == result.Name);
             var assembly = new GameAssembly { Name = result.Name, Dll = result.Dll, Pdb = result.Pdb };
-            foreach (var source in spec.Sources)
+            if (setup.ScriptsByAssembly != null && setup.ScriptsByAssembly.TryGetValue(result.Name, out var scripts))
             {
-                var guid = GuidOf(source + ".meta");
-                if (guid != null) assembly.Scripts.Add((Path.GetFileNameWithoutExtension(source), guid, null, Path.GetFileNameWithoutExtension(source)));
+                foreach (var s in scripts)
+                    assembly.Scripts.Add((s.ClassName ?? s.FileName, s.Guid, s.Namespace, s.FileName));
+            }
+            else
+            {
+                foreach (var source in spec.Sources)
+                {
+                    var guid = GuidOf(source + ".meta");
+                    if (guid != null) assembly.Scripts.Add((Path.GetFileNameWithoutExtension(source), guid, null, Path.GetFileNameWithoutExtension(source)));
+                }
             }
             assemblies.Add(assembly);
             added.Add(assembly.Name);
