@@ -40,7 +40,7 @@ pub const STAGE_MANIFEST_VERSION: u32 = 1;
 /// Bump whenever `.udoc` cache entry layout or baking logic changes.
 pub const UDOC_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever ScriptedImporter cache layout changes.
-pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 2;
+pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever Cecil IL rewrite + PE normalization cache layout changes.
 pub const IL_REWRITE_CACHE_FORMAT_VERSION: u32 = 2;
 /// Bump whenever direct-mode `javac` + `d8` cache layout changes.

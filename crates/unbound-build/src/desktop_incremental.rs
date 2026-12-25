@@ -64,7 +64,7 @@ pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 2;
 pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;
 
 /// Cache format version for Editor `ScriptedImporter` baking.
-pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 4;
+pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 5;
 
 const UDOC_CACHE_MAGIC: &[u8; 4] = b"UDC1";
 

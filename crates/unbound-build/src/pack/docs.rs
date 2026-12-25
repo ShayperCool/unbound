@@ -108,31 +108,62 @@ pub(crate) fn extract_prefab_root_info(
     }
 }
 
-/// Reads the first `--- !u!<class> &<fileID>` header from a Unity YAML file (scanning only the
-/// leading 8 KiB) so standalone hosts do not need to open or parse every packed YAML file at
-/// startup.
+/// Streams Unity YAML document headers (`--- !u!<class> &<id>`) from `path` to determine its main
+/// object's fileID without loading the full file into memory. Returns `0` for binary serialized
+/// files, skips `stripped` headers, and prefers the first conventional main-object ID
+/// (`class * 100000`, e.g. `2100000` for a Material preceded by an embedded `AssetVersion`
+/// MonoBehaviour or `9100000` for an AnimatorController preceded by sub-objects) before falling
+/// back to the first non-stripped `--- !u!` header.
 pub(crate) fn read_yaml_first_file_id(path: &Path) -> i64 {
-    use std::io::Read;
-    let Ok(mut file) = fs::File::open(path) else {
+    use std::io::BufRead;
+    let Ok(file) = fs::File::open(path) else {
         return 0;
     };
-    let mut buf = [0u8; 8192];
-    let n = file.read(&mut buf).unwrap_or(0);
-    let text = String::from_utf8_lossy(&buf[..n]);
-    for line in text.lines() {
-        if let Some(idx) = line.find('&')
-            && line.starts_with("--- !u!")
-        {
-            let rest = &line[idx + 1..];
-            let end = rest
-                .find(|c: char| !c.is_ascii_digit() && c != '-')
-                .unwrap_or(rest.len());
-            if let Ok(id) = rest[..end].parse::<i64>() {
-                return id;
-            }
-        }
+    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = std::io::BufReader::new(file);
+    let Ok(head) = reader.fill_buf() else {
+        return 0;
+    };
+    if head.is_empty() || unbound_bundle::serialized::looks_like_binary_header(head, file_size) {
+        return 0;
     }
-    0
+
+    let mut line_buf = Vec::new();
+    let mut first_fallback: Option<i64> = None;
+    loop {
+        line_buf.clear();
+        match reader.read_until(b'\n', &mut line_buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !line_buf.starts_with(b"--- !u!") {
+            continue;
+        }
+        let Ok(header) = std::str::from_utf8(&line_buf[7..]) else {
+            continue;
+        };
+        let mut parts = header.split_whitespace();
+        let Some(class_str) = parts.next() else {
+            continue;
+        };
+        let Some(id_tok) = parts.next() else {
+            continue;
+        };
+        if parts.any(|tok| tok == "stripped") {
+            continue;
+        }
+        let Ok(class_id) = class_str.parse::<i64>() else {
+            continue;
+        };
+        let Some(id) = id_tok.strip_prefix('&').and_then(|s| s.parse::<i64>().ok()) else {
+            continue;
+        };
+        if id == class_id.saturating_mul(100_000) {
+            return id;
+        }
+        first_fallback.get_or_insert(id);
+    }
+    first_fallback.unwrap_or(0)
 }
 
 /// Scans a Unity YAML document for 32-hex `guid: <hex>` asset references.
@@ -208,6 +239,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_yaml_first_file_id(&mat), 2100000);
+
+        // URP materials often store an embedded `AssetVersion` MonoBehaviour (`!u!114 &<negative>`)
+        // before the main Material document (`!u!21 &2100000`). The conventional main-object fileID
+        // must take precedence over the leading sub-object.
+        let urp_mat = dir.join("UrpMat.mat");
+        fs::write(
+            &urp_mat,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &-5053571868404196523\nMonoBehaviour:\n  version: 8\n--- !u!21 &2100000\nMaterial:\n",
+        )
+        .unwrap();
+        assert_eq!(read_yaml_first_file_id(&urp_mat), 2100000);
+
+        // Large YAML asset: sub-objects exceeding 8 KiB before the conventional main object
+        // (`!u!91 &9100000` AnimatorController) must still resolve to `9100000`.
+        let large_ctrl = dir.join("Large.controller");
+        let padding = "  m_Name: state_padding_line_for_streaming_scan\n".repeat(300);
+        fs::write(
+            &large_ctrl,
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!1102 &110200001\nAnimatorState:\n{padding}--- !u!91 &9100000\nAnimatorController:\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_yaml_first_file_id(&large_ctrl), 9100000);
+
+        // Stripped headers must be skipped both for conventional main-object matching and fallback.
+        let stripped = dir.join("Stripped.asset");
+        fs::write(
+            &stripped,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!21 &2100000 stripped\nMaterial:\n--- !u!114 &-1 stripped\nMonoBehaviour:\n--- !u!114 &-99\nMonoBehaviour:\n",
+        )
+        .unwrap();
+        assert_eq!(read_yaml_first_file_id(&stripped), -99);
+
+        // Control: when no document has a conventional `class * 100000` ID, fall back to the first.
+        let custom = dir.join("Custom.asset");
+        fs::write(
+            &custom,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &-42\nMonoBehaviour:\n",
+        )
+        .unwrap();
+        assert_eq!(read_yaml_first_file_id(&custom), -42);
+
+        // Control: binary serialized files return 0 without scanning as YAML.
+        let binary = dir.join("Binary.asset");
+        let mut bin_bytes = vec![0u8; 64];
+        // SerializedFile v22 big-endian header: version=22 at bytes 8..12, file_size=64 at 4..8,
+        // metadata_size=16 at 0..4, data_offset=48 at 12..16.
+        bin_bytes[0..4].copy_from_slice(&16u32.to_be_bytes());
+        bin_bytes[4..8].copy_from_slice(&64u32.to_be_bytes());
+        bin_bytes[8..12].copy_from_slice(&22u32.to_be_bytes());
+        bin_bytes[12..16].copy_from_slice(&48u32.to_be_bytes());
+        fs::write(&binary, &bin_bytes).unwrap();
+        assert_eq!(read_yaml_first_file_id(&binary), 0);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
