@@ -2,7 +2,7 @@
 //! reflection-probe culling over `RenderWorld` SoA tables and `RendererBvh`.
 
 use crate::bvh::{BvhNode, is_empty_extents};
-use crate::hierarchy::{self, NODE_FLAG_WORLD_DIRTY, TransformHierarchyHeader};
+use crate::hierarchy::{self, TransformHierarchyHeader};
 use crate::render_world::{
     NativeLodParams, RENDERER_FLAG_ACTIVE, RENDERER_FLAG_ALIVE, RENDERER_FLAG_DYNAMIC_BOUNDS,
     RENDERER_FLAG_FORCE_OFF, RENDERER_FLAG_GPU_DRIVEN, RENDERER_FLAG_LIGHTMAPPED,

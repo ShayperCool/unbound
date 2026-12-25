@@ -1,8 +1,11 @@
 use super::macho::*;
-use anyhow::{Context, Result, bail};
+#[cfg(target_os = "macos")]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+#[cfg(target_os = "macos")]
 use std::process::Command;
 
 /// Re-anchors 32-bit `ARM64_RELOC_SUBTRACTOR` relocations inside a 64-bit Mach-O relocatable
@@ -10,6 +13,7 @@ use std::process::Command;
 /// the nearest existing defined entry at or before `r_address` in the same section preserves the
 /// exact relative target offset while reducing unique large addends well below Xcode's `ld_prime`
 /// 20-bit large-addend index limit.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn reanchor_macho_arm64_subtractor_relocs(data: &mut [u8]) -> Result<usize> {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_SYMTAB: u32 = 0x02;

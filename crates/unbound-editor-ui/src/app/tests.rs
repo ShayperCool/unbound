@@ -228,20 +228,13 @@ mod play_ui_cache_tests {
 
 #[test]
 fn zero_json_static_guard_for_app_submodules() {
-    let sources = [
-        ("app/actions.rs", include_str!("actions.rs")),
-        ("app/modals.rs", include_str!("modals.rs")),
-        ("app/overlay.rs", include_str!("overlay.rs")),
-        ("app/render.rs", include_str!("render.rs")),
-        ("app/responses.rs", include_str!("responses.rs")),
-        ("app/sync.rs", include_str!("sync.rs")),
-        ("app/tab_viewer.rs", include_str!("tab_viewer.rs")),
-        ("app/ui_frame.rs", include_str!("ui_frame.rs")),
-    ];
-    for (name, src) in sources {
-        assert!(
-            !src.contains("serde_json::json!") && !src.contains("json!("),
-            "{name} must NOT contain serde_json::json! or json!( (Zero-JSON Editor GUI boundary)"
-        );
-    }
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut scanned = Vec::new();
+    super::visual_test::collect_non_test_rs_files(&src_dir.join("app"), &mut scanned);
+    assert!(
+        scanned.len() >= 8,
+        "expected at least 8 app submodule files, found {}",
+        scanned.len()
+    );
+    super::visual_test::assert_zero_json_in_files(&src_dir, &scanned);
 }

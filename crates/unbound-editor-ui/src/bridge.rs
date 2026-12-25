@@ -1364,6 +1364,7 @@ mod tests {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let src_dir = manifest_dir.join("src");
         let mut stack = vec![src_dir];
+        let mut scanned = Vec::new();
         let mut violations = Vec::new();
         while let Some(dir) = stack.pop() {
             for entry in std::fs::read_dir(&dir).expect("read src dir").flatten() {
@@ -1378,6 +1379,7 @@ mod tests {
                         .display()
                         .to_string()
                         .replace('\\', "/");
+                    scanned.push(rel.clone());
                     let mut in_static_guard = false;
                     let mut guard_brace_depth = 0usize;
                     for (idx, line) in content.lines().enumerate() {
@@ -1430,6 +1432,19 @@ mod tests {
                     }
                 }
             }
+        }
+        for split_dir in [
+            "src/app/",
+            "src/imgui_stream/",
+            "src/panels/project/",
+            "src/panels/inspector/",
+            "src/panels/property_drawers/",
+            "src/panels/unity_windows/",
+        ] {
+            assert!(
+                scanned.iter().any(|r| r.starts_with(split_dir)),
+                "static guard must recursively scan split submodule directory `{split_dir}`"
+            );
         }
         assert!(
             violations.is_empty(),

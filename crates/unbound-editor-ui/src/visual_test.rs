@@ -2858,28 +2858,93 @@ fn prefab_stage_dirty_ancestor_prompts_on_breadcrumb_jump_even_when_top_stage_cl
     assert!(app.state.pending_prefab_stage_exit.is_none());
 }
 
-#[test]
-fn zero_json_static_guard_for_scene_view_and_chrome() {
-    let sources = [
-        ("panels/viewport.rs", include_str!("panels/viewport.rs")),
-        (
-            "panels/gizmo_overlay.rs",
-            include_str!("panels/gizmo_overlay.rs"),
-        ),
-        ("panels/chrome.rs", include_str!("panels/chrome.rs")),
-        ("panels/console.rs", include_str!("panels/console.rs")),
-        ("panels/hierarchy.rs", include_str!("panels/hierarchy.rs")),
-        ("panels/project.rs", include_str!("panels/project.rs")),
-        ("shortcuts.rs", include_str!("shortcuts.rs")),
-        ("thumbnails.rs", include_str!("thumbnails.rs")),
-        ("app.rs", include_str!("app.rs")),
-    ];
-    for (name, src) in sources {
+pub(super) fn collect_non_test_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_else(|e| panic!("failed to read entry in {}: {e}", dir.display()));
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        if path.is_dir() {
+            if path.file_name().and_then(|n| n.to_str()) == Some("tests") {
+                continue;
+            }
+            collect_non_test_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs")
+            && path.file_name().and_then(|n| n.to_str()) != Some("tests.rs")
+        {
+            out.push(path);
+        }
+    }
+}
+
+pub(super) fn assert_zero_json_in_files(src_dir: &std::path::Path, files: &[std::path::PathBuf]) {
+    for path in files {
+        let rel = path
+            .strip_prefix(src_dir)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+            .replace('\\', "/");
+        let src =
+            std::fs::read_to_string(path).unwrap_or_else(|e| panic!("failed to read {rel}: {e}"));
         assert!(
             !src.contains("serde_json::json!") && !src.contains("json!("),
-            "{name} must NOT contain serde_json::json! or json!( (Zero-JSON Editor GUI boundary)"
+            "{rel} must NOT contain serde_json::json! or json!( (Zero-JSON Editor GUI boundary)"
         );
     }
+}
+
+#[test]
+fn zero_json_static_guard_for_scene_view_and_chrome() {
+    let src_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let guarded_modules = [
+        "panels/viewport",
+        "panels/gizmo_overlay",
+        "panels/chrome",
+        "panels/console",
+        "panels/hierarchy",
+        "panels/project",
+        "panels/inspector",
+        "shortcuts",
+        "thumbnails",
+        "app",
+    ];
+    let mut scanned = Vec::new();
+    for module in guarded_modules {
+        let before = scanned.len();
+        let file_path = src_dir.join(format!("{module}.rs"));
+        if file_path.is_file() {
+            scanned.push(file_path);
+        }
+        let dir_path = src_dir.join(module);
+        if dir_path.is_dir() {
+            collect_non_test_rs_files(&dir_path, &mut scanned);
+        }
+        assert!(
+            scanned.len() > before,
+            "guarded module `{module}` matched no source files under {}",
+            src_dir.display()
+        );
+    }
+    let rels: Vec<String> = scanned
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&src_dir)
+                .unwrap_or(p)
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        })
+        .collect();
+    for split_dir in ["app/", "panels/project/", "panels/inspector/"] {
+        assert!(
+            rels.iter().any(|r| r.starts_with(split_dir)),
+            "zero-JSON guard must recursively walk split submodule directory `{split_dir}`, scanned: {rels:?}"
+        );
+    }
+    assert_zero_json_in_files(&src_dir, &scanned);
 }
 
 #[test]

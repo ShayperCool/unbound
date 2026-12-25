@@ -553,10 +553,10 @@ fn resolve_platform_settings(
     let (
         mut max_size,
         resize_algorithm,
-        mut explicit_format,
-        mut compression,
+        explicit_format,
+        compression,
         mut compression_quality,
-        mut crunched,
+        crunched,
         split_alpha,
     ) = if modern {
         let chosen = overridden.or(default_entry);
