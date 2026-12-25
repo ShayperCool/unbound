@@ -104,6 +104,12 @@ static class MovedTypes
             if (parentMember.Parent is InvocationExpressionSyntax memberInv && memberInv.Expression == parentMember)
                 invocation = memberInv;
         }
+        else if (raw is SimpleNameSyntax && raw.Parent is MemberBindingExpressionSyntax parentBinding && parentBinding.Name == raw)
+        {
+            exprNode = parentBinding;
+            if (parentBinding.Parent is InvocationExpressionSyntax bindingInv && bindingInv.Expression == parentBinding)
+                invocation = bindingInv;
+        }
 
         var symbol = (invocation != null ? ResolvedSymbol(model, invocation) : null)
             ?? ResolvedSymbol(model, exprNode)
@@ -115,16 +121,19 @@ static class MovedTypes
         if (!TryGetUpgradableTarget(symbol, out var spec, out var hasWildcardArgs, out var hasEmptyArgs))
             return null;
 
+        var position = exprNode.SpanStart;
+
         // Simple same-type member rename (e.g. `Fixed`, `WSAPlayer`, `GetAvailableImporters(*)`).
         if (!spec.Contains('.') && !spec.Contains('/'))
         {
             if (!SyntaxFacts.IsValidIdentifier(spec)) return null;
-            if (!HasCompatibleReplacement(symbol.ContainingType, symbol, spec, invocation, hasWildcardArgs, hasEmptyArgs, requireStatic: false))
+            if (!HasCompatibleReplacement(model, position, symbol.ContainingType, symbol, spec, invocation, hasWildcardArgs, hasEmptyArgs, requireStatic: false))
                 return null;
 
             var nameNode = exprNode switch
             {
                 MemberAccessExpressionSyntax m => m.Name,
+                MemberBindingExpressionSyntax mb => mb.Name,
                 SimpleNameSyntax s => s,
                 _ => null,
             };
@@ -137,6 +146,8 @@ static class MovedTypes
 
         // Qualified static/enum member rename (e.g. `ShaderType.RayTracing` or
         // `UnityEditor.LightmapEditorSettings/Lightmapper.ProgressiveCPU`).
+        // Never rewrite an instance member to a static qualified target, which would drop the receiver expression.
+        if (!symbol.IsStatic) return null;
         var lastDot = spec.LastIndexOf('.');
         if (lastDot <= 0 || lastDot == spec.Length - 1) return null;
         var typePath = spec[..lastDot];
@@ -144,7 +155,7 @@ static class MovedTypes
         if (!SyntaxFacts.IsValidIdentifier(memberName)) return null;
         var targetType = ResolveTargetType(compilation, symbol.ContainingType, typePath);
         if (targetType == null) return null;
-        if (!HasCompatibleReplacement(targetType, symbol, memberName, invocation, hasWildcardArgs, hasEmptyArgs, requireStatic: true))
+        if (!HasCompatibleReplacement(model, position, targetType, symbol, memberName, invocation, hasWildcardArgs, hasEmptyArgs, requireStatic: true))
             return null;
         if (exprNode is not (MemberAccessExpressionSyntax or SimpleNameSyntax)) return null;
 
@@ -209,6 +220,14 @@ static class MovedTypes
         return false;
     }
 
+    static string MetadataFullName(INamedTypeSymbol type)
+    {
+        if (type.ContainingType != null)
+            return MetadataFullName(type.ContainingType) + "+" + type.MetadataName;
+        var ns = type.ContainingNamespace;
+        return ns == null || ns.IsGlobalNamespace ? type.MetadataName : ns.ToDisplayString() + "." + type.MetadataName;
+    }
+
     static INamedTypeSymbol? ResolveTargetType(CSharpCompilation compilation, INamedTypeSymbol originType, string typePath)
     {
         var metadata = typePath.Replace('/', '+');
@@ -221,13 +240,15 @@ static class MovedTypes
                 && compilation.GetTypeByMetadataName(ns.ToDisplayString() + "." + metadata) is { } inSameNamespace)
                 return inSameNamespace;
             if (originType.ContainingType != null
-                && compilation.GetTypeByMetadataName(originType.ContainingType.ToDisplayString() + "+" + metadata) is { } inEnclosing)
+                && compilation.GetTypeByMetadataName(MetadataFullName(originType.ContainingType) + "+" + metadata) is { } inEnclosing)
                 return inEnclosing;
         }
         return null;
     }
 
     static bool HasCompatibleReplacement(
+        SemanticModel model,
+        int position,
         INamedTypeSymbol targetType,
         ISymbol original,
         string memberName,
@@ -240,20 +261,23 @@ static class MovedTypes
         {
             foreach (var candidate in current.GetMembers(memberName))
             {
-                if (candidate.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal))
-                    continue;
+                if (!model.IsAccessible(position, candidate)) continue;
                 if (requireStatic ? !candidate.IsStatic : candidate.IsStatic != original.IsStatic)
                     continue;
                 if (IsErrorObsolete(candidate)) continue;
                 switch (original)
                 {
-                    case IFieldSymbol or IPropertySymbol or IEventSymbol:
-                        if (!hasWildcardArgs && !hasEmptyArgs
-                            && candidate is IFieldSymbol or IPropertySymbol or IEventSymbol)
+                    case IEventSymbol:
+                        if (!hasWildcardArgs && !hasEmptyArgs && candidate is IEventSymbol)
                             return true;
                         break;
-                    case IMethodSymbol:
-                        if (candidate is IMethodSymbol method)
+                    case IFieldSymbol or IPropertySymbol:
+                        if (!hasWildcardArgs && !hasEmptyArgs
+                            && candidate is IFieldSymbol or IPropertySymbol)
+                            return true;
+                        break;
+                    case IMethodSymbol originalMethod:
+                        if (candidate is IMethodSymbol method && method.Arity == originalMethod.Arity)
                         {
                             if (hasEmptyArgs && (method.Parameters.Length != 0
                                 || (invocation != null && invocation.ArgumentList.Arguments.Count != 0)))

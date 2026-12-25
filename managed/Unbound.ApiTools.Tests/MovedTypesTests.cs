@@ -181,6 +181,27 @@ namespace Unity.Obsolete
         [Obsolete(""Use NewCall (UnityUpgradable) -> NewCall(*)"", true)]
         public static int OldCall(int x) => x;
         public static int NewCall(int x) => x + 10;
+
+        [Obsolete(""Use NonGeneric (UnityUpgradable) -> NonGeneric(*)"", true)]
+        public static int OldGeneric<T>(T x) => 0;
+        public static int NonGeneric() => 1;
+
+        [Obsolete(""Use FieldNotEvent (UnityUpgradable) -> FieldNotEvent"", true)]
+        public static event Action OldEvent;
+        public static int FieldNotEvent = 1;
+    }
+    public class InstanceApi
+    {
+        [Obsolete(""Use NewProp (UnityUpgradable) -> NewProp"", true)]
+        public int OldProp => 0;
+        public int NewProp => 19;
+
+        [Obsolete(""Use ProtectedProp (UnityUpgradable) -> ProtectedProp"", true)]
+        public static int OldToProtected => 0;
+        protected static int ProtectedProp => 1;
+
+        [Obsolete(""Use TargetEnum.NewValue (UnityUpgradable) -> TargetEnum.NewValue"", true)]
+        public TargetEnum OldInstanceToStatic => TargetEnum.NewValue;
     }
     [MovedFrom(true, ""Old.Obsolete"")]
     public class MovedHolder { public int Value => 42; }
@@ -205,6 +226,7 @@ public static class ObsoleteConsumer
     public static int QualifiedTarget() => (int)Api.OldQualified;
     public static int NestedTarget() => (int)Api.OldNested;
     public static int MethodRename() => Api.OldCall(5);
+    public static int ConditionalAccess(InstanceApi api) => api?.OldProp ?? -1;
     public static int TwoPassMovedAndObsolete(Old.Obsolete.MovedHolder h) =>
         h.Value + (int)AnimatorUpdateMode.AnimatePhysics;
 }
@@ -252,6 +274,8 @@ public static class ObsoleteConsumer
                 Assert.Equal(7, Call("QualifiedTarget"));
                 Assert.Equal(9, Call("NestedTarget"));
                 Assert.Equal(15, Call("MethodRename"));
+                var inst = Activator.CreateInstance(targetAsm.GetType("Unity.Obsolete.InstanceApi")!)!;
+                Assert.Equal(19, Call("ConditionalAccess", inst));
                 var holder = Activator.CreateInstance(targetAsm.GetType("Unity.Obsolete.MovedHolder")!)!;
                 Assert.Equal(43, Call("TwoPassMovedAndObsolete", holder));
             }
@@ -271,6 +295,14 @@ public static class ObsoleteConsumer
     [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.BrokenTarget; }")]
     // Assemblies outside "Unity*" are not auto-upgraded.
     [InlineData("ThirdParty.Target", true, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.AnimatePhysics; }")]
+    // Inaccessible protected target: must stay CS0619 rather than turning into CS0122.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M() => InstanceApi.OldToProtected; }")]
+    // Instance member targeting a static qualified member: must stay CS0619 rather than dropping receiver expression.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M(InstanceApi a) => (int)a.OldInstanceToStatic; }")]
+    // Generic method arity mismatch: must stay CS0619 rather than turning into CS0308.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M() => Api.OldGeneric<int>(1); }")]
+    // Event targeting a non-event field: must stay CS0619.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static void M() { Api.OldEvent += () => { }; } }")]
     public void OtherwiseUnityUpgradableObsoleteErrorsFailCompilation(string targetName, bool updates, string consumer)
     {
         var root = TestAssemblies.TempDir();
