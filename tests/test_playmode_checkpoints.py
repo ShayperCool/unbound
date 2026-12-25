@@ -321,8 +321,10 @@ TimeManager:
 
     script_guid = "11112222333344445555666677778888"
     script_cs = """using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using Unity.Collections;
 using UnityEngine;
 
 public static class GlobalSimCounters
@@ -340,10 +342,14 @@ public class CheckpointDemoDriver : MonoBehaviour
     public string SnapshotSummary;
 
     private int m_PrivateTicks;
+    private int m_CoroPulses;
     private GameObject m_Orbiter;
     private GameObject m_Pickup;
+    private GameObject m_CoroBeacon;
     private Rigidbody m_Body;
     private List<GameObject> m_Spawned = new List<GameObject>();
+    private NativeArray<float> m_NativeSamples;
+    private Coroutine m_BeaconRoutine;
 
     // Non-serializable runtime handles (must be gracefully skipped & reported)
     public event Action OnStep;
@@ -375,11 +381,49 @@ public class CheckpointDemoDriver : MonoBehaviour
         m_Pickup.name = "FragilePickup";
         m_Pickup.transform.position = new Vector3(2.5f, 0.5f, 0f);
 
+        m_CoroBeacon = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        m_CoroBeacon.name = "CoroutineBeacon";
+        m_CoroBeacon.transform.position = new Vector3(-2.5f, -1.0f, 0f);
+        m_CoroBeacon.transform.localScale = Vector3.one * 0.7f;
+
+        m_NativeSamples = new NativeArray<float>(4, Allocator.Persistent);
+        m_NativeSamples[0] = 1.0f;
+        m_NativeSamples[1] = 2.5f;
+
         OnStep += () => { };
         m_DummyTask = Task.CompletedTask;
         m_NativeTag = new IntPtr(0xBEEF);
 
+        m_BeaconRoutine = StartCoroutine(BeaconPulseLoop());
+
         RefreshSummary();
+    }
+
+    IEnumerator BeaconPulseLoop()
+    {
+        int localCycle = 0;
+        while (true)
+        {
+            yield return new WaitForSeconds(0.5f);
+            localCycle++;
+            yield return NestedStep(localCycle);
+        }
+    }
+
+    IEnumerator NestedStep(int cycle)
+    {
+        yield return null;
+        m_CoroPulses += cycle;
+        if (m_CoroBeacon != null)
+            m_CoroBeacon.transform.position = new Vector3(-2.5f + m_CoroPulses * 0.45f, -1.0f + cycle * 0.2f, 0f);
+        if (m_NativeSamples.IsCreated)
+            m_NativeSamples[0] = 1.0f + m_CoroPulses * 0.25f;
+    }
+
+    void OnDestroy()
+    {
+        if (m_NativeSamples.IsCreated)
+            m_NativeSamples.Dispose();
     }
 
     void Update()
@@ -419,9 +463,11 @@ public class CheckpointDemoDriver : MonoBehaviour
     void RefreshSummary()
     {
         var pos = m_Orbiter != null ? m_Orbiter.transform.position : Vector3.zero;
+        var bpos = m_CoroBeacon != null ? m_CoroBeacon.transform.position : Vector3.zero;
+        float nat0 = m_NativeSamples.IsCreated ? m_NativeSamples[0] : -1f;
         SnapshotSummary = string.Format(
             System.Globalization.CultureInfo.InvariantCulture,
-            "pub={0}|priv={1}|glob={2}|jmp={3}|rand={4:F5}|acc={5:F4}|pos={6:F3},{7:F3},{8:F3}|pickup={9}|spawns={10}",
+            "pub={0}|priv={1}|glob={2}|jmp={3}|rand={4:F5}|acc={5:F4}|pos={6:F3},{7:F3},{8:F3}|pickup={9}|spawns={10}|coro={11}|nat={12:F3}|bpos={13:F3},{14:F3}",
             PublicStepCount,
             m_PrivateTicks,
             GlobalSimCounters.TotalTicks,
@@ -430,7 +476,10 @@ public class CheckpointDemoDriver : MonoBehaviour
             GlobalSimCounters.AccumulatedRand,
             pos.x, pos.y, pos.z,
             m_Pickup != null ? 1 : 0,
-            m_Spawned.Count
+            m_Spawned.Count,
+            m_CoroPulses,
+            nat0,
+            bpos.x, bpos.y
         );
     }
 }
@@ -782,14 +831,27 @@ def run_e2e(unbound_bin: Path) -> None:
             f"visual MAE={restore_vis['mae']:.4f}, max_block32={restore_vis['max_block32']:.4f}"
         )
 
-        # 6. Continuity check: step +60 frames forward after restore and compare with original T1!
+        # 6. Continuity check: step +60 frames forward after restore and compare with original T1
+        #    (state summary AND visual pixel-readback including mid-coroutine WaitForSeconds + NativeArray!)
         client.call_tool("tool_call", {"name": "playmode", "arguments": {"action": "step", "frames": 60}})
         summary_t1_after_restore = get_driver_summary(client)
         assert summary_t1_after_restore == summary_t1_orig, (
             f"Post-restore simulation diverged from original T1!\n"
             f"  original: {summary_t1_orig}\n  replayed: {summary_t1_after_restore}"
         )
-        print(f"[PASS] Continuity verified: T0+60 after restore matches original T1 bit-for-bit")
+        assert "|coro=0|" not in summary_t1_after_restore, (
+            f"Expected mid-coroutine WaitForSeconds+Nested loop to advance pulses by T1: {summary_t1_after_restore}"
+        )
+        shot_t1_after_restore = client.call_tool("screenshot", {})
+        png_t1_after_restore = base64.b64decode(shot_t1_after_restore["imageBase64"])
+        replay_vis = compare_png_metrics(png_t1, png_t1_after_restore)
+        assert replay_vis["mae"] < 0.05 and replay_vis["max_block32"] < 0.5, (
+            f"Visual mismatch on T0+60 mid-coroutine replay: {replay_vis}"
+        )
+        print(
+            f"[PASS] Continuity verified: T0+60 after restore matches original T1 bit-for-bit "
+            f"(mid-coroutine + NativeArray, visual MAE={replay_vis['mae']:.4f}, max_block32={replay_vis['max_block32']:.4f})"
+        )
 
         # 7. Fast-Sim input_log replay in render_mode='none' (0 GPU frames rendered)
         replay_res = client.call_tool(

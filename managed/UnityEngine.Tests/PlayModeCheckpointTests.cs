@@ -12,7 +12,9 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using Unbound.Runtime;
 using Unbound.Tests;
+using Unity.Collections;
 using UnityEngine.SceneManagement;
+using UnityEngine.UIElements;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -85,6 +87,7 @@ namespace UnityEngine.Tests
         private IntPtr m_NativeHandle;
         private MemoryStream m_LiveStream;
         private Coroutine m_ActiveRoutine;
+        private AsyncOperation m_PendingAsyncOp;
 
         public int AwakeCalls { get; private set; }
         public int StartCalls { get; private set; }
@@ -124,6 +127,7 @@ namespace UnityEngine.Tests
             m_Cts = new CancellationTokenSource();
             m_NativeHandle = new IntPtr(0x1234);
             m_LiveStream = new MemoryStream(new byte[] { 1, 2, 3 });
+            m_PendingAsyncOp = new AsyncOperation();
         }
 
         public void MutateState()
@@ -168,6 +172,7 @@ namespace UnityEngine.Tests
         public CheckpointGraphNode AliasNode => m_AliasNode;
         public Transform TargetTransform => m_TargetTransform;
         public CheckpointTestSO RuntimeConfig => m_RuntimeConfig;
+        public Coroutine ActiveRoutine => m_ActiveRoutine;
     }
 
     [Collection("Frames")]
@@ -412,8 +417,13 @@ namespace UnityEngine.Tests
             Assert.Equal("ClearedBoss1", CheckpointTestGlobalState.GetMilestone());
             Assert.Equal(new List<string> { "FirstBlood", "NoHit" }, CheckpointTestGlobalState.UnlockedBadges);
 
-            // Active coroutine was stopped cleanly & non-serializable handles reported
+            // Active serializable coroutine was captured & restored cleanly with live Coroutine handle;
+            // non-serializable handles were skipped and reported.
+            Assert.Equal(1, Coroutines.ActiveCount);
+            Assert.NotNull(agent.ActiveRoutine);
+            agent.StopCoroutine(agent.ActiveRoutine);
             Assert.Equal(0, Coroutines.ActiveCount);
+
             Assert.True(report.SkippedFieldsTotal >= 5);
             Assert.Contains(report.SkippedGroups, g => g.Reason == "delegate_or_event");
             Assert.Contains(report.SkippedGroups, g => g.Reason == "async_task");
@@ -910,9 +920,9 @@ namespace UnityEngine.Tests
             // Regression test (P1): corrupted UBCK headers claiming huge table counts must fail fast
             // with InvalidDataException before attempting large allocations.
             var w = new PlayModeCheckpoint.BinWriter(128);
-            // 64-byte UBCK header: magic + version=1 + flags=0 + tablesOffset=64, tablesBytes=8
+            // 64-byte UBCK header: magic + current version + flags=0 + tablesOffset=64, tablesBytes=8
             w.WriteU32(0x4B434255u); // 'UBCK'
-            w.WriteU16(1);
+            w.WriteU16(PlayModeCheckpoint.SnapshotVersion);
             w.WriteU16(0);
             w.WriteU32(PlayModeCheckpoint.DefaultFlags);
             w.WriteI32(1);
@@ -932,6 +942,489 @@ namespace UnityEngine.Tests
             byte[] bad = w.ToArray();
 
             Assert.Throws<InvalidDataException>(() => PlayModeCheckpoint.Restore(bad, PlayModeCheckpoint.DefaultFlags));
+        }
+
+        [Fact]
+        public void UnsupportedSnapshotVersion_ThrowsInvalidDataException()
+        {
+            var w = new PlayModeCheckpoint.BinWriter(64);
+            w.WriteU32(0x4B434255u); // 'UBCK'
+            w.WriteU16(1); // obsolete v1
+            while (w.Position < 64) w.WriteU8(0);
+            Assert.Throws<InvalidDataException>(() => PlayModeCheckpoint.Restore(w.ToArray(), PlayModeCheckpoint.DefaultFlags));
+        }
+
+        [Fact]
+        public void Coroutines_WaitTypes_NestedStack_ChildWait_WaitUntil_And_DeterministicOrder_RoundTrip()
+        {
+            // Pin deterministic engine clocks for this test.
+            double origTime = Time.s_Time;
+            double origUnscaled = Time.s_UnscaledTime;
+            int origFrame = Time.s_FrameCount;
+            try
+            {
+                Time.s_FrameCount = 100;
+                Time.s_Time = 10.0;
+                Time.s_UnscaledTime = 10.0;
+
+                var go = Track(new GameObject("CoroutineHost"));
+                var host = go.AddComponent<CheckpointCoroutineBehaviour>();
+
+                // Start 6 distinct coroutines in exact deterministic order:
+                // 1. WaitForSeconds(1.0f) with locals
+                // 2. WaitForSecondsRealtime(0.5f)
+                // 3. WaitForFixedUpdate -> WaitForEndOfFrame
+                // 4. Nested yield return InnerEnumerator(...)
+                // 5. Parent yielding yield return StartCoroutine(ChildRoutine())
+                // 6. WaitUntil(() => host.GateOpen) -> WaitWhile(() => host.Busy)
+                host.StartAllRoutines();
+                Assert.Equal(7, Coroutines.ActiveCount); // 6 top-level + 1 child coroutine
+
+                // Advance partway through waits (still mid-yield at T0):
+                // +0.40s game time (0.60s left on WaitForSeconds(1.0f)), frame 101.
+                Time.s_FrameCount = 101;
+                Time.s_Time = 10.4;
+                Time.s_UnscaledTime = 10.4f;
+                Coroutines.Run(Coroutines.Phase.Update);
+
+                // Verify none of the timed/gated/fixedUpdate/child routines have completed yet.
+                Assert.Equal(0, host.SecondsCompleted);
+                Assert.Equal(0, host.FixedCompleted);
+                Assert.Equal(0, host.EndOfFrameCompleted);
+                Assert.Equal(2, host.NestedInnerTicks); // 1 sync on Start + 1 on frame 101; still yielded mid-inner!
+                Assert.Equal(0, host.NestedOuterCompleted);
+                Assert.Equal(0, host.ParentAfterChildCompleted);
+                Assert.Equal(0, host.WaitUntilCompleted);
+
+                // Capture checkpoint at T0!
+                byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+                // Diverge aggressively after T0: complete EVERY coroutine!
+                host.GateOpen = true;
+                host.Busy = false;
+                Time.s_FrameCount = 200;
+                Time.s_Time = 50.0;
+                Time.s_UnscaledTime = 50.0f;
+                Coroutines.Run(Coroutines.Phase.FixedUpdate);
+                Coroutines.Run(Coroutines.Phase.Update);
+                Coroutines.Run(Coroutines.Phase.EndOfFrame);
+                Time.s_FrameCount = 201;
+                Time.s_Time = 51.0;
+                Coroutines.Run(Coroutines.Phase.Update);
+                Coroutines.Run(Coroutines.Phase.EndOfFrame);
+                Assert.Equal(1, host.SecondsCompleted);
+                Assert.Equal(1, host.FixedCompleted);
+                Assert.Equal(1, host.ParentAfterChildCompleted);
+                Assert.Equal(1, host.WaitUntilCompleted);
+
+                // Restore checkpoint back to T0!
+                var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+                Assert.DoesNotContain(report.SkippedGroups, g => g.Reason == "coroutine_non_serializable" || g.Reason == "coroutine_restore_failed");
+                Assert.Equal(7, Coroutines.ActiveCount);
+                Assert.Equal(0, host.SecondsCompleted);
+                Assert.Equal(0, host.FixedCompleted);
+                Assert.Equal(0, host.EndOfFrameCompleted);
+                Assert.Equal(2, host.NestedInnerTicks);
+                Assert.Equal(0, host.NestedOuterCompleted);
+                Assert.Equal(0, host.ParentAfterChildCompleted);
+                Assert.Equal(0, host.WaitUntilCompleted);
+                Assert.NotNull(host.SecondsHandle);
+                Assert.NotNull(host.CachedFixedYield);
+
+                // Frame 102, +0.30s game time (total +0.70s < 1.0s): WaitForSeconds MUST NOT wake yet!
+                // Nested coroutine (yield return null) and Child coroutine (yield return null) WILL tick.
+                Time.s_FrameCount = 102;
+                Time.s_Time = 10.7;
+                Time.s_UnscaledTime = 10.7;
+                Coroutines.Run(Coroutines.Phase.Update);
+                Assert.Equal(0, host.SecondsCompleted);
+                Assert.Equal(0, host.FixedCompleted);
+                Assert.Equal(3, host.NestedInnerTicks);
+                Assert.Equal(1, host.NestedOuterCompleted);
+                Assert.Equal("inner-42-done", host.NestedResult);
+                // Child finished on frame 102 -> wakes parent immediately in order!
+                Assert.Equal(1, host.ChildCompleted);
+                Assert.Equal(1, host.ParentAfterChildCompleted);
+                // OrderLog proves nested resumed before child/parent in exact captured order!
+                Assert.Equal(new[] { "nested-inner-3", "nested-outer-done", "child-done", "parent-done" }, host.OrderLog);
+
+                // FixedUpdate stage resumes WaitForFixedUpdate -> transitions to WaitForEndOfFrame!
+                Coroutines.Run(Coroutines.Phase.FixedUpdate);
+                Assert.Equal(1, host.FixedCompleted);
+                Assert.Equal(0, host.EndOfFrameCompleted);
+
+                // EndOfFrame stage resumes WaitForEndOfFrame!
+                Coroutines.Run(Coroutines.Phase.EndOfFrame);
+                Assert.Equal(1, host.EndOfFrameCompleted);
+
+                // Flip WaitUntil/WaitWhile gates and advance game time past 1.0s (11.05s):
+                host.GateOpen = true;
+                Time.s_FrameCount = 103;
+                Time.s_Time = 11.05;
+                Time.s_UnscaledTime = 11.05f;
+                Coroutines.Run(Coroutines.Phase.Update);
+                Assert.Equal(1, host.SecondsCompleted);
+                Assert.Equal(99, host.SecondsLocalSum); // state-machine local preserved!
+                Assert.Equal(1, host.WaitUntilCompleted);
+                Assert.Equal(0, host.WaitWhileCompleted);
+
+                host.Busy = false;
+                Time.s_FrameCount = 104;
+                Time.s_Time = 11.10;
+                Coroutines.Run(Coroutines.Phase.Update);
+                Assert.Equal(1, host.WaitWhileCompleted);
+
+                // Re-restore T0 and verify StopCoroutine(host.SecondsHandle) works on the restored handle!
+                PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+                Assert.Equal(7, Coroutines.ActiveCount);
+                host.StopCoroutine(host.SecondsHandle);
+                Assert.Equal(6, Coroutines.ActiveCount);
+                Time.s_FrameCount = 110;
+                Time.s_Time = 20.0;
+                Coroutines.Run(Coroutines.Phase.Update);
+                Assert.Equal(0, host.SecondsCompleted);
+            }
+            finally
+            {
+                Time.s_Time = origTime;
+                Time.s_UnscaledTime = origUnscaled;
+                Time.s_FrameCount = origFrame;
+            }
+        }
+
+        [Fact]
+        public void Coroutines_NonSerializableCoroutine_SkippedAtomicallyWhileSiblingsAndSharedStateSurvive()
+        {
+            double origTime = Time.s_Time;
+            int origFrame = Time.s_FrameCount;
+            try
+            {
+                Time.s_FrameCount = 50;
+                Time.s_Time = 5.0;
+
+                var go = Track(new GameObject("MixedCoroutinesHost"));
+                var host = go.AddComponent<CheckpointMixedCoroutinesBehaviour>();
+                host.StartMixed();
+                Assert.Equal(4, Coroutines.ActiveCount); // GoodBefore + BadStream + WaitOnBad + GoodAfter
+
+                byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+                // Diverge counters
+                host.GoodBeforeTicks = 99;
+                host.GoodAfterTicks = 99;
+                host.SharedTag.Add("mutated");
+
+                var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+                // Exactly the 2 serializable coroutines survived; BadStream + WaitOnBad were cleanly skipped!
+                Assert.Equal(2, Coroutines.ActiveCount);
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "coroutine_non_serializable" && g.TypeName.Contains("MemoryStream"));
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "coroutine_non_serializable" && g.SampleField.Contains("waiting_on_skipped_coroutine"));
+                Assert.Equal(new[] { "t0" }, host.SharedTag);
+                // Handle field pointing to the skipped coroutine was cleared to null so scripts don't see a stale handle.
+                Assert.Null(host.BadHandle);
+                Assert.NotNull(host.GoodBeforeHandle);
+
+                // Advance one frame and verify BOTH sibling coroutines resume in exact original order!
+                Time.s_FrameCount = 51;
+                Time.s_Time = 5.1;
+                Coroutines.Run(Coroutines.Phase.Update);
+                Assert.Equal(1, host.GoodBeforeTicks);
+                Assert.Equal(1, host.GoodAfterTicks);
+                Assert.Equal(new[] { "before", "after" }, host.ResumeOrder);
+            }
+            finally
+            {
+                Time.s_Time = origTime;
+                Time.s_FrameCount = origFrame;
+            }
+        }
+
+        [Fact]
+        public void NativeCollections_NativeArrayAndNativeList_BulkRoundTrip_InPlaceNoLeak_And_Safety()
+        {
+            var go = Track(new GameObject("NativeColHost"));
+            var host = go.AddComponent<CheckpointNativeCollectionsBehaviour>();
+
+            // 1. Live NativeArray<float> (same-length in-place restore)
+            host.Floats = new NativeArray<float>(8, Allocator.Persistent);
+            for (int i = 0; i < 8; i++) host.Floats[i] = i * 1.5f + 0.25f;
+            var aliasSameLen = host.Floats; // alias pointing to the exact same native buffer
+
+            // 2. Live NativeArray<int> that will be disposed & resized post-T0
+            host.ResizedInts = new NativeArray<int>(4, Allocator.Persistent);
+            host.ResizedInts[0] = 11; host.ResizedInts[1] = 22; host.ResizedInts[2] = 33; host.ResizedInts[3] = 44;
+
+            // 3. Uncreated at T0 (will be allocated post-T0 and must be disposed on restore)
+            host.UncreatedAtT0 = default;
+
+            // 4. Already-disposed NativeArray<int> at T0 (stale alias — must skip cleanly without throwing!)
+            var doomed = new NativeArray<int>(4, Allocator.Persistent);
+            host.StaleDisposed = doomed;
+            doomed.Dispose();
+
+            // 5. NativeArray<IntPtr> — must be rejected cleanly (never serialize raw pointers!)
+            host.PointerArray = new NativeArray<IntPtr>(2, Allocator.Persistent);
+            host.PointerArray[0] = new IntPtr(0x1111);
+
+            // 6. Oversized NativeArray<byte> (> 4 MiB) — must skip cleanly with native_container_too_large!
+            host.OversizedBytes = new NativeArray<byte>(5 * 1024 * 1024, Allocator.Persistent);
+
+            // 7. Duck-typed NativeList<int> (in-place resize & copy, plus disposed->recreated)
+            host.IntList = new Unbound.Collections.NativeList<int>(4, Allocator.Persistent);
+            for (int i = 0; i < 5; i++) host.IntList.Add((i + 1) * 10);
+            int listGenAtT0 = host.IntList.BufferIdentity;
+
+            host.RecreatedList = new Unbound.Collections.NativeList<int>(2, Allocator.Persistent);
+            host.RecreatedList.Add(777);
+            host.RecreatedList.Add(888);
+
+            try
+            {
+                byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+                // Diverge everything after T0!
+                for (int i = 0; i < 8; i++) host.Floats[i] = -999f;
+
+                host.ResizedInts.Dispose();
+                host.ResizedInts = new NativeArray<int>(2, Allocator.Persistent);
+                host.ResizedInts[0] = -1;
+
+                host.UncreatedAtT0 = new NativeArray<float>(3, Allocator.Persistent);
+                host.UncreatedAtT0[0] = 123f;
+                var postT0UncreatedAlias = host.UncreatedAtT0;
+
+                // Grow IntList in-place from 5 -> 12 and mutate elements
+                for (int i = 0; i < host.IntList.Length; i++) host.IntList[i] = -5;
+                for (int i = 0; i < 7; i++) host.IntList.Add(999 + i);
+                Assert.Equal(12, host.IntList.Length);
+
+                // Dispose RecreatedList post-T0
+                host.RecreatedList.Dispose();
+                host.RecreatedList = default;
+
+                // Restore!
+                var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+                // Same-length NativeArray<float> was restored IN-PLACE (alias still valid & holds T0 data!)
+                Assert.True(host.Floats.IsCreated);
+                Assert.Equal(8, host.Floats.Length);
+                for (int i = 0; i < 8; i++)
+                {
+                    Assert.Equal(i * 1.5f + 0.25f, host.Floats[i], 5);
+                    Assert.Equal(i * 1.5f + 0.25f, aliasSameLen[i], 5);
+                }
+
+                // Length-changed NativeArray<int> was cleanly reallocated with exact T0 bytes
+                Assert.True(host.ResizedInts.IsCreated);
+                Assert.Equal(4, host.ResizedInts.Length);
+                Assert.Equal(11, host.ResizedInts[0]);
+                Assert.Equal(22, host.ResizedInts[1]);
+                Assert.Equal(33, host.ResizedInts[2]);
+                Assert.Equal(44, host.ResizedInts[3]);
+
+                // UncreatedAtT0 restored back to uncreated AND post-T0 buffer was disposed cleanly!
+                Assert.False(host.UncreatedAtT0.IsCreated);
+                Assert.Throws<ObjectDisposedException>(() => _ = postT0UncreatedAlias[0]);
+
+                // Duck-typed NativeList<int> resized IN-PLACE back to length 5 with same backing identity!
+                Assert.True(host.IntList.IsCreated);
+                Assert.Equal(listGenAtT0, host.IntList.BufferIdentity);
+                Assert.Equal(5, host.IntList.Length);
+                Assert.Equal(10, host.IntList[0]);
+                Assert.Equal(50, host.IntList[4]);
+
+                // Disposed NativeList<int> reconstructed cleanly with T0 contents!
+                Assert.True(host.RecreatedList.IsCreated);
+                Assert.Equal(2, host.RecreatedList.Length);
+                Assert.Equal(777, host.RecreatedList[0]);
+                Assert.Equal(888, host.RecreatedList[1]);
+
+                // Diagnostics accurately recorded for disposed, pointer-element, and oversized buffers!
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "native_container_disposed");
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "native_engine_handle");
+                Assert.Contains(report.SkippedGroups, g => g.Reason == "native_container_too_large");
+            }
+            finally
+            {
+                if (host.Floats.IsCreated) host.Floats.Dispose();
+                if (host.ResizedInts.IsCreated) host.ResizedInts.Dispose();
+                if (host.UncreatedAtT0.IsCreated) host.UncreatedAtT0.Dispose();
+                if (host.PointerArray.IsCreated) host.PointerArray.Dispose();
+                if (host.OversizedBytes.IsCreated) host.OversizedBytes.Dispose();
+                if (host.IntList.IsCreated) host.IntList.Dispose();
+                if (host.RecreatedList.IsCreated) host.RecreatedList.Dispose();
+            }
+        }
+
+        [Fact]
+        public void UIDocument_VisualElementMutableState_RoundTrip_PreservesLiveTreeAndCallbacksWithoutFiring()
+        {
+            var settings = Track(ScriptableObject.CreateInstance<PanelSettings>());
+            var go = Track(new GameObject("HudUiDoc"));
+            var doc = go.AddComponent<UIDocument>();
+            doc.panelSettings = settings;
+            var root = doc.rootVisualElement;
+            Assert.NotNull(root);
+
+            var label = new Label("Score: 42") { name = "score-label" };
+            label.AddToClassList("hud-text");
+            label.AddToClassList("highlight");
+            label.style.color = new Color(1f, 0.5f, 0.25f, 1f);
+            label.style.backgroundColor = new Color(0.1f, 0.2f, 0.3f, 0.8f);
+            label.style.opacity = 0.75f;
+            label.style.width = new Length(220f, LengthUnit.Pixel);
+            label.style.height = new Length(40f, LengthUnit.Pixel);
+            label.userData = "score-tag-t0";
+
+            int toggleEvents = 0, sliderEvents = 0, intSliderEvents = 0, textEvents = 0, progressEvents = 0;
+
+            var toggle = new Toggle("Mute") { name = "mute-toggle", value = true };
+            toggle.RegisterValueChangedCallback(_ => toggleEvents++);
+
+            var slider = new Slider("Volume", 0f, 1f) { name = "vol-slider", value = 0.75f };
+            slider.RegisterValueChangedCallback(_ => sliderEvents++);
+
+            var sliderInt = new SliderInt("Level", 1, 10) { name = "lvl-slider", value = 7 };
+            sliderInt.RegisterValueChangedCallback(_ => intSliderEvents++);
+
+            var textField = new TextField("Name") { name = "name-field", value = "Hero" };
+            textField.RegisterValueChangedCallback(_ => textEvents++);
+
+            var progress = new ProgressBar { name = "hp-bar", lowValue = 0f, highValue = 100f, value = 65f, title = "HP 65%" };
+            progress.RegisterValueChangedCallback(_ => progressEvents++);
+
+            var btn = new Button { name = "disabled-btn", text = "Locked" };
+            btn.SetEnabled(false);
+            btn.pickingMode = PickingMode.Ignore;
+
+            root.Add(label);
+            root.Add(toggle);
+            root.Add(slider);
+            root.Add(sliderInt);
+            root.Add(textField);
+            root.Add(progress);
+            root.Add(btn);
+
+            var panelBefore = root.panel;
+
+            // Capture at T0!
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Mutate every single UI element post-T0!
+            label.text = "Score: 9999";
+            label.RemoveFromClassList("highlight");
+            label.AddToClassList("danger");
+            label.style.color = Color.red;
+            label.style.display = DisplayStyle.None; // was StyleKeyword.Null at T0 -> must reset back to Null!
+            label.style.visibility = Visibility.Hidden; // was StyleKeyword.Null at T0 -> must reset back to Null!
+            label.style.opacity = 0.1f;
+            label.style.width = new Length(50f, LengthUnit.Percent);
+            label.userData = "mutated-tag";
+
+            toggle.value = false;
+            slider.value = 0.1f;
+            sliderInt.value = 2;
+            textField.value = "Villain";
+            progress.value = 5f;
+            progress.title = "DEAD";
+            btn.SetEnabled(true);
+            btn.pickingMode = PickingMode.Position;
+            btn.text = "Unlocked";
+
+            // Reset callback counters right before Restore to prove Restore uses SetValueWithoutNotify!
+            toggleEvents = sliderEvents = intSliderEvents = textEvents = progressEvents = 0;
+
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+            Assert.Empty(report.Warnings);
+
+            // Live tree identity & Panel preserved intact!
+            Assert.Same(root, doc.rootVisualElement);
+            Assert.Same(panelBefore, doc.rootVisualElement.panel);
+            Assert.Same(label, doc.rootVisualElement.Q<Label>("score-label"));
+            Assert.Same(toggle, doc.rootVisualElement.Q<Toggle>("mute-toggle"));
+
+            // Zero callbacks fired during restore!
+            Assert.Equal(0, toggleEvents);
+            Assert.Equal(0, sliderEvents);
+            Assert.Equal(0, intSliderEvents);
+            Assert.Equal(0, textEvents);
+            Assert.Equal(0, progressEvents);
+
+            // All mutable properties reverted accurately!
+            Assert.Equal("Score: 42", label.text);
+            Assert.True(label.ClassListContains("hud-text"));
+            Assert.True(label.ClassListContains("highlight"));
+            Assert.False(label.ClassListContains("danger"));
+            Assert.Equal(new Color(1f, 0.5f, 0.25f, 1f), label.style.color.value);
+            Assert.Equal(new Color(0.1f, 0.2f, 0.3f, 0.8f), label.style.backgroundColor.value);
+            Assert.Equal(0.75f, label.style.opacity.value, 4);
+            Assert.Equal(StyleKeyword.Null, label.style.display.keyword);
+            Assert.Equal(StyleKeyword.Null, label.style.visibility.keyword);
+            Assert.Equal(new Length(220f, LengthUnit.Pixel), label.style.width.value);
+            Assert.Equal(new Length(40f, LengthUnit.Pixel), label.style.height.value);
+            Assert.Equal("score-tag-t0", label.userData);
+
+            Assert.True(toggle.value);
+            Assert.Equal(0.75f, slider.value, 4);
+            Assert.Equal(7, sliderInt.value);
+            Assert.Equal("Hero", textField.value);
+            Assert.Equal(65f, progress.value, 4);
+            Assert.Equal("HP 65%", progress.title);
+            Assert.False(btn.enabledSelf);
+            Assert.Equal(PickingMode.Ignore, btn.pickingMode);
+            Assert.Equal("Locked", btn.text);
+
+            // Registered callbacks are STILL wired and fire normally AFTER restore!
+            toggle.value = false;
+            slider.value = 0.25f;
+            sliderInt.value = 3;
+            textField.value = "Updated";
+            progress.value = 50f;
+            Assert.Equal(1, toggleEvents);
+            Assert.Equal(1, sliderEvents);
+            Assert.Equal(1, intSliderEvents);
+            Assert.Equal(1, textEvents);
+            Assert.Equal(1, progressEvents);
+        }
+
+        [Fact]
+        public void LegacyAnimation_MidClipPlaybackState_RestoresExactTimeAndResumesPlaying()
+        {
+            // Regression test: legacy UnityEngine.Animation clips (e.g. intro camera zoom clips)
+            // that finish after T0 must rewind back to their exact T0 time/enabled/playing state
+            // and continue animating forward when restored.
+            var go = Track(new GameObject("LegacyAnimHost"));
+            var anim = go.AddComponent<Animation>();
+            var clip = Track(new AnimationClip { name = "ZoomClip", legacy = true });
+            clip.SetCurve("", typeof(Transform), "localPosition.x", AnimationCurve.Linear(0f, 0f, 2f, 10f));
+            anim.AddClip(clip, "ZoomClip");
+            anim.clip = clip;
+            anim.playAutomatically = false;
+            Assert.True(anim.Play("ZoomClip"));
+
+            // Advance to t=0.5s (mid-clip: x=2.5)
+            var state = anim["ZoomClip"];
+            state.time = 0.5f;
+            anim.Sample();
+            Assert.Equal(2.5f, go.transform.localPosition.x, 2);
+            Assert.True(anim.isPlaying);
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Finish & stop clip post-T0 (x=10.0, isPlaying=false)
+            state.time = 2.0f;
+            anim.Sample();
+            anim.Stop();
+            Assert.False(anim.isPlaying);
+            Assert.Equal(10f, go.transform.localPosition.x, 2);
+
+            PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            // Exact mid-clip playback state restored!
+            Assert.True(anim.isPlaying);
+            Assert.Equal(0.5f, anim["ZoomClip"].time, 3);
+            Assert.Equal(2.5f, go.transform.localPosition.x, 2);
         }
 
         static int IndexOfBytes(byte[] haystack, byte[] needle)
@@ -1129,5 +1622,235 @@ namespace UnityEngine.Tests
         public override bool IsDefined(Type attributeType, bool inherit) => false;
         public override object GetValue(object obj) => null;
         public override void SetValue(object obj, object value, BindingFlags invokeAttr, Binder binder, CultureInfo culture) { }
+    }
+
+    public sealed class CheckpointCoroutineBehaviour : MonoBehaviour
+    {
+        public int SecondsCompleted;
+        public int SecondsLocalSum;
+        public int RealtimeCompleted;
+        public int FixedCompleted;
+        public int EndOfFrameCompleted;
+        public int NestedInnerTicks;
+        public int NestedOuterCompleted;
+        public string NestedResult;
+        public int ChildCompleted;
+        public int ParentAfterChildCompleted;
+        public int WaitUntilCompleted;
+        public int WaitWhileCompleted;
+        public bool GateOpen;
+        public bool Busy = true;
+        public List<string> OrderLog = new List<string>();
+        public Coroutine SecondsHandle;
+        public WaitForFixedUpdate CachedFixedYield = new WaitForFixedUpdate();
+
+        public void StartAllRoutines()
+        {
+            SecondsHandle = StartCoroutine(SecondsRoutine(33, 66));
+            StartCoroutine(RealtimeRoutine());
+            StartCoroutine(FixedThenEndOfFrameRoutine());
+            StartCoroutine(OuterNestedRoutine());
+            StartCoroutine(ParentChildRoutine());
+            StartCoroutine(WaitPredicateRoutine());
+        }
+
+        IEnumerator SecondsRoutine(int a, int b)
+        {
+            int localSum = a + b;
+            yield return new WaitForSeconds(1.0f);
+            SecondsLocalSum = localSum;
+            SecondsCompleted++;
+        }
+
+        IEnumerator RealtimeRoutine()
+        {
+            yield return new WaitForSecondsRealtime(0.5f);
+            RealtimeCompleted++;
+        }
+
+        IEnumerator FixedThenEndOfFrameRoutine()
+        {
+            yield return CachedFixedYield;
+            FixedCompleted++;
+            yield return new WaitForEndOfFrame();
+            EndOfFrameCompleted++;
+        }
+
+        IEnumerator OuterNestedRoutine()
+        {
+            string prefix = "inner-";
+            yield return InnerRoutine(42);
+            NestedResult = prefix + "42-done";
+            NestedOuterCompleted++;
+            OrderLog.Add("nested-outer-done");
+        }
+
+        IEnumerator InnerRoutine(int code)
+        {
+            NestedInnerTicks++;
+            yield return null;
+            NestedInnerTicks++;
+            yield return null;
+            NestedInnerTicks++;
+            OrderLog.Add("nested-inner-" + NestedInnerTicks);
+        }
+
+        IEnumerator ParentChildRoutine()
+        {
+            yield return StartCoroutine(ChildRoutine());
+            ParentAfterChildCompleted++;
+            OrderLog.Add("parent-done");
+        }
+
+        IEnumerator ChildRoutine()
+        {
+            yield return null;
+            yield return null;
+            ChildCompleted++;
+            OrderLog.Add("child-done");
+        }
+
+        IEnumerator WaitPredicateRoutine()
+        {
+            yield return new WaitUntil(() => GateOpen);
+            WaitUntilCompleted++;
+            yield return new WaitWhile(() => Busy);
+            WaitWhileCompleted++;
+        }
+    }
+
+    public sealed class CheckpointMixedCoroutinesBehaviour : MonoBehaviour
+    {
+        public int GoodBeforeTicks;
+        public int GoodAfterTicks;
+        public List<string> SharedTag = new List<string> { "t0" };
+        public List<string> ResumeOrder = new List<string>();
+        public Coroutine GoodBeforeHandle;
+        public Coroutine BadHandle;
+
+        public void StartMixed()
+        {
+            GoodBeforeHandle = StartCoroutine(GoodBefore());
+            BadHandle = StartCoroutine(BadStreamRoutine());
+            StartCoroutine(WaitOnBadRoutine());
+            StartCoroutine(GoodAfter());
+        }
+
+        IEnumerator GoodBefore()
+        {
+            yield return null;
+            GoodBeforeTicks++;
+            ResumeOrder.Add("before");
+        }
+
+        IEnumerator BadStreamRoutine()
+        {
+            var transientList = new List<string> { "should-rollback" };
+            var liveStream = new MemoryStream(new byte[] { 1, 2, 3 });
+            yield return null;
+            GC.KeepAlive(transientList);
+            liveStream.Dispose();
+        }
+
+        IEnumerator WaitOnBadRoutine()
+        {
+            yield return BadHandle;
+        }
+
+        IEnumerator GoodAfter()
+        {
+            yield return null;
+            GoodAfterTicks++;
+            ResumeOrder.Add("after");
+        }
+    }
+
+    public sealed class CheckpointNativeCollectionsBehaviour : MonoBehaviour
+    {
+        public NativeArray<float> Floats;
+        public NativeArray<int> ResizedInts;
+        public NativeArray<float> UncreatedAtT0;
+        public NativeArray<int> StaleDisposed;
+        public NativeArray<IntPtr> PointerArray;
+        public NativeArray<byte> OversizedBytes;
+        public Unbound.Collections.NativeList<int> IntList;
+        public Unbound.Collections.NativeList<int> RecreatedList;
+    }
+}
+
+namespace Unbound.Collections
+{
+    /// <summary>Duck-typed test NativeList matching the Unity.Collections.NativeList&lt;T&gt; API
+    /// surface (IsCreated, Length, AsArray, ResizeUninitialized, Dispose, (int, Allocator) ctor)
+    /// to verify zero-hard-dependency reflection/duck-typed capture and in-place restore.</summary>
+    public struct NativeList<T> : IDisposable where T : struct
+    {
+        sealed class Storage
+        {
+            public static int NextIdentity = 1;
+            public readonly int Identity = NextIdentity++;
+            public NativeArray<T> Buffer;
+            public int Length;
+            public bool Disposed;
+        }
+
+        Storage m_Storage;
+
+        public NativeList(int initialCapacity, Allocator allocator)
+        {
+            m_Storage = new Storage
+            {
+                Buffer = new NativeArray<T>(Math.Max(1, initialCapacity), allocator),
+                Length = 0,
+            };
+        }
+
+        public bool IsCreated => m_Storage != null && !m_Storage.Disposed && m_Storage.Buffer.IsCreated;
+        public int BufferIdentity => m_Storage != null ? m_Storage.Identity : 0;
+        public int Length => IsCreated ? m_Storage.Length : 0;
+
+        public T this[int index]
+        {
+            get => m_Storage.Buffer[index];
+            set => m_Storage.Buffer[index] = value;
+        }
+
+        public void Add(T value)
+        {
+            int idx = m_Storage.Length;
+            EnsureCapacity(idx + 1);
+            m_Storage.Buffer[idx] = value;
+            m_Storage.Length = idx + 1;
+        }
+
+        public void ResizeUninitialized(int newLength)
+        {
+            EnsureCapacity(newLength);
+            m_Storage.Length = newLength;
+        }
+
+        void EnsureCapacity(int needed)
+        {
+            if (needed <= m_Storage.Buffer.Length) return;
+            int newCap = Math.Max(needed, m_Storage.Buffer.Length * 2);
+            var next = new NativeArray<T>(newCap, Allocator.Persistent);
+            for (int i = 0; i < m_Storage.Length; i++) next[i] = m_Storage.Buffer[i];
+            m_Storage.Buffer.Dispose();
+            m_Storage.Buffer = next;
+        }
+
+        public NativeArray<T> AsArray()
+        {
+            return m_Storage.Buffer.GetSubArray(0, m_Storage.Length);
+        }
+
+        public void Dispose()
+        {
+            if (m_Storage != null && !m_Storage.Disposed)
+            {
+                if (m_Storage.Buffer.IsCreated) m_Storage.Buffer.Dispose();
+                m_Storage.Disposed = true;
+            }
+        }
     }
 }
