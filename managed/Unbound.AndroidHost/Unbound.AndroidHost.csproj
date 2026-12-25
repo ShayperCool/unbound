@@ -23,11 +23,13 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <ProjectReference Include="../Unbound.StandaloneHost/Unbound.StandaloneHost.csproj" />
     <PackageReference Include="System.Runtime.Serialization.Formatters" Version="10.0.0" />
     <TrimmerRootDescriptor Include="../TrimRoots.xml" />
   </ItemGroup>
   <ItemGroup>
     <TrimmerRootAssembly Include="Unbound.AndroidHost" />
+    <TrimmerRootAssembly Include="Unbound.StandaloneHost" />
     <TrimmerRootAssembly Include="UnityEngine.CoreModule" />
     <TrimmerRootAssembly Include="netstandard" />
     <TrimmerRootAssembly Include="mscorlib" />

@@ -153,9 +153,13 @@ namespace UnityEngine.Tests
             Assert.False(string.IsNullOrEmpty(repoRoot), "Could not locate repository root");
             string iosLoaderSrc = File.ReadAllText(
                 Path.Combine(repoRoot, "managed", "Unbound.IosHost", "IosResourceLoader.cs"));
-            Assert.Contains("BuiltinShaders.ApplySource(shader, header)", iosLoaderSrc);
-            Assert.Contains("BuiltinShaders.PackedSourceLookup =", iosLoaderSrc);
+            string shaderRegistrySrc = File.ReadAllText(
+                Path.Combine(repoRoot, "managed", "Unbound.StandaloneHost", "PackedShaderRegistry.cs"));
+            Assert.Contains("PackedShaderRegistry.ImportPackedShader", iosLoaderSrc);
+            Assert.Contains("BuiltinShaders.ApplySource(shader, header)", shaderRegistrySrc);
+            Assert.Contains("BuiltinShaders.PackedSourceLookup =", shaderRegistrySrc);
             Assert.DoesNotContain("Shader.Find(", iosLoaderSrc);
+            Assert.DoesNotContain("Shader.Find(", shaderRegistrySrc);
 
             // Runtime behavior + control: with PackedSourceLookup supplying the stripped header,
             // Hidden/TextCore/Distance Field SSD exposes _GradientScale without error; without

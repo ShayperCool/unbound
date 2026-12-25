@@ -1,11 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Runtime;
 using System.Runtime.InteropServices;
-using System.Text;
 using System.Text.Json;
 using Unbound.Runtime;
+using Unbound.StandaloneHost;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -70,26 +69,12 @@ internal sealed class DesktopBootConfig
     public Dictionary<string, (string Replacement, string Message)> BuiltinRemovedPaths { get; set; } = new();
     public Dictionary<string, string> ShaderGuids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> ShaderHeaders { get; set; } = new(StringComparer.Ordinal);
-    public List<DesktopAssemblyEntry> Assemblies { get; set; } = new();
+    public List<StandaloneAssemblyEntry> Assemblies { get; set; } = new();
     public bool HasRuntimeInitializerManifest { get; set; }
     public List<(string AssemblyName, string TypeFullName, string MethodName)> RuntimeInitializers { get; set; } = new();
     public List<string> NativePlugins { get; set; } = new();
     public List<string> PreloadedNativePlugins { get; set; } = new();
     public string RenderPipelineJson { get; set; } = "";
-}
-
-internal sealed class DesktopAssemblyEntry
-{
-    public string Name { get; set; } = "";
-    public string DllFileName { get; set; } = "";
-    public string? PluginGuid { get; set; }
-    public bool HasPrebakedIdentity { get; set; }
-    public string IdentityName { get; set; } = "";
-    public string IdentityVersion { get; set; } = "";
-    public bool IsReferenceAssembly { get; set; }
-    public List<(string FileName, string? ClassName, string Guid, string? Namespace, int ExecutionOrder)> Scripts { get; set; } = new();
-    public bool HasPrebakedPluginScripts { get; set; }
-    public List<(long FileId, string TypeFullName, bool IsScriptClass, bool IsPluginAsset, bool IsNested)> PluginScripts { get; set; } = new();
 }
 
 internal sealed class RenderPipelineDto
@@ -130,13 +115,8 @@ internal sealed class AssetRefDto
 public static unsafe class PlayerEntry
 {
     const uint DesktopBootConfigVersion = 100;
-    const long PostLoadCompactFragmentationThresholdBytes = 16L * 1024 * 1024;
-    const long PostLoadCompactCommittedSlackThresholdBytes = 32L * 1024 * 1024;
 
     static readonly JsonSerializerOptions s_Json = new() { PropertyNameCaseInsensitive = true };
-    static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
-    static readonly Dictionary<string, string> s_ShaderHeaders = new(StringComparer.Ordinal);
-    static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
     static bool s_PendingPostFirstFrameCleanup;
     static bool s_PendingPostSceneLoadCleanup;
     static bool s_SceneHookInstalled;
@@ -157,15 +137,9 @@ public static unsafe class PlayerEntry
             Trace.Install();
             SystemLocale.InstallCulture();
 
-            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
-            {
-                Native.Log((int)LogType.Exception, $"Unbound.PlayerHost: UnhandledException (terminating={args.IsTerminating}): {args.ExceptionObject}");
-            };
-            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
-            {
-                Native.Log((int)LogType.Exception, $"Unbound.PlayerHost: UnobservedTaskException: {args.Exception}");
-                args.SetObserved();
-            };
+            StandaloneHostRuntime.InstallUnhandledExceptionLogging(
+                "Unbound.PlayerHost",
+                msg => Native.Log((int)LogType.Exception, msg));
 
             if (bootConfig == null || bootConfigLength < 8)
                 throw new InvalidDataException("missing UBC1 binary boot config buffer");
@@ -173,43 +147,10 @@ public static unsafe class PlayerEntry
             var cfg = ParseBootConfigBinary(new ReadOnlySpan<byte>(bootConfig, bootConfigLength));
             Configure(cfg);
 
-            var gameAssemblies = new List<GameAssembly>(cfg.Assemblies.Count);
-            Dictionary<string, int>? executionOrders = null;
-            foreach (var a in cfg.Assemblies)
-            {
-                string dllPath = Path.Combine(cfg.AssembliesDir, a.DllFileName);
-                if (string.IsNullOrEmpty(a.DllFileName) || !File.Exists(dllPath))
-                    continue;
-                string? pdbPath = cfg.IsDevelopmentBuild
-                    ? Path.ChangeExtension(dllPath, ".pdb")
-                    : null;
-                if (pdbPath != null && !File.Exists(pdbPath))
-                    pdbPath = null;
-                var ga = new GameAssembly
-                {
-                    Name = a.Name,
-                    Dll = dllPath,
-                    Pdb = pdbPath,
-                    PluginGuid = a.PluginGuid,
-                    Editor = false,
-                    HasPrebakedIdentity = a.HasPrebakedIdentity,
-                    IdentityName = a.IdentityName,
-                    IdentityVersion = a.IdentityVersion,
-                    PrebakedIsReferenceAssembly = a.IsReferenceAssembly,
-                    HasPrebakedPluginScripts = a.HasPrebakedPluginScripts,
-                    PrebakedPluginScripts = a.HasPrebakedPluginScripts ? a.PluginScripts : null,
-                };
-                foreach (var sc in a.Scripts)
-                {
-                    ga.Scripts.Add((sc.ClassName ?? sc.FileName, sc.Guid, sc.Namespace, sc.FileName));
-                    if (sc.ExecutionOrder != 0 && !string.IsNullOrEmpty(sc.Guid))
-                    {
-                        executionOrders ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                        executionOrders[sc.Guid] = sc.ExecutionOrder;
-                    }
-                }
-                gameAssemblies.Add(ga);
-            }
+            var (gameAssemblies, executionOrders) = StandaloneHostRuntime.BuildGameAssemblies(
+                cfg.Assemblies,
+                cfg.AssembliesDir,
+                includePdbs: cfg.IsDevelopmentBuild);
 
             GameDomain.SetExecutionOrders(executionOrders);
             string? facadeDir = !string.IsNullOrEmpty(cfg.FacadeDir) && Directory.Exists(cfg.FacadeDir)
@@ -232,7 +173,7 @@ public static unsafe class PlayerEntry
             if (!PlayerLoopDriver.QuitRequested)
             {
                 GfxStream.TrimOversizedBuffer();
-                CompactManagedHeap();
+                StandaloneHostRuntime.CompactManagedHeap();
                 s_PendingPostFirstFrameCleanup = true;
             }
             return 0;
@@ -260,7 +201,7 @@ public static unsafe class PlayerEntry
                     var gcInfo = GC.GetGCMemoryInfo();
                     long liveBytes = GC.GetTotalMemory(false);
                     if (ShouldCompactAfterLoad(trimmed, gcInfo.FragmentedBytes, gcInfo.TotalCommittedBytes, liveBytes))
-                        CompactManagedHeap();
+                        StandaloneHostRuntime.CompactManagedHeap();
                 }
             }
         }
@@ -278,9 +219,7 @@ public static unsafe class PlayerEntry
     {
         try
         {
-            PlayerLoopDriver.Quit();
-            Transform.SyncJobs();
-            TransformWorldNative.DrainLeakedHeaders();
+            StandaloneHostRuntime.ShutdownEngine();
         }
         catch (Exception e)
         {
@@ -299,21 +238,12 @@ public static unsafe class PlayerEntry
         bool gfxStreamTrimmed,
         long fragmentedBytes,
         long totalCommittedBytes,
-        long liveBytes)
-    {
-        if (gfxStreamTrimmed)
-            return true;
-        if (fragmentedBytes >= PostLoadCompactFragmentationThresholdBytes)
-            return true;
-        long committedSlack = totalCommittedBytes - liveBytes;
-        return committedSlack >= PostLoadCompactCommittedSlackThresholdBytes;
-    }
-
-    static void CompactManagedHeap()
-    {
-        GCSettings.LargeObjectHeapCompactionMode = GCLargeObjectHeapCompactionMode.CompactOnce;
-        GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
-    }
+        long liveBytes) =>
+        StandaloneHostRuntime.ShouldCompactAfterLoad(
+            gfxStreamTrimmed,
+            fragmentedBytes,
+            totalCommittedBytes,
+            liveBytes);
 
     static void Configure(DesktopBootConfig c)
     {
@@ -378,29 +308,14 @@ public static unsafe class PlayerEntry
         foreach (var s in c.BuildScenes)
             ProjectInfo.BuildScenes.Add((s.Path, s.Guid));
 
-        PreloadedAssets.ClearCache();
-        PreloadedAssets.Refs.Clear();
-        foreach (var (guid, fileId) in c.PreloadedAssets)
-        {
-            if (!string.IsNullOrEmpty(guid) && fileId != 0)
-                PreloadedAssets.Refs.Add((guid, fileId));
-        }
-
-        if (c.Tags.Count > 0) TagManager.SetProjectTags(c.Tags);
-        if (c.Layers.Count > 0) TagManager.SetProjectLayers(c.Layers);
-        if (c.RenderingLayers.Count > 0) RenderingLayerMask.s_Names = c.RenderingLayers.ToArray();
-        if (c.SortingLayers.Count > 0)
-        {
-            SortingLayer.s_Layers.Clear();
-            foreach (var (name, id, locked) in c.SortingLayers)
-                SortingLayer.AddProjectLayer(name, id, locked);
-        }
-
-        if (c.FixedDeltaTimeTicks) Time.SetFixedClock(c.FixedDeltaTime);
-        else Time.SetFixedDeltaTime(c.FixedDeltaTime > 0 ? (float)c.FixedDeltaTime : 0.02f);
-        Time.s_MaximumDeltaTime = c.MaximumDeltaTime > 0f ? c.MaximumDeltaTime : 0.33333334f;
-        Time.s_MaximumParticleDeltaTime = c.MaximumParticleDeltaTime > 0f ? c.MaximumParticleDeltaTime : 0.03f;
-        Time.s_TimeScale = c.TimeScale >= 0f ? c.TimeScale : 1f;
+        StandaloneHostRuntime.SeedPreloadedAssetRefs(c.PreloadedAssets);
+        StandaloneHostRuntime.ApplyTagsAndLayers(c.Tags, c.Layers, c.RenderingLayers, c.SortingLayers);
+        StandaloneHostRuntime.ApplyTimeSettings(
+            c.FixedDeltaTime,
+            c.FixedDeltaTimeTicks,
+            c.MaximumDeltaTime,
+            c.MaximumParticleDeltaTime,
+            c.TimeScale);
 
         Screen.SetInitialSize(Math.Max(c.ScreenWidth, 1), Math.Max(c.ScreenHeight, 1));
         Input.s_InputManagerDisabled = c.ActiveInputHandler == 1;
@@ -408,26 +323,27 @@ public static unsafe class PlayerEntry
         if (c.InputAxes.Count > 0)
             Input.ConfigureAxes(c.InputAxes);
 
-        SeedBuiltinResources(c.Builtins);
+        StandaloneHostRuntime.SeedBuiltinResources(c.Builtins);
         BuiltinResources.RemovedPaths.Clear();
         foreach (var (path, removed) in c.BuiltinRemovedPaths)
         {
             if (!string.IsNullOrEmpty(removed.Replacement))
                 BuiltinResources.RemovedPaths[path] = removed;
         }
-        RegisterPackedShaderImporter(c.ShaderGuids, c.ShaderHeaders);
+        PackedShaderRegistry.RegisterImporters(
+            c.ShaderGuids,
+            c.ShaderHeaders,
+            allowComputeFileFallback: false);
 
-        QualitySettings.s_ColorSpace = c.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
-        GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
+        StandaloneHostRuntime.ApplyColorSpaceAndGraphicsSettings(
+            c.ColorSpace,
+            c.TransparencySortMode,
+            c.TransparencySortAxis,
+            c.TierUseHdr,
+            defaultTierHdrWhenMissing: false,
+            c.ShaderDefines);
         QualitySettings.vSyncCount = c.VSyncCount;
         PlayerLoopDriver.SyncPacingToNative();
-        GraphicsSettings.transparencySortMode = (TransparencySortMode)c.TransparencySortMode;
-        if (c.TransparencySortAxis.Length == 3)
-            GraphicsSettings.transparencySortAxis = new Vector3(c.TransparencySortAxis[0], c.TransparencySortAxis[1], c.TransparencySortAxis[2]);
-        if (c.TierUseHdr.Length == 3)
-            GraphicsSettings.SetActivePlatformTierHDR(c.TierUseHdr[0], c.TierUseHdr[1], c.TierUseHdr[2]);
-        if (c.ShaderDefines.Count > 0)
-            GraphicsSettings.SetPlatformShaderDefines(c.ShaderDefines);
 
         if (!string.IsNullOrEmpty(c.RenderPipelineJson))
         {
@@ -467,145 +383,10 @@ public static unsafe class PlayerEntry
         }
     }
 
-    static void SeedBuiltinResources(Dictionary<string, Dictionary<long, (int Class, string Name, string Path)>> builtins)
-    {
-        if (builtins == null || builtins.Count == 0) return;
-        foreach (var (kind, table) in builtins)
-        {
-            var names = kind == "extra" ? BuiltinShaders.ExtraNames : BuiltinShaders.DefaultNames;
-            var classes = kind == "extra" ? BuiltinObjects.ExtraClasses : BuiltinObjects.DefaultClasses;
-            var paths = kind == "extra" ? BuiltinResources.ExtraPaths : BuiltinResources.DefaultPaths;
-            foreach (var (fileId, entry) in table)
-            {
-                names[fileId] = entry.Name;
-                classes[fileId] = entry.Class;
-                if (!string.IsNullOrEmpty(entry.Path))
-                    paths[(entry.Path, entry.Class)] = fileId;
-            }
-        }
-    }
-
-    static void ApplyShaderHeaderState(Shader shader, string name)
-    {
-        if (shader == null || string.IsNullOrEmpty(name)) return;
-        if (s_ShaderHeaders.TryGetValue(name, out var header) && !string.IsNullOrEmpty(header))
-        {
-            int q = ShaderLab.Queue(header);
-            if (q > 0) shader.m_RenderQueue = q;
-            shader.m_PassState = ShaderLab.ParsePassState(header);
-            BuiltinShaders.ApplySource(shader, header);
-        }
-    }
-
-    static void RegisterPackedShaderImporter(
-        Dictionary<string, string> shaderGuids,
-        Dictionary<string, string> shaderHeaders)
-    {
-        s_ShaderNameByGuid.Clear();
-        s_ShaderHeaders.Clear();
-        s_ProjectShaders.Clear();
-        foreach (var kv in shaderGuids)
-            s_ShaderNameByGuid[kv.Key] = kv.Value;
-        foreach (var kv in shaderHeaders)
-            s_ShaderHeaders[kv.Key] = kv.Value;
-        BuiltinShaders.PackedSourceLookup = name =>
-            !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
-        AssetImporters.EnsureRegistered();
-        AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
-        AssetDatabaseRuntime.Importers["compute"] = ImportPackedComputeShader;
-    }
-
-    static LoadedFile ImportPackedComputeShader(AssetDatabaseRuntime.AssetInfo info)
-    {
-        string path = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
-        string name = Path.GetFileNameWithoutExtension(path);
-        string stub = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
-            ? h
-            : "";
-        var shader = UnityEngine.ComputeShader.FromFile(path, name, stub);
-        var file = new LoadedFile { MainObject = shader };
-        file.Objects[ComputeShaderImporter.FileId] = shader;
-        return file;
-    }
-
-    static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)
-    {
-        string shaderName = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
-        if (!string.IsNullOrEmpty(info.Guid)
-            && s_ShaderNameByGuid.TryGetValue(info.Guid, out var mapped)
-            && !string.IsNullOrEmpty(mapped))
-        {
-            shaderName = mapped;
-        }
-        if (!s_ProjectShaders.TryGetValue(shaderName, out var shader) || shader == null)
-        {
-            using (ObjectRegistry.AsAssets())
-                shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
-            ApplyShaderHeaderState(shader, shaderName);
-            shader.IsPersistentAsset = true;
-            s_ProjectShaders[shaderName] = shader;
-        }
-        var file = new LoadedFile { MainObject = shader };
-        file.Objects[4800000] = shader;
-        file.Objects[-6465566751694194690] = shader;
-        return file;
-    }
-
-    ref struct BootBinReader
-    {
-        ReadOnlySpan<byte> _data;
-        int _pos;
-
-        public BootBinReader(ReadOnlySpan<byte> data)
-        {
-            _data = data;
-            _pos = 0;
-        }
-
-        void Need(int n)
-        {
-            if (n < 0 || _pos + n > _data.Length)
-                throw new InvalidDataException($"Truncated UBC1 boot config at offset {_pos} (need {n}, len {_data.Length})");
-        }
-
-        public byte ReadU8() { Need(1); return _data[_pos++]; }
-        public bool ReadBool() => ReadU8() != 0;
-        public int ReadI32() { Need(4); int v = BitConverter.ToInt32(_data.Slice(_pos, 4)); _pos += 4; return v; }
-        public uint ReadU32() { Need(4); uint v = BitConverter.ToUInt32(_data.Slice(_pos, 4)); _pos += 4; return v; }
-        public long ReadI64() { Need(8); long v = BitConverter.ToInt64(_data.Slice(_pos, 8)); _pos += 8; return v; }
-        public float ReadF32() { Need(4); float v = BitConverter.ToSingle(_data.Slice(_pos, 4)); _pos += 4; return v; }
-        public double ReadF64() { Need(8); double v = BitConverter.ToDouble(_data.Slice(_pos, 8)); _pos += 8; return v; }
-        public int ReadLen()
-        {
-            uint len = ReadU32();
-            if (len > int.MaxValue) throw new InvalidDataException($"Invalid UBC1 length {len}");
-            return (int)len;
-        }
-        public string ReadStr()
-        {
-            int len = ReadLen();
-            if (len == 0) return "";
-            Need(len);
-            string s = Encoding.UTF8.GetString(_data.Slice(_pos, len));
-            _pos += len;
-            return s;
-        }
-        public string? ReadOptStr() => ReadBool() ? ReadStr() : null;
-        public List<string> ReadStrList()
-        {
-            int n = ReadLen();
-            var list = new List<string>(n);
-            for (int i = 0; i < n; i++) list.Add(ReadStr());
-            return list;
-        }
-    }
-
     internal static DesktopBootConfig ParseBootConfigBinary(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 8 || data[0] != (byte)'U' || data[1] != (byte)'B' || data[2] != (byte)'C' || data[3] != (byte)'1')
-            throw new InvalidDataException("Invalid desktop UBC1 boot config magic");
-        var r = new BootBinReader(data.Slice(4));
-        uint version = r.ReadU32();
+        var r = BootBinReader.OpenWithMagic(
+            data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "desktop UBC1 boot config", out uint version);
         if (version != DesktopBootConfigVersion)
             throw new InvalidDataException($"Unsupported desktop UBC1 boot config version {version} (expected {DesktopBootConfigVersion})");
 
@@ -664,28 +445,7 @@ public static unsafe class PlayerEntry
         cfg.MaximumParticleDeltaTime = r.ReadF32();
         cfg.TimeScale = r.ReadF32();
         cfg.ActiveInputHandler = r.ReadI32();
-
-        int axisCount = r.ReadLen();
-        cfg.InputAxes.Capacity = axisCount;
-        for (int i = 0; i < axisCount; i++)
-        {
-            cfg.InputAxes.Add(new Input.InputAxis
-            {
-                Name = r.ReadStr(),
-                Negative = r.ReadStr(),
-                Positive = r.ReadStr(),
-                AltNegative = r.ReadStr(),
-                AltPositive = r.ReadStr(),
-                Gravity = r.ReadF32(),
-                Dead = r.ReadF32(),
-                Sensitivity = r.ReadF32(),
-                Snap = r.ReadBool(),
-                Invert = r.ReadBool(),
-                Type = r.ReadI32(),
-                Axis = r.ReadI32(),
-                JoyNum = r.ReadI32(),
-            });
-        }
+        cfg.InputAxes = r.ReadInputAxes();
 
         cfg.ColorSpace = r.ReadI32();
         cfg.VSyncCount = r.ReadI32();
@@ -702,19 +462,7 @@ public static unsafe class PlayerEntry
         for (int i = 0; i < preloadCount; i++)
             cfg.PreloadedAssets.Add((r.ReadStr(), r.ReadI64()));
 
-        int builtinTableCount = r.ReadLen();
-        for (int t = 0; t < builtinTableCount; t++)
-        {
-            string kind = r.ReadStr();
-            int entryCount = r.ReadLen();
-            var table = new Dictionary<long, (int, string, string)>(entryCount);
-            for (int e = 0; e < entryCount; e++)
-            {
-                long fid = r.ReadI64();
-                table[fid] = (r.ReadI32(), r.ReadStr(), r.ReadStr());
-            }
-            cfg.Builtins[kind] = table;
-        }
+        r.ReadBuiltinTablesInto(cfg.Builtins);
 
         int removedCount = r.ReadLen();
         for (int i = 0; i < removedCount; i++)
@@ -723,62 +471,12 @@ public static unsafe class PlayerEntry
             cfg.BuiltinRemovedPaths[path] = (r.ReadStr(), r.ReadStr());
         }
 
-        int sgCount = r.ReadLen();
-        for (int i = 0; i < sgCount; i++)
-        {
-            string guid = r.ReadStr();
-            string name = r.ReadStr();
-            if (!string.IsNullOrEmpty(guid) && !string.IsNullOrEmpty(name))
-                cfg.ShaderGuids[guid] = name;
-        }
+        r.ReadNonEmptyStringMapInto(cfg.ShaderGuids);
+        r.ReadNonEmptyStringMapInto(cfg.ShaderHeaders);
 
-        int shCount = r.ReadLen();
-        for (int i = 0; i < shCount; i++)
-        {
-            string name = r.ReadStr();
-            string hdr = r.ReadStr();
-            if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(hdr))
-                cfg.ShaderHeaders[name] = hdr;
-        }
-
-        int asmCount = r.ReadLen();
-        cfg.Assemblies.Capacity = asmCount;
-        for (int i = 0; i < asmCount; i++)
-        {
-            var entry = new DesktopAssemblyEntry
-            {
-                Name = r.ReadStr(),
-                DllFileName = r.ReadStr(),
-                PluginGuid = r.ReadOptStr(),
-                HasPrebakedIdentity = r.ReadBool(),
-                IdentityName = r.ReadStr(),
-                IdentityVersion = r.ReadStr(),
-                IsReferenceAssembly = r.ReadBool(),
-            };
-            int scCount = r.ReadLen();
-            entry.Scripts.Capacity = scCount;
-            for (int s = 0; s < scCount; s++)
-            {
-                entry.Scripts.Add((r.ReadStr(), r.ReadOptStr(), r.ReadStr(), r.ReadOptStr(), r.ReadI32()));
-            }
-            entry.HasPrebakedPluginScripts = r.ReadBool();
-            int psCount = r.ReadLen();
-            entry.PluginScripts.Capacity = psCount;
-            for (int p = 0; p < psCount; p++)
-            {
-                long fid = r.ReadI64();
-                string fullName = r.ReadStr();
-                byte flags = r.ReadU8();
-                entry.PluginScripts.Add((fid, fullName, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0));
-            }
-            cfg.Assemblies.Add(entry);
-        }
-
+        cfg.Assemblies = r.ReadStandaloneAssemblyEntries();
         cfg.HasRuntimeInitializerManifest = r.ReadBool();
-        int riCount = r.ReadLen();
-        cfg.RuntimeInitializers.Capacity = riCount;
-        for (int i = 0; i < riCount; i++)
-            cfg.RuntimeInitializers.Add((r.ReadStr(), r.ReadStr(), r.ReadStr()));
+        cfg.RuntimeInitializers = r.ReadRuntimeInitializers();
 
         cfg.NativePlugins = r.ReadStrList();
         cfg.PreloadedNativePlugins = r.ReadStrList();

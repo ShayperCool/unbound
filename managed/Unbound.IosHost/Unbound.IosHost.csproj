@@ -36,6 +36,7 @@
 
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <ProjectReference Include="../Unbound.StandaloneHost/Unbound.StandaloneHost.csproj" />
     <TrimmerRootDescriptor Include="../TrimRoots.xml" />
     <RdXmlFile Include="../BinaryFormatterRd.xml" />
     <!-- Resolve [DllImport("__Internal")] directly against static Obj-C/C++/Rust entry points

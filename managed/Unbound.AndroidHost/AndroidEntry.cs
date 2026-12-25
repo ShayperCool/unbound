@@ -3,9 +3,8 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
 using Unbound.Runtime;
+using Unbound.StandaloneHost;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -34,11 +33,11 @@ internal sealed class AndroidBootConfig
     public int ScreenWidth { get; set; } = 1080;
     public int ScreenHeight { get; set; } = 1920;
     public List<AndroidSceneEntry> BuildScenes { get; set; } = new();
-    public List<AndroidAssemblyEntry> Assemblies { get; set; } = new();
-    public List<AndroidPreloadedAssetEntry> PreloadedAssets { get; set; } = new();
+    public List<StandaloneAssemblyEntry> Assemblies { get; set; } = new();
+    public List<(string Guid, long FileId)> PreloadedAssets { get; set; } = new();
     public List<string> Tags { get; set; } = new();
     public List<string> Layers { get; set; } = new();
-    public List<AndroidSortingLayerEntry> SortingLayers { get; set; } = new();
+    public List<(string Name, int Id, bool Locked)> SortingLayers { get; set; } = new();
     public float FixedDeltaTime { get; set; } = 0.02f;
     public float MaximumDeltaTime { get; set; } = 0.33333334f;
     public float TimeScale { get; set; } = 1f;
@@ -47,10 +46,10 @@ internal sealed class AndroidBootConfig
     public float[] TransparencySortAxis { get; set; } = new[] { 0f, 0f, 1f };
     public bool[] TierUseHdr { get; set; } = new[] { false, false, false };
     public List<string> ShaderDefines { get; set; } = new();
-    public Dictionary<string, Dictionary<long, AndroidBuiltinEntry>> Builtins { get; set; } = new();
+    public Dictionary<string, Dictionary<long, (int Class, string Name, string Path)>> Builtins { get; set; } = new();
     public List<string> Features { get; set; } = new();
     public bool HasFeatures { get; set; }
-    public List<AndroidInputAxisEntry> InputAxes { get; set; } = new();
+    public List<Input.InputAxis> InputAxes { get; set; } = new();
     public Dictionary<string, string> ShaderGuids { get; set; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, string> ShaderHeaders { get; set; } = new(StringComparer.Ordinal);
     public bool HasRuntimeInitializerManifest { get; set; }
@@ -71,70 +70,10 @@ internal sealed class AndroidStartPlayerConfig
     public int ScreenHeight { get; set; } = 1920;
 }
 
-internal sealed class AndroidInputAxisEntry
-{
-    public string Name { get; set; } = "";
-    public string Negative { get; set; } = "";
-    public string Positive { get; set; } = "";
-    public string AltNegative { get; set; } = "";
-    public string AltPositive { get; set; } = "";
-    public float Gravity { get; set; }
-    public float Dead { get; set; }
-    public float Sensitivity { get; set; }
-    public bool Snap { get; set; }
-    public bool Invert { get; set; }
-    public int Type { get; set; }
-    public int Axis { get; set; }
-    public int JoyNum { get; set; }
-}
-
-internal sealed class AndroidBuiltinEntry
-{
-    public int Class { get; set; }
-    public string Name { get; set; } = "";
-    public string Path { get; set; } = "";
-}
-
-internal sealed class AndroidSortingLayerEntry
-{
-    public string Name { get; set; } = "";
-    public int Id { get; set; }
-    public bool Locked { get; set; }
-}
-
-internal sealed class AndroidPreloadedAssetEntry
-{
-    public string Guid { get; set; } = "";
-    public long FileId { get; set; }
-}
-
 internal sealed class AndroidSceneEntry
 {
     public string Path { get; set; } = "";
     public string PackPath { get; set; } = "";
-}
-
-internal sealed class AndroidAssemblyEntry
-{
-    public string Name { get; set; } = "";
-    public string Dll { get; set; } = "";
-    public string? PluginGuid { get; set; }
-    public bool HasPrebakedIdentity { get; set; }
-    public string IdentityName { get; set; } = "";
-    public string IdentityVersion { get; set; } = "";
-    public bool IsReferenceAssembly { get; set; }
-    public List<AndroidScriptEntry> Scripts { get; set; } = new();
-    public bool HasPrebakedPluginScripts { get; set; }
-    public List<(long FileId, string TypeFullName, bool IsScriptClass, bool IsPluginAsset, bool IsNested)> PluginScripts { get; set; } = new();
-}
-
-internal sealed class AndroidScriptEntry
-{
-    public string FileName { get; set; } = "";
-    public string? ClassName { get; set; }
-    public string Guid { get; set; } = "";
-    public string? Namespace { get; set; }
-    public int ExecutionOrder { get; set; }
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -217,9 +156,6 @@ public static unsafe class AndroidEntry
     static AndroidBootConfig? s_PreparedConfig;
     static int s_PreparedAssemblyCount;
     static string s_PrepareTimingSummary = "";
-    static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
-    static readonly Dictionary<string, string> s_ShaderHeaders = new(StringComparer.Ordinal);
-    static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
 
     // ---- Native callbacks exported by libunbound.so ----
 
@@ -712,15 +648,7 @@ public static unsafe class AndroidEntry
             if (s_Prepared) return 0;
             EnsureLazyBclResolverInstalled();
 
-            AppDomain.CurrentDomain.UnhandledException += (_, args) =>
-            {
-                LogError($"Unbound.AndroidHost: UnhandledException (terminating={args.IsTerminating}): {args.ExceptionObject}");
-            };
-            System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, args) =>
-            {
-                LogError($"Unbound.AndroidHost: UnobservedTaskException: {args.Exception}");
-                args.SetObserved();
-            };
+            StandaloneHostRuntime.InstallUnhandledExceptionLogging("Unbound.AndroidHost", LogError);
 
             var api = new NativeApi
             {
@@ -836,78 +764,39 @@ public static unsafe class AndroidEntry
             GraphicsDeviceProfile.Select("Vulkan", "Direct");
 
             // Apply packed ProjectSettings (tags, layers, sorting layers, time, color space, sort mode).
-            if (cfg.Tags.Count > 0) TagManager.SetProjectTags(cfg.Tags);
-            if (cfg.Layers.Count > 0) TagManager.SetProjectLayers(cfg.Layers);
-            if (cfg.SortingLayers.Count > 0)
-            {
-                SortingLayer.s_Layers.Clear();
-                for (int i = 0; i < cfg.SortingLayers.Count; i++)
-                {
-                    var sl = cfg.SortingLayers[i];
-                    SortingLayer.AddProjectLayer(sl.Name, sl.Id, sl.Locked);
-                }
-            }
-            Time.SetFixedDeltaTime(cfg.FixedDeltaTime > 0f ? cfg.FixedDeltaTime : 0.02f);
-            Time.s_MaximumDeltaTime = cfg.MaximumDeltaTime > 0f ? cfg.MaximumDeltaTime : 0.33333334f;
-            Time.s_TimeScale = cfg.TimeScale >= 0f ? cfg.TimeScale : 1f;
-            QualitySettings.s_ColorSpace = cfg.ColorSpace == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
-            GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
-            GraphicsSettings.transparencySortMode = (TransparencySortMode)cfg.TransparencySortMode;
-            if (cfg.TransparencySortAxis.Length == 3)
-                GraphicsSettings.transparencySortAxis = new Vector3(cfg.TransparencySortAxis[0], cfg.TransparencySortAxis[1], cfg.TransparencySortAxis[2]);
-            if (cfg.TierUseHdr.Length == 3)
-                GraphicsSettings.SetActivePlatformTierHDR(cfg.TierUseHdr[0], cfg.TierUseHdr[1], cfg.TierUseHdr[2]);
-            else
-                GraphicsSettings.SetActivePlatformTierHDR(false, false, false);
-            if (cfg.ShaderDefines.Count > 0)
-                GraphicsSettings.SetPlatformShaderDefines(cfg.ShaderDefines);
+            StandaloneHostRuntime.ApplyTagsAndLayers(cfg.Tags, cfg.Layers, null, cfg.SortingLayers);
+            StandaloneHostRuntime.ApplyTimeSettings(
+                cfg.FixedDeltaTime,
+                fixedDeltaTimeTicks: false,
+                cfg.MaximumDeltaTime,
+                maximumParticleDeltaTime: null,
+                cfg.TimeScale);
+            StandaloneHostRuntime.ApplyColorSpaceAndGraphicsSettings(
+                cfg.ColorSpace,
+                cfg.TransparencySortMode,
+                cfg.TransparencySortAxis,
+                cfg.TierUseHdr,
+                defaultTierHdrWhenMissing: true,
+                cfg.ShaderDefines);
 
             ConfigureInputAxes(cfg);
             SeedBuiltinResources(cfg.Builtins);
-            RegisterPackedShaderImporter(cfg.ShaderGuids, cfg.ShaderHeaders);
+            PackedShaderRegistry.RegisterImporters(
+                cfg.ShaderGuids,
+                cfg.ShaderHeaders,
+                allowComputeFileFallback: true);
             long msBuiltins = swTotal.ElapsedMilliseconds;
 
             ProjectInfo.BuildScenes.Clear();
             foreach (var s in cfg.BuildScenes)
                 ProjectInfo.BuildScenes.Add((s.Path, ""));
 
-            PreloadedAssets.ClearCache();
-            PreloadedAssets.Refs.Clear();
-            foreach (var p in cfg.PreloadedAssets)
-            {
-                if (!string.IsNullOrEmpty(p.Guid) && p.FileId != 0)
-                    PreloadedAssets.Refs.Add((p.Guid, p.FileId));
-            }
+            StandaloneHostRuntime.SeedPreloadedAssetRefs(cfg.PreloadedAssets);
 
-            var gameAssemblies = new List<GameAssembly>(cfg.Assemblies.Count);
-            Dictionary<string, int>? executionOrders = null;
-            foreach (var a in cfg.Assemblies)
-            {
-                if (string.IsNullOrEmpty(a.Dll) || !File.Exists(a.Dll)) continue;
-                var ga = new GameAssembly
-                {
-                    Name = a.Name,
-                    Dll = a.Dll,
-                    PluginGuid = a.PluginGuid,
-                    Editor = false,
-                    HasPrebakedIdentity = a.HasPrebakedIdentity,
-                    IdentityName = a.IdentityName,
-                    IdentityVersion = a.IdentityVersion,
-                    PrebakedIsReferenceAssembly = a.IsReferenceAssembly,
-                    HasPrebakedPluginScripts = a.HasPrebakedPluginScripts,
-                    PrebakedPluginScripts = a.HasPrebakedPluginScripts ? a.PluginScripts : null,
-                };
-                foreach (var sc in a.Scripts)
-                {
-                    ga.Scripts.Add((sc.ClassName ?? sc.FileName, sc.Guid, sc.Namespace, sc.FileName));
-                    if (sc.ExecutionOrder != 0 && !string.IsNullOrEmpty(sc.Guid))
-                    {
-                        executionOrders ??= new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-                        executionOrders[sc.Guid] = sc.ExecutionOrder;
-                    }
-                }
-                gameAssemblies.Add(ga);
-            }
+            var (gameAssemblies, executionOrders) = StandaloneHostRuntime.BuildGameAssemblies(
+                cfg.Assemblies,
+                assembliesDir: null,
+                includePdbs: false);
 
             GameDomain.SetExecutionOrders(executionOrders);
 
@@ -1122,27 +1011,15 @@ public static unsafe class AndroidEntry
                 cfg.GraphicsDeviceMemoryMb);
             return;
         }
-        try
+        if (StandaloneHostRuntime.TryQueryGpuIdentity("Unknown", "Vulkan", 1024, out var gpu))
         {
-            string json = Native.Call("gpu-info", "{}");
-            if (string.IsNullOrEmpty(json)) return;
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (!root.TryGetProperty("available", out var avail) || !avail.GetBoolean())
-                return;
-            string name = root.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-            string vendor = root.TryGetProperty("vendor", out var v) ? v.GetString() ?? "Unknown" : "Unknown";
-            string version = root.TryGetProperty("version", out var ver) ? ver.GetString() ?? "Vulkan" : "Vulkan";
-            int vendorId = root.TryGetProperty("vendorId", out var vid) && vid.TryGetInt32(out int vi) ? vi : 0;
-            int deviceId = root.TryGetProperty("deviceId", out var did) && did.TryGetInt32(out int di) ? di : 0;
-            int memoryMb = root.TryGetProperty("memoryMb", out var mem) && mem.TryGetUInt64(out ulong m)
-                ? (int)Math.Min(m, (ulong)int.MaxValue)
-                : 1024;
-            MachineIdentity.SetAndroidGpu(name, vendor, version, vendorId, deviceId, memoryMb);
-        }
-        catch
-        {
-            // Keep default GPU identity if gpu-info RPC is unavailable.
+            MachineIdentity.SetAndroidGpu(
+                gpu.Name,
+                gpu.Vendor,
+                gpu.Version,
+                gpu.VendorId,
+                gpu.DeviceId,
+                gpu.MemoryMb);
         }
     }
 
@@ -1275,9 +1152,7 @@ public static unsafe class AndroidEntry
                     break;
                 case 3: // onLowMemory
                     Application.Internal_LowMemory();
-                    System.Runtime.GCSettings.LargeObjectHeapCompactionMode =
-                        System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
-                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
+                    StandaloneHostRuntime.CompactManagedHeap();
                     break;
                 case 4: // onNewIntent deep link
                     string uri = payloadPtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(payloadPtr) ?? "";
@@ -1301,9 +1176,7 @@ public static unsafe class AndroidEntry
             string goName = gameObjectPtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(gameObjectPtr) ?? "";
             string method = methodPtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(methodPtr) ?? "";
             string msg = messagePtr == IntPtr.Zero ? "" : Marshal.PtrToStringUTF8(messagePtr) ?? "";
-            if (string.IsNullOrEmpty(goName) || string.IsNullOrEmpty(method)) return;
-            var go = GameObject.Find(goName);
-            go?.SendMessage(method, msg, SendMessageOptions.DontRequireReceiver);
+            StandaloneHostRuntime.DispatchUnitySendMessage(goName, method, msg);
         }
         catch (Exception e)
         {
@@ -1367,9 +1240,7 @@ public static unsafe class AndroidEntry
         System.Threading.Volatile.Write(ref s_CachedReachabilityTicks, long.MinValue);
         try
         {
-            PlayerLoopDriver.Quit();
-            Transform.SyncJobs();
-            TransformWorldNative.DrainLeakedHeaders();
+            StandaloneHostRuntime.ShutdownEngine();
         }
         catch (Exception e)
         {
@@ -1487,68 +1358,10 @@ public static unsafe class AndroidEntry
         }
     }
 
-    ref struct BootBinReader
-    {
-        readonly ReadOnlySpan<byte> m_Data;
-        int m_Pos;
-
-        public BootBinReader(ReadOnlySpan<byte> data)
-        {
-            m_Data = data;
-            m_Pos = 0;
-        }
-
-        public byte ReadU8() => m_Data[m_Pos++];
-        public bool ReadBool() => ReadU8() != 0;
-
-        public int ReadI32()
-        {
-            int v = System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(m_Data.Slice(m_Pos, 4));
-            m_Pos += 4;
-            return v;
-        }
-
-        public uint ReadU32()
-        {
-            uint v = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(m_Data.Slice(m_Pos, 4));
-            m_Pos += 4;
-            return v;
-        }
-
-        public long ReadI64()
-        {
-            long v = System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(m_Data.Slice(m_Pos, 8));
-            m_Pos += 8;
-            return v;
-        }
-
-        public float ReadF32()
-        {
-            float v = System.Buffers.Binary.BinaryPrimitives.ReadSingleLittleEndian(m_Data.Slice(m_Pos, 4));
-            m_Pos += 4;
-            return v;
-        }
-
-        public int ReadLen() => checked((int)ReadU32());
-
-        public string ReadStr()
-        {
-            int len = ReadLen();
-            if (len == 0) return "";
-            string s = Encoding.UTF8.GetString(m_Data.Slice(m_Pos, len));
-            m_Pos += len;
-            return s;
-        }
-
-        public string? ReadOptStr() => ReadBool() ? ReadStr() : null;
-    }
-
     internal static AndroidBootConfig ParseBootConfigBinary(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 8 || data[0] != (byte)'U' || data[1] != (byte)'B' || data[2] != (byte)'C' || data[3] != (byte)'1')
-            throw new InvalidDataException("Invalid Android binary boot config magic");
-        var r = new BootBinReader(data.Slice(4));
-        uint version = r.ReadU32();
+        var r = BootBinReader.OpenWithMagic(
+            data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
         if (version < 1 || version > 3)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
@@ -1574,31 +1387,14 @@ public static unsafe class AndroidEntry
             TierUseHdr = new[] { r.ReadBool(), r.ReadBool(), r.ReadBool() },
         };
 
-        int tagCount = r.ReadLen();
-        if (tagCount > 0)
-        {
-            cfg.Tags.Capacity = tagCount;
-            for (int i = 0; i < tagCount; i++) cfg.Tags.Add(r.ReadStr());
-        }
-        int layerCount = r.ReadLen();
-        if (layerCount > 0)
-        {
-            cfg.Layers.Capacity = layerCount;
-            for (int i = 0; i < layerCount; i++) cfg.Layers.Add(r.ReadStr());
-        }
+        cfg.Tags = r.ReadStrList();
+        cfg.Layers = r.ReadStrList();
         int slCount = r.ReadLen();
         if (slCount > 0)
         {
             cfg.SortingLayers.Capacity = slCount;
             for (int i = 0; i < slCount; i++)
-            {
-                cfg.SortingLayers.Add(new AndroidSortingLayerEntry
-                {
-                    Name = r.ReadStr(),
-                    Id = r.ReadI32(),
-                    Locked = r.ReadBool(),
-                });
-            }
+                cfg.SortingLayers.Add((r.ReadStr(), r.ReadI32(), r.ReadBool()));
         }
         int sceneCount = r.ReadLen();
         if (sceneCount > 0)
@@ -1613,169 +1409,33 @@ public static unsafe class AndroidEntry
                 });
             }
         }
-        int asmCount = r.ReadLen();
-        if (asmCount > 0)
-        {
-            cfg.Assemblies.Capacity = asmCount;
-            for (int i = 0; i < asmCount; i++)
-            {
-                var entry = new AndroidAssemblyEntry
-                {
-                    Name = r.ReadStr(),
-                    Dll = r.ReadStr(),
-                    PluginGuid = r.ReadOptStr(),
-                    HasPrebakedIdentity = r.ReadBool(),
-                    IdentityName = r.ReadStr(),
-                    IdentityVersion = r.ReadStr(),
-                    IsReferenceAssembly = r.ReadBool(),
-                };
-                int scCount = r.ReadLen();
-                if (scCount > 0)
-                {
-                    entry.Scripts.Capacity = scCount;
-                    for (int s = 0; s < scCount; s++)
-                    {
-                        entry.Scripts.Add(new AndroidScriptEntry
-                        {
-                            FileName = r.ReadStr(),
-                            ClassName = r.ReadOptStr(),
-                            Guid = r.ReadStr(),
-                            Namespace = r.ReadOptStr(),
-                            ExecutionOrder = r.ReadI32(),
-                        });
-                    }
-                }
-                entry.HasPrebakedPluginScripts = r.ReadBool();
-                int psCount = r.ReadLen();
-                if (psCount > 0)
-                {
-                    entry.PluginScripts.Capacity = psCount;
-                    for (int p = 0; p < psCount; p++)
-                    {
-                        long fid = r.ReadI64();
-                        string fullName = r.ReadStr();
-                        byte flags = r.ReadU8();
-                        entry.PluginScripts.Add((fid, fullName, (flags & 1) != 0, (flags & 2) != 0, (flags & 4) != 0));
-                    }
-                }
-                cfg.Assemblies.Add(entry);
-            }
-        }
+        cfg.Assemblies = r.ReadStandaloneAssemblyEntries();
         int preloadCount = r.ReadLen();
         if (preloadCount > 0)
         {
             cfg.PreloadedAssets.Capacity = preloadCount;
             for (int i = 0; i < preloadCount; i++)
-            {
-                cfg.PreloadedAssets.Add(new AndroidPreloadedAssetEntry
-                {
-                    Guid = r.ReadStr(),
-                    FileId = r.ReadI64(),
-                });
-            }
+                cfg.PreloadedAssets.Add((r.ReadStr(), r.ReadI64()));
         }
-        int builtinTableCount = r.ReadLen();
-        for (int t = 0; t < builtinTableCount; t++)
-        {
-            string kind = r.ReadStr();
-            int entryCount = r.ReadLen();
-            var table = new Dictionary<long, AndroidBuiltinEntry>(entryCount);
-            for (int e = 0; e < entryCount; e++)
-            {
-                long fid = r.ReadI64();
-                table[fid] = new AndroidBuiltinEntry
-                {
-                    Class = r.ReadI32(),
-                    Name = r.ReadStr(),
-                    Path = r.ReadStr(),
-                };
-            }
-            cfg.Builtins[kind] = table;
-        }
+        r.ReadBuiltinTablesInto(cfg.Builtins);
         cfg.HasFeatures = r.ReadBool();
-        int featCount = r.ReadLen();
-        if (featCount > 0)
-        {
-            cfg.Features.Capacity = featCount;
-            for (int i = 0; i < featCount; i++) cfg.Features.Add(r.ReadStr());
-        }
-        int axisCount = r.ReadLen();
-        if (axisCount > 0)
-        {
-            cfg.InputAxes.Capacity = axisCount;
-            for (int i = 0; i < axisCount; i++)
-            {
-                cfg.InputAxes.Add(new AndroidInputAxisEntry
-                {
-                    Name = r.ReadStr(),
-                    Negative = r.ReadStr(),
-                    Positive = r.ReadStr(),
-                    AltNegative = r.ReadStr(),
-                    AltPositive = r.ReadStr(),
-                    Gravity = r.ReadF32(),
-                    Dead = r.ReadF32(),
-                    Sensitivity = r.ReadF32(),
-                    Snap = r.ReadBool(),
-                    Invert = r.ReadBool(),
-                    Type = r.ReadI32(),
-                    Axis = r.ReadI32(),
-                    JoyNum = r.ReadI32(),
-                });
-            }
-        }
-        int sgCount = r.ReadLen();
-        for (int i = 0; i < sgCount; i++)
-        {
-            string guid = r.ReadStr();
-            string name = r.ReadStr();
-            if (!string.IsNullOrEmpty(guid) && !string.IsNullOrEmpty(name))
-                cfg.ShaderGuids[guid] = name;
-        }
-        int shCount = r.ReadLen();
-        for (int i = 0; i < shCount; i++)
-        {
-            string name = r.ReadStr();
-            string hdr = r.ReadStr();
-            if (!string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(hdr))
-                cfg.ShaderHeaders[name] = hdr;
-        }
+        cfg.Features = r.ReadStrList();
+        cfg.InputAxes = r.ReadInputAxes();
+        r.ReadNonEmptyStringMapInto(cfg.ShaderGuids);
+        r.ReadNonEmptyStringMapInto(cfg.ShaderHeaders);
         cfg.HasRuntimeInitializerManifest = r.ReadBool();
-        int riCount = r.ReadLen();
-        if (riCount > 0)
-        {
-            cfg.RuntimeInitializers.Capacity = riCount;
-            for (int i = 0; i < riCount; i++)
-                cfg.RuntimeInitializers.Add((r.ReadStr(), r.ReadStr(), r.ReadStr()));
-        }
+        cfg.RuntimeInitializers = r.ReadRuntimeInitializers();
         if (version >= 2)
-        {
-            int facadeCount = r.ReadLen();
-            if (facadeCount > 0)
-            {
-                cfg.FacadeNames.Capacity = facadeCount;
-                for (int i = 0; i < facadeCount; i++)
-                    cfg.FacadeNames.Add(r.ReadStr());
-            }
-        }
+            cfg.FacadeNames = r.ReadStrList();
         if (version >= 3)
-        {
-            int defineCount = r.ReadLen();
-            if (defineCount > 0)
-            {
-                cfg.ShaderDefines.Capacity = defineCount;
-                for (int i = 0; i < defineCount; i++)
-                    cfg.ShaderDefines.Add(r.ReadStr());
-            }
-        }
+            cfg.ShaderDefines = r.ReadStrList();
         return cfg;
     }
 
     internal static AndroidStartPlayerConfig ParseStartPlayerConfigBinary(ReadOnlySpan<byte> data)
     {
-        if (data.Length < 8 || data[0] != (byte)'U' || data[1] != (byte)'B' || data[2] != (byte)'S' || data[3] != (byte)'1')
-            throw new InvalidDataException("Invalid Android start player config magic");
-        var r = new BootBinReader(data.Slice(4));
-        uint version = r.ReadU32();
+        var r = BootBinReader.OpenWithMagic(
+            data, (byte)'U', (byte)'B', (byte)'S', (byte)'1', "Android start player config", out uint version);
         if (version != 1)
             throw new InvalidDataException($"Unsupported Android start player config version {version}");
         return new AndroidStartPlayerConfig
@@ -1792,133 +1452,17 @@ public static unsafe class AndroidEntry
         };
     }
 
-    static void ApplyShaderHeaderState(Shader shader, string name)
-    {
-        if (shader == null || string.IsNullOrEmpty(name)) return;
-        if (s_ShaderHeaders.TryGetValue(name, out var header) && !string.IsNullOrEmpty(header))
-        {
-            int q = ShaderLab.Queue(header);
-            if (q > 0) shader.m_RenderQueue = q;
-            shader.m_PassState = ShaderLab.ParsePassState(header);
-            BuiltinShaders.ApplySource(shader, header);
-        }
-    }
-
-    static void RegisterPackedShaderImporter(
-        Dictionary<string, string> shaderGuids,
-        Dictionary<string, string> shaderHeaders)
-    {
-        s_ShaderNameByGuid.Clear();
-        s_ShaderHeaders.Clear();
-        s_ProjectShaders.Clear();
-        if (shaderGuids != null)
-        {
-            foreach (var kv in shaderGuids)
-                s_ShaderNameByGuid[kv.Key] = kv.Value;
-        }
-        if (shaderHeaders != null)
-        {
-            foreach (var kv in shaderHeaders)
-                s_ShaderHeaders[kv.Key] = kv.Value;
-        }
-        BuiltinShaders.PackedSourceLookup = name =>
-            !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
-        // Register the packed shader and compute shader importers before any shader lookup or
-        // scene load so AssetDatabaseRuntime.Load resolves `.shader`, `.shadergraph`, and
-        // `.compute` GUIDs cleanly.
-        AssetImporters.EnsureRegistered();
-        AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
-        AssetDatabaseRuntime.Importers["compute"] = ImportPackedComputeShader;
-    }
-
-    static LoadedFile ImportPackedComputeShader(AssetDatabaseRuntime.AssetInfo info)
-    {
-        string path = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
-        string name = Path.GetFileNameWithoutExtension(path);
-        string stub = !string.IsNullOrEmpty(path) && s_ShaderHeaders.TryGetValue(path, out var h)
-            ? h
-            : (!string.IsNullOrEmpty(info.File) && File.Exists(info.File)
-                ? File.ReadAllText(info.File)
-                : "");
-        var shader = UnityEngine.ComputeShader.FromFile(path, name, stub);
-        var file = new LoadedFile { MainObject = shader };
-        file.Objects[ComputeShaderImporter.FileId] = shader;
-        return file;
-    }
-
-    static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)
-    {
-        string shaderName = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
-        if (!string.IsNullOrEmpty(info.Guid)
-            && s_ShaderNameByGuid.TryGetValue(info.Guid, out var mapped)
-            && !string.IsNullOrEmpty(mapped))
-        {
-            shaderName = mapped;
-        }
-        if (!s_ProjectShaders.TryGetValue(shaderName, out var shader) || shader == null)
-        {
-            using (ObjectRegistry.AsAssets())
-                shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
-            ApplyShaderHeaderState(shader, shaderName);
-            shader.IsPersistentAsset = true;
-            s_ProjectShaders[shaderName] = shader;
-        }
-        var file = new LoadedFile { MainObject = shader };
-        file.Objects[4800000] = shader;
-        file.Objects[-6465566751694194690] = shader;
-        return file;
-    }
-
     static void ConfigureInputAxes(AndroidBootConfig cfg)
     {
         if (cfg.InputAxes.Count > 0)
         {
-            var axes = new Input.InputAxis[cfg.InputAxes.Count];
-            for (int i = 0; i < cfg.InputAxes.Count; i++)
-            {
-                var a = cfg.InputAxes[i];
-                axes[i] = new Input.InputAxis
-                {
-                    Name = a.Name,
-                    Negative = a.Negative,
-                    Positive = a.Positive,
-                    AltNegative = a.AltNegative,
-                    AltPositive = a.AltPositive,
-                    Gravity = a.Gravity,
-                    Dead = a.Dead,
-                    Sensitivity = a.Sensitivity,
-                    Snap = a.Snap,
-                    Invert = a.Invert,
-                    Type = a.Type,
-                    Axis = a.Axis,
-                    JoyNum = a.JoyNum,
-                };
-            }
-            Input.ConfigureAxes(axes);
+            Input.ConfigureAxes(cfg.InputAxes);
             return;
         }
-        SeedDefaultInputAxes();
+        StandaloneHostRuntime.SeedDefaultInputAxes(submitAltPositive: "space", cancelAltPositive: "");
     }
 
-    static void SeedDefaultInputAxes()
-    {
-        Input.ConfigureAxes(new[]
-        {
-            new Input.InputAxis { Name = "Horizontal", Negative = "left", Positive = "right", AltNegative = "a", AltPositive = "d", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
-            new Input.InputAxis { Name = "Vertical", Negative = "down", Positive = "up", AltNegative = "s", AltPositive = "w", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
-            new Input.InputAxis { Name = "Fire1", Positive = "left ctrl", AltPositive = "mouse 0", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-            new Input.InputAxis { Name = "Fire2", Positive = "left alt", AltPositive = "mouse 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-            new Input.InputAxis { Name = "Fire3", Positive = "left shift", AltPositive = "mouse 2", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-            new Input.InputAxis { Name = "Jump", Positive = "space", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-            new Input.InputAxis { Name = "Mouse X", Sensitivity = 0.1f, Type = 1, Axis = 0 },
-            new Input.InputAxis { Name = "Mouse Y", Sensitivity = 0.1f, Type = 1, Axis = 1 },
-            new Input.InputAxis { Name = "Mouse ScrollWheel", Sensitivity = 0.1f, Type = 1, Axis = 2 },
-            new Input.InputAxis { Name = "Submit", Positive = "return", AltPositive = "space", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-            new Input.InputAxis { Name = "Cancel", Positive = "escape", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-        });
-    }
-
-    static void SeedBuiltinResources(Dictionary<string, Dictionary<long, AndroidBuiltinEntry>> builtins)
+    static void SeedBuiltinResources(Dictionary<string, Dictionary<long, (int Class, string Name, string Path)>> builtins)
     {
         const int meshClassId = 43;
         const int shaderClassId = 48;
@@ -1929,22 +1473,7 @@ public static unsafe class AndroidEntry
         // `unity default resources`) matching desktop `Unbound.Host` so every built-in shader,
         // material (`10754` = `Sprites-Default`, `10720` = `Mobile/Particles/Additive`, etc.),
         // mesh, and uGUI sprite resolves with its exact name and class ID.
-        if (builtins != null && builtins.Count > 0)
-        {
-            foreach (var (kind, table) in builtins)
-            {
-                var names = kind == "extra" ? BuiltinShaders.ExtraNames : BuiltinShaders.DefaultNames;
-                var classes = kind == "extra" ? BuiltinObjects.ExtraClasses : BuiltinObjects.DefaultClasses;
-                var paths = kind == "extra" ? BuiltinResources.ExtraPaths : BuiltinResources.DefaultPaths;
-                foreach (var (fileId, entry) in table)
-                {
-                    names[fileId] = entry.Name;
-                    classes[fileId] = entry.Class;
-                    if (entry.Path.Length > 0) paths[(entry.Path, entry.Class)] = fileId;
-                }
-            }
-        }
-        else
+        if (!StandaloneHostRuntime.SeedBuiltinResources(builtins))
         {
             BuiltinObjects.DefaultClasses[10202] = meshClassId;
             BuiltinObjects.DefaultClasses[10206] = meshClassId;

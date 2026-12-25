@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Text.Json;
 using Unbound.Runtime;
+using Unbound.StandaloneHost;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -28,9 +29,6 @@ namespace Unbound.IosHost
         static readonly List<PackedSceneEntry> s_Scenes = new();
         static readonly List<(string Guid, long FileId)> s_PreloadedAssets = new();
         static readonly List<Object> s_PreloadedObjects = new();
-        static readonly Dictionary<string, string> s_ShaderNameByGuid = new(StringComparer.OrdinalIgnoreCase);
-        static readonly Dictionary<string, string> s_ShaderHeaders = new(StringComparer.Ordinal);
-        static readonly Dictionary<string, Shader> s_ProjectShaders = new(StringComparer.Ordinal);
 
         internal static IReadOnlyList<PackedSceneEntry> Scenes => s_Scenes;
 
@@ -42,10 +40,7 @@ namespace Unbound.IosHost
             s_Scenes.Clear();
             s_PreloadedAssets.Clear();
             s_PreloadedObjects.Clear();
-            s_ShaderNameByGuid.Clear();
-            s_ShaderHeaders.Clear();
-            s_ProjectShaders.Clear();
-            BuiltinShaders.PackedSourceLookup = null;
+            PackedShaderRegistry.Reset();
 
             // Register all AOT script GUIDs and precompiled plugin assemblies directly with GameDomain.
             RegisterStandaloneScripts(scriptMap, pluginDllByGuid);
@@ -55,33 +50,22 @@ namespace Unbound.IosHost
             SeedBuiltinResources();
 
             // Register packed importers before loading resources.json so shader header lookups
-            // resolve through ImportPackedShader cleanly.
+            // resolve through PackedShaderRegistry.ImportPackedShader cleanly.
             AssetImporters.EnsureRegistered();
             AssetDatabaseRuntime.Importers["text"] = ImportPackedText;
             AssetDatabaseRuntime.Importers["audio"] = ImportPackedAudio;
-            AssetDatabaseRuntime.Importers["shader"] = ImportPackedShader;
+            AssetDatabaseRuntime.Importers["shader"] = PackedShaderRegistry.ImportPackedShader;
             AssetDatabaseRuntime.Importers["compute"] = ComputeShaderImporter.Import;
 
             // Seed standard Unity default InputManager axes first so uGUI StandaloneInputModule
             // does not throw on `Submit`/`Cancel`/`Horizontal`/`Vertical` when InputManager.asset
             // is absent; packed `project_settings.input_axes` in `resources.json` replaces these.
-            Input.ConfigureAxes(new[]
-            {
-                new Input.InputAxis { Name = "Horizontal", Negative = "left", Positive = "right", AltNegative = "a", AltPositive = "d", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
-                new Input.InputAxis { Name = "Vertical", Negative = "down", Positive = "up", AltNegative = "s", AltPositive = "w", Gravity = 3f, Dead = 0.001f, Sensitivity = 3f, Snap = true, Type = 0 },
-                new Input.InputAxis { Name = "Fire1", Positive = "left ctrl", AltPositive = "mouse 0", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-                new Input.InputAxis { Name = "Fire2", Positive = "left alt", AltPositive = "mouse 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-                new Input.InputAxis { Name = "Fire3", Positive = "left shift", AltPositive = "mouse 2", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-                new Input.InputAxis { Name = "Jump", Positive = "space", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-                new Input.InputAxis { Name = "Mouse X", Sensitivity = 0.1f, Type = 1, Axis = 0 },
-                new Input.InputAxis { Name = "Mouse Y", Sensitivity = 0.1f, Type = 1, Axis = 1 },
-                new Input.InputAxis { Name = "Mouse ScrollWheel", Sensitivity = 0.1f, Type = 1, Axis = 2 },
-                new Input.InputAxis { Name = "Submit", Positive = "return", AltPositive = "joystick button 0", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-                new Input.InputAxis { Name = "Cancel", Positive = "escape", AltPositive = "joystick button 1", Gravity = 1000f, Dead = 0.001f, Sensitivity = 1000f, Type = 0 },
-            });
+            StandaloneHostRuntime.SeedDefaultInputAxes(
+                submitAltPositive: "joystick button 0",
+                cancelAltPositive: "joystick button 1");
 
             if (!LoadResourcesIndex(dataDir ?? ""))
-                GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
+                StandaloneHostRuntime.SyncActiveColorSpace();
 
             // Ensure ProjectInfo.Features enables legacy UnityEngine.UI GUID remapping.
             ProjectInfo.Features.Add("ImplicitUguiReferences");
@@ -126,35 +110,8 @@ namespace Unbound.IosHost
             bool seeded = false;
             try
             {
-                string json = Native.Call("builtin-resources", "{}");
-                if (!string.IsNullOrEmpty(json))
-                {
-                    using var doc = JsonDocument.Parse(json);
-                    var root = doc.RootElement;
-                    if (root.ValueKind == JsonValueKind.Object)
-                    {
-                        foreach (var kindProp in root.EnumerateObject())
-                        {
-                            if (kindProp.Value.ValueKind != JsonValueKind.Object) continue;
-                            bool isExtra = kindProp.Name == "extra";
-                            var names = isExtra ? BuiltinShaders.ExtraNames : BuiltinShaders.DefaultNames;
-                            var classes = isExtra ? BuiltinObjects.ExtraClasses : BuiltinObjects.DefaultClasses;
-                            var paths = isExtra ? BuiltinResources.ExtraPaths : BuiltinResources.DefaultPaths;
-                            foreach (var entryProp in kindProp.Value.EnumerateObject())
-                            {
-                                if (!long.TryParse(entryProp.Name, out long fileId)) continue;
-                                var v = entryProp.Value;
-                                string entryName = v.TryGetProperty("name", out var n) ? n.GetString() ?? "" : "";
-                                int entryClass = v.TryGetProperty("class", out var c) && c.TryGetInt32(out var cv) ? cv : 0;
-                                string entryPath = v.TryGetProperty("path", out var p) ? p.GetString() ?? "" : "";
-                                names[fileId] = entryName;
-                                classes[fileId] = entryClass;
-                                if (entryPath.Length > 0) paths[(entryPath, entryClass)] = fileId;
-                                seeded = true;
-                            }
-                        }
-                    }
-                }
+                seeded = StandaloneHostRuntime.SeedBuiltinResourcesFromJson(
+                    Native.Call("builtin-resources", "{}"));
             }
             catch (Exception e)
             {
@@ -209,17 +166,8 @@ namespace Unbound.IosHost
             }
         }
 
-        internal static void ApplyShaderHeaderState(Shader shader, string name)
-        {
-            if (shader == null || string.IsNullOrEmpty(name)) return;
-            if (s_ShaderHeaders.TryGetValue(name, out var header) && !string.IsNullOrEmpty(header))
-            {
-                int q = ShaderLab.Queue(header);
-                if (q > 0) shader.m_RenderQueue = q;
-                shader.m_PassState = ShaderLab.ParsePassState(header);
-                BuiltinShaders.ApplySource(shader, header);
-            }
-        }
+        internal static void ApplyShaderHeaderState(Shader shader, string name) =>
+            PackedShaderRegistry.ApplyShaderHeaderState(shader, name);
 
         static bool LoadResourcesIndex(string dataDir)
         {
@@ -263,22 +211,13 @@ namespace Unbound.IosHost
                 if (root.TryGetProperty("shader_guids", out var shaderGuidObj) && shaderGuidObj.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var prop in shaderGuidObj.EnumerateObject())
-                    {
-                        string sn = prop.Value.GetString() ?? "";
-                        if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(sn))
-                            s_ShaderNameByGuid[prop.Name] = sn;
-                    }
+                        PackedShaderRegistry.AddShaderGuid(prop.Name, prop.Value.GetString() ?? "");
                 }
                 if (root.TryGetProperty("shader_headers", out var shaderHdrObj) && shaderHdrObj.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var prop in shaderHdrObj.EnumerateObject())
-                    {
-                        string hdr = prop.Value.GetString() ?? "";
-                        if (!string.IsNullOrEmpty(prop.Name) && !string.IsNullOrEmpty(hdr))
-                            s_ShaderHeaders[prop.Name] = hdr;
-                    }
-                    BuiltinShaders.PackedSourceLookup = name =>
-                        !string.IsNullOrEmpty(name) && s_ShaderHeaders.TryGetValue(name, out var hdr) ? hdr : null;
+                        PackedShaderRegistry.AddShaderHeader(prop.Name, prop.Value.GetString() ?? "");
+                    PackedShaderRegistry.EnablePackedSourceLookup();
                 }
                 if (root.TryGetProperty("project_settings", out var psObj) && psObj.ValueKind == JsonValueKind.Object)
                 {
@@ -331,7 +270,7 @@ namespace Unbound.IosHost
                 Time.s_TimeScale = tsv;
             if (ps.TryGetProperty("color_space", out var cs) && cs.TryGetInt32(out var csv))
                 QualitySettings.s_ColorSpace = csv == 1 ? ColorSpace.Linear : ColorSpace.Gamma;
-            GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
+            StandaloneHostRuntime.SyncActiveColorSpace();
             if (ps.TryGetProperty("transparency_sort_mode", out var tsm) && tsm.TryGetInt32(out var tsmv))
                 UnityEngine.Rendering.GraphicsSettings.transparencySortMode = (TransparencySortMode)tsmv;
             if (ps.TryGetProperty("transparency_sort_axis", out var tsa) && tsa.ValueKind == JsonValueKind.Array && tsa.GetArrayLength() == 3)
@@ -435,25 +374,6 @@ namespace Unbound.IosHost
             var clip = AudioClip.FromImport(info.Guid, name);
             var file = new LoadedFile { MainObject = clip };
             file.Objects[AudioClipImporter.AudioClipFileId] = clip;
-            return file;
-        }
-
-        static LoadedFile ImportPackedShader(AssetDatabaseRuntime.AssetInfo info)
-        {
-            string shaderName = !string.IsNullOrEmpty(info.Path) ? info.Path : info.Guid;
-            if (s_ShaderNameByGuid.TryGetValue(info.Guid, out var mapped) && !string.IsNullOrEmpty(mapped))
-                shaderName = mapped;
-            if (!s_ProjectShaders.TryGetValue(shaderName, out var shader) || shader == null)
-            {
-                using (ObjectRegistry.AsAssets())
-                    shader = Shader.Create(shaderName, BuiltinShaders.DefaultQueue(shaderName));
-                ApplyShaderHeaderState(shader, shaderName);
-                shader.IsPersistentAsset = true;
-                s_ProjectShaders[shaderName] = shader;
-            }
-            var file = new LoadedFile { MainObject = shader };
-            file.Objects[4800000] = shader;
-            file.Objects[-6465566751694194690] = shader;
             return file;
         }
     }

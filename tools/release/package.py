@@ -658,7 +658,7 @@ def build_ios_playback_manifest(version, sdks):
 
 
 def rewrite_ios_host_csproj_for_template(csproj_text):
-    """Convert `Unbound.IosHost.csproj` from a source-tree ProjectReference to a standalone Reference."""
+    """Convert `Unbound.IosHost.csproj` from source-tree ProjectReferences to a standalone template."""
     project_ref = '<ProjectReference Include="../UnityEngine/UnityEngine.csproj" />'
     standalone_ref = (
         '<Reference Include="UnityEngine.CoreModule">\n'
@@ -669,7 +669,15 @@ def rewrite_ios_host_csproj_for_template(csproj_text):
         raise ValueError(
             'Unbound.IosHost.csproj does not contain the expected UnityEngine ProjectReference'
         )
-    return csproj_text.replace(project_ref, standalone_ref, 1)
+    rewritten = csproj_text.replace(project_ref, standalone_ref, 1)
+    # `Unbound.StandaloneHost/*.cs` are copied into `Unbound.IosHost/StandaloneHost/` in the
+    # packaged template, so strip the source-tree ProjectReference cleanly.
+    rewritten = re.sub(
+        r'\s*<ProjectReference Include="\.\./Unbound\.StandaloneHost/Unbound\.StandaloneHost\.csproj"\s*/>\s*',
+        '\n    ',
+        rewritten,
+    )
+    return rewritten
 
 
 def _resolve_android_so(target, abi, android_libs_dir=None):
@@ -981,12 +989,16 @@ def package_ios_playback_engine(
         sys.exit(f'package: {exc}')
 
     ios_host_src = ROOT / 'managed' / 'Unbound.IosHost'
+    standalone_host_src = ROOT / 'managed' / 'Unbound.StandaloneHost'
     csproj_src = ios_host_src / 'Unbound.IosHost.csproj'
     trim_roots_src = ROOT / 'managed' / 'TrimRoots.xml'
     bf_rd_src = ROOT / 'managed' / 'BinaryFormatterRd.xml'
     for req in (csproj_src, trim_roots_src, bf_rd_src):
         if not req.is_file():
             sys.exit(f'package: missing required iOS managed host input {req}')
+    standalone_cs_files = sorted(standalone_host_src.glob('*.cs'))
+    if not standalone_cs_files:
+        sys.exit(f'package: missing required shared host sources under {standalone_host_src}')
 
     archive = out / playback_archive_filename('ios')
     root_name = 'unbound-player-ios'
@@ -1034,6 +1046,10 @@ def package_ios_playback_engine(
     ios_host_dest.mkdir(parents=True, exist_ok=True)
     for cs in sorted(ios_host_src.glob('*.cs')):
         shutil.copy2(cs, ios_host_dest / cs.name)
+    standalone_dest = ios_host_dest / 'StandaloneHost'
+    standalone_dest.mkdir(parents=True, exist_ok=True)
+    for cs in standalone_cs_files:
+        shutil.copy2(cs, standalone_dest / cs.name)
     rewritten_csproj = rewrite_ios_host_csproj_for_template(
         csproj_src.read_text(encoding='utf-8')
     )

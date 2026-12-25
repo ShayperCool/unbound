@@ -552,6 +552,8 @@ class PackageHelperTests(unittest.TestCase):
                 self.assertIn('unbound-player-ios/managed/TrimRoots.xml', names)
                 self.assertIn('unbound-player-ios/managed/BinaryFormatterRd.xml', names)
                 self.assertIn('unbound-player-ios/managed/Unbound.IosHost/Unbound.IosHost.csproj', names)
+                self.assertIn('unbound-player-ios/managed/Unbound.IosHost/StandaloneHost/PackedShaderRegistry.cs', names)
+                self.assertIn('unbound-player-ios/managed/Unbound.IosHost/StandaloneHost/StandaloneHostRuntime.cs', names)
                 csproj = tf.extractfile(
                     'unbound-player-ios/managed/Unbound.IosHost/Unbound.IosHost.csproj'
                 ).read().decode('utf-8')

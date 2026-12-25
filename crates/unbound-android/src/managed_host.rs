@@ -3039,6 +3039,7 @@ pub(crate) fn is_upfront_managed_dll(pack_path: &str) -> bool {
         fname,
         "System.Private.CoreLib.dll"
             | "Unbound.AndroidHost.dll"
+            | "Unbound.StandaloneHost.dll"
             | "UnityEngine.CoreModule.dll"
             | "mscorlib.dll"
             | "netstandard.dll"
@@ -5821,6 +5822,7 @@ InputManager:
         assert!(is_upfront_managed_dll("managed/System.Private.CoreLib.dll"));
         assert!(is_upfront_managed_dll("managed/UnityEngine.CoreModule.dll"));
         assert!(is_upfront_managed_dll("managed/Unbound.AndroidHost.dll"));
+        assert!(is_upfront_managed_dll("managed/Unbound.StandaloneHost.dll"));
         assert!(is_upfront_managed_dll("managed/System.Runtime.dll"));
         // Large cold BCL assemblies stay deferred until first reference.
         assert!(!is_upfront_managed_dll("managed/System.Private.Xml.dll"));

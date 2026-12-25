@@ -588,6 +588,7 @@ pub(super) fn compute_ios_aot_input_hash(
         if let Some(managed_root) = host_dir.parent() {
             for rel_dir in [
                 "UnityEngine",
+                "Unbound.StandaloneHost",
                 "Unbound.ReaderFields",
                 "Unbound.StubGen",
                 "Unbound.ApiTools",

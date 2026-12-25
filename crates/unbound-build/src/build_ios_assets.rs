@@ -6279,9 +6279,14 @@ InputManager:
         let host_src =
             fs::read_to_string(workspace_root.join("managed/Unbound.IosHost/IosHost.cs"))
                 .expect("read IosHost.cs");
+        let runtime_src = fs::read_to_string(
+            workspace_root.join("managed/Unbound.StandaloneHost/StandaloneHostRuntime.cs"),
+        )
+        .expect("read StandaloneHostRuntime.cs");
 
         assert!(
-            loader_src.contains("GfxStream.SetColorSpace(QualitySettings.s_ColorSpace)"),
+            loader_src.contains("StandaloneHostRuntime.SyncActiveColorSpace()")
+                && runtime_src.contains("GfxStream.SetColorSpace(QualitySettings.s_ColorSpace)"),
             "IosResourceLoader must sync project ColorSpace to GfxStream on startup"
         );
         assert!(
@@ -6295,8 +6300,9 @@ InputManager:
             "IosResourceLoader must not silently fabricate a 1-sample AudioClip on failure"
         );
         assert!(
-            host_src.contains("PlayerLoopDriver.Quit();")
-                && host_src.contains("Transform.SyncJobs();"),
+            host_src.contains("StandaloneHostRuntime.ShutdownEngine();")
+                && runtime_src.contains("PlayerLoopDriver.Quit();")
+                && runtime_src.contains("Transform.SyncJobs();"),
             "IosHost.ShutdownCore must run PlayerLoopDriver.Quit() and Transform.SyncJobs()"
         );
     }

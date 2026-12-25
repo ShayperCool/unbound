@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using Unbound.Runtime;
+using Unbound.StandaloneHost;
 using UnityEngine;
 using UnityEngine.iOS;
 
@@ -598,15 +599,7 @@ namespace Unbound.IosHost
                 string objName = ReadUtf8(objUtf8);
                 string methodName = ReadUtf8(methodUtf8);
                 string message = ReadUtf8(msgUtf8);
-                if (string.IsNullOrEmpty(objName) || string.IsNullOrEmpty(methodName))
-                    return 0;
-
-                var go = GameObject.Find(objName);
-                if (go == null)
-                    return 0;
-
-                go.SendMessage(methodName, message, SendMessageOptions.DontRequireReceiver);
-                return 1;
+                return StandaloneHostRuntime.DispatchUnitySendMessage(objName, methodName, message) ? 1 : 0;
             }
             catch (Exception e)
             {
@@ -675,9 +668,7 @@ namespace Unbound.IosHost
             Application.TargetFrameRateChanged = null;
             try
             {
-                PlayerLoopDriver.Quit();
-                Transform.SyncJobs();
-                TransformWorldNative.DrainLeakedHeaders();
+                StandaloneHostRuntime.ShutdownEngine();
             }
             catch (Exception e)
             {
@@ -845,26 +836,15 @@ namespace Unbound.IosHost
 
         static void ConfigureMetalGpuIdentity()
         {
-            try
+            if (StandaloneHostRuntime.TryQueryGpuIdentity("Apple", "Metal", 2048, out var gpu))
             {
-                string json = Native.Call("gpu-info", "{}");
-                if (string.IsNullOrEmpty(json)) return;
-                using var doc = JsonDocument.Parse(json);
-                var root = doc.RootElement;
-                if (!root.TryGetProperty("available", out var avail) || !avail.GetBoolean())
-                    return;
-                string name = root.TryGetProperty("name", out var n) ? n.GetString() : null;
-                string vendor = root.TryGetProperty("vendor", out var v) ? v.GetString() : "Apple";
-                string version = root.TryGetProperty("version", out var ver) ? ver.GetString() : "Metal";
-                int vendorId = root.TryGetProperty("vendorId", out var vid) ? (int)vid.GetUInt32() : 0;
-                int deviceId = root.TryGetProperty("deviceId", out var did) ? (int)did.GetUInt32() : 0;
-                int memoryMb = root.TryGetProperty("memoryMb", out var mem)
-                    ? (int)Math.Min(mem.GetUInt64(), (ulong)int.MaxValue)
-                    : 2048;
-                MachineIdentity.SetIosGpu(name, vendor, version, vendorId, deviceId, memoryMb);
-            }
-            catch
-            {
+                MachineIdentity.SetIosGpu(
+                    gpu.Name,
+                    gpu.Vendor,
+                    gpu.Version,
+                    gpu.VendorId,
+                    gpu.DeviceId,
+                    gpu.MemoryMb);
             }
         }
 

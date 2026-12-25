@@ -12,6 +12,7 @@
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+    <ProjectReference Include="../Unbound.StandaloneHost/Unbound.StandaloneHost.csproj" />
   </ItemGroup>
   <ItemGroup>
     <!-- .NET Framework compatibility packages that Unity player code may reference at runtime. -->

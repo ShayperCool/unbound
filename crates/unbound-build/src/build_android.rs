@@ -6843,7 +6843,10 @@ fn print_size_report(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("");
-            if fname == "UnityEngine.CoreModule.dll" || fname == "Unbound.AndroidHost.dll" {
+            if fname == "UnityEngine.CoreModule.dll"
+                || fname == "Unbound.AndroidHost.dll"
+                || fname == "Unbound.StandaloneHost.dll"
+            {
                 ue_compressed += entry.compressed_size();
                 ue_raw += entry.size();
             } else {
@@ -9480,15 +9483,23 @@ mod tests {
         let root = find_workspace_root().unwrap();
         let entry_cs = fs::read_to_string(root.join("managed/Unbound.AndroidHost/AndroidEntry.cs"))
             .expect("read AndroidEntry.cs");
+        let runtime_cs = fs::read_to_string(
+            root.join("managed/Unbound.StandaloneHost/StandaloneHostRuntime.cs"),
+        )
+        .expect("read StandaloneHostRuntime.cs");
+        let shader_cs =
+            fs::read_to_string(root.join("managed/Unbound.StandaloneHost/PackedShaderRegistry.cs"))
+                .expect("read PackedShaderRegistry.cs");
         assert!(
-            entry_cs.contains("GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);"),
-            "AndroidEntry.cs must propagate active color space to GfxStream at startup"
+            entry_cs.contains("StandaloneHostRuntime.ApplyColorSpaceAndGraphicsSettings(")
+                && runtime_cs.contains("GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);"),
+            "AndroidEntry.cs must propagate active color space to GfxStream at startup via StandaloneHostRuntime"
         );
         assert!(
-            entry_cs.contains(
-                "AssetDatabaseRuntime.Importers[\"compute\"] = ImportPackedComputeShader;"
-            ),
-            "AndroidEntry.cs must register the packed compute shader importer"
+            entry_cs.contains("PackedShaderRegistry.RegisterImporters(")
+                && shader_cs.contains("AssetDatabaseRuntime.Importers[\"compute\"] =")
+                && shader_cs.contains("ImportPackedComputeShaderWithFileFallback"),
+            "AndroidEntry.cs must register the packed compute shader importer via PackedShaderRegistry"
         );
     }
 

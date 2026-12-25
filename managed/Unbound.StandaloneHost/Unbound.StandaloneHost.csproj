@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <AssemblyName>Unbound.StandaloneHost</AssemblyName>
+    <RootNamespace>Unbound.StandaloneHost</RootNamespace>
+    <Nullable>enable</Nullable>
+    <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
+    <NoWarn>$(NoWarn);IL2026;IL2057;IL2067;IL2070;IL2072;IL2075;IL2080;IL2091;IL2104;IL3050</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Unbound.PlayerHost" />
+    <InternalsVisibleTo Include="Unbound.AndroidHost" />
+    <InternalsVisibleTo Include="Unbound.IosHost" />
+    <InternalsVisibleTo Include="UnityEngine.Tests" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
+  </ItemGroup>
+</Project>
