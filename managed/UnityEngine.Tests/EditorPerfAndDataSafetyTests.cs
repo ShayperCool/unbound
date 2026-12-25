@@ -191,6 +191,73 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void EditorPreviewHooks_EditorSessionCaptureOpenScenesSnapshot_RestoresPoseBeforeSerializing()
+        {
+            var go = new GameObject("SnapshotPreviewHero");
+            m_Made.Add(go);
+            go.transform.localPosition = new Vector3(3f, 4f, 5f);
+            EditorSceneManager.MarkSceneDirty(new Scene(m_MainScene.Handle));
+
+            // 1. Registered custom preview hook must fire BEFORE CaptureOpenScenesSnapshot serializes scene YAML.
+            go.transform.localPosition = new Vector3(111f, 222f, 333f);
+            int hookCalls = 0;
+            Action restoreHook = () =>
+            {
+                hookCalls++;
+                go.transform.localPosition = new Vector3(3f, 4f, 5f);
+            };
+            Unbound.Editor.EditorPreviewHooks.BeforeSceneSerializeOrTransition += restoreHook;
+            Unbound.Editor.EditorSession.EditSceneSnapshotSet snapshot = null;
+            try
+            {
+                snapshot = Unbound.Editor.EditorSession.CaptureOpenScenesSnapshot("PreviewHookUnitTest");
+            }
+            finally
+            {
+                Unbound.Editor.EditorPreviewHooks.BeforeSceneSerializeOrTransition -= restoreHook;
+            }
+
+            try
+            {
+                Assert.Equal(1, hookCalls);
+                Assert.Equal(new Vector3(3f, 4f, 5f), go.transform.localPosition);
+                var entry = Assert.Single(snapshot.Entries, e => e.Name == "PerfSafetyScene");
+                Assert.NotNull(entry.SnapshotFile);
+                string yaml = File.ReadAllText(entry.SnapshotFile);
+                Assert.DoesNotContain("111", yaml);
+                Assert.DoesNotContain("222", yaml);
+                Assert.DoesNotContain("333", yaml);
+            }
+            finally
+            {
+                if (snapshot?.Directory != null && Directory.Exists(snapshot.Directory))
+                    Directory.Delete(snapshot.Directory, recursive: true);
+            }
+
+            // 2. Active Animation window preview pose is also restored before Play-mode snapshot serialization.
+            EditorGuiNativeBridge.CaptureAnimPreviewPoseForTests(go);
+            go.transform.localPosition = new Vector3(444f, 555f, 666f);
+            Assert.True(EditorGuiNativeBridge.HasActiveAnimPreviewForTests);
+            var animSnapshot = Unbound.Editor.EditorSession.CaptureOpenScenesSnapshot("AnimPreviewHookUnitTest");
+            try
+            {
+                Assert.False(EditorGuiNativeBridge.HasActiveAnimPreviewForTests);
+                Assert.Equal(new Vector3(3f, 4f, 5f), go.transform.localPosition);
+                var entry = Assert.Single(animSnapshot.Entries, e => e.Name == "PerfSafetyScene");
+                Assert.NotNull(entry.SnapshotFile);
+                string yaml = File.ReadAllText(entry.SnapshotFile);
+                Assert.DoesNotContain("444", yaml);
+                Assert.DoesNotContain("555", yaml);
+                Assert.DoesNotContain("666", yaml);
+            }
+            finally
+            {
+                if (animSnapshot?.Directory != null && Directory.Exists(animSnapshot.Directory))
+                    Directory.Delete(animSnapshot.Directory, recursive: true);
+            }
+        }
+
+        [Fact]
         public void PrefabStage_AutoSaveOnDomainReload_SavesWhenEnabledAndRespectsDisabledControl()
         {
             const string prefabPath = "Assets/AutoSaveHero.prefab";

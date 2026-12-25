@@ -352,6 +352,7 @@ namespace Unbound.Editor
 
         internal static EditSceneSnapshotSet CaptureOpenScenesSnapshot(string subfolder)
         {
+            EditorPreviewHooks.NotifyBeforeSceneSerializeOrTransition();
             Undo.FlushDirtiness();
             var dir = ProjectInfo.UnboundPath("EditSession", subfolder, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
