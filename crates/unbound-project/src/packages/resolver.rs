@@ -142,48 +142,51 @@ pub(super) fn resolve_inner(
                                 entry.version,
                                 installed.version
                             );
+                            fallback_builtins.insert(name.clone());
                             wanted.insert(name, (installed.version, "builtin".into(), None));
                         } else {
                             wanted.insert(name, (entry.version, entry.source, entry.hash));
                         }
-                    } else if let Some(manifest_ver) = manifest
-                        .dependencies
-                        .get(&name)
-                        .filter(|v| v.as_str() != "default")
-                    {
-                        let fallback_src = manifest_source(&name, manifest_ver, &builtin);
-                        tracing::info!(
-                            target: "unbound::packages",
-                            package = %name,
-                            locked_version = %entry.version,
-                            fallback_version = %manifest_ver,
-                            fallback_source = fallback_src,
-                            "locked built-in package {name}@{} is absent from active install; falling back to manifest {manifest_ver} ({fallback_src})",
-                            entry.version
-                        );
-                        fallback_builtins.insert(name.clone());
-                        wanted.insert(name, (manifest_ver.clone(), fallback_src.into(), None));
-                    } else if let Some(dep_ver) = lock_dep_versions.get(&name) {
-                        tracing::info!(
-                            target: "unbound::packages",
-                            package = %name,
-                            locked_version = %entry.version,
-                            fallback_version = %dep_ver,
-                            "locked built-in package {name}@{} is absent from active install; falling back to lock dependency version {dep_ver} (registry)",
-                            entry.version
-                        );
-                        fallback_builtins.insert(name.clone());
-                        wanted.insert(name, (dep_ver.clone(), "registry".into(), None));
                     } else if builtin.is_dir() {
-                        tracing::info!(
-                            target: "unbound::packages",
-                            package = %name,
-                            locked_version = %entry.version,
-                            "locked built-in package {name}@{} is absent from active install; falling back to registry",
-                            entry.version
-                        );
-                        fallback_builtins.insert(name.clone());
-                        wanted.insert(name, (entry.version, "registry".into(), None));
+                        if let Some(manifest_ver) = manifest
+                            .dependencies
+                            .get(&name)
+                            .filter(|v| v.as_str() != "default")
+                        {
+                            let fallback_src = manifest_source(&name, manifest_ver, &builtin);
+                            tracing::info!(
+                                target: "unbound::packages",
+                                package = %name,
+                                locked_version = %entry.version,
+                                fallback_version = %manifest_ver,
+                                fallback_source = fallback_src,
+                                "locked built-in package {name}@{} is absent from active install; falling back to manifest {manifest_ver} ({fallback_src})",
+                                entry.version
+                            );
+                            fallback_builtins.insert(name.clone());
+                            wanted.insert(name, (manifest_ver.clone(), fallback_src.into(), None));
+                        } else if let Some(dep_ver) = lock_dep_versions.get(&name) {
+                            tracing::info!(
+                                target: "unbound::packages",
+                                package = %name,
+                                locked_version = %entry.version,
+                                fallback_version = %dep_ver,
+                                "locked built-in package {name}@{} is absent from active install; falling back to lock dependency version {dep_ver} (registry)",
+                                entry.version
+                            );
+                            fallback_builtins.insert(name.clone());
+                            wanted.insert(name, (dep_ver.clone(), "registry".into(), None));
+                        } else {
+                            tracing::info!(
+                                target: "unbound::packages",
+                                package = %name,
+                                locked_version = %entry.version,
+                                "locked built-in package {name}@{} is absent from active install; falling back to registry",
+                                entry.version
+                            );
+                            fallback_builtins.insert(name.clone());
+                            wanted.insert(name, (entry.version, "registry".into(), None));
+                        }
                     } else {
                         wanted.insert(name, (entry.version, entry.source, entry.hash));
                     }
@@ -204,6 +207,7 @@ pub(super) fn resolve_inner(
     for entry in std::fs::read_dir(&packages_dir)?.flatten() {
         let root = entry.path();
         if let Some(json) = read_package_json(&root) {
+            fallback_builtins.remove(&json.name);
             embedded_roots.entry(json.name.clone()).or_insert(root);
             wanted.insert(json.name, (json.version, "embedded".into(), None));
         }

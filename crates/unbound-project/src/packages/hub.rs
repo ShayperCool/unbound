@@ -148,6 +148,9 @@ pub fn preview(
         resolution
             .unreplaced_unity
             .into_iter()
+            .filter(|missing| {
+                missing.explicit_override || !is_pure_editor_tooling_unity_package(&missing.name)
+            })
             .map(|missing| Notice {
                 name: missing.name,
                 version: missing.requested_version,
@@ -777,5 +780,136 @@ mod tests {
         catalog[1].pinned = true;
         let pinned = s.plan(PackageProvider::Unbound, &catalog).unwrap();
         assert_eq!(initial.selected, pinned.selected);
+    }
+
+    #[test]
+    fn hub_preview_and_grants_match_on_cross_release_builtin_fallbacks() {
+        let s = Sandbox::new("cross-release-builtin");
+        let builtin = s.install.builtin_packages_dir();
+        fs::create_dir_all(builtin.join("com.unity.major-shift")).unwrap();
+        fs::write(
+            builtin.join("com.unity.major-shift/package.json"),
+            r#"{"name":"com.unity.major-shift","version":"17.0.4","dependencies":{"com.unity.major-shift.dep":"1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::create_dir_all(builtin.join("com.unity.major-shift.dep")).unwrap();
+        fs::write(
+            builtin.join("com.unity.major-shift.dep/package.json"),
+            r#"{"name":"com.unity.major-shift.dep","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        s.write(
+            "Library/PackageCache/com.unity.collections@2.4.2/package.json",
+            r#"{"name":"com.unity.collections","version":"2.4.2"}"#,
+        );
+        s.write(
+            "Packages/manifest.json",
+            r#"{"dependencies":{"com.unity.collections":"2.4.2","com.unity.major-shift":"18.0.0"}}"#,
+        );
+        s.write(
+            "Packages/packages-lock.json",
+            r#"{"dependencies":{"com.unity.collections":{"version":"6.4.0","source":"builtin"},"com.unity.major-shift":{"version":"18.0.0","source":"builtin"}}}"#,
+        );
+
+        let plan = s.plan(PackageProvider::Unity, &[]).unwrap();
+        let notice_names: BTreeSet<&str> = plan.unity.iter().map(|n| n.name.as_str()).collect();
+        assert!(notice_names.contains("com.unity.collections"));
+        assert!(notice_names.contains("com.unity.major-shift"));
+        assert!(
+            notice_names.contains("com.unity.major-shift.dep"),
+            "cross-major built-in fallback must include transitive built-in deps in Hub preview: {notice_names:?}"
+        );
+
+        let policy = PackagePolicy {
+            provider: PackageProvider::Unity,
+            ..Default::default()
+        };
+        let launched = resolve_inner(
+            &s.root,
+            &s.install,
+            s.rules,
+            &policy,
+            None,
+            Some(&plan.grants),
+            true,
+        )
+        .expect("grants from Hub preview must authorize cross-release built-in fallbacks");
+        assert!(
+            launched
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.collections" && p.version == "2.4.2")
+        );
+        assert!(
+            launched
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.major-shift" && p.version == "17.0.4")
+        );
+        assert!(
+            launched
+                .packages
+                .iter()
+                .any(|p| p.name == "com.unity.major-shift.dep" && p.version == "1.0.0")
+        );
+    }
+
+    #[test]
+    fn hub_preview_skips_pure_editor_tooling_in_unbound_mode_but_blocks_runtime_and_overrides() {
+        let s = Sandbox::new("pure-tooling-hub");
+        s.write(
+            "Packages/manifest.json",
+            r#"{"dependencies":{"com.unity.ide.rider":"3.0.39","com.unity.collab-proxy":"2.12.4","com.unity.multiplayer.center":"1.0.1"}}"#,
+        );
+        s.write(
+            "Packages/packages-lock.json",
+            r#"{"dependencies":{"com.unity.ide.rider":{"version":"3.0.39","source":"registry"},"com.unity.collab-proxy":{"version":"2.12.4","source":"registry"},"com.unity.multiplayer.center":{"version":"1.0.1","source":"builtin"}}}"#,
+        );
+
+        let plan = s.plan(PackageProvider::Unbound, &[]).unwrap();
+        assert!(
+            plan.unity.is_empty(),
+            "pure IDE/editor-tooling packages must not block Hub Unbound mode: {:?}",
+            plan.unity
+        );
+        plan.apply(&mut Command::new("unused"), None)
+            .expect("Unbound mode should launch without consent when only pure tooling is skipped");
+
+        // Control 1: explicit override on a pure IDE package must still block Hub Unbound mode.
+        let mut override_policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            ..Default::default()
+        };
+        override_policy
+            .overrides
+            .insert("com.unity.ide.rider".into(), PackageProvider::Unbound);
+        let override_plan = preview(&s.root, &s.install, s.rules, &override_policy, &[], &|_| {
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(override_plan.unity.len(), 1);
+        assert_eq!(override_plan.unity[0].name, "com.unity.ide.rider");
+        assert!(
+            override_plan
+                .apply(
+                    &mut Command::new("unused"),
+                    Some(&override_plan.fingerprint)
+                )
+                .is_err()
+        );
+
+        // Control 2: runtime Unity package (`com.unity.visualscripting`) must still block.
+        s.write(
+            "Packages/packages-lock.json",
+            r#"{"dependencies":{"com.unity.ide.rider":{"version":"3.0.39","source":"registry"},"com.unity.visualscripting":{"version":"1.9.11","source":"registry"}}}"#,
+        );
+        let runtime_plan = s.plan(PackageProvider::Unbound, &[]).unwrap();
+        assert_eq!(runtime_plan.unity.len(), 1);
+        assert_eq!(runtime_plan.unity[0].name, "com.unity.visualscripting");
+        assert!(
+            runtime_plan
+                .apply(&mut Command::new("unused"), Some(&runtime_plan.fingerprint))
+                .is_err()
+        );
     }
 }

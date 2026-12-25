@@ -150,7 +150,8 @@ pub struct Project {
     /// Active package provider policy used to resolve `packages`.
     pub package_policy: packages::PackagePolicy,
     /// Non-module `com.unity.*` packages that required `unbound` provider and lacked a compatible
-    /// `com.unbound.*` replacement (only non-empty when opened with `allow_unreplaced_unity`).
+    /// `com.unbound.*` replacement (retained when skipped as pure editor tooling, when opened with
+    /// `skip_non_player_unreplaced_unity`, or when opened with `allow_unreplaced_unity`).
     pub unreplaced_unity_packages: Vec<packages::UnreplacedUnityPackage>,
     /// Informational `com.unity.*` manifest entries that resolved to strictly newer compatible
     /// `com.unbound.*` versions without modifying `Packages/manifest.json`.

@@ -835,6 +835,12 @@ fn locked_builtin_missing_from_install_falls_back_cleanly_without_mutating_lockf
         &builtin.join("com.unity.major-shift"),
         "com.unity.major-shift",
         "17.0.4",
+        r#""com.unity.major-shift.dep": "1.0.0""#,
+    );
+    package(
+        &builtin.join("com.unity.major-shift.dep"),
+        "com.unity.major-shift.dep",
+        "1.0.0",
         "",
     );
     package(
@@ -1143,6 +1149,14 @@ fn locked_builtin_missing_from_install_falls_back_cleanly_without_mutating_lockf
                 && p.source == PackageSource::BuiltIn
         }),
         "cross-version installed built-in (17.0.4 vs locked 17.4.0) must expand missing transitive built-in deps"
+    );
+    assert!(
+        unity_res.packages.iter().any(|p| {
+            p.name == "com.unity.major-shift.dep"
+                && p.version == "1.0.0"
+                && p.source == PackageSource::BuiltIn
+        }),
+        "cross-major installed built-in (17.0.4 vs locked 18.0.0) must expand missing transitive built-in deps"
     );
     assert!(
         !unity_res
