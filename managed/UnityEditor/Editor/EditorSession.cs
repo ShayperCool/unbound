@@ -25,6 +25,57 @@ namespace Unbound.Editor
         internal static Action<bool> OnClosePrefabEditSessions;
         internal static Action OnClearCustomEditorCache;
 
+        static bool s_ClosingPrefabEditSessions;
+
+        /// <summary>Closes any open non-main stages (saving dirty <see cref="PrefabStage"/>
+        /// instances in reverse history order when <paramref name="save"/> is true and the
+        /// project is writable) and bumps the scene hierarchy revision if a stage closed.</summary>
+        internal static bool CloseOpenPrefabStages(bool save)
+        {
+            bool closedAny = false;
+            var snm = StageNavigationManager.instance;
+            var history = snm.stageHistory;
+            if (save && !ProjectInfo.ReadOnly)
+            {
+                for (int i = history.Count - 1; i >= 1; i--)
+                {
+                    if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
+                    {
+                        try { ps.Save(); }
+                        catch (Exception e) { Debug.LogWarning($"Unbound: saving prefab stage '{ps.assetPath}' before closing: {e.Message}"); }
+                    }
+                }
+            }
+            if (snm.currentStage is not MainStage)
+            {
+                try
+                {
+                    snm.GoToMainStage(StageNavigationManager.Analytics.ChangeType.GoToMainViaUnknown);
+                    closedAny = true;
+                }
+                catch (Exception e) { Debug.LogWarning($"Unbound: closing active stage: {e.Message}"); }
+            }
+            if (closedAny) SceneRegistry.BumpHierarchyRevision();
+            return closedAny;
+        }
+
+        /// <summary>Closes all open prefab edit stages and notifies any registered session
+        /// trackers (such as MCP prefab edit sessions) to clear their state.</summary>
+        internal static void CloseAllPrefabEditSessions(bool save)
+        {
+            if (s_ClosingPrefabEditSessions) return;
+            s_ClosingPrefabEditSessions = true;
+            try
+            {
+                CloseOpenPrefabStages(save);
+                OnClosePrefabEditSessions?.Invoke(save);
+            }
+            finally
+            {
+                s_ClosingPrefabEditSessions = false;
+            }
+        }
+
         /// <summary>The session started in Edit mode, as a test or virtual player.</summary>
         internal static bool StartedInEditMode
         {
@@ -2116,7 +2167,7 @@ namespace Unbound.Editor
                 if (reloadDomain)
                 {
                     t0 = PlayPerfNow();
-                    OnClosePrefabEditSessions?.Invoke(false);
+                    CloseAllPrefabEditSessions(save: false);
                     AssemblyReloadEvents.RaiseBefore();
                     foreach (var scene in SceneRegistry.Loaded.ToArray())
                     {

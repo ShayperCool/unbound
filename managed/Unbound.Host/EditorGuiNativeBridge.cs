@@ -25,7 +25,7 @@ namespace Unbound.Host;
 /// Serves all live panel reads (Scene Hierarchy, Project Asset List, Inspector Transform,
 /// Component SerializedProperties, Custom Editor/PropertyDrawer IMGUI/UITK streams, Custom
 /// EditorWindows, and Runtime/Render Stats) directly over binary buffers and fixed C structs
-/// with zero JSON serialization or <c>EditMcpBridge</c> dispatch.
+/// with zero JSON serialization or MCP bridge dispatch.
 /// </summary>
 public static unsafe partial class EditorGuiNativeBridge
 {
@@ -307,7 +307,7 @@ public static unsafe partial class EditorGuiNativeBridge
             if (snm.currentStage is not MainStage)
             {
                 bool autoSavePrefabs = snm.autoSave && !ProjectInfo.ReadOnly;
-                Unbound.Mcp.EditMcpBridge.CloseAllPrefabEditSessions(save: autoSavePrefabs);
+                EditorSession.CloseAllPrefabEditSessions(save: autoSavePrefabs);
             }
         }
     }

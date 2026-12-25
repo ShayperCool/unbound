@@ -31,30 +31,9 @@ namespace Unbound.Mcp
 
         internal static void CloseAllPrefabEditSessions(bool save)
         {
-            bool closedAny = false;
-            var snm = StageNavigationManager.instance;
-            var history = snm.stageHistory;
-            if (save && !ProjectInfo.ReadOnly)
-            {
-                for (int i = history.Count - 1; i >= 1; i--)
-                {
-                    if (history[i] is PrefabStage ps && ps.isValid && ps.hasUnsavedChanges)
-                    {
-                        try { ps.Save(); }
-                        catch (Exception e) { Debug.LogWarning($"Unbound: saving prefab stage '{ps.assetPath}' before closing: {e.Message}"); }
-                    }
-                }
-            }
-            if (snm.currentStage is not MainStage)
-            {
-                try
-                {
-                    snm.GoToMainStage(StageNavigationManager.Analytics.ChangeType.GoToMainViaUnknown);
-                    closedAny = true;
-                }
-                catch (Exception e) { Debug.LogWarning($"Unbound: closing active stage: {e.Message}"); }
-            }
+            EditorSession.CloseOpenPrefabStages(save);
 
+            bool closedDetached = false;
             foreach (var session in new List<PrefabEditSession>(s_PrefabEditSessions.Values))
             {
                 try
@@ -63,14 +42,14 @@ namespace Unbound.Mcp
                     {
                         if (save && !ProjectInfo.ReadOnly) PrefabUtility.SaveAsPrefabAsset(session.Root, session.AssetPath);
                         PrefabUtility.UnloadPrefabContents(session.Root);
-                        closedAny = true;
+                        closedDetached = true;
                     }
                 }
                 catch (Exception e) { Debug.LogWarning($"Unbound: closing prefab stage '{session.AssetPath}': {e.Message}"); }
             }
             s_PrefabEditSessions.Clear();
             s_LatestPrefabEditSessionId = null;
-            if (closedAny) SceneRegistry.BumpHierarchyRevision();
+            if (closedDetached) SceneRegistry.BumpHierarchyRevision();
         }
 
         // ── Section 5: Prefabs ────────────────────────────────────────────────────────────────
