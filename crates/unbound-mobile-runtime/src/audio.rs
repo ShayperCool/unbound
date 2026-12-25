@@ -8,7 +8,7 @@
 //! virtualization, and `OnAudioFilterRead` callbacks.
 
 use std::collections::HashMap;
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,7 +20,7 @@ use symphonia::core::{
     codecs::audio::AudioDecoderOptions,
     errors::Error as SymphoniaError,
     formats::{FormatOptions, TrackType, probe::Hint},
-    io::MediaSourceStream,
+    io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
 };
 
@@ -149,8 +149,108 @@ pub fn shutdown_device() {
 // Clip decoding: Symphonia (WAV/OGG/MP3/FLAC/AIFF) + AssetBundle FSB5 -> f32
 // ============================================================================
 
-fn decode_with_symphonia(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<DecodedClip> {
-    let mss = MediaSourceStream::new(Box::new(Cursor::new(bytes)), Default::default());
+fn probe_with_symphonia_source(
+    source: Box<dyn MediaSource>,
+    ext_hint: Option<&str>,
+) -> Result<DecodedClip> {
+    let mss = MediaSourceStream::new(source, Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = ext_hint {
+        hint.with_extension(ext);
+    }
+    let mut format = symphonia::default::get_probe()
+        .probe(
+            &hint,
+            mss,
+            FormatOptions::default(),
+            MetadataOptions::default(),
+        )
+        .map_err(|e| anyhow!("probing audio container: {e}"))?;
+    let track = format
+        .default_track(TrackType::Audio)
+        .ok_or_else(|| anyhow!("no audio track found"))?;
+    let track_id = track.id;
+    let header_frames = track.num_frames.and_then(|n| usize::try_from(n).ok());
+    let codec_params = track
+        .codec_params
+        .as_ref()
+        .and_then(|cp| cp.audio())
+        .ok_or_else(|| anyhow!("audio track missing codec parameters"))?
+        .clone();
+    let mut sample_rate = codec_params.sample_rate;
+    let mut channels = codec_params.channels.as_ref().map(|c| c.count());
+
+    // Fast path: container header already provides channels, sample rate, and frame count
+    // (WAV, FLAC, AIFF, seekable Ogg Vorbis, CBR/Xing MP3), so zero packets need decoding.
+    if let (Some(ch), Some(rate), Some(frames)) = (channels, sample_rate, header_frames)
+        && ch > 0
+        && rate > 0
+        && frames > 0
+    {
+        return Ok(DecodedClip {
+            frames,
+            channels: ch,
+            frequency: rate,
+            samples: Vec::new(),
+            lazy_source: None,
+        });
+    }
+
+    // Fallback for containers lacking header frame counts (e.g. VBR MP3 without Xing header):
+    // count decoded frames packet-by-packet while discarding each buffer immediately so retained
+    // PCM stays 0 bytes and peak memory is a single packet.
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
+        .map_err(|e| anyhow!("creating audio decoder: {e}"))?;
+    let mut frames = 0usize;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(Some(p)) => p,
+            Ok(None) => break,
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(SymphoniaError::IoError(ref e))
+                if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(err) => return Err(anyhow!("reading audio packet: {err}")),
+        };
+        if packet.track_id != track_id {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(buf) => buf,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(err) => return Err(anyhow!("decoding audio packet: {err}")),
+        };
+        let spec = decoded.spec();
+        channels.get_or_insert(spec.channels().count());
+        sample_rate.get_or_insert(spec.rate());
+        frames = frames.saturating_add(decoded.frames());
+    }
+    let (Some(channels), Some(sample_rate)) = (channels, sample_rate) else {
+        bail!("probed audio clip missing channels or sample rate");
+    };
+    if channels == 0 {
+        bail!("probed audio clip has zero channels");
+    }
+    Ok(DecodedClip {
+        frames,
+        channels,
+        frequency: sample_rate,
+        samples: Vec::new(),
+        lazy_source: None,
+    })
+}
+
+fn decode_with_symphonia_source(
+    source: Box<dyn MediaSource>,
+    ext_hint: Option<&str>,
+) -> Result<DecodedClip> {
+    let mss = MediaSourceStream::new(source, Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext_hint {
         hint.with_extension(ext);
@@ -227,6 +327,10 @@ fn decode_with_symphonia(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<Decod
     })
 }
 
+fn decode_with_symphonia(bytes: Vec<u8>, ext_hint: Option<&str>) -> Result<DecodedClip> {
+    decode_with_symphonia_source(Box::new(Cursor::new(bytes)), ext_hint)
+}
+
 fn parse_bundle_clip_key(key: &str) -> Result<(u64, &str, usize, usize, usize)> {
     let stripped = key
         .strip_prefix("bundle:")
@@ -295,7 +399,7 @@ fn decode_fsb5_bytes(fsb_bytes: &[u8], subsound: usize) -> Result<DecodedClip> {
     })
 }
 
-fn decode_project_clip_by_guid(guid: &str) -> Result<DecodedClip> {
+fn open_project_clip_file(guid: &str) -> Result<(std::fs::File, PathBuf, Option<String>, bool)> {
     let hooks = current_hooks();
     let path = (hooks.resolve_project_clip)(guid).with_context(|| {
         format!(
@@ -307,9 +411,48 @@ fn decode_project_clip_by_guid(guid: &str) -> Result<DecodedClip> {
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("reading packed audio file {}", path.display()))?;
-    let mut clip = decode_with_symphonia(bytes, ext.as_deref())?;
+    let mut file = std::fs::File::open(&path)
+        .with_context(|| format!("opening packed audio file {}", path.display()))?;
+    let mut magic = [0u8; 4];
+    let is_fsb5 = file.read_exact(&mut magic).is_ok() && &magic == b"FSB5";
+    file.seek(SeekFrom::Start(0))
+        .with_context(|| format!("seeking packed audio file {}", path.display()))?;
+    Ok((file, path, ext, is_fsb5))
+}
+
+fn probe_project_clip_by_guid(guid: &str) -> Result<DecodedClip> {
+    let (mut file, path, ext, is_fsb5) = open_project_clip_file(guid)?;
+    let mut clip = if is_fsb5 {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("reading packed FSB5 audio file {}", path.display()))?;
+        let sound = unbound_bundle::fsb5::parse(&bytes, 0)
+            .with_context(|| format!("probing packed FSB5 audio {}", path.display()))?;
+        DecodedClip {
+            frames: sound.frames,
+            channels: sound.channels,
+            frequency: sound.rate,
+            samples: Vec::new(),
+            lazy_source: None,
+        }
+    } else {
+        probe_with_symphonia_source(Box::new(file), ext.as_deref())?
+    };
+    clip.lazy_source = Some(LazyClipSource::AssetGuid(guid.to_string()));
+    Ok(clip)
+}
+
+fn decode_project_clip_by_guid(guid: &str) -> Result<DecodedClip> {
+    let hooks = current_hooks();
+    let (mut file, path, ext, is_fsb5) = open_project_clip_file(guid)?;
+    let mut clip = if is_fsb5 {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)
+            .with_context(|| format!("reading packed FSB5 audio file {}", path.display()))?;
+        decode_fsb5_bytes(&bytes, 0)?
+    } else {
+        decode_with_symphonia_source(Box::new(file), ext.as_deref())?
+    };
     if !LOGGED_FIRST_DECODE.swap(true, Ordering::Relaxed) {
         eprintln!(
             "[Unbound] Decoded first {} f32 audio clip (project): frames={} ch={} rate={} Hz",
@@ -484,7 +627,7 @@ pub unsafe fn ffi_import_clip(
     let decoded = if clean_key.starts_with("bundle:") {
         probe_bundle_clip(key)
     } else {
-        decode_project_clip_by_guid(&clean_key.to_ascii_lowercase())
+        probe_project_clip_by_guid(&clean_key.to_ascii_lowercase())
     };
     match decoded {
         Ok(decoded) => {
@@ -560,6 +703,11 @@ pub unsafe fn ffi_decode_clip(
         } else {
             decode_fsb5_bytes(slice, 0)
         }
+    } else if header_only != 0 {
+        probe_with_symphonia_source(
+            Box::new(Cursor::new(slice.to_vec())),
+            hint_for_unity_audio_type(audio_type),
+        )
     } else {
         decode_with_symphonia(slice.to_vec(), hint_for_unity_audio_type(audio_type))
     };
@@ -1101,5 +1249,190 @@ mod tests {
             CALLBACK_CALLS.load(Ordering::Relaxed) > 0,
             "OnAudioFilterRead script filter callback must run on unified engine"
         );
+    }
+
+    fn build_pcm16_wav(channels: u16, sample_rate: u32, frames: usize) -> Vec<u8> {
+        let data_bytes = (frames * usize::from(channels) * 2) as u32;
+        let riff_size = 36 + data_bytes;
+        let byte_rate = sample_rate * u32::from(channels) * 2;
+        let block_align = channels * 2;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_size.to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..frames {
+            let phase = TAU * 440.0 * i as f32 / sample_rate as f32;
+            let sample = (phase.sin() * 16384.0).round() as i16;
+            for _ in 0..channels {
+                wav.extend_from_slice(&sample.to_le_bytes());
+            }
+        }
+        wav
+    }
+
+    #[test]
+    fn mobile_project_clip_import_is_lazy_and_unloads_pcm_cleanly() {
+        static HOOK_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        static TEST_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+        fn resolve_test_guid(guid: &str) -> Option<PathBuf> {
+            if guid == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+                TEST_PATH.get()?.lock().ok()?.clone()
+            } else {
+                None
+            }
+        }
+
+        let _guard = HOOK_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("unbound-mobile-audio-lazy-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let wav_path = dir.join("tone_2s.wav");
+        let frames = 48_000usize * 2;
+        let channels = 2u16;
+        let sample_rate = 48_000u32;
+        let wav_bytes = build_pcm16_wav(channels, sample_rate, frames);
+        std::fs::write(&wav_path, &wav_bytes).expect("write test wav");
+        *TEST_PATH.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(wav_path.clone());
+        let prev_hooks = current_hooks();
+        set_platform_hooks(AudioPlatformHooks {
+            resolve_project_clip: resolve_test_guid,
+            log_error: default_log_error,
+            platform_tag: "mobile-test",
+        });
+
+        let handle = 910_001u64;
+        let source_handle = 910_002u64;
+        ffi_release_clip(handle);
+        ffi_release_source(source_handle);
+        let baseline_bytes = engine().clip_memory().1;
+
+        let guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut info = AudioClipInfo::default();
+        let rc = unsafe { ffi_import_clip(handle, guid.as_ptr(), guid.len() as i32, &mut info) };
+        assert_eq!(rc, 0, "ffi_import_clip should succeed");
+        assert_eq!(info.frames, frames as i32);
+        assert_eq!(info.channels, i32::from(channels));
+        assert_eq!(info.frequency, sample_rate as i32);
+
+        // Regression assertion: importing a project clip retains 0 PCM bytes until used.
+        assert_eq!(
+            engine().clip_memory().1,
+            baseline_bytes,
+            "unplayed project clip must retain 0 PCM bytes after ffi_import_clip"
+        );
+
+        // Positive control 1: explicit audio-load-clip hydrates PCM and returns exact samples.
+        let load_reply = handle_audio_call("audio-load-clip", &format!(r#"{{"handle":{handle}}}"#))
+            .expect("audio-load-clip handled")
+            .expect("audio-load-clip ok");
+        assert!(load_reply.contains("true"));
+        let hydrated_bytes = engine().clip_memory().1 - baseline_bytes;
+        assert_eq!(
+            hydrated_bytes,
+            frames * usize::from(channels) * std::mem::size_of::<i16>(),
+            "hydrated PCM16 clip should occupy exact compacted i16 size"
+        );
+        let mut buf = vec![0.0f32; 16];
+        let read_ok = unsafe { ffi_clip_data(handle, 0, buf.as_mut_ptr(), buf.len() as i32, 0) };
+        assert_eq!(read_ok, 1);
+        assert!(
+            buf.iter().any(|&s| s.abs() > 0.1),
+            "hydrated clip must contain non-zero waveform samples"
+        );
+
+        // Positive control 2: audio-unload-clip drops PCM back to 0 bytes while keeping metadata.
+        let unload_reply =
+            handle_audio_call("audio-unload-clip", &format!(r#"{{"handle":{handle}}}"#))
+                .expect("audio-unload-clip handled")
+                .expect("audio-unload-clip ok");
+        assert!(unload_reply.contains("true"));
+        assert_eq!(
+            engine().clip_memory().1,
+            baseline_bytes,
+            "unloaded project clip must drop PCM back to 0 bytes"
+        );
+
+        // Positive control 3: PLAY on an unloaded clip re-hydrates lazily and preserves samples.
+        let mut pkt: AudioSourcePacket = unsafe { std::mem::zeroed() };
+        pkt.clip = handle;
+        pkt.volume = 1.0;
+        pkt.pitch = 1.0;
+        unsafe {
+            ffi_update_source(source_handle, &pkt);
+            let play = AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            };
+            ffi_source_command(source_handle, &play);
+        }
+        assert_eq!(
+            engine().clip_memory().1 - baseline_bytes,
+            hydrated_bytes,
+            "PLAY must lazily re-hydrate unloaded project clip"
+        );
+        let mut rehydrated = vec![0.0f32; 16];
+        let read_again = unsafe {
+            ffi_clip_data(
+                handle,
+                0,
+                rehydrated.as_mut_ptr(),
+                rehydrated.len() as i32,
+                0,
+            )
+        };
+        assert_eq!(read_again, 1);
+        assert_eq!(rehydrated, buf);
+
+        // Positive control 4: header-only decode probes metadata without allocating clip PCM.
+        let header_handle = 910_003u64;
+        let before_header = engine().clip_memory().1;
+        let mut header_info = AudioClipInfo::default();
+        let hrc = unsafe {
+            ffi_decode_clip(
+                header_handle,
+                wav_bytes.as_ptr(),
+                wav_bytes.len() as i32,
+                20, // WAV
+                1,  // header_only
+                &mut header_info,
+            )
+        };
+        assert_eq!(hrc, 0);
+        assert_eq!(header_info.frames, frames as i32);
+        assert_eq!(header_info.channels, i32::from(channels));
+        assert_eq!(header_info.frequency, sample_rate as i32);
+        assert_eq!(engine().clip_memory().1, before_header);
+
+        // Positive control 5: non-seekable probe fallback still counts exact frames with 0 samples.
+        let probed = probe_with_symphonia_source(
+            Box::new(symphonia::core::io::ReadOnlySource::new(Cursor::new(
+                wav_bytes,
+            ))),
+            Some("wav"),
+        )
+        .expect("probe non-seekable wav");
+        assert_eq!(probed.frames, frames);
+        assert_eq!(probed.channels, usize::from(channels));
+        assert_eq!(probed.frequency, sample_rate);
+        assert!(probed.samples.is_empty());
+
+        ffi_release_source(source_handle);
+        ffi_release_clip(handle);
+        ffi_release_clip(header_handle);
+        set_platform_hooks(prev_hooks);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
