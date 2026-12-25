@@ -726,8 +726,10 @@ impl Mixer {
             groups,
             group_nodes,
             voice_priority,
+            retire_queue,
             ..
         } = self;
+        let retire = retire_queue.as_deref();
         let Some(store) = read_clip_store_guard(clip_store, rt_nonblocking) else {
             return false;
         };
@@ -785,6 +787,7 @@ impl Mixer {
                     &gains,
                     looping,
                     stream_completion,
+                    retire,
                 );
             }
             if source.active() {
@@ -1198,8 +1201,10 @@ impl Mixer {
             listener_bypass_extra,
             dsp_listener_bypass_extra,
             source_extra,
+            retire_queue,
             ..
         } = self;
+        let retire = retire_queue.as_deref();
         let mix = if into_dsp { dsp_mix } else { mix };
         let mix_extra = if into_dsp { dsp_mix_extra } else { mix_extra };
         let listener_bypass = if into_dsp {
@@ -1304,6 +1309,7 @@ impl Mixer {
                         &gains,
                         looping,
                         stream_completion,
+                        retire,
                     );
                 }
                 continue;
@@ -1381,6 +1387,7 @@ impl Mixer {
                     None,
                     // The extra pairs' voices join the generated audio on either route.
                     lanes.as_mut(),
+                    retire,
                 );
                 // Components below the generating script (none may sit above it). Unbound's
                 // choice (unmeasured): they also process the source's one-shots.
@@ -1558,6 +1565,7 @@ impl Mixer {
                                                     rejected: false,
                                                 });
                                             }
+                                            retire_voice_stream(main, retire);
                                             source.main = None;
                                         }
                                     }
@@ -1668,6 +1676,7 @@ impl Mixer {
                                             callback,
                                             None,
                                             chunk_lanes.as_mut(),
+                                            retire,
                                         );
                                     }
                                 }
@@ -1726,6 +1735,7 @@ impl Mixer {
                                         callback,
                                         None,
                                         chunk_lanes.as_mut(),
+                                        retire,
                                     );
                                 }
                             }
@@ -1945,6 +1955,7 @@ impl Mixer {
                     callback,
                     measured_send.then_some(&mut zone_send),
                     rem_lanes.as_mut(),
+                    retire,
                 );
                 if rem_voices_running
                     && source.main.is_none()

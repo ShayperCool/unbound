@@ -239,6 +239,9 @@ pub struct Mixer {
     /// `SharedRing` writes use non-blocking `try_read`/`try_lock` so the audio thread never
     /// blocks on main-thread asset loading or ring readers.
     pub(crate) rt_nonblocking: bool,
+    /// Optional non-RT retirement queue attached by `Engine` so natural voice completions and
+    /// render-time rejections never drop `Box<StreamState>` on the real-time audio thread.
+    pub(crate) retire_queue: Option<Arc<crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>>,
     frames: u64,
     clip_store: Arc<RwLock<ClipStore>>,
     sources: HashMap<u64, Source>,
@@ -370,6 +373,7 @@ impl Mixer {
             defer_voice_submission: false,
             defer_stream_completion_callbacks: false,
             rt_nonblocking: false,
+            retire_queue: None,
             frames: 0,
             clip_store,
             sources: HashMap::with_capacity(64),

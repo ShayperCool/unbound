@@ -438,12 +438,12 @@ struct DrainScratch {
 impl DrainScratch {
     fn new() -> Self {
         Self {
-            in_flight: Vec::with_capacity(128),
-            released: Vec::with_capacity(16),
-            dirty_handles: Vec::with_capacity(128),
+            in_flight: Vec::with_capacity(256),
+            released: Vec::with_capacity(64),
+            dirty_handles: Vec::with_capacity(256),
             state_snapshot: Vec::with_capacity(256),
-            pending_in_flight: Vec::with_capacity(128),
-            pending_released: Vec::with_capacity(16),
+            pending_in_flight: Vec::with_capacity(512),
+            pending_released: Vec::with_capacity(128),
             publish_retry: false,
         }
     }
@@ -548,6 +548,7 @@ fn drain_commands_locked(
                     AudioCommand::SourceCommand {
                         handle,
                         command,
+                        clip_meta,
                         prepared_stream,
                         prepared_spatializer,
                         prepared_ambisonic,
@@ -556,6 +557,7 @@ fn drain_commands_locked(
                         let _ = mixer.command_prepared(
                             handle,
                             &command,
+                            clip_meta,
                             prepared_stream,
                             prepared_spatializer,
                             prepared_ambisonic,
@@ -1058,6 +1060,9 @@ impl Engine {
         // Eagerly initialize platform locks on the control thread so RT/hot paths allocate nothing.
         drop(published.read());
         drop(control_scratch.lock());
+        let retire_queue = Arc::new(LockFreeQueue::with_prealloc(1024));
+        let mut mixer = mixer;
+        mixer.retire_queue = Some(retire_queue.clone());
         let engine = Self {
             mixer: Arc::new(Mutex::new(mixer)),
             clip_store,
@@ -1065,7 +1070,7 @@ impl Engine {
             listener_output_wanted,
             meter_enabled,
             cmd_queue: Arc::new(LockFreeQueue::new()),
-            retire_queue: Arc::new(LockFreeQueue::with_prealloc(256)),
+            retire_queue,
             retire_drain_lock: Mutex::new(()),
             control_scratch,
             published,
@@ -2080,6 +2085,7 @@ impl Engine {
             let (
                 admission_params,
                 main_clip,
+                active_main_clip,
                 prev_spat_id,
                 prev_ambi_id,
                 prev_buf_epoch,
@@ -2091,18 +2097,26 @@ impl Engine {
                     Some(entry) if !entry.released => (
                         entry.as_admission_params(),
                         entry.clip,
+                        entry.active_main_clip,
                         entry.spatializer_def_id,
                         entry.ambisonic_def_id,
                         entry.buffers_epoch,
                         entry.has_spatializer_buffers,
                         entry.has_ambisonic_buffers,
                     ),
-                    _ => (SourceParams::default(), 0, 0, 0, 0, false, false),
+                    _ => (SourceParams::default(), 0, 0, 0, 0, 0, false, false),
                 }
             };
             let target_clip = match cmd.kind {
                 command::PLAY_ONE_SHOT => cmd.clip,
-                command::PLAY | command::SEEK | command::UNPAUSE => main_clip,
+                command::SEEK => {
+                    if active_main_clip != 0 {
+                        active_main_clip
+                    } else {
+                        main_clip
+                    }
+                }
+                command::PLAY | command::UNPAUSE => main_clip,
                 _ => 0,
             };
             let (
@@ -2111,6 +2125,7 @@ impl Engine {
                 clip_channels,
                 clip_stream,
                 clip_ambisonic,
+                clip_disallows_negative_pitch,
                 clip_rejected,
             ) = if target_clip != 0 {
                 let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
@@ -2133,11 +2148,19 @@ impl Engine {
                     clip.map_or(0, |c| c.channels),
                     clip.is_some_and(|c| c.stream),
                     clip.is_some_and(|c| c.ambisonic),
+                    clip.is_some_and(|c| c.disallows_negative_pitch),
                     rejected,
                 )
             } else {
-                (false, 0, 0, false, false, false)
+                (false, 0, 0, false, false, false, false)
             };
+            let clip_meta = clip_exists.then_some(queue::ClipCommandMeta {
+                clip: target_clip,
+                frames: clip_frames,
+                stream: clip_stream,
+                ambisonic: clip_ambisonic,
+                disallows_negative_pitch: clip_disallows_negative_pitch,
+            });
             if !on_callback && !clip_rejected && clip_exists {
                 if clip_stream
                     && matches!(cmd.kind, command::PLAY | command::PLAY_ONE_SHOT)
@@ -2335,6 +2358,7 @@ impl Engine {
             self.cmd_queue.push(AudioCommand::SourceCommand {
                 handle,
                 command: cmd,
+                clip_meta,
                 prepared_stream,
                 prepared_spatializer,
                 prepared_ambisonic,
@@ -2357,16 +2381,23 @@ impl Engine {
     }
 
     pub fn release_source(&self, handle: u64) {
-        let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
-        let entry = pub_state.sources.entry(handle).or_default();
-        entry.in_flight += 1;
-        entry.released = true;
-        entry.state = AudioSourceState::default();
-        entry.active_main_clip = 0;
-        entry.active_multichannel_one_shot = false;
-        entry.input_rejected = false;
-        // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
-        self.cmd_queue.push(AudioCommand::ReleaseSource { handle });
+        // Move `known_filters` out on the calling thread so the RT callback never frees a `Vec`
+        // when removing the released entry from `PublishedState::sources`.
+        let old_known_filters = {
+            let mut pub_state = self.published.write().unwrap_or_else(|e| e.into_inner());
+            let entry = pub_state.sources.entry(handle).or_default();
+            let old_known = std::mem::take(&mut entry.known_filters);
+            entry.in_flight += 1;
+            entry.released = true;
+            entry.state = AudioSourceState::default();
+            entry.active_main_clip = 0;
+            entry.active_multichannel_one_shot = false;
+            entry.input_rejected = false;
+            // Push while holding `published.write()` so PublishedState order == cmd_queue FIFO order.
+            self.cmd_queue.push(AudioCommand::ReleaseSource { handle });
+            old_known
+        };
+        drop(old_known_filters);
     }
 
     pub fn configure_group(&self, spec: effects::GroupSpec) -> Result<()> {
@@ -2562,14 +2593,27 @@ impl Engine {
                 .clone();
             if let Some(def) = active_def {
                 let id = Arc::as_ptr(&def) as usize;
-                if let Some(inst) =
-                    plugin::PluginInstance::new(def, plugin::InstanceKind::Spatializer, &cfg)
+                let (need_inst, need_bufs) = {
+                    let pub_state = self.published.read().unwrap_or_else(|e| e.into_inner());
+                    match pub_state.sources.get(&handle) {
+                        Some(entry) if !entry.released => (
+                            entry.spatializer_def_id != id,
+                            !entry.has_spatializer_buffers || entry.buffers_epoch != config_epoch,
+                        ),
+                        _ => (true, true),
+                    }
+                };
+                if need_inst
+                    && let Some(inst) =
+                        plugin::PluginInstance::new(def, plugin::InstanceKind::Spatializer, &cfg)
                 {
                     prepared_spatializer = Some((inst, id));
                 }
-                prepared_buffers = Some(Box::new(PreparedSourceResources::with_buffers(
-                    &cfg, false, true, false,
-                )));
+                if need_bufs {
+                    prepared_buffers = Some(Box::new(PreparedSourceResources::with_buffers(
+                        &cfg, false, true, false,
+                    )));
+                }
             }
         }
         {

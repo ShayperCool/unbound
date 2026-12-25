@@ -79,6 +79,18 @@ pub(crate) struct FrameUpdate {
     pub prepared_zone: Option<Box<ZoneReverb>>,
 }
 
+/// Snapshot of clip metadata captured on the calling thread for [`AudioCommand::SourceCommand`]
+/// so `PLAY`, `PLAY_ONE_SHOT`, and `SEEK` never drop commands or corrupt seek positions when
+/// `ClipStore` is transiently write-locked during the RT callback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClipCommandMeta {
+    pub clip: u64,
+    pub frames: usize,
+    pub stream: bool,
+    pub ambisonic: bool,
+    pub disallows_negative_pitch: bool,
+}
+
 /// Commands sent from the main thread or re-entrant callbacks to the mixer without locking it.
 pub(crate) enum AudioCommand {
     UpdateSource {
@@ -90,6 +102,7 @@ pub(crate) enum AudioCommand {
     SourceCommand {
         handle: u64,
         command: AudioSourceCommand,
+        clip_meta: Option<ClipCommandMeta>,
         prepared_stream: Option<Box<StreamState>>,
         prepared_spatializer: Option<(PluginInstance, usize)>,
         prepared_ambisonic: Option<(PluginInstance, usize)>,
@@ -144,9 +157,9 @@ pub(crate) enum Pop<T> {
     Inconsistent,
 }
 
-const POOL_CAP: usize = 1024;
+const POOL_CAP: usize = 2048;
 const POOL_MASK: usize = POOL_CAP - 1;
-const POOL_PREALLOC: usize = 256;
+const POOL_PREALLOC: usize = 512;
 
 struct Node<T> {
     next: AtomicPtr<Node<T>>,

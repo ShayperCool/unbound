@@ -446,7 +446,7 @@ impl FilterChain {
             let effect = match old.iter().position(|f| f.id == d.id && f.kind == d.kind) {
                 Some(index) => {
                     let mut effect = old.swap_remove(index).effect;
-                    let spare = spare_echoes
+                    let mut spare = spare_echoes
                         .iter()
                         .position(|(id, _)| *id == d.id)
                         .map(|idx| spare_echoes.swap_remove(idx).1);
@@ -473,9 +473,13 @@ impl FilterChain {
                         transitions,
                         rate,
                         buffer,
-                        spare,
+                        &mut spare,
+                        retire.is_none(),
                     )?;
                     if let (Some(retire), Some(buf)) = (retire, retired_echo) {
+                        retire.push(crate::queue::RetiredPayload::EchoHistory(buf));
+                    }
+                    if let (Some(retire), Some(buf)) = (retire, spare) {
                         retire.push(crate::queue::RetiredPayload::EchoHistory(buf));
                     }
                     if d.stage & filter_stage::RECREATED != 0 {
@@ -1047,94 +1051,112 @@ impl Mixer {
         let rate = self.config.sample_rate;
         let buffer = self.config.buffer_size;
         let pairs = self.config.extra_pairs();
-        let applied_prepared = match prepared {
-            Some(mut prep)
-                if prep.config_rate == rate
-                    && prep.config_buffer == buffer
-                    && prep.extra_pairs == pairs =>
-            {
-                let main_vec = std::mem::take(&mut prep.main_vec);
-                let res = self.listener_chain.apply_prepared(
-                    &filters,
-                    rate,
-                    buffer,
-                    transitions,
-                    main_vec,
-                    &mut prep.main_new,
-                    &mut prep.spare_echo_histories,
-                    retire,
-                );
-                if let Err(error) = res {
-                    tracing::error!("AudioListener filter components dropped: {error:#}");
-                    let old_chain = std::mem::take(&mut self.listener_chain.filters);
-                    self.listener_chain.primed = false;
-                    if let Some(retire) = retire
-                        && old_chain.capacity() > 0
-                    {
-                        retire.push(crate::queue::RetiredPayload::FilterChain(old_chain));
-                    }
+        let applied_prepared = if filters.is_empty() {
+            if let Some(prep) = prepared {
+                retire_prepared_filter_set(prep, retire);
+            }
+            let old_chain = std::mem::take(&mut self.listener_chain.filters);
+            self.listener_chain.primed = false;
+            let old_lanes = std::mem::take(&mut self.listener_lanes);
+            if let Some(retire) = retire {
+                if old_chain.capacity() > 0 {
+                    retire.push(crate::queue::RetiredPayload::FilterChain(old_chain));
                 }
-                if self.listener_lanes.len() != pairs {
-                    let old_lanes = std::mem::replace(
-                        &mut self.listener_lanes,
-                        std::mem::take(&mut prep.lanes_outer),
+                if old_lanes.capacity() > 0 {
+                    retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                }
+            }
+            true
+        } else {
+            match prepared {
+                Some(mut prep)
+                    if prep.config_rate == rate
+                        && prep.config_buffer == buffer
+                        && prep.extra_pairs == pairs =>
+                {
+                    let main_vec = std::mem::take(&mut prep.main_vec);
+                    let res = self.listener_chain.apply_prepared(
+                        &filters,
+                        rate,
+                        buffer,
+                        transitions,
+                        main_vec,
+                        &mut prep.main_new,
+                        &mut prep.spare_echo_histories,
+                        retire,
                     );
-                    if let Some(retire) = retire
-                        && old_lanes.capacity() > 0
-                    {
-                        retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                    if let Err(error) = res {
+                        tracing::error!("AudioListener filter components dropped: {error:#}");
+                        let old_chain = std::mem::take(&mut self.listener_chain.filters);
+                        self.listener_chain.primed = false;
+                        if let Some(retire) = retire
+                            && old_chain.capacity() > 0
+                        {
+                            retire.push(crate::queue::RetiredPayload::FilterChain(old_chain));
+                        }
                     }
-                }
-                let mut lane_failed = false;
-                for (i, lane) in self.listener_lanes.iter_mut().enumerate() {
-                    let lane_vec = prep
-                        .lane_vecs
-                        .get_mut(i)
-                        .map(std::mem::take)
-                        .unwrap_or_default();
-                    let lane_new = prep
-                        .lane_new
-                        .get_mut(i)
-                        .map(|v| v as &mut Vec<SourceFilter>);
-                    let lane_spares = prep
-                        .lane_spare_echo_histories
-                        .get_mut(i)
-                        .map(|v| v as &mut Vec<(u64, Vec<[i16; 2]>)>);
-                    let mut empty_new = Vec::new();
-                    let mut empty_spares = Vec::new();
-                    if lane
-                        .apply_prepared(
-                            &filters,
-                            rate,
-                            buffer,
-                            transitions,
-                            lane_vec,
-                            lane_new.unwrap_or(&mut empty_new),
-                            lane_spares.unwrap_or(&mut empty_spares),
-                            retire,
-                        )
-                        .is_err()
-                    {
-                        lane_failed = true;
-                        break;
+                    if self.listener_lanes.len() != pairs {
+                        let old_lanes = std::mem::replace(
+                            &mut self.listener_lanes,
+                            std::mem::take(&mut prep.lanes_outer),
+                        );
+                        if let Some(retire) = retire
+                            && old_lanes.capacity() > 0
+                        {
+                            retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                        }
                     }
-                }
-                if lane_failed {
-                    let old_lanes = std::mem::take(&mut self.listener_lanes);
-                    if let Some(retire) = retire
-                        && old_lanes.capacity() > 0
-                    {
-                        retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                    let mut lane_failed = false;
+                    for (i, lane) in self.listener_lanes.iter_mut().enumerate() {
+                        let lane_vec = prep
+                            .lane_vecs
+                            .get_mut(i)
+                            .map(std::mem::take)
+                            .unwrap_or_default();
+                        let lane_new = prep
+                            .lane_new
+                            .get_mut(i)
+                            .map(|v| v as &mut Vec<SourceFilter>);
+                        let lane_spares = prep
+                            .lane_spare_echo_histories
+                            .get_mut(i)
+                            .map(|v| v as &mut Vec<(u64, Vec<[i16; 2]>)>);
+                        let mut empty_new = Vec::new();
+                        let mut empty_spares = Vec::new();
+                        if lane
+                            .apply_prepared(
+                                &filters,
+                                rate,
+                                buffer,
+                                transitions,
+                                lane_vec,
+                                lane_new.unwrap_or(&mut empty_new),
+                                lane_spares.unwrap_or(&mut empty_spares),
+                                retire,
+                            )
+                            .is_err()
+                        {
+                            lane_failed = true;
+                            break;
+                        }
                     }
+                    if lane_failed {
+                        let old_lanes = std::mem::take(&mut self.listener_lanes);
+                        if let Some(retire) = retire
+                            && old_lanes.capacity() > 0
+                        {
+                            retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                        }
+                    }
+                    retire_prepared_filter_set(prep, retire);
+                    true
                 }
-                retire_prepared_filter_set(prep, retire);
-                true
+                Some(prep) => {
+                    retire_prepared_filter_set(prep, retire);
+                    false
+                }
+                None => false,
             }
-            Some(prep) => {
-                retire_prepared_filter_set(prep, retire);
-                false
-            }
-            None => false,
         };
         if !applied_prepared {
             if let Err(error) = FilterChain::validate(&filters, rate, buffer).and_then(|()| {

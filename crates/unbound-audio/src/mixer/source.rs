@@ -1746,6 +1746,16 @@ pub(super) fn render_voice_locked(
     )
 }
 
+#[inline]
+pub(super) fn retire_voice_stream(
+    voice: &mut Voice,
+    retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+) {
+    if let (Some(retire), Some(stream)) = (retire, voice.stream.take()) {
+        retire.push(crate::queue::RetiredPayload::Stream(stream));
+    }
+}
+
 /// Mixes and advances a source's one-shot voices; returns the latest frame one ended at.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_one_shot_voices(
@@ -1763,6 +1773,7 @@ pub(super) fn render_one_shot_voices(
     callback: Option<Callback>,
     mut zone_send: Option<&mut ZoneSend<'_>>,
     mut extra: Option<&mut Lanes<'_>>,
+    retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
 ) -> Option<u64> {
     let mut finished_at: Option<u64> = None;
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
@@ -1785,6 +1796,7 @@ pub(super) fn render_one_shot_voices(
                     rejected: true,
                 });
             }
+            retire_voice_stream(voice, retire);
             return false;
         };
         let finished = render_voice_locked(
@@ -1817,6 +1829,7 @@ pub(super) fn render_one_shot_voices(
                     rejected: false,
                 });
             }
+            retire_voice_stream(voice, retire);
         }
         finished.is_none()
     });
@@ -1841,6 +1854,7 @@ pub(super) fn render_source_voices(
     callback: Option<Callback>,
     mut zone_send: Option<&mut ZoneSend<'_>>,
     mut extra: Option<&mut Lanes<'_>>,
+    retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
 ) -> Option<u64> {
     let mut finished_at: Option<u64> = None;
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
@@ -1854,7 +1868,10 @@ pub(super) fn render_source_voices(
         voice_target(&gains, store.clips.get(&voice.clip))
     });
     if source.main.is_some() && main_target.is_none() && !store_contended {
-        let rejected_token = source.main.take().map_or(0, |v| v.stream_token);
+        let rejected_token = source.main.take().map_or(0, |mut v| {
+            retire_voice_stream(&mut v, retire);
+            v.stream_token
+        });
         source.pending_position = 0.0;
         source.saved_seek_position = 0.0;
         source.completed_main = (rejected_token != 0).then_some(CompletedVoice {
@@ -1912,6 +1929,7 @@ pub(super) fn render_source_voices(
                     rejected: false,
                 });
             }
+            retire_voice_stream(main, retire);
             source.main = None;
         }
     }
@@ -1930,6 +1948,7 @@ pub(super) fn render_source_voices(
         callback,
         zone_send,
         extra,
+        retire,
     );
     finished_at.max(shots_end)
 }
@@ -2517,6 +2536,7 @@ pub(super) fn advance_unheard_source_voices(
     gains: &VoiceGains,
     looping: bool,
     stream_completion: bool,
+    retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
 ) {
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
@@ -2525,7 +2545,10 @@ pub(super) fn advance_unheard_source_voices(
         .as_ref()
         .and_then(|voice| voice_target(gains, clips.get(&voice.clip)));
     if source.main.is_some() && main_target.is_none() {
-        let rejected_token = source.main.take().map_or(0, |v| v.stream_token);
+        let rejected_token = source.main.take().map_or(0, |mut v| {
+            retire_voice_stream(&mut v, retire);
+            v.stream_token
+        });
         source.pending_position = 0.0;
         source.saved_seek_position = 0.0;
         source.completed_main = (rejected_token != 0).then_some(CompletedVoice {
@@ -2574,6 +2597,7 @@ pub(super) fn advance_unheard_source_voices(
                     rejected: false,
                 });
             }
+            retire_voice_stream(main, retire);
             source.main = None;
         }
     }
@@ -2588,6 +2612,7 @@ pub(super) fn advance_unheard_source_voices(
                     rejected: true,
                 });
             }
+            retire_voice_stream(voice, retire);
             return false;
         };
         let clip = clips.get(&voice.clip);
@@ -2614,6 +2639,7 @@ pub(super) fn advance_unheard_source_voices(
                     rejected: false,
                 });
             }
+            retire_voice_stream(voice, retire);
         }
         finished.is_none()
     });
@@ -3207,18 +3233,32 @@ impl Mixer {
             source.output = Some(SharedRing::new());
         }
         // A refused chain leaves the previous, valid one (and its state) in place; the rest of
-        // the packet still applies.
+        // the packet still applies. Swap instead of cloning so the rejected Vec is retired with
+        // `old_params` off the real-time audio thread with zero RT allocation/deallocation.
         if let Some(error) = params.filters_rejected.take() {
             tracing::error!("AudioSource {handle}: filter components rejected: {error}");
-            params.filters = source.params.filters.clone();
+            std::mem::swap(&mut params.filters, &mut source.params.filters);
         } else if params.filters != source.params.filters {
             if let Err(error) = FilterChain::validate(&params.filters, rate, buffer) {
                 tracing::error!("AudioSource {handle}: filter components rejected: {error:#}");
-                params.filters = source.params.filters.clone();
+                std::mem::swap(&mut params.filters, &mut source.params.filters);
             } else {
                 let transitions = params.has(source_flags::EFFECT_TRANSITIONS);
                 let mut applied_prepared = false;
-                if let Some(prep) = prepared.as_deref_mut()
+                if params.filters.is_empty() {
+                    let old_chain = std::mem::take(&mut source.chain.filters);
+                    source.chain.primed = false;
+                    let old_lanes = std::mem::take(&mut source.lanes);
+                    if let Some(retire) = retire {
+                        if old_chain.capacity() > 0 {
+                            retire.push(crate::queue::RetiredPayload::FilterChain(old_chain));
+                        }
+                        if old_lanes.capacity() > 0 {
+                            retire.push(crate::queue::RetiredPayload::FilterLanes(old_lanes));
+                        }
+                    }
+                    applied_prepared = true;
+                } else if let Some(prep) = prepared.as_deref_mut()
                     && let Some(mut fprep) = prep.filters.take()
                 {
                     if fprep.config_rate == rate
@@ -3512,7 +3552,7 @@ impl Mixer {
 
     /// Reports admission before a later render can change the source's voice counts.
     pub fn command(&mut self, handle: u64, cmd: &AudioSourceCommand) -> bool {
-        self.command_prepared(handle, cmd, None, None, None, None, None)
+        self.command_prepared(handle, cmd, None, None, None, None, None, None)
     }
 
     /// Zero-allocation / zero-deallocation variant of [`Self::command`] for the real-time audio
@@ -3523,6 +3563,7 @@ impl Mixer {
         &mut self,
         handle: u64,
         cmd: &AudioSourceCommand,
+        caller_clip_meta: Option<crate::queue::ClipCommandMeta>,
         mut prepared_stream: Option<Box<StreamState>>,
         mut prepared_spatializer: Option<(PluginInstance, usize)>,
         mut prepared_ambisonic: Option<(PluginInstance, usize)>,
@@ -3670,13 +3711,14 @@ impl Mixer {
                     );
                     return true;
                 }
-                let clip_meta = {
-                    read_clip_store_guard(clip_store, nonblocking).and_then(|store| {
-                        store
-                            .clips
-                            .get(&clip_handle)
-                            .map(|c| (c.frames, c.stream, c.ambisonic, c.disallows_negative_pitch))
-                    })
+                let clip_meta = match read_clip_store_guard(clip_store, nonblocking) {
+                    Some(store) => store
+                        .clips
+                        .get(&clip_handle)
+                        .map(|c| (c.frames, c.stream, c.ambisonic, c.disallows_negative_pitch)),
+                    None => caller_clip_meta
+                        .filter(|m| m.clip == clip_handle)
+                        .map(|m| (m.frames, m.stream, m.ambisonic, m.disallows_negative_pitch)),
                 };
                 let Some((clip_frames, clip_stream, clip_ambisonic, clip_disallows_negative_pitch)) =
                     clip_meta
@@ -3879,13 +3921,14 @@ impl Mixer {
             }
             command::PLAY_ONE_SHOT => {
                 source.components_stopped = false;
-                let clip_meta = {
-                    read_clip_store_guard(clip_store, nonblocking).and_then(|store| {
-                        store
-                            .clips
-                            .get(&cmd.clip)
-                            .map(|c| (c.frames, c.stream, c.disallows_negative_pitch))
-                    })
+                let clip_meta = match read_clip_store_guard(clip_store, nonblocking) {
+                    Some(store) => store
+                        .clips
+                        .get(&cmd.clip)
+                        .map(|c| (c.frames, c.stream, c.disallows_negative_pitch)),
+                    None => caller_clip_meta
+                        .filter(|m| m.clip == cmd.clip)
+                        .map(|m| (m.frames, m.stream, m.disallows_negative_pitch)),
                 };
                 let Some((clip_frames, clip_stream, clip_disallows_negative_pitch)) = clip_meta
                 else {
@@ -3932,9 +3975,12 @@ impl Mixer {
             }
             command::SEEK => {
                 let clip_handle = source.main.as_ref().map_or(source.params.clip, |v| v.clip);
-                let frames = read_clip_store_guard(clip_store, nonblocking)
-                    .and_then(|store| store.clips.get(&clip_handle).map(|c| c.frames))
-                    .unwrap_or(0) as f64;
+                let frames = match read_clip_store_guard(clip_store, nonblocking) {
+                    Some(store) => store.clips.get(&clip_handle).map(|c| c.frames).unwrap_or(0),
+                    None => caller_clip_meta
+                        .filter(|m| m.clip == clip_handle)
+                        .map_or(0, |m| m.frames),
+                } as f64;
                 let position = cmd.time.clamp(0.0, frames);
                 if output_rules.stream_completion {
                     source.saved_seek_position = position;

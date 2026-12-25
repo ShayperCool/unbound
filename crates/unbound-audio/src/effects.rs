@@ -838,25 +838,25 @@ impl Echo {
         Some(Self::capacity(frames, rate))
     }
     /// A new empty history at `delay`, reusing `spare` if its length already matches `capacity`.
+    /// Any displaced previous history is returned; if `spare` had a mismatched length it is left
+    /// inside `*spare` so the caller can retire it off the real-time audio thread.
     fn allocate_with_spare(
         &mut self,
         delay: f32,
         rate: u32,
-        spare: Option<Vec<[i16; 2]>>,
+        spare: &mut Option<Vec<[i16; 2]>>,
     ) -> anyhow::Result<Option<Vec<[i16; 2]>>> {
         let frames = Self::frames(delay, rate)?;
         let capacity = Self::capacity(frames, rate);
-        let history = match spare {
-            Some(mut buf) if buf.len() == capacity => {
-                buf.fill([0; 2]);
-                buf
-            }
-            _ => {
-                let mut history = Vec::new();
-                history.try_reserve_exact(capacity)?;
-                history.resize(capacity, [0; 2]);
-                history
-            }
+        let history = if spare.as_ref().is_some_and(|buf| buf.len() == capacity) {
+            let mut buf = spare.take().unwrap();
+            buf.fill([0; 2]);
+            buf
+        } else {
+            let mut history = Vec::new();
+            history.try_reserve_exact(capacity)?;
+            history.resize(capacity, [0; 2]);
+            history
         };
         let old = std::mem::replace(&mut self.history, history);
         self.delay = delay;
@@ -873,38 +873,38 @@ impl Echo {
     /// new one. A delay submitted during that crossfade is not applied (a later submission
     /// re-evaluates it). Unmeasured releases restart the history empty instead.
     fn tune(&mut self, delay: f32, rate: u32, measured: bool) -> anyhow::Result<()> {
-        let _ = self.tune_with_spare(delay, rate, measured, None)?;
+        let mut none = None;
+        let _ = self.tune_with_spare(delay, rate, measured, &mut none, true)?;
         Ok(())
     }
     /// Like [`Echo::tune`], optionally swapping in a caller-preallocated history buffer `spare`
     /// and returning any displaced history buffer so the real-time audio thread allocates and
-    /// frees nothing.
+    /// frees nothing. Unconsumed/mismatched `spare` remains in `*spare` for off-thread retirement.
     fn tune_with_spare(
         &mut self,
         delay: f32,
         rate: u32,
         measured: bool,
-        spare: Option<Vec<[i16; 2]>>,
+        spare: &mut Option<Vec<[i16; 2]>>,
+        allow_rt_alloc: bool,
     ) -> anyhow::Result<Option<Vec<[i16; 2]>>> {
         if self.history.is_empty() || self.rate != rate {
             return self.allocate_with_spare(delay, rate, spare);
         }
         if delay == self.delay {
-            return Ok(spare);
+            return Ok(None);
         }
         if measured && self.crossfade != 0 {
-            if spare.is_some() {
-                // Keep any preallocated spare only if we didn't reserve inline; reserve only on non-RT.
-                return Ok(spare);
+            if allow_rt_alloc && spare.is_none() {
+                self.reserve(delay)?;
             }
-            self.reserve(delay)?;
             return Ok(None);
         }
         let frames = Self::frames(delay, rate)?;
         if !measured {
             return if frames == self.frames {
                 self.delay = delay;
-                Ok(spare)
+                Ok(None)
             } else {
                 self.allocate_with_spare(delay, rate, spare)
             };
@@ -913,7 +913,7 @@ impl Echo {
         let (previous, retired) = if capacity >= frames + ECHO_HEADROOM_FRAMES {
             let previous = self.read;
             self.read = (self.write + capacity - frames) % capacity;
-            (previous, spare)
+            (previous, None)
         } else {
             self.grow_with_spare(frames, rate, spare)?
         };
@@ -935,22 +935,20 @@ impl Echo {
         &mut self,
         frames: usize,
         rate: u32,
-        spare: Option<Vec<[i16; 2]>>,
+        spare: &mut Option<Vec<[i16; 2]>>,
     ) -> anyhow::Result<(usize, Option<Vec<[i16; 2]>>)> {
         let (old, old_capacity) = (&self.history, self.history.len());
         let delay = (self.write + old_capacity - self.read) % old_capacity;
         let capacity = Self::capacity(frames, rate);
-        let mut history = match spare {
-            Some(mut buf) if buf.len() == capacity => {
-                buf.fill([0; 2]);
-                buf
-            }
-            _ => {
-                let mut history = Vec::new();
-                history.try_reserve_exact(capacity)?;
-                history.resize(capacity, [0; 2]);
-                history
-            }
+        let mut history = if spare.as_ref().is_some_and(|buf| buf.len() == capacity) {
+            let mut buf = spare.take().unwrap();
+            buf.fill([0; 2]);
+            buf
+        } else {
+            let mut history = Vec::new();
+            history.try_reserve_exact(capacity)?;
+            history.resize(capacity, [0; 2]);
+            history
         };
         let start = (frames + capacity - old_capacity % capacity) % capacity;
         for offset in 0..old_capacity {
@@ -1357,9 +1355,10 @@ impl Effect {
         transitions: bool,
         rate: u32,
         buffer: u32,
-        spare_echo: Option<Vec<[i16; 2]>>,
+        spare_echo: &mut Option<Vec<[i16; 2]>>,
+        allow_rt_alloc: bool,
     ) -> anyhow::Result<Option<Vec<[i16; 2]>>> {
-        let mut retired_echo = spare_echo;
+        let mut retired_echo = None;
         if self.kind == Some(EffectKind::Echo)
             && ((delay, decay, dry_mix, wet_mix)
                 != (
@@ -1373,7 +1372,7 @@ impl Effect {
         {
             retired_echo =
                 self.echo
-                    .tune_with_spare(delay, rate, transitions, retired_echo.take())?;
+                    .tune_with_spare(delay, rate, transitions, spare_echo, allow_rt_alloc)?;
         }
         if let Some(sfx_spec) = &sfx
             && let Some(reverb) = &mut self.reverb

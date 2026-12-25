@@ -8,6 +8,7 @@ pub(super) mod allocations {
     };
     thread_local! {
         static COUNT: Cell<Option<u64>> = const { Cell::new(None) };
+        static DEALLOC_COUNT: Cell<Option<u64>> = const { Cell::new(None) };
     }
     struct Allocator;
     #[global_allocator]
@@ -22,6 +23,11 @@ pub(super) mod allocations {
             unsafe { System.alloc(layout) }
         }
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            let _ = DEALLOC_COUNT.try_with(|count| {
+                if let Some(n) = count.get() {
+                    count.set(Some(n + 1));
+                }
+            });
             unsafe { System.dealloc(ptr, layout) }
         }
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
@@ -35,9 +41,16 @@ pub(super) mod allocations {
     }
     pub fn start() {
         COUNT.with(|count| count.set(Some(0)));
+        DEALLOC_COUNT.with(|count| count.set(Some(0)));
     }
     pub fn finish() -> u64 {
+        DEALLOC_COUNT.with(|count| count.set(None));
         COUNT.with(|count| count.replace(None).unwrap())
+    }
+    pub fn finish_with_deallocs() -> (u64, u64) {
+        let allocs = COUNT.with(|count| count.replace(None).unwrap());
+        let deallocs = DEALLOC_COUNT.with(|count| count.replace(None).unwrap());
+        (allocs, deallocs)
     }
 }
 
@@ -1913,10 +1926,11 @@ fn rt_heavy_command_drain_reverb_echo_ring_zone_and_plugin_allocate_and_free_not
     let releases_on_rt_start = RELEASE_CALLS.load(Ordering::Relaxed);
     allocations::start();
     render(&mut out, 2);
-    let allocs_activate = allocations::finish();
+    let (allocs_activate, deallocs_activate) = allocations::finish_with_deallocs();
     assert_eq!(
-        allocs_activate, 0,
-        "RT drain of SharedRing + SfxReverb + Echo + LowPass + ZoneReverb + C-plugin allocated"
+        (allocs_activate, deallocs_activate),
+        (0, 0),
+        "RT drain of SharedRing + SfxReverb + Echo + LowPass + ZoneReverb + C-plugin allocated or freed"
     );
     assert_eq!(
         CREATE_CALLS.load(Ordering::Relaxed),
@@ -1961,13 +1975,13 @@ fn rt_heavy_command_drain_reverb_echo_ring_zone_and_plugin_allocate_and_free_not
     allocations::start();
     render(&mut out, 2);
     assert_eq!(
-        allocations::finish(),
-        0,
-        "RT Echo delay growth & filter retune allocated"
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "RT Echo delay growth & filter retune allocated or freed"
     );
 
     // 3) Tear down spatializer, source filters, listener filters, and zone reverb: RT must push
-    // displaced DSP/plugins to `retire_queue` instead of calling C-plugin release on RT.
+    // displaced DSP/plugins to `retire_queue` with ZERO RT allocations and ZERO RT deallocations.
     engine.source_set_spatialize(1, false);
     engine.update_source(
         1,
@@ -1990,11 +2004,38 @@ fn rt_heavy_command_drain_reverb_echo_ring_zone_and_plugin_allocate_and_free_not
     let releases_before_teardown = RELEASE_CALLS.load(Ordering::Relaxed);
     allocations::start();
     render(&mut out, 2);
-    assert_eq!(allocations::finish(), 0, "RT teardown allocated");
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "RT full filter/zone/spatializer teardown allocated or freed"
+    );
     assert_eq!(
         RELEASE_CALLS.load(Ordering::Relaxed),
         releases_before_teardown,
         "C-plugin release must be deferred off the RT audio thread via retire_queue"
+    );
+
+    // 4) Re-attach filters, then release the source: `ReleaseSource` drained on RT must neither
+    // allocate nor free `PublishedSource::known_filters` or `Source` on the RT thread.
+    engine.update_source(
+        1,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::LOOP,
+            filters: vec![lp_desc],
+            ..Default::default()
+        },
+    );
+    render(&mut out, 2);
+    engine.release_source(1);
+    allocations::start();
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "RT ReleaseSource allocated or freed"
     );
 
     // Calling thread reclaims retired payloads on the next `frame()`.
@@ -2071,15 +2112,17 @@ fn stream_state_ring_wraparound_and_seek_allocate_nothing_and_preserve_samples()
     };
     let _ = engine.frame(&frame_pkt);
 
-    // Render 48 blocks (49,152 frames = 3 full wraps of the 16,384-frame ring) with ZERO RT allocs.
+    // Render 48 blocks (49,152 frames = 3 full wraps of the 16,384-frame ring) with ZERO RT
+    // allocations or deallocations.
     let mut checked_samples = 0usize;
     for block in 0..48usize {
         allocations::start();
         render(&mut out, 2);
-        let allocs = allocations::finish();
+        let (allocs, deallocs) = allocations::finish_with_deallocs();
         assert_eq!(
-            allocs, 0,
-            "streamed ring block {block} allocated on RT thread"
+            (allocs, deallocs),
+            (0, 0),
+            "streamed ring block {block} allocated or freed on RT thread"
         );
         // After the 64-frame startup gain ramp completes (block >= 1), samples must match the
         // deterministic ramp bit-for-bit across ring wraparound boundaries.
@@ -2110,7 +2153,7 @@ fn stream_state_ring_wraparound_and_seek_allocate_nothing_and_preserve_samples()
         assert!(len_frames <= cap);
     }
 
-    // Mid-stream SEEK must reuse the ring in place with zero RT allocations.
+    // Mid-stream SEEK must reuse the ring in place with zero RT allocations or deallocations.
     assert_eq!(
         engine.source_command(
             1,
@@ -2125,10 +2168,34 @@ fn stream_state_ring_wraparound_and_seek_allocate_nothing_and_preserve_samples()
     allocations::start();
     render(&mut out, 2);
     assert_eq!(
-        allocations::finish(),
-        0,
-        "stream SEEK allocated on RT thread"
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "stream SEEK allocated or freed on RT thread"
     );
+
+    // Seek near the end of the finite streamed clip and let it complete naturally on RT:
+    // `Box<StreamState>` must be pushed to `retire_queue`, never freed on the RT thread.
+    assert_eq!(
+        engine.source_command(
+            1,
+            AudioSourceCommand {
+                kind: command::SEEK,
+                time: (total_frames - 512) as f64,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    allocations::start();
+    render(&mut out, 2);
+    render(&mut out, 2);
+    assert_eq!(
+        allocations::finish_with_deallocs(),
+        (0, 0),
+        "natural completion of streamed voice allocated or freed on RT thread"
+    );
+    assert_eq!(engine.source_state(1).main, voice_state::NONE);
+    let _ = engine.frame(&frame_pkt);
 }
 
 #[test]
@@ -2248,4 +2315,85 @@ fn rt_callback_never_blocks_on_contended_locks_and_survives_concurrent_clip_regi
         audible_blocks > 50,
         "expected continuous audio rendering during concurrent clip loads (got {audible_blocks}/200 audible blocks)"
     );
+
+    // 5) Even if `clip_store.write()` is acquired during `command_prepared` on the RT thread,
+    // caller-snapshotted `ClipCommandMeta` prevents `PLAY`, `PLAY_ONE_SHOT`, and `SEEK` from
+    // dropping commands or corrupting seek positions to `0.0`.
+    engine.update_source(
+        2,
+        SourceParams {
+            clip: 1,
+            volume: 1.0,
+            pitch: 1.0,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        engine.source_command(
+            2,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(
+        engine.source_command(
+            2,
+            AudioSourceCommand {
+                kind: command::SEEK,
+                time: 12345.0,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    assert_eq!(
+        engine.source_command(
+            2,
+            AudioSourceCommand {
+                kind: command::PLAY_ONE_SHOT,
+                clip: 1,
+                volume_scale: 0.5,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    {
+        // Hold `clip_store.write()` while draining commands with `rt_nonblocking = true`.
+        let _hold_store = engine.clip_store.write().unwrap();
+        let mut mixer = engine.mixer.lock().unwrap();
+        mixer.rt_nonblocking = true;
+        let mut scratch = DrainScratch::new();
+        drain_commands_locked(
+            &mut mixer,
+            &engine.cmd_queue,
+            Some(&engine.retire_queue),
+            &engine.published,
+            &engine.has_completed_stream_tokens,
+            &engine.config_snapshot,
+            &engine.clock,
+            &mut scratch,
+            false,
+        );
+        mixer.rt_nonblocking = false;
+        drop(_hold_store);
+        let state = mixer.source_state(2);
+        assert_eq!(
+            state.main,
+            voice_state::PLAYING,
+            "PLAY must not be dropped on transient clip_store contention"
+        );
+        assert!(
+            (state.position - 12345.0).abs() < 1e-3,
+            "SEEK must preserve position instead of clamping to 0.0 (got {})",
+            state.position
+        );
+        assert_eq!(
+            state.one_shots, 1,
+            "PLAY_ONE_SHOT must not be dropped on transient clip_store contention"
+        );
+    }
 }
