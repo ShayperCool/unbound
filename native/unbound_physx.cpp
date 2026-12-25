@@ -506,6 +506,9 @@ struct ShapeInfo
 	int ignores; // how many ignored pairs it is in
 	int layers = 0; // LayerOverride | LayerNoContacts | LayerModifiable, as the filter calls pass them
 	PxScene* scene = nullptr; // owning scene for lock-order-safe lookup before calling PxShape::getActor()
+	uint64_t contactEpoch = 0;
+	uint32_t contactHead = UINT32_MAX;
+	uint32_t contactPairCount = 0;
 };
 
 // ua3_shape_def.layerFlags, ua3_shape_set_filter and the controller calls: the collider has
@@ -839,6 +842,16 @@ public:
 	}
 };
 
+struct ContactPairSlot
+{
+	PxShape* first;
+	PxShape* second;
+	uint32_t dataStart;
+	uint32_t dataCount;
+	uint32_t nextFirst;
+	uint32_t nextSecond;
+};
+
 struct World
 {
 	PxScene* scene = nullptr;
@@ -850,8 +863,11 @@ struct World
 	Modify modify;
 	std::vector<ua3_pair> lists[5]; // contact begin, contact end, sensor begin, sensor end, contact persist
 	std::set<std::pair<PxShape*, PxShape*>> ignores;
-	// The contact points of touching pairs this step.
-	std::map<std::pair<PxShape*, PxShape*>, std::vector<ua3_contact>> contacts;
+	// Pooled per-step contact storage indexed by intrusive per-shape lists (reset in O(1) via contactEpoch).
+	uint64_t contactEpoch = 1;
+	std::vector<ContactPairSlot> contactPairSlots;
+	std::vector<ua3_contact> contactPool;
+	std::vector<PxContactPairPoint> extractScratch;
 	std::vector<std::pair<uint64_t, float>> broken; // joints broken in the last step, with the force
 	std::vector<struct Vehicle*> vehicles;
 	std::vector<PxArticulationReducedCoordinate*> articulations;
@@ -883,80 +899,182 @@ std::pair<PxShape*, PxShape*> ordered( PxShape* a, PxShape* b )
 	return a < b ? std::make_pair( a, b ) : std::make_pair( b, a );
 }
 
+uint32_t find_contact_slot( const World* world, PxShape* first, PxShape* second )
+{
+	ShapeInfo* ia = info( first );
+	ShapeInfo* ib = info( second );
+	if ( ia == nullptr || ib == nullptr ||
+		 ia->contactEpoch != world->contactEpoch || ib->contactEpoch != world->contactEpoch )
+	{
+		return UINT32_MAX;
+	}
+	const bool walkFirst = ia->contactPairCount <= ib->contactPairCount;
+	uint32_t idx = walkFirst ? ia->contactHead : ib->contactHead;
+	const auto& slots = world->contactPairSlots;
+	while ( idx != UINT32_MAX )
+	{
+		const auto& slot = slots[idx];
+		if ( slot.first == first && slot.second == second )
+		{
+			return idx;
+		}
+		idx = walkFirst ? slot.nextFirst : slot.nextSecond;
+	}
+	return UINT32_MAX;
+}
+
+void erase_contact_slot( World* world, PxShape* first, PxShape* second )
+{
+	const uint32_t idx = find_contact_slot( world, first, second );
+	if ( idx != UINT32_MAX )
+	{
+		world->contactPairSlots[idx].dataCount = 0;
+	}
+}
+
+void set_contact_slot( World* world, PxShape* first, PxShape* second, uint32_t dataStart, uint32_t dataCount )
+{
+	ShapeInfo* ia = info( first );
+	ShapeInfo* ib = info( second );
+	if ( ia == nullptr || ib == nullptr )
+	{
+		return;
+	}
+	const uint32_t existing = find_contact_slot( world, first, second );
+	if ( existing != UINT32_MAX )
+	{
+		auto& slot = world->contactPairSlots[existing];
+		slot.dataStart = dataStart;
+		slot.dataCount = dataCount;
+		return;
+	}
+	const uint64_t epoch = world->contactEpoch;
+	if ( ia->contactEpoch != epoch )
+	{
+		ia->contactEpoch = epoch;
+		ia->contactHead = UINT32_MAX;
+		ia->contactPairCount = 0;
+	}
+	if ( ib->contactEpoch != epoch )
+	{
+		ib->contactEpoch = epoch;
+		ib->contactHead = UINT32_MAX;
+		ib->contactPairCount = 0;
+	}
+	const uint32_t slotIdx = static_cast<uint32_t>( world->contactPairSlots.size() );
+	ContactPairSlot slot;
+	slot.first = first;
+	slot.second = second;
+	slot.dataStart = dataStart;
+	slot.dataCount = dataCount;
+	slot.nextFirst = ia->contactHead;
+	ia->contactHead = slotIdx;
+	++ia->contactPairCount;
+	if ( first != second )
+	{
+		slot.nextSecond = ib->contactHead;
+		ib->contactHead = slotIdx;
+		++ib->contactPairCount;
+	}
+	else
+	{
+		slot.nextSecond = UINT32_MAX;
+	}
+	world->contactPairSlots.push_back( slot );
+}
+
 void Events::onContact( const PxContactPairHeader& header, const PxContactPair* pairs, PxU32 count )
 {
-    world->contactHeaders.push_back( { pack( header.actors[0] ), pack( header.actors[1] ),
-        static_cast<uint32_t>( world->contactPairs.size() ), count, static_cast<uint16_t>( header.flags ) } );
-    std::vector<PxContactPairPoint> extracted;
-    for ( PxU32 i = 0; i < count; ++i )
-    {
-        const PxContactPair& pair = pairs[i];
-        ua3_contact_pair report = { pack( pair.shapes[0] ), pack( pair.shapes[1] ),
-            static_cast<uint32_t>( world->contactPoints.size() ), 0,
-            static_cast<uint16_t>( pair.flags ), static_cast<uint16_t>( pair.events ), PxVec3( 0 ) };
-        if ( !( pair.flags & ( PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1 ) ) )
-        {
-            extracted.resize( pair.contactCount );
-            report.count = pair.extractContacts( extracted.data(), pair.contactCount );
-            for ( PxU32 j = 0; j < report.count; ++j )
-            {
-                const auto& p = extracted[j];
-                world->contactPoints.push_back( { p.position, p.separation, p.normal,
-                    p.internalFaceIndex0, p.impulse, p.internalFaceIndex1 } );
-                report.impulseSum += p.impulse;
-            }
-        }
-        world->contactPairs.push_back( report );
-    }
-	std::vector<PxContactPairPoint> points;
+	world->contactHeaders.push_back( { pack( header.actors[0] ), pack( header.actors[1] ),
+		static_cast<uint32_t>( world->contactPairs.size() ), count, static_cast<uint16_t>( header.flags ) } );
+	PxContactPairPoint stackPoints[64];
 	for ( PxU32 i = 0; i < count; ++i )
 	{
 		const PxContactPair& pair = pairs[i];
-		if ( pair.flags & ( PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1 ) )
+		const bool removed = static_cast<bool>( pair.flags & ( PxContactPairFlag::eREMOVED_SHAPE_0 | PxContactPairFlag::eREMOVED_SHAPE_1 ) );
+		ua3_contact_pair report = { pack( pair.shapes[0] ), pack( pair.shapes[1] ),
+			static_cast<uint32_t>( world->contactPoints.size() ), 0,
+			static_cast<uint16_t>( pair.flags ), static_cast<uint16_t>( pair.events ), PxVec3( 0 ) };
+		PxContactPairPoint* pts = stackPoints;
+		PxU32 n = 0;
+		if ( !removed && pair.contactCount > 0 )
+		{
+			if ( pair.contactCount > 64 )
+			{
+				if ( world->extractScratch.size() < pair.contactCount )
+				{
+					world->extractScratch.resize( pair.contactCount );
+				}
+				pts = world->extractScratch.data();
+			}
+			n = pair.extractContacts( pts, pair.contactCount );
+			report.count = n;
+			for ( PxU32 j = 0; j < n; ++j )
+			{
+				const auto& p = pts[j];
+				world->contactPoints.push_back( { p.position, p.separation, p.normal,
+					p.internalFaceIndex0, p.impulse, p.internalFaceIndex1 } );
+				report.impulseSum += p.impulse;
+			}
+		}
+		world->contactPairs.push_back( report );
+		if ( removed )
 		{
 			continue;
 		}
 		PxShape* a = pair.shapes[0];
 		PxShape* b = pair.shapes[1];
-		bool reported = ( ( info( a ) && info( a )->contactEvents ) || ( info( b ) && info( b )->contactEvents ) );
-		if ( reported && ( pair.events & PxPairFlag::eNOTIFY_TOUCH_FOUND ) )
+		ShapeInfo* ia = info( a );
+		ShapeInfo* ib = info( b );
+		const uint64_t packedA = pack( a );
+		const uint64_t packedB = pack( b );
+		const bool reported = ( ( ia && ia->contactEvents ) || ( ib && ib->contactEvents ) );
+		if ( reported )
 		{
-			world->lists[0].push_back( { pack( a ), pack( b ) } );
+			if ( pair.events & PxPairFlag::eNOTIFY_TOUCH_FOUND )
+			{
+				world->lists[0].push_back( { packedA, packedB } );
+			}
+			if ( pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST )
+			{
+				world->lists[1].push_back( { packedA, packedB } );
+			}
+			if ( pair.events & PxPairFlag::eNOTIFY_TOUCH_PERSISTS )
+			{
+				world->lists[4].push_back( { packedA, packedB } );
+			}
 		}
-		if ( reported && ( pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST ) )
-		{
-			world->lists[1].push_back( { pack( a ), pack( b ) } );
-		}
-		if ( reported && ( pair.events & PxPairFlag::eNOTIFY_TOUCH_PERSISTS ) )
-		{
-			world->lists[4].push_back( { pack( a ), pack( b ) } );
-		}
+		PxShape* first = a < b ? a : b;
+		PxShape* second = a < b ? b : a;
 		if ( pair.events & PxPairFlag::eNOTIFY_TOUCH_LOST )
 		{
-			world->contacts.erase( ordered( a, b ) );
+			erase_contact_slot( world, first, second );
 			continue;
 		}
 		if ( pair.contactCount == 0 )
 		{
 			continue;
 		}
-		points.resize( pair.contactCount );
-		PxU32 n = pair.extractContacts( points.data(), pair.contactCount );
-		std::vector<ua3_contact>& list = world->contacts[ordered( a, b )];
-		list.clear();
+		if ( n == 0 )
+		{
+			erase_contact_slot( world, first, second );
+			continue;
+		}
+		const uint32_t dataStart = static_cast<uint32_t>( world->contactPool.size() );
+		world->contactPool.resize( dataStart + n );
+		ua3_contact* dst = world->contactPool.data() + dataStart;
 		for ( PxU32 p = 0; p < n; ++p )
 		{
 			// PhysX's normal points from the second shape to the first.
-			ua3_contact c;
-			c.shapeA = pack( a );
-			c.shapeB = pack( b );
-			c.point = points[p].position;
-			c.normal = -points[p].normal;
-			c.separation = points[p].separation;
-			c.normalImpulse = PxAbs( points[p].impulse.dot( points[p].normal ) );
-			c.impulse = points[p].impulse;
-			list.push_back( c );
+			dst[p].shapeA = packedA;
+			dst[p].shapeB = packedB;
+			dst[p].point = pts[p].position;
+			dst[p].normal = -pts[p].normal;
+			dst[p].separation = pts[p].separation;
+			dst[p].normalImpulse = PxAbs( pts[p].impulse.dot( pts[p].normal ) );
+			dst[p].impulse = pts[p].impulse;
 		}
+		set_contact_slot( world, first, second, dataStart, n );
 	}
 }
 
@@ -1079,25 +1197,39 @@ void scrub_shape_world( World* world, PxShape* shape )
 	{
 		return;
 	}
-	for ( auto it = world->ignores.begin(); it != world->ignores.end(); )
+	ShapeInfo* si = info( shape );
+	if ( si != nullptr && si->ignores > 0 )
 	{
-		if ( it->first == shape || it->second == shape )
+		for ( auto it = world->ignores.begin(); it != world->ignores.end(); )
 		{
-			ShapeInfo* other = info( it->first == shape ? it->second : it->first );
-			if ( other != nullptr && other->ignores > 0 )
+			if ( it->first == shape || it->second == shape )
 			{
-				--other->ignores;
+				ShapeInfo* other = info( it->first == shape ? it->second : it->first );
+				if ( other != nullptr && other->ignores > 0 )
+				{
+					--other->ignores;
+				}
+				it = world->ignores.erase( it );
 			}
-			it = world->ignores.erase( it );
+			else
+			{
+				++it;
+			}
 		}
-		else
-		{
-			++it;
-		}
+		si->ignores = 0;
 	}
-	for ( auto it = world->contacts.begin(); it != world->contacts.end(); )
+	if ( si != nullptr && si->contactEpoch == world->contactEpoch )
 	{
-		it = ( it->first.first == shape || it->first.second == shape ) ? world->contacts.erase( it ) : std::next( it );
+		uint32_t idx = si->contactHead;
+		while ( idx != UINT32_MAX )
+		{
+			auto& slot = world->contactPairSlots[idx];
+			slot.dataCount = 0;
+			idx = ( slot.first == shape ) ? slot.nextFirst : slot.nextSecond;
+		}
+		si->contactEpoch = 0;
+		si->contactHead = UINT32_MAX;
+		si->contactPairCount = 0;
 	}
 }
 
@@ -1672,7 +1804,16 @@ UA3_API void ua3_world_step( uint32_t id, float timeStep, int subStepCount )
 	{
 		list.clear();
 	}
-	world->contacts.clear();
+	if ( ++world->contactEpoch == 0 )
+	{
+		world->contactEpoch = 1;
+	}
+	world->contactPairSlots.clear();
+	world->contactPool.clear();
+	if ( world->extractScratch.capacity() > 4096 )
+	{
+		std::vector<PxContactPairPoint>().swap( world->extractScratch );
+	}
     if ( !world->deferredContactReports )
     {
         world->contactHeaders.clear();
@@ -4117,21 +4258,62 @@ UA3_API int ua3_shape_contacts( uint64_t id, ua3_contact* out, int capacity )
 	{
 		return 0;
 	}
-	int count = 0;
-	for ( const auto& entry : world->contacts )
+	ShapeInfo* si = info( shape );
+	if ( si == nullptr || si->contactEpoch != world->contactEpoch )
 	{
-		if ( entry.first.first != shape && entry.first.second != shape )
+		return 0;
+	}
+	uint32_t stackSlots[64];
+	std::vector<uint32_t> heapSlots;
+	uint32_t activeCount = 0;
+	uint32_t idx = si->contactHead;
+	const auto& slots = world->contactPairSlots;
+	while ( idx != UINT32_MAX )
+	{
+		const auto& slot = slots[idx];
+		if ( slot.dataCount > 0 )
 		{
-			continue;
-		}
-		for ( const ua3_contact& c : entry.second )
-		{
-			if ( count < capacity )
+			if ( activeCount < 64 )
 			{
-				out[count] = c;
+				stackSlots[activeCount] = idx;
 			}
-			++count;
+			else
+			{
+				if ( activeCount == 64 )
+				{
+					heapSlots.assign( stackSlots, stackSlots + 64 );
+				}
+				heapSlots.push_back( idx );
+			}
+			++activeCount;
 		}
+		idx = ( slot.first == shape ) ? slot.nextFirst : slot.nextSecond;
+	}
+	if ( activeCount == 0 )
+	{
+		return 0;
+	}
+	uint32_t* active = activeCount <= 64 ? stackSlots : heapSlots.data();
+	if ( activeCount > 1 )
+	{
+		std::sort( active, active + activeCount, [&slots]( uint32_t a, uint32_t b ) {
+			const auto& sa = slots[a];
+			const auto& sb = slots[b];
+			return sa.first != sb.first ? sa.first < sb.first : sa.second < sb.second;
+		} );
+	}
+	int count = 0;
+	const auto& pool = world->contactPool;
+	for ( uint32_t i = 0; i < activeCount; ++i )
+	{
+		const auto& slot = slots[active[i]];
+		const uint32_t n = slot.dataCount;
+		if ( out != nullptr && count < capacity )
+		{
+			const uint32_t toCopy = static_cast<uint32_t>( PxMin<int>( static_cast<int>( n ), capacity - count ) );
+			std::memcpy( out + count, pool.data() + slot.dataStart, toCopy * sizeof( ua3_contact ) );
+		}
+		count += static_cast<int>( n );
 	}
 	return count;
 }
