@@ -44,7 +44,7 @@ internal ref struct BootBinReader
 
     void Need(int n)
     {
-        if (n < 0 || _pos + n > _data.Length)
+        if (n < 0 || n > _data.Length - _pos)
             throw new InvalidDataException($"Truncated {_label} boot config at offset {_pos} (need {n}, len {_data.Length})");
     }
 

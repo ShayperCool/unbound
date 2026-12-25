@@ -1,5 +1,7 @@
 //! Shared Editor build-callback preparation and invocation helpers for mobile and desktop builds
 //! (`build_ios`, `build_android`, and `build_desktop`).
+use crate::pack::parse_meta_guid;
+use crate::pack::streaming::collect_additional_streaming_assets_rel;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::json;
@@ -336,9 +338,6 @@ pub fn editor_plugins_mention_build_callbacks(
     }
     false
 }
-
-use crate::pack::parse_meta_guid;
-use crate::pack::streaming::collect_additional_streaming_assets_rel;
 
 pub fn ensure_managed_runtime(
     slot: &mut Option<unbound_host::ManagedRuntime>,

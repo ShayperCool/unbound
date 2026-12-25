@@ -58,6 +58,14 @@ namespace UnityEngine.Tests
             {
                 BootBinReader.OpenWithMagic(new byte[] { 0, 1, 2, 3, 4, 5, 6, 7 }, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "test", out _);
             });
+            Assert.Throws<InvalidDataException>(() =>
+            {
+                // Corrupted int.MaxValue string length at non-zero offset must throw InvalidDataException, not overflow.
+                byte[] badLen = { 0x01, 0xFF, 0xFF, 0xFF, 0x7F };
+                var overflowReader = new BootBinReader(badLen, "test");
+                Assert.Equal(1, overflowReader.ReadU8());
+                overflowReader.ReadStr();
+            });
         }
 
         [Fact]
