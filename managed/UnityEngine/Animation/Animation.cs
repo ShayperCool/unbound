@@ -172,6 +172,22 @@ namespace UnityEngine
             return null;
         }
 
+        internal List<AnimationState> SnapshotStates => States;
+
+        internal AnimationState GetOrCreateStateForRestore(AnimationClip clip, string name)
+        {
+            var existing = GetState(name);
+            if (existing != null)
+            {
+                if (clip != null) existing.m_Clip = clip;
+                return existing;
+            }
+            if (clip == null) return null;
+            var created = CreateState(clip, name);
+            m_States.Add(created);
+            return created;
+        }
+
         internal void RemoveState(AnimationState state)
         {
             state.m_Removed = true;

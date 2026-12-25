@@ -4,6 +4,7 @@ using UnityEngine;
 using UnityEngine.AI;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
+using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
 
 namespace Unbound.Runtime
@@ -50,6 +51,8 @@ namespace Unbound.Runtime
             Terrain = 28,
             MonoBehaviour = 29,
             BehaviourGeneric = 30,
+            UIDocument = 31,
+            Animation = 32,
         }
 
         internal sealed class CaptureContext
@@ -73,6 +76,24 @@ namespace Unbound.Runtime
                 new Queue<(ScriptableObject, uint, bool, uint)>();
             internal readonly HashSet<ScriptableObject> EnqueuedScriptableObjects =
                 new HashSet<ScriptableObject>(ReferenceEqualityComparer.Instance);
+
+            // Phase 2: UI Toolkit VisualElement paths & active Coroutine indexing/transactional capture.
+            internal readonly Dictionary<VisualElement, (uint UiDocCompId, int[] Path)> VisualElementPaths =
+                new Dictionary<VisualElement, (uint, int[])>(ReferenceEqualityComparer.Instance);
+            internal readonly List<(uint Cid, uint OwnerCompId, CoroutineState State)> ActiveCoroutines =
+                new List<(uint, uint, CoroutineState)>();
+            internal readonly Dictionary<CoroutineState, uint> CoroutineStateToId =
+                new Dictionary<CoroutineState, uint>(ReferenceEqualityComparer.Instance);
+            internal readonly Dictionary<IntPtr, uint> CoroutineHandleToId =
+                new Dictionary<IntPtr, uint>();
+
+            internal bool InCoroutineCapture;
+            internal bool CoroutineCaptureFailed;
+            internal string CoroutineFailReason;
+            internal string CoroutineFailType;
+            internal string CoroutineFailField;
+            readonly List<object> m_CoroutineAddedManagedObjs = new List<object>();
+            uint m_SavedNextManagedId;
 
             internal uint NextCheckpointId = 1;
             internal uint NextManagedId = 1;
@@ -111,6 +132,51 @@ namespace Unbound.Runtime
             internal void AddWarning(string msg)
             {
                 if (!string.IsNullOrEmpty(msg) && Warnings.Count < 256) Warnings.Add(msg);
+            }
+
+            internal void BeginCoroutineCapture()
+            {
+                InCoroutineCapture = true;
+                CoroutineCaptureFailed = false;
+                CoroutineFailReason = null;
+                CoroutineFailType = null;
+                CoroutineFailField = null;
+                m_CoroutineAddedManagedObjs.Clear();
+                m_SavedNextManagedId = NextManagedId;
+            }
+
+            internal void FailCoroutineCapture(string reason, string typeName, string fieldPath)
+            {
+                if (!CoroutineCaptureFailed)
+                {
+                    CoroutineCaptureFailed = true;
+                    CoroutineFailReason = reason;
+                    CoroutineFailType = typeName;
+                    CoroutineFailField = fieldPath;
+                }
+            }
+
+            internal void TrackCoroutineManagedObject(object obj)
+            {
+                if (InCoroutineCapture && obj != null)
+                    m_CoroutineAddedManagedObjs.Add(obj);
+            }
+
+            internal void CommitCoroutineCapture()
+            {
+                InCoroutineCapture = false;
+                CoroutineCaptureFailed = false;
+                m_CoroutineAddedManagedObjs.Clear();
+            }
+
+            internal void RollbackCoroutineCapture()
+            {
+                for (int i = 0; i < m_CoroutineAddedManagedObjs.Count; i++)
+                    ManagedObjIds.Remove(m_CoroutineAddedManagedObjs[i]);
+                m_CoroutineAddedManagedObjs.Clear();
+                NextManagedId = m_SavedNextManagedId;
+                InCoroutineCapture = false;
+                CoroutineCaptureFailed = false;
             }
 
             internal void IndexLiveHierarchy()
@@ -154,7 +220,7 @@ namespace Unbound.Runtime
                     uint compId = NextCheckpointId++;
                     ObjToCheckpointId[c] = compId;
                     TotalComponentCount++;
-                    if (c is MonoBehaviour mb)
+                    if (c is MonoBehaviour mb && c is not UIDocument)
                         MonoBehaviours.Add((mb, compId));
                 }
 
@@ -187,7 +253,8 @@ namespace Unbound.Runtime
                 if (Tables.AssetLocations.TryGet(obj, out string guid, out long fileId, out int refType))
                 {
                     uint assetIdx = Tables.InternAsset(guid, fileId, refType, obj.GetType());
-                    if ((Flags & FlagIncludeScriptableObjects) != 0
+                    if (!InCoroutineCapture
+                        && (Flags & FlagIncludeScriptableObjects) != 0
                         && obj is ScriptableObject assetSo
                         && IsUserGameScriptType(assetSo.GetType())
                         && EnqueuedScriptableObjects.Add(assetSo))
@@ -200,18 +267,26 @@ namespace Unbound.Runtime
                     w.WriteVarU32(assetIdx);
                     return;
                 }
-                if ((Flags & FlagIncludeScriptableObjects) != 0 && obj is ScriptableObject runtimeSo)
+                if ((Flags & FlagIncludeScriptableObjects) != 0
+                    && obj is ScriptableObject runtimeSo
+                    && IsUserGameScriptType(runtimeSo.GetType()))
                 {
-                    if (!ManagedObjIds.TryGetValue(runtimeSo, out uint mId))
+                    if (ManagedObjIds.TryGetValue(runtimeSo, out uint existingSoId))
                     {
-                        mId = NextManagedId++;
+                        w.WriteU8(ObjRefManagedSO);
+                        w.WriteVarU32(existingSoId);
+                        return;
+                    }
+                    if (!InCoroutineCapture)
+                    {
+                        uint mId = NextManagedId++;
                         ManagedObjIds[runtimeSo] = mId;
                         if (EnqueuedScriptableObjects.Add(runtimeSo))
                             PendingScriptableObjects.Enqueue((runtimeSo, mId, false, 0));
+                        w.WriteU8(ObjRefManagedSO);
+                        w.WriteVarU32(mId);
+                        return;
                     }
-                    w.WriteU8(ObjRefManagedSO);
-                    w.WriteVarU32(mId);
-                    return;
                 }
                 // Live runtime UnityEngine.Object (e.g. cloned Material / Mesh / Texture2D):
                 // store its live instance ID so in-session restore rebinds it without copying GPU blobs.
@@ -243,6 +318,11 @@ namespace Unbound.Runtime
                 new List<(NavMeshAgent, bool, bool, bool, Vector3, Vector3, Vector3)>();
             internal readonly List<(AudioSource Src, bool WasPlaying, float SavedTime)> PendingAudioSources =
                 new List<(AudioSource, bool, float)>();
+            internal readonly List<(Animation Anim, byte[] Payload)> PendingAnimations =
+                new List<(Animation, byte[])>();
+            internal readonly Dictionary<uint, Coroutine> RestoredCoroutines = new Dictionary<uint, Coroutine>();
+            internal readonly Dictionary<uint, CoroutineState> RestoredCoroutineStates = new Dictionary<uint, CoroutineState>();
+            internal bool InCoroutineRestore;
 
             internal RestoreContext(RestoreTables tables, RestoreReport report, uint flags)
             {
@@ -289,6 +369,7 @@ namespace Unbound.Runtime
         {
             if (c is RectTransform) return Tier1Kind.RectTransform;
             if (c is Transform) return Tier1Kind.Transform;
+            if (c is UIDocument) return Tier1Kind.UIDocument;
             if (c is MonoBehaviour) return Tier1Kind.MonoBehaviour;
             if (c is Camera) return Tier1Kind.Camera;
             if (c is Light) return Tier1Kind.Light;
@@ -312,6 +393,7 @@ namespace Unbound.Runtime
             if (c is CapsuleCollider2D) return Tier1Kind.CapsuleCollider2D;
             if (c is Collider2D) return Tier1Kind.Collider2DGeneric;
             if (c is Animator) return Tier1Kind.Animator;
+            if (c is Animation) return Tier1Kind.Animation;
             if (c is NavMeshAgent) return Tier1Kind.NavMeshAgent;
             if (c is AudioSource) return Tier1Kind.AudioSource;
             if (c is ParticleSystem) return Tier1Kind.ParticleSystem;
@@ -411,13 +493,13 @@ namespace Unbound.Runtime
                     if (chf != HideFlags.None) w.WriteU32((uint)chf);
 
                     compBuf.Reset();
-                    WriteTier1ComponentPayload(ctx, comp, kind, compBuf);
+                    WriteTier1ComponentPayload(ctx, compId, comp, kind, compBuf);
                     w.WriteLengthPrefixed(compBuf);
                 }
             }
         }
 
-        static void WriteTier1ComponentPayload(CaptureContext ctx, Component comp, Tier1Kind kind, BinWriter w)
+        static void WriteTier1ComponentPayload(CaptureContext ctx, uint compId, Component comp, Tier1Kind kind, BinWriter w)
         {
             switch (kind)
             {
@@ -475,6 +557,9 @@ namespace Unbound.Runtime
                 case Tier1Kind.Animator:
                     WriteAnimatorPayload(ctx, (Animator)comp, w);
                     break;
+                case Tier1Kind.Animation:
+                    WriteAnimationPayload(ctx, (Animation)comp, w);
+                    break;
                 case Tier1Kind.NavMeshAgent:
                     WriteNavMeshAgentPayload((NavMeshAgent)comp, w);
                     break;
@@ -486,6 +571,9 @@ namespace Unbound.Runtime
                     break;
                 case Tier1Kind.Terrain:
                     WriteTerrainPayload(ctx, (Terrain)comp, w);
+                    break;
+                case Tier1Kind.UIDocument:
+                    WriteUIDocumentPayload(ctx, compId, (UIDocument)comp, w);
                     break;
                 default:
                     break;
@@ -817,6 +905,52 @@ namespace Unbound.Runtime
                 w.Truncate(animDataStartPos);
                 w.WriteVarU32(0);
                 w.WriteVarU32(0);
+            }
+        }
+
+        static void WriteAnimationPayload(CaptureContext ctx, Animation anim, BinWriter w)
+        {
+            ctx.WriteObjectRef(w, anim.m_Animation);
+            w.WriteU8((byte)anim.m_WrapMode);
+            byte flags = 0;
+            if (anim.m_PlayAutomatically) flags |= 1 << 0;
+            if (anim.m_AnimatePhysics) flags |= 1 << 1;
+            w.WriteU8(flags);
+            w.WriteU8((byte)anim.m_CullingType);
+
+            var states = anim.SnapshotStates;
+            w.WriteVarU32((uint)states.Count);
+            for (int i = 0; i < states.Count; i++)
+            {
+                var s = states[i];
+                w.WriteVarU32(ctx.Tables.InternString(s.m_Name ?? ""));
+                ctx.WriteObjectRef(w, s.m_Clip);
+                ushort sf = 0;
+                if (s.m_Enabled) sf |= 1 << 0;
+                if (s.m_Playing) sf |= 1 << 1;
+                if (s.m_Fresh) sf |= 1 << 2;
+                if (s.m_EventsFromStart) sf |= 1 << 3;
+                if (s.m_Fading) sf |= 1 << 4;
+                if (s.m_StopWhenFaded) sf |= 1 << 5;
+                if (s.m_EndFade) sf |= 1 << 6;
+                if (s.m_WaitingInQueue) sf |= 1 << 7;
+                if (s.m_HasSyncedSpeed) sf |= 1 << 8;
+                if (s.m_Fading || s.m_FadeOutLength != 0f) sf |= 1 << 9;
+                w.WriteU16(sf);
+                w.WriteF64(s.m_Time);
+                w.WriteF64(s.m_BeginTime);
+                w.WriteF32(s.m_Weight);
+                w.WriteF32(s.m_Speed);
+                if (s.m_HasSyncedSpeed) w.WriteF32(s.m_SyncedSpeed);
+                w.WriteU8((byte)s.m_WrapMode);
+                w.WriteI32(s.m_Layer);
+                w.WriteU8((byte)s.m_BlendMode);
+                if ((sf & (1 << 9)) != 0)
+                {
+                    w.WriteF32(s.m_TargetWeight);
+                    w.WriteF32(s.m_FadeSpeed);
+                    w.WriteF32(s.m_FadeOutLength);
+                }
             }
         }
 
@@ -1443,6 +1577,13 @@ namespace Unbound.Runtime
                     }
                 }
             }
+            for (int i = 0; i < ctx.PendingAnimations.Count; i++)
+            {
+                var (anim, payload) = ctx.PendingAnimations[i];
+                if (anim == null || anim.m_Destroyed) continue;
+                var ar = new BinReader(payload, 0, payload.Length);
+                ApplyAnimationPayloadDeferred(ctx, anim, ref ar);
+            }
         }
 
         static void CollectPostCheckpointObjects(HashSet<int> expectedIds, List<GameObject> outExtra)
@@ -1831,6 +1972,15 @@ namespace Unbound.Runtime
                     }
                     break;
                 }
+                case Tier1Kind.Animation:
+                {
+                    // Defer applying legacy Animation states until AFTER Step 8 OnEngineEnable(),
+                    // which otherwise auto-starts playAutomatically clips or clears playback state.
+                    int rem = r.Remaining;
+                    byte[] copy = rem > 0 ? r.ReadBytes(rem).ToArray() : Array.Empty<byte>();
+                    ctx.PendingAnimations.Add(((Animation)comp, copy));
+                    break;
+                }
                 case Tier1Kind.NavMeshAgent:
                 {
                     var agent = (NavMeshAgent)comp;
@@ -1917,6 +2067,85 @@ namespace Unbound.Runtime
                     t.detailObjectDensity = r.ReadF32();
                     break;
                 }
+                case Tier1Kind.UIDocument:
+                {
+                    ApplyUIDocumentPayload(ctx, (UIDocument)comp, ref r);
+                    break;
+                }
+            }
+        }
+
+        static void ApplyAnimationPayloadDeferred(RestoreContext ctx, Animation anim, ref BinReader r)
+        {
+            anim.m_Animation = ctx.ReadObjectRef(ref r) as AnimationClip;
+            anim.m_WrapMode = (WrapMode)r.ReadU8();
+            byte flags = r.ReadU8();
+            anim.m_PlayAutomatically = (flags & (1 << 0)) != 0;
+            anim.m_AnimatePhysics = (flags & (1 << 1)) != 0;
+            anim.m_CullingType = (AnimationCullingType)r.ReadU8();
+
+            uint rawCount = r.ReadVarU32();
+            if (rawCount > (uint)MaxCollectionElements || rawCount > (uint)r.Remaining)
+                throw new System.IO.InvalidDataException($"Checkpoint Animation state count {rawCount} out of bounds.");
+
+            var liveStates = anim.SnapshotStates;
+            for (int i = 0; i < liveStates.Count; i++)
+            {
+                var ls = liveStates[i];
+                ls.m_Enabled = false;
+                ls.m_Playing = false;
+                ls.m_Fading = false;
+                ls.m_Weight = 0f;
+            }
+
+            bool anyEnabled = false;
+            for (int i = 0; i < (int)rawCount; i++)
+            {
+                string name = ctx.Tables.GetString(r.ReadVarU32());
+                var clip = ctx.ReadObjectRef(ref r) as AnimationClip;
+                ushort sf = r.ReadU16();
+                double time = r.ReadF64();
+                double beginTime = r.ReadF64();
+                float weight = r.ReadF32();
+                float speed = r.ReadF32();
+                bool hasSynced = (sf & (1 << 8)) != 0;
+                float syncedSpeed = hasSynced ? r.ReadF32() : 1f;
+                var wrap = (WrapMode)r.ReadU8();
+                int layer = r.ReadI32();
+                var blend = (AnimationBlendMode)r.ReadU8();
+                bool hasFade = (sf & (1 << 9)) != 0;
+                float targetWeight = hasFade ? r.ReadF32() : 0f;
+                float fadeSpeed = hasFade ? r.ReadF32() : 0f;
+                float fadeOutLen = hasFade ? r.ReadF32() : 0f;
+
+                var st = anim.GetOrCreateStateForRestore(clip, name);
+                if (st == null) continue;
+                st.m_Enabled = (sf & (1 << 0)) != 0;
+                st.m_Playing = (sf & (1 << 1)) != 0;
+                st.m_Fresh = (sf & (1 << 2)) != 0;
+                st.m_EventsFromStart = (sf & (1 << 3)) != 0;
+                st.m_Fading = (sf & (1 << 4)) != 0;
+                st.m_StopWhenFaded = (sf & (1 << 5)) != 0;
+                st.m_EndFade = (sf & (1 << 6)) != 0;
+                st.m_WaitingInQueue = (sf & (1 << 7)) != 0;
+                st.m_HasSyncedSpeed = hasSynced;
+                st.m_Time = time;
+                st.m_BeginTime = beginTime;
+                st.m_Weight = weight;
+                st.m_Speed = speed;
+                st.m_SyncedSpeed = syncedSpeed;
+                st.m_WrapMode = wrap;
+                st.m_Layer = layer;
+                st.m_BlendMode = blend;
+                st.m_TargetWeight = targetWeight;
+                st.m_FadeSpeed = fadeSpeed;
+                st.m_FadeOutLength = fadeOutLen;
+                if (st.m_Enabled) anyEnabled = true;
+            }
+
+            if (anyEnabled && anim.m_GameObject != null && anim.m_GameObject.ActiveInHierarchyNoThrow && anim.m_Enabled)
+            {
+                try { anim.Sample(); } catch (Exception) { }
             }
         }
 

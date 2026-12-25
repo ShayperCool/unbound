@@ -79,6 +79,21 @@ namespace UnityEngine.UIElements
             }
         }
 
+        internal void SetTextWithoutNotify(string value)
+        {
+            m_Text = value;
+            EnableInClassList(iconOnlyUssClassName, !m_IconImage.IsEmpty() && string.IsNullOrEmpty(text));
+            if (m_TextElement != null)
+            {
+                ((INotifyValueChanged<string>)this).SetValueWithoutNotify(string.Empty);
+                ((INotifyValueChanged<string>)m_TextElement).SetValueWithoutNotify(m_Text);
+            }
+            else
+            {
+                ((INotifyValueChanged<string>)this).SetValueWithoutNotify(m_Text);
+            }
+        }
+
         [Obsolete("onClick is obsolete. Use clicked instead (UnityUpgradable) -> clicked", true)]
         public event Action onClick
         {

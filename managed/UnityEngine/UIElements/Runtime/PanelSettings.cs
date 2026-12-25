@@ -346,6 +346,62 @@ namespace UnityEngine.UIElements
 
         public VisualElement rootVisualElement => m_RootVisualElement;
 
+        internal PanelSettings RawPanelSettings => m_PanelSettings;
+        internal VisualTreeAsset RawSourceAsset => sourceAsset;
+        internal float RawSortingOrder => m_SortingOrder;
+
+        /// <summary>Ensures UIDocument settings and visual tree are synchronized during PlayMode checkpoint
+        /// restore while preserving the existing live rootVisualElement, Panel, YogaNodes, and event
+        /// callbacks whenever possible.</summary>
+        internal void EnsureVisualTreeForRestore(PanelSettings targetSettings, VisualTreeAsset targetAsset, float targetOrder)
+        {
+            if (!isActiveAndEnabled)
+            {
+                if (m_RootVisualElement != null)
+                {
+                    RemoveFromHierarchy();
+                    m_RootVisualElement = null;
+                }
+                m_PanelSettings = targetSettings;
+                sourceAsset = targetAsset;
+                m_SortingOrder = targetOrder;
+                return;
+            }
+
+            bool assetChanged = !ReferenceEquals(sourceAsset, targetAsset);
+            bool settingsChanged = !ReferenceEquals(m_PanelSettings, targetSettings);
+            bool orderChanged = m_SortingOrder != targetOrder;
+
+            if (assetChanged)
+            {
+                sourceAsset = targetAsset;
+                m_PanelSettings = targetSettings;
+                m_SortingOrder = targetOrder;
+                RecreateUI();
+                ResolveRuntimePanel();
+                return;
+            }
+
+            if (m_RootVisualElement == null)
+            {
+                m_PanelSettings = targetSettings;
+                m_SortingOrder = targetOrder;
+                RecreateUI();
+                ResolveRuntimePanel();
+                return;
+            }
+
+            if (settingsChanged)
+                panelSettings = targetSettings;
+            if (orderChanged)
+                sortingOrder = targetOrder;
+            if (m_RootVisualElement.hierarchy.parent == null && (m_ParentUI != null || m_PanelSettings != null))
+            {
+                AddRootVisualElementToTree();
+                ResolveRuntimePanel();
+            }
+        }
+
         RuntimePanel m_RuntimePanel;
 
         /// <summary>The panel the document's root was first found on, when the document was enabled

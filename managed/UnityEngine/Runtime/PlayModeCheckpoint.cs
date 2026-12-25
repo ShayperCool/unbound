@@ -33,7 +33,7 @@ namespace Unbound.Runtime
     internal static partial class PlayModeCheckpoint
     {
         internal const uint SnapshotMagic = 0x4B434255; // "UBCK"
-        internal const ushort SnapshotVersion = 1;
+        internal const ushort SnapshotVersion = 2;
         internal const uint ReportMagic = 0x52434255; // "UBCR"
         internal const ushort ReportVersion = 1;
 
@@ -249,6 +249,14 @@ namespace Unbound.Runtime
                 m_Pos += byteCount;
             }
 
+            internal unsafe void WriteNativeBytes(void* src, int byteCount)
+            {
+                if (byteCount <= 0) return;
+                Ensure(byteCount);
+                new ReadOnlySpan<byte>(src, byteCount).CopyTo(m_Buf.AsSpan(m_Pos, byteCount));
+                m_Pos += byteCount;
+            }
+
             internal void WriteRawString(string s)
             {
                 if (string.IsNullOrEmpty(s)) { WriteVarU32(0); return; }
@@ -327,6 +335,14 @@ namespace Unbound.Runtime
                 if (byteCount <= 0) return;
                 Require(byteCount);
                 System.Buffer.BlockCopy(m_Buf, m_Pos, dst, 0, byteCount);
+                m_Pos += byteCount;
+            }
+
+            internal unsafe void CopyBytesToNative(void* dst, int byteCount)
+            {
+                if (byteCount <= 0) return;
+                Require(byteCount);
+                m_Buf.AsSpan(m_Pos, byteCount).CopyTo(new Span<byte>(dst, byteCount));
                 m_Pos += byteCount;
             }
 
@@ -780,7 +796,7 @@ namespace Unbound.Runtime
             var tablesWriter = new BinWriter(4096);
             tables.WriteTo(tablesWriter);
 
-            // 6. Assemble single contiguous UBCK v1 buffer.
+            // 6. Assemble single contiguous UBCK v2 buffer.
             const int HeaderSize = 64;
             uint tablesOffset = HeaderSize;
             uint tablesBytes = (uint)tablesWriter.Position;
@@ -990,12 +1006,6 @@ namespace Unbound.Runtime
             w.WriteF32(RenderSettings.reflectionIntensity);
             ctx.WriteObjectRef(w, RenderSettings.skybox);
             ctx.WriteObjectRef(w, RenderSettings.sun);
-
-            // Record active coroutine count at T0 for fidelity diagnostics.
-            uint activeCoroutines = (uint)Coroutines.ActiveCount;
-            w.WriteVarU32(activeCoroutines);
-            if (activeCoroutines > 0)
-                ctx.RecordSkipped("coroutine_runtime_handle", "UnityEngine.Coroutine", "Coroutines.Active", activeCoroutines);
         }
 
         static void RestoreGlobals(RestoreContext ctx, ref BinReader r)
@@ -1065,13 +1075,8 @@ namespace Unbound.Runtime
             RenderSettings.skybox = ctx.ReadObjectRef(ref r) as Material;
             RenderSettings.sun = ctx.ReadObjectRef(ref r) as Light;
 
-            uint capturedCoroutines = r.ReadVarU32();
-            int stoppedCoroutines = Coroutines.StopAllActive();
-            if (capturedCoroutines > 0 || stoppedCoroutines > 0)
-            {
-                ctx.Report.AddWarning(
-                    $"Stopped {stoppedCoroutines} active coroutine(s) on restore ({capturedCoroutines} active at checkpoint capture; C# iterator state machines are non-serializable).");
-            }
+            // Stop all post-T0 active coroutines cleanly before Tier 2 restores T0's active coroutines.
+            Coroutines.StopAllActive();
         }
     }
 }

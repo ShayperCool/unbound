@@ -9,6 +9,7 @@ using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
+using UnityEngine.UIElements;
 using Object = UnityEngine.Object;
 
 namespace Unbound.Runtime
@@ -60,6 +61,12 @@ namespace Unbound.Runtime
         const byte ValManagedObject = 41;
         const byte ValSkipped = 42;
         const byte ValLinkedList = 43;
+        const byte ValNativeArray = 44;
+        const byte ValNativeList = 45;
+        const byte ValYieldInstruction = 46;
+        const byte ValCoroutineRef = 47;
+        const byte ValVisualElementRef = 48;
+        const byte ValRestorableDelegate = 49;
 
         const int MaxGraphDepth = 64;
         const int MaxCollectionElements = 262_144;
@@ -93,7 +100,7 @@ namespace Unbound.Runtime
             internal readonly bool OwnsNativePointer;
             internal readonly bool HasNonSerializableRuntimeField;
 
-            internal TypePlan(Type type)
+            internal TypePlan(Type type, bool coroutineMode = false)
             {
                 var inst = new List<FieldInfo>();
                 var skippedInst = new List<SkippedFieldSpec>();
@@ -124,7 +131,20 @@ namespace Unbound.Runtime
                         try
                         {
                             fieldType = f.FieldType;
-                            skipReason = GetNonSerializableReason(fieldType, f);
+                            if (coroutineMode)
+                            {
+                                // Inside coroutine state machines/closures, only raw pointers/byrefs are
+                                // rejected statically; every other field's runtime value is validated
+                                // strictly at capture time so a null Task/Stream local does not falsely
+                                // reject a coroutine while a live one cleanly skips only that coroutine.
+                                skipReason = (fieldType.IsPointer || fieldType.IsByRef || fieldType.IsByRefLike)
+                                    ? "native_pointer_or_handle"
+                                    : null;
+                            }
+                            else
+                            {
+                                skipReason = GetNonSerializableReason(fieldType, f);
+                            }
                         }
                         catch (Exception)
                         {
@@ -150,14 +170,17 @@ namespace Unbound.Runtime
                 var stat = new List<FieldInfo>();
                 var skippedStat = new List<SkippedFieldSpec>();
                 var statMap = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
-                FieldInfo[] staticFields;
-                try
+                FieldInfo[] staticFields = Array.Empty<FieldInfo>();
+                if (!coroutineMode)
                 {
-                    staticFields = type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
-                }
-                catch (Exception)
-                {
-                    staticFields = Array.Empty<FieldInfo>();
+                    try
+                    {
+                        staticFields = type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                    }
+                    catch (Exception)
+                    {
+                        staticFields = Array.Empty<FieldInfo>();
+                    }
                 }
                 for (int i = 0; i < staticFields.Length; i++)
                 {
@@ -255,6 +278,8 @@ namespace Unbound.Runtime
             s_CollectionMethods.Clear();
             s_CachedStaticCandidateTypes = null;
             s_CachedStaticCandidateHash = null;
+            ClearCoroutineCaches();
+            ClearNativeCollectionCaches();
         }
 
         static (MethodInfo Clear, MethodInfo Add) GetCollectionMethods(Type closedCollectionType, string addMethodName, Type elemType)
@@ -372,8 +397,14 @@ namespace Unbound.Runtime
                 || t.FullName == "System.Net.Sockets.UdpClient"
                 || t.FullName == "System.IO.FileSystemWatcher")
                 return "io_or_network_handle";
-            if (typeof(Coroutine).IsAssignableFrom(t)
-                || typeof(AsyncOperation).IsAssignableFrom(t)
+            // Phase 2: live Coroutine handles and built-in YieldInstructions are captured natively.
+            if (t == typeof(Coroutine)
+                || t == typeof(WaitForFixedUpdate)
+                || t == typeof(WaitForEndOfFrame)
+                || t == typeof(WaitForSeconds)
+                || t == typeof(WaitForSecondsRealtime))
+                return null;
+            if (typeof(AsyncOperation).IsAssignableFrom(t)
                 || typeof(CustomYieldInstruction).IsAssignableFrom(t)
                 || typeof(YieldInstruction).IsAssignableFrom(t))
                 return "coroutine_or_async_op";
@@ -393,12 +424,16 @@ namespace Unbound.Runtime
             // are serialized as compact asset references via ObjRefAsset, so skip this check for Object subclasses.)
             if (!typeof(Object).IsAssignableFrom(t))
             {
+                if (IsNativeArrayType(t) || IsNativeListType(t))
+                {
+                    var elemType = t.GetGenericArguments()[0];
+                    return IsSafeNativeElementType(elemType) ? null : "native_engine_handle";
+                }
+
                 string fullName = t.FullName;
                 if (fullName != null)
                 {
-                    if (fullName.StartsWith("Unity.Collections.NativeArray", StringComparison.Ordinal)
-                        || fullName.StartsWith("Unity.Collections.NativeList", StringComparison.Ordinal)
-                        || fullName.StartsWith("Unity.Collections.NativeHashMap", StringComparison.Ordinal)
+                    if (fullName.StartsWith("Unity.Collections.NativeHashMap", StringComparison.Ordinal)
                         || fullName.StartsWith("Unity.Jobs.JobHandle", StringComparison.Ordinal)
                         || fullName.StartsWith("UnityEngine.Rendering.CommandBuffer", StringComparison.Ordinal)
                         || fullName.StartsWith("UnityEngine.Playables.PlayableGraph", StringComparison.Ordinal)
@@ -671,6 +706,10 @@ namespace Unbound.Runtime
         {
             var recBuf = new BinWriter(512);
 
+            // 0. Index live coroutines BEFORE scanning MonoBehaviours so any MonoBehaviour field holding
+            //    a Coroutine handle can encode ValCoroutineRef(cid).
+            IndexActiveCoroutines(ctx);
+
             // 1. MonoBehaviour instance fields (all MonoBehaviours on checkpointed GameObjects,
             //    including user scripts and UPM packages like UnityEngine.UI / TMPro!).
             //    Skip engine/UPM runtime-scheduler behaviours (e.g. DelayedActionManager) whose internal
@@ -784,6 +823,20 @@ namespace Unbound.Runtime
                 w.WriteBytes(staticEntries[i].Payload);
             }
 
+            // 4. Active coroutines (captured AFTER MonoBehaviours, Statics, and ScriptableObjects so
+            //    every shared managed object back-reference matches exact restore population order).
+            var coroutineEntries = CaptureActiveCoroutines(ctx);
+            w.WriteVarU32((uint)coroutineEntries.Count);
+            for (int i = 0; i < coroutineEntries.Count; i++)
+            {
+                var ce = coroutineEntries[i];
+                w.WriteVarU32(ce.Cid);
+                w.WriteVarU32(ce.OwnerCompId);
+                w.WriteVarU32(ce.MethodNameIdx);
+                w.WriteVarU32((uint)ce.Payload.Length);
+                w.WriteBytes(ce.Payload);
+            }
+
             // Write capture-time skipped-field summary + warnings for RestoreFidelityReport.
             w.WriteVarU32((uint)ctx.SkippedGroups.Count);
             for (int i = 0; i < ctx.SkippedGroups.Count; i++)
@@ -814,6 +867,7 @@ namespace Unbound.Runtime
 
             for (int i = 0; i < count; i++)
             {
+                if (ctx.InCoroutineCapture && ctx.CoroutineCaptureFailed) return 0;
                 object val;
                 try
                 {
@@ -821,6 +875,12 @@ namespace Unbound.Runtime
                 }
                 catch (Exception ex)
                 {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture("field_read_exception", SafeTypeName(fields[i].FieldType),
+                            $"{fields[i].DeclaringType?.Name}.{fields[i].Name}: {ex.Message}");
+                        return 0;
+                    }
                     ctx.RecordSkipped("field_read_exception", SafeTypeName(fields[i].FieldType),
                         $"{fields[i].DeclaringType?.Name}.{fields[i].Name}: {ex.Message}");
                     // Emit bit=1 + ValSkipped so restore leaves the field untouched rather than
@@ -838,6 +898,7 @@ namespace Unbound.Runtime
             uint written = 0;
             for (int i = 0; i < count; i++)
             {
+                if (ctx.InCoroutineCapture && ctx.CoroutineCaptureFailed) return written;
                 if ((bitset[i >> 3] & (1 << (i & 7))) == 0) continue;
                 if (ReferenceEquals(values[i], s_FieldReadFailedSentinel))
                 {
@@ -905,6 +966,7 @@ namespace Unbound.Runtime
 
         static void WriteValue(CaptureContext ctx, object val, Type declaredType, BinWriter w, int depth, string fieldPath)
         {
+            if (ctx.InCoroutineCapture && ctx.CoroutineCaptureFailed) return;
             if (val == null) { w.WriteU8(ValNull); return; }
             if (val is Object uo)
             {
@@ -915,6 +977,11 @@ namespace Unbound.Runtime
             }
             if (depth > MaxGraphDepth)
             {
+                if (ctx.InCoroutineCapture)
+                {
+                    ctx.FailCoroutineCapture("max_depth_exceeded", val.GetType().Name, fieldPath);
+                    return;
+                }
                 ctx.RecordSkipped("max_depth_exceeded", val.GetType().Name, fieldPath);
                 w.WriteU8(ValSkipped);
                 return;
@@ -981,12 +1048,84 @@ namespace Unbound.Runtime
                 return;
             }
 
+            // Phase 2: Live Coroutine handles (for MonoBehaviour fields and coroutine locals).
+            if (val is Coroutine co)
+            {
+                if (co.m_Ptr != IntPtr.Zero && ctx.CoroutineHandleToId.TryGetValue(co.m_Ptr, out uint cid))
+                {
+                    w.WriteU8(ValCoroutineRef);
+                    w.WriteVarU32(cid);
+                    return;
+                }
+                var resolvedCo = co.m_Ptr != IntPtr.Zero ? Coroutines.Find(co.m_Ptr) : null;
+                if (resolvedCo == null || resolvedCo.Done)
+                {
+                    // Finished or zeroed coroutine handle: safe to clear on coroutine restore or leave skipped.
+                    w.WriteU8(ctx.InCoroutineCapture ? ValNull : ValSkipped);
+                    return;
+                }
+                if (ctx.InCoroutineCapture)
+                {
+                    ctx.FailCoroutineCapture("untracked_coroutine_ref", nameof(Coroutine), fieldPath);
+                    return;
+                }
+                ctx.RecordSkipped("coroutine_or_async_op", nameof(Coroutine), fieldPath);
+                w.WriteU8(ValSkipped);
+                return;
+            }
+
+            // Phase 2: Built-in YieldInstructions (WaitForFixedUpdate, WaitForEndOfFrame, WaitForSeconds,
+            // WaitForSecondsRealtime, plus WaitUntil/WaitWhile inside coroutines).
+            if (TryWriteYieldInstructionValue(ctx, val, w, depth, fieldPath))
+                return;
+
+            // Phase 2: NativeArray<T> and NativeList<T> unmanaged bulk buffers.
+            if (TryWriteNativeContainer(ctx, val, rt, w, fieldPath))
+                return;
+
+            // Phase 2: Inside coroutine state machines, support single-cast restorable delegates
+            // and VisualElement references belonging to a captured UIDocument.
+            if (ctx.InCoroutineCapture)
+            {
+                if (val is Delegate del)
+                {
+                    w.WriteU8(ValRestorableDelegate);
+                    TryWriteRestorableDelegate(ctx, del, w, depth, fieldPath);
+                    return;
+                }
+                if (val is VisualElement ve)
+                {
+                    if (ctx.VisualElementPaths.TryGetValue(ve, out var veLoc))
+                    {
+                        w.WriteU8(ValVisualElementRef);
+                        w.WriteVarU32(veLoc.UiDocCompId);
+                        w.WriteVarU32((uint)veLoc.Path.Length);
+                        for (int p = 0; p < veLoc.Path.Length; p++)
+                            w.WriteVarU32((uint)veLoc.Path[p]);
+                        return;
+                    }
+                    ctx.FailCoroutineCapture("detached_visual_element", SafeTypeName(rt), fieldPath);
+                    return;
+                }
+            }
+
             string skip = GetNonSerializableReason(rt);
             if (skip != null)
             {
-                ctx.RecordSkipped(skip, SafeTypeName(rt), fieldPath);
-                w.WriteU8(ValSkipped);
-                return;
+                bool allowInCoroutine = ctx.InCoroutineCapture
+                    && (typeof(IEnumerator).IsAssignableFrom(rt) || typeof(CustomYieldInstruction).IsAssignableFrom(rt))
+                    && !typeof(AsyncOperation).IsAssignableFrom(rt);
+                if (!allowInCoroutine)
+                {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture(skip, SafeTypeName(rt), fieldPath);
+                        return;
+                    }
+                    ctx.RecordSkipped(skip, SafeTypeName(rt), fieldPath);
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
             }
 
             // Struct (value type): serialized inline using its TypeSchema.
@@ -995,21 +1134,34 @@ namespace Unbound.Runtime
             // safely reconstructed with null delegates/pointers — skip them cleanly.
             if (rt.IsValueType)
             {
-                var plan = GetTypePlan(rt);
-                if (plan.HasNonSerializableRuntimeField && !IsUserGameScriptType(rt))
+                var plan = ctx.InCoroutineCapture ? GetCoroutineTypePlan(rt) : GetTypePlan(rt);
+                if (ctx.InCoroutineCapture)
                 {
-                    string reason = plan.OwnsNativePointer ? "native_pointer_or_handle"
-                        : (plan.SkippedInstanceFields.Length > 0 ? plan.SkippedInstanceFields[0].SkipReason : "runtime_handle");
-                    ctx.RecordSkipped(reason, SafeTypeName(rt), fieldPath);
-                    w.WriteU8(ValSkipped);
-                    return;
+                    if (plan.SkippedInstanceFields.Length > 0)
+                    {
+                        ctx.FailCoroutineCapture(plan.SkippedInstanceFields[0].SkipReason, SafeTypeName(rt),
+                            $"{fieldPath}.{plan.SkippedInstanceFields[0].FieldName}");
+                        return;
+                    }
                 }
-                for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
-                    ctx.RecordSkipped(plan.SkippedInstanceFields[s].SkipReason,
-                        plan.SkippedInstanceFields[s].TypeName, $"{rt.Name}.{plan.SkippedInstanceFields[s].FieldName}");
+                else
+                {
+                    if (plan.HasNonSerializableRuntimeField && !IsUserGameScriptType(rt))
+                    {
+                        string reason = plan.OwnsNativePointer ? "native_pointer_or_handle"
+                            : (plan.SkippedInstanceFields.Length > 0 ? plan.SkippedInstanceFields[0].SkipReason : "runtime_handle");
+                        ctx.RecordSkipped(reason, SafeTypeName(rt), fieldPath);
+                        w.WriteU8(ValSkipped);
+                        return;
+                    }
+                    for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
+                        ctx.RecordSkipped(plan.SkippedInstanceFields[s].SkipReason,
+                            plan.SkippedInstanceFields[s].TypeName, $"{rt.Name}.{plan.SkippedInstanceFields[s].FieldName}");
+                }
                 uint schemaId = ctx.Tables.InternSchema(rt, isStatic: false, plan.InstanceFields);
                 var sub = new BinWriter(64);
                 WriteFieldBag(ctx, val, plan.InstanceFields, sub, depth);
+                if (ctx.InCoroutineCapture && ctx.CoroutineCaptureFailed) return;
                 w.WriteU8(ValStruct);
                 w.WriteVarU32(schemaId);
                 w.WriteLengthPrefixed(sub);
@@ -1024,6 +1176,11 @@ namespace Unbound.Runtime
                 var prePlan = GetTypePlan(rt);
                 if (prePlan.OwnsNativePointer)
                 {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture("native_pointer_or_handle", SafeTypeName(rt), fieldPath);
+                        return;
+                    }
                     ctx.RecordSkipped("native_pointer_or_handle", SafeTypeName(rt), fieldPath);
                     w.WriteU8(ValSkipped);
                     return;
@@ -1045,6 +1202,11 @@ namespace Unbound.Runtime
                 var arr = (Array)val;
                 if (arr.Length > MaxCollectionElements)
                 {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture("collection_too_large", rt.Name, $"{fieldPath} (len={arr.Length})");
+                        return;
+                    }
                     ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (len={arr.Length})");
                     w.WriteU8(ValSkipped);
                     return;
@@ -1055,18 +1217,33 @@ namespace Unbound.Runtime
                 var gdef = rt.GetGenericTypeDefinition();
                 if (gdef == typeof(List<>) && ((IList)val).Count > MaxCollectionElements)
                 {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture("collection_too_large", rt.Name, $"{fieldPath} (count={((IList)val).Count})");
+                        return;
+                    }
                     ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={((IList)val).Count})");
                     w.WriteU8(ValSkipped);
                     return;
                 }
                 if (gdef == typeof(Dictionary<,>) && ((IDictionary)val).Count > MaxCollectionElements)
                 {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture("collection_too_large", rt.Name, $"{fieldPath} (count={((IDictionary)val).Count})");
+                        return;
+                    }
                     ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={((IDictionary)val).Count})");
                     w.WriteU8(ValSkipped);
                     return;
                 }
                 if ((gdef == typeof(HashSet<>) || gdef == typeof(LinkedList<>)) && val is ICollection col && col.Count > MaxCollectionElements)
                 {
+                    if (ctx.InCoroutineCapture)
+                    {
+                        ctx.FailCoroutineCapture("collection_too_large", rt.Name, $"{fieldPath} (count={col.Count})");
+                        return;
+                    }
                     ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={col.Count})");
                     w.WriteU8(ValSkipped);
                     return;
@@ -1075,6 +1252,7 @@ namespace Unbound.Runtime
 
             uint mId = ctx.NextManagedId++;
             ctx.ManagedObjIds[val] = mId;
+            ctx.TrackCoroutineManagedObject(val);
 
             // Arrays
             if (rt.IsArray)
@@ -1194,13 +1372,26 @@ namespace Unbound.Runtime
 
             // Arbitrary managed class (plain C# state objects, Queue<T>, Stack<T>, user data classes, etc.)
             {
-                var plan = GetTypePlan(rt);
-                for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
-                    ctx.RecordSkipped(plan.SkippedInstanceFields[s].SkipReason,
-                        plan.SkippedInstanceFields[s].TypeName, $"{rt.Name}.{plan.SkippedInstanceFields[s].FieldName}");
+                var plan = ctx.InCoroutineCapture ? GetCoroutineTypePlan(rt) : GetTypePlan(rt);
+                if (ctx.InCoroutineCapture)
+                {
+                    if (plan.SkippedInstanceFields.Length > 0)
+                    {
+                        ctx.FailCoroutineCapture(plan.SkippedInstanceFields[0].SkipReason, SafeTypeName(rt),
+                            $"{fieldPath}.{plan.SkippedInstanceFields[0].FieldName}");
+                        return;
+                    }
+                }
+                else
+                {
+                    for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
+                        ctx.RecordSkipped(plan.SkippedInstanceFields[s].SkipReason,
+                            plan.SkippedInstanceFields[s].TypeName, $"{rt.Name}.{plan.SkippedInstanceFields[s].FieldName}");
+                }
                 uint schemaId = ctx.Tables.InternSchema(rt, isStatic: false, plan.InstanceFields);
                 var sub = new BinWriter(128);
                 WriteFieldBag(ctx, val, plan.InstanceFields, sub, depth);
+                if (ctx.InCoroutineCapture && ctx.CoroutineCaptureFailed) return;
                 w.WriteU8(ValManagedObject);
                 w.WriteVarU32(mId);
                 w.WriteVarU32(schemaId);
@@ -1305,7 +1496,11 @@ namespace Unbound.Runtime
                 staticRecords[i] = (schemaId, payload);
             }
 
-            // 4. Read capture-time skipped-field summary & warnings into RestoreReport.
+            // 4. Parse and pre-allocate active Coroutine shells so MonoBehaviour/Static/SO fields
+            //    holding ValCoroutineRef(cid) bind to the live restored Coroutine handles!
+            var coroutineRecords = ParseAndPreallocateCoroutines(ctx, ref r);
+
+            // 5. Read capture-time skipped-field summary & warnings into RestoreReport.
             if (!r.AtEnd)
             {
                 int skipCount = (int)r.ReadVarU32();
@@ -1325,7 +1520,7 @@ namespace Unbound.Runtime
                     ctx.Report.AddWarning(ctx.Tables.GetString(r.ReadVarU32()));
             }
 
-            // 5. Apply MonoBehaviour instance fields
+            // 6. Apply MonoBehaviour instance fields
             for (int i = 0; i < mbRecords.Length; i++)
             {
                 var rec = mbRecords[i];
@@ -1344,11 +1539,9 @@ namespace Unbound.Runtime
                 }
             }
 
-            // 6. Apply Static fields BEFORE ScriptableObject fields — matching CaptureTier2 order
-            //    (MonoBehaviours -> Statics -> ScriptableObjects) so any managed object first reached
-            //    from a static field is registered in ctx.ManagedObjects before a ScriptableObject
-            //    resolves a ValManagedBackRef to it! (ScriptableObject shells are already in
-            //    ctx.ManagedObjects from Step 2.)
+            // 7. Apply Static fields BEFORE ScriptableObject fields — matching CaptureTier2 order
+            //    (MonoBehaviours -> Statics -> ScriptableObjects -> Coroutines) so every ValManagedBackRef
+            //    resolves deterministically!
             if ((ctx.Flags & FlagIncludeStatics) != 0)
             {
                 for (int i = 0; i < staticRecords.Length; i++)
@@ -1360,7 +1553,7 @@ namespace Unbound.Runtime
                 }
             }
 
-            // 7. Apply ScriptableObject fields
+            // 8. Apply ScriptableObject fields
             if ((ctx.Flags & FlagIncludeScriptableObjects) != 0)
             {
                 for (int i = 0; i < soRecords.Length; i++)
@@ -1372,6 +1565,14 @@ namespace Unbound.Runtime
                     ctx.Report.Tier2ScriptableObjectsRestored++;
                     ctx.Report.Tier2FieldsRestored += applied;
                 }
+            }
+
+            // 9. Populate active Coroutine state machines & enqueue in exact captured resume order.
+            //    Use a separate schema field cache so coroutine-mode plans never pollute normal plans.
+            if (coroutineRecords.Length > 0)
+            {
+                var coroFieldCache = new FieldInfo[ctx.Tables.Schemas.Length][];
+                PopulateAndEnqueueCoroutines(ctx, coroutineRecords, coroFieldCache, schemaStaticCache);
             }
         }
 
@@ -1386,7 +1587,9 @@ namespace Unbound.Runtime
             var resolved = new FieldInfo[schema.FieldNames.Length];
             if (targetType != null)
             {
-                var plan = GetTypePlan(targetType);
+                var plan = (!isStatic && ctx.InCoroutineRestore)
+                    ? GetCoroutineTypePlan(targetType)
+                    : GetTypePlan(targetType);
                 var lookup = isStatic ? plan.StaticByName : plan.InstanceByName;
                 for (int i = 0; i < schema.FieldNames.Length; i++)
                     lookup.TryGetValue(schema.FieldNames[i], out resolved[i]);
@@ -1957,6 +2160,45 @@ namespace Unbound.Runtime
                     ctx.ManagedObjects[mId] = instance;
                     ApplyFieldBag(ctx, instance, schemaId, isStatic: false, ref sub, instCache, statCache);
                     return instance;
+                }
+                case ValNativeArray:
+                    return ReadNativeArrayValue(ctx, ref r, existingTarget, out wasSkipped);
+                case ValNativeList:
+                    return ReadNativeListValue(ctx, ref r, existingTarget, out wasSkipped);
+                case ValYieldInstruction:
+                    return ReadYieldInstructionValue(ctx, ref r, instCache, statCache, out wasSkipped);
+                case ValCoroutineRef:
+                {
+                    uint cid = r.ReadVarU32();
+                    if (ctx.RestoredCoroutines.TryGetValue(cid, out var co))
+                        return co;
+                    if (ctx.InCoroutineRestore)
+                    {
+                        wasSkipped = true;
+                        return null;
+                    }
+                    // The referenced coroutine was skipped during capture/restore; clear the handle
+                    // to null so game scripts don't think a stopped coroutine is still running.
+                    return null;
+                }
+                case ValVisualElementRef:
+                {
+                    uint uiDocCompId = r.ReadVarU32();
+                    uint rawPathLen = r.ReadVarU32();
+                    if (rawPathLen > (uint)MaxUiTreeDepth || rawPathLen > (uint)r.Remaining)
+                        throw new InvalidDataException($"Checkpoint VisualElement path length {rawPathLen} out of bounds.");
+                    int[] path = rawPathLen == 0 ? Array.Empty<int>() : new int[rawPathLen];
+                    for (int i = 0; i < path.Length; i++)
+                        path[i] = (int)r.ReadVarU32();
+                    var ve = ResolveVisualElementByPath(ctx, uiDocCompId, path);
+                    if (ve == null) { wasSkipped = true; return null; }
+                    return ve;
+                }
+                case ValRestorableDelegate:
+                {
+                    var del = ReadRestorableDelegate(ctx, ref r, instCache, statCache);
+                    if (del == null) { wasSkipped = true; return null; }
+                    return del;
                 }
                 default:
                     throw new InvalidDataException($"Unknown Tier 2 value tag {tag}.");

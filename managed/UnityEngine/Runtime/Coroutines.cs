@@ -28,6 +28,48 @@ namespace Unbound.Runtime
         int m_WaitFrame;
         internal int m_WaitVersion;
 
+        internal object Waiting => m_Waiting;
+        internal FrameTimedWait Timed => m_Timed;
+        internal int WaitFrame => m_WaitFrame;
+
+        /// <summary>Snapshots the active IEnumerator call stack from bottom (Root) to top (active).
+        /// Called ONLY during explicit PlayMode checkpoint capture (zero per-frame overhead).</summary>
+        internal IEnumerator[] SnapshotStack()
+        {
+            if (Top == null) return Array.Empty<IEnumerator>();
+            if (m_Nested == null || m_Nested.Count == 0)
+                return new[] { Top };
+            var nestedArr = m_Nested.ToArray(); // top-of-nested to bottom (Root)
+            var result = new IEnumerator[nestedArr.Length + 1];
+            for (int i = 0; i < nestedArr.Length; i++)
+                result[i] = nestedArr[nestedArr.Length - 1 - i];
+            result[nestedArr.Length] = Top;
+            return result;
+        }
+
+        /// <summary>Restores the IEnumerator call stack and wait condition on a freshly allocated shell.
+        /// Called ONLY during explicit PlayMode checkpoint restore.</summary>
+        internal void RestoreRuntimeState(IEnumerator[] stack, object waiting, FrameTimedWait timed, int waitFrame)
+        {
+            Root = stack[0];
+            Top = stack[stack.Length - 1];
+            if (stack.Length > 1)
+            {
+                m_Nested ??= new Stack<IEnumerator>(stack.Length - 1);
+                m_Nested.Clear();
+                for (int i = 0; i < stack.Length - 1; i++)
+                    m_Nested.Push(stack[i]);
+            }
+            else
+            {
+                m_Nested?.Clear();
+            }
+            m_Waiting = waiting;
+            m_Timed = timed;
+            m_WaitFrame = waitFrame;
+            m_WaitVersion++;
+        }
+
         internal void PushNested(IEnumerator nested)
         {
             (m_Nested ??= new Stack<IEnumerator>(2)).Push(Top);
@@ -407,6 +449,51 @@ namespace Unbound.Runtime
 
         internal static int ActiveCount => s_Running.CountValue;
 
+        /// <summary>Snapshots all currently active coroutines in exact scheduler resume order (Head -> Tail).
+        /// Called ONLY during explicit PlayMode checkpoint capture (zero per-frame overhead).</summary>
+        internal static void SnapshotActive(List<CoroutineState> dst)
+        {
+            dst.Clear();
+            for (var c = s_Running.Head; c != null; c = c.Next)
+            {
+                if (!c.Done) dst.Add(c);
+            }
+        }
+
+        /// <summary>Allocates a CoroutineState shell + native handle for PlayMode checkpoint restore
+        /// without stepping or enqueuing it yet.</summary>
+        internal static Coroutine CreateRestoredShell(MonoBehaviour owner, string methodName, out CoroutineState state)
+        {
+            state = new CoroutineState
+            {
+                Owner = owner,
+                MethodName = methodName,
+                NativeAlive = true,
+            };
+            lock (s_HandleLock)
+            {
+                state.Handle = new IntPtr(s_NextHandle++);
+                state.ManagedAlive = true;
+                s_ByPtr[state.Handle] = state;
+            }
+            return Coroutine.Create(state.Handle);
+        }
+
+        /// <summary>Enqueues a populated restored CoroutineState into the live scheduler tail to preserve
+        /// exact captured resume order.</summary>
+        internal static void EnqueueRestored(CoroutineState state)
+        {
+            if (state == null || state.Done) return;
+            s_Running.AppendTail(state);
+        }
+
+        /// <summary>Cleans up an unused restored shell if deserialization of that coroutine failed.</summary>
+        internal static void DiscardRestoredShell(CoroutineState state)
+        {
+            if (state == null) return;
+            state.Finish();
+        }
+
         internal static int StopAllActive()
         {
             int count = 0;
@@ -621,6 +708,11 @@ namespace Unbound.Runtime
 
         /// <summary>Starts now; safe off the main thread (an awaitable may be created there).</summary>
         internal static FrameTimedWait Start(float seconds) => new FrameTimedWait(Time.s_FrameCount, Time.s_Time + seconds);
+
+        internal static FrameTimedWait FromAbsolute(int frame, double until) => new FrameTimedWait(frame, until);
+
+        internal int Frame => m_Frame;
+        internal double Until => m_Until;
 
         internal bool IsOver => Time.s_FrameCount > m_Frame && Time.s_Time >= m_Until;
     }
@@ -856,6 +948,12 @@ namespace UnityEngine
 
         float m_WaitUntilTime = -1f;
 
+        internal float WaitUntilTime
+        {
+            get => m_WaitUntilTime;
+            set => m_WaitUntilTime = value;
+        }
+
         public override bool keepWaiting
         {
             get
@@ -885,6 +983,19 @@ namespace UnityEngine
         readonly Action m_TimeoutCallback;
         readonly WaitTimeoutMode m_TimeoutMode;
         readonly double m_MaxExecutionTime = -1;
+
+        internal Func<bool> Predicate => m_Predicate;
+        internal Action TimeoutCallback => m_TimeoutCallback;
+        internal WaitTimeoutMode TimeoutMode => m_TimeoutMode;
+        internal double MaxExecutionTime => m_MaxExecutionTime;
+
+        internal WaitUntil(Func<bool> predicate, Action timeoutCallback, WaitTimeoutMode timeoutMode, double maxExecutionTime)
+        {
+            m_Predicate = predicate;
+            m_TimeoutCallback = timeoutCallback;
+            m_TimeoutMode = timeoutMode;
+            m_MaxExecutionTime = maxExecutionTime;
+        }
 
         public override bool keepWaiting
         {
@@ -918,6 +1029,19 @@ namespace UnityEngine
         readonly Action m_TimeoutCallback;
         readonly WaitTimeoutMode m_TimeoutMode;
         readonly double m_MaxExecutionTime = -1;
+
+        internal Func<bool> Predicate => m_Predicate;
+        internal Action TimeoutCallback => m_TimeoutCallback;
+        internal WaitTimeoutMode TimeoutMode => m_TimeoutMode;
+        internal double MaxExecutionTime => m_MaxExecutionTime;
+
+        internal WaitWhile(Func<bool> predicate, Action timeoutCallback, WaitTimeoutMode timeoutMode, double maxExecutionTime)
+        {
+            m_Predicate = predicate;
+            m_TimeoutCallback = timeoutCallback;
+            m_TimeoutMode = timeoutMode;
+            m_MaxExecutionTime = maxExecutionTime;
+        }
 
         public override bool keepWaiting
         {
