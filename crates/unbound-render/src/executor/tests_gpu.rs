@@ -5470,9 +5470,11 @@ SubShader {
         renderer.read_pixels(rt_h, [4, 4, 1, 1], false).unwrap(),
         vec![255, 0, 0, 255]
     );
-    assert!(renderer.resources.materials[&mat_h]
-        .empty_tagged_passes
-        .contains(&shadow_tags_id));
+    assert!(
+        renderer.resources.materials[&mat_h]
+            .empty_tagged_passes
+            .contains(&shadow_tags_id)
+    );
 
     // 3. Control: updating material to a shader with a ShadowCaster pass clears empty_tagged_passes
     //    and renders green.
@@ -5483,9 +5485,11 @@ SubShader {
             ..Default::default()
         },
     ));
-    assert!(renderer.resources.materials[&mat_h]
-        .empty_tagged_passes
-        .is_empty());
+    assert!(
+        renderer.resources.materials[&mat_h]
+            .empty_tagged_passes
+            .is_empty()
+    );
     renderer.execute(make_tagged_batch("ShadowCaster"));
     renderer.flush_deferred();
     assert_eq!(

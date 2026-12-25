@@ -356,7 +356,9 @@ fn decodes_color_mapped_tga() {
     // Unity's order is bottom-up too.
     assert_eq!(
         tex.mips[0].data,
-        [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255]
+        [
+            255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255
+        ]
     );
 }
 
@@ -445,10 +447,11 @@ fn convolved_byte_cubes_stay_bytes() {
         // box-filtered one.
         let corner = &tex.mips[4 * 4 + 1].data;
         assert_ne!(&corner[..3], &plain.mips[4 * 4 + 1].data[..3]);
-        assert!(tex
-            .mips
-            .iter()
-            .all(|m| m.data.chunks(4).all(|p| p[3] == 255)));
+        assert!(
+            tex.mips
+                .iter()
+                .all(|m| m.data.chunks(4).all(|p| p[3] == 255))
+        );
     }
     let flat = byte_cube(1, 1, 0);
     assert_eq!(flat.mips.len(), 6);
@@ -591,11 +594,12 @@ fn cubemap_faces_are_compressed_top_down() {
         .import(Path::new("Crunched.png"), &bytes, &crunched)
         .unwrap();
     assert!(tex.blocks.is_none() && tex.crunched.is_none());
-    assert!(tex
-        .approximation
-        .as_deref()
-        .unwrap()
-        .contains("Crunch-compressed cubemaps"));
+    assert!(
+        tex.approximation
+            .as_deref()
+            .unwrap()
+            .contains("Crunch-compressed cubemaps")
+    );
     assert!(near(&tex.mips[0].data[..4], bottom));
 
     // Faces that are not a multiple of 4 texels are unmeasured: uncompressed, with the warning
@@ -607,11 +611,12 @@ fn cubemap_faces_are_compressed_top_down() {
         .unwrap();
     assert_eq!(tex.width, 2);
     assert!(tex.blocks.is_none());
-    assert!(tex
-        .approximation
-        .as_deref()
-        .unwrap()
-        .contains("not a multiple of 4"));
+    assert!(
+        tex.approximation
+            .as_deref()
+            .unwrap()
+            .contains("not a multiple of 4")
+    );
 
     // Floats: BC6H, the pixels kept as they were.
     let data: Vec<f32> = (0..48 * 8)
@@ -655,12 +660,13 @@ fn a_baked_reflection_imports_as_a_convolved_cubemap() {
     );
     assert_eq!(tex.mips.len(), 6 * 7);
     for mip in &tex.mips {
-        assert!(mip
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|c| f32::from_le_bytes(*c).is_finite()));
+        assert!(
+            mip.data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|c| f32::from_le_bytes(*c).is_finite())
+        );
     }
 }
 
@@ -774,11 +780,13 @@ fn compressed_mips_decode_close_to_the_pixels() {
     }
     // Not divisible by 4: left uncompressed.
     let odd = png(6, 6, |_, _| [1, 2, 3, 255]);
-    assert!(importer
-        .import(Path::new("Assets/o.png"), &odd, &meta)
-        .unwrap()
-        .bc7
-        .is_none());
+    assert!(
+        importer
+            .import(Path::new("Assets/o.png"), &odd, &meta)
+            .unwrap()
+            .bc7
+            .is_none()
+    );
 }
 
 #[test]
@@ -2072,11 +2080,13 @@ fn automatic_crunch_selection_is_scoped_even_when_high_quality_ignores_the_flag(
         .import(Path::new("Assets/t.png"), &bytes, &meta)
         .unwrap();
     assert!(unmeasured.blocks.is_none());
-    assert!(unmeasured
-        .approximation
-        .as_ref()
-        .unwrap()
-        .contains("this release"));
+    assert!(
+        unmeasured
+            .approximation
+            .as_ref()
+            .unwrap()
+            .contains("this release")
+    );
     importer.project.encoders = unbound_compat::TextureCompressionRules::for_version(
         unbound_compat::UnityVersion::new(6000, 0, 71),
     );
@@ -2366,10 +2376,12 @@ fn hdr_size_fallbacks_filter_before_encoding_rgb_or_rgbm_bytes() {
             assert!(texture.blocks.is_none() && texture.crunched.is_none());
             if channels == 3 {
                 assert!(!texture.has_alpha);
-                assert!(texture
-                    .mips
-                    .iter()
-                    .all(|m| m.data.chunks_exact(4).all(|p| p[3] == 255)));
+                assert!(
+                    texture
+                        .mips
+                        .iter()
+                        .all(|m| m.data.chunks_exact(4).all(|p| p[3] == 255))
+                );
             }
             assert_eq!(
                 texture.reported_format(),
@@ -2478,7 +2490,7 @@ fn a_bc6h_imports_pixels_are_its_decoded_blocks() {
 /// inputs.
 #[test]
 fn tree_maps_join_the_texture_cache_key() {
-    use crate::speedtree9_textures::{test_tree, TreeTextures};
+    use crate::speedtree9_textures::{TreeTextures, test_tree};
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("unbound-tree-maps-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -3674,10 +3686,12 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
         TextureSourceHeader::from_texture(&bypassed_etc2).has_alpha,
         TextureSourceHeader::from_texture(&exact_etc2).has_alpha
     );
-    assert!(bypassed_etc2.mips[0]
-        .data
-        .chunks_exact(4)
-        .all(|p| p[3] == 255));
+    assert!(
+        bypassed_etc2.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[3] == 255)
+    );
 
     // 2b. Android ETC2_RGBA1 punchthrough alpha: alpha < 128 -> [0,0,0,0], >= 128 -> a=255.
     let meta_etc2_rgba1 = unbound_yaml::parse_value(
@@ -3731,10 +3745,12 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     .unwrap();
     assert_eq!(astc_sc.reported_format(), Some(50));
     assert_eq!(astc_sc.gpu_channel(), None);
-    assert!(astc_sc.mips[0]
-        .data
-        .chunks_exact(4)
-        .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
+    assert!(
+        astc_sc.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
+    );
     let meta_single_alpha = unbound_yaml::parse_value(
         "TextureImporter:\n\
          \x20 serializedVersion: 13\n\
@@ -3762,10 +3778,12 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     .unwrap();
     assert_eq!(astc_alpha.reported_format(), Some(50));
     assert_eq!(astc_alpha.gpu_channel(), None);
-    assert!(astc_alpha.mips[0]
-        .data
-        .chunks_exact(4)
-        .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
+    assert!(
+        astc_alpha.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
+    );
     assert_eq!(astc_alpha.mips[0].data[3], 96);
     assert_eq!(astc_alpha.mips[0].data[16 * 4 + 3], 255);
 
@@ -3791,10 +3809,12 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
         TextureSourceHeader::from_texture(&eac_sc).has_alpha,
         TextureSourceHeader::from_texture(&exact_eac_sc).has_alpha
     );
-    assert!(eac_sc.mips[0]
-        .data
-        .chunks_exact(4)
-        .all(|p| p[1] == 0 && p[2] == 0 && p[3] == 255));
+    assert!(
+        eac_sc.mips[0]
+            .data
+            .chunks_exact(4)
+            .all(|p| p[1] == 0 && p[2] == 0 && p[3] == 255)
+    );
 
     // 4. Android ETC2_RGBA8 Crunch: bypass skips Crunch encode/transcode and keeps format 65.
     let meta_crunch = unbound_yaml::parse_value(

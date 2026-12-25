@@ -17,7 +17,7 @@
 //! The pseudo-random tables come from a fixed xorshift128 sequence, so the result is the same on
 //! every run. Only the solid-angle weights of the second path differ by a fraction of a percent:
 //! they use an exact reciprocal square root.
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use std::sync::OnceLock;
