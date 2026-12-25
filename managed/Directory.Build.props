@@ -5,6 +5,7 @@
          CARGO_TARGET_DIR is set (e.g. tools/build.py or parallel builds), isolate managed
          intermediates under that target directory so concurrent builds never race on obj/. -->
     <_UnboundCargoTargetDir Condition="'$(CARGO_TARGET_DIR)' != ''">$([MSBuild]::NormalizeDirectory('$([System.IO.Path]::Combine('$(MSBuildThisFileDirectory)..', '$(CARGO_TARGET_DIR)'))'))</_UnboundCargoTargetDir>
+    <_UnboundExplicitTarget Condition="'$(UnboundTarget)' != ''">true</_UnboundExplicitTarget>
     <UnboundTarget Condition="'$(UnboundTarget)' == '' and '$(_UnboundCargoTargetDir)' != ''">$(_UnboundCargoTargetDir)managed-build/</UnboundTarget>
     <UnboundTarget Condition="'$(UnboundTarget)' == ''">$(MSBuildThisFileDirectory)../target/managed-build/</UnboundTarget>
     <_UnboundIsNoStubs>false</_UnboundIsNoStubs>
@@ -13,7 +14,11 @@
     <UnboundProjectDirName Condition="'$(_UnboundIsNoStubs)' == 'true'">$(UnboundNoStubsDirName)</UnboundProjectDirName>
     <UnboundProjectDirName Condition="'$(UnboundProjectDirName)' == ''">$(MSBuildProjectName)</UnboundProjectDirName>
     <BaseIntermediateOutputPath>$(UnboundTarget)obj/$(UnboundProjectDirName)/</BaseIntermediateOutputPath>
-    <BaseOutputPath>$(UnboundTarget)bin/$(UnboundProjectDirName)/</BaseOutputPath>
+    <!-- Keep *.Tests bin/ inside the checkout's target/managed-build/ unless UnboundTarget was
+         passed explicitly: managed test suites walk AppContext.BaseDirectory upwards to locate
+         repository files (Cargo.toml, AGENTS.md, managed/, tests/). -->
+    <BaseOutputPath Condition="'$(_UnboundExplicitTarget)' != 'true' and $(MSBuildProjectName.EndsWith('.Tests'))">$(MSBuildThisFileDirectory)../target/managed-build/bin/$(UnboundProjectDirName)/</BaseOutputPath>
+    <BaseOutputPath Condition="'$(BaseOutputPath)' == ''">$(UnboundTarget)bin/$(UnboundProjectDirName)/</BaseOutputPath>
     <TargetFramework>net10.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>

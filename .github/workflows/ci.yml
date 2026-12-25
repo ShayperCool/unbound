@@ -156,6 +156,13 @@ jobs:
           t2="$(CARGO_TARGET_DIR=/tmp/unbound-ci-target-b dotnet msbuild managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj -getProperty:UnboundTarget | tail -n 1)"
           test "$t1" = "/tmp/unbound-ci-target-a/managed-build/"
           test "$t2" = "/tmp/unbound-ci-target-b/managed-build/"
+          obj="$(CARGO_TARGET_DIR=/tmp/unbound-ci-target-a dotnet msbuild managed/Unbound.ApiTools.Tests/Unbound.ApiTools.Tests.csproj -getProperty:BaseIntermediateOutputPath | tail -n 1)"
+          bin="$(CARGO_TARGET_DIR=/tmp/unbound-ci-target-a dotnet msbuild managed/Unbound.ApiTools.Tests/Unbound.ApiTools.Tests.csproj -getProperty:BaseOutputPath | tail -n 1)"
+          test "$obj" = "/tmp/unbound-ci-target-a/managed-build/obj/Unbound.ApiTools.Tests/"
+          case "$bin" in
+            */target/managed-build/bin/Unbound.ApiTools.Tests/) ;;
+            *) echo "unexpected test BaseOutputPath: $bin" >&2; exit 1 ;;
+          esac
 
       - name: Build unbound (release)
         env:
