@@ -140,4 +140,146 @@ namespace Old
         }
         finally { Directory.Delete(root, recursive: true); }
     }
+
+    const string ObsoleteTarget = @"
+using System;
+using UnityEngine.Scripting.APIUpdating;
+namespace Unity.Obsolete
+{
+    public enum AnimatorUpdateMode
+    {
+        Normal = 0,
+        Fixed = 1,
+        [Obsolete(""AnimatorUpdateMode.AnimatePhysics has been deprecated. Use AnimatorUpdateMode.Fixed instead (UnityUpgradable) -> Fixed"", true)]
+        AnimatePhysics = 1,
+        [Obsolete(""Removed without automatic replacement"", true)]
+        Removed = 2,
+        [Obsolete(""Complex parameter rewrite (UnityUpgradable) -> !1"", true)]
+        UnsupportedDirective = 3,
+        [Obsolete(""Broken target (UnityUpgradable) -> DoesNotExist"", true)]
+        BrokenTarget = 4,
+    }
+    public enum TargetEnum
+    {
+        NewValue = 7,
+    }
+    public static class Outer
+    {
+        public enum Inner
+        {
+            NestedValue = 9,
+        }
+    }
+    public static class Api
+    {
+        [Obsolete(""Use TargetEnum.NewValue (UnityUpgradable) -> TargetEnum.NewValue"", true)]
+        public static readonly TargetEnum OldQualified = TargetEnum.NewValue;
+
+        [Obsolete(""Use NestedValue (UnityUpgradable) -> Unity.Obsolete.Outer/Inner.NestedValue"", true)]
+        public static readonly Outer.Inner OldNested = Outer.Inner.NestedValue;
+
+        [Obsolete(""Use NewCall (UnityUpgradable) -> NewCall(*)"", true)]
+        public static int OldCall(int x) => x;
+        public static int NewCall(int x) => x + 10;
+    }
+    [MovedFrom(true, ""Old.Obsolete"")]
+    public class MovedHolder { public int Value => 42; }
+}
+";
+
+    const string ObsoleteConsumer = @"
+using Unity.Obsolete;
+using static Unity.Obsolete.AnimatorUpdateMode;
+public static class ObsoleteConsumer
+{
+    public static int QualifiedEnum()
+    {
+        var m = AnimatorUpdateMode.AnimatePhysics;
+        return m switch
+        {
+            AnimatorUpdateMode.AnimatePhysics => (int)m,
+            _ => -1,
+        };
+    }
+    public static int StaticImportedEnum() => (int)AnimatePhysics;
+    public static int QualifiedTarget() => (int)Api.OldQualified;
+    public static int NestedTarget() => (int)Api.OldNested;
+    public static int MethodRename() => Api.OldCall(5);
+    public static int TwoPassMovedAndObsolete(Old.Obsolete.MovedHolder h) =>
+        h.Value + (int)AnimatorUpdateMode.AnimatePhysics;
+}
+";
+
+    static CompileRequest SetupObsolete(string root, string targetName, string consumer, bool updates)
+    {
+        File.WriteAllText(Path.Combine(root, "Attribute.cs"), Attribute);
+        File.WriteAllText(Path.Combine(root, "ObsoleteTarget.cs"), ObsoleteTarget);
+        File.WriteAllText(Path.Combine(root, "Consumer.cs"), consumer);
+        var request = new CompileRequest { CacheDir = Path.Combine(root, "cache"), LanguageVersion = "latest" };
+        request.BclReferences.AddRange(((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!).Split(Path.PathSeparator));
+        request.Assemblies.Add(new AssemblySpec
+        {
+            Name = targetName,
+            Sources = { Path.Combine(root, "Attribute.cs"), Path.Combine(root, "ObsoleteTarget.cs") },
+        });
+        request.Assemblies.Add(new AssemblySpec
+        {
+            Name = "Package",
+            Sources = { Path.Combine(root, "Consumer.cs") },
+            References = { targetName },
+            UpdatesMovedTypes = updates,
+        });
+        return request;
+    }
+
+    [Fact]
+    public void APackageUsingUnityUpgradableObsoleteMembersCompilesAgainstTheirReplacements()
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var results = new CompilerService().Compile(SetupObsolete(root, "Unity.Obsolete.Target", ObsoleteConsumer, updates: true)).Assemblies;
+            var package = results.Single(a => a.Name == "Package");
+            Assert.True(package.Status == "compiled", string.Join("\n", package.Errors.Select(e => e.Line + ":" + e.Column + " " + e.Id + " " + e.Message)));
+            var context = new AssemblyLoadContext("unity-upgradable-obsolete", isCollectible: true);
+            try
+            {
+                var targetAsm = context.LoadFromAssemblyPath(results.Single(a => a.Name == "Unity.Obsolete.Target").Dll!);
+                var consumer = context.LoadFromAssemblyPath(package.Dll!).GetType("ObsoleteConsumer")!;
+                int Call(string method, params object[] args) => (int)consumer.GetMethod(method)!.Invoke(null, args)!;
+                Assert.Equal(1, Call("QualifiedEnum"));
+                Assert.Equal(1, Call("StaticImportedEnum"));
+                Assert.Equal(7, Call("QualifiedTarget"));
+                Assert.Equal(9, Call("NestedTarget"));
+                Assert.Equal(15, Call("MethodRename"));
+                var holder = Activator.CreateInstance(targetAsm.GetType("Unity.Obsolete.MovedHolder")!)!;
+                Assert.Equal(43, Call("TwoPassMovedAndObsolete", holder));
+            }
+            finally { context.Unload(); }
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Theory]
+    // Non-package-cache assembly (Assets/): must keep failing with CS0619.
+    [InlineData("Unity.Obsolete.Target", false, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.AnimatePhysics; }")]
+    // Non-upgradable CS0619 error: must keep failing even in cached packages.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.Removed; }")]
+    // Non-identifier rewrite directive (`!1`): must keep failing instead of producing broken syntax.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.UnsupportedDirective; }")]
+    // Missing replacement member: must keep failing loudly.
+    [InlineData("Unity.Obsolete.Target", true, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.BrokenTarget; }")]
+    // Assemblies outside "Unity*" are not auto-upgraded.
+    [InlineData("ThirdParty.Target", true, "using Unity.Obsolete; public static class C { static int M() => (int)AnimatorUpdateMode.AnimatePhysics; }")]
+    public void OtherwiseUnityUpgradableObsoleteErrorsFailCompilation(string targetName, bool updates, string consumer)
+    {
+        var root = TestAssemblies.TempDir();
+        try
+        {
+            var package = new CompilerService().Compile(SetupObsolete(root, targetName, consumer, updates)).Assemblies.Single(a => a.Name == "Package");
+            Assert.Equal("failed", package.Status);
+            Assert.Contains(package.Errors, e => e.Id == "CS0619");
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
 }

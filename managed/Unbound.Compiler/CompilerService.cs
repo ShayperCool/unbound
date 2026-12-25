@@ -31,7 +31,7 @@ namespace Unbound.Compiler;
 public sealed partial class CompilerService
 {
     /// <summary>Bump when the outputs of the same inputs would differ.</summary>
-    const string FormatVersion = "unbound-compiler-15";
+    const string FormatVersion = "unbound-compiler-16";
 
     static readonly string CompilerIdentity =
         typeof(CSharpCompilation).Assembly.GetName().Version + "/" + FormatVersion;
@@ -942,11 +942,18 @@ public sealed partial class CompilerService
                 }
                 var emittedCompilation = compilation;
                 var emit = Emit(emittedCompilation, out var failedStage);
-                if ((emit == null || !emit.Success) && spec.UpdatesMovedTypes
-                    && MovedTypes.Update(emittedCompilation, failedStage ?? emit!.Diagnostics) is { } updated)
+                if ((emit == null || !emit.Success) && spec.UpdatesMovedTypes)
                 {
-                    emittedCompilation = updated;
-                    emit = Emit(emittedCompilation, out failedStage);
+                    // Declaration-stage moved-type errors stop before method bodies are bound,
+                    // so allow up to 2 passes (e.g. a moved type in declarations followed by
+                    // an upgradable CS0619 obsolete member or moved type inside a method body).
+                    for (int pass = 0; pass < 2 && (emit == null || !emit.Success); pass++)
+                    {
+                        var updated = MovedTypes.Update(emittedCompilation, failedStage ?? emit!.Diagnostics);
+                        if (updated == null) break;
+                        emittedCompilation = updated;
+                        emit = Emit(emittedCompilation, out failedStage);
+                    }
                 }
                 if (emit == null || !emit.Success)
                 {

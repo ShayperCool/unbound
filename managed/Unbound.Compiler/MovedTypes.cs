@@ -8,29 +8,41 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace Unbound.Compiler;
 
 /// <summary>
-/// The Editor's script updater for types that moved: when a package it keeps in its package cache
-/// fails to compile for a name that does not exist (CS0234, CS0246, CS0103) and a referenced
-/// assembly whose name starts with "Unity" declares a type <c>[MovedFrom]</c> that place, the
-/// Editor rewrites the package's scripts to name the type where it is now and compiles again
-/// (Unity 6000.0.71f1, tests/projects/compilesetup <c>call.converter</c>: com.unity.2d.pixel-perfect
-/// 5.0.3 names URP's PixelPerfectCamera by its old namespace). Unbound rewrites the syntax trees
-/// in memory: the files stay as they are, the compiled code is the same.
+/// The Editor's script updater for immutable packages in the package cache:
+/// 1. Types that moved (<c>[MovedFrom]</c>): when a package fails to compile with CS0234, CS0246
+///    or CS0103 and a referenced "Unity*" assembly declares a type <c>[MovedFrom]</c> that place,
+///    the updater rewrites the scripts to name the type where it is now (Unity 6000.0.71f1,
+///    tests/projects/compilesetup <c>call.converter</c>).
+/// 2. Obsolete API renames (<c>[Obsolete("... (UnityUpgradable) -> Target", true)]</c>): when a
+///    package fails to compile with CS0619 on a "Unity*" member whose obsolete message carries a
+///    <c>(UnityUpgradable) -> Target</c> rename and the target member exists on the active
+///    compilation's API surface, the updater rewrites the reference to the replacement member.
+/// Unbound rewrites the syntax trees in memory: the files stay as they are, and the compiled code
+/// is the same.
 /// </summary>
 static class MovedTypes
 {
     const string MovedFromAttribute = "UnityEngine.Scripting.APIUpdating.MovedFromAttribute";
+    const string ObsoleteAttribute = "System.ObsoleteAttribute";
+    const string UnityUpgradableMarker = "(UnityUpgradable) -> ";
 
-    static bool Updatable(Diagnostic d) =>
+    static bool IsMovedTypeError(Diagnostic d) =>
         d.Severity == DiagnosticSeverity.Error && d.Id is "CS0234" or "CS0246" or "CS0103" && d.Location.IsInSource;
 
-    /// <summary>The compilation with the moved types named where they are now, or null when no
-    /// error names a moved type.</summary>
+    static bool IsObsoleteError(Diagnostic d) =>
+        d.Severity == DiagnosticSeverity.Error && d.Id == "CS0619" && d.Location.IsInSource;
+
+    static bool Updatable(Diagnostic d) => IsMovedTypeError(d) || IsObsoleteError(d);
+
+    /// <summary>The compilation with moved types and <c>(UnityUpgradable)</c> obsolete errors
+    /// rewritten to their active targets, or null when no error can be auto-updated.</summary>
     public static CSharpCompilation? Update(CSharpCompilation compilation, IEnumerable<Diagnostic> diagnostics)
     {
         var errors = diagnostics.Where(Updatable).ToList();
         if (errors.Count == 0) return null;
-        var moved = MovedFrom(compilation);
-        if (moved.Count == 0) return null;
+        Dictionary<string, INamedTypeSymbol>? moved = null;
+        if (errors.Any(IsMovedTypeError))
+            moved = MovedFrom(compilation);
         var updated = compilation;
         foreach (var file in errors.GroupBy(e => e.Location.SourceTree!))
         {
@@ -40,9 +52,17 @@ static class MovedTypes
             var replacements = new Dictionary<SyntaxNode, SyntaxNode>();
             foreach (var error in file)
             {
-                if (root.FindNode(error.Location.SourceSpan, getInnermostNodeForTie: true) is not ExpressionSyntax at) continue;
-                if (Moved(Chain(at), model, moved) is { } found)
-                    replacements[found.Node] = NameOf(found.Type, found.Name).WithTriviaFrom(found.Node);
+                if (IsObsoleteError(error))
+                {
+                    if (UpgradableObsolete(error, root, model, compilation) is { } upgrade)
+                        TryAddReplacement(replacements, upgrade.Node, upgrade.Replacement);
+                }
+                else if (moved is { Count: > 0 }
+                    && root.FindNode(error.Location.SourceSpan, getInnermostNodeForTie: true) is ExpressionSyntax at
+                    && Moved(Chain(at), model, moved) is { } found)
+                {
+                    TryAddReplacement(replacements, found.Node, NameOf(found.Type, found.Name).WithTriviaFrom(found.Node));
+                }
             }
             if (replacements.Count == 0) continue;
             var rewritten = root.ReplaceNodes(replacements.Keys, (original, _) => replacements[original]);
@@ -50,6 +70,208 @@ static class MovedTypes
         }
         return ReferenceEquals(updated, compilation) ? null : updated;
     }
+
+    static void TryAddReplacement(Dictionary<SyntaxNode, SyntaxNode> replacements, SyntaxNode node, SyntaxNode replacement)
+    {
+        if (replacements.ContainsKey(node)) return;
+        foreach (var existing in replacements.Keys)
+            if (existing.Span.OverlapsWith(node.Span)) return;
+        replacements[node] = replacement;
+    }
+
+    /// <summary>Rewrites a CS0619 error on a "Unity*" assembly member decorated with
+    /// <c>[Obsolete("... (UnityUpgradable) -> Target", true)]</c> when <c>Target</c> resolves to
+    /// an accessible non-error-obsolete replacement member of compatible kind.</summary>
+    static (SyntaxNode Node, SyntaxNode Replacement)? UpgradableObsolete(
+        Diagnostic error, SyntaxNode root, SemanticModel model, CSharpCompilation compilation)
+    {
+        var raw = root.FindNode(error.Location.SourceSpan, getInnermostNodeForTie: true);
+        InvocationExpressionSyntax? invocation = null;
+        SyntaxNode exprNode = raw;
+        if (raw is InvocationExpressionSyntax directInv)
+        {
+            invocation = directInv;
+            exprNode = directInv.Expression;
+        }
+        else if (raw.Parent is InvocationExpressionSyntax parentInv && parentInv.Expression == raw)
+        {
+            invocation = parentInv;
+            exprNode = raw;
+        }
+        else if (raw is SimpleNameSyntax && raw.Parent is MemberAccessExpressionSyntax parentMember && parentMember.Name == raw)
+        {
+            exprNode = parentMember;
+            if (parentMember.Parent is InvocationExpressionSyntax memberInv && memberInv.Expression == parentMember)
+                invocation = memberInv;
+        }
+
+        var symbol = (invocation != null ? ResolvedSymbol(model, invocation) : null)
+            ?? ResolvedSymbol(model, exprNode)
+            ?? (ReferenceEquals(raw, exprNode) ? null : ResolvedSymbol(model, raw));
+        if (symbol == null || symbol.ContainingType == null) return null;
+        if (symbol.ContainingAssembly?.Name.StartsWith("Unity", StringComparison.Ordinal) != true)
+            return null;
+
+        if (!TryGetUpgradableTarget(symbol, out var spec, out var hasWildcardArgs, out var hasEmptyArgs))
+            return null;
+
+        // Simple same-type member rename (e.g. `Fixed`, `WSAPlayer`, `GetAvailableImporters(*)`).
+        if (!spec.Contains('.') && !spec.Contains('/'))
+        {
+            if (!SyntaxFacts.IsValidIdentifier(spec)) return null;
+            if (!HasCompatibleReplacement(symbol.ContainingType, symbol, spec, invocation, hasWildcardArgs, hasEmptyArgs, requireStatic: false))
+                return null;
+
+            var nameNode = exprNode switch
+            {
+                MemberAccessExpressionSyntax m => m.Name,
+                SimpleNameSyntax s => s,
+                _ => null,
+            };
+            if (nameNode == null) return null;
+            SyntaxNode replacement = nameNode is GenericNameSyntax generic
+                ? SyntaxFactory.GenericName(SyntaxFactory.Identifier(spec), generic.TypeArgumentList).WithTriviaFrom(nameNode)
+                : SyntaxFactory.IdentifierName(spec).WithTriviaFrom(nameNode);
+            return (nameNode, replacement);
+        }
+
+        // Qualified static/enum member rename (e.g. `ShaderType.RayTracing` or
+        // `UnityEditor.LightmapEditorSettings/Lightmapper.ProgressiveCPU`).
+        var lastDot = spec.LastIndexOf('.');
+        if (lastDot <= 0 || lastDot == spec.Length - 1) return null;
+        var typePath = spec[..lastDot];
+        var memberName = spec[(lastDot + 1)..];
+        if (!SyntaxFacts.IsValidIdentifier(memberName)) return null;
+        var targetType = ResolveTargetType(compilation, symbol.ContainingType, typePath);
+        if (targetType == null) return null;
+        if (!HasCompatibleReplacement(targetType, symbol, memberName, invocation, hasWildcardArgs, hasEmptyArgs, requireStatic: true))
+            return null;
+        if (exprNode is not (MemberAccessExpressionSyntax or SimpleNameSyntax)) return null;
+
+        var typeExpr = SyntaxFactory.ParseTypeName(targetType.ToDisplayString(SymbolDisplayFormat.FullyQualifiedFormat));
+        SimpleNameSyntax memberSyntax = exprNode switch
+        {
+            MemberAccessExpressionSyntax { Name: GenericNameSyntax g } =>
+                SyntaxFactory.GenericName(SyntaxFactory.Identifier(memberName), g.TypeArgumentList),
+            GenericNameSyntax g =>
+                SyntaxFactory.GenericName(SyntaxFactory.Identifier(memberName), g.TypeArgumentList),
+            _ => SyntaxFactory.IdentifierName(memberName),
+        };
+        var qualified = SyntaxFactory.MemberAccessExpression(SyntaxKind.SimpleMemberAccessExpression, typeExpr, memberSyntax)
+            .WithTriviaFrom(exprNode);
+        return (exprNode, qualified);
+    }
+
+    static ISymbol? ResolvedSymbol(SemanticModel model, SyntaxNode node)
+    {
+        var info = model.GetSymbolInfo(node);
+        if (info.Symbol != null) return info.Symbol;
+        return info.CandidateSymbols.Length == 1 ? info.CandidateSymbols[0] : null;
+    }
+
+    static bool TryGetUpgradableTarget(
+        ISymbol symbol, out string spec, out bool hasWildcardArgs, out bool hasEmptyArgs)
+    {
+        spec = "";
+        hasWildcardArgs = false;
+        hasEmptyArgs = false;
+        foreach (var attr in symbol.GetAttributes())
+        {
+            if (attr.AttributeClass?.ToDisplayString() != ObsoleteAttribute) continue;
+            if (attr.ConstructorArguments.Length < 2
+                || attr.ConstructorArguments[0].Value is not string message
+                || attr.ConstructorArguments[1].Value is not true)
+                continue;
+            var markerIdx = message.IndexOf(UnityUpgradableMarker, StringComparison.Ordinal);
+            if (markerIdx < 0) continue;
+            var candidate = message[(markerIdx + UnityUpgradableMarker.Length)..].Trim().TrimEnd('.');
+            if (candidate.StartsWith('['))
+            {
+                var close = candidate.IndexOf(']');
+                if (close < 0) continue;
+                candidate = candidate[(close + 1)..].TrimStart();
+            }
+            if (candidate.EndsWith("(*)", StringComparison.Ordinal))
+            {
+                hasWildcardArgs = true;
+                candidate = candidate[..^3];
+            }
+            else if (candidate.EndsWith("()", StringComparison.Ordinal))
+            {
+                hasEmptyArgs = true;
+                candidate = candidate[..^2];
+            }
+            if (candidate.Length == 0) continue;
+            if (!candidate.All(c => char.IsLetterOrDigit(c) || c is '_' or '.' or '/')) continue;
+            spec = candidate;
+            return true;
+        }
+        return false;
+    }
+
+    static INamedTypeSymbol? ResolveTargetType(CSharpCompilation compilation, INamedTypeSymbol originType, string typePath)
+    {
+        var metadata = typePath.Replace('/', '+');
+        if (compilation.GetTypeByMetadataName(metadata) is { } exact)
+            return exact;
+        if (!metadata.Contains('.'))
+        {
+            var ns = originType.ContainingNamespace;
+            if (ns != null && !ns.IsGlobalNamespace
+                && compilation.GetTypeByMetadataName(ns.ToDisplayString() + "." + metadata) is { } inSameNamespace)
+                return inSameNamespace;
+            if (originType.ContainingType != null
+                && compilation.GetTypeByMetadataName(originType.ContainingType.ToDisplayString() + "+" + metadata) is { } inEnclosing)
+                return inEnclosing;
+        }
+        return null;
+    }
+
+    static bool HasCompatibleReplacement(
+        INamedTypeSymbol targetType,
+        ISymbol original,
+        string memberName,
+        InvocationExpressionSyntax? invocation,
+        bool hasWildcardArgs,
+        bool hasEmptyArgs,
+        bool requireStatic)
+    {
+        for (var current = targetType; current != null; current = current.BaseType)
+        {
+            foreach (var candidate in current.GetMembers(memberName))
+            {
+                if (candidate.DeclaredAccessibility is not (Accessibility.Public or Accessibility.Protected or Accessibility.ProtectedOrInternal))
+                    continue;
+                if (requireStatic ? !candidate.IsStatic : candidate.IsStatic != original.IsStatic)
+                    continue;
+                if (IsErrorObsolete(candidate)) continue;
+                switch (original)
+                {
+                    case IFieldSymbol or IPropertySymbol or IEventSymbol:
+                        if (!hasWildcardArgs && !hasEmptyArgs
+                            && candidate is IFieldSymbol or IPropertySymbol or IEventSymbol)
+                            return true;
+                        break;
+                    case IMethodSymbol:
+                        if (candidate is IMethodSymbol method)
+                        {
+                            if (hasEmptyArgs && (method.Parameters.Length != 0
+                                || (invocation != null && invocation.ArgumentList.Arguments.Count != 0)))
+                                continue;
+                            return true;
+                        }
+                        break;
+                }
+            }
+        }
+        return false;
+    }
+
+    static bool IsErrorObsolete(ISymbol symbol) =>
+        symbol.GetAttributes().Any(a =>
+            a.AttributeClass?.ToDisplayString() == ObsoleteAttribute
+            && a.ConstructorArguments.Length >= 2
+            && a.ConstructorArguments[1].Value is true);
 
     /// <summary>The dotted name the error lies in (<c>A.B.C</c>, as a type or in an expression), as
     /// its parts, each with the node that ends with it.</summary>
