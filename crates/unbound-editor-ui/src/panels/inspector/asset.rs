@@ -198,6 +198,13 @@ pub(super) fn show_material_sub_inspector(
                                 );
                             }
                             if mat_data != before {
+                                state.inspector_material_dirty.insert(mat_path.to_string());
+                            }
+                            let pointer_active = ui.ctx().egui_is_using_pointer()
+                                || ui.input(|i| i.pointer.any_down());
+                            if state.inspector_material_dirty.contains(mat_path) && !pointer_active
+                            {
+                                state.inspector_material_dirty.remove(mat_path);
                                 apply_material_data = Some(mat_data.clone());
                             }
                             state
@@ -236,6 +243,7 @@ pub(super) fn show_material_sub_inspector(
         });
 
     if let Some(shader_name) = trigger_set_shader {
+        state.inspector_material_dirty.remove(mat_path);
         state.inspector_material_assets.remove(mat_path);
         bridge.send_command(
             NativeGuiCommand::MaterialSetShader {

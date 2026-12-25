@@ -929,3 +929,263 @@ fn embedded_and_standalone_material_inspector_hides_raw_yaml_in_normal_mode() {
         );
     }
 }
+
+#[test]
+fn material_serialized_fallback_commits_unity_array_data_paths() {
+    let (mut state, bridge) = make_skinned_inspector_state();
+    let mat_path = "Assets/Materials/HeroBody.mat";
+    state.selected_ids.clear();
+    state.active_selection_id = None;
+    state.selected_asset_path = Some(mat_path.into());
+    state.inspected_importer_draft = None;
+    state.inspected_asset_props = vec![SerializedProp {
+        property_path: "m_SavedProperties".into(),
+        name: "m_SavedProperties".into(),
+        property_type: "Generic".into(),
+        type_name: "UnityPropertySheet".into(),
+        value: json!({
+            "m_Floats": [
+                { "first": "_Smoothness", "second": 0.5 }
+            ],
+            "m_Ints": [
+                { "first": "_StencilRef", "second": 2 }
+            ]
+        }),
+        ..Default::default()
+    }];
+
+    let ctx = egui::Context::default();
+    let run_with_events = |state: &mut EditorState, events: Vec<egui::Event>| -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(360.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            super::show(ui, state, &bridge);
+        });
+        out.textures_delta.clear();
+        out
+    };
+
+    let _ = run_with_events(&mut state, vec![]);
+    let out = run_with_events(&mut state, vec![]);
+    let texts = collect_texts(&out.shapes);
+    assert!(texts.iter().any(|(t, _)| t == "Smoothness"));
+    assert!(texts.iter().any(|(t, _)| t == "Stencil Ref"));
+
+    // Drag the float field (`0.5`) and verify the committed path uses `.Array.data[0].second`
+    let float_rect = texts
+        .iter()
+        .find(|(t, _)| t == "0.5")
+        .map(|(_, r)| *r)
+        .expect("Smoothness float drag value not found");
+    let start = float_rect.center();
+    let end = egui::pos2(start.x + 25.0, start.y);
+    let _ = run_with_events(
+        &mut state,
+        vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run_with_events(&mut state, vec![egui::Event::PointerMoved(end)]);
+    let _ = run_with_events(
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: end,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+
+    let mut committed_paths = Vec::new();
+    while let Some(cmd) = bridge.pop_native_command() {
+        if let crate::bridge::NativeGuiCommand::AssetPropertySet { property_path, .. } = cmd.command
+        {
+            committed_paths.push(property_path);
+        }
+    }
+    assert!(
+        committed_paths
+            .iter()
+            .any(|p| p == "m_SavedProperties.m_Floats.Array.data[0].second"),
+        "expected Unity Array.data[0].second path for m_Floats, got: {committed_paths:?}"
+    );
+
+    // Drag the int field (`2`) and verify m_Ints also commits `.Array.data[0].second`
+    let int_rect = texts
+        .iter()
+        .find(|(t, _)| t == "2")
+        .map(|(_, r)| *r)
+        .expect("Stencil Ref int drag value not found");
+    let istart = int_rect.center();
+    let iend = egui::pos2(istart.x + 25.0, istart.y);
+    let _ = run_with_events(
+        &mut state,
+        vec![
+            egui::Event::PointerMoved(istart),
+            egui::Event::PointerButton {
+                pos: istart,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let _ = run_with_events(&mut state, vec![egui::Event::PointerMoved(iend)]);
+    let _ = run_with_events(
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: iend,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+
+    let mut int_paths = Vec::new();
+    while let Some(cmd) = bridge.pop_native_command() {
+        if let crate::bridge::NativeGuiCommand::AssetPropertySet { property_path, .. } = cmd.command
+        {
+            int_paths.push(property_path);
+        }
+    }
+    assert!(
+        int_paths
+            .iter()
+            .any(|p| p == "m_SavedProperties.m_Ints.Array.data[0].second"),
+        "expected Unity Array.data[0].second path for m_Ints, got: {int_paths:?}"
+    );
+}
+
+#[test]
+fn embedded_material_drag_coalesces_to_single_importer_apply_on_release() {
+    let (mut state, bridge) = make_skinned_inspector_state();
+    let mat_path = "Assets/Materials/HeroBody.mat";
+    // Collapse SkinnedMeshRenderer so the embedded Material card is near the top of the viewport.
+    state.inspector_collapsed_comps.insert("comp:1:100".into());
+    state.inspector_collapsed_comps.insert("comp:1:101".into());
+    state.inspector_collapsed_comps.insert("comp:1:102".into());
+    state.inspector_expanded_materials.insert(mat_path.into());
+    state.inspector_material_assets.insert(
+        mat_path.into(),
+        unbound_runtime::editor_gui_ubi1::NativeImporterData {
+            asset_path: mat_path.into(),
+            importer_type: "Material".into(),
+            guid: "mat-guid".into(),
+            main_asset_instance_id: 300,
+            payload: unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(
+                unbound_runtime::editor_gui_ubi1::MaterialAssetData {
+                    shader_name: "Universal Render Pipeline/Lit".into(),
+                    render_queue: 2000,
+                    raw_render_queue: -1,
+                    shader_render_queue: 2000,
+                    enable_instancing: true,
+                    double_sided_gi: false,
+                    properties: vec![unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                        name: "_Metallic".into(),
+                        display_name: "Metallic".into(),
+                        prop_type: 3,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                        value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Range(
+                            0.25,
+                        ),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        },
+    );
+
+    let ctx = egui::Context::default();
+    let run_with_events = |state: &mut EditorState, events: Vec<egui::Event>| -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                egui::vec2(360.0, 900.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            super::show(ui, state, &bridge);
+        });
+        out.textures_delta.clear();
+        out
+    };
+
+    let _ = run_with_events(&mut state, vec![]);
+    let out = run_with_events(&mut state, vec![]);
+    let texts = collect_texts(&out.shapes);
+    // The Metallic slider's DragValue shows "0.25"
+    let val_rect = texts
+        .iter()
+        .find(|(t, _)| t == "0.25")
+        .map(|(_, r)| *r)
+        .expect("Metallic value box not found");
+    let start = val_rect.center();
+
+    // Frame 1: pointer down
+    let _ = run_with_events(
+        &mut state,
+        vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton {
+                pos: start,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    // Frame 2 & 3: multi-frame drag while pointer held -> MUST emit 0 ImporterApply commands!
+    for dx in [15.0, 30.0] {
+        let _ = run_with_events(
+            &mut state,
+            vec![egui::Event::PointerMoved(egui::pos2(start.x + dx, start.y))],
+        );
+        assert!(
+            bridge.pop_native_command().is_none(),
+            "embedded Material emitted ImporterApply mid-drag at dx={dx}"
+        );
+    }
+    assert!(state.inspector_material_dirty.contains(mat_path));
+
+    // Frame 4: release pointer -> MUST commit exactly ONE ImporterApply!
+    let _ = run_with_events(
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: egui::pos2(start.x + 30.0, start.y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    let _ = run_with_events(&mut state, vec![]);
+    let mut apply_count = 0usize;
+    while let Some(cmd) = bridge.pop_native_command() {
+        if matches!(
+            cmd.command,
+            crate::bridge::NativeGuiCommand::ImporterApply { .. }
+        ) {
+            apply_count += 1;
+        }
+    }
+    assert_eq!(
+        apply_count, 1,
+        "expected exactly 1 ImporterApply after multi-frame embedded Material drag"
+    );
+    assert!(!state.inspector_material_dirty.contains(mat_path));
+}

@@ -299,6 +299,39 @@ pub(super) fn draw_string_prop(
     }
 }
 
+pub(super) fn resolve_enum_selected_index(
+    prop: &SerializedProp,
+    options: &[String],
+    enum_values: &[i64],
+    cur_name: &str,
+    cur_int: i64,
+    explicit_idx: Option<i64>,
+) -> Option<usize> {
+    if options.is_empty() {
+        return None;
+    }
+    // 1. Exact value match against `enum_values` (handles sparse enums like SkinQuality=[0,1,2,4]
+    //    and negative-based enums like RenderingPath=[-1,0,1,2,3] unambiguously).
+    if prop.value.get("value").and_then(|v| v.as_i64()).is_some() || prop.value.as_i64().is_some() {
+        if let Some(pos) = enum_values.iter().position(|&v| v == cur_int) {
+            return Some(pos);
+        }
+    }
+    // 2. Name match when value is string-keyed or enum_values had no match.
+    if !cur_name.is_empty() {
+        if let Some(pos) = options
+            .iter()
+            .position(|o| o.eq_ignore_ascii_case(cur_name))
+        {
+            return Some(pos);
+        }
+    }
+    // 3. Explicit `"index"` fallback only if provided in the serialized payload.
+    explicit_idx
+        .and_then(|i| usize::try_from(i).ok())
+        .filter(|&i| i < options.len())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_enum_prop(
     ui: &mut Ui,
@@ -311,12 +344,8 @@ pub(super) fn draw_enum_prop(
     target: PropTarget<'_>,
     pending: &mut PropPendingEdit,
 ) {
-    let cur_idx = prop
-        .value
-        .get("index")
-        .and_then(|v| v.as_i64())
-        .or_else(|| prop.value.as_i64())
-        .unwrap_or(0);
+    let explicit_idx = prop.value.get("index").and_then(|v| v.as_i64());
+    let cur_idx = explicit_idx.or_else(|| prop.value.as_i64()).unwrap_or(0);
     let cur_int = prop
         .value
         .get("value")
@@ -338,8 +367,8 @@ pub(super) fn draw_enum_prop(
                 .position(|&v| v == cur_int)
                 .and_then(|pos| options.get(pos).cloned())
                 .or_else(|| {
-                    usize::try_from(cur_idx)
-                        .ok()
+                    explicit_idx
+                        .and_then(|i| usize::try_from(i).ok())
                         .and_then(|pos| options.get(pos).cloned())
                 })
         })
@@ -410,12 +439,16 @@ pub(super) fn draw_enum_prop(
             )
             .show_ui(ui, |ui| {
                 if !options.is_empty() {
+                    let selected_idx = resolve_enum_selected_index(
+                        prop,
+                        &options,
+                        &enum_values,
+                        &cur_name,
+                        cur_int,
+                        explicit_idx,
+                    );
                     for (i, opt) in options.iter().enumerate() {
-                        let opt_val = enum_values.get(i).copied().unwrap_or(i as i64);
-                        let selected = !mixed
-                            && (opt.eq_ignore_ascii_case(&cur_name)
-                                || opt_val == cur_int
-                                || i as i64 == cur_idx);
+                        let selected = !mixed && selected_idx == Some(i);
                         if ui.selectable_label(selected, opt).clicked() {
                             pending.commit = Some(json!(opt));
                         }
@@ -605,5 +638,65 @@ pub(super) fn draw_vector_or_bounds_prop(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enum_selection_resolves_single_index_for_sparse_and_negative_enums() {
+        // SkinQuality.Bone4 = 4 with NO `"index"` field (sparse values [0, 1, 2, 4])
+        let skin_prop = SerializedProp {
+            property_path: "m_Quality".into(),
+            name: "m_Quality".into(),
+            property_type: "Enum".into(),
+            type_name: "SkinQuality".into(),
+            value: json!({ "value": 4 }),
+            ..Default::default()
+        };
+        let skin_opts = enum_options_for_prop(&skin_prop);
+        let skin_vals = enum_values_for_prop(&skin_prop, skin_opts.len());
+        let skin_sel =
+            resolve_enum_selected_index(&skin_prop, &skin_opts, &skin_vals, "Bone4", 4, None);
+        assert_eq!(skin_sel, Some(3), "expected only Bone4 (idx 3) selected");
+        assert_eq!(skin_opts[3], "Bone4");
+
+        // RenderingPath.VertexLit = 0 with negative-based values [-1, 0, 1, 2, 3]
+        let rp_prop = SerializedProp {
+            property_path: "m_RenderingPath".into(),
+            name: "m_RenderingPath".into(),
+            property_type: "Enum".into(),
+            type_name: "RenderingPath".into(),
+            value: json!({ "value": 0 }),
+            ..Default::default()
+        };
+        let rp_opts = enum_options_for_prop(&rp_prop);
+        let rp_vals = enum_values_for_prop(&rp_prop, rp_opts.len());
+        let rp_sel =
+            resolve_enum_selected_index(&rp_prop, &rp_opts, &rp_vals, "VertexLit", 0, None);
+        assert_eq!(rp_sel, Some(1), "expected only VertexLit (idx 1) selected");
+        assert_eq!(rp_opts[1], "VertexLit");
+
+        // ReceiveGI.LightProbes = 2 with 1-based values [1, 2]
+        let gi_prop = SerializedProp {
+            property_path: "m_ReceiveGI".into(),
+            name: "m_ReceiveGI".into(),
+            property_type: "Enum".into(),
+            type_name: "ReceiveGI".into(),
+            value: json!({ "value": 2 }),
+            ..Default::default()
+        };
+        let gi_opts = enum_options_for_prop(&gi_prop);
+        let gi_vals = enum_values_for_prop(&gi_prop, gi_opts.len());
+        let gi_sel =
+            resolve_enum_selected_index(&gi_prop, &gi_opts, &gi_vals, "LightProbes", 2, None);
+        assert_eq!(
+            gi_sel,
+            Some(1),
+            "expected only LightProbes (idx 1) selected"
+        );
+        assert_eq!(gi_opts[1], "LightProbes");
     }
 }

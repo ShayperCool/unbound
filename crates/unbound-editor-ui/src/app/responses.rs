@@ -365,6 +365,7 @@ impl EditorApp {
                         data.payload,
                         unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(_)
                     )
+                    && !self.state.inspector_material_dirty.contains(&path)
                 {
                     self.state
                         .inspector_material_assets

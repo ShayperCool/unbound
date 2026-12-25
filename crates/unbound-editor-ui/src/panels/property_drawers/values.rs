@@ -269,8 +269,33 @@ pub(super) fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
         &["None", "CrossFade", "SpeedTree"]
     } else if lower_type.contains("particlesystemsimulationspace")
         || lower_name == "simulationspace"
+        || lower_name == "movewithtransform"
     {
         &["Local", "World", "Custom"]
+    } else if lower_type.contains("particlesystemshapetype") || lower_name == "m_shapetype" {
+        &[
+            "Sphere",
+            "SphereShell",
+            "Hemisphere",
+            "HemisphereShell",
+            "Cone",
+            "Box",
+            "Mesh",
+            "ConeShell",
+            "ConeVolume",
+            "ConeVolumeShell",
+            "Circle",
+            "CircleEdge",
+            "SingleSidedEdge",
+            "MeshRenderer",
+            "SkinnedMeshRenderer",
+            "BoxShell",
+            "BoxEdge",
+            "Donut",
+            "Rectangle",
+            "Sprite",
+            "SpriteRenderer",
+        ]
     } else if lower_type.contains("particlesystemscalingmode") || lower_name == "scalingmode" {
         &["Hierarchy", "Local", "Shape"]
     } else if lower_type.contains("particlesystemstopaction") || lower_name == "stopaction" {

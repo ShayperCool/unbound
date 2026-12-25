@@ -2157,7 +2157,7 @@ pub(crate) fn show_material_serialized_fallback(
         draw_material_foldout(ui, theme, asset_path, "Shader Properties", true, |ui| {
             // Texture slots
             if let Some(tex_arr) = saved.get("m_TexEnvs").and_then(|v| v.as_array()) {
-                for entry in tex_arr {
+                for (i, entry) in tex_arr.iter().enumerate() {
                     let Some(prop_name) = entry
                         .get("first")
                         .or_else(|| entry.get("name"))
@@ -2209,7 +2209,9 @@ pub(crate) fn show_material_serialized_fallback(
                                 target.commit_drag(
                                     active_live_drag,
                                     bridge,
-                                    &format!("m_SavedProperties.m_TexEnvs.{prop_name}.m_Scale"),
+                                    &format!(
+                                        "m_SavedProperties.m_TexEnvs.Array.data[{i}].second.m_Scale"
+                                    ),
                                     serde_json::json!({ "x": scale[0], "y": scale[1] }),
                                     &format!("Edit {label} Tiling"),
                                     ch,
@@ -2228,7 +2230,7 @@ pub(crate) fn show_material_serialized_fallback(
                                 target.commit_drag(
                                     active_live_drag,
                                     bridge,
-                                    &format!("m_SavedProperties.m_TexEnvs.{prop_name}.m_Offset"),
+                                    &format!("m_SavedProperties.m_TexEnvs.Array.data[{i}].second.m_Offset"),
                                     serde_json::json!({ "x": offset[0], "y": offset[1] }),
                                     &format!("Edit {label} Offset"),
                                     ch,
@@ -2241,7 +2243,7 @@ pub(crate) fn show_material_serialized_fallback(
 
             // Colors
             if let Some(col_arr) = saved.get("m_Colors").and_then(|v| v.as_array()) {
-                for entry in col_arr {
+                for (i, entry) in col_arr.iter().enumerate() {
                     let Some(prop_name) = entry
                         .get("first")
                         .or_else(|| entry.get("name"))
@@ -2262,7 +2264,7 @@ pub(crate) fn show_material_serialized_fallback(
                         if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
                             target.commit_value(
                                 bridge,
-                                &format!("m_SavedProperties.m_Colors.{prop_name}"),
+                                &format!("m_SavedProperties.m_Colors.Array.data[{i}].second"),
                                 serde_json::json!({
                                     "r": rgba[0],
                                     "g": rgba[1],
@@ -2278,7 +2280,7 @@ pub(crate) fn show_material_serialized_fallback(
 
             // Floats
             if let Some(flt_arr) = saved.get("m_Floats").and_then(|v| v.as_array()) {
-                for entry in flt_arr {
+                for (i, entry) in flt_arr.iter().enumerate() {
                     let Some(prop_name) = entry
                         .get("first")
                         .or_else(|| entry.get("name"))
@@ -2297,7 +2299,37 @@ pub(crate) fn show_material_serialized_fallback(
                             target.commit_drag(
                                 active_live_drag,
                                 bridge,
-                                &format!("m_SavedProperties.m_Floats.{prop_name}"),
+                                &format!("m_SavedProperties.m_Floats.Array.data[{i}].second"),
+                                serde_json::json!(val),
+                                &format!("Edit {label}"),
+                                ch,
+                            );
+                        }
+                    });
+                }
+            }
+
+            // Integers
+            if let Some(int_arr) = saved.get("m_Ints").and_then(|v| v.as_array()) {
+                for (i, entry) in int_arr.iter().enumerate() {
+                    let Some(prop_name) = entry
+                        .get("first")
+                        .or_else(|| entry.get("name"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    drew_any_shader_prop = true;
+                    let mut val = entry.get("second").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let label = crate::panels::property_drawers::pretty_prop_label(prop_name);
+                    widgets::property_row(ui, theme, &label, false, |ui| {
+                        let resp = widgets::scalar_drag_i64(ui, theme, &mut val, 0.5);
+                        let ch = widgets::DragChange::from_response(&resp);
+                        if ch.changed || ch.stopped {
+                            target.commit_drag(
+                                active_live_drag,
+                                bridge,
+                                &format!("m_SavedProperties.m_Ints.Array.data[{i}].second"),
                                 serde_json::json!(val),
                                 &format!("Edit {label}"),
                                 ch,

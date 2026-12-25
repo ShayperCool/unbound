@@ -2541,10 +2541,12 @@ fn draw_animation_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Buil
 }
 
 fn draw_reflection_probe_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
-    let is_realtime = enum_matches(props, "m_Mode", "Realtime", 1);
-    let is_custom = enum_matches(props, "m_Mode", "Custom", 2);
+    let is_realtime = enum_matches(props, "m_Mode", "Realtime", 1)
+        || enum_matches(props, "m_Type", "Realtime", 1);
+    let is_custom =
+        enum_matches(props, "m_Mode", "Custom", 2) || enum_matches(props, "m_Type", "Custom", 2);
 
-    ctx.draw(ui, props, "m_Mode", Some("Type"));
+    ctx.draw_any(ui, props, &["m_Mode", "m_Type"], Some("Type"));
     if is_realtime {
         ctx.draw(ui, props, "m_RefreshMode", Some("Refresh Mode"));
         ctx.draw(ui, props, "m_TimeSlicingMode", Some("Time Slicing"));
@@ -2590,6 +2592,7 @@ fn draw_reflection_probe_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &m
         "m_BackGroundColor",
         "m_CullingMask",
         "m_UseOcclusionCulling",
+        "m_RenderDynamicObjects",
         "m_NearClip",
         "m_FarClip",
     ];
@@ -2612,6 +2615,12 @@ fn draw_reflection_probe_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &m
                 props,
                 "m_UseOcclusionCulling",
                 Some("Use Occlusion Culling"),
+            );
+            ctx.draw(
+                ui,
+                props,
+                "m_RenderDynamicObjects",
+                Some("Render Dynamic Objects"),
             );
             ctx.draw(ui, props, "m_NearClip", Some("Clipping Planes Near"));
             ctx.draw(ui, props, "m_FarClip", Some("Clipping Planes Far"));
@@ -2705,6 +2714,16 @@ fn draw_rigidbody2d_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Bu
                 "m_GravityScale",
             ],
         );
+    }
+    if is_kinematic {
+        ctx.draw(
+            ui,
+            props,
+            "m_UseFullKinematicContacts",
+            Some("Use Full Kinematic Contacts"),
+        );
+    } else {
+        ctx.mark_hidden(props, &["m_UseFullKinematicContacts"]);
     }
     ctx.draw(
         ui,
@@ -2802,6 +2821,7 @@ fn draw_collider2d_body(
         "m_CompositeOperation",
         Some("Composite Operation"),
     );
+    ctx.draw(ui, props, "m_CompositeOrder", Some("Composite Order"));
     if matches!(short, "BoxCollider2D" | "PolygonCollider2D") {
         ctx.draw(ui, props, "m_AutoTiling", Some("Auto Tiling"));
     }
@@ -2851,6 +2871,8 @@ fn draw_line_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut 
     ctx.draw(ui, props, "m_Loop", Some("Loop"));
     ctx.draw(ui, props, "m_Positions", Some("Positions"));
     ctx.draw(ui, props, "m_WidthMultiplier", Some("Width"));
+    ctx.draw(ui, props, "m_WidthCurve", Some("Width Curve"));
+    ctx.draw(ui, props, "m_ColorGradient", Some("Color"));
     ctx.draw(ui, props, "m_StartColor", Some("Start Color"));
     ctx.draw(ui, props, "m_EndColor", Some("End Color"));
     ctx.draw(ui, props, "m_NumCornerVertices", Some("Corner Vertices"));
@@ -2866,6 +2888,7 @@ fn draw_line_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut 
         Some("Generate Lighting Data"),
     );
     ctx.draw(ui, props, "m_UseWorldSpace", Some("Use World Space"));
+    ctx.draw(ui, props, "m_MaskInteraction", Some("Mask Interaction"));
     draw_renderer_common_sections(ui, props, ctx, false);
     ctx.draw_remaining(ui, props);
 }
@@ -2881,6 +2904,8 @@ fn draw_trail_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut
     ctx.draw(ui, props, "m_Autodestruct", Some("Autodestruct"));
     ctx.draw(ui, props, "m_Emitting", Some("Emitting"));
     ctx.draw(ui, props, "m_WidthMultiplier", Some("Width"));
+    ctx.draw(ui, props, "m_WidthCurve", Some("Width Curve"));
+    ctx.draw(ui, props, "m_ColorGradient", Some("Color"));
     ctx.draw(ui, props, "m_StartColor", Some("Start Color"));
     ctx.draw(ui, props, "m_EndColor", Some("End Color"));
     ctx.draw(ui, props, "m_NumCornerVertices", Some("Corner Vertices"));
@@ -2895,6 +2920,7 @@ fn draw_trail_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut
         "m_GenerateLightingData",
         Some("Generate Lighting Data"),
     );
+    ctx.draw(ui, props, "m_MaskInteraction", Some("Mask Interaction"));
     draw_renderer_common_sections(ui, props, ctx, false);
     ctx.draw_remaining(ui, props);
 }
@@ -2927,7 +2953,12 @@ fn draw_particle_system_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
     ctx.draw(ui, props, "startRotation", Some("Start Rotation"));
     ctx.draw(ui, props, "startColor", Some("Start Color"));
     ctx.draw(ui, props, "gravityModifier", Some("Gravity Modifier"));
-    ctx.draw(ui, props, "simulationSpace", Some("Simulation Space"));
+    ctx.draw_any(
+        ui,
+        props,
+        &["simulationSpace", "moveWithTransform"],
+        Some("Simulation Space"),
+    );
     ctx.draw(ui, props, "simulationSpeed", Some("Simulation Speed"));
     ctx.draw(ui, props, "scalingMode", Some("Scaling Mode"));
     ctx.draw(ui, props, "playOnAwake", Some("Play On Awake"));
@@ -2935,7 +2966,14 @@ fn draw_particle_system_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
     ctx.draw(ui, props, "stopAction", Some("Stop Action"));
     ctx.draw(ui, props, "cullingMode", Some("Culling Mode"));
 
-    const EMISSION_FIELDS: &[&str] = &["EmissionModule.enabled", "EmissionModule.rateOverTime"];
+    const EMISSION_FIELDS: &[&str] = &[
+        "EmissionModule.enabled",
+        "m_EmissionEnabled",
+        "EmissionModule.rateOverTime",
+        "m_RateOverTime",
+        "EmissionModule.rateOverDistance",
+        "m_RateOverDistance",
+    ];
     ctx.foldout_section(
         ui,
         props,
@@ -2944,17 +2982,37 @@ fn draw_particle_system_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
         true,
         EMISSION_FIELDS,
         |ctx, ui, props| {
-            ctx.draw(ui, props, "EmissionModule.enabled", Some("Enabled"));
-            ctx.draw(
+            ctx.draw_any(
                 ui,
                 props,
-                "EmissionModule.rateOverTime",
+                &["EmissionModule.enabled", "m_EmissionEnabled"],
+                Some("Enabled"),
+            );
+            ctx.draw_any(
+                ui,
+                props,
+                &["EmissionModule.rateOverTime", "m_RateOverTime"],
                 Some("Rate over Time"),
+            );
+            ctx.draw_any(
+                ui,
+                props,
+                &["EmissionModule.rateOverDistance", "m_RateOverDistance"],
+                Some("Rate over Distance"),
             );
         },
     );
 
-    const SHAPE_FIELDS: &[&str] = &["ShapeModule.enabled", "ShapeModule.radius"];
+    const SHAPE_FIELDS: &[&str] = &[
+        "ShapeModule.enabled",
+        "m_ShapeEnabled",
+        "ShapeModule.type",
+        "m_ShapeType",
+        "ShapeModule.radius",
+        "m_ShapeRadius",
+        "ShapeModule.angle",
+        "m_ShapeAngle",
+    ];
     ctx.foldout_section(
         ui,
         props,
@@ -2963,8 +3021,30 @@ fn draw_particle_system_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
         false,
         SHAPE_FIELDS,
         |ctx, ui, props| {
-            ctx.draw(ui, props, "ShapeModule.enabled", Some("Enabled"));
-            ctx.draw(ui, props, "ShapeModule.radius", Some("Radius"));
+            ctx.draw_any(
+                ui,
+                props,
+                &["ShapeModule.enabled", "m_ShapeEnabled"],
+                Some("Enabled"),
+            );
+            ctx.draw_any(
+                ui,
+                props,
+                &["ShapeModule.type", "m_ShapeType"],
+                Some("Shape"),
+            );
+            ctx.draw_any(
+                ui,
+                props,
+                &["ShapeModule.radius", "m_ShapeRadius"],
+                Some("Radius"),
+            );
+            ctx.draw_any(
+                ui,
+                props,
+                &["ShapeModule.angle", "m_ShapeAngle"],
+                Some("Angle"),
+            );
         },
     );
     ctx.draw_remaining(ui, props);
@@ -3150,6 +3230,7 @@ fn draw_nav_mesh_agent_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut
         "m_AutoTraverseOffMeshLink",
         "m_AutoRepath",
         "m_WalkableMask",
+        "m_AreaMask",
     ];
     ctx.foldout_section(
         ui,
@@ -3166,7 +3247,12 @@ fn draw_nav_mesh_agent_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut
                 Some("Auto Traverse Off Mesh Link"),
             );
             ctx.draw(ui, props, "m_AutoRepath", Some("Auto Repath"));
-            ctx.draw(ui, props, "m_WalkableMask", Some("Area Mask"));
+            ctx.draw_any(
+                ui,
+                props,
+                &["m_WalkableMask", "m_AreaMask"],
+                Some("Area Mask"),
+            );
         },
     );
     ctx.draw_remaining(ui, props);
@@ -3182,6 +3268,7 @@ fn draw_terrain_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Builti
         "m_DrawInstanced",
         "m_HeightmapPixelError",
         "m_SplatMapDistance",
+        "m_BasemapDistance",
         "m_ShadowCastingMode",
         "m_MaterialTemplate",
     ];
@@ -3198,7 +3285,12 @@ fn draw_terrain_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Builti
             ctx.draw(ui, props, "m_DrawHeightmap", Some("Draw"));
             ctx.draw(ui, props, "m_DrawInstanced", Some("Draw Instanced"));
             ctx.draw(ui, props, "m_HeightmapPixelError", Some("Pixel Error"));
-            ctx.draw(ui, props, "m_SplatMapDistance", Some("Base Map Dist."));
+            ctx.draw_any(
+                ui,
+                props,
+                &["m_SplatMapDistance", "m_BasemapDistance"],
+                Some("Base Map Dist."),
+            );
             ctx.draw(ui, props, "m_ShadowCastingMode", Some("Cast Shadows"));
             ctx.draw(ui, props, "m_MaterialTemplate", Some("Material"));
         },
@@ -3557,5 +3649,301 @@ mod tests {
                 "collapsed foldout leaked field `{leaked}` into SkinnedMeshRenderer: {texts:?}"
             );
         }
+    }
+
+    #[test]
+    fn managed_serialized_field_names_align_for_reflection_probe_particles_navmesh_terrain_and_2d_physics()
+     {
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        let layers = vec![(0, "Default".to_string())];
+
+        let run_component = |comp_type: &str, mut props: Vec<SerializedProp>| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let mut picker = None;
+            let mut live_drag = None;
+            let mut edit_col = None;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 1600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let target = PropTarget::Component {
+                    go_id: "go:1:1",
+                    comp_id: "comp:1:55",
+                    extra_comp_ids: &[],
+                    comp_type,
+                    is_prefab_instance: false,
+                };
+                assert!(try_draw_builtin_component_body(
+                    ui,
+                    &theme,
+                    comp_type,
+                    &mut props,
+                    target,
+                    None,
+                    &layers,
+                    &mut picker,
+                    &mut live_drag,
+                    &mut edit_col,
+                    &bridge,
+                ));
+            });
+            out.textures_delta.clear();
+            out.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. ReflectionProbe with managed SerializedPropertyTree names (m_Type, m_RenderDynamicObjects)
+        let rp_texts = run_component(
+            "UnityEngine.ReflectionProbe",
+            vec![
+                SerializedProp {
+                    property_path: "m_Type".into(),
+                    name: "m_Type".into(),
+                    property_type: "Enum".into(),
+                    type_name: "ReflectionProbeMode".into(),
+                    value: json!({ "index": 1, "value": 1, "name": "Realtime" }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_RefreshMode".into(),
+                    name: "m_RefreshMode".into(),
+                    property_type: "Enum".into(),
+                    type_name: "ReflectionProbeRefreshMode".into(),
+                    value: json!({ "index": 0, "value": 0, "name": "OnAwake" }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_RenderDynamicObjects".into(),
+                    name: "m_RenderDynamicObjects".into(),
+                    property_type: "Boolean".into(),
+                    type_name: "bool".into(),
+                    value: json!(true),
+                    ..Default::default()
+                },
+            ],
+        );
+        for expected in ["Type", "Refresh Mode", "Render Dynamic Objects"] {
+            assert!(
+                rp_texts.iter().any(|t| t == expected),
+                "ReflectionProbe missing `{expected}`: {rp_texts:?}"
+            );
+        }
+
+        // 2. ParticleSystem with managed SerializedPropertyTree names
+        let ps_texts = run_component(
+            "UnityEngine.ParticleSystem",
+            vec![
+                SerializedProp {
+                    property_path: "moveWithTransform".into(),
+                    name: "moveWithTransform".into(),
+                    property_type: "Enum".into(),
+                    type_name: "ParticleSystemSimulationSpace".into(),
+                    value: json!({ "value": 1 }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_EmissionEnabled".into(),
+                    name: "m_EmissionEnabled".into(),
+                    property_type: "Boolean".into(),
+                    type_name: "bool".into(),
+                    value: json!(true),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_RateOverTime".into(),
+                    name: "m_RateOverTime".into(),
+                    property_type: "Float".into(),
+                    type_name: "float".into(),
+                    value: json!(12.0),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_RateOverDistance".into(),
+                    name: "m_RateOverDistance".into(),
+                    property_type: "Float".into(),
+                    type_name: "float".into(),
+                    value: json!(0.0),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_ShapeEnabled".into(),
+                    name: "m_ShapeEnabled".into(),
+                    property_type: "Boolean".into(),
+                    type_name: "bool".into(),
+                    value: json!(true),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_ShapeType".into(),
+                    name: "m_ShapeType".into(),
+                    property_type: "Enum".into(),
+                    type_name: "ParticleSystemShapeType".into(),
+                    value: json!({ "value": 4 }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_ShapeRadius".into(),
+                    name: "m_ShapeRadius".into(),
+                    property_type: "Float".into(),
+                    type_name: "float".into(),
+                    value: json!(1.5),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_ShapeAngle".into(),
+                    name: "m_ShapeAngle".into(),
+                    property_type: "Float".into(),
+                    type_name: "float".into(),
+                    value: json!(25.0),
+                    ..Default::default()
+                },
+            ],
+        );
+        for expected in [
+            "Simulation Space",
+            "World",
+            "Emission",
+            "Rate over Time",
+            "Rate over Distance",
+            "Shape",
+        ] {
+            assert!(
+                ps_texts.iter().any(|t| t == expected),
+                "ParticleSystem missing `{expected}`: {ps_texts:?}"
+            );
+        }
+        // Shape foldout starts collapsed, so its managed fields MUST NOT leak outside!
+        for leaked in ["Shape Enabled", "Shape Type", "Shape Radius", "Shape Angle"] {
+            assert!(
+                !ps_texts.iter().any(|t| t == leaked),
+                "ParticleSystem collapsed Shape foldout leaked `{leaked}`: {ps_texts:?}"
+            );
+        }
+
+        // 3. NavMeshAgent (m_AreaMask) & Terrain (m_BasemapDistance)
+        let nma_texts = run_component(
+            "UnityEngine.AI.NavMeshAgent",
+            vec![SerializedProp {
+                property_path: "m_AreaMask".into(),
+                name: "m_AreaMask".into(),
+                property_type: "Integer".into(),
+                type_name: "int".into(),
+                value: json!(-1),
+                ..Default::default()
+            }],
+        );
+        assert!(nma_texts.iter().any(|t| t == "Path Finding"));
+        assert!(nma_texts.iter().any(|t| t == "Area Mask"));
+
+        let ter_texts = run_component(
+            "UnityEngine.Terrain",
+            vec![SerializedProp {
+                property_path: "m_BasemapDistance".into(),
+                name: "m_BasemapDistance".into(),
+                property_type: "Float".into(),
+                type_name: "float".into(),
+                value: json!(1000.0),
+                ..Default::default()
+            }],
+        );
+        assert!(ter_texts.iter().any(|t| t == "Basic Terrain"));
+        assert!(ter_texts.iter().any(|t| t == "Base Map Dist."));
+
+        // 4. Rigidbody2D hides m_UseFullKinematicContacts when Dynamic and shows it when Kinematic
+        let rb2d_dyn = run_component(
+            "UnityEngine.Rigidbody2D",
+            vec![
+                SerializedProp {
+                    property_path: "m_BodyType".into(),
+                    name: "m_BodyType".into(),
+                    property_type: "Enum".into(),
+                    type_name: "RigidbodyType2D".into(),
+                    value: json!({ "index": 0, "value": 0, "name": "Dynamic" }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_UseFullKinematicContacts".into(),
+                    name: "m_UseFullKinematicContacts".into(),
+                    property_type: "Boolean".into(),
+                    type_name: "bool".into(),
+                    value: json!(false),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert!(!rb2d_dyn.iter().any(|t| t == "Use Full Kinematic Contacts"));
+        let rb2d_kin = run_component(
+            "UnityEngine.Rigidbody2D",
+            vec![
+                SerializedProp {
+                    property_path: "m_BodyType".into(),
+                    name: "m_BodyType".into(),
+                    property_type: "Enum".into(),
+                    type_name: "RigidbodyType2D".into(),
+                    value: json!({ "index": 1, "value": 1, "name": "Kinematic" }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_UseFullKinematicContacts".into(),
+                    name: "m_UseFullKinematicContacts".into(),
+                    property_type: "Boolean".into(),
+                    type_name: "bool".into(),
+                    value: json!(true),
+                    ..Default::default()
+                },
+            ],
+        );
+        assert!(rb2d_kin.iter().any(|t| t == "Use Full Kinematic Contacts"));
+
+        // 5. BoxCollider2D places m_CompositeOrder next to m_CompositeOperation
+        let col2d_texts = run_component(
+            "UnityEngine.BoxCollider2D",
+            vec![
+                SerializedProp {
+                    property_path: "m_CompositeOperation".into(),
+                    name: "m_CompositeOperation".into(),
+                    property_type: "Enum".into(),
+                    type_name: "CompositeOperation".into(),
+                    value: json!({ "index": 0, "value": 0, "name": "None" }),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_CompositeOrder".into(),
+                    name: "m_CompositeOrder".into(),
+                    property_type: "Integer".into(),
+                    type_name: "int".into(),
+                    value: json!(0),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_Offset".into(),
+                    name: "m_Offset".into(),
+                    property_type: "Vector2".into(),
+                    type_name: "Vector2".into(),
+                    value: json!({ "x": 0.0, "y": 0.0 }),
+                    ..Default::default()
+                },
+            ],
+        );
+        let op_pos = col2d_texts
+            .iter()
+            .position(|t| t == "Composite Operation")
+            .unwrap();
+        let ord_pos = col2d_texts
+            .iter()
+            .position(|t| t == "Composite Order")
+            .unwrap();
+        let off_pos = col2d_texts.iter().position(|t| t == "Offset").unwrap();
+        assert!(
+            op_pos < ord_pos && ord_pos < off_pos,
+            "Composite Order should appear between Composite Operation and Offset: {col2d_texts:?}"
+        );
     }
 }
