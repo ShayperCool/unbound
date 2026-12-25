@@ -1015,6 +1015,7 @@ pub(super) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
         texture_importer: RwLock::new(TextureImporter::default()),
         model_importer: unbound_assets::ModelImporter::default(),
         textures: RwLock::new(HashMap::new()),
+        texture_handles: RwLock::new(HashMap::new()),
         texture_sources: RwLock::new(HashMap::new()),
         texture_source_by_guid: RwLock::new(HashMap::new()),
         texture_importer_rev: AtomicU64::new(0),

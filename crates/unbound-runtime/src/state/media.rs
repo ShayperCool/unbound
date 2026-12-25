@@ -463,12 +463,15 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
     if guid.starts_with(GENERATED_KEY_PREFIX) {
         let texture = s.generated.read_or_recover().get(guid).cloned();
         let texture = texture.context("the generated texture was destroyed")?;
+        let parsed = texture_guid(guid)?;
         let sprites = s
             .textures
             .read_or_recover()
-            .get(&texture_guid(guid)?)
+            .get(&parsed)
             .map_or(0, |t| t.sprites.len());
-        return upload_imported(s, handle, (*texture).clone(), None, sprites);
+        let info = upload_imported(s, handle, (*texture).clone(), None, sprites)?;
+        s.rebind_texture_handle(handle, parsed);
+        return Ok(info);
     }
     if let Some(pack) = &s.standalone_pack {
         return pack.import_texture(handle, guid, backend().as_ref());
@@ -522,16 +525,13 @@ pub fn import_texture(handle: u64, guid: &str) -> Result<ImportedTextureInfo> {
             },
         );
     }
-    let sprite_count = texture.sprites.len();
-    s.textures.write_or_recover().insert(
-        guid,
-        TextureSprites {
-            name: texture.name.clone(),
-            sprites: std::mem::take(&mut texture.sprites),
-            polygon: texture.settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon,
-        },
-    );
-    upload_imported(s, handle, texture, Some((&asset.file, &meta)), sprite_count)
+    let name = texture.name.clone();
+    let sprites = std::mem::take(&mut texture.sprites);
+    let polygon = texture.settings.sprite.mode == unbound_assets::sprite::SpriteMode::Polygon;
+    let sprite_count = sprites.len();
+    let info = upload_imported(s, handle, texture, Some((&asset.file, &meta)), sprite_count)?;
+    s.register_texture_sprites(handle, guid, name, sprites, polygon);
+    Ok(info)
 }
 
 /// Imports a script's texels (rows bottom-up: RGBA8, or linear RGBA float colour with
@@ -586,20 +586,14 @@ pub fn generate_texture(handle: u64, request: &str, texels: &[u8]) -> Result<Imp
         &r.name, r.width, r.height, texels, &meta, settings,
     )?;
     importer.store(&mut texture)?;
+    let name = texture.name.clone();
     let sprites = std::mem::take(&mut texture.sprites);
     let sprite_count = sprites.len();
-    s.textures.write_or_recover().insert(
-        guid,
-        TextureSprites {
-            name: texture.name.clone(),
-            sprites,
-            polygon,
-        },
-    );
-    s.generated
-        .write_or_recover()
-        .insert(r.key, Arc::new(texture.clone()));
-    upload_imported(s, handle, texture, None, sprite_count)
+    let cached = Arc::new(texture.clone());
+    let info = upload_imported(s, handle, texture, None, sprite_count)?;
+    s.register_texture_sprites(handle, guid, name, sprites, polygon);
+    s.generated.write_or_recover().insert(r.key, cached);
+    Ok(info)
 }
 
 /// Forgets a generated texture's texels and sprites (its texture was destroyed).
@@ -608,7 +602,7 @@ pub fn release_generated_texture(key: &str) {
     if s.generated.write_or_recover().remove(key).is_some()
         && let Ok(guid) = texture_guid(key)
     {
-        s.textures.write_or_recover().remove(&guid);
+        s.remove_texture_by_guid(guid);
     }
     // Nor does the last traced texture keep them.
     let mut recent = s.traced_texels.lock_or_recover();

@@ -196,6 +196,9 @@ pub struct RuntimeState {
     /// Imported textures' sprites by GUID (asked for after the import). Only the name and the
     /// sprites stay: the pixels live on the GPU once uploaded.
     textures: RwLock<HashMap<Guid, TextureSprites>>,
+    /// Reverse index from native render handle to asset/generated GUID for O(1) eviction from
+    /// `textures` when `release_texture` destroys a texture handle.
+    texture_handles: RwLock<HashMap<u64, Guid>>,
     /// Compact source/import headers of cached textures by their `AssetCache` entry key, so
     /// repeated `texture-source` queries avoid re-opening or decompressing texture entries.
     texture_sources: RwLock<HashMap<String, unbound_assets::texture::TextureSourceHeader>>,
@@ -296,6 +299,8 @@ struct TextureSprites {
     sprites: Vec<SpriteDef>,
     /// Polygon sprite mode: each sprite's outline is its mesh's boundary.
     polygon: bool,
+    /// Native render handle that currently owns this entry.
+    handle: u64,
 }
 
 static STATE: OnceLock<RuntimeState> = OnceLock::new();
@@ -427,6 +432,97 @@ impl RuntimeState {
     pub(crate) fn current_audio_importer(&self) -> AudioImporter {
         self.audio_importer.read_or_recover().clone()
     }
+
+    /// Records an imported or generated texture's sprite metadata under `(guid, handle)` and
+    /// maintains the O(1) `handle -> guid` reverse index.
+    ///
+    /// Lock ordering invariant: whenever both locks are acquired, `self.textures` is always
+    /// locked before `self.texture_handles`.
+    pub(super) fn register_texture_sprites(
+        &self,
+        handle: u64,
+        guid: Guid,
+        name: String,
+        sprites: Vec<SpriteDef>,
+        polygon: bool,
+    ) {
+        let mut textures = self.textures.write_or_recover();
+        let mut handles = self.texture_handles.write_or_recover();
+        if let Some(prev_guid) = handles.insert(handle, guid)
+            && prev_guid != guid
+            && textures
+                .get(&prev_guid)
+                .is_some_and(|entry| entry.handle == handle)
+        {
+            textures.remove(&prev_guid);
+        }
+        if let Some(prev) = textures.insert(
+            guid,
+            TextureSprites {
+                name,
+                sprites,
+                polygon,
+                handle,
+            },
+        ) && prev.handle != handle
+            && handles.get(&prev.handle) == Some(&guid)
+        {
+            handles.remove(&prev.handle);
+        }
+    }
+
+    /// Updates the owning render handle when a generated texture is re-imported onto a new
+    /// handle.
+    pub(super) fn rebind_texture_handle(&self, handle: u64, guid: Guid) {
+        let mut textures = self.textures.write_or_recover();
+        let mut handles = self.texture_handles.write_or_recover();
+        let Some(entry) = textures.get_mut(&guid) else {
+            return;
+        };
+        let old_handle = entry.handle;
+        entry.handle = handle;
+        if old_handle != handle && handles.get(&old_handle) == Some(&guid) {
+            handles.remove(&old_handle);
+        }
+        if let Some(prev_guid) = handles.insert(handle, guid)
+            && prev_guid != guid
+            && textures
+                .get(&prev_guid)
+                .is_some_and(|prev| prev.handle == handle)
+        {
+            textures.remove(&prev_guid);
+        }
+    }
+
+    /// Evicts the `textures` entry owned by `handle` (if any) in O(1) time.
+    pub(super) fn release_texture_entry(&self, handle: u64) {
+        // Fast path for non-imported textures (RenderTextures, procedural Texture2Ds, atlas
+        // pages, double-releases): avoid taking write locks when the handle is not indexed.
+        if !self.texture_handles.read_or_recover().contains_key(&handle) {
+            return;
+        }
+        let mut textures = self.textures.write_or_recover();
+        let mut handles = self.texture_handles.write_or_recover();
+        if let Some(guid) = handles.remove(&handle)
+            && textures
+                .get(&guid)
+                .is_some_and(|entry| entry.handle == handle)
+        {
+            textures.remove(&guid);
+        }
+    }
+
+    /// Removes a texture entry by GUID (used when a generated texture is explicitly released)
+    /// and cleans up its reverse-index entry.
+    pub(super) fn remove_texture_by_guid(&self, guid: Guid) {
+        let mut textures = self.textures.write_or_recover();
+        let mut handles = self.texture_handles.write_or_recover();
+        if let Some(prev) = textures.remove(&guid)
+            && handles.get(&prev.handle) == Some(&guid)
+        {
+            handles.remove(&prev.handle);
+        }
+    }
 }
 
 pub fn set_texture_mip_bias(handle: u64, bias: f32) {
@@ -438,10 +534,16 @@ pub fn set_texture_mip_bias(handle: u64, bias: f32) {
 }
 
 pub fn release_texture_sampler(handle: u64) {
-    state()
-        .texture_mip_biases
-        .write_or_recover()
-        .remove(&handle);
+    if let Some(s) = STATE.get() {
+        s.texture_mip_biases.write_or_recover().remove(&handle);
+    }
+}
+
+/// Evicts any cached texture sprite metadata owned by `handle` from [`RuntimeState`].
+pub fn release_texture(handle: u64) {
+    if let Some(s) = STATE.get() {
+        s.release_texture_entry(handle);
+    }
 }
 
 /// Returns the active [`AssetDb`] if runtime state has been initialized.
@@ -617,6 +719,7 @@ pub(crate) fn initialize_with_db_and_watcher(
         model_importer: unbound_assets::ModelImporter::for_release(&project.version)
             .with_installation(&project.install.data),
         textures: RwLock::new(HashMap::new()),
+        texture_handles: RwLock::new(HashMap::new()),
         texture_sources: RwLock::new(HashMap::new()),
         texture_source_by_guid: RwLock::new(HashMap::new()),
         texture_importer_rev: AtomicU64::new(0),
@@ -715,6 +818,7 @@ pub fn initialize_standalone(
         texture_importer: RwLock::new(TextureImporter::default()),
         model_importer: unbound_assets::ModelImporter::for_release(&version),
         textures: RwLock::new(HashMap::new()),
+        texture_handles: RwLock::new(HashMap::new()),
         texture_sources: RwLock::new(HashMap::new()),
         texture_source_by_guid: RwLock::new(HashMap::new()),
         texture_importer_rev: AtomicU64::new(0),

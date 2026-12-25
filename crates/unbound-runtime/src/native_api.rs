@@ -2286,6 +2286,7 @@ extern "C" fn release_texture(handle: u64) {
             return;
         }
         state::release_texture_sampler(handle);
+        state::release_texture(handle);
         state::backend().release_texture(handle);
     })
 }

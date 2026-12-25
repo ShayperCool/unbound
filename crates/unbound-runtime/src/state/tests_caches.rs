@@ -956,6 +956,7 @@ fn small_prefab_variant_is_cached_and_models_prefetch_to_disk() {
         texture_importer: RwLock::new(TextureImporter::default()),
         model_importer: unbound_assets::ModelImporter::default(),
         textures: RwLock::new(HashMap::new()),
+        texture_handles: RwLock::new(HashMap::new()),
         texture_sources: RwLock::new(HashMap::new()),
         texture_source_by_guid: RwLock::new(HashMap::new()),
         texture_importer_rev: AtomicU64::new(0),
@@ -1144,6 +1145,109 @@ fn small_prefab_variant_is_cached_and_models_prefetch_to_disk() {
         crate::imported_prefabs::set_source(None);
         crate::imported_prefabs::set_postprocessing(false, false);
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_texture_evicts_textures_map_and_handles_rebind_and_stale_handles() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-release-texture-evict-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(dir.join("Assets")).unwrap();
+    let state = test_runtime_state(&dir, false);
+
+    let g1 = Guid::parse("10000000000000000000000000000001").unwrap();
+    let g2 = Guid::parse("20000000000000000000000000000002").unwrap();
+
+    // 1. Registering two textures populates both forward and reverse indices; releasing one
+    //    evicts only that entry without disturbing the other.
+    state.register_texture_sprites(101, g1, "TexA".into(), Vec::new(), false);
+    state.register_texture_sprites(102, g2, "TexB".into(), Vec::new(), true);
+    assert_eq!(state.textures.read_or_recover().len(), 2);
+    assert_eq!(state.texture_handles.read_or_recover().len(), 2);
+
+    // Releasing an unknown handle is a safe no-op.
+    state.release_texture_entry(999);
+    assert_eq!(state.textures.read_or_recover().len(), 2);
+    assert_eq!(state.texture_handles.read_or_recover().len(), 2);
+
+    // Releasing handle 101 evicts g1 cleanly; double-release is an idempotent no-op.
+    state.release_texture_entry(101);
+    assert!(!state.textures.read_or_recover().contains_key(&g1));
+    assert!(!state.texture_handles.read_or_recover().contains_key(&101));
+    assert!(state.textures.read_or_recover().contains_key(&g2));
+    state.release_texture_entry(101);
+    assert!(state.textures.read_or_recover().contains_key(&g2));
+
+    // 2. Re-registering the same GUID with a new handle (texture reload) drops the old handle
+    //    from the reverse index so releasing the stale old handle does NOT evict the new entry.
+    state.register_texture_sprites(103, g2, "TexB_v2".into(), Vec::new(), false);
+    assert!(!state.texture_handles.read_or_recover().contains_key(&102));
+    assert_eq!(state.texture_handles.read_or_recover().get(&103), Some(&g2));
+    state.release_texture_entry(102);
+    assert_eq!(
+        state
+            .textures
+            .read_or_recover()
+            .get(&g2)
+            .map(|t| (t.name.as_str(), t.handle)),
+        Some(("TexB_v2", 103))
+    );
+
+    // 3. Rebinding a generated texture's handle transfers ownership cleanly, including no-ops
+    //    (same handle or missing GUID) and evicting a distinct GUID previously owning the handle.
+    state.rebind_texture_handle(104, g2);
+    assert!(!state.texture_handles.read_or_recover().contains_key(&103));
+    assert_eq!(state.texture_handles.read_or_recover().get(&104), Some(&g2));
+    state.release_texture_entry(103);
+    assert!(state.textures.read_or_recover().contains_key(&g2));
+    state.rebind_texture_handle(104, g2);
+    state.rebind_texture_handle(
+        999,
+        Guid::parse("30000000000000000000000000000003").unwrap(),
+    );
+    assert_eq!(state.texture_handles.read_or_recover().get(&104), Some(&g2));
+    assert!(!state.texture_handles.read_or_recover().contains_key(&999));
+
+    let g3 = Guid::parse("30000000000000000000000000000003").unwrap();
+    state.register_texture_sprites(105, g3, "TexC".into(), Vec::new(), false);
+    state.rebind_texture_handle(105, g2);
+    assert!(!state.textures.read_or_recover().contains_key(&g3));
+    assert!(!state.texture_handles.read_or_recover().contains_key(&104));
+    assert_eq!(state.texture_handles.read_or_recover().get(&105), Some(&g2));
+    assert_eq!(
+        state.textures.read_or_recover().get(&g2).map(|t| t.handle),
+        Some(105)
+    );
+    state.rebind_texture_handle(104, g2);
+
+    // 4. Reusing handle 104 for a different GUID cleans up the previous GUID owned by 104.
+    state.register_texture_sprites(104, g1, "TexA_reused".into(), Vec::new(), false);
+    assert!(!state.textures.read_or_recover().contains_key(&g2));
+    assert_eq!(state.textures.read_or_recover().len(), 1);
+    assert_eq!(state.texture_handles.read_or_recover().len(), 1);
+
+    // 5. Removing by GUID (generated texture release) cleans up both forward and reverse maps.
+    state.remove_texture_by_guid(g1);
+    assert!(state.textures.read_or_recover().is_empty());
+    assert!(state.texture_handles.read_or_recover().is_empty());
+    state.release_texture_entry(104);
+    assert!(state.textures.read_or_recover().is_empty());
+
+    // 6. Repeated load/release cycles keep both maps bounded at 0 after cleanup.
+    for i in 1u64..=64 {
+        let g = Guid(u128::from(i));
+        state.register_texture_sprites(1000 + i, g, format!("Tex{i}"), Vec::new(), false);
+        state.release_texture_entry(1000 + i);
+    }
+    assert!(state.textures.read_or_recover().is_empty());
+    assert!(state.texture_handles.read_or_recover().is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
 }
