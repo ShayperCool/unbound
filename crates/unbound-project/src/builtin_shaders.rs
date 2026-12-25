@@ -70,19 +70,17 @@ impl BuiltinShaders {
                 version,
                 std::env::var_os("UNBOUND_OFFLINE").is_some(),
                 || {
-                    let revision = match revision(install, project_version_txt) {
-                        Some(revision) => revision,
+                    let url = match local_download_url(install, project_version_txt) {
+                        Some(url) => url,
                         None => {
-                            crate::releases::lookup(version)
+                            let revision = crate::releases::lookup(version)
                                 .with_context(|| {
                                     format!("the build revision of Unity {version} is unknown")
                                 })?
-                                .revision
+                                .revision;
+                            download_url(version, &revision)
                         }
                     };
-                    let url = format!(
-                        "https://download.unity3d.com/download_unity/{revision}/builtin_shaders-{version}.zip"
-                    );
                     tracing::info!(
                         "downloading Unity {version}'s built-in shader sources from {url}"
                     );
@@ -263,12 +261,18 @@ pub(crate) fn release_revision(
     version_file_revision(project_version_txt?, release)
 }
 
+fn download_url(version: UnityVersion, revision: &str) -> String {
+    format!("https://download.unity3d.com/download_unity/{revision}/builtin_shaders-{version}.zip")
+}
+
+fn local_download_url(install: &UnityInstall, project_version_txt: Option<&str>) -> Option<String> {
+    let rev = revision(install, project_version_txt)?;
+    Some(download_url(install.version, &rev))
+}
+
 /// The Hub's record of the installation's revision (".../download_unity/<revision>/...").
 fn install_revision(install: &UnityInstall) -> Option<String> {
-    let text = std::fs::read_to_string(install.root()?.join("modules.json")).ok()?;
-    let rest = text.split("/download_unity/").nth(1)?;
-    let rev = rest.split('/').next()?;
-    is_revision(rev).then(|| rev.to_string())
+    install.modules_json_revision()
 }
 
 /// The revision a `ProjectVersion.txt` states, when it states it for `release`.
@@ -282,11 +286,7 @@ fn version_file_revision(text: &str, release: UnityVersion) -> Option<String> {
         return None;
     }
     let rev = rest.trim().trim_start_matches('(').trim_end_matches(')');
-    is_revision(rev).then(|| rev.to_string())
-}
-
-fn is_revision(s: &str) -> bool {
-    s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
+    crate::install::is_unity_revision(rev).then(|| rev.to_string())
 }
 
 fn download(url: &str) -> Result<Vec<u8>> {
@@ -376,5 +376,52 @@ mod tests {
         ] {
             assert!(message.contains(part), "{part:?} missing from {message:?}");
         }
+    }
+
+    #[test]
+    fn mismatched_project_and_install_uses_install_version_and_revision_for_shader_url() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-shaders-url-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let project_version: UnityVersion = "6000.0.76f1".parse().unwrap();
+        let project_txt = "m_EditorVersion: 6000.0.76f1\nm_EditorVersionWithRevision: 6000.0.76f1 (abcdef123456)\n";
+        let modules_json = r#"[
+          {
+            "id": "android-open-jdk-17.0.9+9",
+            "downloadUrl": "https://download.unity3d.com/download_unity/open-jdk/open-jdk-linux-x64/jdk17.0.9-9_abc.zip"
+          },
+          {
+            "id": "android",
+            "downloadUrl": "https://download.unity3d.com/download_unity/907bc2d768b5/MacEditorTargetInstaller/UnitySetup-Android-Support-for-Editor-6000.0.71f1.pkg"
+          }
+        ]"#;
+
+        for install_dir in ["6000.0.71f1", "custom-install"] {
+            let install_root = root.join(install_dir);
+            let data = install_root.join("Editor/Data");
+            std::fs::create_dir_all(data.join("Managed")).unwrap();
+            std::fs::create_dir_all(data.join("Resources")).unwrap();
+            std::fs::write(install_root.join("modules.json"), modules_json).unwrap();
+
+            let install = UnityInstall::at(&data, project_version).unwrap();
+            assert_eq!(install.version, "6000.0.71f1".parse().unwrap());
+            assert_eq!(
+                local_download_url(&install, Some(project_txt)).as_deref(),
+                Some(
+                    "https://download.unity3d.com/download_unity/907bc2d768b5/builtin_shaders-6000.0.71f1.zip"
+                )
+            );
+            // The project's own revision lookup must not pick the 6000.0.71f1 installation's revision.
+            assert_eq!(
+                release_revision(&install, project_version, Some(project_txt)).as_deref(),
+                Some("abcdef123456")
+            );
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

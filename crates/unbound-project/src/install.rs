@@ -52,7 +52,7 @@ impl UnityInstall {
         })
     }
 
-    pub fn at(path: &Path, version: UnityVersion) -> Result<Self> {
+    pub fn at(path: &Path, fallback_version: UnityVersion) -> Result<Self> {
         let mut path = path.to_path_buf();
         if path.file_name().is_some_and(|n| {
             n == "Unity"
@@ -68,12 +68,29 @@ impl UnityInstall {
                 path.display()
             );
         };
+        let version = detect_install_version(&data).unwrap_or(fallback_version);
         Ok(Self { data, version })
     }
 
     /// The installation's directory (`.../Hub/Editor/<version>`), holding `modules.json`.
     pub fn root(&self) -> Option<&Path> {
-        self.data.parent()?.parent()
+        self.data
+            .parent()?
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+    }
+
+    /// The Hub's record of the installation's build revision from `modules.json`,
+    /// checking both the raw path and canonicalized `data` root (for relative/symlinked paths).
+    pub(crate) fn modules_json_revision(&self) -> Option<String> {
+        if let Some(root) = self.root()
+            && let Some(rev) = modules_json_revision(&root.join("modules.json"))
+        {
+            return Some(rev);
+        }
+        let canonical = std::fs::canonicalize(&self.data).ok()?;
+        let root = canonical.parent()?.parent()?;
+        modules_json_revision(&root.join("modules.json"))
     }
 
     /// The `Unity` executable: `Editor/Unity` on Linux, `Editor/Unity.exe` on Windows,
@@ -229,6 +246,188 @@ fn is_api_reference_module(data: &Path, module: &Path) -> bool {
         }),
         Err(_) => true,
     }
+}
+
+/// Detects the installed Unity release from metadata or directory layout on disk:
+/// 1. `modules.json` under the installation root (`.../Hub/Editor/<ver>/modules.json`),
+/// 2. macOS `Info.plist` under `data` (`Unity.app/Contents/Info.plist`),
+/// 3. the installation root directory's own name (`.../<ver>/Editor/Data` or `.../<ver>/Unity.app/Contents`).
+fn detect_install_version(data: &Path) -> Option<UnityVersion> {
+    let raw_root = data
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(root) = raw_root
+        && let Some(version) = unity_version_from_modules_json(&root.join("modules.json"))
+    {
+        return Some(version);
+    }
+    if let Some(version) = unity_version_from_info_plist(data) {
+        return Some(version);
+    }
+    if let Some(root) = raw_root
+        && let Some(version) = unity_version_from_dir_name(root)
+    {
+        return Some(version);
+    }
+    // Fall back to canonicalizing `data` so relative paths (`Editor/Data`, `Data`) and
+    // symlinks targeting `Editor` or `Editor/Data` still resolve the installation root.
+    let canonical_data = std::fs::canonicalize(data).ok()?;
+    let canonical_root = canonical_data.parent().and_then(Path::parent)?;
+    if Some(canonical_root) != raw_root
+        && let Some(version) = unity_version_from_modules_json(&canonical_root.join("modules.json"))
+    {
+        return Some(version);
+    }
+    unity_version_from_dir_name(canonical_root)
+}
+
+fn unity_version_from_dir_name(dir: &Path) -> Option<UnityVersion> {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .and_then(parse_exact_unity_version)
+}
+
+pub(crate) fn is_unity_revision(s: &str) -> bool {
+    s.len() >= 8 && s.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+fn read_modules_json_entries(path: &Path) -> Option<Vec<serde_json::Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    match value {
+        serde_json::Value::Array(items) => Some(items),
+        obj @ serde_json::Value::Object(_) => Some(vec![obj]),
+        _ => None,
+    }
+}
+
+fn modules_json_revision(path: &Path) -> Option<String> {
+    let entries = read_modules_json_entries(path)?;
+    for entry in &entries {
+        if let Some(url) = entry.get("downloadUrl").and_then(serde_json::Value::as_str)
+            && let Some((rev, _)) = parse_unity_download_url(url)
+        {
+            return Some(rev.to_string());
+        }
+    }
+    None
+}
+
+fn unity_version_from_modules_json(path: &Path) -> Option<UnityVersion> {
+    let entries = read_modules_json_entries(path)?;
+    for entry in &entries {
+        if let Some(url) = entry.get("downloadUrl").and_then(serde_json::Value::as_str)
+            && let Some((_, Some(version))) = parse_unity_download_url(url)
+        {
+            return Some(version);
+        }
+    }
+    for entry in &entries {
+        if let Some(ver) = entry.get("version").and_then(serde_json::Value::as_str)
+            && let Some(version) = parse_exact_unity_version(ver)
+        {
+            return Some(version);
+        }
+    }
+    None
+}
+
+fn parse_unity_download_url(url: &str) -> Option<(&str, Option<UnityVersion>)> {
+    let (_, after) = url.split_once("/download_unity/")?;
+    let (rev, rest) = after.split_once('/')?;
+    if !is_unity_revision(rev) {
+        return None;
+    }
+    let path = rest.split(['?', '#']).next()?;
+    let filename = path.rsplit('/').next()?;
+    let mut stem = filename;
+    loop {
+        let lower = stem.to_ascii_lowercase();
+        let stripped = [
+            ".tar.xz", ".tar.gz", ".tar.bz2", ".tar", ".pkg", ".exe", ".zip", ".dmg", ".msi",
+            ".7z", ".xz", ".gz",
+        ]
+        .iter()
+        .find_map(|ext| {
+            lower
+                .ends_with(ext)
+                .then(|| &stem[..stem.len() - ext.len()])
+        });
+        match stripped {
+            Some(next) => stem = next,
+            None => break,
+        }
+    }
+    let version = stem.rsplit(['-', '_']).find_map(parse_exact_unity_version);
+    Some((rev, version))
+}
+
+fn unity_version_from_info_plist(data: &Path) -> Option<UnityVersion> {
+    let text = std::fs::read_to_string(data.join("Info.plist")).ok()?;
+    for key in ["CFBundleVersion", "CFBundleShortVersionString"] {
+        if let Some(value) = plist_string_value(&text, key) {
+            for token in value.split_whitespace() {
+                if let Some(version) = parse_exact_unity_version(token) {
+                    return Some(version);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn plist_string_value<'a>(plist: &'a str, key: &str) -> Option<&'a str> {
+    let tag = format!("<key>{key}</key>");
+    let (_, after_key) = plist.split_once(&tag)?;
+    let after_string = after_key.trim_start().strip_prefix("<string>")?;
+    let (value, _) = after_string.split_once("</string>")?;
+    Some(value.trim())
+}
+
+/// Parses a full Unity release string (`<major>.<minor>.<patch><stage><build>`, e.g.
+/// `6000.0.71f1` or `2022.3.10f1c1`), rejecting partial versions (`6000.0`) and generic
+/// numeric folder names (`1.2`, `3.22.1`) that `UnityVersion::from_str` accepts loosely.
+fn parse_exact_unity_version(s: &str) -> Option<UnityVersion> {
+    let s = s.trim();
+    let mut parts = s.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    let rest = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if major.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || minor.is_empty()
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let stage_pos = rest.find(|c: char| !c.is_ascii_digit())?;
+    if stage_pos == 0 {
+        return None;
+    }
+    let mut chars = rest[stage_pos..].chars();
+    let stage = chars.next()?;
+    if !matches!(stage, 'a' | 'b' | 'f' | 'c' | 'p' | 'x') {
+        return None;
+    }
+    let tail = chars.as_str();
+    let build_end = tail
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(tail.len());
+    if build_end == 0 {
+        return None;
+    }
+    let suffix = &tail[build_end..];
+    if !suffix.is_empty() {
+        let china = suffix.strip_prefix('c')?;
+        if china.is_empty() || !china.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    s.parse::<UnityVersion>().ok()
 }
 
 /// The directory of an installation that holds `Managed`, `Resources`, `CGIncludes`, ...:
@@ -475,6 +674,115 @@ mod tests {
         std::fs::write(&exe, b"").unwrap();
         let install = UnityInstall::at(&exe, "6000.0.71f1".parse().unwrap()).unwrap();
         assert_eq!(install.data, data);
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn at_detects_install_version_from_directory_name_and_falls_back_when_unversioned() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-install-ver-dir-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let versioned_data = root.join("6000.0.71f1/Editor/Data");
+        std::fs::create_dir_all(versioned_data.join("Managed")).unwrap();
+        std::fs::create_dir_all(versioned_data.join("Resources")).unwrap();
+        let fallback: UnityVersion = "6000.0.76f1".parse().unwrap();
+        let install = UnityInstall::at(&versioned_data, fallback).unwrap();
+        assert_eq!(install.version, "6000.0.71f1".parse().unwrap());
+
+        let unversioned_data = root.join("custom-unity/Editor/Data");
+        std::fs::create_dir_all(unversioned_data.join("Managed")).unwrap();
+        std::fs::create_dir_all(unversioned_data.join("Resources")).unwrap();
+        let fallback_install = UnityInstall::at(&unversioned_data, fallback).unwrap();
+        assert_eq!(fallback_install.version, fallback);
+
+        // Numeric non-Unity directory names (e.g. `1.2`, `3.22.1`) must not override fallback.
+        for non_unity in ["1.2", "3.22.1", "6000.0"] {
+            let data = root.join(non_unity).join("Editor/Data");
+            std::fs::create_dir_all(data.join("Managed")).unwrap();
+            std::fs::create_dir_all(data.join("Resources")).unwrap();
+            let detected = UnityInstall::at(&data, fallback).unwrap();
+            assert_eq!(detected.version, fallback, "folder {non_unity}");
+        }
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn at_detects_install_version_from_modules_json_and_info_plist() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-install-ver-meta-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let fallback: UnityVersion = "6000.0.76f1".parse().unwrap();
+
+        // Renamed installation directory with Hub `modules.json` (open-jdk listed before Unity module).
+        let custom_root = root.join("renamed-editor");
+        let custom_data = custom_root.join("Editor/Data");
+        std::fs::create_dir_all(custom_data.join("Managed")).unwrap();
+        std::fs::create_dir_all(custom_data.join("Resources")).unwrap();
+        std::fs::write(
+            custom_root.join("modules.json"),
+            r#"[
+              {
+                "id": "android-open-jdk-17.0.9+9",
+                "downloadUrl": "https://download.unity3d.com/download_unity/open-jdk/open-jdk-linux-x64/jdk17.0.9-9_abc.zip"
+              },
+              {
+                "id": "ios",
+                "downloadUrl": "https://download.unity3d.com/download_unity/907bc2d768b5/LinuxEditorTargetInstaller/UnitySetup-iOS-Support-for-Editor-6000.0.71f1.tar.xz"
+              }
+            ]"#,
+        )
+        .unwrap();
+        let from_modules = UnityInstall::at(&custom_data, fallback).unwrap();
+        assert_eq!(from_modules.version, "6000.0.71f1".parse().unwrap());
+
+        // Renamed macOS bundle with `Unity.app/Contents/Info.plist`.
+        let mac_data = root.join("renamed-mac/Unity.app/Contents");
+        std::fs::create_dir_all(mac_data.join("Managed")).unwrap();
+        std::fs::create_dir_all(mac_data.join("Resources")).unwrap();
+        std::fs::write(
+            mac_data.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+    <key>CFBundleVersion</key>
+    <string>6000.0.71f1</string>
+</dict>
+</plist>"#,
+        )
+        .unwrap();
+        let from_plist = UnityInstall::at(&mac_data, fallback).unwrap();
+        assert_eq!(from_plist.version, "6000.0.71f1".parse().unwrap());
+
+        #[cfg(unix)]
+        {
+            // Symlink directly to `Editor/Data` must resolve through canonicalized `data`
+            // for both `modules.json` (renamed dir) and versioned parent directory names.
+            let link_to_modules = root.join("linked-custom-data");
+            std::os::unix::fs::symlink(&custom_data, &link_to_modules).unwrap();
+            let from_link_meta = UnityInstall::at(&link_to_modules, fallback).unwrap();
+            assert_eq!(from_link_meta.version, "6000.0.71f1".parse().unwrap());
+            assert_eq!(
+                from_link_meta.modules_json_revision().as_deref(),
+                Some("907bc2d768b5")
+            );
+
+            let versioned_data = root.join("6000.0.71f1/Editor/Data");
+            std::fs::create_dir_all(versioned_data.join("Managed")).unwrap();
+            std::fs::create_dir_all(versioned_data.join("Resources")).unwrap();
+            let link_to_dir = root.join("linked-versioned-data");
+            std::os::unix::fs::symlink(&versioned_data, &link_to_dir).unwrap();
+            let from_link_dir = UnityInstall::at(&link_to_dir, fallback).unwrap();
+            assert_eq!(from_link_dir.version, "6000.0.71f1".parse().unwrap());
+        }
 
         std::fs::remove_dir_all(&root).unwrap();
     }
