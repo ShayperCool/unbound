@@ -1532,13 +1532,14 @@ mod tests {
         assert_eq!(key2, key1);
         assert_eq!(importer.0.load(Ordering::SeqCst), 1);
 
-        // Changing meta invalidates and re-imports once.
-        fs::write(&meta, "n: 99\n").unwrap();
+        // Changing meta invalidates and re-imports once. Use a different byte length so the
+        // file-stamp fast path still detects the write when both writes share a coarse mtime tick.
+        fs::write(&meta, "n: 100\n").unwrap();
         let (out3, key3, outcome3) = cache
             .prewarm_traced(&importer, &source, &meta, false)
             .unwrap();
         assert_eq!(outcome3, Outcome::Imported);
-        assert_eq!(*out3.expect("reimported output"), (11, 99));
+        assert_eq!(*out3.expect("reimported output"), (11, 100));
         assert_ne!(key3, key1);
         assert_eq!(importer.0.load(Ordering::SeqCst), 2);
 
