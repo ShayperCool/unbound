@@ -5535,16 +5535,12 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         assert!(scan.wanted_shader_names.contains("Pkg/RuntimeRes"));
         assert!(!scan.wanted_shader_names.contains("Pkg/EditorOnly"));
 
-        assert!(
-            scan.include_files
-                .values()
-                .any(|p| p == &tmp.join("Assets/Shaders/Common.hlsl"))
-        );
-        assert!(
-            scan.include_files
-                .values()
-                .any(|p| p == &tmp.join("Modules/Extra.cginc"))
-        );
+        let expected_common = fs::canonicalize(tmp.join("Assets/Shaders/Common.hlsl"))
+            .unwrap_or_else(|_| tmp.join("Assets/Shaders/Common.hlsl"));
+        let expected_extra = fs::canonicalize(tmp.join("Modules/Extra.cginc"))
+            .unwrap_or_else(|_| tmp.join("Modules/Extra.cginc"));
+        assert!(scan.include_files.values().any(|p| p == &expected_common));
+        assert!(scan.include_files.values().any(|p| p == &expected_extra));
 
         let compute_keys: Vec<&str> = scan
             .compute_files

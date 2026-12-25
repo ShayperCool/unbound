@@ -8307,6 +8307,14 @@ m_NonHex: {guid: z123456789abcdef0123456789abcdef}
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
+            // On macOS hosts, Darwin `codesign` writes external signature files under
+            // `Contents/_CodeSignature/` (including `CodeDirectory`, `CodeRequirements`,
+            // `CodeResources`, and `CodeSignature` for synthetic non-Mach-O test binaries)
+            // and re-stamps them when re-signing a `.app` bundle even when all staged
+            // payload files are reused unchanged.
+            if rel.starts_with("Contents/_CodeSignature/") {
+                continue;
+            }
             let mtime = entry.metadata().unwrap().modified().unwrap();
             out.insert(rel, mtime);
         }

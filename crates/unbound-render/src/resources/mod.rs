@@ -48,6 +48,7 @@ pub use upload::{upload_texture, upload_texture_with, upload_texture_with_packed
 pub(crate) use compression::decode_blocks_mobile;
 #[allow(unused_imports)]
 pub(crate) use formats::format_supports_storage_binding;
+#[cfg(any(target_os = "linux", test))]
 pub(crate) use formats::norm_format_caps;
 pub(crate) use mesh::buffer_alloc_size;
 #[allow(unused_imports)]
@@ -64,5 +65,5 @@ use sampler::NVIDIA_VENDOR_ID;
 use texels::f32_to_f16;
 #[cfg(test)]
 use texture::{gpu_mip_count, nh_roughness_lut};
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use upload::multisample_color_usage;
