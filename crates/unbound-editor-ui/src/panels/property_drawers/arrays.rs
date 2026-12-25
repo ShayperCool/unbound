@@ -144,7 +144,9 @@ pub(super) fn draw_array_prop(
                 })
                 .inner_margin(Margin::symmetric(6, 5))
                 .show(ui, |ui| {
-                    let inner_w = (body_frame_w - 12.0).max(100.0);
+                    // Subtract horizontal inner margin (6 * 2) plus 1px border stroke on both sides
+                    // so the framed list never widens the parent Inspector ScrollArea by +2px.
+                    let inner_w = (body_frame_w - 14.0).max(100.0);
                     ui.set_min_width(inner_w);
                     ui.set_max_width(inner_w);
                     ui.spacing_mut().item_spacing.y = 3.0;

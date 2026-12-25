@@ -82,50 +82,56 @@ pub fn draw_transform_card(
                 let hdr_w = (card_inner_w - 20.0).max(100.0);
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.;
-                    let chev = if collapsed {
-                        IconKind::ChevronRight
-                    } else {
-                        IconKind::ChevronDown
-                    };
-                    let chev_resp =
-                        widgets::icon_widget(ui, 12.0, chev, theme.text_3).interact(Sense::click());
-                    widgets::icon_widget(ui, 16.0, IconKind::TransformTool, theme.sem_prefab);
-                    let title_resp = ui.add(
-                        egui::Label::new(crate::theme::heading("Transform").color(theme.text))
-                            .sense(Sense::click()),
-                    );
-                    if chev_resp.clicked() || title_resp.clicked() {
-                        toggle_collapse = true;
-                    }
+                ui.allocate_ui_with_layout(
+                    egui::vec2(hdr_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(20.0);
+                        ui.set_max_height(20.0);
+                        ui.spacing_mut().item_spacing.x = 7.;
+                        let chev = if collapsed {
+                            IconKind::ChevronRight
+                        } else {
+                            IconKind::ChevronDown
+                        };
+                        let chev_resp = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
+                            .interact(Sense::click());
+                        widgets::icon_widget(ui, 16.0, IconKind::TransformTool, theme.sem_prefab);
+                        let title_resp = ui.add(
+                            egui::Label::new(crate::theme::heading("Transform").color(theme.text))
+                                .sense(Sense::click()),
+                        );
+                        if chev_resp.clicked() || title_resp.clicked() {
+                            toggle_collapse = true;
+                        }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button =
-                            widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
-                                .interact(Sense::click())
-                                .on_hover_text("Transform settings");
-                        egui::Popup::menu(&button).show(|ui| {
-                            if ui.button("Reset").clicked() {
-                                reset_action = Some("all");
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Reset Position").clicked() {
-                                reset_action = Some("pos");
-                                ui.close();
-                            }
-                            if ui.button("Reset Rotation").clicked() {
-                                reset_action = Some("rot");
-                                ui.close();
-                            }
-                            if ui.button("Reset Scale").clicked() {
-                                reset_action = Some("scale");
-                                ui.close();
-                            }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let button =
+                                widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
+                                    .interact(Sense::click())
+                                    .on_hover_text("Transform settings");
+                            egui::Popup::menu(&button).show(|ui| {
+                                if ui.button("Reset").clicked() {
+                                    reset_action = Some("all");
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Reset Position").clicked() {
+                                    reset_action = Some("pos");
+                                    ui.close();
+                                }
+                                if ui.button("Reset Rotation").clicked() {
+                                    reset_action = Some("rot");
+                                    ui.close();
+                                }
+                                if ui.button("Reset Scale").clicked() {
+                                    reset_action = Some("scale");
+                                    ui.close();
+                                }
+                            });
                         });
-                    });
-                });
+                    },
+                );
             });
 
         if !collapsed {

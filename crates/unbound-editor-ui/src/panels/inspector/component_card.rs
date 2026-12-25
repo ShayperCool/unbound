@@ -158,9 +158,6 @@ pub(super) fn show_component_card(
         ui.set_min_width(card_inner_w);
         ui.set_max_width(card_inner_w);
         ui.spacing_mut().item_spacing.y = 0.;
-        if collapsed {
-            ui.add_space(2.);
-        }
         // Component Card Header (Unity layout: Chevron | Icon | Enabled checkbox LEFT of title | Title | Custom badge | ⋮)
         egui::Frame::NONE
             .fill(theme.elevated)
@@ -169,181 +166,190 @@ pub(super) fn show_component_card(
                 let hdr_w = (card_inner_w - 20.0).max(100.0);
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    let chev = if collapsed {
-                        IconKind::ChevronRight
-                    } else {
-                        IconKind::ChevronDown
-                    };
-                    let chev_resp =
-                        widgets::icon_widget(ui, 12.0, chev, theme.text_3).interact(Sense::click());
-                    let (c_ico, c_col) = component_icon(&comp.short_name, theme);
-                    widgets::icon_widget(ui, 16.0, c_ico, c_col);
+                ui.allocate_ui_with_layout(
+                    vec2(hdr_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(20.0);
+                        ui.set_max_height(20.0);
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        let chev = if collapsed {
+                            IconKind::ChevronRight
+                        } else {
+                            IconKind::ChevronDown
+                        };
+                        let chev_resp = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
+                            .interact(Sense::click());
+                        let (c_ico, c_col) = component_icon(&comp.short_name, theme);
+                        widgets::icon_widget(ui, 16.0, c_ico, c_col);
 
-                    // Unity places the Enabled checkbox to the LEFT of the component title.
-                    match group.enabled_state {
-                        EnabledGroupState::Uniform(mut enabled) => {
-                            if ui
-                                .checkbox(&mut enabled, "")
-                                .on_hover_text("Component enabled")
-                                .changed()
-                            {
-                                send_component_enabled_all(
-                                    bridge,
-                                    &group.comp_ids,
-                                    enabled,
-                                    &comp.short_name,
-                                );
+                        // Unity places the Enabled checkbox to the LEFT of the component title.
+                        match group.enabled_state {
+                            EnabledGroupState::Uniform(mut enabled) => {
+                                if ui
+                                    .checkbox(&mut enabled, "")
+                                    .on_hover_text("Component enabled")
+                                    .changed()
+                                {
+                                    send_component_enabled_all(
+                                        bridge,
+                                        &group.comp_ids,
+                                        enabled,
+                                        &comp.short_name,
+                                    );
+                                }
                             }
-                        }
-                        EnabledGroupState::Mixed => {
-                            let mut enabled = false;
-                            if widgets::checkbox_mixed(ui, theme, &mut enabled, true, "")
-                                .on_hover_text("Component enabled (mixed)")
-                                .changed()
-                            {
-                                send_component_enabled_all(
-                                    bridge,
-                                    &group.comp_ids,
-                                    enabled,
-                                    &comp.short_name,
-                                );
+                            EnabledGroupState::Mixed => {
+                                let mut enabled = false;
+                                if widgets::checkbox_mixed(ui, theme, &mut enabled, true, "")
+                                    .on_hover_text("Component enabled (mixed)")
+                                    .changed()
+                                {
+                                    send_component_enabled_all(
+                                        bridge,
+                                        &group.comp_ids,
+                                        enabled,
+                                        &comp.short_name,
+                                    );
+                                }
                             }
+                            EnabledGroupState::NotToggleable => {}
                         }
-                        EnabledGroupState::NotToggleable => {}
-                    }
 
-                    let title_max_w =
-                        (ui.available_width() - if has_custom { 76. } else { 28. }).max(40.);
-                    let title_resp = ui
-                        .allocate_ui_with_layout(
-                            vec2(title_max_w, 18.0),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.set_max_width(title_max_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        crate::theme::heading(
-                                            &property_drawers::pretty_prop_label(&comp.short_name),
+                        let title_max_w =
+                            (ui.available_width() - if has_custom { 76. } else { 28. }).max(40.);
+                        let title_resp = ui
+                            .allocate_ui_with_layout(
+                                vec2(title_max_w, 18.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_max_width(title_max_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            crate::theme::heading(
+                                                &property_drawers::pretty_prop_label(
+                                                    &comp.short_name,
+                                                ),
+                                            )
+                                            .color(theme.text),
                                         )
-                                        .color(theme.text),
+                                        .truncate()
+                                        .sense(Sense::click()),
                                     )
-                                    .truncate()
-                                    .sense(Sense::click()),
-                                )
-                            },
-                        )
-                        .inner;
-                    if chev_resp.clicked() || title_resp.clicked() {
-                        toggle_collapse = true;
-                    }
+                                },
+                            )
+                            .inner;
+                        if chev_resp.clicked() || title_resp.clicked() {
+                            toggle_collapse = true;
+                        }
 
-                    if has_custom {
-                        ui.label(RichText::new("Custom").size(9.5).color(theme.sem_prefab));
-                    }
+                        if has_custom {
+                            ui.label(RichText::new("Custom").size(9.5).color(theme.sem_prefab));
+                        }
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let button =
-                            widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
-                                .interact(Sense::click());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let button =
+                                widgets::icon_widget(ui, 16., IconKind::DotsVertical, theme.text_2)
+                                    .interact(Sense::click());
 
-                        egui::Popup::menu(&button).show(|ui| {
-                            if ui.button("Reset").clicked() {
-                                action_reset = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .add_enabled(
-                                    comp.short_name != "Transform"
-                                        && comp.short_name != "RectTransform",
-                                    egui::Button::new("Remove Component"),
-                                )
-                                .clicked()
-                            {
-                                action_remove = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui
-                                .add_enabled(can_move_up, egui::Button::new("Move Up"))
-                                .clicked()
-                            {
-                                action_move_up = true;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(can_move_down, egui::Button::new("Move Down"))
-                                .clicked()
-                            {
-                                action_move_down = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if ui.button("Copy Component").clicked() {
-                                action_copy = true;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    can_paste_as_new,
-                                    egui::Button::new("Paste Component As New"),
-                                )
-                                .clicked()
-                            {
-                                action_paste_as_new = true;
-                                ui.close();
-                            }
-                            if ui
-                                .add_enabled(
-                                    can_paste_values,
-                                    egui::Button::new("Paste Component Values"),
-                                )
-                                .clicked()
-                            {
-                                action_paste_values = true;
-                                ui.close();
-                            }
-                            ui.separator();
-                            if script_asset_path.is_some() && ui.button("Edit Script").clicked() {
-                                action_edit_script = true;
-                                ui.close();
-                            }
-                            if ui.button("Find References In Scene").clicked() {
-                                action_find_refs = true;
-                                ui.close();
-                            }
-                            if is_prefab_instance {
+                            egui::Popup::menu(&button).show(|ui| {
+                                if ui.button("Reset").clicked() {
+                                    action_reset = true;
+                                    ui.close();
+                                }
                                 ui.separator();
-                                if ui.button("Apply Component to Prefab").clicked() {
-                                    bridge.send_command(
-                                        NativeGuiCommand::PrefabOverrideApply {
-                                            id: go_id.into(),
-                                            target_id: Some(comp_id.clone()),
-                                            property_path: None,
-                                        },
-                                        "Apply Component Override",
-                                        RefreshFlags::new(true, true, true),
-                                    );
+                                if ui
+                                    .add_enabled(
+                                        comp.short_name != "Transform"
+                                            && comp.short_name != "RectTransform",
+                                        egui::Button::new("Remove Component"),
+                                    )
+                                    .clicked()
+                                {
+                                    action_remove = true;
                                     ui.close();
                                 }
-                                if ui.button("Revert Component Overrides").clicked() {
-                                    bridge.send_command(
-                                        NativeGuiCommand::PrefabOverrideRevert {
-                                            id: go_id.into(),
-                                            target_id: Some(comp_id.clone()),
-                                            property_path: None,
-                                        },
-                                        "Revert Component Override",
-                                        RefreshFlags::new(true, true, false),
-                                    );
+                                ui.separator();
+                                if ui
+                                    .add_enabled(can_move_up, egui::Button::new("Move Up"))
+                                    .clicked()
+                                {
+                                    action_move_up = true;
                                     ui.close();
                                 }
-                            }
+                                if ui
+                                    .add_enabled(can_move_down, egui::Button::new("Move Down"))
+                                    .clicked()
+                                {
+                                    action_move_down = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Copy Component").clicked() {
+                                    action_copy = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        can_paste_as_new,
+                                        egui::Button::new("Paste Component As New"),
+                                    )
+                                    .clicked()
+                                {
+                                    action_paste_as_new = true;
+                                    ui.close();
+                                }
+                                if ui
+                                    .add_enabled(
+                                        can_paste_values,
+                                        egui::Button::new("Paste Component Values"),
+                                    )
+                                    .clicked()
+                                {
+                                    action_paste_values = true;
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if script_asset_path.is_some() && ui.button("Edit Script").clicked()
+                                {
+                                    action_edit_script = true;
+                                    ui.close();
+                                }
+                                if ui.button("Find References In Scene").clicked() {
+                                    action_find_refs = true;
+                                    ui.close();
+                                }
+                                if is_prefab_instance {
+                                    ui.separator();
+                                    if ui.button("Apply Component to Prefab").clicked() {
+                                        bridge.send_command(
+                                            NativeGuiCommand::PrefabOverrideApply {
+                                                id: go_id.into(),
+                                                target_id: Some(comp_id.clone()),
+                                                property_path: None,
+                                            },
+                                            "Apply Component Override",
+                                            RefreshFlags::new(true, true, true),
+                                        );
+                                        ui.close();
+                                    }
+                                    if ui.button("Revert Component Overrides").clicked() {
+                                        bridge.send_command(
+                                            NativeGuiCommand::PrefabOverrideRevert {
+                                                id: go_id.into(),
+                                                target_id: Some(comp_id.clone()),
+                                                property_path: None,
+                                            },
+                                            "Revert Component Override",
+                                            RefreshFlags::new(true, true, false),
+                                        );
+                                        ui.close();
+                                    }
+                                }
+                            });
                         });
-                    });
-                });
+                    },
+                );
             });
 
         // Component Card Body

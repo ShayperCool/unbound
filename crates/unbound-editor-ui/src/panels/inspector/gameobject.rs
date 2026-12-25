@@ -680,10 +680,14 @@ pub(super) fn show_gameobject_inspector(
             {
                 continue;
             }
-            // Collect assigned .mat paths from MeshRenderer / SkinnedMeshRenderer for sub-inspectors.
+            // Collect assigned .mat paths from Renderer components for sub-inspectors.
             if matches!(
                 comp.short_name.as_str(),
-                "MeshRenderer" | "SkinnedMeshRenderer"
+                "MeshRenderer"
+                    | "SkinnedMeshRenderer"
+                    | "LineRenderer"
+                    | "TrailRenderer"
+                    | "SpriteRenderer"
             ) && let Some(props) = state.inspected_component_props.get(&comp.id)
             {
                 collect_material_asset_paths(props, &mut renderer_material_paths);
@@ -728,7 +732,7 @@ pub(super) fn show_gameobject_inspector(
         });
 
         // 6. Expandable Material Sub-Inspectors (Unity places Material cards at bottom of Renderer)
-        if !renderer_material_paths.is_empty() && !state.inspector_debug_mode {
+        if !renderer_material_paths.is_empty() {
             ui.add_space(10.0);
             for mat_path in &renderer_material_paths {
                 show_material_sub_inspector(ui, state, bridge, theme, mat_path, &available_layers);
