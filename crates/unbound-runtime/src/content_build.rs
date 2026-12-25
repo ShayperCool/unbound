@@ -39,6 +39,7 @@ struct InspectAssetRequest {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 struct InspectedObject {
     local_id: i64,
@@ -52,6 +53,7 @@ struct InspectedObject {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 struct InspectedRef {
     source_local_id: i64,
@@ -61,6 +63,7 @@ struct InspectedRef {
 }
 
 #[derive(Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 struct InspectAssetResponse {
     guid: String,
@@ -432,6 +435,20 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                 if doc.class_id == 1001 || doc.class_id == 1660057539 {
                     continue;
                 }
+                if is_scene && doc.class_id == 157 {
+                    // `m_LightingDataAsset` is Editor-only; its runtime assets (lightmaps,
+                    // baked reflection cubemaps) are emitted below and its lighting data is
+                    // baked inline into the built scene during `write_serialized`.
+                    if let Value::Map(map) = &doc.body {
+                        for (k, v) in &map.0 {
+                            if k == "m_LightingDataAsset" {
+                                continue;
+                            }
+                            extract_pptr_refs(doc.file_id, &guid, v, &mut references);
+                        }
+                    }
+                    continue;
+                }
                 extract_pptr_refs(doc.file_id, &guid, &doc.body, &mut references);
                 if is_scene {
                     continue;
@@ -461,6 +478,9 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                     script_guid,
                     script_local_id,
                 });
+            }
+            if is_scene {
+                collect_scene_lighting_data_refs(s, &docs, &mut references);
             }
         }
     } else if is_texture_ext(&ext) {
@@ -888,6 +908,7 @@ fn build_monoscript_doc(path_id: i64, meta: &ScriptMetaInput) -> Document {
 
 const BUILD_TARGET_IOS: i32 = 9;
 const BUILD_TARGET_ANDROID: i32 = 13;
+const BUILD_TARGET_WEBGL: i32 = 20;
 
 fn texture_importer_for_target(
     s: &RuntimeState,
@@ -901,18 +922,26 @@ fn texture_importer_for_target(
         BUILD_TARGET_ANDROID => {
             importer.build_target = "Android".to_string();
             importer.normal_maps_xyz = true;
+            importer.lighting = s.lighting_encodings("Android");
             importer.mobile_compression_bypass =
                 Some(unbound_assets::texture::MobileCompressionBypass::NONE);
         }
         BUILD_TARGET_IOS => {
             importer.build_target = "iPhone".to_string();
             importer.normal_maps_xyz = true;
+            importer.lighting = s.lighting_encodings("iOS");
             importer.mobile_compression_bypass =
                 Some(unbound_assets::texture::MobileCompressionBypass::NONE);
+        }
+        BUILD_TARGET_WEBGL => {
+            importer.build_target = "WebGL".to_string();
+            importer.normal_maps_xyz = false;
+            importer.lighting = s.lighting_encodings("WebGL");
         }
         2 | 5 | 19 | 24 => {
             importer.build_target = "Standalone".to_string();
             importer.normal_maps_xyz = false;
+            importer.lighting = s.lighting_encodings("Standalone");
         }
         _ => {}
     }
@@ -1258,6 +1287,7 @@ fn synthesize_texture_and_sprites(
                 ("m_WrapW".to_string(), scalar(wrap_mode(imported.wrap_w))),
             ])),
         ),
+        ("m_LightmapFormat".to_string(), scalar(imported.usage_mode)),
         ("m_ColorSpace".to_string(), scalar(u8::from(imported.srgb))),
         ("image data".to_string(), scalar("")),
         (
@@ -2027,6 +2057,523 @@ impl<'a> RemapContext<'a> {
     }
 }
 
+fn set_map_field(body: &mut Value, key: &str, value: Value) {
+    if let Value::Map(map) = body {
+        if let Some((_, existing)) = map.0.iter_mut().find(|(k, _)| k == key) {
+            *existing = value;
+        } else {
+            map.0.push((key.to_string(), value));
+        }
+    }
+}
+
+fn format_lighting_float(v: f32) -> Value {
+    if v.is_finite() {
+        scalar(v)
+    } else if v.is_nan() {
+        scalar("NaN")
+    } else if v > 0.0 {
+        scalar("Infinity")
+    } else {
+        scalar("-Infinity")
+    }
+}
+
+fn yaml_local_pptr(file_id: i64) -> Value {
+    Value::Map(Map::from(vec![("fileID".to_string(), scalar(file_id))]))
+}
+
+fn yaml_ext_pptr(guid: &str, file_id: i64) -> Value {
+    Value::Map(Map::from(vec![
+        ("fileID".to_string(), scalar(file_id)),
+        ("guid".to_string(), scalar(guid.to_ascii_lowercase())),
+        ("type".to_string(), scalar(2)),
+    ]))
+}
+
+fn vec3_val(v: [f32; 3]) -> Value {
+    Value::Map(Map::from(vec![
+        ("x".to_string(), format_lighting_float(v[0])),
+        ("y".to_string(), format_lighting_float(v[1])),
+        ("z".to_string(), format_lighting_float(v[2])),
+    ]))
+}
+
+fn vec4_val(v: [f32; 4]) -> Value {
+    Value::Map(Map::from(vec![
+        ("x".to_string(), format_lighting_float(v[0])),
+        ("y".to_string(), format_lighting_float(v[1])),
+        ("z".to_string(), format_lighting_float(v[2])),
+        ("w".to_string(), format_lighting_float(v[3])),
+    ]))
+}
+
+fn sh27_val(coeffs: &[f32]) -> Value {
+    let mut entries = Vec::with_capacity(27);
+    for (k, &v) in coeffs.iter().take(27).enumerate() {
+        entries.push((format!("sh[{k:2}]"), format_lighting_float(v)));
+    }
+    Value::Map(Map::from(entries))
+}
+
+fn build_light_probes_body(name: &str, probes: &unbound_assets::lighting::LightProbeData) -> Value {
+    let positions: Vec<Value> = probes.positions.iter().copied().map(vec3_val).collect();
+    let hull_rays: Vec<Value> = probes.hull_rays.iter().copied().map(vec3_val).collect();
+    let tetrahedra: Vec<Value> = probes
+        .tetrahedra
+        .iter()
+        .map(|t| {
+            let mut entries = Vec::with_capacity(9);
+            for k in 0..4 {
+                entries.push((format!("indices[{k}]"), scalar(t.indices[k])));
+            }
+            for k in 0..4 {
+                entries.push((format!("neighbors[{k}]"), scalar(t.neighbors[k])));
+            }
+            let mut mat = Vec::with_capacity(12);
+            for k in 0..12 {
+                mat.push((
+                    format!("e{}{}", k / 4, k % 4),
+                    format_lighting_float(t.matrix[k]),
+                ));
+            }
+            entries.push(("matrix".to_string(), Value::Map(Map::from(mat))));
+            Value::Map(Map::from(entries))
+        })
+        .collect();
+    let coefficients: Vec<Value> = probes.coefficients.iter().map(|sh| sh27_val(sh)).collect();
+    let occlusion: Vec<Value> = probes
+        .occlusion
+        .iter()
+        .map(|o| {
+            Value::Map(Map::from(vec![
+                (
+                    "m_ProbeOcclusionLightIndex".to_string(),
+                    Value::Seq(o.light_index.iter().map(scalar).collect()),
+                ),
+                (
+                    "m_Occlusion".to_string(),
+                    Value::Seq(
+                        o.occlusion
+                            .iter()
+                            .copied()
+                            .map(format_lighting_float)
+                            .collect(),
+                    ),
+                ),
+                (
+                    "m_OcclusionMaskChannel".to_string(),
+                    Value::Seq(o.mask_channel.iter().map(scalar).collect()),
+                ),
+            ]))
+        })
+        .collect();
+    Value::Map(Map::from(vec![
+        ("m_Name".to_string(), scalar(name)),
+        (
+            "m_Data".to_string(),
+            Value::Map(Map::from(vec![
+                ("m_Positions".to_string(), Value::Seq(positions)),
+                (
+                    "m_Tetrahedralization".to_string(),
+                    Value::Map(Map::from(vec![
+                        ("m_Tetrahedra".to_string(), Value::Seq(tetrahedra)),
+                        ("m_HullRays".to_string(), Value::Seq(hull_rays)),
+                    ])),
+                ),
+            ])),
+        ),
+        ("m_BakedCoefficients".to_string(), Value::Seq(coefficients)),
+        ("m_BakedLightOcclusion".to_string(), Value::Seq(occlusion)),
+    ]))
+}
+
+fn build_light_baking_output_val(light: &unbound_assets::lighting::LightOutput) -> Value {
+    Value::Map(Map::from(vec![
+        (
+            "probeOcclusionLightIndex".to_string(),
+            scalar(light.probe_occlusion_light_index),
+        ),
+        (
+            "occlusionMaskChannel".to_string(),
+            scalar(light.occlusion_mask_channel),
+        ),
+        (
+            "lightmapBakeMode".to_string(),
+            Value::Map(Map::from(vec![
+                (
+                    "lightmapBakeType".to_string(),
+                    scalar(light.lightmap_bake_type),
+                ),
+                (
+                    "mixedLightingMode".to_string(),
+                    scalar(light.mixed_lighting_mode),
+                ),
+            ])),
+        ),
+        ("isBaked".to_string(), scalar(u8::from(light.is_baked))),
+    ]))
+}
+
+fn scene_lighting_data_ref(docs: &[Document]) -> Option<(i64, String, i64)> {
+    let lm = docs.iter().find(|d| d.class_id == 157)?;
+    let r = lm.body.get("m_LightingDataAsset")?;
+    let file_id = r
+        .get("fileID")
+        .and_then(Value::as_str)?
+        .parse::<i64>()
+        .ok()?;
+    if file_id == 0 {
+        return None;
+    }
+    let guid = r
+        .get("guid")
+        .and_then(Value::as_str)
+        .filter(|g| !g.is_empty())?
+        .to_ascii_lowercase();
+    Some((lm.file_id, guid, file_id))
+}
+
+fn load_scene_lighting_data(
+    s: &RuntimeState,
+    ld_guid: &str,
+    ld_file_id: i64,
+) -> Result<
+    Option<(
+        Vec<u8>,
+        unbound_assets::lighting::LightingData,
+        Option<unbound_assets::lighting::LightProbeData>,
+    )>,
+> {
+    let db = s.db();
+    let Some(ld_file) = crate::lighting::try_serialized_file(&db, &s.unity_data, ld_guid)? else {
+        return Ok(None);
+    };
+    let bytes = fs::read(&ld_file)
+        .with_context(|| format!("reading lighting data {}", ld_file.display()))?;
+    let Some(data) = unbound_assets::lighting::try_read_lighting_data_bytes(&bytes, ld_file_id)
+        .with_context(|| format!("decoding lighting data {}", ld_file.display()))?
+    else {
+        return Ok(None);
+    };
+    let external_probes = unbound_assets::lighting::resolve_external_probes(&data, |ext_guid| {
+        let Some(ext_file) = crate::lighting::try_serialized_file(&db, &s.unity_data, ext_guid)?
+        else {
+            return Ok(None);
+        };
+        fs::read(&ext_file)
+            .map(Some)
+            .with_context(|| format!("reading external LightProbes {}", ext_file.display()))
+    })?;
+    Ok(Some((bytes, data, external_probes)))
+}
+
+fn extract_embedded_lighting_doc(bytes: &[u8], path_id: i64) -> Result<Option<Document>> {
+    let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    if stripped.starts_with(b"%YAML") {
+        let text = std::str::from_utf8(bytes).context("YAML lighting data is not valid UTF-8")?;
+        let docs = unbound_yaml::parse_documents(text)?;
+        return Ok(docs.into_iter().find(|d| d.file_id == path_id));
+    }
+    let docs = unbound_assets::serialized::documents_with_object_filter(
+        bytes,
+        builtin_external_guid,
+        |_, pid| pid == path_id,
+    )?;
+    Ok(docs.into_iter().next())
+}
+
+fn build_scene_doc_lookup(docs: &[Document]) -> (HashMap<i64, usize>, HashMap<(i64, i64), usize>) {
+    let mut by_file_id = HashMap::with_capacity(docs.len());
+    let mut by_prefab_source = HashMap::new();
+    for (idx, doc) in docs.iter().enumerate() {
+        by_file_id.insert(doc.file_id, idx);
+        let prefab_inst = doc
+            .body
+            .get("m_PrefabInstance")
+            .and_then(|v| v.get("fileID"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        let source_obj = doc
+            .body
+            .get("m_CorrespondingSourceObject")
+            .and_then(|v| v.get("fileID"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        if prefab_inst != 0 && source_obj != 0 {
+            by_prefab_source.insert((prefab_inst, source_obj), idx);
+        }
+    }
+    (by_file_id, by_prefab_source)
+}
+
+fn find_scene_doc_index(
+    by_file_id: &HashMap<i64, usize>,
+    by_prefab_source: &HashMap<(i64, i64), usize>,
+    id: unbound_assets::lighting::SceneObjectId,
+) -> Option<usize> {
+    if id.prefab != 0 {
+        if let Some(&idx) = by_prefab_source.get(&(id.prefab, id.object)) {
+            return Some(idx);
+        }
+        let xor_id = (id.object ^ id.prefab) & i64::MAX;
+        by_file_id.get(&xor_id).copied()
+    } else {
+        by_file_id.get(&id.object).copied()
+    }
+}
+
+/// Reports runtime texture/cubemap dependencies of a scene's `m_LightingDataAsset` during
+/// `inspect_asset` so SBP packs baked lightmaps and reflection cubemaps into player bundles
+/// without packing the Editor-only `LightingDataAsset` itself.
+fn collect_scene_lighting_data_refs(
+    s: &RuntimeState,
+    docs: &[Document],
+    references: &mut Vec<InspectedRef>,
+) {
+    let Some((lm_file_id, ld_guid, ld_file_id)) = scene_lighting_data_ref(docs) else {
+        return;
+    };
+    let ld = match load_scene_lighting_data(s, &ld_guid, ld_file_id) {
+        Ok(Some((_, ld, _))) => ld,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(
+                "inspect_asset: failed to read scene LightingDataAsset ({ld_guid}:{ld_file_id}): {e:#}"
+            );
+            return;
+        }
+    };
+    let rs_file_id = docs
+        .iter()
+        .find(|d| d.class_id == 104)
+        .map_or(lm_file_id, |d| d.file_id);
+    let (by_file_id, by_prefab_source) = build_scene_doc_lookup(docs);
+    let mut push_ptr = |source_local_id: i64, ptr: &Option<unbound_assets::lighting::ObjectPtr>| {
+        if let Some(unbound_assets::lighting::ObjectPtr {
+            guid: Some(target_guid),
+            path_id,
+        }) = ptr
+        {
+            references.push(InspectedRef {
+                source_local_id,
+                target_guid: target_guid.to_ascii_lowercase(),
+                target_local_id: *path_id,
+                ref_type: 2,
+            });
+        }
+    };
+    for trio in &ld.lightmaps {
+        for tex in trio {
+            push_ptr(lm_file_id, tex);
+        }
+    }
+    push_ptr(rs_file_id, &ld.default_reflection);
+    for (probe_id, cubemap) in &ld.reflection_probes {
+        let source_id = find_scene_doc_index(&by_file_id, &by_prefab_source, *probe_id)
+            .map_or(lm_file_id, |idx| docs[idx].file_id);
+        push_ptr(source_id, cubemap);
+    }
+}
+
+/// Bakes a scene's `LightmapSettings.m_LightingDataAsset` inline into built-scene documents
+/// (matching Unity's `WriteSceneSerializedFile`): clears `m_LightingDataAsset`, embeds
+/// `LightProbes` (class 258) and any sub-asset reflection cubemaps, populates
+/// `RenderSettings.{m_AmbientProbe, m_GeneratedSkyboxReflection}`,
+/// `LightmapSettings.{m_LightmapsMode, m_Lightmaps, m_LightProbes}`, per-renderer/terrain
+/// lightmap bindings, per-light `m_BakingOutput`, and per-`ReflectionProbe` `m_BakedTexture`.
+fn bake_scene_lighting_data(
+    s: &RuntimeState,
+    scene_docs: &mut Vec<Document>,
+    ref_map: &HashMap<(String, i64), (String, i64)>,
+    reserved_ids: &HashSet<i64>,
+) -> Result<()> {
+    let Some((_, ld_guid, ld_file_id)) = scene_lighting_data_ref(scene_docs) else {
+        return Ok(());
+    };
+    // Built scenes never reference the Editor-only LightingDataAsset.
+    if let Some(lm) = scene_docs.iter_mut().find(|d| d.class_id == 157) {
+        set_map_field(&mut lm.body, "m_LightingDataAsset", yaml_local_pptr(0));
+    }
+    let Some((ld_bytes, ld, external_probes)) = load_scene_lighting_data(s, &ld_guid, ld_file_id)?
+    else {
+        return Ok(());
+    };
+
+    let mut used_ids: HashSet<i64> = scene_docs
+        .iter()
+        .map(|d| d.file_id)
+        .chain(reserved_ids.iter().copied())
+        .collect();
+    let mut next_local_id = 258_000_000i64;
+    let alloc_id = |used: &mut HashSet<i64>, next: &mut i64| -> i64 {
+        while *next == 0 || !used.insert(*next) {
+            *next += 1;
+        }
+        let id = *next;
+        *next += 1;
+        id
+    };
+
+    let mut extra_docs: Vec<Document> = Vec::new();
+    let mut embedded_cache: HashMap<i64, i64> = HashMap::new();
+    let resolve_ptr = |ptr: &Option<unbound_assets::lighting::ObjectPtr>,
+                       used: &mut HashSet<i64>,
+                       next: &mut i64,
+                       cache: &mut HashMap<i64, i64>,
+                       extra: &mut Vec<Document>|
+     -> Result<Value> {
+        let Some(p) = ptr else {
+            return Ok(yaml_local_pptr(0));
+        };
+        if let Some(ref g) = p.guid {
+            return Ok(yaml_ext_pptr(g, p.path_id));
+        }
+        if let Some(&local_id) = cache.get(&p.path_id) {
+            return Ok(yaml_local_pptr(local_id));
+        }
+        let Some(mut doc) = extract_embedded_lighting_doc(&ld_bytes, p.path_id)? else {
+            return Ok(yaml_local_pptr(0));
+        };
+        let local_id = alloc_id(used, next);
+        doc.file_id = local_id;
+        cache.insert(p.path_id, local_id);
+        extra.push(doc);
+        Ok(yaml_local_pptr(local_id))
+    };
+
+    // 1. RenderSettings (class 104): m_AmbientProbe + m_GeneratedSkyboxReflection.
+    let sky_refl_val = resolve_ptr(
+        &ld.default_reflection,
+        &mut used_ids,
+        &mut next_local_id,
+        &mut embedded_cache,
+        &mut extra_docs,
+    )?;
+    if let Some(rs) = scene_docs.iter_mut().find(|d| d.class_id == 104) {
+        if ld.ambient_probe.len() >= 27 {
+            set_map_field(&mut rs.body, "m_AmbientProbe", sh27_val(&ld.ambient_probe));
+        }
+        set_map_field(&mut rs.body, "m_GeneratedSkyboxReflection", sky_refl_val);
+    }
+
+    // 2. LightmapSettings (class 157): m_LightmapsMode + m_Lightmaps + m_LightProbes.
+    let mut lightmaps_seq = Vec::with_capacity(ld.lightmaps.len());
+    for [color, dir, mask] in &ld.lightmaps {
+        lightmaps_seq.push(Value::Map(Map::from(vec![
+            (
+                "m_Lightmap".to_string(),
+                resolve_ptr(
+                    color,
+                    &mut used_ids,
+                    &mut next_local_id,
+                    &mut embedded_cache,
+                    &mut extra_docs,
+                )?,
+            ),
+            (
+                "m_DirLightmap".to_string(),
+                resolve_ptr(
+                    dir,
+                    &mut used_ids,
+                    &mut next_local_id,
+                    &mut embedded_cache,
+                    &mut extra_docs,
+                )?,
+            ),
+            (
+                "m_ShadowMask".to_string(),
+                resolve_ptr(
+                    mask,
+                    &mut used_ids,
+                    &mut next_local_id,
+                    &mut embedded_cache,
+                    &mut extra_docs,
+                )?,
+            ),
+        ])));
+    }
+    let light_probes_pptr = if let Some(unbound_assets::lighting::ObjectPtr {
+        guid: Some(ext_guid),
+        path_id,
+    }) = &ld.external_probes
+        && ref_map.contains_key(&(ext_guid.to_ascii_lowercase(), *path_id))
+    {
+        yaml_ext_pptr(ext_guid, *path_id)
+    } else if let Some(probe_data) = ld.probes.as_ref().or(external_probes.as_ref()) {
+        let probe_id = alloc_id(&mut used_ids, &mut next_local_id);
+        extra_docs.push(Document {
+            class_id: unbound_assets::lighting::LIGHT_PROBES_CLASS_ID,
+            file_id: probe_id,
+            stripped: false,
+            type_name: "LightProbes".to_string(),
+            body: build_light_probes_body(&ld.name, probe_data),
+        });
+        yaml_local_pptr(probe_id)
+    } else {
+        yaml_local_pptr(0)
+    };
+    if let Some(lm) = scene_docs.iter_mut().find(|d| d.class_id == 157) {
+        set_map_field(&mut lm.body, "m_LightmapsMode", scalar(ld.lightmaps_mode));
+        set_map_field(&mut lm.body, "m_Lightmaps", Value::Seq(lightmaps_seq));
+        set_map_field(&mut lm.body, "m_LightProbes", light_probes_pptr);
+    }
+
+    // 3. Per-scene objects: Renderers / Terrains, Lights, and ReflectionProbes.
+    let (by_file_id, by_prefab_source) = build_scene_doc_lookup(scene_docs);
+    for r in &ld.renderers {
+        let Some(idx) = find_scene_doc_index(&by_file_id, &by_prefab_source, r.id) else {
+            continue;
+        };
+        let doc = &mut scene_docs[idx];
+        let (st_key, dyn_st_key) = if doc.class_id == 218 {
+            ("m_LightmapScaleOffset", "m_LightmapScaleOffsetDynamic")
+        } else {
+            ("m_LightmapTilingOffset", "m_LightmapTilingOffsetDynamic")
+        };
+        set_map_field(&mut doc.body, "m_LightmapIndex", scalar(r.lightmap_index));
+        set_map_field(&mut doc.body, st_key, vec4_val(r.lightmap_st));
+        set_map_field(
+            &mut doc.body,
+            "m_LightmapIndexDynamic",
+            scalar(r.lightmap_index_dynamic),
+        );
+        set_map_field(&mut doc.body, dyn_st_key, vec4_val(r.lightmap_st_dynamic));
+    }
+    for l in &ld.lights {
+        let Some(idx) = find_scene_doc_index(&by_file_id, &by_prefab_source, l.id) else {
+            continue;
+        };
+        if scene_docs[idx].class_id == 108 {
+            set_map_field(
+                &mut scene_docs[idx].body,
+                "m_BakingOutput",
+                build_light_baking_output_val(l),
+            );
+        }
+    }
+    for (probe_id, cubemap) in &ld.reflection_probes {
+        let Some(idx) = find_scene_doc_index(&by_file_id, &by_prefab_source, *probe_id) else {
+            continue;
+        };
+        if scene_docs[idx].class_id == 215 {
+            let baked_tex = resolve_ptr(
+                cubemap,
+                &mut used_ids,
+                &mut next_local_id,
+                &mut embedded_cache,
+                &mut extra_docs,
+            )?;
+            set_map_field(&mut scene_docs[idx].body, "m_BakedTexture", baked_tex);
+        }
+    }
+
+    scene_docs.extend(extra_docs);
+    Ok(())
+}
+
 fn build_asset_bundle_doc(
     info: &BundleInfoInput,
     default_scene_file: Option<&str>,
@@ -2353,8 +2900,18 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
     {
         let (scene_guid, scene_file) = resolve_asset_file(s, "", scene_path, "")
             .with_context(|| format!("resolving scene '{scene_path}'"))?;
-        let scene_docs = load_yaml_or_binary_docs(s, &scene_file)
-            .with_context(|| format!("loading scene {}", scene_file.display()))?;
+        let mut scene_docs: Vec<Document> = load_yaml_or_binary_docs(s, &scene_file)
+            .with_context(|| format!("loading scene {}", scene_file.display()))?
+            .into_iter()
+            .filter(|doc| doc.class_id != 1001 && doc.class_id != 1660057539)
+            .collect();
+        let reserved_ids: HashSet<i64> = if split_scene_file.is_some() {
+            HashSet::new()
+        } else {
+            remap.used_path_ids.clone()
+        };
+        bake_scene_lighting_data(s, &mut scene_docs, &ref_map, &reserved_ids)
+            .with_context(|| format!("baking lighting data for scene '{scene_path}'"))?;
         if let Some(ref scene_file_name) = split_scene_file {
             let shared_ext_path = if req.internal_name.starts_with("archive:/") {
                 req.internal_name.clone()
@@ -2375,9 +2932,6 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
             };
             let mut scene_out_docs = Vec::with_capacity(scene_docs.len());
             for mut doc in scene_docs {
-                if doc.class_id == 1001 || doc.class_id == 1660057539 {
-                    continue;
-                }
                 normalize_yaml_doc_for_bundle(&mut doc, &res_s_internal, &mut res_s_buf);
                 scene_remap.used_path_ids.insert(doc.file_id);
                 scene_remap.remap_scene_value(&mut doc.body, &mut remap, &shared_ext_path);
@@ -2391,9 +2945,6 @@ pub fn write_serialized(s: &RuntimeState, request: &str) -> Result<String> {
         } else {
             remap.owner_guid = scene_guid;
             for mut doc in scene_docs {
-                if doc.class_id == 1001 || doc.class_id == 1660057539 {
-                    continue;
-                }
                 if doc.file_id == ab_path_id && req.bundle_info.is_some() {
                     continue;
                 }
@@ -3852,5 +4403,434 @@ mod tests {
             None,
         );
         assert!(empty_objs.is_empty());
+    }
+
+    #[test]
+    fn hdr_exr_cubemap_serializes_double_ldr_on_android_and_rgbafloat_on_standalone() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src_exr =
+            repo_root.join("tests/projects/baked/Assets/Scenes/Baked/ReflectionProbe-0.exr");
+        let src_meta =
+            repo_root.join("tests/projects/baked/Assets/Scenes/Baked/ReflectionProbe-0.exr.meta");
+        assert!(src_exr.is_file(), "fixture missing: {}", src_exr.display());
+        assert!(
+            src_meta.is_file(),
+            "fixture meta missing: {}",
+            src_meta.display()
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_content_build_hdr_cubemap_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        fs::create_dir_all(&assets).unwrap();
+        let dst_exr = assets.join("ReflectionProbe-0.exr");
+        let dst_meta = assets.join("ReflectionProbe-0.exr.meta");
+        fs::copy(&src_exr, &dst_exr).unwrap();
+        fs::copy(&src_meta, &dst_meta).unwrap();
+
+        let state = crate::state::test_runtime_state(&dir, false);
+        let cube_guid = unbound_project::assetdb::read_meta_guid(&dst_meta)
+            .unwrap()
+            .to_string();
+
+        let round_trip = |target_platform: i32, tag: &str| -> Document {
+            let out_dir = dir.join(format!("out_{tag}"));
+            let req = serde_json::json!({
+                "fileName": format!("CAB-cube-{tag}"),
+                "internalName": format!("archive:/CAB-cube-{tag}/CAB-cube-{tag}"),
+                "outputFolder": out_dir.to_string_lossy(),
+                "unityVersion": "6000.0.71f1",
+                "targetPlatform": target_platform,
+                "serializeObjects": [{
+                    "guid": cube_guid,
+                    "localId": 8900000,
+                    "serializationIndex": 100
+                }],
+                "referenceMap": [],
+                "scripts": {}
+            });
+            let resp_str = write_serialized(&state, &req.to_string()).unwrap();
+            let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+            let res_files = resp["resourceFiles"].as_array().unwrap();
+            let mut bundle_files = Vec::new();
+            for rf in res_files {
+                let path = PathBuf::from(rf["fileName"].as_str().unwrap());
+                let alias = rf["fileAlias"].as_str().unwrap().to_string();
+                let is_ser = rf["serializedFile"].as_bool().unwrap();
+                bundle_files.push(BundleFile {
+                    path: alias,
+                    flags: if is_ser { NODE_SERIALIZED } else { 0 },
+                    data: fs::read(&path).unwrap(),
+                });
+            }
+            let bundle = Bundle {
+                unity_version: "6000.0.71f1".to_string(),
+                files: bundle_files,
+            };
+            let (packed, _) = bundle.write_with_compression(3, false).unwrap();
+            let reopened = Bundle::parse(&packed).unwrap();
+            let ser = reopened.serialized_files().next().unwrap();
+            let docs = reopened.documents(&ser.path).unwrap();
+            docs.into_iter()
+                .find(|d| d.class_id == 89)
+                .expect("Cubemap (class 89) in reopened bundle")
+        };
+
+        // Android: HDR cubemap encodes as DoubleLDR (usage_mode = 7) in RGBA32 (format = 4) sRGB (1).
+        let android_cube = round_trip(BUILD_TARGET_ANDROID, "android");
+        assert_eq!(
+            android_cube
+                .body
+                .get("m_TextureFormat")
+                .and_then(Value::as_str),
+            Some("4"),
+            "Android HDR cubemap must serialize as RGBA32 (DoubleLDR), not RGBAFloat"
+        );
+        assert_eq!(
+            android_cube
+                .body
+                .get("m_LightmapFormat")
+                .and_then(Value::as_str),
+            Some("7"),
+            "Android HDR cubemap must write m_LightmapFormat = 7 (DoubleLDR)"
+        );
+        assert_eq!(
+            android_cube
+                .body
+                .get("m_ColorSpace")
+                .and_then(Value::as_str),
+            Some("1"),
+            "Android DoubleLDR HDR cubemap must preserve sRGB color space"
+        );
+        assert_eq!(
+            android_cube
+                .body
+                .get("m_ImageCount")
+                .and_then(Value::as_str),
+            Some("6")
+        );
+        let android_hex = android_cube
+            .body
+            .get("image data")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(!android_hex.is_empty());
+        assert!(
+            android_hex.bytes().any(|b| b != b'0'),
+            "Android cubemap pixel data must be non-black"
+        );
+
+        // Standalone control: HDR cubemap stays Native RGBAFloat (20), m_LightmapFormat = 0, linear (0).
+        let desktop_cube = round_trip(24, "standalone");
+        assert_eq!(
+            desktop_cube
+                .body
+                .get("m_TextureFormat")
+                .and_then(Value::as_str),
+            Some("20"),
+            "Standalone HDR cubemap control must stay RGBAFloat (20)"
+        );
+        assert_eq!(
+            desktop_cube
+                .body
+                .get("m_LightmapFormat")
+                .and_then(Value::as_str),
+            Some("0"),
+            "Standalone Native HDR cubemap must write m_LightmapFormat = 0"
+        );
+        assert_eq!(
+            desktop_cube
+                .body
+                .get("m_ColorSpace")
+                .and_then(Value::as_str),
+            Some("0"),
+            "Standalone Native HDR cubemap must be linear (m_ColorSpace = 0)"
+        );
+        let desktop_hex = desktop_cube
+            .body
+            .get("image data")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert!(!desktop_hex.is_empty());
+        assert!(
+            desktop_hex.bytes().any(|b| b != b'0'),
+            "Standalone cubemap pixel data must be non-black"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scene_bundle_bakes_binary_lighting_data_inline_and_inspects_runtime_refs() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let src_baked = repo_root.join("tests/projects/baked/Assets/Scenes");
+        assert!(src_baked.join("Baked.unity").is_file());
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_content_build_scene_lighting_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let scenes_dir = dir.join("Assets/Scenes");
+        let baked_dir = scenes_dir.join("Baked");
+        fs::create_dir_all(&baked_dir).unwrap();
+        for name in ["Baked.unity", "Baked.unity.meta"] {
+            fs::copy(src_baked.join(name), scenes_dir.join(name)).unwrap();
+        }
+        for name in [
+            "LightingData.asset",
+            "LightingData.asset.meta",
+            "Lightmap-0_comp_light.exr",
+            "Lightmap-0_comp_light.exr.meta",
+            "ReflectionProbe-0.exr",
+            "ReflectionProbe-0.exr.meta",
+            "ReflectionProbe-1.exr",
+            "ReflectionProbe-1.exr.meta",
+        ] {
+            fs::copy(src_baked.join("Baked").join(name), baked_dir.join(name)).unwrap();
+        }
+
+        let state = crate::state::test_runtime_state(&dir, false);
+        let ld_guid =
+            unbound_project::assetdb::read_meta_guid(&baked_dir.join("LightingData.asset.meta"))
+                .unwrap()
+                .to_string();
+        let lm_guid = unbound_project::assetdb::read_meta_guid(
+            &baked_dir.join("Lightmap-0_comp_light.exr.meta"),
+        )
+        .unwrap()
+        .to_string();
+        let rp0_guid =
+            unbound_project::assetdb::read_meta_guid(&baked_dir.join("ReflectionProbe-0.exr.meta"))
+                .unwrap()
+                .to_string();
+        let rp1_guid =
+            unbound_project::assetdb::read_meta_guid(&baked_dir.join("ReflectionProbe-1.exr.meta"))
+                .unwrap()
+                .to_string();
+
+        // 1. inspect_asset must omit Editor-only LightingData.asset and report lightmap + reflection cubemaps.
+        let inspect_req = serde_json::json!({
+            "scenePath": "Assets/Scenes/Baked.unity"
+        });
+        let inspect_resp: InspectAssetResponse =
+            serde_json::from_str(&inspect_asset(&state, &inspect_req.to_string()).unwrap())
+                .unwrap();
+        assert!(
+            !inspect_resp
+                .references
+                .iter()
+                .any(|r| r.target_guid.eq_ignore_ascii_case(&ld_guid)),
+            "inspect_asset must not emit Editor-only LightingDataAsset as a runtime bundle dependency"
+        );
+        for (label, expected_guid) in [
+            ("lightmap", &lm_guid),
+            ("reflection probe 0", &rp0_guid),
+            ("default reflection cubemap", &rp1_guid),
+        ] {
+            assert!(
+                inspect_resp
+                    .references
+                    .iter()
+                    .any(|r| r.target_guid.eq_ignore_ascii_case(expected_guid)),
+                "inspect_asset must emit runtime {label} dependency ({expected_guid})"
+            );
+        }
+
+        // 2. write_serialized (split streamed scene bundle) must bake LightingData inline.
+        let out_dir = dir.join("out_split");
+        let write_req = serde_json::json!({
+            "fileName": "CAB-bakedscene.sharedAssets",
+            "internalName": "archive:/CAB-bakedscene.sharedAssets/CAB-bakedscene.sharedAssets",
+            "outputFolder": out_dir.to_string_lossy(),
+            "unityVersion": "6000.0.71f1",
+            "targetPlatform": BUILD_TARGET_ANDROID,
+            "scenePath": "Assets/Scenes/Baked.unity",
+            "serializeObjects": [
+                { "guid": lm_guid, "localId": 2800000, "serializationIndex": 1001 },
+                { "guid": rp0_guid, "localId": 8900000, "serializationIndex": 1002 },
+                { "guid": rp1_guid, "localId": 8900000, "serializationIndex": 1003 }
+            ],
+            "referenceMap": [
+                { "guid": lm_guid, "localId": 2800000, "internalFileName": "archive:/CAB-bakedscene.sharedAssets/CAB-bakedscene.sharedAssets", "serializationIndex": 1001 },
+                { "guid": rp0_guid, "localId": 8900000, "internalFileName": "archive:/CAB-bakedscene.sharedAssets/CAB-bakedscene.sharedAssets", "serializationIndex": 1002 },
+                { "guid": rp1_guid, "localId": 8900000, "internalFileName": "archive:/CAB-bakedscene.sharedAssets/CAB-bakedscene.sharedAssets", "serializationIndex": 1003 }
+            ],
+            "scripts": {},
+            "bundleInfo": {
+                "bundleName": "baked_scene.bundle",
+                "isSceneBundle": true,
+                "assets": [{
+                    "address": "Assets/Scenes/Baked.unity",
+                    "internalName": "CAB-bakedscene",
+                    "preloadIndices": [1001, 1002, 1003],
+                    "includedIndices": []
+                }]
+            }
+        });
+        let resp_val: serde_json::Value =
+            serde_json::from_str(&write_serialized(&state, &write_req.to_string()).unwrap())
+                .unwrap();
+        let mut bundle_files = Vec::new();
+        for rf in resp_val["resourceFiles"].as_array().unwrap() {
+            let path = PathBuf::from(rf["fileName"].as_str().unwrap());
+            let alias = rf["fileAlias"].as_str().unwrap().to_string();
+            let is_ser = rf["serializedFile"].as_bool().unwrap();
+            bundle_files.push(BundleFile {
+                path: alias,
+                flags: if is_ser { NODE_SERIALIZED } else { 0 },
+                data: fs::read(&path).unwrap(),
+            });
+        }
+        let bundle = Bundle {
+            unity_version: "6000.0.71f1".to_string(),
+            files: bundle_files,
+        };
+        let (packed, _) = bundle.write_with_compression(3, false).unwrap();
+        let reopened = Bundle::parse(&packed).unwrap();
+        let scene_docs = reopened.documents("CAB-bakedscene").unwrap();
+
+        // LightmapSettings: m_LightingDataAsset cleared, m_Lightmaps populated, m_LightProbes points to embedded class 258.
+        let lm_doc = scene_docs
+            .iter()
+            .find(|d| d.class_id == 157)
+            .expect("LightmapSettings (157)");
+        assert_eq!(
+            lm_doc
+                .body
+                .get("m_LightingDataAsset")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("0"),
+            "built scene must clear m_LightingDataAsset"
+        );
+        let lightmaps = lm_doc
+            .body
+            .get("m_Lightmaps")
+            .and_then(Value::as_seq)
+            .expect("m_Lightmaps sequence");
+        assert_eq!(lightmaps.len(), 1);
+        assert_eq!(
+            lightmaps[0]
+                .get("m_Lightmap")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("1001")
+        );
+        let probes_id: i64 = lm_doc
+            .body
+            .get("m_LightProbes")
+            .and_then(|v| v.get("fileID"))
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .expect("m_LightProbes fileID");
+        assert_ne!(
+            probes_id, 0,
+            "m_LightProbes must reference embedded LightProbes"
+        );
+
+        let probes_doc = scene_docs
+            .iter()
+            .find(|d| d.class_id == 258 && d.file_id == probes_id)
+            .expect("embedded LightProbes (class 258)");
+        let positions = probes_doc
+            .body
+            .get("m_Data")
+            .and_then(|v| v.get("m_Positions"))
+            .and_then(Value::as_seq)
+            .expect("LightProbes m_Positions");
+        assert_eq!(positions.len(), 18, "Baked.unity has 18 baked light probes");
+        let coeffs = probes_doc
+            .body
+            .get("m_BakedCoefficients")
+            .and_then(Value::as_seq)
+            .expect("LightProbes m_BakedCoefficients");
+        assert_eq!(coeffs.len(), 18);
+
+        // RenderSettings: m_AmbientProbe has all 27 SH terms and m_GeneratedSkyboxReflection is bound.
+        let rs_doc = scene_docs
+            .iter()
+            .find(|d| d.class_id == 104)
+            .expect("RenderSettings (104)");
+        let ambient_probe = rs_doc
+            .body
+            .get("m_AmbientProbe")
+            .expect("RenderSettings.m_AmbientProbe");
+        let sh0: f32 = ambient_probe
+            .get("sh[ 0]")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse().ok())
+            .expect("sh[ 0]");
+        assert!(
+            sh0 > 0.01,
+            "m_AmbientProbe DC term should be positive, got {sh0}"
+        );
+        assert_eq!(
+            rs_doc
+                .body
+                .get("m_GeneratedSkyboxReflection")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("1003"),
+            "RenderSettings.m_GeneratedSkyboxReflection must reference default reflection cubemap"
+        );
+
+        // ReflectionProbe: m_BakedTexture bound to ReflectionProbe-0.exr (serializationIndex 1002).
+        let rp_doc = scene_docs
+            .iter()
+            .find(|d| d.class_id == 215)
+            .expect("ReflectionProbe (215)");
+        assert_eq!(
+            rp_doc
+                .body
+                .get("m_BakedTexture")
+                .and_then(|v| v.get("fileID"))
+                .and_then(Value::as_str),
+            Some("1002")
+        );
+
+        // At least one MeshRenderer has baked lightmapIndex == 0 and one Light has isBaked == 1.
+        assert!(
+            scene_docs.iter().any(|d| d.class_id == 23
+                && d.body.get("m_LightmapIndex").and_then(Value::as_str) == Some("0")),
+            "at least one lightmapped MeshRenderer must have m_LightmapIndex == 0"
+        );
+        assert!(
+            scene_docs.iter().any(|d| d.class_id == 108
+                && d.body
+                    .get("m_BakingOutput")
+                    .and_then(|v| v.get("isBaked"))
+                    .and_then(Value::as_str)
+                    == Some("1")),
+            "at least one baked Light must have m_BakingOutput.isBaked == 1"
+        );
+
+        // Shared assets file must have serialized the Android reflection cubemaps as DoubleLDR RGBA32.
+        let shared_docs = reopened.documents("CAB-bakedscene.sharedAssets").unwrap();
+        let rp0_doc = shared_docs
+            .iter()
+            .find(|d| d.class_id == 89 && d.file_id == 1002)
+            .expect("ReflectionProbe-0 cubemap in sharedAssets");
+        assert_eq!(
+            rp0_doc.body.get("m_TextureFormat").and_then(Value::as_str),
+            Some("4")
+        );
+        assert_eq!(
+            rp0_doc.body.get("m_LightmapFormat").and_then(Value::as_str),
+            Some("7")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

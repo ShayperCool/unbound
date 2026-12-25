@@ -692,6 +692,21 @@ fn prepare_editor_build_domain(
     let runtime = runtime_slot.as_ref().expect("managed runtime initialized");
 
     let _runtime_state = unbound_runtime::state::initialize(project)?;
+    let tex_target = if graph_target == "iOS" {
+        "iPhone"
+    } else {
+        graph_target
+    };
+    let normal_maps_xyz = project
+        .settings
+        .shader_defines(graph_target, unbound_runtime::graphics_device::get())
+        .iter()
+        .any(|d| *d == "UNITY_NO_DXT5nm");
+    unbound_runtime::state::set_build_target(
+        tex_target,
+        normal_maps_xyz,
+        project.settings.lighting_encodings(graph_target),
+    );
     let api = Box::new(unbound_runtime::native_api::api());
     type InitNativeFn = unsafe extern "C" fn(*const unbound_runtime::native_api::NativeApi) -> i32;
     let init_fn: InitNativeFn = unsafe {

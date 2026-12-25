@@ -42,6 +42,9 @@ mod tests_batch;
 #[cfg(test)]
 mod tests_caches;
 
+#[cfg(test)]
+pub(crate) use self::tests::test_runtime_state;
+
 #[allow(unused_imports)]
 use self::{
     asset_queries::*, asset_refresh::*, batch::*, caches::*, dispatch_media::*, documents::*,
@@ -182,6 +185,13 @@ pub struct RuntimeState {
     player_import_ctx: RwLock<Option<crate::player_import::OnDemandImportContext>>,
     /// The project's release (for what is measured in another one).
     release: String,
+    /// Parsed Unity release version for release-specific compatibility lookups (e.g. target
+    /// lighting encodings during bundle builds).
+    unity_version: unbound_compat::UnityVersion,
+    /// Per-target lightmap encoding quality from `ProjectSettings.asset`.
+    lightmap_encoding_quality: std::collections::BTreeMap<String, i64>,
+    /// Per-target HDR cubemap encoding quality from `ProjectSettings.asset`.
+    hdr_cubemap_encoding_quality: std::collections::BTreeMap<String, i64>,
     /// Asset paths whose `.meta` was created as the project opened (before managed code loaded):
     /// drained once by `startup-new-metas` so their preprocessors see `importSettingsMissing`.
     startup_new_metas: std::sync::Mutex<Vec<String>>,
@@ -523,6 +533,18 @@ impl RuntimeState {
             handles.remove(&prev.handle);
         }
     }
+
+    /// How `group` (e.g. `"Android"`, `"iOS"`, `"Standalone"`, `"WebGL"`) stores baked lightmaps
+    /// and HDR cubemaps under this project's Unity release and Player Settings.
+    pub(crate) fn lighting_encodings(&self, group: &str) -> unbound_compat::LightingEncodings {
+        let key = if group == "iOS" { "iPhone" } else { group };
+        unbound_compat::LightingEncodings::resolve(
+            self.unity_version,
+            group,
+            self.lightmap_encoding_quality.get(key).copied(),
+            self.hdr_cubemap_encoding_quality.get(key).copied(),
+        )
+    }
 }
 
 pub fn set_texture_mip_bias(handle: u64, bias: f32) {
@@ -657,6 +679,9 @@ pub(crate) fn initialize_with_db_and_watcher(
         scripted_extensions: RwLock::new(None),
         player_import_ctx: RwLock::new(None),
         release: project.version.to_string(),
+        unity_version: project.version,
+        lightmap_encoding_quality: project.settings.lightmap_encoding_quality.clone(),
+        hdr_cubemap_encoding_quality: project.settings.hdr_cubemap_encoding_quality.clone(),
         startup_new_metas: std::sync::Mutex::new(startup_new_metas),
         font_colr_native_hinting: project.version.measured_family()
             == Some(unbound_compat::MeasuredFamily::Unity6000_0),
@@ -801,6 +826,9 @@ pub fn initialize_standalone(
         scripted_extensions: RwLock::new(None),
         player_import_ctx: RwLock::new(None),
         release: version.to_string(),
+        unity_version: version,
+        lightmap_encoding_quality: std::collections::BTreeMap::new(),
+        hdr_cubemap_encoding_quality: std::collections::BTreeMap::new(),
         startup_new_metas: std::sync::Mutex::new(Vec::new()),
         font_colr_native_hinting: version.measured_family()
             == Some(unbound_compat::MeasuredFamily::Unity6000_0),

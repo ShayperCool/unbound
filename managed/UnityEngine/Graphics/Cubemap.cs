@@ -671,9 +671,10 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>A cubemap in Unity's serialization (an AssetBundle's skybox reflection, or a
-        /// serialized .asset cubemap): six images one after the other, each with its mip chain;
-        /// RGBA32 (RGBM encoded when its lightmap format is 5) goes straight to the renderer, and
+        /// <summary>A cubemap in Unity's serialization (an AssetBundle's reflection probe or
+        /// skybox reflection, or a serialized .asset cubemap): six images one after the other, each
+        /// with its mip chain. Supports 8-bit formats (RGBA32, RGB24, ARGB32, BGRA32, with RGBM or
+        /// DoubleLDR usage modes) and HDR floating-point formats (RGBAFloat, RGBAHalf, RGB9e5Float);
         /// readable cubemaps keep their decoded faces on the CPU.</summary>
         internal unsafe void ReadSerialized(YNode body, IReferenceResolver resolver)
         {
@@ -685,6 +686,7 @@ namespace UnityEngine
             m_AssetGuid = null;
             m_ImportedFrom = null;
             m_UnreadablePixels = null;
+            m_SerializedData = null;
             m_Width = body.Int("m_Width");
             m_Height = body.Int("m_Height");
             m_Format = (TextureFormat)body.Int("m_TextureFormat", (int)TextureFormat.RGBA32);
@@ -693,7 +695,6 @@ namespace UnityEngine
             m_Pixels = null;
             m_UsageMode = body.Int("m_LightmapFormat");
             m_UsageSrgb = body.Int("m_ColorSpace", 1) == 1;
-            m_Linear = m_UsageMode == HdrDecode.Rgbm || !m_UsageSrgb;
             var settings = body.Get("m_TextureSettings");
             if (settings != null)
             {
@@ -701,59 +702,178 @@ namespace UnityEngine
                     (TextureWrapMode)settings.Int("m_WrapV"), (TextureWrapMode)settings.Int("m_WrapW"),
                     settings.Int("m_Aniso", 1), settings.Float("m_MipBias"));
             }
-            if (m_Format != TextureFormat.RGBA32)
-            {
-                Debug.LogWarning($"Unbound: cubemap '{m_Name}' is stored as {m_Format}, which Unbound does not read from serialized data yet.");
-                return;
-            }
             // The YAML form keeps its pixels in _typelessdata (`image data` is their size there); a binary
             // asset, in `image data`.
             var data = body.HexBytes("_typelessdata");
             if (data.Length == 0) data = body.HexBytes("image data");
-            m_SerializedData = FirstLevels(data, m_Width, m_MipCount);
-            if (m_Readable && m_Width > 0)
+
+            int facePixels = 0;
+            if (m_Width > 0)
             {
-                int chain = 0;
-                for (int mip = 0; mip < m_MipCount; mip++) { int s = Math.Max(1, m_Width >> mip); chain += s * s * 4; }
-                if (data.Length >= chain * 6)
+                for (int mip = 0; mip < m_MipCount; mip++)
                 {
-                    const float scale = 1f / 255f;
-                    var faces = new Color[6][][];
-                    int at = 0;
-                    for (int f = 0; f < 6; f++)
-                    {
-                        faces[f] = new Color[m_MipCount][];
-                        for (int mip = 0; mip < m_MipCount; mip++)
-                        {
-                            int s = Math.Max(1, m_Width >> mip);
-                            var level = faces[f][mip] = new Color[s * s];
-                            for (int i = 0; i < level.Length; i++, at += 4)
-                                level[i] = new Color(data[at] * scale, data[at + 1] * scale, data[at + 2] * scale, data[at + 3] * scale);
-                        }
-                    }
-                    m_Pixels = faces;
+                    int s = Math.Max(1, m_Width >> mip);
+                    facePixels += s * s;
                 }
             }
-            if (m_NativeHandle == 0) m_NativeHandle = RenderHandles.Next();
-            fixed (byte* p = data)
+            long totalPixels = (long)facePixels * 6;
+
+            switch (m_Format)
             {
-                var packet = new TexturePacket
+                case TextureFormat.RGBAFloat:
+                case TextureFormat.RGBAHalf:
+                case TextureFormat.RGB9e5Float:
                 {
-                    Width = m_Width,
-                    Height = m_Height,
-                    Format = m_Linear ? 1 : 0,
-                    MipCount = m_MipCount,
-                    Data = p,
-                    DataLength = data.Length,
-                    FilterMode = (int)filterMode,
-                    WrapU = (int)wrapModeU,
-                    WrapV = (int)wrapModeV,
-                    WrapW = (int)wrapModeW,
-                    AnisoLevel = anisoLevel,
-                    Layers = 6,
-                    Dimension = (int)TextureDimension.Cube,
-                };
-                UploadTexture(&packet);
+                    m_Linear = true;
+                    m_UsageSrgb = false;
+                    int srcTexelBytes = m_Format switch
+                    {
+                        TextureFormat.RGBAFloat => 16,
+                        TextureFormat.RGBAHalf => 8,
+                        _ => 4,
+                    };
+                    long required = totalPixels * srcTexelBytes;
+                    if (m_Width <= 0 || data.Length < required)
+                    {
+                        Debug.LogWarning($"Unbound: cubemap '{m_Name}' ({m_Format}) has truncated serialized data ({data.Length} < {required} bytes).");
+                        return;
+                    }
+                    byte[] floatBytes;
+                    if (m_Format == TextureFormat.RGBAFloat)
+                    {
+                        floatBytes = data.Length == required ? data : data.AsSpan(0, (int)required).ToArray();
+                    }
+                    else
+                    {
+                        floatBytes = new byte[totalPixels * 16];
+                        var dst = MemoryMarshal.Cast<byte, float>(floatBytes.AsSpan());
+                        if (m_Format == TextureFormat.RGBAHalf)
+                        {
+                            for (int i = 0; i < totalPixels; i++)
+                            {
+                                int src = i * 8;
+                                int d = i * 4;
+                                dst[d] = (float)BitConverter.ToHalf(data, src);
+                                dst[d + 1] = (float)BitConverter.ToHalf(data, src + 2);
+                                dst[d + 2] = (float)BitConverter.ToHalf(data, src + 4);
+                                dst[d + 3] = (float)BitConverter.ToHalf(data, src + 6);
+                            }
+                        }
+                        else
+                        {
+                            for (int i = 0; i < totalPixels; i++)
+                            {
+                                uint bits = BitConverter.ToUInt32(data, i * 4);
+                                float scale = MathF.ScaleB(1f, (int)(bits >> 27) - 24);
+                                int d = i * 4;
+                                dst[d] = (bits & 0x1ffu) * scale;
+                                dst[d + 1] = ((bits >> 9) & 0x1ffu) * scale;
+                                dst[d + 2] = ((bits >> 18) & 0x1ffu) * scale;
+                                dst[d + 3] = 1f;
+                            }
+                        }
+                    }
+                    if (m_Readable)
+                    {
+                        var floats = MemoryMarshal.Cast<byte, float>(floatBytes.AsSpan());
+                        var faces = new Color[6][][];
+                        int at = 0;
+                        for (int f = 0; f < 6; f++)
+                        {
+                            faces[f] = new Color[m_MipCount][];
+                            for (int mip = 0; mip < m_MipCount; mip++)
+                            {
+                                int s = Math.Max(1, m_Width >> mip);
+                                var level = faces[f][mip] = new Color[s * s];
+                                for (int i = 0; i < level.Length; i++, at += 4)
+                                    level[i] = new Color(floats[at], floats[at + 1], floats[at + 2], floats[at + 3]);
+                            }
+                        }
+                        m_Pixels = faces;
+                    }
+                    UploadStorage(floatBytes, PixelFormats.GpuFloatFormat(m_Format));
+                    return;
+                }
+                case TextureFormat.RGBA32:
+                case TextureFormat.RGB24:
+                case TextureFormat.ARGB32:
+                case TextureFormat.BGRA32:
+                {
+                    m_Linear = !m_UsageSrgb;
+                    int srcTexelBytes = m_Format == TextureFormat.RGB24 ? 3 : 4;
+                    long required = totalPixels * srcTexelBytes;
+                    if (m_Width > 0 && data.Length > 0 && data.Length < required)
+                    {
+                        Debug.LogWarning($"Unbound: cubemap '{m_Name}' ({m_Format}) has truncated serialized data ({data.Length} < {required} bytes).");
+                        return;
+                    }
+                    byte[] rgba;
+                    if (m_Format == TextureFormat.RGBA32 || data.Length == 0 || totalPixels == 0)
+                    {
+                        rgba = data;
+                    }
+                    else
+                    {
+                        rgba = new byte[totalPixels * 4];
+                        if (m_Format == TextureFormat.RGB24)
+                        {
+                            for (int i = 0; i < totalPixels; i++)
+                            {
+                                int s = i * 3, d = i * 4;
+                                rgba[d] = data[s];
+                                rgba[d + 1] = data[s + 1];
+                                rgba[d + 2] = data[s + 2];
+                                rgba[d + 3] = 255;
+                            }
+                        }
+                        else if (m_Format == TextureFormat.ARGB32)
+                        {
+                            for (int i = 0; i < totalPixels; i++)
+                            {
+                                int d = i * 4;
+                                rgba[d] = data[d + 1];
+                                rgba[d + 1] = data[d + 2];
+                                rgba[d + 2] = data[d + 3];
+                                rgba[d + 3] = data[d];
+                            }
+                        }
+                        else // BGRA32
+                        {
+                            for (int i = 0; i < totalPixels; i++)
+                            {
+                                int d = i * 4;
+                                rgba[d] = data[d + 2];
+                                rgba[d + 1] = data[d + 1];
+                                rgba[d + 2] = data[d];
+                                rgba[d + 3] = data[d + 3];
+                            }
+                        }
+                    }
+                    m_SerializedData = FirstLevels(rgba, m_Width, m_MipCount);
+                    if (m_Readable && m_Width > 0 && rgba.Length >= totalPixels * 4)
+                    {
+                        const float scale = 1f / 255f;
+                        var faces = new Color[6][][];
+                        int at = 0;
+                        for (int f = 0; f < 6; f++)
+                        {
+                            faces[f] = new Color[m_MipCount][];
+                            for (int mip = 0; mip < m_MipCount; mip++)
+                            {
+                                int s = Math.Max(1, m_Width >> mip);
+                                var level = faces[f][mip] = new Color[s * s];
+                                for (int i = 0; i < level.Length; i++, at += 4)
+                                    level[i] = new Color(rgba[at] * scale, rgba[at + 1] * scale, rgba[at + 2] * scale, rgba[at + 3] * scale);
+                            }
+                        }
+                        m_Pixels = faces;
+                    }
+                    UploadStorage(rgba, m_Linear ? 1 : 0);
+                    return;
+                }
+                default:
+                    Debug.LogWarning($"Unbound: cubemap '{m_Name}' is stored as {m_Format}, which Unbound does not read from serialized data yet.");
+                    return;
             }
         }
 

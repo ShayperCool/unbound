@@ -698,7 +698,10 @@ namespace UnityEngine
             m_Importance = body.Int("m_Importance", 1);
             var custom = body.Ref("m_CustomBakedTexture");
             m_CustomBakedTexture = custom.IsNull ? null : resolver.Resolve(custom, typeof(Texture)) as Texture;
-            // Baked probes get their cubemaps from the scene's lighting data.
+            // Built scenes (AssetBundle scenes) store the probe's baked cubemap directly on the
+            // component; Editor scenes omit m_BakedTexture and bind it from LightingDataAsset instead.
+            var baked = body.Ref("m_BakedTexture");
+            m_BakedTexture = baked.IsNull ? null : resolver.Resolve(baked, typeof(Texture)) as Texture;
         }
 
         internal override void CopyFrom(Component source, Func<Object, Object> remap)

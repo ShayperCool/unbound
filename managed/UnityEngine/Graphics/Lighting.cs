@@ -228,6 +228,19 @@ namespace UnityEngine
             lightUnit = (LightUnit)body.Int("m_LightUnit", (int)lightUnit);
             luxAtDistance = body.Float("m_LuxAtDistance", luxAtDistance);
             enableSpotReflector = body.Bool("m_EnableSpotReflector", enableSpotReflector);
+            var baking = body.Get("m_BakingOutput");
+            if (baking != null)
+            {
+                var mode = baking.Get("lightmapBakeMode");
+                m_BakingOutput = new LightBakingOutput
+                {
+                    probeOcclusionLightIndex = baking.Int("probeOcclusionLightIndex", -1),
+                    occlusionMaskChannel = baking.Int("occlusionMaskChannel", -1),
+                    lightmapBakeType = (LightmapBakeType)(mode?.Int("lightmapBakeType", (int)LightmapBakeType.Realtime) ?? (int)LightmapBakeType.Realtime),
+                    mixedLightingMode = (MixedLightingMode)(mode?.Int("mixedLightingMode", 0) ?? 0),
+                    isBaked = baking.Bool("isBaked"),
+                };
+            }
         }
 
         /// <summary>The fields <see cref="ReadSerialized"/> reads, as a scene's Light document has them.</summary>
@@ -1309,7 +1322,10 @@ namespace UnityEngine
                     reference = default;
             }
             var resolvedSceneRef = reference;
-            if (reference.IsNull && owner != null)
+            bool hasBuiltEnvironment = owner?.Body != null
+                && (owner.Body.Get("m_AmbientProbe")?.Get("sh[ 0]") != null
+                    || !owner.Body.Ref("m_GeneratedSkyboxReflection").IsNull);
+            if (reference.IsNull && owner != null && !hasBuiltEnvironment)
             {
                 if (!Compat.SceneWithoutLightingDataMeasured)
                     Unbound.Runtime.Stubs.Ignored("A scene without lighting data",
@@ -1752,9 +1768,11 @@ namespace UnityEngine
                         break;
                     case AmbientMode.Skybox when stored.HasValue:
                         return stored.Value * SkyboxProbeScale;
+                    case AmbientMode.Skybox when s_SerializedProbe.HasValue:
+                        return s_SerializedProbe.Value * SkyboxProbeScale;
                     case AmbientMode.Skybox:
                         // No stored probe (a scene without lighting data): zero.
-                        return s_SerializedProbe ?? sh;
+                        return sh;
                     default:
                         sh.AddAmbientLight(sky);
                         break;

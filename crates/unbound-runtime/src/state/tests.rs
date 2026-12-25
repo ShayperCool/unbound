@@ -970,7 +970,7 @@ pub(super) fn crc_mismatch(response: Result<String>) {
     assert!(error.contains("CRC mismatch"), "{error}");
 }
 
-pub(super) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
+pub(crate) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
     let assets = root.join("Assets");
     let db = Arc::new(AssetDb::scan(&[unbound_project::assetdb::Root {
         dir: &assets,
@@ -999,6 +999,9 @@ pub(super) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
         scripted_extensions: RwLock::new(None),
         player_import_ctx: RwLock::new(None),
         release: "6000.0.71f1".to_string(),
+        unity_version: unbound_compat::UnityVersion::new(6000, 0, 71),
+        lightmap_encoding_quality: std::collections::BTreeMap::new(),
+        hdr_cubemap_encoding_quality: std::collections::BTreeMap::new(),
         startup_new_metas: Default::default(),
         font_colr_native_hinting: true,
         new_meta: unbound_assets::new_meta::MetaContext::default(),
