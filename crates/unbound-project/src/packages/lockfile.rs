@@ -19,6 +19,8 @@ pub(super) struct LockEntry {
     pub(super) source: String,
     #[serde(default)]
     pub(super) hash: Option<String>,
+    #[serde(default)]
+    pub(super) dependencies: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]

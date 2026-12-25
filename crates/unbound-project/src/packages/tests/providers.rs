@@ -789,3 +789,378 @@ fn compute_package_version_upgrades_handles_semver_and_specifier_edge_cases() {
         ]
     );
 }
+
+#[test]
+fn locked_builtin_missing_from_install_falls_back_cleanly_without_mutating_lockfile() {
+    let root = std::env::temp_dir().join(format!(
+        "unbound-builtin-fallback-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let project = root.join("project");
+    let unbound_store = root.join("unbound-packages");
+    let install = UnityInstall {
+        data: root.join("UnityEditor/Data"),
+        version: UnityVersion::new(6000, 0, 71),
+    };
+    let builtin = install.builtin_packages_dir();
+    let pkg_cache = project.join("Library/PackageCache");
+
+    // Active 6000.0.71f1 BuiltInPackages:
+    // - `com.unity.collections` is NOT built-in in 6000.0 (only in 6000.4+).
+    // - `com.unity.transitive` is NOT built-in in 6000.0 and NOT in manifest.json.
+    // - `com.unity.render-pipelines.core` IS built-in at same major (17.0.4 vs locked 17.4.0).
+    // - `com.unity.major-shift` IS built-in at a different major (17.0.4 vs locked 18.0.0).
+    // - `com.unity.cached-builtin` is present in Library/PackageCache at exact locked version 3.1.0.
+    package(
+        &builtin.join("com.unity.modules.core"),
+        "com.unity.modules.core",
+        "1.0.0",
+        "",
+    );
+    package(
+        &builtin.join("com.unity.render-pipelines.core"),
+        "com.unity.render-pipelines.core",
+        "17.0.4",
+        r#""com.unity.rendering.light-transport": "1.0.1""#,
+    );
+    package(
+        &builtin.join("com.unity.rendering.light-transport"),
+        "com.unity.rendering.light-transport",
+        "1.0.1",
+        "",
+    );
+    package(
+        &builtin.join("com.unity.major-shift"),
+        "com.unity.major-shift",
+        "17.0.4",
+        "",
+    );
+    package(
+        &pkg_cache.join("com.unity.cached-builtin@3.1.0"),
+        "com.unity.cached-builtin",
+        "3.1.0",
+        r#""com.unity.unlisted.control": "1.0.0""#,
+    );
+    package(
+        &pkg_cache.join("com.unity.unlisted.control@1.0.0"),
+        "com.unity.unlisted.control",
+        "1.0.0",
+        "",
+    );
+    // Cached Unity registry versions for Unity-provider verification.
+    package(
+        &pkg_cache.join("com.unity.collections@2.4.2"),
+        "com.unity.collections",
+        "2.4.2",
+        r#""com.unity.collections.extra": "1.0.0""#,
+    );
+    package(
+        &pkg_cache.join("com.unity.collections.extra@1.0.0"),
+        "com.unity.collections.extra",
+        "1.0.0",
+        "",
+    );
+    package(
+        &pkg_cache.join("com.unity.transitive@1.4.0"),
+        "com.unity.transitive",
+        "1.4.0",
+        "",
+    );
+
+    // Clean-room Unbound replacements matching 6000.0 lines.
+    write_unbound_pkg(
+        &unbound_store,
+        "com.unbound.collections@2.6",
+        "com.unbound.collections",
+        "2.6.7",
+        "",
+        Some(
+            r#"{
+                "schemaVersion": 1,
+                "replaces": "com.unity.collections",
+                "compatVersion": "2.6.7",
+                "supportedVersions": ">=2.0.0 <3.0.0",
+                "virtualPathAlias": true
+            }"#,
+        ),
+    );
+    write_unbound_pkg(
+        &unbound_store,
+        "com.unbound.transitive@1.5",
+        "com.unbound.transitive",
+        "1.5.0",
+        "",
+        Some(
+            r#"{
+                "schemaVersion": 1,
+                "replaces": "com.unity.transitive",
+                "compatVersion": "1.5.0",
+                "supportedVersions": ">=1.0.0 <2.0.0",
+                "virtualPathAlias": true
+            }"#,
+        ),
+    );
+    write_unbound_pkg(
+        &unbound_store,
+        "com.unbound.render-pipelines.core@17.0",
+        "com.unbound.render-pipelines.core",
+        "17.0.4",
+        "",
+        Some(
+            r#"{
+                "schemaVersion": 1,
+                "replaces": "com.unity.render-pipelines.core",
+                "compatVersion": "17.0.4",
+                "supportedVersions": ">=17.0.0 <18.0.0",
+                "virtualPathAlias": true
+            }"#,
+        ),
+    );
+    write_unbound_pkg(
+        &unbound_store,
+        "com.unbound.major-shift@17.0",
+        "com.unbound.major-shift",
+        "17.0.4",
+        "",
+        Some(
+            r#"{
+                "schemaVersion": 1,
+                "replaces": "com.unity.major-shift",
+                "compatVersion": "17.0.4",
+                "supportedVersions": ">=17.0.0 <18.0.0",
+                "virtualPathAlias": true
+            }"#,
+        ),
+    );
+    write_unbound_pkg(
+        &unbound_store,
+        "com.unbound.cached-builtin@3.1",
+        "com.unbound.cached-builtin",
+        "3.1.0",
+        "",
+        Some(
+            r#"{
+                "schemaVersion": 1,
+                "replaces": "com.unity.cached-builtin",
+                "compatVersion": "3.1.0",
+                "supportedVersions": ">=3.0.0 <4.0.0",
+                "virtualPathAlias": true
+            }"#,
+        ),
+    );
+
+    let manifest_text = r#"{
+  "dependencies": {
+    "com.unity.collections": "2.4.2",
+    "com.unity.render-pipelines.core": "17.4.0",
+    "com.unity.major-shift": "18.0.0",
+    "com.unity.cached-builtin": "3.1.0",
+    "com.unity.modules.core": "1.0.0"
+  }
+}
+"#;
+    let lock_text_orig = r#"{
+  "dependencies": {
+    "com.unity.collections": {
+      "version": "6.4.0",
+      "depth": 0,
+      "source": "builtin",
+      "dependencies": {}
+    },
+    "com.unity.transitive": {
+      "version": "6.4.0",
+      "depth": 1,
+      "source": "builtin",
+      "dependencies": {}
+    },
+    "com.unity.render-pipelines.core": {
+      "version": "17.4.0",
+      "depth": 0,
+      "source": "builtin",
+      "dependencies": {
+        "com.unity.collections": "2.4.3",
+        "com.unity.transitive": "1.4.0"
+      }
+    },
+    "com.unity.major-shift": {
+      "version": "18.0.0",
+      "depth": 0,
+      "source": "builtin",
+      "dependencies": {}
+    },
+    "com.unity.cached-builtin": {
+      "version": "3.1.0",
+      "depth": 0,
+      "source": "builtin",
+      "dependencies": {}
+    },
+    "com.unity.modules.core": {
+      "version": "1.0.0",
+      "depth": 0,
+      "source": "builtin",
+      "dependencies": {}
+    }
+  }
+}
+"#;
+    write(&project.join("Packages/manifest.json"), manifest_text);
+    write(&project.join("Packages/packages-lock.json"), lock_text_orig);
+
+    for provider in [PackageProvider::Hybrid, PackageProvider::Unbound] {
+        let policy = PackagePolicy {
+            provider,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![unbound_store.clone()],
+        };
+        let res = resolve_with_policy(
+            &project,
+            &install,
+            PackageResolutionRules::default(),
+            &policy,
+        )
+        .unwrap();
+        assert!(
+            res.missing.is_empty(),
+            "{provider:?}: unexpected missing {:?}",
+            res.missing
+        );
+        assert!(
+            res.unreplaced_unity.is_empty(),
+            "{provider:?}: unexpected unreplaced {:?}",
+            res.unreplaced_unity
+        );
+
+        let collections = res
+            .packages
+            .iter()
+            .find(|p| p.name == "com.unbound.collections")
+            .expect(
+                "com.unbound.collections should replace missing 6.4.0 builtin via manifest 2.4.2",
+            );
+        assert_eq!(
+            collections.replaced_requested_version.as_deref(),
+            Some("2.4.2")
+        );
+
+        let transitive = res
+            .packages
+            .iter()
+            .find(|p| p.name == "com.unbound.transitive")
+            .expect(
+                "com.unbound.transitive should replace missing 6.4.0 builtin via lock dep 1.4.0",
+            );
+        assert_eq!(
+            transitive.replaced_requested_version.as_deref(),
+            Some("1.4.0")
+        );
+
+        let srp_core = res
+            .packages
+            .iter()
+            .find(|p| p.name == "com.unbound.render-pipelines.core")
+            .expect("same-major builtin should resolve cleanly");
+        assert_eq!(
+            srp_core.replaced_requested_version.as_deref(),
+            Some("17.4.0"),
+            "same-major present builtin must preserve exact locked version"
+        );
+
+        let major_shift = res
+            .packages
+            .iter()
+            .find(|p| p.name == "com.unbound.major-shift")
+            .expect("cross-major present builtin should fall back to installed major line");
+        assert_eq!(
+            major_shift.replaced_requested_version.as_deref(),
+            Some("17.0.4")
+        );
+    }
+
+    // Unity-provider control: missing builtins resolve from registry cache (and expand missing
+    // transitive deps), while present builtins and exact-cache builtins preserve BuiltIn fidelity.
+    let unity_policy = PackagePolicy {
+        provider: PackageProvider::Unity,
+        overrides: BTreeMap::new(),
+        unbound_package_dirs: vec![unbound_store.clone()],
+    };
+    let unity_res = resolve_with_policy(
+        &project,
+        &install,
+        PackageResolutionRules::default(),
+        &unity_policy,
+    )
+    .unwrap();
+    assert!(
+        unity_res.missing.is_empty(),
+        "unity mode missing: {:?}",
+        unity_res.missing
+    );
+    let u_collections = unity_res
+        .packages
+        .iter()
+        .find(|p| p.name == "com.unity.collections")
+        .unwrap();
+    assert_eq!(u_collections.version, "2.4.2");
+    assert_eq!(u_collections.source, PackageSource::Registry);
+    assert!(
+        unity_res
+            .packages
+            .iter()
+            .any(|p| p.name == "com.unity.collections.extra" && p.version == "1.0.0"),
+        "fallback registry package must expand transitive dependencies absent from lockfile"
+    );
+    let u_transitive = unity_res
+        .packages
+        .iter()
+        .find(|p| p.name == "com.unity.transitive")
+        .unwrap();
+    assert_eq!(u_transitive.version, "1.4.0");
+    assert_eq!(u_transitive.source, PackageSource::Registry);
+    let u_cached_builtin = unity_res
+        .packages
+        .iter()
+        .find(|p| p.name == "com.unity.cached-builtin")
+        .unwrap();
+    assert_eq!(u_cached_builtin.version, "3.1.0");
+    assert_eq!(u_cached_builtin.source, PackageSource::BuiltIn);
+    assert_eq!(
+        u_cached_builtin.root,
+        pkg_cache.join("com.unity.cached-builtin@3.1.0")
+    );
+    let u_srp_core = unity_res
+        .packages
+        .iter()
+        .find(|p| p.name == "com.unity.render-pipelines.core")
+        .unwrap();
+    assert_eq!(u_srp_core.version, "17.0.4");
+    assert_eq!(u_srp_core.source, PackageSource::BuiltIn);
+    assert!(
+        unity_res.packages.iter().any(|p| {
+            p.name == "com.unity.rendering.light-transport"
+                && p.version == "1.0.1"
+                && p.source == PackageSource::BuiltIn
+        }),
+        "cross-version installed built-in (17.0.4 vs locked 17.4.0) must expand missing transitive built-in deps"
+    );
+    assert!(
+        !unity_res
+            .packages
+            .iter()
+            .any(|p| p.name == "com.unity.unlisted.control"),
+        "exact-version locked built-in must NOT expand unlisted deps (preserves exact lockfile fidelity)"
+    );
+
+    // Lockfile and manifest on disk must remain byte-for-byte untouched.
+    assert_eq!(
+        std::fs::read_to_string(project.join("Packages/packages-lock.json")).unwrap(),
+        lock_text_orig
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("Packages/manifest.json")).unwrap(),
+        manifest_text
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

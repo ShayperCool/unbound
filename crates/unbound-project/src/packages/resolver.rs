@@ -6,7 +6,8 @@ use super::features::{
 use super::hub;
 use super::lockfile::{Lock, Manifest, UNITY_REGISTRY, package_dependencies, read_package_json};
 use super::policy::{
-    PackagePolicy, PackageProvider, is_replaceable_unity_package, merged_unity_package_alias,
+    PackagePolicy, PackageProvider, is_builtin_engine_module, is_replaceable_unity_package,
+    merged_unity_package_alias,
 };
 use super::registry::{is_tarball, local_path};
 use super::types::{
@@ -14,7 +15,7 @@ use super::types::{
     major_minor_of,
 };
 use super::unbound_index::UnboundPackageIndex;
-use crate::install::UnityInstall;
+use crate::{install::UnityInstall, semver};
 use anyhow::{Context, Result};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -47,6 +48,25 @@ pub fn resolve_with_policy(
     )
 }
 
+fn manifest_source(name: &str, version: &str, builtin: &Path) -> &'static str {
+    if version.starts_with("file:") && is_tarball(version) {
+        "local-tarball"
+    } else if version.starts_with("file:") {
+        "local"
+    } else if version.contains(".git")
+        || version.starts_with("git")
+        || version.starts_with("https://")
+        || version.starts_with("http://")
+        || version.starts_with("ssh://")
+    {
+        "git"
+    } else if is_builtin_engine_module(name) || builtin.join(name).join("package.json").exists() {
+        "builtin"
+    } else {
+        "registry"
+    }
+}
+
 pub(super) fn resolve_inner(
     project: &Path,
     install: &UnityInstall,
@@ -66,39 +86,115 @@ pub(super) fn resolve_inner(
         .transpose()
         .context("Packages/packages-lock.json")?;
 
+    let caches = package_caches(project);
+    // The user's directories and the project's own cache, without the store.
+    let user_dirs = user_package_dirs().len();
+    let project_caches_len = caches.len().saturating_sub(1);
+    let mut cache_index = CacheDirIndex::scan(&caches);
+    let builtin = install.builtin_packages_dir();
+
     // Every package the lock knows, else the manifest's direct dependencies.
     let has_lock = lock.is_some();
     let mut wanted: BTreeMap<String, (String, String, Option<String>)> = BTreeMap::new();
+    let mut fallback_builtins: BTreeSet<String> = BTreeSet::new();
     match lock {
         Some(lock) => {
+            // Highest valid semver requested for each dependency across the lockfile, used only
+            // when a newer-release `"builtin"` package is missing from the active installation and
+            // not directly listed in `Packages/manifest.json`.
+            let mut lock_dep_versions: BTreeMap<String, String> = BTreeMap::new();
+            for entry in lock.dependencies.values() {
+                for (dep_name, dep_ver) in &entry.dependencies {
+                    if semver::Version::parse(dep_ver).is_none() {
+                        continue;
+                    }
+                    lock_dep_versions
+                        .entry(dep_name.clone())
+                        .and_modify(|current| {
+                            if newer(dep_ver, current) {
+                                current.clone_from(dep_ver);
+                            }
+                        })
+                        .or_insert_with(|| dep_ver.clone());
+                }
+            }
+
             for (name, entry) in lock.dependencies {
-                wanted.insert(name, (entry.version, entry.source, entry.hash));
+                if entry.source == "builtin" && !is_builtin_engine_module(&name) {
+                    if cache_index
+                        .find_exact(project_caches_len, &name, &entry.version)
+                        .is_some()
+                    {
+                        wanted.insert(name, (entry.version, entry.source, entry.hash));
+                    } else if let Some(installed) = read_package_json(&builtin.join(&name)) {
+                        let major_mismatch = semver::Version::parse(&installed.version)
+                            .is_some_and(|inst_v| {
+                                semver::Version::parse(&entry.version)
+                                    .is_none_or(|lock_v| lock_v.major() != inst_v.major())
+                            });
+                        if major_mismatch {
+                            tracing::info!(
+                                target: "unbound::packages",
+                                package = %name,
+                                locked_version = %entry.version,
+                                installed_version = %installed.version,
+                                "locked built-in package {name}@{} has a different major version than active install ({}); using installed built-in version",
+                                entry.version,
+                                installed.version
+                            );
+                            wanted.insert(name, (installed.version, "builtin".into(), None));
+                        } else {
+                            wanted.insert(name, (entry.version, entry.source, entry.hash));
+                        }
+                    } else if let Some(manifest_ver) = manifest
+                        .dependencies
+                        .get(&name)
+                        .filter(|v| v.as_str() != "default")
+                    {
+                        let fallback_src = manifest_source(&name, manifest_ver, &builtin);
+                        tracing::info!(
+                            target: "unbound::packages",
+                            package = %name,
+                            locked_version = %entry.version,
+                            fallback_version = %manifest_ver,
+                            fallback_source = fallback_src,
+                            "locked built-in package {name}@{} is absent from active install; falling back to manifest {manifest_ver} ({fallback_src})",
+                            entry.version
+                        );
+                        fallback_builtins.insert(name.clone());
+                        wanted.insert(name, (manifest_ver.clone(), fallback_src.into(), None));
+                    } else if let Some(dep_ver) = lock_dep_versions.get(&name) {
+                        tracing::info!(
+                            target: "unbound::packages",
+                            package = %name,
+                            locked_version = %entry.version,
+                            fallback_version = %dep_ver,
+                            "locked built-in package {name}@{} is absent from active install; falling back to lock dependency version {dep_ver} (registry)",
+                            entry.version
+                        );
+                        fallback_builtins.insert(name.clone());
+                        wanted.insert(name, (dep_ver.clone(), "registry".into(), None));
+                    } else if builtin.is_dir() {
+                        tracing::info!(
+                            target: "unbound::packages",
+                            package = %name,
+                            locked_version = %entry.version,
+                            "locked built-in package {name}@{} is absent from active install; falling back to registry",
+                            entry.version
+                        );
+                        fallback_builtins.insert(name.clone());
+                        wanted.insert(name, (entry.version, "registry".into(), None));
+                    } else {
+                        wanted.insert(name, (entry.version, entry.source, entry.hash));
+                    }
+                } else {
+                    wanted.insert(name, (entry.version, entry.source, entry.hash));
+                }
             }
         }
         None => {
             for (name, version) in &manifest.dependencies {
-                let source = if version.starts_with("file:") && is_tarball(version) {
-                    "local-tarball"
-                } else if version.starts_with("file:") {
-                    "local"
-                } else if version.contains(".git")
-                    || version.starts_with("git")
-                    || version.starts_with("https://")
-                    || version.starts_with("http://")
-                    || version.starts_with("ssh://")
-                {
-                    "git"
-                } else if name.starts_with("com.unity.modules.")
-                    || install
-                        .builtin_packages_dir()
-                        .join(name)
-                        .join("package.json")
-                        .exists()
-                {
-                    "builtin"
-                } else {
-                    "registry"
-                };
+                let source = manifest_source(name, version, &builtin);
                 wanted.insert(name.clone(), (version.clone(), source.into(), None));
             }
         }
@@ -113,11 +209,6 @@ pub(super) fn resolve_inner(
         }
     }
 
-    let caches = package_caches(project);
-    // The user's directories and the project's own cache, without the store.
-    let user_dirs = user_package_dirs().len();
-    let project_caches_len = caches.len().saturating_sub(1);
-    let mut cache_index = CacheDirIndex::scan(&caches);
     let unbound_index =
         if planning.is_some() || policy.is_active() || !policy.unbound_package_dirs.is_empty() {
             let mut index =
@@ -129,7 +220,6 @@ pub(super) fn resolve_inner(
         } else {
             None
         };
-    let builtin = install.builtin_packages_dir();
     let bundled = install.data.join("Resources/PackageManager/Editor");
     let store = crate::cache_root().join("packages");
     let source_ctx = SourceContext {
@@ -205,6 +295,7 @@ pub(super) fn resolve_inner(
      -> Result<Resolution> {
         let mut resolution = Resolution::default();
         let mut seen: BTreeMap<String, String> = BTreeMap::new();
+        let mut expand_missing: BTreeSet<String> = BTreeSet::new();
         let mut tarball_versions: HashMap<PathBuf, Option<String>> = HashMap::new();
         let root_names: BTreeSet<String> = queue
             .iter()
@@ -739,8 +830,19 @@ pub(super) fn resolve_inner(
                     root: root.as_deref(),
                 };
                 if let Some(plan) = planning {
+                    let cross_release_fallback = fallback_builtins.contains(&name)
+                        || expand_missing.contains(&name)
+                        || (source == "builtin"
+                            && root
+                                .as_deref()
+                                .and_then(read_package_json)
+                                .is_some_and(|j| j.version != version));
                     let (root, kind, actual) = plan
-                        .inspect(&request, expand, missing_reason.as_deref())
+                        .inspect(
+                            &request,
+                            expand || cross_release_fallback,
+                            missing_reason.as_deref(),
+                        )
                         .with_context(|| {
                             format!(
                                 "Reading metadata for {name}@{}",
@@ -749,6 +851,16 @@ pub(super) fn resolve_inner(
                         })?;
                     if expand {
                         queue.extend(dependency_requests(&root, &builtin, planning));
+                    } else if fallback_builtins.contains(&name)
+                        || expand_missing.contains(&name)
+                        || (kind == PackageSource::BuiltIn && actual != version)
+                    {
+                        for req in dependency_requests(&root, &builtin, planning) {
+                            if !root_names.contains(&req.0) {
+                                expand_missing.insert(req.0.clone());
+                                queue.push(req);
+                            }
+                        }
                     }
                     resolution.packages.push(Package {
                         name,
@@ -824,8 +936,25 @@ pub(super) fn resolve_inner(
             if inexact {
                 resolution.inexact.push((name.clone(), version.clone()));
             }
-            if expand && let Some((root, _, _)) = &found {
-                queue.extend(dependency_requests(root, &builtin, planning));
+            if let Some((root, found_source, found_version)) = &found {
+                if expand {
+                    queue.extend(dependency_requests(root, &builtin, planning));
+                } else if fallback_builtins.contains(&name)
+                    || expand_missing.contains(&name)
+                    || (*found_source == PackageSource::BuiltIn && found_version != &version)
+                {
+                    // A newer-release built-in package that fell back to a registry/manifest
+                    // package or resolved to a different installed built-in version (e.g.
+                    // 17.4.0 in a 6000.4 lockfile resolving to 17.0.4 on a 6000.0 install) may
+                    // require transitive dependencies absent from the lockfile; add only
+                    // dependencies not already locked at the root.
+                    for req in dependency_requests(root, &builtin, planning) {
+                        if !root_names.contains(&req.0) {
+                            expand_missing.insert(req.0.clone());
+                            queue.push(req);
+                        }
+                    }
+                }
             }
             match found {
                 Some((root, source, version)) => resolution.packages.push(Package {
