@@ -258,10 +258,30 @@ impl Profile {
         crate::ShaderKeywordRules::for_release(self.version)
     }
 
+    /// The Unity API version exposed to C# compilation (`UNITY_*` defines and `.asmdef` `"Unity"`
+    /// `versionDefines`). When a newer-family project (e.g. `6000.4.2f1`) compiles against an
+    /// older-family installation (e.g. `6000.0.71f1`), the active installation's managed engine
+    /// API surface only covers `install_version`'s family, so capping to `install_version` keeps
+    /// scripts and packages on `#if UNITY_*_OR_NEWER` branches that match the active API surface.
+    /// Within the same family (or when compiling an older project against a newer installation),
+    /// the project's own version is preserved.
+    pub fn compile_api_version(&self, install_version: UnityVersion) -> UnityVersion {
+        if install_version.family() < self.version.family() {
+            install_version
+        } else {
+            self.version
+        }
+    }
+
     /// `UNITY_6000_0_71`, `UNITY_6000_0`, `UNITY_6000` and every `UNITY_X_Y_OR_NEWER` up to this
     /// release, in the Editor's order.
     pub fn version_defines(&self) -> Vec<String> {
-        let v = self.version;
+        Self::version_defines_for(self.version)
+    }
+
+    /// `UNITY_6000_0_71`, `UNITY_6000_0`, `UNITY_6000` and every `UNITY_X_Y_OR_NEWER` up to `v`,
+    /// in the Editor's order.
+    pub fn version_defines_for(v: UnityVersion) -> Vec<String> {
         let mut out = vec![
             format!("UNITY_{}_{}_{}", v.major, v.minor, v.patch),
             format!("UNITY_{}_{}", v.major, v.minor),
@@ -306,8 +326,32 @@ impl Profile {
         input: InputHandling,
         has_engine_module: &dyn Fn(&str) -> bool,
     ) -> Vec<String> {
+        self.engine_defines_for_version(
+            self.version,
+            mode,
+            target_group,
+            editor_only_assembly,
+            net_standard,
+            input,
+            has_engine_module,
+        )
+    }
+
+    /// Like [`Self::engine_defines`], using `api_version` (from [`Self::compile_api_version`])
+    /// for the `UNITY_*` version defines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn engine_defines_for_version(
+        &self,
+        api_version: UnityVersion,
+        mode: CompileMode,
+        target_group: &str,
+        editor_only_assembly: bool,
+        net_standard: bool,
+        input: InputHandling,
+        has_engine_module: &dyn Fn(&str) -> bool,
+    ) -> Vec<String> {
         let d = &self.data;
-        let mut out = self.version_defines();
+        let mut out = Self::version_defines_for(api_version);
         out.extend(d.common.iter().cloned());
         let (platform_key, standalone_os) = match target_group {
             "iPhone" => ("iOS", None),
@@ -674,5 +718,62 @@ mod tests {
                 "{target} player defines must exclude UNITY_EDITOR"
             );
         }
+    }
+
+    #[test]
+    fn compile_api_version_caps_newer_project_to_older_install_family_and_preserves_controls() {
+        let install_6000_0: UnityVersion = "6000.0.71f1".parse().unwrap();
+        let install_6000_4: UnityVersion = "6000.4.2f1".parse().unwrap();
+
+        // Newer-family project compiled against an older-family install caps to the install's
+        // version so packages do not take `#if UNITY_6000_2_OR_NEWER` / `UNITY_6000_4_OR_NEWER`
+        // branches missing from the active installation's API surface.
+        let p6000_4 = Profile::for_version(install_6000_4).unwrap();
+        let capped = p6000_4.compile_api_version(install_6000_0);
+        assert_eq!(capped, install_6000_0);
+        let capped_defines = p6000_4.engine_defines_for_version(
+            capped,
+            CompileMode::EditorPlayMode,
+            "Standalone",
+            false,
+            false,
+            InputHandling::InputManager,
+            &|_| true,
+        );
+        assert!(capped_defines.iter().any(|d| d == "UNITY_6000_0_OR_NEWER"));
+        assert!(!capped_defines.iter().any(|d| d == "UNITY_6000_1_OR_NEWER"));
+        assert!(!capped_defines.iter().any(|d| d == "UNITY_6000_2_OR_NEWER"));
+        assert!(!capped_defines.iter().any(|d| d == "UNITY_6000_4_OR_NEWER"));
+
+        // Control 1: matching install preserves full 6000.4 defines.
+        let matched = p6000_4.compile_api_version(install_6000_4);
+        assert_eq!(matched, install_6000_4);
+        let matched_defines = p6000_4.engine_defines_for_version(
+            matched,
+            CompileMode::EditorPlayMode,
+            "Standalone",
+            false,
+            false,
+            InputHandling::InputManager,
+            &|_| true,
+        );
+        assert!(matched_defines.iter().any(|d| d == "UNITY_6000_4_OR_NEWER"));
+
+        // Control 2: same family (6000.0.67f1 on 6000.0.71f1) keeps the project's patch define.
+        let p6000_0_67 = Profile::for_version("6000.0.67f1".parse().unwrap()).unwrap();
+        let same_family = p6000_0_67.compile_api_version(install_6000_0);
+        assert_eq!(same_family, "6000.0.67f1".parse().unwrap());
+        assert_eq!(
+            Profile::version_defines_for(same_family)[0],
+            "UNITY_6000_0_67"
+        );
+
+        // Control 3: older project on newer install preserves the project's version.
+        let p2022 = Profile::for_version("2022.3.10f1".parse().unwrap()).unwrap();
+        let older_proj = p2022.compile_api_version(install_6000_0);
+        assert_eq!(older_proj, "2022.3.10f1".parse().unwrap());
+        let older_defines = Profile::version_defines_for(older_proj);
+        assert!(older_defines.iter().any(|d| d == "UNITY_2022_3_OR_NEWER"));
+        assert!(!older_defines.iter().any(|d| d == "UNITY_6000_0_OR_NEWER"));
     }
 }

@@ -25,7 +25,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     path::{Path, PathBuf},
 };
-use unbound_compat::{CompileMode, Feature, MeasuredFamily, Profile};
+use unbound_compat::{CompileMode, Feature, MeasuredFamily, Profile, UnityVersion};
 
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(default, rename_all = "camelCase")]
@@ -196,6 +196,9 @@ pub struct GraphInput<'a> {
     /// `WalkDir` over `Assets/` and `Packages/`. When `None`, `build` walks `roots` directly.
     pub scanned: Option<&'a [ScannedScript]>,
     pub profile: &'a Profile,
+    /// Effective Unity API version for `UNITY_*` defines and `.asmdef` `"Unity"` `versionDefines`
+    /// (see [`Profile::compile_api_version`]).
+    pub api_version: UnityVersion,
     pub settings: &'a Settings,
     pub mode: CompileMode,
     /// `Android`, `Standalone`, `iOS`, ...
@@ -461,7 +464,8 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
     // Defines shared by every assembly.
     let project_defines = input.settings.defines_for(input.target_group);
     let base_defines = |editor_only: bool| {
-        let mut d = input.profile.engine_defines(
+        let mut d = input.profile.engine_defines_for_version(
+            input.api_version,
             input.mode,
             input.target_group,
             editor_only,
@@ -472,7 +476,7 @@ pub fn build(input: &GraphInput<'_>) -> Result<Graph> {
         d.extend(project_defines.iter().cloned());
         d
     };
-    let unity_version = input.profile.version.to_string();
+    let unity_version = input.api_version.to_string();
     let version_of = |name: &str| -> Option<&str> {
         if name == "Unity" {
             Some(unity_version.as_str())
@@ -1045,6 +1049,7 @@ mod plugin_tie_tests {
             roots: &roots,
             scanned: Some(&scanned),
             profile: &profile,
+            api_version: profile.version,
             settings: &settings,
             mode,
             target_group,

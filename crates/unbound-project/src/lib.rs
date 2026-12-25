@@ -1528,6 +1528,7 @@ impl Project {
             .collect();
         system_reference_dirs.sort();
         system_reference_dirs.dedup();
+        let api_version = self.profile.compile_api_version(self.install.version);
         let mut graph = assemblies::build(&assemblies::GraphInput {
             system_reference_dirs: &system_reference_dirs,
             has_engine_module: &|name| engine_modules.contains(name),
@@ -1536,6 +1537,7 @@ impl Project {
             roots: &roots,
             scanned,
             profile: &self.profile,
+            api_version,
             settings: &self.settings,
             mode,
             target_group,
@@ -3453,6 +3455,106 @@ mod tests {
             !runtime_err.contains("com.unity.ide.visualstudio"),
             "non-player package should not be reported as blocking: {runtime_err}"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn script_graph_caps_unity_defines_and_version_defines_to_older_install_family() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-cross-release-defines-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        std::fs::create_dir_all(proj.join("Assets/Scripts")).unwrap();
+        std::fs::write(
+            proj.join("Assets/Scripts/Demo.asmdef"),
+            r#"{
+  "name": "Demo",
+  "versionDefines": [
+    { "name": "Unity", "expression": "6000.0.0", "define": "HAS_UNITY_6000_0" },
+    { "name": "Unity", "expression": "6000.2.0", "define": "HAS_UNITY_6000_2" }
+  ]
+}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            proj.join("Assets/Scripts/Demo.cs"),
+            "public class Demo {}\n",
+        )
+        .unwrap();
+
+        let make_project = |install_ver: &str| {
+            let version: UnityVersion = "6000.4.2f1".parse().unwrap();
+            let profile = Profile::for_version(version).unwrap();
+            let install = UnityInstall {
+                data: root.join("UnityEditor/Data"),
+                version: install_ver.parse().unwrap(),
+            };
+            Project {
+                root: proj.clone(),
+                packages_root: proj.clone(),
+                assets: proj.join("Assets"),
+                library_redirect: None,
+                open_options: OpenOptions::default(),
+                version,
+                profile,
+                install,
+                settings: Settings::default(),
+                packages: Vec::new(),
+                missing_packages: Vec::new(),
+                inexact_packages: Vec::new(),
+                package_policy: PackagePolicy::default(),
+                unreplaced_unity_packages: Vec::new(),
+                package_version_upgrades: Vec::new(),
+                replaced_package_aliases: BTreeMap::new(),
+                package_feature_lock: packages::FeatureLock::default(),
+            }
+        };
+
+        // 6000.4.2f1 project compiled against a 6000.0.71f1 install caps defines and `"Unity"`
+        // asmdef `versionDefines` to 6000.0.71f1.
+        let older_install = make_project("6000.0.71f1");
+        let capped_graph = older_install
+            .script_graph(CompileMode::EditorPlayMode, "Standalone")
+            .unwrap();
+        let capped_demo = capped_graph.get("Demo").unwrap();
+        assert!(
+            capped_demo
+                .defines
+                .iter()
+                .any(|d| d == "UNITY_6000_0_OR_NEWER")
+        );
+        assert!(capped_demo.defines.iter().any(|d| d == "HAS_UNITY_6000_0"));
+        assert!(
+            !capped_demo
+                .defines
+                .iter()
+                .any(|d| d == "UNITY_6000_2_OR_NEWER")
+        );
+        assert!(
+            !capped_demo
+                .defines
+                .iter()
+                .any(|d| d == "UNITY_6000_4_OR_NEWER")
+        );
+        assert!(!capped_demo.defines.iter().any(|d| d == "HAS_UNITY_6000_2"));
+
+        // Control: same 6000.4.2f1 project on a matching 6000.4.2f1 install preserves 6000.4 defines.
+        let matched_install = make_project("6000.4.2f1");
+        let matched_graph = matched_install
+            .script_graph(CompileMode::EditorPlayMode, "Standalone")
+            .unwrap();
+        let matched_demo = matched_graph.get("Demo").unwrap();
+        assert!(
+            matched_demo
+                .defines
+                .iter()
+                .any(|d| d == "UNITY_6000_4_OR_NEWER")
+        );
+        assert!(matched_demo.defines.iter().any(|d| d == "HAS_UNITY_6000_2"));
 
         let _ = std::fs::remove_dir_all(&root);
     }
