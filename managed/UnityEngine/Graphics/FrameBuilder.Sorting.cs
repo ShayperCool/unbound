@@ -174,11 +174,21 @@ namespace Unbound.Runtime
             for (int i = 0; i < n; i++) order[i] = kbuf[i].Index;
         }
 
+        readonly struct ListOrderComparer : IComparer<int>
+        {
+            readonly List<DrawItem> m_Items;
+            readonly SortingCriteria m_Criteria;
+            internal ListOrderComparer(List<DrawItem> items, SortingCriteria criteria)
+            {
+                m_Items = items;
+                m_Criteria = criteria;
+            }
+            public int Compare(int a, int b) => CompareForList(m_Items[a], m_Items[b], m_Criteria);
+        }
+
         static void SortRendererListManagedFallback(List<DrawItem> items, Span<int> order, SortingCriteria criteria)
         {
-            var arr = order.ToArray();
-            Array.Sort(arr, (a, b) => CompareForList(items[a], items[b], criteria));
-            arr.CopyTo(order);
+            order.Sort(new ListOrderComparer(items, criteria));
         }
 
         /// <summary>A renderer list's comparison of two draws for its sorting criteria.</summary>
@@ -283,6 +293,50 @@ namespace Unbound.Runtime
             return shader != null && ShaderPassInfo.Of(shader) is { HasGrabPass: true };
         }
 
+        static readonly Comparison<DrawItem> s_CompareBuiltinWithDist = static (a, b) => CompareBuiltinDraw(in a, in b, noDist: false);
+        static readonly Comparison<DrawItem> s_CompareBuiltinNoDist = static (a, b) => CompareBuiltinDraw(in a, in b, noDist: true);
+
+        static int CompareBuiltinDraw(in DrawItem a, in DrawItem b, bool noDist)
+        {
+            bool aTransparent = a.Queue > 2500, bTransparent = b.Queue > 2500;
+            if (aTransparent != bTransparent) return aTransparent ? 1 : -1;
+            int c;
+            if (!aTransparent)
+            {
+                c = a.Queue.CompareTo(b.Queue);
+                if (c != 0) return c;
+                bool aGrab = HasGrabPassForSort(a.Material);
+                bool bGrab = HasGrabPassForSort(b.Material);
+                if (aGrab != bGrab) return aGrab ? 1 : -1;
+                if (!noDist)
+                {
+                    c = QuantizeOpaqueDistance(a.Distance).CompareTo(QuantizeOpaqueDistance(b.Distance));
+                    if (c != 0) return c;
+                }
+                int aShader = a.Material?.shader != null ? a.Material.shader.GetInstanceID() : 0;
+                int bShader = b.Material?.shader != null ? b.Material.shader.GetInstanceID() : 0;
+                c = aShader.CompareTo(bShader);
+                if (c != 0) return c;
+                int aMat = a.Material != null ? a.Material.GetInstanceID() : 0;
+                int bMat = b.Material != null ? b.Material.GetInstanceID() : 0;
+                c = aMat.CompareTo(bMat);
+                if (c != 0) return c;
+                if (!noDist)
+                {
+                    c = a.Distance.CompareTo(b.Distance);
+                    if (c != 0) return c;
+                }
+                c = a.Mesh.CompareTo(b.Mesh);
+                if (c != 0) return c;
+                uint aSub = a.StaticBatchIndexCount > 0 ? a.StaticBatchIndexStart : (uint)a.Submesh;
+                uint bSub = b.StaticBatchIndexCount > 0 ? b.StaticBatchIndexStart : (uint)b.Submesh;
+                c = aSub.CompareTo(bSub);
+                if (c != 0) return c;
+                return a.Sequence.CompareTo(b.Sequence);
+            }
+            return CompareTransparent(a, b);
+        }
+
         /// <summary>Unity's order within a camera: opaque before transparent; opaque by queue,
         /// non-grab before GrabPass within the same queue, optional quantized front-to-back
         /// distance (per <see cref="Camera.opaqueSortMode"/>), shader/material state, optional
@@ -297,46 +351,7 @@ namespace Unbound.Runtime
             bool noDist = (criteria & RenderWorldNative.SortModeBuiltinNoDistanceSort) != 0;
             if (!RenderWorldNative.HasNativeSort)
             {
-                items.Sort((a, b) =>
-                {
-                    bool aTransparent = a.Queue > 2500, bTransparent = b.Queue > 2500;
-                    if (aTransparent != bTransparent) return aTransparent ? 1 : -1;
-                    int c;
-                    if (!aTransparent)
-                    {
-                        c = a.Queue.CompareTo(b.Queue);
-                        if (c != 0) return c;
-                        bool aGrab = HasGrabPassForSort(a.Material);
-                        bool bGrab = HasGrabPassForSort(b.Material);
-                        if (aGrab != bGrab) return aGrab ? 1 : -1;
-                        if (!noDist)
-                        {
-                            c = QuantizeOpaqueDistance(a.Distance).CompareTo(QuantizeOpaqueDistance(b.Distance));
-                            if (c != 0) return c;
-                        }
-                        int aShader = a.Material?.shader != null ? a.Material.shader.GetInstanceID() : 0;
-                        int bShader = b.Material?.shader != null ? b.Material.shader.GetInstanceID() : 0;
-                        c = aShader.CompareTo(bShader);
-                        if (c != 0) return c;
-                        int aMat = a.Material != null ? a.Material.GetInstanceID() : 0;
-                        int bMat = b.Material != null ? b.Material.GetInstanceID() : 0;
-                        c = aMat.CompareTo(bMat);
-                        if (c != 0) return c;
-                        if (!noDist)
-                        {
-                            c = a.Distance.CompareTo(b.Distance);
-                            if (c != 0) return c;
-                        }
-                        c = a.Mesh.CompareTo(b.Mesh);
-                        if (c != 0) return c;
-                        uint aSub = a.StaticBatchIndexCount > 0 ? a.StaticBatchIndexStart : (uint)a.Submesh;
-                        uint bSub = b.StaticBatchIndexCount > 0 ? b.StaticBatchIndexStart : (uint)b.Submesh;
-                        c = aSub.CompareTo(bSub);
-                        if (c != 0) return c;
-                        return a.Sequence.CompareTo(b.Sequence);
-                    }
-                    return CompareTransparent(a, b);
-                });
+                items.Sort(noDist ? s_CompareBuiltinNoDist : s_CompareBuiltinWithDist);
                 return;
             }
             if (s_FallbackNativeSortKeys.Length < n)

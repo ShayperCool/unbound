@@ -60,7 +60,7 @@ namespace Unbound.Runtime
         static void RenderCameraCore(Camera camera, bool automatic, bool restoreActive)
         {
             Unbound.Runtime.Profiling.RenderStats.BeginRender();
-            using var temporaries = new CameraTemporaries();
+            var temporaries = new CameraTemporaries();
             var previousCamera = Camera.current;
             var previousActive = RenderTexture.SaveActive();
             var previousStandIn = RenderTexture.ScreenStandIn;
@@ -87,6 +87,8 @@ namespace Unbound.Runtime
             // The engine's own capture of the sky is not a camera the game renders: scripts get
             // no messages or events for it.
             bool messages = !camera.m_EnvironmentCapture;
+            var effects = s_EmptyImageEffects;
+            var opaqueEffects = s_EmptyImageEffects;
             try
             {
                 // From the camera's first callback to its last.
@@ -139,8 +141,8 @@ namespace Unbound.Runtime
                 // [ImageEffectOpaque] ones run on it after the opaque objects.
                 bool allowImageEffects = !EditModeView.IsRenderingEditorCamera(camera)
                     || (EditModeView.ShowPostProcessing && EditModeView.ShadingMode != 1);
-                var effects = allowImageEffects ? ImageEffects(camera, false) : s_EmptyImageEffects;
-                var opaqueEffects = allowImageEffects ? ImageEffects(camera, true) : s_EmptyImageEffects;
+                if (allowImageEffects)
+                    CollectImageEffects(camera, out effects, out opaqueEffects);
                 // Target buffers set from script stand for the target texture (several colors:
                 // bound after the camera's setup).
                 var buffers = camera.targetTexture == null ? camera.TargetBufferHandles() : null;
@@ -461,7 +463,7 @@ namespace Unbound.Runtime
                 // Motion vectors after the sky, before the opaque image effects (measured).
                 if (motion) RenderMotionVectors(camera, context, width, height, transparent, automatic);
                 RunEvent(camera, CameraEvent.BeforeImageEffectsOpaque, sceneTarget);
-                if (opaqueEffects.Count > 0) RunOpaqueImageEffects(opaqueEffects, sceneTarget, temporaries);
+                if (opaqueEffects.Count > 0) RunOpaqueImageEffects(opaqueEffects, sceneTarget, ref temporaries);
                 RunEvent(camera, CameraEvent.AfterImageEffectsOpaque, sceneTarget);
                 bool unjitterTransparent = !camera.useJitteredProjectionMatrixForTransparentRendering && !camera.m_CubeFaceCamera;
                 Matrix4x4 transparentProj = unjitterTransparent ? camera.nonJitteredProjectionMatrix : context.Projection;
@@ -570,7 +572,7 @@ namespace Unbound.Runtime
                 // with its depth intact. Resolve only after those draws (resources commands probe).
                 if (deferred || effects.Count > 0 || opaqueEffects.Count > 0) ResolveIntermediate();
                 RunEvent(camera, CameraEvent.BeforeImageEffects, sceneTarget);
-                if (effects.Count > 0) RunImageEffects(effects, sceneTarget, cameraTarget, hdrIntermediate, temporaries);
+                if (effects.Count > 0) RunImageEffects(effects, sceneTarget, cameraTarget, hdrIntermediate, ref temporaries);
                 else if (opaqueEffects.Count > 0)
                 {
                     // Only opaque effects: the scene goes to the camera's target as it is.
@@ -623,6 +625,8 @@ namespace Unbound.Runtime
             }
             finally
             {
+                ReturnImageEffectList(effects);
+                ReturnImageEffectList(opaqueEffects);
                 if (displayFlag != 0 && scriptSrgbWrite == GL.sRGBWrite)
                 {
                     bool beforeRestore = GfxStream.SetGlFlag(displayFlag, previousDisplayFlag);
@@ -653,30 +657,74 @@ namespace Unbound.Runtime
                     Immediate.Projection = previousProjection;
                     Immediate.ModelView = previousModelView;
                 }
+                temporaries.Dispose();
             }
         }
 
-        /// <summary>The camera's OnRenderImage scripts, in component order: those marked
-        /// [ImageEffectOpaque] (<paramref name="opaque"/>) or the others.</summary>
-        static List<(MonoBehaviour Script, ScriptMessages Messages)> ImageEffects(Camera camera, bool opaque)
+        static readonly Stack<List<(MonoBehaviour Script, ScriptMessages Messages)>> s_ImageEffectListPool =
+            new Stack<List<(MonoBehaviour Script, ScriptMessages Messages)>>(4);
+
+        static List<(MonoBehaviour Script, ScriptMessages Messages)> RentImageEffectList() =>
+            s_ImageEffectListPool.Count > 0
+                ? s_ImageEffectListPool.Pop()
+                : new List<(MonoBehaviour Script, ScriptMessages Messages)>(4);
+
+        static void ReturnImageEffectList(List<(MonoBehaviour Script, ScriptMessages Messages)> list)
         {
-            var effects = new List<(MonoBehaviour, ScriptMessages)>();
-            foreach (var component in camera.m_GameObject.m_Components)
+            if (list == null || ReferenceEquals(list, s_EmptyImageEffects)) return;
+            list.Clear();
+            if (s_ImageEffectListPool.Count < 8)
+                s_ImageEffectListPool.Push(list);
+        }
+
+        static bool HasAnyImageEffect(Camera camera)
+        {
+            var components = camera.m_GameObject.m_Components;
+            for (int i = 0; i < components.Count; i++)
             {
-                if (component is MonoBehaviour script && script.IsActiveAndEnabledNoThrow)
+                if (components[i] is MonoBehaviour script && script.IsActiveAndEnabledNoThrow
+                    && ScriptMessages.For(script.GetType()).OnRenderImage != null)
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>The camera's OnRenderImage scripts, in component order, split into normal and
+        /// [ImageEffectOpaque] lists without allocating when none are attached.</summary>
+        static void CollectImageEffects(Camera camera,
+            out List<(MonoBehaviour Script, ScriptMessages Messages)> effects,
+            out List<(MonoBehaviour Script, ScriptMessages Messages)> opaqueEffects)
+        {
+            effects = s_EmptyImageEffects;
+            opaqueEffects = s_EmptyImageEffects;
+            var components = camera.m_GameObject.m_Components;
+            for (int i = 0; i < components.Count; i++)
+            {
+                if (components[i] is MonoBehaviour script && script.IsActiveAndEnabledNoThrow)
                 {
                     var messages = ScriptMessages.For(script.GetType());
-                    if (messages.OnRenderImage != null && messages.OpaqueImageEffect == opaque) effects.Add((script, messages));
+                    if (messages.OnRenderImage == null) continue;
+                    if (messages.OpaqueImageEffect)
+                    {
+                        if (ReferenceEquals(opaqueEffects, s_EmptyImageEffects))
+                            opaqueEffects = RentImageEffectList();
+                        opaqueEffects.Add((script, messages));
+                    }
+                    else
+                    {
+                        if (ReferenceEquals(effects, s_EmptyImageEffects))
+                            effects = RentImageEffectList();
+                        effects.Add((script, messages));
+                    }
                 }
             }
-            return effects;
         }
 
         /// <summary>[ImageEffectOpaque] effects: the opaque image is copied out, goes through the
         /// effects, and the last one writes it back into the scene's target, whose depth the
         /// transparent objects then test against (measured: tests/projects/builtinrp
         /// effect_opaque, the transparent sphere drawn over the inverted image).</summary>
-        static void RunOpaqueImageEffects(List<(MonoBehaviour Script, ScriptMessages Messages)> effects, RenderTexture scene, CameraTemporaries temporaries)
+        static void RunOpaqueImageEffects(List<(MonoBehaviour Script, ScriptMessages Messages)> effects, RenderTexture scene, ref CameraTemporaries temporaries)
         {
             var saved = GfxStream.Current;
             var descriptor = scene.descriptor;
@@ -698,7 +746,7 @@ namespace Unbound.Runtime
             RenderTexture.SetActiveQuietly(scene);
         }
 
-        static void RunImageEffects(List<(MonoBehaviour Script, ScriptMessages Messages)> effects, RenderTexture scene, RenderTexture cameraTarget, bool hdrIntermediate, CameraTemporaries temporaries)
+        static void RunImageEffects(List<(MonoBehaviour Script, ScriptMessages Messages)> effects, RenderTexture scene, RenderTexture cameraTarget, bool hdrIntermediate, ref CameraTemporaries temporaries)
         {
             var source = scene;
             for (int i = 0; i < effects.Count; i++)
@@ -784,24 +832,36 @@ namespace Unbound.Runtime
             // this event's camera target.
             ulong handle = target != null ? TextureHandles.Of(target) : 0;
             if (saved.Color != handle) GfxStream.SetTarget(handle);
-            foreach (var buffer in buffers.ToArray())
+            int count = buffers.Count;
+            var snapshot = ArrayPool<CommandBuffer>.Shared.Rent(count);
+            for (int i = 0; i < count; i++) snapshot[i] = buffers[i];
+            try
             {
-                var context = CommandBuffer.Context.Rent(
-                    camera, target,
-                    screen: camera.targetTexture == null && camera.BufferTarget == null,
-                    depth: s_CameraDepth,
-                    depthNormals: s_CameraDepthNormals,
-                    resolvedDepth: s_CameraResolvedDepth,
-                    reflections: s_CameraReflections,
-                    motionVectors: s_CameraMotionVectors,
-                    gbuffer0: s_GBuffer0,
-                    gbuffer1: s_GBuffer1,
-                    gbuffer2: s_GBuffer2,
-                    gbuffer3: s_GBuffer3,
-                    gbuffer4: s_GBuffer4);
-                try { buffer.ExecuteIn(context); }
-                catch (Exception e) { Debug.LogException(e); }
-                finally { CommandBuffer.Context.Return(context); }
+                for (int i = 0; i < count; i++)
+                {
+                    var buffer = snapshot[i];
+                    var context = CommandBuffer.Context.Rent(
+                        camera, target,
+                        screen: camera.targetTexture == null && camera.BufferTarget == null,
+                        depth: s_CameraDepth,
+                        depthNormals: s_CameraDepthNormals,
+                        resolvedDepth: s_CameraResolvedDepth,
+                        reflections: s_CameraReflections,
+                        motionVectors: s_CameraMotionVectors,
+                        gbuffer0: s_GBuffer0,
+                        gbuffer1: s_GBuffer1,
+                        gbuffer2: s_GBuffer2,
+                        gbuffer3: s_GBuffer3,
+                        gbuffer4: s_GBuffer4);
+                    try { buffer.ExecuteIn(context); }
+                    catch (Exception e) { Debug.LogException(e); }
+                    finally { CommandBuffer.Context.Return(context); }
+                }
+            }
+            finally
+            {
+                Array.Clear(snapshot, 0, count);
+                ArrayPool<CommandBuffer>.Shared.Return(snapshot);
             }
             GfxStream.Restore(saved);
             RenderTexture.SetActiveQuietly(target);
@@ -946,7 +1006,7 @@ namespace Unbound.Runtime
         static bool StacksOnScreen(Camera c) =>
             c.targetTexture == null && c.BufferTarget == null && c.rect == new Rect(0f, 0f, 1f, 1f)
             && c.actualRenderingPath != RenderingPath.DeferredShading
-            && ImageEffects(c, false).Count == 0 && ImageEffects(c, true).Count == 0
+            && !HasAnyImageEffect(c)
             && !(c.commandBufferCount > 0 && c.clearFlags is CameraClearFlags.Skybox or CameraClearFlags.SolidColor);
 
         internal static void EndScreenStack()

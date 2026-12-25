@@ -566,6 +566,24 @@ namespace Unbound.Runtime
             }
         }
 
+        static readonly Stack<List<Camera>> s_CameraListPool = new Stack<List<Camera>>(4);
+        static readonly Comparison<Camera> s_CompareRenderCameras = static (a, b) =>
+        {
+            int rt = b.RendersOffscreen.CompareTo(a.RendersOffscreen);
+            return rt != 0 ? rt : a.depth.CompareTo(b.depth);
+        };
+
+        static List<Camera> RentCameraList() =>
+            s_CameraListPool.Count > 0 ? s_CameraListPool.Pop() : new List<Camera>(8);
+
+        static void ReturnCameraList(List<Camera> list)
+        {
+            if (list == null) return;
+            list.Clear();
+            if (s_CameraListPool.Count < 8)
+                s_CameraListPool.Push(list);
+        }
+
         static void Render()
         {
             RenderWorldNative.InvalidateDynamicSync();
@@ -594,33 +612,43 @@ namespace Unbound.Runtime
             ReflectionProbe.UpdateRealtime();
 
             int gameDisplay = EditorSession.InteractiveEditMode ? EditModeView.GameViewDisplay : 0;
-            var cameras = Camera.CollectActive();
-            // The Editor's Game view shows Display 1 (or the selected Game View display): screen
-            // cameras of other displays do not render at all (measured: tests/projects/display, no OnPreRender either).
-            cameras.RemoveAll(c => !c.RendersOffscreen && c.targetDisplay != gameDisplay);
-            if (!screen)
+            var cameras = RentCameraList();
+            bool srp;
+            bool anyCameras;
+            try
             {
-                cameras.RemoveAll(c => !c.RendersOffscreen);
-                if (GraphicsSettings.currentRenderPipeline != null) WarnOnDemandPipelineOnce();
+                Camera.CollectActiveInto(cameras);
+                // The Editor's Game view shows Display 1 (or the selected Game View display): screen
+                // cameras of other displays do not render at all (measured: tests/projects/display, no OnPreRender either).
+                for (int i = cameras.Count - 1; i >= 0; i--)
+                {
+                    var c = cameras[i];
+                    if ((!c.RendersOffscreen && c.targetDisplay != gameDisplay) || (!screen && !c.RendersOffscreen))
+                        cameras.RemoveAt(i);
+                }
+                if (!screen && GraphicsSettings.currentRenderPipeline != null)
+                    WarnOnDemandPipelineOnce();
+                if (cameras.Count > 1)
+                    cameras.Sort(s_CompareRenderCameras);
+                anyCameras = cameras.Count > 0;
+                // A scriptable pipeline renders the cameras itself; else the built-in one does.
+                long tPipe = StageProfile.BeginTimestamp();
+                srp = RenderPipelineCameras(cameras);
+                if (srp) s_CameraCount += cameras.Count;
+                else
+                {
+                    PlanScreenStacks(cameras);
+                    for (int i = 0; i < cameras.Count; i++) RenderCamera(cameras[i], true);
+                    s_StackNeeds.Clear();
+                    s_SingleSampleStacks.Clear();
+                    s_ForceRtStacks.Clear();
+                }
+                if (tPipe != 0L) StageProfile.AddRenderPipelineTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPipe, srp);
             }
-            cameras.Sort((a, b) =>
+            finally
             {
-                int rt = b.RendersOffscreen.CompareTo(a.RendersOffscreen);
-                return rt != 0 ? rt : a.depth.CompareTo(b.depth);
-            });
-            // A scriptable pipeline renders the cameras itself; else the built-in one does.
-            long tPipe = StageProfile.BeginTimestamp();
-            bool srp = RenderPipelineCameras(cameras);
-            if (srp) s_CameraCount += cameras.Count;
-            else
-            {
-                PlanScreenStacks(cameras);
-                foreach (var camera in cameras) RenderCamera(camera, true);
-                s_StackNeeds.Clear();
-                s_SingleSampleStacks.Clear();
-                s_ForceRtStacks.Clear();
+                ReturnCameraList(cameras);
             }
-            if (tPipe != 0L) StageProfile.AddRenderPipelineTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPipe, srp);
 
             // Overlay canvases: a pixel-space camera over the whole screen, drawn last (unless the
             // pipeline draws them).
@@ -629,7 +657,7 @@ namespace Unbound.Runtime
                 DrawOverlayCanvases(null);
             TraceFrame();
             EndFrameMotion();
-            if (cameras.Count > 0) GraphicsFences.MarkSubmitted(synchronous: false);
+            if (anyCameras) GraphicsFences.MarkSubmitted(synchronous: false);
             if (screen) GfxStream.EndFrame();
             else
             {
@@ -652,15 +680,27 @@ namespace Unbound.Runtime
         {
             GfxStream.SyncDefaultRenderingLayer();
             int offscreen = 0;
-            foreach (var c in cameras) if (c.RendersOffscreen) offscreen++;
+            for (int i = 0; i < cameras.Count; i++) if (cameras[i].RendersOffscreen) offscreen++;
             s_PlayerLoopPipeline = true;
             try
             {
                 if (offscreen > 0 && offscreen < cameras.Count)
                 {
-                    bool srp = RenderPipelineManager.Render(cameras.GetRange(0, offscreen));
-                    if (srp) RenderPipelineManager.Render(cameras.GetRange(offscreen, cameras.Count - offscreen));
-                    return srp;
+                    var offscreenList = RentCameraList();
+                    var screenList = RentCameraList();
+                    try
+                    {
+                        for (int i = 0; i < offscreen; i++) offscreenList.Add(cameras[i]);
+                        for (int i = offscreen; i < cameras.Count; i++) screenList.Add(cameras[i]);
+                        bool srp = RenderPipelineManager.Render(offscreenList);
+                        if (srp) RenderPipelineManager.Render(screenList);
+                        return srp;
+                    }
+                    finally
+                    {
+                        ReturnCameraList(offscreenList);
+                        ReturnCameraList(screenList);
+                    }
                 }
                 return RenderPipelineManager.Render(cameras);
             }
