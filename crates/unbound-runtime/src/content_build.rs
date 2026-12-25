@@ -2271,7 +2271,8 @@ fn load_scene_lighting_data(
 fn extract_embedded_lighting_doc(bytes: &[u8], path_id: i64) -> Result<Option<Document>> {
     let stripped = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     if stripped.starts_with(b"%YAML") {
-        let text = std::str::from_utf8(bytes).context("YAML lighting data is not valid UTF-8")?;
+        let text =
+            std::str::from_utf8(stripped).context("YAML lighting data is not valid UTF-8")?;
         let docs = unbound_yaml::parse_documents(text)?;
         return Ok(docs.into_iter().find(|d| d.file_id == path_id));
     }

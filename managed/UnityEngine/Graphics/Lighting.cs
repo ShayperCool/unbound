@@ -1024,7 +1024,8 @@ namespace UnityEngine
             {
                 if (s_PendingAutoSkyboxReflection && !FrameBuilder.InDrawingFrame && !DynamicGI.InSkyRender)
                     ResolvePendingAutoSkyboxReflection();
-                return s_BakedReflection != null && !s_BakedReflection.m_Destroyed ? s_BakedReflection : null;
+                if (s_BakedReflection != null && !s_BakedReflection.m_Destroyed) return s_BakedReflection;
+                return s_SerializedReflection != null && !s_SerializedReflection.m_Destroyed ? s_SerializedReflection : null;
             }
         }
 

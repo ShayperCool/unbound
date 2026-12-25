@@ -228,11 +228,26 @@ namespace UnityEngine.Tests
             Assert.Equal(255f / 255f, cubeBgra32.GetPixel(CubemapFace.PositiveX, 0, 0).r, 3);
             Assert.Equal(200f / 255f, cubeBgra32.GetPixel(CubemapFace.PositiveX, 0, 0).a, 3);
 
-            // 5. Truncated HDR payload logs a warning and does not throw.
+            // 5. Truncated HDR, negative width, and >=32 mip count log warnings without throwing.
             var truncated = CreateBlank<Cubemap>();
             var wTrunc = CaptureWarnings(() =>
                 truncated.ReadSerialized(MakeCubemapBody("Probe_Trunc", 2, TextureFormat.RGBAFloat, 1, true, 0, 0, new byte[16]), null));
             Assert.NotEmpty(wTrunc);
+
+            var negWidth = CreateBlank<Cubemap>();
+            var wNeg = CaptureWarnings(() =>
+                negWidth.ReadSerialized(MakeCubemapBody("Probe_Neg", -4, TextureFormat.RGBA32, 1, true, 0, 1, new byte[24]), null));
+            Assert.NotEmpty(wNeg);
+
+            // Control: m_MipCount = 34 must not shift-wrap (32 -> 0) and must validate exact mip pixel count.
+            // Width 2, 34 mips => 2x2 (4) + 33 * 1x1 (33) = 37 pixels/face * 6 = 222 pixels * 4 = 888 bytes.
+            var hiMip = CreateBlank<Cubemap>();
+            var wHiMipTrunc = CaptureWarnings(() =>
+                hiMip.ReadSerialized(MakeCubemapBody("Probe_HiMipTrunc", 2, TextureFormat.RGBA32, 34, true, 0, 1, new byte[100]), null));
+            Assert.NotEmpty(wHiMipTrunc);
+            var wHiMipOk = CaptureWarnings(() =>
+                hiMip.ReadSerialized(MakeCubemapBody("Probe_HiMipOk", 2, TextureFormat.RGBA32, 34, true, 0, 1, new byte[888]), null));
+            Assert.Empty(wHiMipOk);
 
             Object.DestroyImmediate(cubeF32);
             Object.DestroyImmediate(cubeF16);
@@ -241,6 +256,8 @@ namespace UnityEngine.Tests
             Object.DestroyImmediate(cubeArgb32);
             Object.DestroyImmediate(cubeBgra32);
             Object.DestroyImmediate(truncated);
+            Object.DestroyImmediate(negWidth);
+            Object.DestroyImmediate(hiMip);
         }
 
         [Fact]
@@ -249,14 +266,20 @@ namespace UnityEngine.Tests
             var prevColorSpace = QualitySettings.activeColorSpace;
             var prevActive = SceneRegistry.Active;
             SceneData scene = null;
+            Cubemap skyCube = null;
+            Cubemap probeCube = null;
+            Texture2D lmTex = null;
+            LightProbes probes = null;
+            GameObject rpGo = null;
+            GameObject lightGo = null;
             try
             {
                 QualitySettings.s_ColorSpace = ColorSpace.Linear;
 
-                var skyCube = new Cubemap(2, TextureFormat.RGBAFloat, false) { name = "BuiltSkyCube" };
-                var probeCube = new Cubemap(2, TextureFormat.RGBAFloat, false) { name = "BuiltProbeCube" };
-                var lmTex = new Texture2D(2, 2, TextureFormat.RGBA32, false) { name = "BuiltLightmap" };
-                var probes = CreateBlank<LightProbes>();
+                skyCube = new Cubemap(2, TextureFormat.RGBAFloat, false) { name = "BuiltSkyCube" };
+                probeCube = new Cubemap(2, TextureFormat.RGBAFloat, false) { name = "BuiltProbeCube" };
+                lmTex = new Texture2D(2, 2, TextureFormat.RGBA32, false) { name = "BuiltLightmap" };
+                probes = CreateBlank<LightProbes>();
                 probes.ReadSerialized(YNode.MakeMap(
                     ("m_Name", YNode.MakeScalar("BuiltProbes")),
                     ("m_Data", YNode.MakeMap(
@@ -314,8 +337,17 @@ namespace UnityEngine.Tests
                 Assert.Equal(0.4f * expectedScale, amb[1, 0], 4);
                 Assert.Equal(0.2f * expectedScale, amb[2, 0], 4);
 
+                // Control: in AmbientMode.Custom, ambientProbe returns the unscaled serialized probe.
+                RenderSettings.ambientMode = AmbientMode.Custom;
+                var ambCustom = RenderSettings.ambientProbe;
+                Assert.Equal(0.6f, ambCustom[0, 0], 4);
+                Assert.Equal(0.4f, ambCustom[1, 0], 4);
+                Assert.Equal(0.2f, ambCustom[2, 0], 4);
+                RenderSettings.ambientMode = AmbientMode.Skybox;
+
                 // Default reflection resolves to built scene's m_GeneratedSkyboxReflection.
                 Assert.Same(skyCube, RenderSettings.DefaultReflectionTexture);
+                Assert.Same(skyCube, RenderSettings.defaultReflection);
 
                 // LightmapSettings.lightProbes & lightmaps restored.
                 Assert.NotNull(LightmapSettings.lightProbes);
@@ -326,7 +358,7 @@ namespace UnityEngine.Tests
                 Assert.Same(lmTex, LightmapSettings.lightmaps[0].lightmapColor);
 
                 // ReflectionProbe.ReadSerialized restores m_BakedTexture.
-                var rpGo = new GameObject("BuiltRP");
+                rpGo = new GameObject("BuiltRP");
                 var rp = rpGo.AddComponent<ReflectionProbe>();
                 rp.ReadSerialized(YNode.MakeMap(
                     ("m_Mode", YNode.MakeScalar("0")),
@@ -335,7 +367,7 @@ namespace UnityEngine.Tests
                 Assert.Same(probeCube, rp.bakedTexture);
 
                 // Light.ReadSerialized restores m_BakingOutput.
-                var lightGo = new GameObject("BuiltLight");
+                lightGo = new GameObject("BuiltLight");
                 var light = lightGo.AddComponent<Light>();
                 light.ReadSerialized(YNode.MakeMap(
                     ("m_Type", YNode.MakeScalar("1")),
@@ -354,20 +386,96 @@ namespace UnityEngine.Tests
                 Assert.Equal(LightmapBakeType.Mixed, light.bakingOutput.lightmapBakeType);
                 Assert.Equal(MixedLightingMode.Shadowmask, light.bakingOutput.mixedLightingMode);
                 Assert.True(light.bakingOutput.isBaked);
-
-                Object.DestroyImmediate(rpGo);
-                Object.DestroyImmediate(lightGo);
-                Object.DestroyImmediate(skyCube);
-                Object.DestroyImmediate(probeCube);
-                Object.DestroyImmediate(lmTex);
-                Object.DestroyImmediate(probes);
             }
             finally
             {
+                if (rpGo != null) Object.DestroyImmediate(rpGo);
+                if (lightGo != null) Object.DestroyImmediate(lightGo);
+                if (skyCube != null) Object.DestroyImmediate(skyCube);
+                if (probeCube != null) Object.DestroyImmediate(probeCube);
+                if (lmTex != null) Object.DestroyImmediate(lmTex);
+                if (probes != null) Object.DestroyImmediate(probes);
+                LightmapSettings.Reset();
                 SceneRegistry.Active = prevActive;
                 if (scene != null && SceneRegistry.Get(scene.Handle) != null)
                     SceneRegistry.Forget(scene);
                 QualitySettings.s_ColorSpace = prevColorSpace;
+            }
+        }
+
+        [Fact]
+        public void ReadLightingData_UnmeasuredReleaseSuppressesMissingWarningOnlyWithBuiltEnvironment()
+        {
+            var prevActive = SceneRegistry.Active;
+            SceneData builtScene = null;
+            SceneData emptyScene = null;
+            try
+            {
+                using var _ = TestRelease.Pin(TestRelease.Unmeasured);
+
+                // Built scene with inline m_AmbientProbe and m_LightingDataAsset = {fileID: 0}:
+                // must NOT log "A scene without lighting data".
+                var builtFile = new LoadedFile();
+                builtScene = SceneRegistry.Create("BuiltEnvUnmeasured", "Assets/BuiltEnvUnmeasured.unity", -1);
+                builtScene.File = builtFile;
+                builtScene.IsLoaded = true;
+                SceneRegistry.Active = builtScene;
+                SceneSettings.Apply(new YDocument
+                {
+                    ClassId = 104,
+                    FileId = 2,
+                    TypeName = "RenderSettings",
+                    Body = YNode.MakeMap(
+                        ("m_AmbientMode", YNode.MakeScalar(((int)AmbientMode.Skybox).ToString(CultureInfo.InvariantCulture))),
+                        ("m_AmbientIntensity", YNode.MakeScalar("1")),
+                        ("m_AmbientProbe", BuildShNode(0.3f, 0.2f, 0.1f))
+                    ),
+                }, builtFile, builtScene, firstOverride: true);
+                var builtWarnings = CaptureWarnings(() =>
+                    SceneSettings.Apply(new YDocument
+                    {
+                        ClassId = 157,
+                        FileId = 3,
+                        TypeName = "LightmapSettings",
+                        Body = YNode.MakeMap(("m_LightingDataAsset", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))),
+                    }, builtFile, builtScene, firstOverride: true));
+                Assert.DoesNotContain(builtWarnings, w => w.Contains("without lighting data", StringComparison.OrdinalIgnoreCase));
+
+                // Control: empty scene with NO inline m_AmbientProbe / m_GeneratedSkyboxReflection
+                // and m_LightingDataAsset = {fileID: 0} still logs the unmeasured-release fallback warning.
+                var emptyFile = new LoadedFile();
+                emptyScene = SceneRegistry.Create("EmptyEnvUnmeasured", "Assets/EmptyEnvUnmeasured.unity", -1);
+                emptyScene.File = emptyFile;
+                emptyScene.IsLoaded = true;
+                SceneRegistry.Active = emptyScene;
+                SceneSettings.Apply(new YDocument
+                {
+                    ClassId = 104,
+                    FileId = 2,
+                    TypeName = "RenderSettings",
+                    Body = YNode.MakeMap(
+                        ("m_AmbientMode", YNode.MakeScalar(((int)AmbientMode.Skybox).ToString(CultureInfo.InvariantCulture))),
+                        ("m_AmbientIntensity", YNode.MakeScalar("1"))
+                    ),
+                }, emptyFile, emptyScene, firstOverride: true);
+                var emptyWarnings = CaptureWarnings(() =>
+                    SceneSettings.Apply(new YDocument
+                    {
+                        ClassId = 157,
+                        FileId = 3,
+                        TypeName = "LightmapSettings",
+                        Body = YNode.MakeMap(("m_LightingDataAsset", YNode.MakeMap(("fileID", YNode.MakeScalar("0"))))),
+                    }, emptyFile, emptyScene, firstOverride: true));
+                Assert.Contains(emptyWarnings, w => w.Contains("without lighting data", StringComparison.OrdinalIgnoreCase));
+            }
+            finally
+            {
+                LightmapSettings.Reset();
+                SceneRegistry.Active = prevActive;
+                if (builtScene != null && SceneRegistry.Get(builtScene.Handle) != null)
+                    SceneRegistry.Forget(builtScene);
+                if (emptyScene != null && SceneRegistry.Get(emptyScene.Handle) != null)
+                    SceneRegistry.Forget(emptyScene);
             }
         }
 

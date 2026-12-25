@@ -49,15 +49,26 @@ namespace UnityEngine
         /// the engine's own reading (<see cref="EngineFaces"/>).</summary>
         byte[] m_SerializedData { get => m_State.m_SerializedData; set => m_State.m_SerializedData = value; }
 
+        static int MipSize(int width, int mip) => mip >= 31 ? 1 : Math.Max(1, width >> mip);
+
         /// <summary>The six faces' first levels of RGBA32 data holding each face's mip chain in turn;
-        /// null when the data is shorter.</summary>
+        /// null when the data is shorter or the dimensions are invalid.</summary>
         static byte[] FirstLevels(byte[] data, int size, int mips)
         {
-            int level = size * size * 4, chain = 0;
-            for (int mip = 0; mip < mips; mip++) chain += Math.Max(1, size >> mip) * Math.Max(1, size >> mip) * 4;
-            if (data.Length < chain * 6) return null;
-            var first = new byte[level * 6];
-            for (int f = 0; f < 6; f++) Buffer.BlockCopy(data, f * chain, first, f * level, level);
+            if (data == null || size <= 0 || mips <= 0) return null;
+            long level = (long)size * size * 4;
+            if (level <= 0 || level > Array.MaxLength / 6) return null;
+            long chain = 0;
+            for (int mip = 0; mip < mips; mip++)
+            {
+                long s = MipSize(size, mip);
+                long mipBytes = s * s * 4;
+                if (chain > long.MaxValue - mipBytes) return null;
+                chain += mipBytes;
+            }
+            if (chain > data.Length / 6) return null;
+            var first = new byte[(int)(level * 6)];
+            for (int f = 0; f < 6; f++) Buffer.BlockCopy(data, (int)(f * chain), first, (int)(f * level), (int)level);
             return first;
         }
         internal bool m_Linear { get => m_State.m_Linear; set => m_State.m_Linear = value; }
@@ -707,16 +718,28 @@ namespace UnityEngine
             var data = body.HexBytes("_typelessdata");
             if (data.Length == 0) data = body.HexBytes("image data");
 
-            int facePixels = 0;
+            if (m_Width < 0)
+            {
+                Debug.LogWarning($"Unbound: cubemap '{m_Name}' ({m_Format}) has invalid negative width {m_Width}.");
+                return;
+            }
+
+            long facePixels = 0;
             if (m_Width > 0)
             {
                 for (int mip = 0; mip < m_MipCount; mip++)
                 {
-                    int s = Math.Max(1, m_Width >> mip);
-                    facePixels += s * s;
+                    long s = MipSize(m_Width, mip);
+                    long levelPixels = s * s;
+                    if (facePixels > (Array.MaxLength / 24L) - levelPixels)
+                    {
+                        Debug.LogWarning($"Unbound: cubemap '{m_Name}' ({m_Format}) dimensions ({m_Width}x{m_Width}, {m_MipCount} mips) exceed maximum buffer size.");
+                        return;
+                    }
+                    facePixels += levelPixels;
                 }
             }
-            long totalPixels = (long)facePixels * 6;
+            long totalPixels = facePixels * 6;
 
             switch (m_Format)
             {
@@ -732,6 +755,11 @@ namespace UnityEngine
                         TextureFormat.RGBAHalf => 8,
                         _ => 4,
                     };
+                    if (totalPixels > Array.MaxLength / 16L)
+                    {
+                        Debug.LogWarning($"Unbound: cubemap '{m_Name}' ({m_Format}) exceeds maximum HDR buffer size.");
+                        return;
+                    }
                     long required = totalPixels * srcTexelBytes;
                     if (m_Width <= 0 || data.Length < required)
                     {
@@ -745,11 +773,11 @@ namespace UnityEngine
                     }
                     else
                     {
-                        floatBytes = new byte[totalPixels * 16];
+                        floatBytes = new byte[(int)(totalPixels * 16)];
                         var dst = MemoryMarshal.Cast<byte, float>(floatBytes.AsSpan());
                         if (m_Format == TextureFormat.RGBAHalf)
                         {
-                            for (int i = 0; i < totalPixels; i++)
+                            for (int i = 0; i < (int)totalPixels; i++)
                             {
                                 int src = i * 8;
                                 int d = i * 4;
@@ -761,7 +789,7 @@ namespace UnityEngine
                         }
                         else
                         {
-                            for (int i = 0; i < totalPixels; i++)
+                            for (int i = 0; i < (int)totalPixels; i++)
                             {
                                 uint bits = BitConverter.ToUInt32(data, i * 4);
                                 float scale = MathF.ScaleB(1f, (int)(bits >> 27) - 24);
@@ -783,7 +811,7 @@ namespace UnityEngine
                             faces[f] = new Color[m_MipCount][];
                             for (int mip = 0; mip < m_MipCount; mip++)
                             {
-                                int s = Math.Max(1, m_Width >> mip);
+                                int s = MipSize(m_Width, mip);
                                 var level = faces[f][mip] = new Color[s * s];
                                 for (int i = 0; i < level.Length; i++, at += 4)
                                     level[i] = new Color(floats[at], floats[at + 1], floats[at + 2], floats[at + 3]);
@@ -801,6 +829,11 @@ namespace UnityEngine
                 {
                     m_Linear = !m_UsageSrgb;
                     int srcTexelBytes = m_Format == TextureFormat.RGB24 ? 3 : 4;
+                    if (totalPixels > Array.MaxLength / 4L)
+                    {
+                        Debug.LogWarning($"Unbound: cubemap '{m_Name}' ({m_Format}) exceeds maximum RGBA buffer size.");
+                        return;
+                    }
                     long required = totalPixels * srcTexelBytes;
                     if (m_Width > 0 && data.Length > 0 && data.Length < required)
                     {
@@ -814,10 +847,10 @@ namespace UnityEngine
                     }
                     else
                     {
-                        rgba = new byte[totalPixels * 4];
+                        rgba = new byte[(int)(totalPixels * 4)];
                         if (m_Format == TextureFormat.RGB24)
                         {
-                            for (int i = 0; i < totalPixels; i++)
+                            for (int i = 0; i < (int)totalPixels; i++)
                             {
                                 int s = i * 3, d = i * 4;
                                 rgba[d] = data[s];
@@ -828,7 +861,7 @@ namespace UnityEngine
                         }
                         else if (m_Format == TextureFormat.ARGB32)
                         {
-                            for (int i = 0; i < totalPixels; i++)
+                            for (int i = 0; i < (int)totalPixels; i++)
                             {
                                 int d = i * 4;
                                 rgba[d] = data[d + 1];
@@ -839,7 +872,7 @@ namespace UnityEngine
                         }
                         else // BGRA32
                         {
-                            for (int i = 0; i < totalPixels; i++)
+                            for (int i = 0; i < (int)totalPixels; i++)
                             {
                                 int d = i * 4;
                                 rgba[d] = data[d + 2];
@@ -860,7 +893,7 @@ namespace UnityEngine
                             faces[f] = new Color[m_MipCount][];
                             for (int mip = 0; mip < m_MipCount; mip++)
                             {
-                                int s = Math.Max(1, m_Width >> mip);
+                                int s = MipSize(m_Width, mip);
                                 var level = faces[f][mip] = new Color[s * s];
                                 for (int i = 0; i < level.Length; i++, at += 4)
                                     level[i] = new Color(rgba[at] * scale, rgba[at + 1] * scale, rgba[at + 2] * scale, rgba[at + 3] * scale);
