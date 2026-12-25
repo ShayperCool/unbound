@@ -1195,7 +1195,7 @@ public static unsafe class AndroidEntry
 
     static long s_CachedReachabilityTicks = long.MinValue;
     static int s_CachedReachability = (int)NetworkReachability.ReachableViaLocalAreaNetwork;
-    static AndroidJavaClass s_UnityPlayerClass;
+    static AndroidJavaClass? s_UnityPlayerClass;
 
     static NetworkReachability QueryAndroidInternetReachability()
     {
