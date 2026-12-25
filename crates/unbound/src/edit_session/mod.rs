@@ -6,6 +6,7 @@
 //! script recompilation, and in-process domain reloads.
 
 mod asset_refs;
+mod checkpoint;
 mod gui_commands;
 mod gui_encode;
 mod gui_parsers;
@@ -25,7 +26,7 @@ use std::{
 };
 use unbound_editor_ui::{EditorBridge, RefreshFlags};
 use unbound_mcp::{McpServer, ToolOutput};
-use unbound_runtime::{Game, RenderMode};
+use unbound_runtime::{Game, RenderMode, checkpoint::CheckpointStore};
 
 /// Deferred offscreen renderer configuration used by [`RenderMode::OnDemand`] and
 /// [`RenderMode::None`] so headless sessions start with zero GPU initialization and lazily
@@ -98,6 +99,7 @@ pub struct EditSession {
     virtual_clock_start_ticks: Option<i64>,
     is_windowed: bool,
     windowed_backend_kind: &'static str,
+    checkpoints: CheckpointStore,
 }
 
 /// Installs the global log sink forwarding every Unity `Debug.Log*` message into the

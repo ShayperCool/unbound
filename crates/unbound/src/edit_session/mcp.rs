@@ -69,6 +69,7 @@ impl EditSession {
             }
             "play_step" => self.handle_play_step(arguments, reply),
             "playmode" => self.handle_playmode_control(arguments, reply),
+            "checkpoint" => self.handle_checkpoint(arguments, reply),
             "screenshot" => self.handle_screenshot(arguments, reply),
             "session_close" => {
                 let out = self.exec_managed_tool("session_close", &arguments);

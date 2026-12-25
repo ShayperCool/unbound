@@ -10,6 +10,7 @@ use unbound_editor_ui::{EditorBridge, NativeGuiResponse};
 use unbound_mcp::{McpServer, SessionPhase, ToolOutput};
 use unbound_runtime::{
     FrameInput, Game, RenderMode,
+    checkpoint::CheckpointStore,
     editor_gui_ffi::{BinOpWriter, GuiOpCode},
 };
 
@@ -33,6 +34,7 @@ impl EditSession {
         } else {
             "gpu"
         };
+        let checkpoints = CheckpointStore::new(&unbound_dir);
         let mut session = Self {
             game,
             mcp,
@@ -58,6 +60,7 @@ impl EditSession {
             virtual_clock_start_ticks: None,
             is_windowed,
             windowed_backend_kind,
+            checkpoints,
         };
         session.sync_status_from_managed();
         session.sync_render_status_snapshot();

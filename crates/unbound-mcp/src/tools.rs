@@ -21,9 +21,9 @@ pub const DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS: u64 = 180_000;
 /// spuriously while the operation is still progressing.
 pub fn default_timeout_ms_for_tool(name: &str) -> u64 {
     match name {
-        "play_enter" | "play_stop" | "play_step" | "playmode" | "screenshot" | "tests_run"
-        | "scripts_compile" | "scene_open" | "scene_save" | "scene_save_as" | "scene_save_all"
-        | "asset_refresh" | "asset_reimport" | "navmesh_bake" => {
+        "play_enter" | "play_stop" | "play_step" | "playmode" | "checkpoint" | "screenshot"
+        | "tests_run" | "scripts_compile" | "scene_open" | "scene_save" | "scene_save_as"
+        | "scene_save_all" | "asset_refresh" | "asset_reimport" | "navmesh_bake" => {
             DEFAULT_LIFECYCLE_COMMAND_TIMEOUT_MS
         }
         _ => DEFAULT_COMMAND_TIMEOUT_MS,

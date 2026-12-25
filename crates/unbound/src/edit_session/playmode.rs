@@ -5,7 +5,10 @@ use unbound_mcp::{ConsoleLevel, SessionPhase, ToolOutput};
 use unbound_runtime::{FrameInput, RenderMode};
 
 impl EditSession {
-    fn apply_optional_sim_config(&mut self, args: &Value) -> std::result::Result<bool, ToolOutput> {
+    pub(super) fn apply_optional_sim_config(
+        &mut self,
+        args: &Value,
+    ) -> std::result::Result<bool, ToolOutput> {
         // Phase 1: parse and validate every parameter before mutating any session state or lazily
         // initializing the offscreen renderer, so an invalid argument never leaves partial state.
         let parsed_mode =

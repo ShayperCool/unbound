@@ -289,6 +289,25 @@ const DOMAINS: &[DomainInfo] = &[
             "targets",
         ],
     },
+    DomainInfo {
+        id: "checkpoint",
+        summary: "Semantic PlayMode checkpoints: compact two-tier snapshot save, instant in-place restore with RestoreFidelityReport, inspect, list, delete, and fast-sim input_log replay.",
+        domain_tool: Some("checkpoint"),
+        keywords: &[
+            "checkpoint",
+            "snapshot",
+            "save",
+            "restore",
+            "rewind",
+            "branch",
+            "replay",
+            "input_log",
+            "fidelity",
+            "playmode",
+            "fast_sim",
+            "ubcp",
+        ],
+    },
 ];
 
 struct DomainActionSpec {
@@ -325,6 +344,8 @@ const PLAYMODE_ACTIONS: &[&str] = &[
     "set_render_mode",
     "status",
 ];
+const CHECKPOINT_ACTIONS: &[&str] = &["save", "restore", "list", "inspect", "delete", "replay"];
+const CHECKPOINT_COMPRESSIONS: &[&str] = &["deflate", "lz4", "none"];
 const RENDER_MODES: &[&str] = &["always", "on_demand", "none"];
 const BUILD_TARGETS: &[&str] = &[
     "macos",
@@ -721,7 +742,7 @@ fn build_meta_tools() -> Vec<ToolDefinition> {
 }
 
 fn build_domain_tools() -> Vec<ToolDefinition> {
-    let mut out = Vec::with_capacity(3 + ACTION_FACADES.len());
+    let mut out = Vec::with_capacity(4 + ACTION_FACADES.len());
     out.push(ToolDefinition {
         name: "settings".to_string(),
         description: "Unified Unity settings facade across project, tags_layers, build, quality, player, physics, render, and navmesh settings (action: 'get' | 'set').".to_string(),
@@ -892,6 +913,127 @@ fn build_domain_tools() -> Vec<ToolDefinition> {
         }),
     });
 
+    out.push(ToolDefinition {
+        name: "checkpoint".to_string(),
+        description: "Semantic PlayMode checkpoint facade for compact two-tier snapshot capture, instant in-place restore with RestoreFidelityReport, and fast-sim input_log replay. Actions: save, restore, list, inspect, delete, replay.".to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": CHECKPOINT_ACTIONS,
+                    "description": "Checkpoint operation to perform ('save', 'restore', 'list', 'inspect', 'delete', 'replay')."
+                },
+                "id": {
+                    "type": "string",
+                    "description": "Checkpoint identifier (optional custom id for 'save'; target id for 'restore', 'inspect', 'delete', 'replay')."
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional human-readable label stored in the checkpoint header for 'save'."
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional .ubcp file path (custom output path for 'save', or direct file path for 'restore', 'inspect', 'delete', 'replay')."
+                },
+                "compression": {
+                    "type": "string",
+                    "enum": CHECKPOINT_COMPRESSIONS,
+                    "default": "deflate",
+                    "description": "Compression codec for 'save' ('deflate' for smallest size, 'lz4' for fastest capture/restore, 'none' for raw)."
+                },
+                "persist": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Whether 'save' writes a .ubcp file to Library/Unbound/checkpoints/ (false keeps snapshot in memory only)."
+                },
+                "include_statics": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include game/package assembly static fields in Tier 2 capture/restore."
+                },
+                "include_scriptable_objects": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Include runtime and game-assembly ScriptableObject fields in Tier 2 capture/restore."
+                },
+                "step_after_restore": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "For 'restore': step 1 frame after restoring and report first_resumed_frame_ms."
+                },
+                "input_log": {
+                    "type": "array",
+                    "description": "Optional frame-indexed input events to store with 'save' or execute during 'replay'.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "frame": {
+                                "type": "integer",
+                                "minimum": 0,
+                                "description": "Relative frame offset from checkpoint restore (0 = first replayed frame)."
+                            },
+                            "kind": {
+                                "type": "string",
+                                "enum": ["key", "mouse_move", "mouse_button", "mouse_scroll", "text"],
+                                "description": "Input event type."
+                            },
+                            "key": { "type": "string", "description": "Unity KeyCode name for kind='key'." },
+                            "down": { "type": "boolean", "description": "Pressed state for kind='key' or 'mouse_button'." },
+                            "button": { "type": "integer", "minimum": 0, "maximum": 6, "description": "Mouse button index for kind='mouse_button'." },
+                            "x": { "type": "number", "description": "Mouse X position in pixels." },
+                            "y": { "type": "number", "description": "Mouse Y position in pixels." },
+                            "dx": { "type": "number", "description": "Scroll delta X for kind='mouse_scroll'." },
+                            "dy": { "type": "number", "description": "Scroll delta Y for kind='mouse_scroll'." },
+                            "text": { "type": "string", "description": "Typed string for kind='text'." }
+                        },
+                        "required": ["frame", "kind"],
+                        "additionalProperties": false
+                    }
+                },
+                "frames": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100000,
+                    "description": "Number of frames to simulate during 'replay' (defaults to max input_log frame + 1)."
+                },
+                "seconds": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Simulated seconds to advance during 'replay' (alternative to 'frames')."
+                },
+                "render_mode": {
+                    "type": "string",
+                    "enum": RENDER_MODES,
+                    "description": "Optional render_mode override for 'replay' ('none' or 'on_demand' recommended for fast-sim)."
+                },
+                "fixed_fps": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "Optional deterministic fixed FPS override for 'replay'."
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Optional nested object holding action-specific fields."
+                },
+                "wait": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Wait for compilation or domain reload to finish before executing."
+                },
+                "timeoutMs": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 600000,
+                    "default": DEFAULT_COMMAND_TIMEOUT_MS,
+                    "description": "Maximum milliseconds to wait for command completion."
+                }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    });
+
     for spec in ACTION_FACADES {
         let action_names: Vec<&str> = spec.actions.iter().map(|a| a.action).collect();
         out.push(ToolDefinition {
@@ -1013,7 +1155,7 @@ pub fn is_meta_tool(name: &str) -> bool {
 }
 
 pub fn is_domain_tool(name: &str) -> bool {
-    matches!(name, "settings" | "build" | "playmode")
+    matches!(name, "settings" | "build" | "playmode" | "checkpoint")
         || ACTION_FACADES.iter().any(|spec| spec.name == name)
 }
 
@@ -1031,6 +1173,9 @@ pub fn tool_domain(name: &str) -> &'static str {
     }
     if name == "playmode" {
         return "session";
+    }
+    if name == "checkpoint" {
+        return "checkpoint";
     }
     if let Some(spec) = ACTION_FACADES.iter().find(|s| s.name == name) {
         return spec.domain;
@@ -1662,6 +1807,168 @@ fn resolve_playmode_domain_call(obj: &Map<String, Value>) -> Result<(&'static st
     }
 }
 
+fn resolve_checkpoint_domain_call(
+    obj: &Map<String, Value>,
+) -> Result<(&'static str, Value), String> {
+    const ALLOWED_KEYS: &[&str] = &[
+        "action",
+        "id",
+        "name",
+        "path",
+        "compression",
+        "persist",
+        "include_statics",
+        "includeStatics",
+        "include_scriptable_objects",
+        "includeScriptableObjects",
+        "step_after_restore",
+        "stepAfterRestore",
+        "input_log",
+        "inputLog",
+        "frames",
+        "seconds",
+        "render_mode",
+        "renderMode",
+        "fixed_fps",
+        "fixedFps",
+        "params",
+        "wait",
+        "timeoutMs",
+    ];
+    const PARAM_KEYS: &[&str] = &[
+        "id",
+        "name",
+        "path",
+        "compression",
+        "persist",
+        "include_statics",
+        "includeStatics",
+        "include_scriptable_objects",
+        "includeScriptableObjects",
+        "step_after_restore",
+        "stepAfterRestore",
+        "input_log",
+        "inputLog",
+        "frames",
+        "seconds",
+        "render_mode",
+        "renderMode",
+        "fixed_fps",
+        "fixedFps",
+        "wait",
+        "timeoutMs",
+    ];
+
+    for key in obj.keys() {
+        if !ALLOWED_KEYS.contains(&key.as_str()) {
+            return Err(format!(
+                "Unexpected top-level parameter '{key}' for domain tool 'checkpoint'."
+            ));
+        }
+    }
+
+    let action = obj.get("action").and_then(Value::as_str).ok_or_else(|| {
+        format!(
+            "Domain tool 'checkpoint' requires string 'action'. Allowed actions: {}",
+            CHECKPOINT_ACTIONS.join(", ")
+        )
+    })?;
+    if !CHECKPOINT_ACTIONS.contains(&action) {
+        return Err(format!(
+            "Invalid action '{action}' for domain tool 'checkpoint'. Allowed actions: {}",
+            CHECKPOINT_ACTIONS.join(", ")
+        ));
+    }
+
+    let mut merged = Map::new();
+    if let Some(params_val) = obj.get("params") {
+        if let Some(map) = params_val.as_object() {
+            for (k, v) in map {
+                if !PARAM_KEYS.contains(&k.as_str()) {
+                    return Err(format!(
+                        "Unexpected parameter '{k}' inside 'params' for domain tool 'checkpoint'."
+                    ));
+                }
+                if !v.is_null() {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        } else if !params_val.is_null() {
+            return Err(
+                "Parameter 'params' for domain tool 'checkpoint' must be a JSON object.".into(),
+            );
+        }
+    }
+    for key in PARAM_KEYS {
+        if let Some(val) = obj.get(*key) {
+            if val.is_null() {
+                merged.remove(*key);
+            } else {
+                merged.insert((*key).to_string(), val.clone());
+            }
+        }
+    }
+
+    if let Some(comp_val) = merged.get("compression") {
+        let comp = comp_val
+            .as_str()
+            .ok_or_else(|| {
+                "Parameter 'compression' for 'checkpoint' must be a string ('deflate', 'lz4', or 'none')."
+                    .to_string()
+            })?
+            .to_ascii_lowercase();
+        if !CHECKPOINT_COMPRESSIONS.contains(&comp.as_str()) {
+            return Err(format!(
+                "Invalid compression '{comp}' for 'checkpoint'. Allowed: {}",
+                CHECKPOINT_COMPRESSIONS.join(", ")
+            ));
+        }
+        merged.insert("compression".to_string(), Value::String(comp));
+    }
+
+    if let Some(mode_val) = merged
+        .get("render_mode")
+        .or_else(|| merged.get("renderMode"))
+    {
+        let mode_str = mode_val.as_str().ok_or_else(|| {
+            "Parameter 'render_mode' for 'checkpoint' must be a string ('always', 'on_demand', or 'none')."
+                .to_string()
+        })?;
+        crate::state::RenderMode::parse(mode_str)?;
+    }
+
+    if let Some(fps_val) = merged.get("fixed_fps").or_else(|| merged.get("fixedFps")) {
+        let fps = fps_val.as_f64().ok_or_else(|| {
+            "Parameter 'fixed_fps' for 'checkpoint' must be a positive number.".to_string()
+        })?;
+        if !(fps.is_finite() && fps > 0.0) {
+            return Err(format!(
+                "Invalid fixed_fps '{fps}': expected a positive finite number."
+            ));
+        }
+    }
+
+    if let Some(log_val) = merged.get("input_log").or_else(|| merged.get("inputLog"))
+        && !log_val.is_array()
+    {
+        return Err(
+            "Parameter 'input_log' for 'checkpoint' must be an array of event objects.".into(),
+        );
+    }
+
+    if matches!(action, "restore" | "inspect" | "delete" | "replay")
+        && merged.get("id").and_then(Value::as_str).is_none()
+        && merged.get("path").and_then(Value::as_str).is_none()
+    {
+        return Err(format!(
+            "checkpoint action '{action}' requires string 'id' or 'path'."
+        ));
+    }
+
+    merged.insert("action".to_string(), Value::String(action.to_string()));
+    Ok(("checkpoint", Value::Object(merged)))
+}
+
 /// Translates a domain-consolidated action tool invocation into its exact underlying
 /// `EditSession` tool name and forwarded JSON arguments object.
 pub fn resolve_domain_call(name: &str, arguments: Value) -> Result<(&'static str, Value), String> {
@@ -1703,6 +2010,10 @@ pub fn resolve_domain_call(name: &str, arguments: Value) -> Result<(&'static str
 
     if name == "playmode" {
         return resolve_playmode_domain_call(&obj);
+    }
+
+    if name == "checkpoint" {
+        return resolve_checkpoint_domain_call(&obj);
     }
 
     let spec = ACTION_FACADES
@@ -1781,7 +2092,11 @@ pub fn translate_batch_execute_arguments(
             });
         }
 
-        if is_meta_tool(&op_tool) || op_tool == "build" || op_tool == "playmode" {
+        if is_meta_tool(&op_tool)
+            || op_tool == "build"
+            || op_tool == "playmode"
+            || op_tool == "checkpoint"
+        {
             return Err(BatchTranslateError {
                 code: "disallowed_in_batch",
                 message: format!(
@@ -2120,8 +2435,8 @@ mod tests {
             !compact.iter().any(|t| t.name == "build"),
             "build must live under Progressive Discovery, not eager compact tools/list"
         );
-        assert!(full.len() >= 148 + 13 + 2);
-        assert_eq!(full.len(), 163);
+        assert!(full.len() >= 148 + 14 + 2);
+        assert_eq!(full.len(), 164);
 
         let compact_json = serde_json::to_string(&json!({ "tools": compact })).unwrap();
         let full_json = serde_json::to_string(&json!({ "tools": full })).unwrap();
@@ -2306,7 +2621,7 @@ mod tests {
         let dir = search_tools(&json!({})).unwrap();
         assert_eq!(dir["mode"], "directory");
         assert_eq!(dir["totalUnderlyingTools"], 148);
-        assert_eq!(dir["totalDomainTools"], 13);
+        assert_eq!(dir["totalDomainTools"], 14);
         let domains = dir["domains"].as_array().unwrap();
         assert_eq!(domains.len(), DOMAINS.len());
         let sum_underlying: u64 = domains
@@ -2315,7 +2630,14 @@ mod tests {
             .sum();
         assert_eq!(sum_underlying, 148);
 
-        for query in ["navmesh", "terrain", "prefab", "settings", "build"] {
+        for query in [
+            "navmesh",
+            "terrain",
+            "prefab",
+            "settings",
+            "build",
+            "checkpoint",
+        ] {
             let res = search_tools(&json!({ "query": query })).unwrap();
             assert_eq!(res["mode"], "search");
             let tools = res["tools"].as_array().unwrap();
@@ -2771,6 +3093,94 @@ mod tests {
                     "virtual_clock_start": "2026-01-01T00:00:00Z"
                 })
             )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn checkpoint_domain_tool_discovery_resolution_and_validation() {
+        assert!(
+            !compact_tools().iter().any(|t| t.name == "checkpoint"),
+            "checkpoint facade must live under Progressive Discovery, not eager compact tools/list"
+        );
+        assert!(domain_tools().iter().any(|t| t.name == "checkpoint"));
+        assert!(is_domain_tool("checkpoint"));
+        assert!(is_registered_tool("checkpoint"));
+        assert_eq!(tool_domain("checkpoint"), "checkpoint");
+
+        let res = search_tools(&json!({ "query": "checkpoint" })).unwrap();
+        let tools = res["tools"].as_array().unwrap();
+        assert!(!tools.is_empty());
+        assert_eq!(tools[0]["name"], "checkpoint");
+        assert_eq!(tools[0]["domain"], "checkpoint");
+
+        let (tool, args) = resolve_domain_call(
+            "checkpoint",
+            json!({
+                "action": "save",
+                "name": "boss-intro",
+                "compression": "lz4",
+                "persist": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "checkpoint");
+        assert_eq!(args["action"], "save");
+        assert_eq!(args["name"], "boss-intro");
+        assert_eq!(args["compression"], "lz4");
+
+        let (tool, args) = resolve_domain_call(
+            "checkpoint",
+            json!({
+                "action": "restore",
+                "id": "ckpt_1",
+                "step_after_restore": true
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "checkpoint");
+        assert_eq!(args["id"], "ckpt_1");
+        assert_eq!(args["step_after_restore"], true);
+
+        let (tool, args) = resolve_domain_call("checkpoint", json!({ "action": "list" })).unwrap();
+        assert_eq!(tool, "checkpoint");
+        assert_eq!(args["action"], "list");
+
+        let (tool, args) = resolve_domain_call(
+            "checkpoint",
+            json!({
+                "action": "replay",
+                "id": "ckpt_1",
+                "frames": 60,
+                "render_mode": "none",
+                "input_log": [
+                    { "frame": 0, "kind": "key", "key": "Space", "down": true },
+                    { "frame": 2, "kind": "key", "key": "Space", "down": false }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(tool, "checkpoint");
+        assert_eq!(args["frames"], 60);
+        assert_eq!(args["render_mode"], "none");
+
+        // Validation errors.
+        assert!(resolve_domain_call("checkpoint", json!({ "action": "restore" })).is_err());
+        assert!(resolve_domain_call("checkpoint", json!({ "action": "inspect" })).is_err());
+        assert!(resolve_domain_call("checkpoint", json!({ "action": "delete" })).is_err());
+        assert!(resolve_domain_call("checkpoint", json!({ "action": "replay" })).is_err());
+        assert!(
+            resolve_domain_call(
+                "checkpoint",
+                json!({ "action": "save", "compression": "zstd" })
+            )
+            .is_err()
+        );
+        assert!(resolve_domain_call("checkpoint", json!({ "action": "bogus" })).is_err());
+        assert!(
+            translate_batch_execute_arguments(json!({
+                "operations": [{ "tool": "checkpoint", "arguments": { "action": "save" } }]
+            }))
             .is_err()
         );
     }
