@@ -867,6 +867,10 @@ enum BuildCommand {
         /// GPU texture compression format for packed Android textures (`etc2`, `astc`, or `none`).
         #[arg(long, default_value = "etc2")]
         texture_compression: String,
+        /// Managed BCL & facade size optimization (`auto`, `full`, `assemblies`, `r2r`, or `off`).
+        /// `auto` enables assembly pruning and ReadyToRun stripping for `--release` builds.
+        #[arg(long, default_value = "auto")]
+        managed_trim: String,
         /// Keystore file for signing (auto-generates a debug keystore if omitted).
         #[arg(long)]
         keystore: Option<PathBuf>,
@@ -1904,6 +1908,7 @@ fn main() -> anyhow::Result<()> {
                         run_build_callbacks,
                         no_build_callbacks,
                         texture_compression,
+                        managed_trim,
                         keystore,
                         keystore_pass,
                         key_alias,
@@ -1938,6 +1943,7 @@ fn main() -> anyhow::Result<()> {
                                             gradle,
                                             aab,
                                             texture_compression: Some(texture_compression),
+                                            managed_trim: Some(managed_trim),
                                             keystore,
                                             keystore_pass,
                                             key_alias,
@@ -1976,6 +1982,7 @@ fn main() -> anyhow::Result<()> {
                                 run_build_callbacks,
                                 no_build_callbacks,
                                 texture_compression,
+                                managed_trim,
                                 keystore,
                                 keystore_pass,
                                 key_alias,
@@ -2268,6 +2275,7 @@ fn main() -> anyhow::Result<()> {
                                 run_build_callbacks: false,
                                 no_build_callbacks: false,
                                 texture_compression: "etc2".into(),
+                                managed_trim: "auto".into(),
                                 keystore: None,
                                 keystore_pass: None,
                                 key_alias: None,

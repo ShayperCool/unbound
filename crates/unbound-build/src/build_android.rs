@@ -74,6 +74,7 @@ pub struct AndroidBuildArgs {
     pub run_build_callbacks: bool,
     pub no_build_callbacks: bool,
     pub texture_compression: String,
+    pub managed_trim: String,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -938,6 +939,7 @@ pub(crate) fn build_android_with_runtime(
             gradle: args.gradle,
             aab: args.aab,
             texture_compression: Some(args.texture_compression.clone()),
+            managed_trim: Some(args.managed_trim.clone()),
             keystore: args.keystore.clone(),
             keystore_pass: args.keystore_pass.clone(),
             key_alias: args.key_alias.clone(),
@@ -1077,6 +1079,7 @@ pub(crate) fn build_android_with_runtime(
         for cache_name in [
             "android-model-cache",
             "android-tex-cache",
+            "android-audio-cache",
             "GeneratedShaders",
         ] {
             let p = project.unbound_dir().join(cache_name);
@@ -1112,7 +1115,6 @@ pub(crate) fn build_android_with_runtime(
     };
     let android_template = crate::modules::resolve_android_playback_engine(&resolve_opts, &abis)?;
     let mut native_sizes: BTreeMap<String, u64> = BTreeMap::new();
-    let mut managed_runtime_dlls: Vec<String> = Vec::new();
     let mut managed_runtime_source_dir: Option<PathBuf> = None;
     let mut managed_runtime_dll_sources: Vec<(String, PathBuf)> = Vec::new();
     let mut runtime_jars: Vec<PathBuf> = Vec::new();
@@ -1125,7 +1127,7 @@ pub(crate) fn build_android_with_runtime(
             template.root.display()
         );
         for (idx, &abi) in abis.iter().enumerate() {
-            let (raw_bytes, dlls, dll_sources, jars, had_physx, dotnet_dir) =
+            let (raw_bytes, dll_sources, jars, had_physx, dotnet_dir) =
                 stage_android_abi_from_template_into_sync(
                     template,
                     abi,
@@ -1134,7 +1136,6 @@ pub(crate) fn build_android_with_runtime(
                 )?;
             native_sizes.insert(abi.android_name().to_string(), raw_bytes);
             if idx == 0 {
-                managed_runtime_dlls = dlls;
                 managed_runtime_dll_sources = dll_sources;
                 managed_runtime_source_dir = Some(dotnet_dir);
                 runtime_jars = jars;
@@ -1171,7 +1172,7 @@ pub(crate) fn build_android_with_runtime(
 
             let publish_dir =
                 ensure_android_managed_runtime_published(&workspace_root, abi, enable_r2r)?;
-            let (dlls, dll_sources, jars) = stage_android_managed_runtime_from_dir_into_sync(
+            let (dll_sources, jars) = stage_android_managed_runtime_from_dir_into_sync(
                 &publish_dir,
                 abi.dotnet_rid(),
                 abi.android_name(),
@@ -1179,7 +1180,6 @@ pub(crate) fn build_android_with_runtime(
                 idx == 0,
             )?;
             if idx == 0 {
-                managed_runtime_dlls = dlls;
                 managed_runtime_dll_sources = dll_sources;
                 managed_runtime_source_dir = Some(publish_dir);
                 runtime_jars = jars;
@@ -1201,129 +1201,215 @@ pub(crate) fn build_android_with_runtime(
     }
 
     // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR),
-    //    stage UnityEngine module facades, and apply Cecil IL passes + PE normalization via
+    //    collect UnityEngine module facades, and apply Cecil IL passes + PE normalization via
     //    content-hash cache.
-    let (game_assemblies, managed_facades, has_runtime_initializer_manifest, runtime_initializers) =
-        if args.skip_scripts {
-            (Vec::new(), Vec::new(), true, Vec::new())
-        } else {
-            let (
-                mut assemblies,
-                facades,
-                facade_cache_dir,
-                facade_dll_sources,
-                raw_game_dlls,
-                plugin_dll_names,
-            ) = compile_android_scripts_and_facades_incremental(
+    let (
+        game_assemblies,
+        mut facade_dll_sources,
+        rewritten_game_dll_paths,
+        has_runtime_initializer_manifest,
+        runtime_initializers,
+    ) = if args.skip_scripts {
+        (Vec::new(), Vec::new(), Vec::new(), true, Vec::new())
+    } else {
+        let (mut assemblies, facade_cache_dir, facade_dll_sources, raw_game_dlls, plugin_dll_names) =
+            compile_android_scripts_and_facades_incremental(
                 &project,
                 args.release,
                 &args.extra_scripting_defines,
-                &mut stage_sync,
                 &mut managed_runtime,
             )?;
-            let single_abi_machine = if abis.iter().any(|a| a.uses_coreclr()) {
-                match abis.as_slice() {
-                    [AndroidAbi::Arm64V8a] => Some(0xAA64),
-                    [AndroidAbi::X86_64] => Some(0x8664),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let normalize_for_coreclr = abis.iter().any(|a| a.uses_coreclr());
-            let mut has_boot_meta = false;
-            let mut packed_runtime_inits = Vec::new();
-            if !raw_game_dlls.is_empty() {
-                let (report, rewritten_dll_dir) = rewrite_and_normalize_game_dlls_cached(
-                    &mut managed_runtime,
-                    &cache_dir,
-                    &project.version.to_string(),
-                    facade_cache_dir.as_deref(),
-                    managed_runtime_source_dir.as_deref(),
-                    &facade_dll_sources,
-                    &managed_runtime_dll_sources,
-                    &raw_game_dlls,
-                    &plugin_dll_names,
-                    normalize_for_coreclr,
-                    single_abi_machine,
-                )?;
-                for name in report.output_dll_hashes.keys() {
-                    let p = rewritten_dll_dir.join(name);
-                    stage_sync.add_file(&format!("assets/unbound/game/{name}"), &p)?;
-                }
+        let single_abi_machine = if abis.iter().any(|a| a.uses_coreclr()) {
+            match abis.as_slice() {
+                [AndroidAbi::Arm64V8a] => Some(0xAA64),
+                [AndroidAbi::X86_64] => Some(0x8664),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let normalize_for_coreclr = abis.iter().any(|a| a.uses_coreclr());
+        let mut has_boot_meta = false;
+        let mut packed_runtime_inits = Vec::new();
+        let mut rewritten_game_paths = Vec::new();
+        if !raw_game_dlls.is_empty() {
+            let (report, rewritten_dll_dir) = rewrite_and_normalize_game_dlls_cached(
+                &mut managed_runtime,
+                &cache_dir,
+                &project.version.to_string(),
+                facade_cache_dir.as_deref(),
+                managed_runtime_source_dir.as_deref(),
+                &facade_dll_sources,
+                &managed_runtime_dll_sources,
+                &raw_game_dlls,
+                &plugin_dll_names,
+                normalize_for_coreclr,
+                single_abi_machine,
+            )?;
+            for name in report.output_dll_hashes.keys() {
+                let p = rewritten_dll_dir.join(name);
+                stage_sync.add_file(&format!("assets/unbound/game/{name}"), &p)?;
+                rewritten_game_paths.push(p);
+            }
 
-                if let Some(engine_math_file) = report.engine_math_dll {
-                    let name = engine_math_file.trim_end_matches(".dll").to_string();
-                    if !assemblies.iter().any(|a| a.name == name) {
-                        assemblies.push(PackedAssembly {
-                            name,
-                            pack_path: format!("game/{engine_math_file}"),
-                            plugin_guid: None,
-                            scripts: Vec::new(),
-                            identity_name: None,
-                            identity_version: None,
-                            is_reference_assembly: false,
-                            has_prebaked_plugin_scripts: false,
-                            plugin_scripts: Vec::new(),
-                        });
-                    }
+            if let Some(engine_math_file) = report.engine_math_dll {
+                let name = engine_math_file.trim_end_matches(".dll").to_string();
+                if !assemblies.iter().any(|a| a.name == name) {
+                    assemblies.push(PackedAssembly {
+                        name,
+                        pack_path: format!("game/{engine_math_file}"),
+                        plugin_guid: None,
+                        scripts: Vec::new(),
+                        identity_name: None,
+                        identity_version: None,
+                        is_reference_assembly: false,
+                        has_prebaked_plugin_scripts: false,
+                        plugin_scripts: Vec::new(),
+                    });
                 }
-                if report.has_boot_metadata {
-                    has_boot_meta = true;
-                    let mut meta_by_lower: std::collections::HashMap<
-                        String,
-                        &CachedMobileAssemblyBootMetadata,
-                    > = std::collections::HashMap::with_capacity(report.assembly_metadata.len());
-                    for (fname, meta) in &report.assembly_metadata {
-                        meta_by_lower.insert(fname.to_ascii_lowercase(), meta);
-                    }
-                    for asm in &mut assemblies {
-                        let fname = Path::new(&asm.pack_path)
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("");
-                        if let Some(meta) = meta_by_lower.get(&fname.to_ascii_lowercase()) {
-                            if !meta.identity_name.is_empty() {
-                                asm.identity_name = Some(meta.identity_name.clone());
-                            }
-                            if !meta.identity_version.is_empty() {
-                                asm.identity_version = Some(meta.identity_version.clone());
-                            }
-                            asm.is_reference_assembly = meta.is_reference_assembly;
-                            if asm.plugin_guid.is_some() {
-                                asm.has_prebaked_plugin_scripts = true;
-                                asm.plugin_scripts = meta
-                                    .plugin_scripts
-                                    .iter()
-                                    .map(|ps| PackedPluginScript {
-                                        file_id: ps.file_id,
-                                        type_full_name: ps.type_full_name.clone(),
-                                        is_script_class: ps.is_script_class,
-                                        is_plugin_asset: ps.is_plugin_asset,
-                                        is_nested: ps.is_nested,
-                                    })
-                                    .collect();
-                            }
+            }
+            if report.has_boot_metadata {
+                has_boot_meta = true;
+                let mut meta_by_lower: std::collections::HashMap<
+                    String,
+                    &CachedMobileAssemblyBootMetadata,
+                > = std::collections::HashMap::with_capacity(report.assembly_metadata.len());
+                for (fname, meta) in &report.assembly_metadata {
+                    meta_by_lower.insert(fname.to_ascii_lowercase(), meta);
+                }
+                for asm in &mut assemblies {
+                    let fname = Path::new(&asm.pack_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("");
+                    if let Some(meta) = meta_by_lower.get(&fname.to_ascii_lowercase()) {
+                        if !meta.identity_name.is_empty() {
+                            asm.identity_name = Some(meta.identity_name.clone());
+                        }
+                        if !meta.identity_version.is_empty() {
+                            asm.identity_version = Some(meta.identity_version.clone());
+                        }
+                        asm.is_reference_assembly = meta.is_reference_assembly;
+                        if asm.plugin_guid.is_some() {
+                            asm.has_prebaked_plugin_scripts = true;
+                            asm.plugin_scripts = meta
+                                .plugin_scripts
+                                .iter()
+                                .map(|ps| PackedPluginScript {
+                                    file_id: ps.file_id,
+                                    type_full_name: ps.type_full_name.clone(),
+                                    is_script_class: ps.is_script_class,
+                                    is_plugin_asset: ps.is_plugin_asset,
+                                    is_nested: ps.is_nested,
+                                })
+                                .collect();
                         }
                     }
-                    for init in &report.runtime_init_methods {
-                        let asm_name = meta_by_lower
-                            .get(&init.assembly_file_name.to_ascii_lowercase())
-                            .filter(|m| !m.identity_name.is_empty())
-                            .map(|m| m.identity_name.clone())
-                            .unwrap_or_else(|| {
-                                init.assembly_file_name.trim_end_matches(".dll").to_string()
-                            });
-                        packed_runtime_inits.push(PackedRuntimeInitializer {
-                            assembly_name: asm_name,
-                            type_full_name: init.type_full_name.clone(),
-                            method_name: init.method_name.clone(),
+                }
+                for init in &report.runtime_init_methods {
+                    let asm_name = meta_by_lower
+                        .get(&init.assembly_file_name.to_ascii_lowercase())
+                        .filter(|m| !m.identity_name.is_empty())
+                        .map(|m| m.identity_name.clone())
+                        .unwrap_or_else(|| {
+                            init.assembly_file_name.trim_end_matches(".dll").to_string()
                         });
+                    packed_runtime_inits.push(PackedRuntimeInitializer {
+                        assembly_name: asm_name,
+                        type_full_name: init.type_full_name.clone(),
+                        method_name: init.method_name.clone(),
+                    });
+                }
+            }
+        }
+        (
+            assemblies,
+            facade_dll_sources,
+            rewritten_game_paths,
+            has_boot_meta,
+            packed_runtime_inits,
+        )
+    };
+
+    // 2b. Optimize staged .NET BCL & UnityEngine facade assemblies (type-aware assembly pruning
+    //     and ReadyToRun native-image stripping) according to `--managed-trim`, then schedule the
+    //     finalized DLLs into `stage_sync`.
+    let resolved_trim = crate::managed_trim::AndroidManagedTrimMode::parse(&args.managed_trim)?
+        .resolve(args.release);
+    if resolved_trim.prune_assemblies
+        && !args.skip_scripts
+        && !rewritten_game_dll_paths.is_empty()
+        && !managed_runtime_dll_sources.is_empty()
+    {
+        let link_rules = crate::build_ios::scan_unity_link_xml(&project.root, &project.packages)
+            .unwrap_or_default();
+        let sel = crate::managed_trim::compute_reachable_managed_assemblies(
+            &rewritten_game_dll_paths,
+            &managed_runtime_dll_sources,
+            &facade_dll_sources,
+            &link_rules,
+        );
+        if let Some(reason) = sel.fallback_reason {
+            tracing::warn!("Skipping Android managed assembly pruning: {reason}");
+        } else {
+            let pruned_bytes: u64 = sel
+                .pruned_managed
+                .iter()
+                .chain(sel.pruned_facades.iter())
+                .filter_map(|(_, p)| fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            println!(
+                "Pruned {} unreachable .NET BCL DLL(s) and {} facade(s) ({:.1} MB raw saved; kept {} BCL + {} facades)",
+                sel.pruned_managed.len(),
+                sel.pruned_facades.len(),
+                pruned_bytes as f64 / (1024.0 * 1024.0),
+                sel.kept_managed.len(),
+                sel.kept_facades.len(),
+            );
+            managed_runtime_dll_sources = sel.kept_managed;
+            facade_dll_sources = sel.kept_facades;
+        }
+    }
+
+    if resolved_trim.strip_r2r
+        && !managed_runtime_dll_sources.is_empty()
+        && let Some(ref src_dir) = managed_runtime_source_dir
+    {
+        let primary_rid = abis
+            .first()
+            .map(|a| a.dotnet_rid())
+            .unwrap_or("android-arm64");
+        match ensure_cached_android_il_dotnet_dlls(src_dir, primary_rid, &mut managed_runtime) {
+            Ok(il_dir) => {
+                for (name, path) in &mut managed_runtime_dll_sources {
+                    let cached = il_dir.join(name.as_str());
+                    if cached.is_file() {
+                        *path = cached;
                     }
                 }
             }
-            (assemblies, facades, has_boot_meta, packed_runtime_inits)
-        };
+            Err(err) => {
+                tracing::warn!(
+                    "skipping ReadyToRun strip for Android .NET runtime ({}): {err:#}",
+                    src_dir.display()
+                );
+            }
+        }
+    }
+
+    let mut managed_runtime_dlls = Vec::with_capacity(managed_runtime_dll_sources.len());
+    managed_runtime_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in &managed_runtime_dll_sources {
+        stage_sync.add_file(&format!("assets/unbound/managed/{name}"), path)?;
+        managed_runtime_dlls.push(format!("managed/{name}"));
+    }
+
+    let mut managed_facades = Vec::with_capacity(facade_dll_sources.len());
+    facade_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in &facade_dll_sources {
+        stage_sync.add_file(&format!("assets/unbound/facades/{name}"), path)?;
+        managed_facades.push(format!("facades/{name}"));
+    }
 
     // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
     //    EDM4U *Dependencies.xml, google-services.json, Gradle templates).
@@ -1432,6 +1518,15 @@ pub(crate) fn build_android_with_runtime(
         &mut asset_index,
         &mut staged_asset_sources,
         tex_mode,
+    )?;
+
+    // 4a3a. Compress eligible uncompressed audio clips (`.wav`/`.aif`/`.aiff`) on host into
+    //       cached Ogg Vorbis `.ogg` assets honoring `AudioImporter` Android compression settings.
+    compress_android_audio_incremental(
+        &project,
+        &mut packed_assets,
+        &mut asset_index,
+        &mut staged_asset_sources,
     )?;
 
     // 4a3b. Stage baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) when the
@@ -2333,14 +2428,7 @@ fn stage_android_abi_from_template_into_sync(
     abi: AndroidAbi,
     stage_sync: &mut SurgicalSync,
     copy_managed_dlls: bool,
-) -> Result<(
-    u64,
-    Vec<String>,
-    Vec<(String, PathBuf)>,
-    Vec<PathBuf>,
-    bool,
-    PathBuf,
-)> {
+) -> Result<(u64, Vec<(String, PathBuf)>, Vec<PathBuf>, bool, PathBuf)> {
     let so_src = template.abi_libunbound_so(abi);
     if !so_src.is_file() {
         bail!(
@@ -2360,18 +2448,16 @@ fn stage_android_abi_from_template_into_sync(
     }
 
     let dotnet_abi_dir = template.abi_dotnet_dir(abi);
-    let (packed_dlls, dll_sources, runtime_jars) =
-        stage_android_managed_runtime_from_dir_into_sync(
-            &dotnet_abi_dir,
-            abi.dotnet_rid(),
-            abi_name,
-            stage_sync,
-            copy_managed_dlls,
-        )?;
+    let (dll_sources, runtime_jars) = stage_android_managed_runtime_from_dir_into_sync(
+        &dotnet_abi_dir,
+        abi.dotnet_rid(),
+        abi_name,
+        stage_sync,
+        copy_managed_dlls,
+    )?;
 
     Ok((
         raw_bytes,
-        packed_dlls,
         dll_sources,
         runtime_jars,
         had_physx,
@@ -2386,19 +2472,151 @@ fn stage_android_managed_runtime_from_dir_into_sync(
     abi_name: &str,
     stage_sync: &mut SurgicalSync,
     copy_managed_dlls: bool,
-) -> Result<(Vec<String>, Vec<(String, PathBuf)>, Vec<PathBuf>)> {
+) -> Result<(Vec<(String, PathBuf)>, Vec<PathBuf>)> {
     let (so_files, dll_files, jar_files) =
         collect_android_managed_runtime_files(source_dir, rid, copy_managed_dlls)?;
     for (name, path) in so_files {
         stage_sync.add_file(&format!("lib/{abi_name}/{name}"), &path)?;
     }
-    let mut packed_dlls = Vec::with_capacity(dll_files.len());
-    for (name, path) in &dll_files {
-        stage_sync.add_file(&format!("assets/unbound/managed/{name}"), path)?;
-        packed_dlls.push(format!("managed/{name}"));
-    }
     let runtime_jars: Vec<PathBuf> = jar_files.into_iter().map(|(_, p)| p).collect();
-    Ok((packed_dlls, dll_files, runtime_jars))
+    Ok((dll_files, runtime_jars))
+}
+
+/// Cache format version for R2R-stripped IL-only Android `.NET` BCL assemblies.
+const ANDROID_DOTNET_IL_CACHE_VERSION: u32 = 1;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AndroidStripReadyToRunReport {
+    #[serde(default)]
+    stripped: usize,
+    #[serde(default)]
+    failed: usize,
+    #[serde(default)]
+    bytes_before: u64,
+    #[serde(default)]
+    bytes_after: u64,
+}
+
+fn ensure_cached_android_il_dotnet_dlls(
+    source_dir: &Path,
+    rid: &str,
+    managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
+) -> Result<PathBuf> {
+    use rayon::prelude::*;
+
+    let keep_r2r_corelib = std::env::var("UNBOUND_ANDROID_KEEP_R2R_CORELIB")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let exclude_names: Vec<&str> = if keep_r2r_corelib {
+        vec!["System.Private.CoreLib.dll"]
+    } else {
+        Vec::new()
+    };
+
+    let mut dlls: Vec<(String, PathBuf)> = fs::read_dir(source_dir)
+        .with_context(|| format!("reading Android .NET directory {}", source_dir.display()))?
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            if !p.is_file() {
+                return None;
+            }
+            let name = p.file_name()?.to_str()?.to_string();
+            name.to_ascii_lowercase()
+                .ends_with(".dll")
+                .then_some((name, p))
+        })
+        .collect();
+    dlls.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+    let hashed: Vec<Result<(String, u64, [u8; 32])>> = dlls
+        .into_par_iter()
+        .map(|(name, path)| {
+            let mut f =
+                fs::File::open(&path).with_context(|| format!("hashing {}", path.display()))?;
+            let mut h = blake3::Hasher::new();
+            let len = std::io::copy(&mut f, &mut h)
+                .with_context(|| format!("reading {}", path.display()))?;
+            Ok((name, len, *h.finalize().as_bytes()))
+        })
+        .collect();
+
+    let mut h = blake3::Hasher::new();
+    h.update(&ANDROID_DOTNET_IL_CACHE_VERSION.to_le_bytes());
+    h.update(rid.as_bytes());
+    h.update(b"\0");
+    h.update(&[u8::from(keep_r2r_corelib)]);
+    for item in hashed {
+        let (name, len, digest) = item?;
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(&len.to_le_bytes());
+        h.update(&digest);
+    }
+    let key = h.finalize().to_hex()[..24].to_string();
+
+    let cache_dir = unbound_project::cache_root()
+        .join("android-dotnet-il-cache")
+        .join(format!("v{ANDROID_DOTNET_IL_CACHE_VERSION}-{rid}-{key}"));
+    let sentinel = cache_dir.join(".ready");
+    if sentinel.is_file() {
+        return Ok(cache_dir);
+    }
+
+    let tmp_dir = cache_dir.with_file_name(format!(
+        "{}.tmp.{}",
+        cache_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("android-dotnet-il"),
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir)?;
+
+    let runtime = managed_runtime
+        .get_or_init()
+        .context("starting CoreCLR to strip ReadyToRun native code from Android .NET BCL")?;
+    let report: AndroidStripReadyToRunReport = runtime
+        .call(
+            "strip-r2r-dotnet",
+            &json!({
+                "sourceDir": source_dir.to_string_lossy(),
+                "outputDir": tmp_dir.to_string_lossy(),
+                "excludeNames": exclude_names,
+            }),
+        )
+        .context("stripping ReadyToRun native images from Android .NET BCL assemblies")?;
+    if report.failed > 0 {
+        tracing::warn!(
+            "R2R stripper fell back to verbatim copy for {} Android .NET BCL assembly(ies)",
+            report.failed
+        );
+    }
+    fs::write(tmp_dir.join(".ready"), b"ok")?;
+
+    if let Some(parent) = cache_dir.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    if fs::rename(&tmp_dir, &cache_dir).is_err() {
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if !sentinel.is_file() {
+            bail!(
+                "failed to populate Android IL-only .NET cache at {}",
+                cache_dir.display()
+            );
+        }
+    } else if report.stripped > 0 {
+        let saved_mb =
+            report.bytes_before.saturating_sub(report.bytes_after) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Slimmed {} Android .NET BCL assembly(ies) to IL-only ({:.1} MB -> {:.1} MB, saved {saved_mb:.1} MB raw)",
+            report.stripped,
+            report.bytes_before as f64 / (1024.0 * 1024.0),
+            report.bytes_after as f64 / (1024.0 * 1024.0),
+        );
+    }
+    Ok(cache_dir)
 }
 
 #[cfg(test)]
@@ -3489,11 +3707,9 @@ fn compile_android_scripts_and_facades_incremental(
     project: &Project,
     is_release: bool,
     extra_scripting_defines: &[String],
-    stage_sync: &mut SurgicalSync,
     runtime_slot: &mut crate::execute_method::RuntimeHandle<'_>,
 ) -> Result<(
     Vec<PackedAssembly>,
-    Vec<String>,
     Option<PathBuf>,
     Vec<(String, PathBuf)>,
     Vec<(String, PathBuf, bool)>,
@@ -3511,8 +3727,7 @@ fn compile_android_scripts_and_facades_incremental(
     crate::package_gate::verify_player_outputs(project, &graph_sources)?;
     let runtime = runtime_slot.get_or_init()?;
 
-    // Ensure UnityEngine module facades exist and schedule all non-Editor UnityEngine*.dll facades.
-    let mut packed_facades = Vec::new();
+    // Ensure UnityEngine module facades exist and collect all non-Editor UnityEngine*.dll facades.
     let mut facade_cache_dir = None;
     let mut facade_dll_sources = Vec::new();
     if let Ok(facades) = unbound_runtime::config::ensure_facades(project, runtime) {
@@ -3529,12 +3744,9 @@ fn compile_android_scripts_and_facades_incremental(
                 && (name.starts_with("UnityEngine") || name == "netstandard.dll")
                 && name != "UnityEngine.CoreModule.dll"
             {
-                stage_sync.add_file(&format!("assets/unbound/facades/{name}"), &p)?;
-                packed_facades.push(format!("facades/{name}"));
                 facade_dll_sources.push((name.to_string(), p));
             }
         }
-        packed_facades.sort();
         facade_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
     }
 
@@ -3740,7 +3952,6 @@ fn compile_android_scripts_and_facades_incremental(
 
     Ok((
         packed_assemblies,
-        packed_facades,
         facade_cache_dir,
         facade_dll_sources,
         raw_game_dlls,
@@ -4923,7 +5134,7 @@ impl AndroidTextureCompression {
     }
 }
 
-/// Reads `(uncompressed, dilate_alpha, non_sprite_max_size)` from `<asset>.meta` using the shared
+/// Reads `(uncompressed, dilate_alpha, max_size)` from `<asset>.meta` using the shared
 /// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
 fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32>) {
     let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
@@ -4935,18 +5146,101 @@ fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32
     };
     let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
     let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
-    // Apply Android `maxTextureSize` downscaling for non-sprite textures (normalized UVs);
-    // sprite textures keep original dimensions to match baked pixel rects in `PackedSpriteMeta`.
-    let max_size = (settings.texture_type != unbound_assets::texture::TextureType::Sprite
-        && settings.max_size >= 16)
-        .then_some(settings.max_size);
+    // Apply Android `maxTextureSize` downscaling to all 2D textures (including Sprite textures,
+    // matching `ANDROID_TEXTURE_META_POLICY.scale_sprites_to_imported_dims = true`).
+    let max_size = (settings.max_size >= 16).then_some(settings.max_size);
     (settings.uncompressed, dilate, max_size)
 }
 
-/// Host-compresses eligible packed Android textures (4×4-aligned, >= 16×16, non-StreamingAssets,
-/// not marked uncompressed in `.meta`) into `.utex` ETC2 or ASTC 4×4 containers cached by content
-/// hash under `<project-data>/android-tex-cache/` (including negative `.skip` caching for skipped
-/// non-4×4 or tiny textures). Updates `staged_asset_sources` directly to cached `.utex` files.
+fn resized_image_pack_path(old_pack_path: &str, target_ext: &str) -> String {
+    let cur_ext = Path::new(old_pack_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let matches = match (cur_ext.as_deref(), target_ext) {
+        (Some("png"), "png") => true,
+        (Some("jpg" | "jpeg"), "jpg") => true,
+        _ => false,
+    };
+    if matches {
+        old_pack_path.to_string()
+    } else {
+        format!("{old_pack_path}.{target_ext}")
+    }
+}
+
+/// Encodes bottom-row-first RGBA8 pixels (from `unbound_assets::image_io::decode_for_path` /
+/// `resize_pixels`) into a standard top-row-first PNG image.
+fn encode_resized_png_rgba8(rgba: &[u8], w: u32, h: u32, opaque: bool) -> Option<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::{ColorType, ImageEncoder};
+
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let expected = row_bytes.checked_mul(h as usize)?;
+    if rgba.len() != expected || row_bytes == 0 {
+        return None;
+    }
+
+    let mut out = Vec::new();
+    let encoder =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Default, FilterType::Adaptive);
+    if opaque {
+        let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+        for row in rgba.chunks_exact(row_bytes).rev() {
+            for px in row.chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+        }
+        encoder
+            .write_image(&rgb, w, h, ColorType::Rgb8.into())
+            .ok()?;
+    } else {
+        let mut top_down = Vec::with_capacity(expected);
+        for row in rgba.chunks_exact(row_bytes).rev() {
+            top_down.extend_from_slice(row);
+        }
+        encoder
+            .write_image(&top_down, w, h, ColorType::Rgba8.into())
+            .ok()?;
+    }
+    Some(out)
+}
+
+/// Encodes bottom-row-first opaque RGBA8 pixels into a standard top-row-first JPEG image.
+fn encode_resized_jpeg_opaque(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::{ColorType, ImageEncoder};
+
+    let row_bytes = (w as usize).checked_mul(4)?;
+    let expected = row_bytes.checked_mul(h as usize)?;
+    if rgba.len() != expected || row_bytes == 0 {
+        return None;
+    }
+
+    let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
+    for row in rgba.chunks_exact(row_bytes).rev() {
+        for px in row.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+    }
+    let mut out = Vec::new();
+    let encoder = JpegEncoder::new_with_quality(&mut out, 90);
+    encoder
+        .write_image(&rgb, w, h, ColorType::Rgb8.into())
+        .ok()?;
+    Some(out)
+}
+
+/// Host-compresses and downscales eligible packed Android textures:
+/// - 4×4-aligned, >= 16×16, non-StreamingAssets, non-uncompressed textures are encoded into `.utex`
+///   ETC2 or ASTC 4×4 containers (after applying Android `maxTextureSize` downscaling).
+/// - Oversized textures (`max(w, h) > maxTextureSize`) whose downscaled dimensions are non-4×4,
+///   `< 16`, marked `uncompressed`, or built with `--texture-compression none` are downscaled to
+///   exact `fit_max_size` dimensions and cached as compact PNG/JPEG files so both APK size and
+///   GPU VRAM shrink while keeping sprite UVs pixel-exact.
+///
+/// Results (including negative `.skip` markers) are cached by content hash under
+/// `<project-data>/android-tex-cache/`.
 fn compress_android_textures_incremental(
     project: &Project,
     packed_assets: &mut Vec<String>,
@@ -4958,8 +5252,8 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 17;
-    const SKIP_MARKER: &[u8] = b"v17-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 19;
+    const SKIP_MARKER: &[u8] = b"v19-skip";
     let lighting = project.settings.lighting_encodings("Android");
     let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
     let measured_import_encoders =
@@ -5053,7 +5347,10 @@ fn compress_android_textures_incremental(
             || meta_requires_host_import(&source_path);
         let requires_host_decode =
             requires_host_decode || is_layered_or_lightmap || has_psd_magic(&source_path);
-        if !requires_host_decode && (mode == AndroidTextureCompression::None || uncompressed) {
+        if !requires_host_decode
+            && max_size.is_none()
+            && (mode == AndroidTextureCompression::None || uncompressed)
+        {
             continue;
         }
         let srgb = entry.texture.as_ref().map(|t| t.srgb).unwrap_or(true);
@@ -5077,8 +5374,17 @@ fn compress_android_textures_incremental(
     let cached_hits = AtomicUsize::new(0);
     let total_rgba_bytes = AtomicUsize::new(0);
     let total_compressed_bytes = AtomicUsize::new(0);
+    let downscaled_non_block_count = AtomicUsize::new(0);
+    let downscaled_src_bytes = AtomicUsize::new(0);
+    let downscaled_out_bytes = AtomicUsize::new(0);
 
-    let results: Vec<Option<(usize, String, String, PathBuf)>> = jobs
+    enum EncodedTex {
+        Utex(Vec<u8>),
+        ResizedPng(Vec<u8>),
+        ResizedJpg(Vec<u8>),
+    }
+
+    let results: Vec<Option<(usize, String, String, PathBuf, bool)>> = jobs
         .into_par_iter()
         .map(|job| {
             let source_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
@@ -5113,6 +5419,8 @@ fn compress_android_textures_incremental(
                 &meta_bytes,
             );
             let cache_file = cache_dir.join(format!("{hash_hex}.utex"));
+            let resized_png_file = cache_dir.join(format!("{hash_hex}.resized.png"));
+            let resized_jpg_file = cache_dir.join(format!("{hash_hex}.resized.jpg"));
             let stats_file = cache_dir.join(format!("{hash_hex}.stats"));
             let skip_file = cache_dir.join(format!("{hash_hex}.skip"));
 
@@ -5141,14 +5449,58 @@ fn compress_android_textures_incremental(
                         total_compressed_bytes.fetch_add(meta.len() as usize, Ordering::Relaxed);
                     }
                     let new_pack_path = format!("{}.utex", job.old_pack_path);
-                    return Some((job.index, job.old_pack_path, new_pack_path, cache_file));
+                    return Some((
+                        job.index,
+                        job.old_pack_path,
+                        new_pack_path,
+                        cache_file,
+                        true,
+                    ));
                 }
+            }
+
+            if let Ok(meta) = fs::metadata(&resized_png_file)
+                && meta.len() > 0
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                downscaled_non_block_count.fetch_add(1, Ordering::Relaxed);
+                if let Ok(src_meta) = fs::metadata(&job.source_path) {
+                    downscaled_src_bytes.fetch_add(src_meta.len() as usize, Ordering::Relaxed);
+                }
+                downscaled_out_bytes.fetch_add(meta.len() as usize, Ordering::Relaxed);
+                let new_pack_path = resized_image_pack_path(&job.old_pack_path, "png");
+                return Some((
+                    job.index,
+                    job.old_pack_path,
+                    new_pack_path,
+                    resized_png_file,
+                    false,
+                ));
+            }
+
+            if let Ok(meta) = fs::metadata(&resized_jpg_file)
+                && meta.len() > 0
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                downscaled_non_block_count.fetch_add(1, Ordering::Relaxed);
+                if let Ok(src_meta) = fs::metadata(&job.source_path) {
+                    downscaled_src_bytes.fetch_add(src_meta.len() as usize, Ordering::Relaxed);
+                }
+                downscaled_out_bytes.fetch_add(meta.len() as usize, Ordering::Relaxed);
+                let new_pack_path = resized_image_pack_path(&job.old_pack_path, "jpg");
+                return Some((
+                    job.index,
+                    job.old_pack_path,
+                    new_pack_path,
+                    resized_jpg_file,
+                    false,
+                ));
             }
 
             let source_bytes = fs::read(&job.source_path).ok()?;
             let mut encoded_stats: Option<(u64, u64)> = None;
-            let maybe_encoded: Option<Vec<u8>> = (|| {
-                let encoded = if use_importer {
+            let maybe_encoded: Option<EncodedTex> = (|| {
+                if use_importer {
                     let meta_val = std::str::from_utf8(&meta_bytes)
                         .ok()
                         .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
@@ -5166,7 +5518,6 @@ fn compress_android_textures_incremental(
                         settings.resolve_gamma_hdr(gamma, measured_import_encoders);
                     settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
                     if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
-                        settings.max_size = 16384;
                         settings.npot_scale = unbound_assets::texture::NpotScale::None;
                     }
                     let mut imported = match unbound_assets::texture::import_texture(
@@ -5224,7 +5575,7 @@ fn compress_android_textures_incremental(
                                     Ordering::Relaxed,
                                 );
                                 total_compressed_bytes.fetch_add(total_bytes, Ordering::Relaxed);
-                                b
+                                Some(EncodedTex::Utex(b))
                             }
                             Err(err) => {
                                 tracing::warn!(
@@ -5306,7 +5657,7 @@ fn compress_android_textures_incremental(
                             filter_mode,
                             &subs,
                         ) {
-                            Ok(b) => b,
+                            Ok(b) => Some(EncodedTex::Utex(b)),
                             Err(err) => {
                                 tracing::warn!(
                                     "Android layered .utex encode failed for {}: {err:#}",
@@ -5324,15 +5675,18 @@ fn compress_android_textures_incremental(
                     let resize_target = if let Some(max_size) = job.max_size
                         && w.max(h) > max_size
                     {
-                        let (rw, rh) = unbound_assets::texture::fit_max_size(w, h, max_size);
-                        (rw >= 16 && rh >= 16 && rw % 4 == 0 && rh % 4 == 0).then_some((rw, rh))
+                        Some(unbound_assets::texture::fit_max_size(w, h, max_size))
                     } else {
                         None
                     };
                     let (final_w, final_h) = resize_target.unwrap_or((w, h));
-                    // wgpu block-compressed textures require dimensions to be multiples of 4×4 blocks;
-                    // skip tiny or non-4×4-aligned textures so UV coordinates stay pixel-exact.
-                    if final_w < 16 || final_h < 16 || final_w % 4 != 0 || final_h % 4 != 0 {
+                    let can_block_compress = mode != AndroidTextureCompression::None
+                        && !job.uncompressed
+                        && final_w >= 16
+                        && final_h >= 16
+                        && final_w % 4 == 0
+                        && final_h % 4 == 0;
+                    if !can_block_compress && resize_target.is_none() {
                         return None;
                     }
                     let opaque = decoded.jpeg || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
@@ -5356,14 +5710,8 @@ fn compress_android_textures_incremental(
                     }
                     let opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
                     let rgba = decoded.rgba;
-                    let can_block_compress = mode != AndroidTextureCompression::None
-                        && !job.uncompressed
-                        && w >= 16
-                        && h >= 16
-                        && w % 4 == 0
-                        && h % 4 == 0;
-                    let (fmt, blocks) = if can_block_compress {
-                        match mode {
+                    if can_block_compress {
+                        let (fmt, blocks) = match mode {
                             AndroidTextureCompression::Etc2 => {
                                 if opaque {
                                     (
@@ -5381,46 +5729,54 @@ fn compress_android_textures_incremental(
                                 UtexFormat::Astc4x4,
                                 unbound_assets::texture::compress_astc_4x4(&rgba, w, h),
                             ),
-                            AndroidTextureCompression::None => (UtexFormat::Rgba8, rgba),
+                            AndroidTextureCompression::None => return None,
+                        };
+                        let (wrap_u, wrap_v, wrap_w, filter_mode) = read_meta_sampler(&meta_bytes);
+                        let rgba_len = (w as usize) * (h as usize) * 4;
+                        let comp_len = blocks.len();
+                        encoded_stats = Some((rgba_len as u64, comp_len as u64));
+                        total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                        total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
+                        match unbound_bundle::utex::encode_layered(
+                            fmt,
+                            job.srgb,
+                            UtexDimension::Tex2D,
+                            w,
+                            h,
+                            1,
+                            1,
+                            wrap_u,
+                            wrap_v,
+                            wrap_w,
+                            filter_mode,
+                            &[(w, h, blocks)],
+                        ) {
+                            Ok(b) => Some(EncodedTex::Utex(b)),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "Android 2D .utex encode failed for {}: {err:#}",
+                                    job.source_path.display()
+                                );
+                                None
+                            }
                         }
+                    } else if decoded.jpeg && opaque {
+                        let encoded = encode_resized_jpeg_opaque(&rgba, w, h)
+                            .map(EncodedTex::ResizedJpg)
+                            .or_else(|| {
+                                encode_resized_png_rgba8(&rgba, w, h, true)
+                                    .map(EncodedTex::ResizedPng)
+                            })?;
+                        Some(encoded)
                     } else {
-                        return None;
-                    };
-                    let (wrap_u, wrap_v, wrap_w, filter_mode) = read_meta_sampler(&meta_bytes);
-                    let rgba_len = (w as usize) * (h as usize) * 4;
-                    let comp_len = blocks.len();
-                    encoded_stats = Some((rgba_len as u64, comp_len as u64));
-                    total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
-                    total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
-                    match unbound_bundle::utex::encode_layered(
-                        fmt,
-                        job.srgb,
-                        UtexDimension::Tex2D,
-                        w,
-                        h,
-                        1,
-                        1,
-                        wrap_u,
-                        wrap_v,
-                        wrap_w,
-                        filter_mode,
-                        &[(w, h, blocks)],
-                    ) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            tracing::warn!(
-                                "Android 2D .utex encode failed for {}: {err:#}",
-                                job.source_path.display()
-                            );
-                            return None;
-                        }
+                        let bytes = encode_resized_png_rgba8(&rgba, w, h, opaque)?;
+                        Some(EncodedTex::ResizedPng(bytes))
                     }
-                };
-                Some(encoded)
+                }
             })();
 
             match maybe_encoded {
-                Some(encoded) => {
+                Some(EncodedTex::Utex(encoded)) => {
                     android_incremental::atomic_write_bytes(&cache_file, &encoded).ok()?;
                     if let Some((rgba, comp)) = encoded_stats {
                         let mut sb = [0u8; 16];
@@ -5429,7 +5785,41 @@ fn compress_android_textures_incremental(
                         let _ = android_incremental::atomic_write_bytes(&stats_file, &sb);
                     }
                     let new_pack_path = format!("{}.utex", job.old_pack_path);
-                    Some((job.index, job.old_pack_path, new_pack_path, cache_file))
+                    Some((
+                        job.index,
+                        job.old_pack_path,
+                        new_pack_path,
+                        cache_file,
+                        true,
+                    ))
+                }
+                Some(EncodedTex::ResizedPng(encoded)) => {
+                    downscaled_non_block_count.fetch_add(1, Ordering::Relaxed);
+                    downscaled_src_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                    downscaled_out_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
+                    android_incremental::atomic_write_bytes(&resized_png_file, &encoded).ok()?;
+                    let new_pack_path = resized_image_pack_path(&job.old_pack_path, "png");
+                    Some((
+                        job.index,
+                        job.old_pack_path,
+                        new_pack_path,
+                        resized_png_file,
+                        false,
+                    ))
+                }
+                Some(EncodedTex::ResizedJpg(encoded)) => {
+                    downscaled_non_block_count.fetch_add(1, Ordering::Relaxed);
+                    downscaled_src_bytes.fetch_add(source_bytes.len(), Ordering::Relaxed);
+                    downscaled_out_bytes.fetch_add(encoded.len(), Ordering::Relaxed);
+                    android_incremental::atomic_write_bytes(&resized_jpg_file, &encoded).ok()?;
+                    let new_pack_path = resized_image_pack_path(&job.old_pack_path, "jpg");
+                    Some((
+                        job.index,
+                        job.old_pack_path,
+                        new_pack_path,
+                        resized_jpg_file,
+                        false,
+                    ))
                 }
                 None => {
                     let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
@@ -5442,14 +5832,20 @@ fn compress_android_textures_incremental(
     let mut replaced: BTreeMap<String, String> = BTreeMap::new();
     let mut compressed_count = 0usize;
     for res in results.into_iter().flatten() {
-        let (idx, old_pack, new_pack, cache_file) = res;
+        let (idx, old_pack, new_pack, cache_file, is_utex) = res;
         staged_asset_sources.remove(&old_pack);
         staged_asset_sources.insert(new_pack.clone(), cache_file);
         asset_index[idx].pack_path = new_pack.clone();
-        replaced.insert(old_pack, new_pack);
-        compressed_count += 1;
+        if old_pack != new_pack {
+            replaced.insert(old_pack, new_pack);
+        }
+        if is_utex {
+            compressed_count += 1;
+        }
     }
-    replace_packed_paths(packed_assets, &replaced);
+    if !replaced.is_empty() {
+        replace_packed_paths(packed_assets, &replaced);
+    }
     if compressed_count > 0 {
         let rgba_mb = total_rgba_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
         let gpu_mb = total_compressed_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
@@ -5458,6 +5854,200 @@ fn compress_android_textures_incremental(
             mode.cache_tag(),
             gpu_mb,
             rgba_mb,
+            cached_hits.load(Ordering::Relaxed),
+        );
+    }
+    let resized_count = downscaled_non_block_count.load(Ordering::Relaxed);
+    if resized_count > 0 {
+        let src_mb = downscaled_src_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let out_mb = downscaled_out_bytes.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Downscaled {resized_count} non-block Android texture(s) to maxTextureSize ({src_mb:.1} MB -> {out_mb:.1} MB)",
+        );
+    }
+    Ok(())
+}
+
+/// Compresses uncompressed packed audio clips (`.wav`, `.aif`, `.aiff`) into Ogg Vorbis `.ogg`
+/// files on the host when the clip's Unity `AudioImporter` settings for `"Android"` select Vorbis
+/// compression (`compressionFormat == 1`, Unity's default).
+///
+/// Results (and negative `.skip` markers) are cached by content hash under
+/// `<project-data>/android-audio-cache/`. Already-compressed formats (`.ogg`, `.mp3`, `.flac`),
+/// tracker modules, `StreamingAssets/`, and clips explicitly overridden to PCM/ADPCM are preserved
+/// unchanged.
+fn compress_android_audio_incremental(
+    project: &Project,
+    packed_assets: &mut Vec<String>,
+    asset_index: &mut [PackedAssetEntry],
+    staged_asset_sources: &mut BTreeMap<String, PathBuf>,
+) -> Result<()> {
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use unbound_assets::Importer as _;
+
+    const ANDROID_AUDIO_CACHE_VERSION: u32 = 1;
+    const SKIP_MARKER: &[u8] = b"v1-skip";
+
+    struct AudioJob {
+        index: usize,
+        old_pack_path: String,
+        source_path: PathBuf,
+    }
+
+    let mut jobs = Vec::new();
+    for (idx, entry) in asset_index.iter().enumerate() {
+        if entry.kind != "audio" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
+            continue;
+        }
+        let ext = Path::new(&entry.unity_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "wav" | "aif" | "aiff") {
+            continue;
+        }
+        let source_path = resolve_unity_source_path(project, &entry.unity_path);
+        if !source_path.is_file() {
+            continue;
+        }
+        jobs.push(AudioJob {
+            index: idx,
+            old_pack_path: entry.pack_path.clone(),
+            source_path,
+        });
+    }
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let cache_dir = project.unbound_dir().join("android-audio-cache");
+    fs::create_dir_all(&cache_dir)?;
+
+    let guid_only_section = unbound_compat::MeasuredFamily::of(project.version).is_some();
+    let importer = unbound_assets::audio::AudioImporter {
+        build_target: "Android".to_string(),
+        guid_only_section,
+        output_sample_rate: 48_000,
+    };
+    let cached_hits = AtomicUsize::new(0);
+    let src_bytes_total = AtomicUsize::new(0);
+    let out_bytes_total = AtomicUsize::new(0);
+
+    let results: Vec<Option<(usize, String, String, PathBuf)>> = jobs
+        .into_par_iter()
+        .map(|job| {
+            let src_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
+            let meta_path = PathBuf::from(format!("{}.meta", job.source_path.display()));
+            let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&ANDROID_AUDIO_CACHE_VERSION.to_le_bytes());
+            hasher.update(&unbound_assets::audio::AudioImporter::VERSION.to_le_bytes());
+            hasher.update(&[u8::from(guid_only_section)]);
+            hash_len_prefixed(&mut hasher, src_hash.as_bytes());
+            hash_len_prefixed(&mut hasher, &meta_bytes);
+            let key = hasher.finalize().to_hex().to_string();
+
+            let ogg_file = cache_dir.join(format!("{key}.ogg"));
+            let skip_file = cache_dir.join(format!("{key}.skip"));
+            if fs::read(&skip_file)
+                .map(|b| b.as_slice() == SKIP_MARKER)
+                .unwrap_or(false)
+            {
+                return None;
+            }
+            if let Ok(md) = fs::metadata(&ogg_file)
+                && md.is_file()
+                && md.len() > 0
+            {
+                cached_hits.fetch_add(1, Ordering::Relaxed);
+                if let Ok(src_md) = fs::metadata(&job.source_path) {
+                    src_bytes_total.fetch_add(src_md.len() as usize, Ordering::Relaxed);
+                }
+                out_bytes_total.fetch_add(md.len() as usize, Ordering::Relaxed);
+                let new_pack_path = format!("{}.ogg", job.old_pack_path);
+                return Some((job.index, job.old_pack_path, new_pack_path, ogg_file));
+            }
+
+            let meta_val = std::str::from_utf8(&meta_bytes)
+                .ok()
+                .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
+                .unwrap_or(unbound_yaml::Value::Null);
+            let settings = unbound_assets::audio::AudioSettings::read(&meta_val, "Android");
+            if settings.sample.compression_format != 1 {
+                let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
+                return None;
+            }
+
+            let source_bytes = fs::read(&job.source_path).ok()?;
+            let imported = match importer.import(&job.source_path, &source_bytes, &meta_val) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(
+                        "Android audio Vorbis import failed for {}: {err:#}",
+                        job.source_path.display()
+                    );
+                    let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
+                    return None;
+                }
+            };
+            if imported.is_tracker || imported.frames() == 0 || imported.sample_rate == 0 {
+                let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
+                return None;
+            }
+            let channels = usize::from(imported.channels.max(1));
+            let quality = unbound_bundle::vorbis::unity_quality_to_libvorbis(
+                imported.settings.sample.quality,
+            );
+            let encoded = match unbound_bundle::vorbis::encode_ogg(
+                channels,
+                imported.sample_rate,
+                quality,
+                &imported.samples,
+            ) {
+                Ok(ogg) if !ogg.is_empty() && ogg.len() < source_bytes.len() => ogg,
+                Ok(_) => {
+                    let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
+                    return None;
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Android audio Vorbis encode failed for {}: {err:#}",
+                        job.source_path.display()
+                    );
+                    let _ = android_incremental::atomic_write_bytes(&skip_file, SKIP_MARKER);
+                    return None;
+                }
+            };
+            android_incremental::atomic_write_bytes(&ogg_file, &encoded).ok()?;
+            src_bytes_total.fetch_add(source_bytes.len(), Ordering::Relaxed);
+            out_bytes_total.fetch_add(encoded.len(), Ordering::Relaxed);
+            let new_pack_path = format!("{}.ogg", job.old_pack_path);
+            Some((job.index, job.old_pack_path, new_pack_path, ogg_file))
+        })
+        .collect();
+
+    let mut replaced: BTreeMap<String, String> = BTreeMap::new();
+    let mut encoded_count = 0usize;
+    for (idx, old_pack, new_pack, cache_file) in results.into_iter().flatten() {
+        staged_asset_sources.remove(&old_pack);
+        staged_asset_sources.insert(new_pack.clone(), cache_file);
+        asset_index[idx].pack_path = new_pack.clone();
+        if old_pack != new_pack {
+            replaced.insert(old_pack, new_pack);
+        }
+        encoded_count += 1;
+    }
+    if !replaced.is_empty() {
+        replace_packed_paths(packed_assets, &replaced);
+    }
+    if encoded_count > 0 {
+        let src_mb = src_bytes_total.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        let out_mb = out_bytes_total.load(Ordering::Relaxed) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Compressed {encoded_count} Android audio clip(s) to Ogg Vorbis ({src_mb:.2} MB -> {out_mb:.2} MB, {} cached)",
             cached_hits.load(Ordering::Relaxed),
         );
     }
@@ -7128,8 +7718,8 @@ mod tests {
         assert!(!uncompressed);
         assert_eq!(max_size, Some(512));
 
-        // Sprite textures keep original dimensions (max_size = None) so baked sprite pixel rects
-        // remain valid.
+        // Sprite textures also honor Android `maxTextureSize` downscaling (matching
+        // `ANDROID_TEXTURE_META_POLICY.scale_sprites_to_imported_dims = true`).
         let p_android_sprite = dir.join("sprite.png");
         fs::write(
             format!("{}.meta", p_android_sprite.display()),
@@ -7140,7 +7730,7 @@ mod tests {
             texture_meta_compression_flags(&p_android_sprite);
         assert!(!sprite_uncompressed);
         assert!(sprite_dilate);
-        assert_eq!(sprite_max_size, None);
+        assert_eq!(sprite_max_size, Some(512));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -8924,6 +9514,243 @@ mod tests {
     }
 
     #[test]
+    fn compress_android_textures_downscales_sprites_to_utex_and_non_4x4_png() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_sprite_downscale_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let make_two_tone_png = |path: &Path, w: u32, h: u32, top: [u8; 4], bottom: [u8; 4]| {
+            let mut img = image::RgbaImage::new(w, h);
+            for y in 0..h {
+                let c = if y < h / 2 { top } else { bottom };
+                for x in 0..w {
+                    img.put_pixel(x, y, image::Rgba(c));
+                }
+            }
+            img.save(path).unwrap();
+        };
+        let make_two_tone_jpg = |path: &Path, w: u32, h: u32, top: [u8; 3], bottom: [u8; 3]| {
+            let mut img = image::RgbImage::new(w, h);
+            for y in 0..h {
+                let c = if y < h / 2 { top } else { bottom };
+                for x in 0..w {
+                    img.put_pixel(x, y, image::Rgb(c));
+                }
+            }
+            img.save(path).unwrap();
+        };
+        // 1. 128x128 Sprite with DefaultTexturePlatform maxTextureSize=64 (Android overridden=0)
+        //    -> downscales to 64x64 (4x4 aligned) -> ETC2 .utex!
+        let pot_sprite = root.join("Assets/Icon.png");
+        make_two_tone_png(
+            &pot_sprite,
+            128,
+            128,
+            [220, 40, 80, 200],
+            [40, 80, 220, 200],
+        );
+        fs::write(
+            root.join("Assets/Icon.png.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nTextureImporter:\n  textureType: 8\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 64\n    textureCompression: 1\n    overridden: 0\n  - buildTarget: Android\n    maxTextureSize: 2048\n    textureCompression: 1\n    overridden: 0\n",
+        )
+        .unwrap();
+
+        // 2. 100x256 non-4x4-ratio alpha Sprite with Android maxTextureSize=64
+        //    -> fit_max_size(100, 256, 64) = 25x64 (25 % 4 != 0) -> cached downscaled .resized.png
+        //    preserving top-down row orientation (top=red, bottom=blue)!
+        let non4_sprite = root.join("Assets/TallBanner.png");
+        make_two_tone_png(
+            &non4_sprite,
+            100,
+            256,
+            [240, 20, 30, 180],
+            [20, 40, 240, 180],
+        );
+        fs::write(
+            root.join("Assets/TallBanner.png.meta"),
+            "fileFormatVersion: 2\nguid: 44444444444444444444444444444444\nTextureImporter:\n  textureType: 8\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 64\n    textureCompression: 1\n    overridden: 1\n",
+        )
+        .unwrap();
+
+        // 3. 128x128 uncompressed opaque Sprite with Android maxTextureSize=32
+        //    -> downscaled to 32x32 cached RGB8 .resized.png preserving top=green, bottom=yellow!
+        let uncomp_sprite = root.join("Assets/CrispUi.png");
+        make_two_tone_png(
+            &uncomp_sprite,
+            128,
+            128,
+            [20, 230, 30, 255],
+            [240, 230, 20, 255],
+        );
+        fs::write(
+            root.join("Assets/CrispUi.png.meta"),
+            "fileFormatVersion: 2\nguid: 55555555555555555555555555555555\nTextureImporter:\n  textureType: 8\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 32\n    textureCompression: 0\n    overridden: 1\n",
+        )
+        .unwrap();
+
+        // 4. 100x256 opaque JPEG with Android maxTextureSize=64
+        //    -> downscaled to 25x64 cached .resized.jpg preserving top=red, bottom=cyan!
+        let non4_jpg = root.join("Assets/SkyCard.jpg");
+        make_two_tone_jpg(&non4_jpg, 100, 256, [240, 20, 20], [20, 230, 230]);
+        fs::write(
+            root.join("Assets/SkyCard.jpg.meta"),
+            "fileFormatVersion: 2\nguid: 66666666666666666666666666666666\nTextureImporter:\n  textureType: 8\n  platformSettings:\n  - buildTarget: Android\n    maxTextureSize: 64\n    textureCompression: 1\n    overridden: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let make_entry = |guid: &str, upath: &str, ppath: &str| PackedAssetEntry {
+            guid: guid.into(),
+            unity_path: upath.into(),
+            pack_path: ppath.into(),
+            kind: "texture".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: Some(PackedTextureMeta {
+                srgb: true,
+                filter_mode: 1,
+                wrap_u: 1,
+                wrap_v: 1,
+                wrap_w: 1,
+                aniso_level: 1,
+                readable: false,
+                alpha_is_transparency: true,
+                is_cubemap: false,
+                usage_mode: 0,
+                ignore_mipmap_limit: false,
+                sprites: Vec::new(),
+                secondary_textures: Vec::new(),
+            }),
+        };
+
+        let mut packed_assets = vec![
+            "assets/Assets/Icon.png".to_string(),
+            "assets/Assets/TallBanner.png".to_string(),
+            "assets/Assets/CrispUi.png".to_string(),
+            "assets/Assets/SkyCard.jpg".to_string(),
+        ];
+        let mut asset_index = vec![
+            make_entry(
+                "33333333333333333333333333333333",
+                "Assets/Icon.png",
+                "assets/Assets/Icon.png",
+            ),
+            make_entry(
+                "44444444444444444444444444444444",
+                "Assets/TallBanner.png",
+                "assets/Assets/TallBanner.png",
+            ),
+            make_entry(
+                "55555555555555555555555555555555",
+                "Assets/CrispUi.png",
+                "assets/Assets/CrispUi.png",
+            ),
+            make_entry(
+                "66666666666666666666666666666666",
+                "Assets/SkyCard.jpg",
+                "assets/Assets/SkyCard.jpg",
+            ),
+        ];
+        let mut sources = BTreeMap::new();
+        sources.insert("assets/Assets/Icon.png".into(), pot_sprite.clone());
+        sources.insert("assets/Assets/TallBanner.png".into(), non4_sprite.clone());
+        sources.insert("assets/Assets/CrispUi.png".into(), uncomp_sprite.clone());
+        sources.insert("assets/Assets/SkyCard.jpg".into(), non4_jpg.clone());
+
+        compress_android_textures_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+            AndroidTextureCompression::Etc2,
+        )
+        .unwrap();
+
+        // 1. Icon.png -> 64x64 ETC2 .utex
+        assert_eq!(asset_index[0].pack_path, "assets/Assets/Icon.png.utex");
+        let utex_bytes = fs::read(&sources["assets/Assets/Icon.png.utex"]).unwrap();
+        let parsed = unbound_bundle::utex::decode(&utex_bytes).unwrap();
+        assert_eq!((parsed.width, parsed.height), (64, 64));
+
+        // 2. TallBanner.png (alpha) -> 25x64 cached PNG with preserved top-down orientation
+        assert_eq!(asset_index[1].pack_path, "assets/Assets/TallBanner.png");
+        let banner_file = &sources["assets/Assets/TallBanner.png"];
+        assert_ne!(banner_file, &non4_sprite);
+        let banner_img = image::open(banner_file).unwrap().to_rgba8();
+        assert_eq!((banner_img.width(), banner_img.height()), (25, 64));
+        let banner_top = banner_img.get_pixel(12, 4).0;
+        let banner_bot = banner_img.get_pixel(12, 59).0;
+        assert!(
+            banner_top[0] > 200 && banner_top[2] < 60 && banner_top[3] > 150,
+            "TallBanner top pixel should be red (not inverted): {banner_top:?}"
+        );
+        assert!(
+            banner_bot[2] > 200 && banner_bot[0] < 60 && banner_bot[3] > 150,
+            "TallBanner bottom pixel should be blue (not inverted): {banner_bot:?}"
+        );
+
+        // 3. CrispUi.png (opaque uncompressed) -> 32x32 cached RGB8 PNG preserving orientation
+        assert_eq!(asset_index[2].pack_path, "assets/Assets/CrispUi.png");
+        let crisp_file = &sources["assets/Assets/CrispUi.png"];
+        assert_ne!(crisp_file, &uncomp_sprite);
+        let crisp_img = image::open(crisp_file).unwrap().to_rgb8();
+        assert_eq!((crisp_img.width(), crisp_img.height()), (32, 32));
+        let crisp_top = crisp_img.get_pixel(16, 4).0;
+        let crisp_bot = crisp_img.get_pixel(16, 27).0;
+        assert!(
+            crisp_top[1] > 200 && crisp_top[0] < 60,
+            "CrispUi top pixel should be green (not inverted): {crisp_top:?}"
+        );
+        assert!(
+            crisp_bot[0] > 200 && crisp_bot[1] > 200 && crisp_bot[2] < 60,
+            "CrispUi bottom pixel should be yellow (not inverted): {crisp_bot:?}"
+        );
+
+        // 4. SkyCard.jpg (opaque JPEG) -> 25x64 cached JPEG preserving top-down orientation
+        assert_eq!(asset_index[3].pack_path, "assets/Assets/SkyCard.jpg");
+        let jpg_file = &sources["assets/Assets/SkyCard.jpg"];
+        assert_ne!(jpg_file, &non4_jpg);
+        let jpg_img = image::open(jpg_file).unwrap().to_rgb8();
+        assert_eq!((jpg_img.width(), jpg_img.height()), (25, 64));
+        let jpg_top = jpg_img.get_pixel(12, 4).0;
+        let jpg_bot = jpg_img.get_pixel(12, 59).0;
+        assert!(
+            jpg_top[0] > 200 && jpg_top[1] < 60 && jpg_top[2] < 60,
+            "SkyCard JPEG top pixel should be red (not inverted): {jpg_top:?}"
+        );
+        assert!(
+            jpg_bot[1] > 190 && jpg_bot[2] > 190 && jpg_bot[0] < 60,
+            "SkyCard JPEG bottom pixel should be cyan (not inverted): {jpg_bot:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn bake_android_models_incremental_ignores_unrelated_cs_and_invalidates_on_mask_edit() {
         let root = std::env::temp_dir().join(format!(
             "unbound_android_model_inc_test_{}",
@@ -9603,6 +10430,134 @@ mod tests {
                 .get("GeneratedShaders/Vfx.compute")
                 .map(String::as_str),
             Some("#pragma kernel InitParticles\n#pragma kernel UpdateParticles\n")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_audio_encodes_vorbis_wav_and_respects_pcm_override() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-android-audio-compress-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Audio")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        // Build a valid 1-second 44.1 kHz mono 16-bit PCM WAV (~88 KB).
+        let sample_rate: u32 = 44_100;
+        let num_samples: usize = 44_100;
+        let data_bytes = (num_samples * 2) as u32;
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        wav.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * (i as f32) / (sample_rate as f32)).sin();
+            wav.extend_from_slice(&((s * 16000.0) as i16).to_le_bytes());
+        }
+
+        let vorbis_wav = root.join("Assets/Audio/sfx_vorbis.wav");
+        let pcm_wav = root.join("Assets/Audio/sfx_pcm.wav");
+        fs::write(&vorbis_wav, &wav).unwrap();
+        fs::write(&pcm_wav, &wav).unwrap();
+        fs::write(
+            root.join("Assets/Audio/sfx_vorbis.wav.meta"),
+            "fileFormatVersion: 2\nguid: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.7\n  platformSettingOverrides: {}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Audio/sfx_pcm.wav.meta"),
+            "fileFormatVersion: 2\nguid: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nAudioImporter:\n  serializedVersion: 6\n  defaultSettings:\n    loadType: 0\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: 1\n    quality: 0.7\n  platformSettingOverrides:\n    Android:\n      loadType: 0\n      sampleRateSetting: 0\n      sampleRateOverride: 44100\n      compressionFormat: 0\n      quality: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&root).unwrap();
+        let run = || {
+            let mut packed_assets = vec![
+                "assets/Assets/Audio/sfx_vorbis.wav".to_string(),
+                "assets/Assets/Audio/sfx_pcm.wav".to_string(),
+            ];
+            let mut asset_index = vec![
+                PackedAssetEntry {
+                    guid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    unity_path: "Assets/Audio/sfx_vorbis.wav".into(),
+                    pack_path: "assets/Assets/Audio/sfx_vorbis.wav".into(),
+                    kind: "audio".into(),
+                    main_file_id: 8300000,
+                    main_name: Some("sfx_vorbis".into()),
+                    shader_name: None,
+                    texture: None,
+                },
+                PackedAssetEntry {
+                    guid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                    unity_path: "Assets/Audio/sfx_pcm.wav".into(),
+                    pack_path: "assets/Assets/Audio/sfx_pcm.wav".into(),
+                    kind: "audio".into(),
+                    main_file_id: 8300000,
+                    main_name: Some("sfx_pcm".into()),
+                    shader_name: None,
+                    texture: None,
+                },
+            ];
+            let mut sources = BTreeMap::new();
+            sources.insert(
+                "assets/Assets/Audio/sfx_vorbis.wav".into(),
+                vorbis_wav.clone(),
+            );
+            sources.insert("assets/Assets/Audio/sfx_pcm.wav".into(), pcm_wav.clone());
+            compress_android_audio_incremental(
+                &project,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+            )
+            .unwrap();
+            (packed_assets, asset_index, sources)
+        };
+
+        let (packed1, idx1, src1) = run();
+        assert_eq!(idx1[0].pack_path, "assets/Assets/Audio/sfx_vorbis.wav.ogg");
+        assert!(packed1.contains(&"assets/Assets/Audio/sfx_vorbis.wav.ogg".to_string()));
+        let ogg_path = &src1["assets/Assets/Audio/sfx_vorbis.wav.ogg"];
+        let ogg_bytes = fs::read(ogg_path).unwrap();
+        assert!(ogg_bytes.starts_with(b"OggS"), "expected Ogg Vorbis header");
+        assert!(
+            ogg_bytes.len() < wav.len() / 2,
+            "expected significant Vorbis compression: {} vs {}",
+            ogg_bytes.len(),
+            wav.len()
+        );
+
+        // Control: Android PCM override stays untouched as .wav.
+        assert_eq!(idx1[1].pack_path, "assets/Assets/Audio/sfx_pcm.wav");
+        assert_eq!(src1["assets/Assets/Audio/sfx_pcm.wav"], pcm_wav);
+
+        // Second run must hit cache and produce the exact same cached file.
+        let mtime1 = android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap());
+        let (_packed2, idx2, src2) = run();
+        assert_eq!(idx2[0].pack_path, "assets/Assets/Audio/sfx_vorbis.wav.ogg");
+        assert_eq!(src2["assets/Assets/Audio/sfx_vorbis.wav.ogg"], *ogg_path);
+        assert_eq!(
+            android_incremental::mtime_nanos(&fs::metadata(ogg_path).unwrap()),
+            mtime1
         );
 
         let _ = fs::remove_dir_all(&root);

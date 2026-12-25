@@ -63,6 +63,24 @@ namespace UnityEngine.Tests
                     Assert.NotNull(pe.PEHeaders.CorHeader);
                     Assert.Equal(0, pe.PEHeaders.CorHeader!.ManagedNativeHeaderDirectory.Size);
                 }
+
+                // 3. Control: ExcludeNames preserves R2R native image verbatim (case-insensitive).
+                string dstExcluded = Path.Combine(tempDir, "dst_excl");
+                var exclReport = ReadyToRunStripper.StripDirectory(new StripReadyToRunRequest
+                {
+                    SourceDir = srcDir,
+                    OutputDir = dstExcluded,
+                    ExcludeNames = new System.Collections.Generic.List<string>
+                    {
+                        Path.GetFileName(jsonSrc).ToUpperInvariant(),
+                    },
+                });
+                Assert.Equal(0, exclReport.Failed);
+                Assert.Equal(0, exclReport.Stripped);
+                Assert.Equal(2, exclReport.Copied);
+                Assert.Equal(
+                    File.ReadAllBytes(jsonCopy),
+                    File.ReadAllBytes(Path.Combine(dstExcluded, Path.GetFileName(jsonSrc))));
             }
             finally
             {

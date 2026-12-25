@@ -178,9 +178,8 @@ pub(crate) fn flatten_imported_subresources<'a>(
 pub(crate) struct TextureMetaPolicy {
     /// Unity `TextureImporter` platform override name (e.g. `"Android"`, `"Standalone"`).
     pub(crate) platform: &'static str,
-    /// When true (Desktop), scales sprite rects & pixels-per-unit to `imported_2d_dimensions`
-    /// (`texture_rect` / `texture_pixels_per_unit`). When false (Android), preserves original
-    /// source dimensions (`rect` / `pixels_per_unit`) matching Android's unscaled sprite textures.
+    /// When true, scales sprite rects, 9-slice borders & pixels-per-unit to
+    /// `imported_2d_dimensions` (`texture_rect` / `texture_pixels_per_unit`).
     pub(crate) scale_sprites_to_imported_dims: bool,
     /// `usage_mode` constant for `TextureType::NormalMap` (e.g. `NORMALMAP_PLAIN` vs
     /// `NORMALMAP_DXT5NM`).
@@ -189,7 +188,7 @@ pub(crate) struct TextureMetaPolicy {
 
 pub(crate) const ANDROID_TEXTURE_META_POLICY: TextureMetaPolicy = TextureMetaPolicy {
     platform: "Android",
-    scale_sprites_to_imported_dims: false,
+    scale_sprites_to_imported_dims: true,
     normalmap_usage_mode: unbound_assets::texture::usage_mode::NORMALMAP_PLAIN,
 };
 
@@ -279,9 +278,21 @@ pub(crate) fn parse_texture_meta(
                 })
                 .collect();
         }
+        let scale_x = imported_dims.0 as f32 / dims.0.max(1) as f32;
+        let scale_y = imported_dims.1 as f32 / dims.1.max(1) as f32;
         sprites.reserve(defs.len());
         for d in defs {
-            let (rect, pixels_per_unit) = if policy.scale_sprites_to_imported_dims {
+            let (rect, pixels_per_unit, border) = if policy.scale_sprites_to_imported_dims {
+                let border = if imported_dims != dims {
+                    [
+                        d.border[0] * scale_x,
+                        d.border[1] * scale_y,
+                        d.border[2] * scale_x,
+                        d.border[3] * scale_y,
+                    ]
+                } else {
+                    d.border
+                };
                 (
                     [
                         d.texture_rect.x,
@@ -290,11 +301,13 @@ pub(crate) fn parse_texture_meta(
                         d.texture_rect.height,
                     ],
                     d.texture_pixels_per_unit,
+                    border,
                 )
             } else {
                 (
                     [d.rect.x, d.rect.y, d.rect.width, d.rect.height],
                     d.pixels_per_unit,
+                    d.border,
                 )
             };
             sprites.push(ParsedSpriteMeta {
@@ -303,7 +316,7 @@ pub(crate) fn parse_texture_meta(
                 sprite_id: d.sprite_id,
                 rect,
                 pivot: d.pivot,
-                border: d.border,
+                border,
                 pixels_per_unit,
                 mesh_type: d.mesh_type as i32,
                 polygon: is_polygon,
@@ -429,6 +442,39 @@ mod tests {
         fs::write(&bad, b"short").unwrap();
         assert_eq!(is_valid_utex_cache_file(&good), Some(encoded.len() as u64));
         assert_eq!(is_valid_utex_cache_file(&bad), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_texture_meta_scales_sprite_rect_ppu_and_border_for_max_texture_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_pack_sprite_scale_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let tex = dir.join("button.png");
+        let img = image::RgbaImage::from_pixel(100, 1000, image::Rgba([255, 255, 255, 255]));
+        img.save(&tex).unwrap();
+        fs::write(
+            dir.join("button.png.meta"),
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  spritePixelsToUnits: 100\n  spriteBorder: {x: 40, y: 50, z: 40, w: 50}\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 500\n    overridden: 0\n  - buildTarget: Android\n    maxTextureSize: 500\n    overridden: 1\n",
+        )
+        .unwrap();
+        let lighting = unbound_compat::LightingEncodings {
+            lightmap: unbound_compat::HdrEncoding::Native,
+            cubemap: unbound_compat::HdrEncoding::Native,
+        };
+        let parsed = parse_texture_meta(&tex, lighting, ANDROID_TEXTURE_META_POLICY).unwrap();
+        assert_eq!(parsed.sprites.len(), 1);
+        let sp = &parsed.sprites[0];
+        // 100x1000 -> 50x500 (scale 0.5x on both axes)
+        assert!((sp.rect[2] - 50.0).abs() < 1e-3);
+        assert!((sp.rect[3] - 500.0).abs() < 1e-3);
+        assert!((sp.pixels_per_unit - 50.0).abs() < 1e-3);
+        assert!((sp.border[0] - 20.0).abs() < 1e-3);
+        assert!((sp.border[1] - 25.0).abs() < 1e-3);
+        assert!((sp.border[2] - 20.0).abs() < 1e-3);
+        assert!((sp.border[3] - 25.0).abs() < 1e-3);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -16,6 +16,7 @@ pub mod execute_method;
 pub mod il_passes;
 pub mod incremental;
 pub mod ios_incremental;
+pub mod managed_trim;
 pub mod modules;
 pub(crate) mod pack;
 pub mod package_gate;
