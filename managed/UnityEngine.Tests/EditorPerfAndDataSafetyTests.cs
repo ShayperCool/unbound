@@ -184,8 +184,10 @@ namespace UnityEngine.Tests
             Assert.Equal(new Vector3(1f, 1f, 1f), go.transform.localScale);
 
             string savedYaml = File.ReadAllText(Path.Combine(m_Project, "Assets", "PerfSafetyScene.unity"));
-            Assert.DoesNotContain("99", savedYaml);
-            Assert.DoesNotContain("88", savedYaml);
+            Assert.Contains("m_LocalPosition: {x: 1, y: 2, z: 3}", savedYaml);
+            Assert.Contains("m_LocalScale: {x: 1, y: 1, z: 1}", savedYaml);
+            Assert.DoesNotContain("m_LocalPosition: {x: 99, y: 88, z: 77}", savedYaml);
+            Assert.DoesNotContain("m_LocalScale: {x: 5, y: 5, z: 5}", savedYaml);
 
             // 2. Shared pre-reload / pre-transition hook (used by HotReload and PlayEnter) restores pose too.
             EditorGuiNativeBridge.CaptureAnimPreviewPoseForTests(go);
@@ -231,9 +233,7 @@ namespace UnityEngine.Tests
                 Assert.NotNull(entry.SnapshotFile);
                 string yaml = File.ReadAllText(entry.SnapshotFile);
                 Assert.Contains("m_LocalPosition: {x: 3, y: 4, z: 5}", yaml);
-                Assert.DoesNotContain("111", yaml);
-                Assert.DoesNotContain("222", yaml);
-                Assert.DoesNotContain("333", yaml);
+                Assert.DoesNotContain("m_LocalPosition: {x: 111, y: 222, z: 333}", yaml);
             }
             finally
             {
@@ -254,9 +254,7 @@ namespace UnityEngine.Tests
                 Assert.NotNull(entry.SnapshotFile);
                 string yaml = File.ReadAllText(entry.SnapshotFile);
                 Assert.Contains("m_LocalPosition: {x: 3, y: 4, z: 5}", yaml);
-                Assert.DoesNotContain("444", yaml);
-                Assert.DoesNotContain("555", yaml);
-                Assert.DoesNotContain("777", yaml);
+                Assert.DoesNotContain("m_LocalPosition: {x: 444, y: 555, z: 777}", yaml);
             }
             finally
             {
@@ -291,8 +289,7 @@ namespace UnityEngine.Tests
 
             Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
             string savedText = File.ReadAllText(Path.Combine(m_Project, prefabPath));
-            Assert.Contains("12", savedText);
-            Assert.Contains("34", savedText);
+            Assert.Contains("m_LocalPosition: {x: 12, y: 34, z: 56}", savedText);
 
             // Case 2 (control): autoSave = false -> dirty edits are NOT auto-saved on domain reload.
             StageNavigationManager.instance.autoSave = false;
@@ -313,7 +310,8 @@ namespace UnityEngine.Tests
             }
 
             string afterDisabledReload = File.ReadAllText(Path.Combine(m_Project, prefabPath));
-            Assert.DoesNotContain("777", afterDisabledReload);
+            Assert.Contains("m_LocalPosition: {x: 12, y: 34, z: 56}", afterDisabledReload);
+            Assert.DoesNotContain("m_LocalPosition: {x: 777, y: 888, z: 999}", afterDisabledReload);
         }
 
         [Fact]
@@ -588,7 +586,8 @@ namespace UnityEngine.Tests
             Assert.False(EditorGuiNativeBridge.HasActiveAnimPreviewForTests);
             Assert.Equal(new Vector3(2f, 3f, 4f), root.transform.localPosition);
             string savedText = File.ReadAllText(Path.Combine(m_Project, prefabPath));
-            Assert.DoesNotContain("555", savedText);
+            Assert.Contains("m_LocalPosition: {x: 2, y: 3, z: 4}", savedText);
+            Assert.DoesNotContain("m_LocalPosition: {x: 555, y: 666, z: 777}", savedText);
         }
 
         [Fact]
@@ -609,7 +608,7 @@ namespace UnityEngine.Tests
             using var play1 = ExecMcp("play_enter", new { disableDomainReload = true });
             Assert.True(play1.RootElement.GetProperty("ok").GetBoolean(), play1.RootElement.ToString());
             Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
-            Assert.Contains("111", File.ReadAllText(Path.Combine(m_Project, prefabPath)));
+            Assert.Contains("m_LocalPosition: {x: 111, y: 222, z: 333}", File.ReadAllText(Path.Combine(m_Project, prefabPath)));
             using var stop1 = ExecMcp("play_stop", new { });
             Assert.True(stop1.RootElement.GetProperty("ok").GetBoolean(), stop1.RootElement.ToString());
 
@@ -625,7 +624,9 @@ namespace UnityEngine.Tests
             using var play2 = ExecMcp("play_enter", new { disableDomainReload = true });
             Assert.True(play2.RootElement.GetProperty("ok").GetBoolean(), play2.RootElement.ToString());
             Assert.Null(PrefabStageUtility.GetCurrentPrefabStage());
-            Assert.DoesNotContain("888", File.ReadAllText(Path.Combine(m_Project, prefabPath)));
+            string afterPlay2 = File.ReadAllText(Path.Combine(m_Project, prefabPath));
+            Assert.Contains("m_LocalPosition: {x: 111, y: 222, z: 333}", afterPlay2);
+            Assert.DoesNotContain("m_LocalPosition: {x: 888, y: 999, z: 444}", afterPlay2);
             using var stop2 = ExecMcp("play_stop", new { });
             Assert.True(stop2.RootElement.GetProperty("ok").GetBoolean(), stop2.RootElement.ToString());
         }
@@ -651,8 +652,8 @@ namespace UnityEngine.Tests
             using var saveDoc = ExecMcp("prefab_edit_save", new { });
             Assert.True(saveDoc.RootElement.GetProperty("ok").GetBoolean(), saveDoc.RootElement.ToString());
             Assert.Equal(pathB, saveDoc.RootElement.GetProperty("result").GetProperty("assetPath").GetString());
-            Assert.Contains("42", File.ReadAllText(Path.Combine(m_Project, pathB)));
-            Assert.DoesNotContain("42", File.ReadAllText(Path.Combine(m_Project, pathA)));
+            Assert.Contains("m_LocalPosition: {x: 42, y: 43, z: 44}", File.ReadAllText(Path.Combine(m_Project, pathB)));
+            Assert.DoesNotContain("m_LocalPosition: {x: 42, y: 43, z: 44}", File.ReadAllText(Path.Combine(m_Project, pathA)));
         }
     }
 }
