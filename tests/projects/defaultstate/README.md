@@ -1351,3 +1351,8 @@ Assigning positive asset instance IDs to built-in shaders returned by `Shader.Fi
 `TextCore.Text` rows, shifting the two queued `TextCore.Text` `instanceID` entries
 in `debt.json` by `+8` (`-25374 -> -25366` for `FontAsset` and `-25400 -> -25392`
 for `SpriteAsset`) with no inventory or reference row changes.
+
+One additional negative runtime instance ID allocation prior to the `TextCore.Text`
+rows shifts the two queued `TextCore.Text` `instanceID` entries in `debt.json` by
+`-2` (`-25366 -> -25368` for `FontAsset` and `-25392 -> -25394` for `SpriteAsset`,
+preserving the 26-step spacing) with no inventory or reference row changes.
