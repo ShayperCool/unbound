@@ -43,9 +43,13 @@ namespace UnityEngine.Tests
     {
         const float Dt = 0.02f;
         readonly List<GameObject> m_Made = new List<GameObject>();
+        readonly bool m_ReuseCollisionCallbacks;
 
         public Physics2DTests()
         {
+            // These tests retain Collision2D objects after their callbacks.
+            m_ReuseCollisionCallbacks = Physics2D.reuseCollisionCallbacks;
+            Physics2D.reuseCollisionCallbacks = false;
             Physics2D.gravity = new Vector2(0f, -9.81f);
             Physics2D.queriesHitTriggers = true;
             Physics2D.queriesStartInColliders = true;
@@ -61,6 +65,7 @@ namespace UnityEngine.Tests
             foreach (var go in m_Made)
                 if (go != null) Object.DestroyImmediate(go);
             Physics2D.Simulate(Dt); // flush the exits of what was destroyed
+            Physics2D.reuseCollisionCallbacks = m_ReuseCollisionCallbacks;
         }
 
         GameObject Make(string name, Vector2 position)

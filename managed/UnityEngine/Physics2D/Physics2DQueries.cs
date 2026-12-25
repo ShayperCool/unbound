@@ -95,9 +95,82 @@ namespace Unbound.Runtime
             }
         }
 
-        static List<Fixture> FixturesIn(AABB aabb)
+        static readonly Comparison<(float Distance, int Index, RaycastHit2D Hit)> s_CompareOrderedHit =
+            static (a, b) => a.Distance != b.Distance ? a.Distance.CompareTo(b.Distance) : a.Index.CompareTo(b.Index);
+        static readonly Comparison<(float Z, int Index, Collider2D C)> s_CompareOrderedCollider =
+            static (a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) : a.Index.CompareTo(b.Index);
+        static readonly Comparison<RaycastHit2D> s_CompareHitDistance =
+            static (a, b) => a.distance.CompareTo(b.distance);
+
+        sealed class QueryScratch
         {
-            var query = new AabbQuery();
+            internal readonly AabbQuery Aabb = new AabbQuery();
+            internal readonly AabbQuery AabbWithChildren = new AabbQuery(true);
+            internal readonly RayQuery Ray = new RayQuery();
+            internal readonly Dictionary<Collider2D, RaycastHit2D> Best = new Dictionary<Collider2D, RaycastHit2D>(ReferenceComparer.Instance);
+            internal readonly HashSet<Collider2D> Seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
+            internal readonly HashSet<Collider2D> Exclude = new HashSet<Collider2D>(ReferenceComparer.Instance);
+            internal readonly HashSet<Collider2D> Skipped = new HashSet<Collider2D>(ReferenceComparer.Instance);
+            internal readonly List<RaycastHit2D> Hits = new List<RaycastHit2D>();
+            internal readonly List<(float Distance, int Index, RaycastHit2D Hit)> OrderedHits = new List<(float, int, RaycastHit2D)>();
+            internal readonly List<Collider2D> Colliders = new List<Collider2D>();
+            internal readonly List<(float Z, int Index, Collider2D C)> OrderedColliders = new List<(float, int, Collider2D)>();
+            internal readonly CircleShape Circle = new CircleShape();
+            internal readonly PolygonShape Box = new PolygonShape();
+
+            internal void Clear()
+            {
+                Aabb.Clear();
+                AabbWithChildren.Clear();
+                Ray.Hits.Clear();
+                Best.Clear();
+                Seen.Clear();
+                Exclude.Clear();
+                Skipped.Clear();
+                Hits.Clear();
+                OrderedHits.Clear();
+                Colliders.Clear();
+                OrderedColliders.Clear();
+            }
+        }
+
+        [ThreadStatic] static Stack<QueryScratch> s_ScratchPool;
+        [ThreadStatic] static B2[] s_SinglePoint;
+
+        static QueryScratch RentScratch()
+        {
+            var pool = s_ScratchPool;
+            if (pool != null && pool.Count > 0) return pool.Pop();
+            return new QueryScratch();
+        }
+
+        static void ReturnScratch(QueryScratch scratch)
+        {
+            scratch.Clear();
+            var pool = s_ScratchPool ??= new Stack<QueryScratch>(4);
+            if (pool.Count < 8) pool.Push(scratch);
+        }
+
+        static CircleShape PrepareCircle(QueryScratch scratch, float radius)
+        {
+            var circle = scratch.Circle;
+            circle.Position = default;
+            circle.Radius = Mathf.Max(radius, 0f);
+            return circle;
+        }
+
+        static PolygonShape PrepareBox(QueryScratch scratch, Vector2 size)
+        {
+            var box = scratch.Box;
+            box.Radius = B2Settings.PolygonRadius;
+            float min = B2Settings.LinearSlop;
+            box.SetAsBox(Mathf.Max(Mathf.Abs(size.x) * 0.5f, min), Mathf.Max(Mathf.Abs(size.y) * 0.5f, min));
+            return box;
+        }
+
+        static List<Fixture> FixturesIn(AabbQuery query, AABB aabb)
+        {
+            query.Clear();
             QueryWorld.QueryAABB(query, aabb);
             return query.Found;
         }
@@ -121,40 +194,67 @@ namespace Unbound.Runtime
             if (!best.TryGetValue(hit.collider, out var current) || hit.distance < current.distance) best[hit.collider] = hit;
         }
 
-        static List<RaycastHit2D> Sorted(Dictionary<Collider2D, RaycastHit2D> best)
+        static void SortBestInto(Dictionary<Collider2D, RaycastHit2D> best, List<(float Distance, int Index, RaycastHit2D Hit)> ordered, List<RaycastHit2D> into)
         {
-            var list = new List<RaycastHit2D>(best.Values);
-            // Stable by distance.
-            var keyed = new List<(float Distance, int Index, RaycastHit2D Hit)>(list.Count);
-            for (int i = 0; i < list.Count; i++) keyed.Add((list[i].distance, i, list[i]));
-            keyed.Sort((a, b) => a.Distance != b.Distance ? a.Distance.CompareTo(b.Distance) : a.Index.CompareTo(b.Index));
-            for (int i = 0; i < keyed.Count; i++) list[i] = keyed[i].Hit;
-            return list;
+            into.Clear();
+            int count = best.Count;
+            if (count == 0) return;
+            if (count == 1)
+            {
+                foreach (var hit in best.Values) into.Add(hit);
+                return;
+            }
+            ordered.Clear();
+            int index = 0;
+            foreach (var hit in best.Values) ordered.Add((hit.distance, index++, hit));
+            ordered.Sort(s_CompareOrderedHit);
+            for (int i = 0; i < ordered.Count; i++) into.Add(ordered[i].Hit);
         }
+
+        static RaycastHit2D BestFirst(Dictionary<Collider2D, RaycastHit2D> best)
+        {
+            RaycastHit2D closest = default;
+            bool has = false;
+            foreach (var hit in best.Values)
+            {
+                if (!has || hit.distance < closest.distance)
+                {
+                    closest = hit;
+                    has = true;
+                }
+            }
+            return closest;
+        }
+
+        static RaycastHit2D[] HitsToArray(List<RaycastHit2D> hits) => hits.Count > 0 ? hits.ToArray() : Array.Empty<RaycastHit2D>();
+
+        static Collider2D[] CollidersToArray(List<Collider2D> colliders) => colliders.Count > 0 ? colliders.ToArray() : Array.Empty<Collider2D>();
 
         // ------------------------------------------------------------------ rays
 
-        internal static List<RaycastHit2D> Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter)
+        static void CollectRaycastBest(QueryScratch scratch, Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter, Collider2D exclude = null)
         {
             W.PrepareQuery();
-            var best = new Dictionary<Collider2D, RaycastHit2D>(ReferenceComparer.Instance);
+            var best = scratch.Best;
             if (float.IsNaN(distance) || distance < 0f) distance = 0f;
             var dir = direction.normalized;
             float length = Reach(origin, distance, 0f);
             float fractionScale = float.IsInfinity(distance) ? length : distance;
 
             // Colliders the ray starts in.
-            var inside = new HashSet<Collider2D>(ReferenceComparer.Instance);
+            var inside = scratch.Seen;
             var pointBox = new AABB(W.ToB2(origin) - new B2(1e-4f), W.ToB2(origin) + new B2(1e-4f));
-            foreach (var f in FixturesIn(pointBox))
+            var found = FixturesIn(scratch.Aabb, pointBox);
+            for (int i = 0; i < found.Count; i++)
             {
+                var f = found[i];
                 var c = f.UserData as Collider2D;
                 if (c == null) continue;
                 bool containsOrigin = f.Shape is ChainShape chain
                     ? chain.ContainsRayOrigin(f.Body.GetTransform(), W.ToB2(origin)) : f.TestPoint(W.ToB2(origin));
                 if (!containsOrigin) continue;
                 inside.Add(c);
-                if (!Physics2D.s_QueriesStartInColliders || !Passes(c, filter)) continue;
+                if (ReferenceEquals(c, exclude) || !Physics2D.s_QueriesStartInColliders || !Passes(c, filter)) continue;
                 var normal = -dir;
                 if (filter.IsFilteringNormalAngle(normal)) continue;
                 Keep(best, new RaycastHit2D(c, origin, normal, 0f, 0f, origin));
@@ -162,12 +262,15 @@ namespace Unbound.Runtime
 
             if (dir != Vector2.zero && length > 0f)
             {
-                var query = new RayQuery();
+                var query = scratch.Ray;
+                query.Hits.Clear();
                 QueryWorld.RayCast(query, W.ToB2(origin), W.ToB2(origin + dir * length));
-                foreach (var (fixture, fraction, b2Normal) in query.Hits)
+                var rayHits = query.Hits;
+                for (int i = 0; i < rayHits.Count; i++)
                 {
+                    var (fixture, fraction, b2Normal) = rayHits[i];
                     var c = fixture.UserData as Collider2D;
-                    if (c == null || inside.Contains(c) || !Passes(c, filter)) continue;
+                    if (c == null || ReferenceEquals(c, exclude) || inside.Contains(c) || !Passes(c, filter)) continue;
                     var normal = W.ToUnity(b2Normal);
                     if (filter.IsFilteringNormalAngle(normal)) continue;
                     float hitDistance = fraction * length;
@@ -175,12 +278,56 @@ namespace Unbound.Runtime
                     Keep(best, new RaycastHit2D(c, point, normal, hitDistance, fractionScale > 0f ? hitDistance / fractionScale : 0f, point));
                 }
             }
-            return Sorted(best);
         }
 
-        static readonly AabbQuery s_RayIntersectionQuery = new AabbQuery();
-        static readonly HashSet<Collider2D> s_RayIntersectionSeen = new HashSet<Collider2D>(ReferenceComparer.Instance);
-        static bool s_InRayIntersection;
+        internal static RaycastHit2D RaycastFirst(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                CollectRaycastBest(scratch, origin, direction, distance, filter);
+                return BestFirst(scratch.Best);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static RaycastHit2D[] RaycastToArray(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                CollectRaycastBest(scratch, origin, direction, distance, filter);
+                SortBestInto(scratch.Best, scratch.OrderedHits, scratch.Hits);
+                return HitsToArray(scratch.Hits);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int RaycastNonAlloc(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results, Collider2D exclude = null)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                CollectRaycastBest(scratch, origin, direction, distance, filter, exclude);
+                SortBestInto(scratch.Best, scratch.OrderedHits, scratch.Hits);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int RaycastInto(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results, Collider2D exclude = null)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                CollectRaycastBest(scratch, origin, direction, distance, filter, exclude);
+                SortBestInto(scratch.Best, scratch.OrderedHits, scratch.Hits);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
 
         /// <summary>Closest hit of a 3D ray against 2D colliders, without per-call allocations.</summary>
         internal static RaycastHit2D GetRayIntersectionFirst(Ray ray, float distance, int layerMask)
@@ -194,27 +341,12 @@ namespace Unbound.Runtime
             var end = origin + dir * length;
             var lower = new Vector2(Mathf.Min(origin.x, end.x), Mathf.Min(origin.y, end.y));
             var upper = new Vector2(Mathf.Max(origin.x, end.x), Mathf.Max(origin.y, end.y));
-            bool useScratch = !s_InRayIntersection;
-            AabbQuery query;
-            HashSet<Collider2D> seen;
-            if (useScratch)
-            {
-                s_InRayIntersection = true;
-                query = s_RayIntersectionQuery;
-                seen = s_RayIntersectionSeen;
-                query.Clear();
-                seen.Clear();
-            }
-            else
-            {
-                query = new AabbQuery();
-                seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
-            }
+            var scratch = RentScratch();
             try
             {
-                world.QueryAABB(query, new AABB(W.ToB2(lower), W.ToB2(upper)));
-                var found = query.Found;
+                var found = FixturesIn(scratch.Aabb, new AABB(W.ToB2(lower), W.ToB2(upper)));
                 if (found.Count == 0) return default;
+                var seen = scratch.Seen;
                 RaycastHit2D best = default;
                 bool hasBest = false;
                 float bestDist = float.PositiveInfinity;
@@ -250,35 +382,28 @@ namespace Unbound.Runtime
                 }
                 return best;
             }
-            finally
-            {
-                if (useScratch)
-                {
-                    query.Clear();
-                    seen.Clear();
-                    s_InRayIntersection = false;
-                }
-            }
+            finally { ReturnScratch(scratch); }
         }
 
-        /// <summary>A 3D ray against the colliders, each in the XY plane at its own depth: the hits
-        /// in order along the ray.</summary>
-        internal static List<RaycastHit2D> GetRayIntersection(Ray ray, float distance, int layerMask)
+        static void PopulateRayIntersection(QueryScratch scratch, Ray ray, float distance, int layerMask)
         {
             W.PrepareQuery();
-            var hits = new List<RaycastHit2D>();
+            var hits = scratch.Hits;
+            var world = QueryWorld;
+            if (world.BodyCount == 0 || float.IsNaN(distance) || distance < 0f || layerMask == 0) return;
             var dir = ray.direction.normalized;
             var origin = ray.origin;
-            if (float.IsNaN(distance) || distance < 0f) return hits;
             float length = float.IsInfinity(distance) ? 1e5f : distance;
             var end = origin + dir * length;
             var lower = new Vector2(Mathf.Min(origin.x, end.x), Mathf.Min(origin.y, end.y));
             var upper = new Vector2(Mathf.Max(origin.x, end.x), Mathf.Max(origin.y, end.y));
-            var seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
-            foreach (var f in FixturesIn(new AABB(W.ToB2(lower), W.ToB2(upper))))
+            var seen = scratch.Seen;
+            var found = FixturesIn(scratch.Aabb, new AABB(W.ToB2(lower), W.ToB2(upper)));
+            Vector2 normal2D = -new Vector2(dir.x, dir.y).normalized;
+            for (int i = 0; i < found.Count; i++)
             {
-                var c = f.UserData as Collider2D;
-                if (c == null || c.m_Destroyed || seen.Contains(c)) continue;
+                var c = found[i].UserData as Collider2D;
+                if (c == null || c.m_Destroyed || !seen.Add(c)) continue;
                 if ((layerMask & (1 << c.m_GameObject.m_Layer)) == 0) continue;
                 if (c.m_IsTrigger && !Physics2D.s_QueriesHitTriggers) continue;
                 float z = c.m_GameObject.m_Transform.position.z;
@@ -295,25 +420,240 @@ namespace Unbound.Runtime
                 if (t < 0f || t > length) continue;
                 var p = origin + dir * t;
                 bool hit = false;
-                foreach (var g in c.m_Fixtures)
-                    if (g.TestPoint(new B2(p.x, p.y))) { hit = true; break; }
+                var fixtures = c.m_Fixtures;
+                for (int j = 0; j < fixtures.Count; j++)
+                    if (fixtures[j].TestPoint(new B2(p.x, p.y))) { hit = true; break; }
                 if (!hit) continue;
-                seen.Add(c);
-                hits.Add(new RaycastHit2D(c, new Vector2(p.x, p.y), -new Vector2(dir.x, dir.y).normalized, t, length > 0f ? t / length : 0f, new Vector2(p.x, p.y)));
+                var pt = new Vector2(p.x, p.y);
+                hits.Add(new RaycastHit2D(c, pt, normal2D, t, length > 0f ? t / length : 0f, pt));
             }
-            hits.Sort((a, b) => a.distance.CompareTo(b.distance));
-            return hits;
+            if (hits.Count > 1) hits.Sort(s_CompareHitDistance);
+        }
+
+        internal static RaycastHit2D[] GetRayIntersectionToArray(Ray ray, float distance, int layerMask)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                PopulateRayIntersection(scratch, ray, distance, layerMask);
+                return HitsToArray(scratch.Hits);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int GetRayIntersectionNonAlloc(Ray ray, RaycastHit2D[] results, float distance, int layerMask)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateRayIntersection(scratch, ray, distance, layerMask);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int GetRayIntersectionInto(Ray ray, float distance, List<RaycastHit2D> results, int layerMask)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateRayIntersection(scratch, ray, distance, layerMask);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
         }
 
         // ------------------------------------------------------------------ shape casts
 
-        /// <summary>Casts a shape placed at <paramref name="pose"/> along a direction.</summary>
-        internal static List<RaycastHit2D> ShapeCast(B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter)
+        static void PopulateShapeCast(QueryScratch scratch, B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter)
         {
             W.PrepareQuery();
-            var best = new Dictionary<Collider2D, RaycastHit2D>(ReferenceComparer.Instance);
-            CastShape(shape, pose, direction, distance, filter, best, null, null, new HashSet<Collider2D>(ReferenceComparer.Instance));
-            return Sorted(best);
+            CastShape(shape, pose, direction, distance, filter, scratch.Best, null, null, scratch.Skipped, 0, scratch.AabbWithChildren);
+            SortBestInto(scratch.Best, scratch.OrderedHits, scratch.Hits);
+        }
+
+        internal static RaycastHit2D ShapeCastFirst(B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                CastShape(shape, pose, direction, distance, filter, scratch.Best, null, null, scratch.Skipped, 0, scratch.AabbWithChildren);
+                return BestFirst(scratch.Best);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static RaycastHit2D[] ShapeCastToArray(B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, shape, pose, direction, distance, filter);
+                return HitsToArray(scratch.Hits);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int ShapeCastNonAlloc(B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, shape, pose, direction, distance, filter);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int ShapeCastInto(B2Shape shape, B2Transform pose, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, shape, pose, direction, distance, filter);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static RaycastHit2D CircleCastFirst(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                CastShape(PrepareCircle(scratch, radius), new B2Transform(W.ToB2(origin), 0f), direction, distance, filter, scratch.Best, null, null, scratch.Skipped, 0, scratch.AabbWithChildren);
+                return BestFirst(scratch.Best);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static RaycastHit2D[] CircleCastToArray(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, PrepareCircle(scratch, radius), new B2Transform(W.ToB2(origin), 0f), direction, distance, filter);
+                return HitsToArray(scratch.Hits);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, PrepareCircle(scratch, radius), new B2Transform(W.ToB2(origin), 0f), direction, distance, filter);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int CircleCastInto(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, PrepareCircle(scratch, radius), new B2Transform(W.ToB2(origin), 0f), direction, distance, filter);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static RaycastHit2D BoxCastFirst(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                CastShape(PrepareBox(scratch, size), new B2Transform(W.ToB2(origin), angle * Mathf.Deg2Rad), direction, distance, filter, scratch.Best, null, null, scratch.Skipped, 0, scratch.AabbWithChildren);
+                return BestFirst(scratch.Best);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static RaycastHit2D[] BoxCastToArray(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, PrepareBox(scratch, size), new B2Transform(W.ToB2(origin), angle * Mathf.Deg2Rad), direction, distance, filter);
+                return HitsToArray(scratch.Hits);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, PrepareBox(scratch, size), new B2Transform(W.ToB2(origin), angle * Mathf.Deg2Rad), direction, distance, filter);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int BoxCastInto(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateShapeCast(scratch, PrepareBox(scratch, size), new B2Transform(W.ToB2(origin), angle * Mathf.Deg2Rad), direction, distance, filter);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        static void PopulateCastSingleCollider(QueryScratch scratch, Collider2D collider, B2Transform? pose, Vector2 direction, float distance, ContactFilter2D filter, Rigidbody2D ignoreBody, bool ignoreSameBody)
+        {
+            using var target = InSpaceOf(collider);
+            W.PrepareQuery();
+            scratch.Exclude.Add(collider);
+            var fixtures = collider.m_Fixtures;
+            for (int fIdx = 0; fIdx < fixtures.Count; fIdx++)
+            {
+                var f = fixtures[fIdx];
+                var xf = pose ?? f.Body.GetTransform();
+                var ignoreB2Body = ignoreSameBody && W.MeasuredCastContacts ? f.Body : null;
+                for (int child = 0; child < f.Shape.GetChildCount(); child++)
+                    CastShape(f.Shape, xf, direction, distance, filter, scratch.Best, scratch.Exclude, ignoreBody, scratch.Skipped, child, scratch.AabbWithChildren, ignoreB2Body);
+            }
+            SortBestInto(scratch.Best, scratch.OrderedHits, scratch.Hits);
+        }
+
+        internal static int CastColliderNonAlloc(Collider2D collider, B2Transform? pose, Vector2 direction, float distance, ContactFilter2D filter, Rigidbody2D ignoreBody, bool ignoreSameBody, RaycastHit2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateCastSingleCollider(scratch, collider, pose, direction, distance, filter, ignoreBody, ignoreSameBody);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int CastColliderInto(Collider2D collider, B2Transform? pose, Vector2 direction, float distance, ContactFilter2D filter, Rigidbody2D ignoreBody, bool ignoreSameBody, List<RaycastHit2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateCastSingleCollider(scratch, collider, pose, direction, distance, filter, ignoreBody, ignoreSameBody);
+                return CopyHits(scratch.Hits, results);
+            }
+            finally { ReturnScratch(scratch); }
         }
 
         /// <summary>Casts the shapes of colliders (at their bodies, or at <paramref name="pose"/>):
@@ -336,10 +676,7 @@ namespace Unbound.Runtime
                         CastShape(f.Shape, xf, direction, distance, filter, scratch.Best, scratch.Exclude, ignoreBody, scratch.Skipped, child, scratch.Query, ignoreB2Body);
                 }
             }
-            int index = 0;
-            foreach (var hit in scratch.Best.Values) scratch.Ordered.Add((hit.distance, index++, hit));
-            scratch.Ordered.Sort((a, b) => a.Distance != b.Distance ? a.Distance.CompareTo(b.Distance) : a.Index.CompareTo(b.Index));
-            foreach (var entry in scratch.Ordered) scratch.Hits.Add(entry.Hit);
+            SortBestInto(scratch.Best, scratch.Ordered, scratch.Hits);
             return scratch.Hits;
         }
 
@@ -516,38 +853,297 @@ namespace Unbound.Runtime
 
         // ------------------------------------------------------------------ overlaps
 
-        static List<Collider2D> ByDepth(List<Collider2D> colliders)
+        static void SortByDepth(List<Collider2D> colliders, List<(float Z, int Index, Collider2D C)> ordered)
         {
-            var keyed = new List<(float Z, int Index, Collider2D C)>(colliders.Count);
-            for (int i = 0; i < colliders.Count; i++) keyed.Add((colliders[i].m_GameObject.m_Transform.position.z, i, colliders[i]));
-            keyed.Sort((a, b) => a.Z != b.Z ? a.Z.CompareTo(b.Z) : a.Index.CompareTo(b.Index));
-            for (int i = 0; i < keyed.Count; i++) colliders[i] = keyed[i].C;
-            return colliders;
+            int count = colliders.Count;
+            if (count <= 1) return;
+            ordered.Clear();
+            for (int i = 0; i < count; i++) ordered.Add((colliders[i].m_GameObject.m_Transform.position.z, i, colliders[i]));
+            ordered.Sort(s_CompareOrderedCollider);
+            for (int i = 0; i < count; i++) colliders[i] = ordered[i].C;
         }
 
-        internal static List<Collider2D> OverlapPoint(Vector2 point, ContactFilter2D filter)
+        static Collider2D FirstByDepth(List<Collider2D> colliders)
+        {
+            int count = colliders.Count;
+            if (count == 0) return null;
+            var best = colliders[0];
+            if (count == 1) return best;
+            float bestZ = best.m_GameObject.m_Transform.position.z;
+            for (int i = 1; i < count; i++)
+            {
+                var c = colliders[i];
+                float z = c.m_GameObject.m_Transform.position.z;
+                if (z < bestZ) { best = c; bestZ = z; }
+            }
+            return best;
+        }
+
+        static void CollectOverlapPoint(QueryScratch scratch, Vector2 point, ContactFilter2D filter)
         {
             W.PrepareQuery();
-            var result = new List<Collider2D>();
-            var seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
+            var result = scratch.Colliders;
+            var seen = scratch.Seen;
             var p = W.ToB2(point);
-            foreach (var f in FixturesIn(new AABB(p - new B2(1e-4f), p + new B2(1e-4f))))
+            var found = FixturesIn(scratch.Aabb, new AABB(p - new B2(1e-4f), p + new B2(1e-4f)));
+            for (int i = 0; i < found.Count; i++)
             {
+                var f = found[i];
                 var c = f.UserData as Collider2D;
                 if (c == null || seen.Contains(c) || !Passes(c, filter) || !f.TestPoint(p)) continue;
                 seen.Add(c);
                 result.Add(c);
             }
-            return ByDepth(result);
         }
 
-        internal static List<Collider2D> OverlapShape(B2Shape shape, B2Transform pose, ContactFilter2D filter)
+        internal static Collider2D OverlapPointFirst(Vector2 point, ContactFilter2D filter)
         {
+            var scratch = RentScratch();
+            try
+            {
+                CollectOverlapPoint(scratch, point, filter);
+                return FirstByDepth(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D[] OverlapPointToArray(Vector2 point, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                CollectOverlapPoint(scratch, point, filter);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CollidersToArray(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapPointNonAlloc(Vector2 point, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                CollectOverlapPoint(scratch, point, filter);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapPointInto(Vector2 point, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                CollectOverlapPoint(scratch, point, filter);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D OverlapShapeFirst(B2Shape shape, B2Transform pose, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(shape, pose, filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                return FirstByDepth(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D[] OverlapShapeToArray(B2Shape shape, B2Transform pose, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(shape, pose, filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CollidersToArray(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapShapeNonAlloc(B2Shape shape, B2Transform pose, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(shape, pose, filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapShapeInto(B2Shape shape, B2Transform pose, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(shape, pose, filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D OverlapCircleFirst(Vector2 point, float radius, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareCircle(scratch, radius), new B2Transform(W.ToB2(point), 0f), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                return FirstByDepth(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D[] OverlapCircleToArray(Vector2 point, float radius, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareCircle(scratch, radius), new B2Transform(W.ToB2(point), 0f), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CollidersToArray(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapCircleNonAlloc(Vector2 point, float radius, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareCircle(scratch, radius), new B2Transform(W.ToB2(point), 0f), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapCircleInto(Vector2 point, float radius, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareCircle(scratch, radius), new B2Transform(W.ToB2(point), 0f), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D OverlapBoxFirst(Vector2 point, Vector2 size, float angle, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareBox(scratch, size), new B2Transform(W.ToB2(point), angle * Mathf.Deg2Rad), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                return FirstByDepth(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static Collider2D[] OverlapBoxToArray(Vector2 point, Vector2 size, float angle, ContactFilter2D filter)
+        {
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareBox(scratch, size), new B2Transform(W.ToB2(point), angle * Mathf.Deg2Rad), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CollidersToArray(scratch.Colliders);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapBoxNonAlloc(Vector2 point, Vector2 size, float angle, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareBox(scratch, size), new B2Transform(W.ToB2(point), angle * Mathf.Deg2Rad), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapBoxInto(Vector2 point, Vector2 size, float angle, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                W.PrepareQuery();
+                Overlap(PrepareBox(scratch, size), new B2Transform(W.ToB2(point), angle * Mathf.Deg2Rad), filter, scratch.Seen, scratch.Colliders, null, null, 0, scratch.AabbWithChildren);
+                SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        static void PopulateOverlapSingleCollider(QueryScratch scratch, Collider2D collider, B2Transform? pose, ContactFilter2D filter)
+        {
+            using var target = InSpaceOf(collider);
             W.PrepareQuery();
-            var result = new List<Collider2D>();
-            var seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
-            Overlap(shape, pose, filter, seen, result, null, null);
-            return ByDepth(result);
+            scratch.Exclude.Add(collider);
+            var fixtures = collider.m_Fixtures;
+            for (int fIdx = 0; fIdx < fixtures.Count; fIdx++)
+            {
+                var f = fixtures[fIdx];
+                var xf = pose ?? f.Body.GetTransform();
+                for (int child = 0; child < f.Shape.GetChildCount(); child++)
+                    Overlap(f.Shape, xf, filter, scratch.Seen, scratch.Colliders, scratch.Exclude, collider.m_AttachedBody, child, scratch.AabbWithChildren);
+            }
+            SortByDepth(scratch.Colliders, scratch.OrderedColliders);
+        }
+
+        internal static int OverlapColliderNonAlloc(Collider2D collider, B2Transform? pose, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (collider == null) throw new ArgumentNullException(nameof(collider));
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateOverlapSingleCollider(scratch, collider, pose, filter);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
+        }
+
+        internal static int OverlapColliderInto(Collider2D collider, B2Transform? pose, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (collider == null) throw new ArgumentNullException(nameof(collider));
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            var scratch = RentScratch();
+            try
+            {
+                PopulateOverlapSingleCollider(scratch, collider, pose, filter);
+                return CopyColliders(scratch.Colliders, results);
+            }
+            finally { ReturnScratch(scratch); }
         }
 
         internal static List<Collider2D> OverlapColliders(IEnumerable<Collider2D> colliders, B2Transform? pose, ContactFilter2D filter, Rigidbody2D ignoreBody)
@@ -557,28 +1153,35 @@ namespace Unbound.Runtime
             using var target = InSpaceOf(first);
             W.PrepareQuery();
             var result = new List<Collider2D>();
-            var seen = new HashSet<Collider2D>(ReferenceComparer.Instance);
-            var exclude = new HashSet<Collider2D>(ReferenceComparer.Instance);
-            foreach (var c in colliders) exclude.Add(c);
-            foreach (var c in colliders)
-                foreach (var f in c.m_Fixtures)
-                {
-                    var xf = pose ?? f.Body.GetTransform();
-                    for (int child = 0; child < f.Shape.GetChildCount(); child++)
-                        Overlap(f.Shape, xf, filter, seen, result, exclude, c.m_AttachedBody ?? ignoreBody, child);
-                }
-            return ByDepth(result);
+            var scratch = RentScratch();
+            try
+            {
+                foreach (var c in colliders) scratch.Exclude.Add(c);
+                foreach (var c in colliders)
+                    foreach (var f in c.m_Fixtures)
+                    {
+                        var xf = pose ?? f.Body.GetTransform();
+                        for (int child = 0; child < f.Shape.GetChildCount(); child++)
+                            Overlap(f.Shape, xf, filter, scratch.Seen, result, scratch.Exclude, c.m_AttachedBody ?? ignoreBody, child, scratch.AabbWithChildren);
+                    }
+                SortByDepth(result, scratch.OrderedColliders);
+                return result;
+            }
+            finally { ReturnScratch(scratch); }
         }
 
         static void Overlap(B2Shape shape, B2Transform pose, ContactFilter2D filter, HashSet<Collider2D> seen, List<Collider2D> result,
-            HashSet<Collider2D> exclude, Rigidbody2D ignoreBody, int childIndex = 0)
+            HashSet<Collider2D> exclude, Rigidbody2D ignoreBody, int childIndex = 0, AabbQuery query = null)
         {
             shape.ComputeAABB(out var aabb, pose, childIndex);
-            var query = new AabbQuery(true);
+            query ??= new AabbQuery(true);
+            query.Clear();
             QueryWorld.QueryAABB(query, aabb);
             query.OrderChildren();
-            foreach (var candidate in query.Children)
+            var children = query.Children;
+            for (int i = 0; i < children.Count; i++)
             {
+                var candidate = children[i];
                 var f = candidate.Fixture;
                 var c = f.UserData as Collider2D;
                 if (c == null || seen.Contains(c) || !Passes(c, filter)) continue;
@@ -746,14 +1349,48 @@ namespace Unbound.Runtime
             _ => 1,
         };
 
+        internal static Vector2 ClosestPoint(Vector2 position, Collider2D collider)
+        {
+            W.PrepareQuery();
+            var p = W.ToB2(position);
+            float best = float.PositiveInfinity;
+            var result = position;
+            var ptBuf = s_SinglePoint ??= new B2[1];
+            ptBuf[0] = p;
+            var proxyB = new DistanceProxy();
+            proxyB.Set(ptBuf, 1, 0f);
+            var fixtures = collider.m_Fixtures;
+            for (int i = 0; i < fixtures.Count; i++)
+            {
+                var f = fixtures[i];
+                if (f.TestPoint(p)) return position;
+                var xf = f.Body.GetTransform();
+                for (int child = 0; child < f.Shape.GetChildCount(); child++)
+                {
+                    var input = new DistanceInput { ProxyB = proxyB, TransformA = xf, TransformB = new B2Transform(B2.Zero, 0f), UseRadii = true };
+                    input.ProxyA.Set(f.Shape, child);
+                    var cache = new SimplexCache();
+                    DistanceAlgorithm.Distance(out var output, ref cache, input);
+                    if (output.Distance < best)
+                    {
+                        best = output.Distance;
+                        result = W.ToUnity(output.PointA);
+                    }
+                }
+            }
+            return result;
+        }
+
         internal static Vector2 ClosestPoint(Vector2 position, IEnumerable<Collider2D> colliders)
         {
             W.PrepareQuery();
             var p = W.ToB2(position);
             float best = float.PositiveInfinity;
             var result = position;
+            var ptBuf = s_SinglePoint ??= new B2[1];
+            ptBuf[0] = p;
             var proxyB = new DistanceProxy();
-            proxyB.Set(new[] { p }, 1, 0f);
+            proxyB.Set(ptBuf, 1, 0f);
             foreach (var c in colliders)
             {
                 foreach (var f in c.m_Fixtures)

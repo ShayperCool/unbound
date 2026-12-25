@@ -378,6 +378,7 @@ namespace Unbound.Runtime
             s_MembershipPending = false;
             s_Removing = s_SilentRemoval = s_Dispatching = s_Stepping = false;
             s_Held.Clear();
+            s_ReusedCollision.ClearReferences();
             s_MeasuredSimulation = MeasuredSlide = MeasuredCastContacts = false;
         }
 
@@ -1565,6 +1566,13 @@ namespace Unbound.Runtime
             internal int PointCount;
         }
 
+        internal static List<Pair> ContactPairsOf(Object view)
+        {
+            if (view == null) return null;
+            var space = view is Collider2D collider ? SpaceOf(collider) : view is Rigidbody2D body ? SpaceOf(body) : s_Space;
+            return space.ContactPairs;
+        }
+
         internal static IEnumerable<Pair> PublicContactPairs(Object view)
         {
             if (view == null) yield break;
@@ -1909,18 +1917,29 @@ namespace Unbound.Runtime
         }
 
         static readonly List<ContactPoint2D> s_ScratchContacts = new List<ContactPoint2D>(4);
+        static readonly Collision2D s_ReusedCollision = new Collision2D();
 
         static Collision2D MakeCollision(Pair pair, Collider2D self, Collider2D other, Phase phase, bool flip)
         {
-            var collision = new Collision2D
+            bool reuse = Physics2D.s_ReuseCollisionCallbacks;
+            Collision2D collision;
+            if (reuse)
             {
-                m_CollisionEnabled = true,
-                m_CollisionContacts = Array.Empty<ContactPoint2D>(),
-                m_CollisionCollider = other,
-                m_CollisionOtherCollider = self,
-                m_CollisionRigidbody = other.m_AttachedBody,
-                m_CollisionOtherRigidbody = self.m_AttachedBody,
-            };
+                collision = s_ReusedCollision;
+                collision.ResetForReuse(other, self);
+            }
+            else
+            {
+                collision = new Collision2D
+                {
+                    m_CollisionEnabled = true,
+                    m_CollisionContacts = Array.Empty<ContactPoint2D>(),
+                    m_CollisionCollider = other,
+                    m_CollisionOtherCollider = self,
+                    m_CollisionRigidbody = other.m_AttachedBody,
+                    m_CollisionOtherRigidbody = self.m_AttachedBody,
+                };
+            }
             // Unity's exit messages carry no contacts and no relative velocity.
             if (phase == Phase.Exit) return collision;
             var points = s_ScratchContacts;
@@ -1928,8 +1947,15 @@ namespace Unbound.Runtime
             try
             {
                 bool enabled = CollectContacts(self, other, points);
-                collision.m_CollisionContacts = points.Count > 0 ? points.ToArray() : Array.Empty<ContactPoint2D>();
-                collision.m_CollisionContactCount = points.Count;
+                if (reuse)
+                {
+                    collision.SetContactsFrom(points);
+                }
+                else
+                {
+                    collision.m_CollisionContacts = points.Count > 0 ? points.ToArray() : Array.Empty<ContactPoint2D>();
+                    collision.m_CollisionContactCount = points.Count;
+                }
                 collision.m_CollisionEnabled = enabled;
                 collision.m_CollisionRelativeVelocity = !s_MeasuredSimulation && phase == Phase.Enter && pair.VelocityCaptured
                     ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
@@ -2043,6 +2069,7 @@ namespace Unbound.Runtime
             s_Calls.Clear();
             s_DeliverPool.Clear();
             s_ScratchContacts.Clear();
+            s_ReusedCollision.ClearReferences();
         }
 
         static Func<MonoBehaviour, object, object> LookupCall(Type type, string name, Type argumentType)

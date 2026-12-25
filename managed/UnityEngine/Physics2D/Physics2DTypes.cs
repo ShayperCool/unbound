@@ -192,6 +192,48 @@ namespace UnityEngine
 
         public Collision2D() { }
 
+        internal void ResetForReuse(Collider2D other, Collider2D self)
+        {
+            m_CollisionEnabled = true;
+            m_CollisionCollider = other;
+            m_CollisionOtherCollider = self;
+            m_CollisionRigidbody = other.m_AttachedBody;
+            m_CollisionOtherRigidbody = self.m_AttachedBody;
+            m_CollisionRelativeVelocity = Vector2.zero;
+            m_CollisionContactCache = null;
+            if (m_CollisionContacts != null && m_CollisionContactCount > 0)
+                Array.Clear(m_CollisionContacts, 0, m_CollisionContactCount);
+            m_CollisionContacts ??= Array.Empty<ContactPoint2D>();
+            m_CollisionContactCount = 0;
+        }
+
+        internal void SetContactsFrom(List<ContactPoint2D> points)
+        {
+            int count = points.Count;
+            if (count == 0)
+            {
+                m_CollisionContacts ??= Array.Empty<ContactPoint2D>();
+                m_CollisionContactCount = 0;
+                return;
+            }
+            if (m_CollisionContacts == null || m_CollisionContacts.Length < count)
+                m_CollisionContacts = new ContactPoint2D[Math.Max(4, count)];
+            points.CopyTo(m_CollisionContacts);
+            m_CollisionContactCount = count;
+        }
+
+        internal void ClearReferences()
+        {
+            m_CollisionCollider = null;
+            m_CollisionOtherCollider = null;
+            m_CollisionRigidbody = null;
+            m_CollisionOtherRigidbody = null;
+            m_CollisionContactCache = null;
+            if (m_CollisionContacts != null && m_CollisionContactCount > 0)
+                Array.Clear(m_CollisionContacts, 0, m_CollisionContactCount);
+            m_CollisionContactCount = 0;
+        }
+
         public Collider2D collider => m_CollisionCollider;
         public Collider2D otherCollider => m_CollisionOtherCollider;
         public Rigidbody2D rigidbody => m_CollisionRigidbody;

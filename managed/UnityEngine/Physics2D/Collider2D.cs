@@ -547,19 +547,19 @@ namespace UnityEngine
         public Vector2 ClosestPoint(Vector2 position) => Physics2D.ClosestPoint(position, this);
 
         public int Overlap(ContactFilter2D contactFilter, Collider2D[] results) =>
-            Physics2DQueries.CopyColliders(Physics2DQueries.OverlapColliders(new[] { this }, null, contactFilter, null), results);
+            Physics2DQueries.OverlapColliderNonAlloc(this, null, contactFilter, results);
 
         public int Overlap(List<Collider2D> results) => Overlap(new ContactFilter2D().NoFilter(), results);
 
         public int Overlap(ContactFilter2D contactFilter, List<Collider2D> results) =>
-            Physics2DQueries.CopyColliders(Physics2DQueries.OverlapColliders(new[] { this }, null, contactFilter, null), results);
+            Physics2DQueries.OverlapColliderInto(this, null, contactFilter, results);
 
         public int Overlap(Vector2 position, float angle, List<Collider2D> results) => Overlap(position, angle, new ContactFilter2D().NoFilter(), results);
 
         public int Overlap(Vector2 position, float angle, ContactFilter2D contactFilter, List<Collider2D> results)
         {
             var pose = new Unbound.Box2D.Common.Transform(W.ToB2(position), angle * Mathf.Deg2Rad);
-            return Physics2DQueries.CopyColliders(Physics2DQueries.OverlapColliders(new[] { this }, pose, contactFilter, null), results);
+            return Physics2DQueries.OverlapColliderInto(this, pose, contactFilter, results);
         }
 
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("OverlapCollider has been renamed to Overlap (UnityUpgradable) -> Overlap(*)", false)] public int OverlapCollider(ContactFilter2D contactFilter, Collider2D[] results) => Overlap(contactFilter, results);
@@ -577,20 +577,14 @@ namespace UnityEngine
 
         public int Cast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Cast(direction, contactFilter, results, distance, true);
 
-        public int Cast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance, bool ignoreSiblingColliders)
-        {
-            var hits = Physics2DQueries.CastColliders(new[] { this }, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, null, ignoreSiblingColliders);
-            return Physics2DQueries.CopyHits(hits, results);
-        }
+        public int Cast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance, bool ignoreSiblingColliders) =>
+            Physics2DQueries.CastColliderNonAlloc(this, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, ignoreSiblingColliders, results);
 
         public int Cast(Vector2 direction, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true) =>
             Cast(direction, Physics2D.DefaultCastFilter(m_GameObject), results, distance, ignoreSiblingColliders);
 
-        public int Cast(Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
-        {
-            var hits = Physics2DQueries.CastColliders(new[] { this }, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, null, ignoreSiblingColliders);
-            return Physics2DQueries.CopyHits(hits, results);
-        }
+        public int Cast(Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true) =>
+            Physics2DQueries.CastColliderInto(this, null, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, ignoreSiblingColliders, results);
 
         public int Cast(Vector2 position, float angle, Vector2 direction, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true) =>
             Cast(position, angle, direction, Physics2D.DefaultCastFilter(m_GameObject), results, distance, ignoreSiblingColliders);
@@ -598,8 +592,7 @@ namespace UnityEngine
         public int Cast(Vector2 position, float angle, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity, bool ignoreSiblingColliders = true)
         {
             var pose = new Unbound.Box2D.Common.Transform(W.ToB2(position), angle * Mathf.Deg2Rad);
-            var hits = Physics2DQueries.CastColliders(new[] { this }, pose, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, null, ignoreSiblingColliders);
-            return Physics2DQueries.CopyHits(hits, results);
+            return Physics2DQueries.CastColliderInto(this, pose, direction, distance, contactFilter, ignoreSiblingColliders ? attachedRigidbody : null, ignoreSiblingColliders, results);
         }
 
         public int Raycast(Vector2 direction, RaycastHit2D[] results) => Raycast(direction, results, float.PositiveInfinity, Physics2D.AllLayers, float.NegativeInfinity, float.PositiveInfinity);
@@ -615,24 +608,11 @@ namespace UnityEngine
 
         public int Raycast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results) => Raycast(direction, contactFilter, results, float.PositiveInfinity);
 
-        public int Raycast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance)
-        {
-            var hits = RaycastFromCollider(direction, contactFilter, distance);
-            return Physics2DQueries.CopyHits(hits, results);
-        }
+        public int Raycast(Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) =>
+            Physics2DQueries.RaycastNonAlloc((Vector2)transform.TransformPoint(m_Offset), direction, distance, contactFilter, results, exclude: this);
 
         public int Raycast(Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) =>
-            Physics2DQueries.CopyHits(RaycastFromCollider(direction, contactFilter, distance), results);
-
-        /// <summary>A ray from the collider's position (its offset in world space), ignoring the
-        /// collider itself.</summary>
-        List<RaycastHit2D> RaycastFromCollider(Vector2 direction, ContactFilter2D contactFilter, float distance)
-        {
-            var origin = (Vector2)transform.TransformPoint(m_Offset);
-            var hits = Physics2DQueries.Raycast(origin, direction, distance, contactFilter);
-            hits.RemoveAll(h => ReferenceEquals(h.collider, this));
-            return hits;
-        }
+            Physics2DQueries.RaycastInto((Vector2)transform.TransformPoint(m_Offset), direction, distance, contactFilter, results, exclude: this);
 
         // ------------------------------------------------------------------ serialization
 

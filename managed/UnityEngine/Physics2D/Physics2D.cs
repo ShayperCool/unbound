@@ -372,6 +372,37 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ contacts
 
+        [ThreadStatic] static Stack<List<ContactPoint2D>> s_ContactScratchPool;
+        [ThreadStatic] static Stack<HashSet<Collider2D>> s_ColliderSeenPool;
+
+        static List<ContactPoint2D> RentContactScratch()
+        {
+            var pool = s_ContactScratchPool;
+            if (pool != null && pool.Count > 0) return pool.Pop();
+            return new List<ContactPoint2D>(4);
+        }
+
+        static void ReturnContactScratch(List<ContactPoint2D> list)
+        {
+            list.Clear();
+            var pool = s_ContactScratchPool ??= new Stack<List<ContactPoint2D>>(4);
+            if (pool.Count < 8) pool.Push(list);
+        }
+
+        static HashSet<Collider2D> RentColliderSeen()
+        {
+            var pool = s_ColliderSeenPool;
+            if (pool != null && pool.Count > 0) return pool.Pop();
+            return new HashSet<Collider2D>(Q.ReferenceComparer.Instance);
+        }
+
+        static void ReturnColliderSeen(HashSet<Collider2D> set)
+        {
+            set.Clear();
+            var pool = s_ColliderSeenPool ??= new Stack<HashSet<Collider2D>>(4);
+            if (pool.Count < 8) pool.Push(set);
+        }
+
         static bool PairPasses(W.Pair pair, Collider2D self, ContactFilter2D filter, bool requireEnabled = false)
         {
             var other = ReferenceEquals(pair.A, self) ? pair.B : pair.A;
@@ -381,11 +412,18 @@ namespace UnityEngine
             if (filter.IsFilteringLayerMask(other.m_GameObject) || filter.IsFilteringDepth(other.m_GameObject)) return false;
             if (filter.useNormalAngle && !pair.IsTrigger)
             {
-                var points = new List<ContactPoint2D>();
-                W.CollectContacts(self, other, points);
-                foreach (var p in points)
-                    if ((!requireEnabled || p.enabled) && !filter.IsFilteringNormalAngle(p.normal)) return true;
-                return false;
+                var points = RentContactScratch();
+                try
+                {
+                    W.CollectContacts(self, other, points);
+                    for (int i = 0; i < points.Count; i++)
+                    {
+                        var p = points[i];
+                        if ((!requireEnabled || p.enabled) && !filter.IsFilteringNormalAngle(p.normal)) return true;
+                    }
+                    return false;
+                }
+                finally { ReturnContactScratch(points); }
             }
             return true;
         }
@@ -408,8 +446,15 @@ namespace UnityEngine
         public static bool IsTouching(Collider2D collider, ContactFilter2D contactFilter)
         {
             if (collider == null) return false;
-            foreach (var pair in W.PairsOf(collider))
-                if (PairPasses(pair, collider, contactFilter, requireEnabled: true)) return true;
+            var pairs = W.ContactPairsOf(collider);
+            if (pairs == null) return false;
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                var pair = pairs[i];
+                if (pair.Touching > 0 && (ReferenceEquals(pair.A, collider) || ReferenceEquals(pair.B, collider))
+                    && PairPasses(pair, collider, contactFilter, requireEnabled: true))
+                    return true;
+            }
             return false;
         }
 
@@ -418,68 +463,267 @@ namespace UnityEngine
         public static bool IsTouchingLayers(Collider2D collider, int layerMask)
         {
             if (collider == null) throw new ArgumentNullException(nameof(collider));
-            foreach (var pair in W.PairsOf(collider))
+            var pairs = W.ContactPairsOf(collider);
+            if (pairs == null) return false;
+            for (int i = 0; i < pairs.Count; i++)
             {
-                var other = ReferenceEquals(pair.A, collider) ? pair.B : pair.A;
+                var pair = pairs[i];
+                if (pair.Touching <= 0) continue;
+                Collider2D other;
+                if (ReferenceEquals(pair.A, collider)) other = pair.B;
+                else if (ReferenceEquals(pair.B, collider)) other = pair.A;
+                else continue;
                 if (other != null && !other.m_Destroyed && (layerMask & (1 << other.m_GameObject.m_Layer)) != 0 && W.HasEnabledContact(collider, other)) return true;
             }
             return false;
         }
 
-        static List<ContactPoint2D> ContactPoints(IEnumerable<Collider2D> colliders, Collider2D only, ContactFilter2D filter, Object view = null)
-        {
-            var result = new List<ContactPoint2D>();
-            var points = new List<ContactPoint2D>();
-            var attached = new HashSet<Collider2D>(colliders);
-            foreach (var pair in view != null ? W.PublicContactPairs(view) : PublicColliderPairs(attached))
-            {
-                var self = attached.Contains(pair.A) ? pair.A : pair.B;
-                var other = ReferenceEquals(pair.A, self) ? pair.B : pair.A;
-                if (only != null && !ReferenceEquals(other, only)) continue;
-                if (pair.IsTrigger || !PairPasses(pair, self, filter)) continue;
-                points.Clear();
-                W.CollectContacts(self, other, points);
-                foreach (var p in points)
-                    if (!filter.IsFilteringNormalAngle(p.normal)) result.Add(p);
-            }
-            return result;
-        }
-
-        static IEnumerable<W.Pair> PublicColliderPairs(IEnumerable<Collider2D> colliders)
-        {
-            foreach (var collider in colliders)
-                foreach (var pair in W.PublicContactPairs(collider)) yield return pair;
-        }
-
-        static List<Collider2D> ContactColliders(IEnumerable<Collider2D> colliders, ContactFilter2D filter, Object view = null)
-        {
-            var result = new List<Collider2D>();
-            var attached = new HashSet<Collider2D>(colliders);
-            foreach (var pair in view != null ? W.PublicContactPairs(view) : PublicColliderPairs(attached))
-            {
-                var self = attached.Contains(pair.A) ? pair.A : pair.B;
-                var other = ReferenceEquals(pair.A, self) ? pair.B : pair.A;
-                if (!PairPasses(pair, self, filter) || result.Contains(other)) continue;
-                if (!pair.IsTrigger && !W.HasContactPoints(self, other)) continue;
-                result.Add(other);
-            }
-            return result;
-        }
-
-        static int Copy<T>(List<T> found, T[] results)
+        static int GetColliderContacts(Collider2D collider, Collider2D only, ContactFilter2D filter, ContactPoint2D[] results)
         {
             if (results == null) throw new ArgumentNullException(nameof(results));
-            int count = Math.Min(found.Count, results.Length);
-            for (int i = 0; i < count; i++) results[i] = found[i];
-            return count;
+            if (collider == null || results.Length == 0) return 0;
+            var pairs = W.ContactPairsOf(collider);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var points = RentContactScratch();
+            try
+            {
+                int written = 0;
+                int limit = results.Length;
+                for (int i = 0; i < pairs.Count && written < limit; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0 || pair.IsTrigger) continue;
+                    Collider2D other;
+                    if (ReferenceEquals(pair.A, collider)) other = pair.B;
+                    else if (ReferenceEquals(pair.B, collider)) other = pair.A;
+                    else continue;
+                    if (only != null && !ReferenceEquals(other, only)) continue;
+                    if (!PairPasses(pair, collider, filter)) continue;
+                    points.Clear();
+                    W.CollectContacts(collider, other, points);
+                    for (int j = 0; j < points.Count && written < limit; j++)
+                    {
+                        var p = points[j];
+                        if (!filter.IsFilteringNormalAngle(p.normal)) results[written++] = p;
+                    }
+                }
+                return written;
+            }
+            finally { ReturnContactScratch(points); }
         }
 
-        static int Copy<T>(List<T> found, List<T> results)
+        static int GetColliderContacts(Collider2D collider, Collider2D only, ContactFilter2D filter, List<ContactPoint2D> results)
         {
             if (results == null) throw new ArgumentNullException(nameof(results));
             results.Clear();
-            results.AddRange(found);
-            return results.Count;
+            if (collider == null) return 0;
+            var pairs = W.ContactPairsOf(collider);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var points = RentContactScratch();
+            try
+            {
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0 || pair.IsTrigger) continue;
+                    Collider2D other;
+                    if (ReferenceEquals(pair.A, collider)) other = pair.B;
+                    else if (ReferenceEquals(pair.B, collider)) other = pair.A;
+                    else continue;
+                    if (only != null && !ReferenceEquals(other, only)) continue;
+                    if (!PairPasses(pair, collider, filter)) continue;
+                    points.Clear();
+                    W.CollectContacts(collider, other, points);
+                    for (int j = 0; j < points.Count; j++)
+                    {
+                        var p = points[j];
+                        if (!filter.IsFilteringNormalAngle(p.normal)) results.Add(p);
+                    }
+                }
+                return results.Count;
+            }
+            finally { ReturnContactScratch(points); }
+        }
+
+        static int GetColliderContactColliders(Collider2D collider, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            if (collider == null || results.Length == 0) return 0;
+            var pairs = W.ContactPairsOf(collider);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var seen = RentColliderSeen();
+            try
+            {
+                int written = 0;
+                int limit = results.Length;
+                for (int i = 0; i < pairs.Count && written < limit; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0) continue;
+                    Collider2D other;
+                    if (ReferenceEquals(pair.A, collider)) other = pair.B;
+                    else if (ReferenceEquals(pair.B, collider)) other = pair.A;
+                    else continue;
+                    if (!PairPasses(pair, collider, filter)) continue;
+                    if (!pair.IsTrigger && !W.HasContactPoints(collider, other)) continue;
+                    if (seen.Add(other)) results[written++] = other;
+                }
+                return written;
+            }
+            finally { ReturnColliderSeen(seen); }
+        }
+
+        static int GetColliderContactColliders(Collider2D collider, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            results.Clear();
+            if (collider == null) return 0;
+            var pairs = W.ContactPairsOf(collider);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var seen = RentColliderSeen();
+            try
+            {
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0) continue;
+                    Collider2D other;
+                    if (ReferenceEquals(pair.A, collider)) other = pair.B;
+                    else if (ReferenceEquals(pair.B, collider)) other = pair.A;
+                    else continue;
+                    if (!PairPasses(pair, collider, filter)) continue;
+                    if (!pair.IsTrigger && !W.HasContactPoints(collider, other)) continue;
+                    if (seen.Add(other)) results.Add(other);
+                }
+                return results.Count;
+            }
+            finally { ReturnColliderSeen(seen); }
+        }
+
+        static int GetBodyContacts(Rigidbody2D rigidbody, ContactFilter2D filter, ContactPoint2D[] results)
+        {
+            if (rigidbody == null) throw new ArgumentNullException(nameof(rigidbody));
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            W.Flush();
+            if (results.Length == 0) return 0;
+            var pairs = W.ContactPairsOf(rigidbody);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var points = RentContactScratch();
+            try
+            {
+                int written = 0;
+                int limit = results.Length;
+                for (int i = 0; i < pairs.Count && written < limit; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0 || pair.IsTrigger) continue;
+                    Collider2D self, other;
+                    if (ReferenceEquals(pair.A.m_AttachedBody, rigidbody)) { self = pair.A; other = pair.B; }
+                    else if (ReferenceEquals(pair.B.m_AttachedBody, rigidbody)) { self = pair.B; other = pair.A; }
+                    else continue;
+                    if (!PairPasses(pair, self, filter)) continue;
+                    points.Clear();
+                    W.CollectContacts(self, other, points);
+                    for (int j = 0; j < points.Count && written < limit; j++)
+                    {
+                        var p = points[j];
+                        if (!filter.IsFilteringNormalAngle(p.normal)) results[written++] = p;
+                    }
+                }
+                return written;
+            }
+            finally { ReturnContactScratch(points); }
+        }
+
+        static int GetBodyContacts(Rigidbody2D rigidbody, ContactFilter2D filter, List<ContactPoint2D> results)
+        {
+            if (rigidbody == null) throw new ArgumentNullException(nameof(rigidbody));
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            W.Flush();
+            results.Clear();
+            var pairs = W.ContactPairsOf(rigidbody);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var points = RentContactScratch();
+            try
+            {
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0 || pair.IsTrigger) continue;
+                    Collider2D self, other;
+                    if (ReferenceEquals(pair.A.m_AttachedBody, rigidbody)) { self = pair.A; other = pair.B; }
+                    else if (ReferenceEquals(pair.B.m_AttachedBody, rigidbody)) { self = pair.B; other = pair.A; }
+                    else continue;
+                    if (!PairPasses(pair, self, filter)) continue;
+                    points.Clear();
+                    W.CollectContacts(self, other, points);
+                    for (int j = 0; j < points.Count; j++)
+                    {
+                        var p = points[j];
+                        if (!filter.IsFilteringNormalAngle(p.normal)) results.Add(p);
+                    }
+                }
+                return results.Count;
+            }
+            finally { ReturnContactScratch(points); }
+        }
+
+        static int GetBodyContactColliders(Rigidbody2D rigidbody, ContactFilter2D filter, Collider2D[] results)
+        {
+            if (rigidbody == null) throw new ArgumentNullException(nameof(rigidbody));
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            W.Flush();
+            if (results.Length == 0) return 0;
+            var pairs = W.ContactPairsOf(rigidbody);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var seen = RentColliderSeen();
+            try
+            {
+                int written = 0;
+                int limit = results.Length;
+                for (int i = 0; i < pairs.Count && written < limit; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0) continue;
+                    Collider2D self, other;
+                    if (ReferenceEquals(pair.A.m_AttachedBody, rigidbody)) { self = pair.A; other = pair.B; }
+                    else if (ReferenceEquals(pair.B.m_AttachedBody, rigidbody)) { self = pair.B; other = pair.A; }
+                    else continue;
+                    if (!PairPasses(pair, self, filter)) continue;
+                    if (!pair.IsTrigger && !W.HasContactPoints(self, other)) continue;
+                    if (seen.Add(other)) results[written++] = other;
+                }
+                return written;
+            }
+            finally { ReturnColliderSeen(seen); }
+        }
+
+        static int GetBodyContactColliders(Rigidbody2D rigidbody, ContactFilter2D filter, List<Collider2D> results)
+        {
+            if (rigidbody == null) throw new ArgumentNullException(nameof(rigidbody));
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            W.Flush();
+            results.Clear();
+            var pairs = W.ContactPairsOf(rigidbody);
+            if (pairs == null || pairs.Count == 0) return 0;
+            var seen = RentColliderSeen();
+            try
+            {
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    var pair = pairs[i];
+                    if (pair.Touching <= 0) continue;
+                    Collider2D self, other;
+                    if (ReferenceEquals(pair.A.m_AttachedBody, rigidbody)) { self = pair.A; other = pair.B; }
+                    else if (ReferenceEquals(pair.B.m_AttachedBody, rigidbody)) { self = pair.B; other = pair.A; }
+                    else continue;
+                    if (!PairPasses(pair, self, filter)) continue;
+                    if (!pair.IsTrigger && !W.HasContactPoints(self, other)) continue;
+                    if (seen.Add(other)) results.Add(other);
+                }
+                return results.Count;
+            }
+            finally { ReturnColliderSeen(seen); }
         }
 
         static IEnumerable<Collider2D> Attached(Rigidbody2D rigidbody)
@@ -488,24 +732,24 @@ namespace UnityEngine
             return rigidbody.AttachedColliders(true);
         }
 
-        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => Copy(ContactPoints(new[] { collider1 }, collider2, contactFilter), contacts);
+        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => GetColliderContacts(collider1, collider2, contactFilter, contacts);
         public static int GetContacts(Collider2D collider, ContactPoint2D[] contacts) => GetContacts(collider, new ContactFilter2D().NoFilter(), contacts);
-        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => Copy(ContactPoints(new[] { collider }, null, contactFilter), contacts);
+        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => GetColliderContacts(collider, null, contactFilter, contacts);
         public static int GetContacts(Collider2D collider, Collider2D[] colliders) => GetContacts(collider, new ContactFilter2D().NoFilter(), colliders);
-        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, Collider2D[] colliders) => Copy(ContactColliders(new[] { collider }, contactFilter), colliders);
+        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, Collider2D[] colliders) => GetColliderContactColliders(collider, contactFilter, colliders);
         public static int GetContacts(Rigidbody2D rigidbody, ContactPoint2D[] contacts) => GetContacts(rigidbody, new ContactFilter2D().NoFilter(), contacts);
-        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => Copy(ContactPoints(Attached(rigidbody), null, contactFilter, rigidbody), contacts);
+        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, ContactPoint2D[] contacts) => GetBodyContacts(rigidbody, contactFilter, contacts);
         public static int GetContacts(Rigidbody2D rigidbody, Collider2D[] colliders) => GetContacts(rigidbody, new ContactFilter2D().NoFilter(), colliders);
-        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, Collider2D[] colliders) => Copy(ContactColliders(Attached(rigidbody), contactFilter, rigidbody), colliders);
-        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => Copy(ContactPoints(new[] { collider1 }, collider2, contactFilter), contacts);
+        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, Collider2D[] colliders) => GetBodyContactColliders(rigidbody, contactFilter, colliders);
+        public static int GetContacts(Collider2D collider1, Collider2D collider2, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => GetColliderContacts(collider1, collider2, contactFilter, contacts);
         public static int GetContacts(Collider2D collider, List<ContactPoint2D> contacts) => GetContacts(collider, new ContactFilter2D().NoFilter(), contacts);
-        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => Copy(ContactPoints(new[] { collider }, null, contactFilter), contacts);
+        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => GetColliderContacts(collider, null, contactFilter, contacts);
         public static int GetContacts(Collider2D collider, List<Collider2D> colliders) => GetContacts(collider, new ContactFilter2D().NoFilter(), colliders);
-        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, List<Collider2D> colliders) => Copy(ContactColliders(new[] { collider }, contactFilter), colliders);
+        public static int GetContacts(Collider2D collider, ContactFilter2D contactFilter, List<Collider2D> colliders) => GetColliderContactColliders(collider, contactFilter, colliders);
         public static int GetContacts(Rigidbody2D rigidbody, List<ContactPoint2D> contacts) => GetContacts(rigidbody, new ContactFilter2D().NoFilter(), contacts);
-        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => Copy(ContactPoints(Attached(rigidbody), null, contactFilter, rigidbody), contacts);
+        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, List<ContactPoint2D> contacts) => GetBodyContacts(rigidbody, contactFilter, contacts);
         public static int GetContacts(Rigidbody2D rigidbody, List<Collider2D> colliders) => GetContacts(rigidbody, new ContactFilter2D().NoFilter(), colliders);
-        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, List<Collider2D> colliders) => Copy(ContactColliders(Attached(rigidbody), contactFilter, rigidbody), colliders);
+        public static int GetContacts(Rigidbody2D rigidbody, ContactFilter2D contactFilter, List<Collider2D> colliders) => GetBodyContactColliders(rigidbody, contactFilter, colliders);
 
         // ------------------------------------------------------------------ distance
 
@@ -526,7 +770,7 @@ namespace UnityEngine
         public static Vector2 ClosestPoint(Vector2 position, Collider2D collider)
         {
             if (collider == null) throw new ArgumentNullException(nameof(collider));
-            return Q.ClosestPoint(position, new[] { collider });
+            return Q.ClosestPoint(position, collider);
         }
 
         public static Vector2 ClosestPoint(Vector2 position, Rigidbody2D rigidbody) => Q.ClosestPoint(position, Attached(rigidbody));
@@ -535,57 +779,68 @@ namespace UnityEngine
 
         static ContactFilter2D Legacy(int layerMask, float minDepth, float maxDepth) => ContactFilter2D.CreateLegacyFilter(layerMask, minDepth, maxDepth);
 
-        static RaycastHit2D First(List<RaycastHit2D> hits) => hits.Count > 0 ? hits[0] : default;
-
-        static Collider2D First(List<Collider2D> colliders) => colliders.Count > 0 ? colliders[0] : null;
-
         static B2Transform Pose(Vector2 position, float angleDegrees) => new B2Transform(W.ToB2(position), angleDegrees * Mathf.Deg2Rad);
 
-        static Shape CircleShapeAt(float radius) => new CircleShape { Radius = Mathf.Max(radius, 0f) };
-
-        static Shape BoxShape(Vector2 size)
-        {
-            var shape = new PolygonShape();
-            float min = B2Settings.LinearSlop;
-            shape.SetAsBox(Mathf.Max(Mathf.Abs(size.x) * 0.5f, min), Mathf.Max(Mathf.Abs(size.y) * 0.5f, min));
-            return shape;
-        }
-
         static Shape CapsuleShape(Vector2 size, CapsuleDirection2D direction) =>
-            CapsuleCollider2D.CapsuleShapeOf(Matrix4x4.identity, Vector2.zero, size, direction) ?? CircleShapeAt(B2Settings.LinearSlop);
+            CapsuleCollider2D.CapsuleShapeOf(Matrix4x4.identity, Vector2.zero, size, direction) ?? new CircleShape { Radius = B2Settings.LinearSlop };
 
-        internal static List<RaycastHit2D> RaycastList(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter) => Q.Raycast(origin, direction, distance, filter);
+        internal static RaycastHit2D RaycastFirstCore(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter) => Q.RaycastFirst(origin, direction, distance, filter);
+        internal static int RaycastNonAllocCore(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results) => Q.RaycastNonAlloc(origin, direction, distance, filter, results);
+        internal static int RaycastIntoCore(Vector2 origin, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results) => Q.RaycastInto(origin, direction, distance, filter, results);
 
-        internal static List<RaycastHit2D> LinecastList(Vector2 start, Vector2 end, ContactFilter2D filter)
-        {
-            var delta = end - start;
-            return Q.Raycast(start, delta, delta.magnitude, filter);
-        }
+        internal static RaycastHit2D LinecastFirstCore(Vector2 start, Vector2 end, ContactFilter2D filter) { var d = end - start; return Q.RaycastFirst(start, d, d.magnitude, filter); }
+        internal static RaycastHit2D[] LinecastArrayCore(Vector2 start, Vector2 end, ContactFilter2D filter) { var d = end - start; return Q.RaycastToArray(start, d, d.magnitude, filter); }
+        internal static int LinecastNonAllocCore(Vector2 start, Vector2 end, ContactFilter2D filter, RaycastHit2D[] results) { var d = end - start; return Q.RaycastNonAlloc(start, d, d.magnitude, filter, results); }
+        internal static int LinecastIntoCore(Vector2 start, Vector2 end, ContactFilter2D filter, List<RaycastHit2D> results) { var d = end - start; return Q.RaycastInto(start, d, d.magnitude, filter, results); }
 
-        internal static List<RaycastHit2D> CircleCastList(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter) =>
-            Q.ShapeCast(CircleShapeAt(radius), Pose(origin, 0f), direction, distance, filter);
+        internal static RaycastHit2D CircleCastFirstCore(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter) => Q.CircleCastFirst(origin, radius, direction, distance, filter);
+        internal static int CircleCastNonAllocCore(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results) => Q.CircleCastNonAlloc(origin, radius, direction, distance, filter, results);
+        internal static int CircleCastIntoCore(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results) => Q.CircleCastInto(origin, radius, direction, distance, filter, results);
 
-        internal static List<RaycastHit2D> BoxCastList(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter) =>
-            Q.ShapeCast(BoxShape(size), Pose(origin, angle), direction, distance, filter);
+        internal static RaycastHit2D BoxCastFirstCore(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter) => Q.BoxCastFirst(origin, size, angle, direction, distance, filter);
+        internal static int BoxCastNonAllocCore(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results) => Q.BoxCastNonAlloc(origin, size, angle, direction, distance, filter, results);
+        internal static int BoxCastIntoCore(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results) => Q.BoxCastInto(origin, size, angle, direction, distance, filter, results);
 
-        internal static List<RaycastHit2D> CapsuleCastList(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D filter) =>
-            Q.ShapeCast(CapsuleShape(size, capsuleDirection), Pose(origin, angle), direction, distance, filter);
+        internal static RaycastHit2D CapsuleCastFirstCore(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D filter) => Q.ShapeCastFirst(CapsuleShape(size, capsuleDirection), Pose(origin, angle), direction, distance, filter);
+        internal static int CapsuleCastNonAllocCore(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D filter, RaycastHit2D[] results) => Q.ShapeCastNonAlloc(CapsuleShape(size, capsuleDirection), Pose(origin, angle), direction, distance, filter, results);
+        internal static int CapsuleCastIntoCore(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D filter, List<RaycastHit2D> results) => Q.ShapeCastInto(CapsuleShape(size, capsuleDirection), Pose(origin, angle), direction, distance, filter, results);
 
-        internal static List<Collider2D> OverlapPointList(Vector2 point, ContactFilter2D filter) => Q.OverlapPoint(point, filter);
+        internal static Collider2D OverlapPointFirstCore(Vector2 point, ContactFilter2D filter) => Q.OverlapPointFirst(point, filter);
+        internal static int OverlapPointNonAllocCore(Vector2 point, ContactFilter2D filter, Collider2D[] results) => Q.OverlapPointNonAlloc(point, filter, results);
+        internal static int OverlapPointIntoCore(Vector2 point, ContactFilter2D filter, List<Collider2D> results) => Q.OverlapPointInto(point, filter, results);
 
-        internal static List<Collider2D> OverlapCircleList(Vector2 point, float radius, ContactFilter2D filter) => Q.OverlapShape(CircleShapeAt(radius), Pose(point, 0f), filter);
+        internal static Collider2D OverlapCircleFirstCore(Vector2 point, float radius, ContactFilter2D filter) => Q.OverlapCircleFirst(point, radius, filter);
+        internal static int OverlapCircleNonAllocCore(Vector2 point, float radius, ContactFilter2D filter, Collider2D[] results) => Q.OverlapCircleNonAlloc(point, radius, filter, results);
+        internal static int OverlapCircleIntoCore(Vector2 point, float radius, ContactFilter2D filter, List<Collider2D> results) => Q.OverlapCircleInto(point, radius, filter, results);
 
-        internal static List<Collider2D> OverlapBoxList(Vector2 point, Vector2 size, float angle, ContactFilter2D filter) => Q.OverlapShape(BoxShape(size), Pose(point, angle), filter);
+        internal static Collider2D OverlapBoxFirstCore(Vector2 point, Vector2 size, float angle, ContactFilter2D filter) => Q.OverlapBoxFirst(point, size, angle, filter);
+        internal static int OverlapBoxNonAllocCore(Vector2 point, Vector2 size, float angle, ContactFilter2D filter, Collider2D[] results) => Q.OverlapBoxNonAlloc(point, size, angle, filter, results);
+        internal static int OverlapBoxIntoCore(Vector2 point, Vector2 size, float angle, ContactFilter2D filter, List<Collider2D> results) => Q.OverlapBoxInto(point, size, angle, filter, results);
 
-        internal static List<Collider2D> OverlapAreaList(Vector2 pointA, Vector2 pointB, ContactFilter2D filter)
+        internal static Collider2D OverlapAreaFirstCore(Vector2 pointA, Vector2 pointB, ContactFilter2D filter)
         {
             var min = Vector2.Min(pointA, pointB);
             var max = Vector2.Max(pointA, pointB);
-            return Q.OverlapShape(BoxShape(max - min), Pose((min + max) * 0.5f, 0f), filter);
+            return Q.OverlapBoxFirst((min + max) * 0.5f, max - min, 0f, filter);
         }
-
-        internal static List<Collider2D> OverlapCapsuleList(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, ContactFilter2D filter) =>
-            Q.OverlapShape(CapsuleShape(size, direction), Pose(point, angle), filter);
+        internal static Collider2D[] OverlapAreaArrayCore(Vector2 pointA, Vector2 pointB, ContactFilter2D filter)
+        {
+            var min = Vector2.Min(pointA, pointB);
+            var max = Vector2.Max(pointA, pointB);
+            return Q.OverlapBoxToArray((min + max) * 0.5f, max - min, 0f, filter);
+        }
+        internal static int OverlapAreaNonAllocCore(Vector2 pointA, Vector2 pointB, ContactFilter2D filter, Collider2D[] results)
+        {
+            var min = Vector2.Min(pointA, pointB);
+            var max = Vector2.Max(pointA, pointB);
+            return Q.OverlapBoxNonAlloc((min + max) * 0.5f, max - min, 0f, filter, results);
+        }
+        internal static int OverlapAreaIntoCore(Vector2 pointA, Vector2 pointB, ContactFilter2D filter, List<Collider2D> results)
+        {
+            var min = Vector2.Min(pointA, pointB);
+            var max = Vector2.Max(pointA, pointB);
+            return Q.OverlapBoxInto((min + max) * 0.5f, max - min, 0f, filter, results);
+        }
 
         const float Inf = float.PositiveInfinity;
         const float NegInf = float.NegativeInfinity;
@@ -595,17 +850,17 @@ namespace UnityEngine
         public static RaycastHit2D Linecast(Vector2 start, Vector2 end) => Linecast(start, end, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask) => Linecast(start, end, layerMask, NegInf, Inf);
         public static RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask, float minDepth) => Linecast(start, end, layerMask, minDepth, Inf);
-        public static RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask, float minDepth, float maxDepth) => First(LinecastList(start, end, Legacy(layerMask, minDepth, maxDepth)));
-        public static int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, RaycastHit2D[] results) => Copy(LinecastList(start, end, contactFilter), results);
-        public static int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, List<RaycastHit2D> results) => Copy(LinecastList(start, end, contactFilter), results);
+        public static RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask, float minDepth, float maxDepth) => LinecastFirstCore(start, end, Legacy(layerMask, minDepth, maxDepth));
+        public static int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, RaycastHit2D[] results) => LinecastNonAllocCore(start, end, contactFilter, results);
+        public static int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, List<RaycastHit2D> results) => LinecastIntoCore(start, end, contactFilter, results);
         public static RaycastHit2D[] LinecastAll(Vector2 start, Vector2 end) => LinecastAll(start, end, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] LinecastAll(Vector2 start, Vector2 end, int layerMask) => LinecastAll(start, end, layerMask, NegInf, Inf);
         public static RaycastHit2D[] LinecastAll(Vector2 start, Vector2 end, int layerMask, float minDepth) => LinecastAll(start, end, layerMask, minDepth, Inf);
-        public static RaycastHit2D[] LinecastAll(Vector2 start, Vector2 end, int layerMask, float minDepth, float maxDepth) => LinecastList(start, end, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static RaycastHit2D[] LinecastAll(Vector2 start, Vector2 end, int layerMask, float minDepth, float maxDepth) => LinecastArrayCore(start, end, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.LinecastNonAlloc is deprecated. Use Physics2D.Linecast instead.", false)] public static int LinecastNonAlloc(Vector2 start, Vector2 end, RaycastHit2D[] results) => LinecastNonAlloc(start, end, results, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.LinecastNonAlloc is deprecated. Use Physics2D.Linecast instead.", false)] public static int LinecastNonAlloc(Vector2 start, Vector2 end, RaycastHit2D[] results, int layerMask) => LinecastNonAlloc(start, end, results, layerMask, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.LinecastNonAlloc is deprecated. Use Physics2D.Linecast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int LinecastNonAlloc(Vector2 start, Vector2 end, RaycastHit2D[] results, int layerMask, float minDepth) => LinecastNonAlloc(start, end, results, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.LinecastNonAlloc is deprecated. Use Physics2D.Linecast instead.", false)] public static int LinecastNonAlloc(Vector2 start, Vector2 end, RaycastHit2D[] results, int layerMask, float minDepth, float maxDepth) => Copy(LinecastList(start, end, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.LinecastNonAlloc is deprecated. Use Physics2D.Linecast instead.", false)] public static int LinecastNonAlloc(Vector2 start, Vector2 end, RaycastHit2D[] results, int layerMask, float minDepth, float maxDepth) => LinecastNonAllocCore(start, end, Legacy(layerMask, minDepth, maxDepth), results);
 
         // ------------------------------------------------------------------ raycasts
 
@@ -613,20 +868,20 @@ namespace UnityEngine
         public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance) => Raycast(origin, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, int layerMask) => Raycast(origin, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, int layerMask, float minDepth) => Raycast(origin, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => First(RaycastList(origin, direction, distance, Legacy(layerMask, minDepth, maxDepth)));
+        public static RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.RaycastFirst(origin, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         public static int Raycast(Vector2 origin, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results) => Raycast(origin, direction, contactFilter, results, Inf);
-        public static int Raycast(Vector2 origin, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Copy(RaycastList(origin, direction, distance, contactFilter), results);
-        public static int Raycast(Vector2 origin, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Copy(RaycastList(origin, direction, distance, contactFilter), results);
+        public static int Raycast(Vector2 origin, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Q.RaycastNonAlloc(origin, direction, distance, contactFilter, results);
+        public static int Raycast(Vector2 origin, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Q.RaycastInto(origin, direction, distance, contactFilter, results);
         public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction) => RaycastAll(origin, direction, Inf, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance) => RaycastAll(origin, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance, int layerMask) => RaycastAll(origin, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance, int layerMask, float minDepth) => RaycastAll(origin, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => RaycastList(origin, direction, distance, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static RaycastHit2D[] RaycastAll(Vector2 origin, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.RaycastToArray(origin, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.RaycastNonAlloc is deprecated. Use Physics2D.Raycast instead.", false)] public static int RaycastNonAlloc(Vector2 origin, Vector2 direction, RaycastHit2D[] results) => RaycastNonAlloc(origin, direction, results, Inf, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.RaycastNonAlloc is deprecated. Use Physics2D.Raycast instead.", false)] public static int RaycastNonAlloc(Vector2 origin, Vector2 direction, RaycastHit2D[] results, float distance) => RaycastNonAlloc(origin, direction, results, distance, DefaultRaycastLayers, NegInf, Inf);
         public static int RaycastNonAlloc(Vector2 origin, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask) => RaycastNonAlloc(origin, direction, results, distance, layerMask, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.RaycastNonAlloc is deprecated. Use Physics2D.Raycast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int RaycastNonAlloc(Vector2 origin, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth) => RaycastNonAlloc(origin, direction, results, distance, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.RaycastNonAlloc is deprecated. Use Physics2D.Raycast instead.", false)] public static int RaycastNonAlloc(Vector2 origin, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Copy(RaycastList(origin, direction, distance, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.RaycastNonAlloc is deprecated. Use Physics2D.Raycast instead.", false)] public static int RaycastNonAlloc(Vector2 origin, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Q.RaycastNonAlloc(origin, direction, distance, Legacy(layerMask, minDepth, maxDepth), results);
 
         // ------------------------------------------------------------------ circle casts
 
@@ -634,20 +889,20 @@ namespace UnityEngine
         public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance) => CircleCast(origin, radius, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask) => CircleCast(origin, radius, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask, float minDepth) => CircleCast(origin, radius, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => First(CircleCastList(origin, radius, direction, distance, Legacy(layerMask, minDepth, maxDepth)));
+        public static RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.CircleCastFirst(origin, radius, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         public static int CircleCast(Vector2 origin, float radius, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results) => CircleCast(origin, radius, direction, contactFilter, results, Inf);
-        public static int CircleCast(Vector2 origin, float radius, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Copy(CircleCastList(origin, radius, direction, distance, contactFilter), results);
-        public static int CircleCast(Vector2 origin, float radius, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Copy(CircleCastList(origin, radius, direction, distance, contactFilter), results);
+        public static int CircleCast(Vector2 origin, float radius, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Q.CircleCastNonAlloc(origin, radius, direction, distance, contactFilter, results);
+        public static int CircleCast(Vector2 origin, float radius, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Q.CircleCastInto(origin, radius, direction, distance, contactFilter, results);
         public static RaycastHit2D[] CircleCastAll(Vector2 origin, float radius, Vector2 direction) => CircleCastAll(origin, radius, direction, Inf, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] CircleCastAll(Vector2 origin, float radius, Vector2 direction, float distance) => CircleCastAll(origin, radius, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] CircleCastAll(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask) => CircleCastAll(origin, radius, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D[] CircleCastAll(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask, float minDepth) => CircleCastAll(origin, radius, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D[] CircleCastAll(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => CircleCastList(origin, radius, direction, distance, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static RaycastHit2D[] CircleCastAll(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.CircleCastToArray(origin, radius, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CircleCastNonAlloc is deprecated. Use Physics2D.CircleCast instead.", false)] public static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, RaycastHit2D[] results) => CircleCastNonAlloc(origin, radius, direction, results, Inf, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CircleCastNonAlloc is deprecated. Use Physics2D.CircleCast instead.", false)] public static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, RaycastHit2D[] results, float distance) => CircleCastNonAlloc(origin, radius, direction, results, distance, DefaultRaycastLayers, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.CircleCastNonAlloc is deprecated. Use Physics2D.CircleCast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask) => CircleCastNonAlloc(origin, radius, direction, results, distance, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CircleCastNonAlloc is deprecated. Use Physics2D.CircleCast instead.", false)] public static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth) => CircleCastNonAlloc(origin, radius, direction, results, distance, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CircleCastNonAlloc is deprecated. Use Physics2D.CircleCast instead.", false)] public static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Copy(CircleCastList(origin, radius, direction, distance, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CircleCastNonAlloc is deprecated. Use Physics2D.CircleCast instead.", false)] public static int CircleCastNonAlloc(Vector2 origin, float radius, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Q.CircleCastNonAlloc(origin, radius, direction, distance, Legacy(layerMask, minDepth, maxDepth), results);
 
         // ------------------------------------------------------------------ box casts
 
@@ -655,20 +910,20 @@ namespace UnityEngine
         public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance) => BoxCast(origin, size, angle, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask) => BoxCast(origin, size, angle, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask, float minDepth) => BoxCast(origin, size, angle, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => First(BoxCastList(origin, size, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth)));
+        public static RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.BoxCastFirst(origin, size, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         public static int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results) => BoxCast(origin, size, angle, direction, contactFilter, results, Inf);
-        public static int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Copy(BoxCastList(origin, size, angle, direction, distance, contactFilter), results);
-        public static int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Copy(BoxCastList(origin, size, angle, direction, distance, contactFilter), results);
+        public static int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Q.BoxCastNonAlloc(origin, size, angle, direction, distance, contactFilter, results);
+        public static int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Q.BoxCastInto(origin, size, angle, direction, distance, contactFilter, results);
         public static RaycastHit2D[] BoxCastAll(Vector2 origin, Vector2 size, float angle, Vector2 direction) => BoxCastAll(origin, size, angle, direction, Inf, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] BoxCastAll(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance) => BoxCastAll(origin, size, angle, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] BoxCastAll(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask) => BoxCastAll(origin, size, angle, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D[] BoxCastAll(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask, float minDepth) => BoxCastAll(origin, size, angle, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D[] BoxCastAll(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => BoxCastList(origin, size, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static RaycastHit2D[] BoxCastAll(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.BoxCastToArray(origin, size, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.BoxCastNonAlloc is deprecated. Use Physics2D.BoxCast instead.", false)] public static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, RaycastHit2D[] results) => BoxCastNonAlloc(origin, size, angle, direction, results, Inf, DefaultRaycastLayers, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.BoxCastNonAlloc is deprecated. Use Physics2D.BoxCast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, RaycastHit2D[] results, float distance) => BoxCastNonAlloc(origin, size, angle, direction, results, distance, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.BoxCastNonAlloc is deprecated. Use Physics2D.BoxCast instead.", false)] public static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask) => BoxCastNonAlloc(origin, size, angle, direction, results, distance, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.BoxCastNonAlloc is deprecated. Use Physics2D.BoxCast instead.", false)] public static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth) => BoxCastNonAlloc(origin, size, angle, direction, results, distance, layerMask, minDepth, Inf);
-        [global::System.@ObsoleteAttribute("Physics2D.BoxCastNonAlloc is deprecated. Use Physics2D.BoxCast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Copy(BoxCastList(origin, size, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.@ObsoleteAttribute("Physics2D.BoxCastNonAlloc is deprecated. Use Physics2D.BoxCast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int BoxCastNonAlloc(Vector2 origin, Vector2 size, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Q.BoxCastNonAlloc(origin, size, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth), results);
 
         // ------------------------------------------------------------------ capsule casts
 
@@ -676,116 +931,116 @@ namespace UnityEngine
         public static RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance) => CapsuleCast(origin, size, capsuleDirection, angle, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask) => CapsuleCast(origin, size, capsuleDirection, angle, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask, float minDepth) => CapsuleCast(origin, size, capsuleDirection, angle, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => First(CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth)));
+        public static RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => CapsuleCastFirstCore(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth));
         public static int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results) => CapsuleCast(origin, size, capsuleDirection, angle, direction, contactFilter, results, Inf);
-        public static int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => Copy(CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, contactFilter), results);
-        public static int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => Copy(CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, contactFilter), results);
+        public static int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, ContactFilter2D contactFilter, RaycastHit2D[] results, float distance) => CapsuleCastNonAllocCore(origin, size, capsuleDirection, angle, direction, distance, contactFilter, results);
+        public static int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, ContactFilter2D contactFilter, List<RaycastHit2D> results, float distance = float.PositiveInfinity) => CapsuleCastIntoCore(origin, size, capsuleDirection, angle, direction, distance, contactFilter, results);
         public static RaycastHit2D[] CapsuleCastAll(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction) => CapsuleCastAll(origin, size, capsuleDirection, angle, direction, Inf, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] CapsuleCastAll(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance) => CapsuleCastAll(origin, size, capsuleDirection, angle, direction, distance, DefaultRaycastLayers, NegInf, Inf);
         public static RaycastHit2D[] CapsuleCastAll(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask) => CapsuleCastAll(origin, size, capsuleDirection, angle, direction, distance, layerMask, NegInf, Inf);
         public static RaycastHit2D[] CapsuleCastAll(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask, float minDepth) => CapsuleCastAll(origin, size, capsuleDirection, angle, direction, distance, layerMask, minDepth, Inf);
-        public static RaycastHit2D[] CapsuleCastAll(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static RaycastHit2D[] CapsuleCastAll(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask, float minDepth, float maxDepth) => Q.ShapeCastToArray(CapsuleShape(size, capsuleDirection), Pose(origin, angle), direction, distance, Legacy(layerMask, minDepth, maxDepth));
         [global::System.@ObsoleteAttribute("Physics2D.CapsuleCastNonAlloc is deprecated. Use Physics2D.CapsuleCast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int CapsuleCastNonAlloc(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, RaycastHit2D[] results) => CapsuleCastNonAlloc(origin, size, capsuleDirection, angle, direction, results, Inf, DefaultRaycastLayers, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.CapsuleCastNonAlloc is deprecated. Use Physics2D.CapsuleCast instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int CapsuleCastNonAlloc(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, RaycastHit2D[] results, float distance) => CapsuleCastNonAlloc(origin, size, capsuleDirection, angle, direction, results, distance, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CapsuleCastNonAlloc is deprecated. Use Physics2D.CapsuleCast instead.", false)] public static int CapsuleCastNonAlloc(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask) => CapsuleCastNonAlloc(origin, size, capsuleDirection, angle, direction, results, distance, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CapsuleCastNonAlloc is deprecated. Use Physics2D.CapsuleCast instead.", false)] public static int CapsuleCastNonAlloc(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth) => CapsuleCastNonAlloc(origin, size, capsuleDirection, angle, direction, results, distance, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CapsuleCastNonAlloc is deprecated. Use Physics2D.CapsuleCast instead.", false)] public static int CapsuleCastNonAlloc(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => Copy(CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.CapsuleCastNonAlloc is deprecated. Use Physics2D.CapsuleCast instead.", false)] public static int CapsuleCastNonAlloc(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, RaycastHit2D[] results, float distance, int layerMask, float minDepth, float maxDepth) => CapsuleCastNonAllocCore(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask, minDepth, maxDepth), results);
 
         // ------------------------------------------------------------------ 3D ray intersection
 
         public static RaycastHit2D GetRayIntersection(Ray ray) => GetRayIntersection(ray, Inf, DefaultRaycastLayers);
         public static RaycastHit2D GetRayIntersection(Ray ray, float distance) => GetRayIntersection(ray, distance, DefaultRaycastLayers);
         public static RaycastHit2D GetRayIntersection(Ray ray, float distance, int layerMask = -5) => Q.GetRayIntersectionFirst(ray, distance, layerMask);
-        public static int GetRayIntersection(Ray ray, float distance, List<RaycastHit2D> results, int layerMask = -5) => Copy(Q.GetRayIntersection(ray, distance, layerMask), results);
+        public static int GetRayIntersection(Ray ray, float distance, List<RaycastHit2D> results, int layerMask = -5) => Q.GetRayIntersectionInto(ray, distance, results, layerMask);
         public static RaycastHit2D[] GetRayIntersectionAll(Ray ray) => GetRayIntersectionAll(ray, Inf, DefaultRaycastLayers);
         public static RaycastHit2D[] GetRayIntersectionAll(Ray ray, float distance) => GetRayIntersectionAll(ray, distance, DefaultRaycastLayers);
-        public static RaycastHit2D[] GetRayIntersectionAll(Ray ray, float distance, int layerMask = -5) => Q.GetRayIntersection(ray, distance, layerMask).ToArray();
+        public static RaycastHit2D[] GetRayIntersectionAll(Ray ray, float distance, int layerMask = -5) => Q.GetRayIntersectionToArray(ray, distance, layerMask);
         [global::System.@ObsoleteAttribute("Physics2D.GetRayIntersectionNonAlloc is deprecated. Use Physics2D.GetRayIntersection instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int GetRayIntersectionNonAlloc(Ray ray, RaycastHit2D[] results) => GetRayIntersectionNonAlloc(ray, results, Inf, DefaultRaycastLayers);
         [global::System.@ObsoleteAttribute("Physics2D.GetRayIntersectionNonAlloc is deprecated. Use Physics2D.GetRayIntersection instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int GetRayIntersectionNonAlloc(Ray ray, RaycastHit2D[] results, float distance) => GetRayIntersectionNonAlloc(ray, results, distance, DefaultRaycastLayers);
-        public static int GetRayIntersectionNonAlloc(Ray ray, RaycastHit2D[] results, float distance, int layerMask = -5) => Copy(Q.GetRayIntersection(ray, distance, layerMask), results);
+        public static int GetRayIntersectionNonAlloc(Ray ray, RaycastHit2D[] results, float distance, int layerMask = -5) => Q.GetRayIntersectionNonAlloc(ray, results, distance, layerMask);
 
         // ------------------------------------------------------------------ overlaps
 
         public static Collider2D OverlapPoint(Vector2 point) => OverlapPoint(point, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D OverlapPoint(Vector2 point, int layerMask) => OverlapPoint(point, layerMask, NegInf, Inf);
         public static Collider2D OverlapPoint(Vector2 point, int layerMask, float minDepth) => OverlapPoint(point, layerMask, minDepth, Inf);
-        public static Collider2D OverlapPoint(Vector2 point, int layerMask, float minDepth, float maxDepth) => First(OverlapPointList(point, Legacy(layerMask, minDepth, maxDepth)));
-        public static int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, Collider2D[] results) => Copy(OverlapPointList(point, contactFilter), results);
-        public static int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, List<Collider2D> results) => Copy(OverlapPointList(point, contactFilter), results);
+        public static Collider2D OverlapPoint(Vector2 point, int layerMask, float minDepth, float maxDepth) => Q.OverlapPointFirst(point, Legacy(layerMask, minDepth, maxDepth));
+        public static int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, Collider2D[] results) => Q.OverlapPointNonAlloc(point, contactFilter, results);
+        public static int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, List<Collider2D> results) => Q.OverlapPointInto(point, contactFilter, results);
         public static Collider2D[] OverlapPointAll(Vector2 point) => OverlapPointAll(point, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D[] OverlapPointAll(Vector2 point, int layerMask) => OverlapPointAll(point, layerMask, NegInf, Inf);
         public static Collider2D[] OverlapPointAll(Vector2 point, int layerMask, float minDepth) => OverlapPointAll(point, layerMask, minDepth, Inf);
-        public static Collider2D[] OverlapPointAll(Vector2 point, int layerMask, float minDepth, float maxDepth) => OverlapPointList(point, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static Collider2D[] OverlapPointAll(Vector2 point, int layerMask, float minDepth, float maxDepth) => Q.OverlapPointToArray(point, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapPointNonAlloc is deprecated. Use Physics2D.OverlapPoint instead.", false)] public static int OverlapPointNonAlloc(Vector2 point, Collider2D[] results) => OverlapPointNonAlloc(point, results, DefaultRaycastLayers, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.OverlapPointNonAlloc is deprecated. Use Physics2D.OverlapPoint instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapPointNonAlloc(Vector2 point, Collider2D[] results, int layerMask) => OverlapPointNonAlloc(point, results, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapPointNonAlloc is deprecated. Use Physics2D.OverlapPoint instead.", false)] public static int OverlapPointNonAlloc(Vector2 point, Collider2D[] results, int layerMask, float minDepth) => OverlapPointNonAlloc(point, results, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapPointNonAlloc is deprecated. Use Physics2D.OverlapPoint instead.", false)] public static int OverlapPointNonAlloc(Vector2 point, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Copy(OverlapPointList(point, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapPointNonAlloc is deprecated. Use Physics2D.OverlapPoint instead.", false)] public static int OverlapPointNonAlloc(Vector2 point, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Q.OverlapPointNonAlloc(point, Legacy(layerMask, minDepth, maxDepth), results);
 
         public static Collider2D OverlapCircle(Vector2 point, float radius) => OverlapCircle(point, radius, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D OverlapCircle(Vector2 point, float radius, int layerMask) => OverlapCircle(point, radius, layerMask, NegInf, Inf);
         public static Collider2D OverlapCircle(Vector2 point, float radius, int layerMask, float minDepth) => OverlapCircle(point, radius, layerMask, minDepth, Inf);
-        public static Collider2D OverlapCircle(Vector2 point, float radius, int layerMask, float minDepth, float maxDepth) => First(OverlapCircleList(point, radius, Legacy(layerMask, minDepth, maxDepth)));
-        public static int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, Collider2D[] results) => Copy(OverlapCircleList(point, radius, contactFilter), results);
-        public static int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, List<Collider2D> results) => Copy(OverlapCircleList(point, radius, contactFilter), results);
+        public static Collider2D OverlapCircle(Vector2 point, float radius, int layerMask, float minDepth, float maxDepth) => Q.OverlapCircleFirst(point, radius, Legacy(layerMask, minDepth, maxDepth));
+        public static int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, Collider2D[] results) => Q.OverlapCircleNonAlloc(point, radius, contactFilter, results);
+        public static int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, List<Collider2D> results) => Q.OverlapCircleInto(point, radius, contactFilter, results);
         public static Collider2D[] OverlapCircleAll(Vector2 point, float radius) => OverlapCircleAll(point, radius, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D[] OverlapCircleAll(Vector2 point, float radius, int layerMask) => OverlapCircleAll(point, radius, layerMask, NegInf, Inf);
         public static Collider2D[] OverlapCircleAll(Vector2 point, float radius, int layerMask, float minDepth) => OverlapCircleAll(point, radius, layerMask, minDepth, Inf);
-        public static Collider2D[] OverlapCircleAll(Vector2 point, float radius, int layerMask, float minDepth, float maxDepth) => OverlapCircleList(point, radius, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static Collider2D[] OverlapCircleAll(Vector2 point, float radius, int layerMask, float minDepth, float maxDepth) => Q.OverlapCircleToArray(point, radius, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapCircleNonAlloc is deprecated. Use Physics2D.OverlapCircle instead.", false)] public static int OverlapCircleNonAlloc(Vector2 point, float radius, Collider2D[] results) => OverlapCircleNonAlloc(point, radius, results, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapCircleNonAlloc is deprecated. Use Physics2D.OverlapCircle instead.", false)] public static int OverlapCircleNonAlloc(Vector2 point, float radius, Collider2D[] results, int layerMask) => OverlapCircleNonAlloc(point, radius, results, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapCircleNonAlloc is deprecated. Use Physics2D.OverlapCircle instead.", false)] public static int OverlapCircleNonAlloc(Vector2 point, float radius, Collider2D[] results, int layerMask, float minDepth) => OverlapCircleNonAlloc(point, radius, results, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapCircleNonAlloc is deprecated. Use Physics2D.OverlapCircle instead.", false)] public static int OverlapCircleNonAlloc(Vector2 point, float radius, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Copy(OverlapCircleList(point, radius, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapCircleNonAlloc is deprecated. Use Physics2D.OverlapCircle instead.", false)] public static int OverlapCircleNonAlloc(Vector2 point, float radius, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Q.OverlapCircleNonAlloc(point, radius, Legacy(layerMask, minDepth, maxDepth), results);
 
         public static Collider2D OverlapBox(Vector2 point, Vector2 size, float angle) => OverlapBox(point, size, angle, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask) => OverlapBox(point, size, angle, layerMask, NegInf, Inf);
         public static Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask, float minDepth) => OverlapBox(point, size, angle, layerMask, minDepth, Inf);
-        public static Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask, float minDepth, float maxDepth) => First(OverlapBoxList(point, size, angle, Legacy(layerMask, minDepth, maxDepth)));
-        public static int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, Collider2D[] results) => Copy(OverlapBoxList(point, size, angle, contactFilter), results);
-        public static int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, List<Collider2D> results) => Copy(OverlapBoxList(point, size, angle, contactFilter), results);
+        public static Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask, float minDepth, float maxDepth) => Q.OverlapBoxFirst(point, size, angle, Legacy(layerMask, minDepth, maxDepth));
+        public static int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, Collider2D[] results) => Q.OverlapBoxNonAlloc(point, size, angle, contactFilter, results);
+        public static int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, List<Collider2D> results) => Q.OverlapBoxInto(point, size, angle, contactFilter, results);
         public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle) => OverlapBoxAll(point, size, angle, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle, int layerMask) => OverlapBoxAll(point, size, angle, layerMask, NegInf, Inf);
         public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle, int layerMask, float minDepth) => OverlapBoxAll(point, size, angle, layerMask, minDepth, Inf);
-        public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle, int layerMask, float minDepth, float maxDepth) => OverlapBoxList(point, size, angle, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static Collider2D[] OverlapBoxAll(Vector2 point, Vector2 size, float angle, int layerMask, float minDepth, float maxDepth) => Q.OverlapBoxToArray(point, size, angle, Legacy(layerMask, minDepth, maxDepth));
         [global::System.@ObsoleteAttribute("Physics2D.OverlapBoxNonAlloc is deprecated. Use Physics2D.OverlapBox instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapBoxNonAlloc(Vector2 point, Vector2 size, float angle, Collider2D[] results) => OverlapBoxNonAlloc(point, size, angle, results, DefaultRaycastLayers, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapBoxNonAlloc is deprecated. Use Physics2D.OverlapBox instead.", false)] public static int OverlapBoxNonAlloc(Vector2 point, Vector2 size, float angle, Collider2D[] results, int layerMask) => OverlapBoxNonAlloc(point, size, angle, results, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapBoxNonAlloc is deprecated. Use Physics2D.OverlapBox instead.", false)] public static int OverlapBoxNonAlloc(Vector2 point, Vector2 size, float angle, Collider2D[] results, int layerMask, float minDepth) => OverlapBoxNonAlloc(point, size, angle, results, layerMask, minDepth, Inf);
-        [global::System.@ObsoleteAttribute("Physics2D.OverlapBoxNonAlloc is deprecated. Use Physics2D.OverlapBox instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapBoxNonAlloc(Vector2 point, Vector2 size, float angle, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Copy(OverlapBoxList(point, size, angle, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.@ObsoleteAttribute("Physics2D.OverlapBoxNonAlloc is deprecated. Use Physics2D.OverlapBox instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapBoxNonAlloc(Vector2 point, Vector2 size, float angle, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Q.OverlapBoxNonAlloc(point, size, angle, Legacy(layerMask, minDepth, maxDepth), results);
 
         public static Collider2D OverlapArea(Vector2 pointA, Vector2 pointB) => OverlapArea(pointA, pointB, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, int layerMask) => OverlapArea(pointA, pointB, layerMask, NegInf, Inf);
         public static Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, int layerMask, float minDepth) => OverlapArea(pointA, pointB, layerMask, minDepth, Inf);
-        public static Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, int layerMask, float minDepth, float maxDepth) => First(OverlapAreaList(pointA, pointB, Legacy(layerMask, minDepth, maxDepth)));
-        public static int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, Collider2D[] results) => Copy(OverlapAreaList(pointA, pointB, contactFilter), results);
-        public static int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, List<Collider2D> results) => Copy(OverlapAreaList(pointA, pointB, contactFilter), results);
+        public static Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, int layerMask, float minDepth, float maxDepth) => OverlapAreaFirstCore(pointA, pointB, Legacy(layerMask, minDepth, maxDepth));
+        public static int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, Collider2D[] results) => OverlapAreaNonAllocCore(pointA, pointB, contactFilter, results);
+        public static int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, List<Collider2D> results) => OverlapAreaIntoCore(pointA, pointB, contactFilter, results);
         public static Collider2D[] OverlapAreaAll(Vector2 pointA, Vector2 pointB) => OverlapAreaAll(pointA, pointB, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D[] OverlapAreaAll(Vector2 pointA, Vector2 pointB, int layerMask) => OverlapAreaAll(pointA, pointB, layerMask, NegInf, Inf);
         public static Collider2D[] OverlapAreaAll(Vector2 pointA, Vector2 pointB, int layerMask, float minDepth) => OverlapAreaAll(pointA, pointB, layerMask, minDepth, Inf);
-        public static Collider2D[] OverlapAreaAll(Vector2 pointA, Vector2 pointB, int layerMask, float minDepth, float maxDepth) => OverlapAreaList(pointA, pointB, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static Collider2D[] OverlapAreaAll(Vector2 pointA, Vector2 pointB, int layerMask, float minDepth, float maxDepth) => OverlapAreaArrayCore(pointA, pointB, Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapAreaNonAlloc is deprecated. Use Physics2D.OverlapArea instead.", false)] public static int OverlapAreaNonAlloc(Vector2 pointA, Vector2 pointB, Collider2D[] results) => OverlapAreaNonAlloc(pointA, pointB, results, DefaultRaycastLayers, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.OverlapAreaNonAlloc is deprecated. Use Physics2D.OverlapArea instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapAreaNonAlloc(Vector2 pointA, Vector2 pointB, Collider2D[] results, int layerMask) => OverlapAreaNonAlloc(pointA, pointB, results, layerMask, NegInf, Inf);
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapAreaNonAlloc is deprecated. Use Physics2D.OverlapArea instead.", false)] public static int OverlapAreaNonAlloc(Vector2 pointA, Vector2 pointB, Collider2D[] results, int layerMask, float minDepth) => OverlapAreaNonAlloc(pointA, pointB, results, layerMask, minDepth, Inf);
-        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapAreaNonAlloc is deprecated. Use Physics2D.OverlapArea instead.", false)] public static int OverlapAreaNonAlloc(Vector2 pointA, Vector2 pointB, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Copy(OverlapAreaList(pointA, pointB, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapAreaNonAlloc is deprecated. Use Physics2D.OverlapArea instead.", false)] public static int OverlapAreaNonAlloc(Vector2 pointA, Vector2 pointB, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => OverlapAreaNonAllocCore(pointA, pointB, Legacy(layerMask, minDepth, maxDepth), results);
 
         public static Collider2D OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle) => OverlapCapsule(point, size, direction, angle, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask) => OverlapCapsule(point, size, direction, angle, layerMask, NegInf, Inf);
         public static Collider2D OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask, float minDepth) => OverlapCapsule(point, size, direction, angle, layerMask, minDepth, Inf);
-        public static Collider2D OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask, float minDepth, float maxDepth) => First(OverlapCapsuleList(point, size, direction, angle, Legacy(layerMask, minDepth, maxDepth)));
-        public static int OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, ContactFilter2D contactFilter, Collider2D[] results) => Copy(OverlapCapsuleList(point, size, direction, angle, contactFilter), results);
-        public static int OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, ContactFilter2D contactFilter, List<Collider2D> results) => Copy(OverlapCapsuleList(point, size, direction, angle, contactFilter), results);
+        public static Collider2D OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask, float minDepth, float maxDepth) => Q.OverlapShapeFirst(CapsuleShape(size, direction), Pose(point, angle), Legacy(layerMask, minDepth, maxDepth));
+        public static int OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, ContactFilter2D contactFilter, Collider2D[] results) => Q.OverlapShapeNonAlloc(CapsuleShape(size, direction), Pose(point, angle), contactFilter, results);
+        public static int OverlapCapsule(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, ContactFilter2D contactFilter, List<Collider2D> results) => Q.OverlapShapeInto(CapsuleShape(size, direction), Pose(point, angle), contactFilter, results);
         public static Collider2D[] OverlapCapsuleAll(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle) => OverlapCapsuleAll(point, size, direction, angle, DefaultRaycastLayers, NegInf, Inf);
         public static Collider2D[] OverlapCapsuleAll(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask) => OverlapCapsuleAll(point, size, direction, angle, layerMask, NegInf, Inf);
         public static Collider2D[] OverlapCapsuleAll(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask, float minDepth) => OverlapCapsuleAll(point, size, direction, angle, layerMask, minDepth, Inf);
-        public static Collider2D[] OverlapCapsuleAll(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask, float minDepth, float maxDepth) => OverlapCapsuleList(point, size, direction, angle, Legacy(layerMask, minDepth, maxDepth)).ToArray();
+        public static Collider2D[] OverlapCapsuleAll(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, int layerMask, float minDepth, float maxDepth) => Q.OverlapShapeToArray(CapsuleShape(size, direction), Pose(point, angle), Legacy(layerMask, minDepth, maxDepth));
         [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] [global::System.@ObsoleteAttribute("Physics2D.OverlapCapsuleNonAlloc is deprecated. Use Physics2D.OverlapCapsule instead.", false)] public static int OverlapCapsuleNonAlloc(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, Collider2D[] results) => OverlapCapsuleNonAlloc(point, size, direction, angle, results, DefaultRaycastLayers, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.OverlapCapsuleNonAlloc is deprecated. Use Physics2D.OverlapCapsule instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapCapsuleNonAlloc(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, Collider2D[] results, int layerMask) => OverlapCapsuleNonAlloc(point, size, direction, angle, results, layerMask, NegInf, Inf);
         [global::System.@ObsoleteAttribute("Physics2D.OverlapCapsuleNonAlloc is deprecated. Use Physics2D.OverlapCapsule instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapCapsuleNonAlloc(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, Collider2D[] results, int layerMask, float minDepth) => OverlapCapsuleNonAlloc(point, size, direction, angle, results, layerMask, minDepth, Inf);
-        [global::System.@ObsoleteAttribute("Physics2D.OverlapCapsuleNonAlloc is deprecated. Use Physics2D.OverlapCapsule instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapCapsuleNonAlloc(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Copy(OverlapCapsuleList(point, size, direction, angle, Legacy(layerMask, minDepth, maxDepth)), results);
+        [global::System.@ObsoleteAttribute("Physics2D.OverlapCapsuleNonAlloc is deprecated. Use Physics2D.OverlapCapsule instead.", false)] [global::System.ComponentModel.@EditorBrowsableAttribute((global::System.ComponentModel.EditorBrowsableState)1)] public static int OverlapCapsuleNonAlloc(Vector2 point, Vector2 size, CapsuleDirection2D direction, float angle, Collider2D[] results, int layerMask, float minDepth, float maxDepth) => Q.OverlapShapeNonAlloc(CapsuleShape(size, direction), Pose(point, angle), Legacy(layerMask, minDepth, maxDepth), results);
 
         public static int OverlapCollider(Collider2D collider, ContactFilter2D contactFilter, Collider2D[] results) =>
-            Copy(Q.OverlapColliders(new[] { collider ?? throw new ArgumentNullException(nameof(collider)) }, null, contactFilter, null), results);
+            Q.OverlapColliderNonAlloc(collider, null, contactFilter, results);
 
         public static int OverlapCollider(Collider2D collider, ContactFilter2D contactFilter, List<Collider2D> results) =>
-            Copy(Q.OverlapColliders(new[] { collider ?? throw new ArgumentNullException(nameof(collider)) }, null, contactFilter, null), results);
+            Q.OverlapColliderInto(collider, null, contactFilter, results);
 
         public static int OverlapCollider(Collider2D collider, List<Collider2D> results) => OverlapCollider(collider, new ContactFilter2D().NoFilter(), results);
     }
@@ -849,74 +1104,54 @@ namespace UnityEngine
 
         static ContactFilter2D Legacy(int layerMask) => ContactFilter2D.CreateLegacyFilter(layerMask, float.NegativeInfinity, float.PositiveInfinity);
 
-        static RaycastHit2D First(List<RaycastHit2D> hits) => hits.Count > 0 ? hits[0] : default;
-
-        static Collider2D First(List<Collider2D> colliders) => colliders.Count > 0 ? colliders[0] : null;
-
-        static int Copy<T>(List<T> found, T[] results)
-        {
-            if (results == null) throw new ArgumentNullException(nameof(results));
-            int count = Math.Min(found.Count, results.Length);
-            for (int i = 0; i < count; i++) results[i] = found[i];
-            return count;
-        }
-
-        static int Copy<T>(List<T> found, List<T> results)
-        {
-            if (results == null) throw new ArgumentNullException(nameof(results));
-            results.Clear();
-            results.AddRange(found);
-            return results.Count;
-        }
-
-        public RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask = -5) { using (Searching()) return First(Physics2D.LinecastList(start, end, Legacy(layerMask))); }
-        public RaycastHit2D Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.LinecastList(start, end, contactFilter)); }
-        public int Linecast(Vector2 start, Vector2 end, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.LinecastList(start, end, Legacy(layerMask)), results); }
-        public int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Copy(Physics2D.LinecastList(start, end, contactFilter), results); }
-        public int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Copy(Physics2D.LinecastList(start, end, contactFilter), results); }
-        public RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return First(Physics2D.RaycastList(origin, direction, distance, Legacy(layerMask))); }
-        public RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.RaycastList(origin, direction, distance, contactFilter)); }
-        public int Raycast(Vector2 origin, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.RaycastList(origin, direction, distance, Legacy(layerMask)), results); }
-        public int Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Copy(Physics2D.RaycastList(origin, direction, distance, contactFilter), results); }
-        public int Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Copy(Physics2D.RaycastList(origin, direction, distance, contactFilter), results); }
-        public RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return First(Physics2D.CircleCastList(origin, radius, direction, distance, Legacy(layerMask))); }
-        public RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.CircleCastList(origin, radius, direction, distance, contactFilter)); }
-        public int CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.CircleCastList(origin, radius, direction, distance, Legacy(layerMask)), results); }
-        public int CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Copy(Physics2D.CircleCastList(origin, radius, direction, distance, contactFilter), results); }
-        public int CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Copy(Physics2D.CircleCastList(origin, radius, direction, distance, contactFilter), results); }
-        public RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return First(Physics2D.BoxCastList(origin, size, angle, direction, distance, Legacy(layerMask))); }
-        public RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.BoxCastList(origin, size, angle, direction, distance, contactFilter)); }
-        public int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.BoxCastList(origin, size, angle, direction, distance, Legacy(layerMask)), results); }
-        public int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Copy(Physics2D.BoxCastList(origin, size, angle, direction, distance, contactFilter), results); }
-        public int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Copy(Physics2D.BoxCastList(origin, size, angle, direction, distance, contactFilter), results); }
-        public RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return First(Physics2D.CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask))); }
-        public RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, contactFilter)); }
-        public int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask)), results); }
-        public int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Copy(Physics2D.CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, contactFilter), results); }
-        public int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Copy(Physics2D.CapsuleCastList(origin, size, capsuleDirection, angle, direction, distance, contactFilter), results); }
+        public RaycastHit2D Linecast(Vector2 start, Vector2 end, int layerMask = -5) { using (Searching()) return Physics2D.LinecastFirstCore(start, end, Legacy(layerMask)); }
+        public RaycastHit2D Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.LinecastFirstCore(start, end, contactFilter); }
+        public int Linecast(Vector2 start, Vector2 end, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.LinecastNonAllocCore(start, end, Legacy(layerMask), results); }
+        public int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Physics2D.LinecastNonAllocCore(start, end, contactFilter, results); }
+        public int Linecast(Vector2 start, Vector2 end, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Physics2D.LinecastIntoCore(start, end, contactFilter, results); }
+        public RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return Physics2D.RaycastFirstCore(origin, direction, distance, Legacy(layerMask)); }
+        public RaycastHit2D Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.RaycastFirstCore(origin, direction, distance, contactFilter); }
+        public int Raycast(Vector2 origin, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.RaycastNonAllocCore(origin, direction, distance, Legacy(layerMask), results); }
+        public int Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Physics2D.RaycastNonAllocCore(origin, direction, distance, contactFilter, results); }
+        public int Raycast(Vector2 origin, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Physics2D.RaycastIntoCore(origin, direction, distance, contactFilter, results); }
+        public RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return Physics2D.CircleCastFirstCore(origin, radius, direction, distance, Legacy(layerMask)); }
+        public RaycastHit2D CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.CircleCastFirstCore(origin, radius, direction, distance, contactFilter); }
+        public int CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.CircleCastNonAllocCore(origin, radius, direction, distance, Legacy(layerMask), results); }
+        public int CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Physics2D.CircleCastNonAllocCore(origin, radius, direction, distance, contactFilter, results); }
+        public int CircleCast(Vector2 origin, float radius, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Physics2D.CircleCastIntoCore(origin, radius, direction, distance, contactFilter, results); }
+        public RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return Physics2D.BoxCastFirstCore(origin, size, angle, direction, distance, Legacy(layerMask)); }
+        public RaycastHit2D BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.BoxCastFirstCore(origin, size, angle, direction, distance, contactFilter); }
+        public int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.BoxCastNonAllocCore(origin, size, angle, direction, distance, Legacy(layerMask), results); }
+        public int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Physics2D.BoxCastNonAllocCore(origin, size, angle, direction, distance, contactFilter, results); }
+        public int BoxCast(Vector2 origin, Vector2 size, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Physics2D.BoxCastIntoCore(origin, size, angle, direction, distance, contactFilter, results); }
+        public RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, int layerMask = -5) { using (Searching()) return Physics2D.CapsuleCastFirstCore(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask)); }
+        public RaycastHit2D CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.CapsuleCastFirstCore(origin, size, capsuleDirection, angle, direction, distance, contactFilter); }
+        public int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.CapsuleCastNonAllocCore(origin, size, capsuleDirection, angle, direction, distance, Legacy(layerMask), results); }
+        public int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, RaycastHit2D[] results) { using (Searching()) return Physics2D.CapsuleCastNonAllocCore(origin, size, capsuleDirection, angle, direction, distance, contactFilter, results); }
+        public int CapsuleCast(Vector2 origin, Vector2 size, CapsuleDirection2D capsuleDirection, float angle, Vector2 direction, float distance, ContactFilter2D contactFilter, List<RaycastHit2D> results) { using (Searching()) return Physics2D.CapsuleCastIntoCore(origin, size, capsuleDirection, angle, direction, distance, contactFilter, results); }
         public RaycastHit2D GetRayIntersection(Ray ray, float distance, int layerMask = -5) { using (Searching()) return Physics2D.GetRayIntersection(ray, distance, layerMask); }
         public int GetRayIntersection(Ray ray, float distance, RaycastHit2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.GetRayIntersectionNonAlloc(ray, results, distance, layerMask); }
         public int GetRayIntersection(Ray ray, float distance, List<RaycastHit2D> results, int layerMask = -5) { using (Searching()) return Physics2D.GetRayIntersection(ray, distance, results, layerMask); }
-        public Collider2D OverlapPoint(Vector2 point, int layerMask = -5) { using (Searching()) return First(Physics2D.OverlapPointList(point, Legacy(layerMask))); }
-        public Collider2D OverlapPoint(Vector2 point, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.OverlapPointList(point, contactFilter)); }
-        public int OverlapPoint(Vector2 point, Collider2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.OverlapPointList(point, Legacy(layerMask)), results); }
-        public int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Copy(Physics2D.OverlapPointList(point, contactFilter), results); }
-        public int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Copy(Physics2D.OverlapPointList(point, contactFilter), results); }
-        public Collider2D OverlapCircle(Vector2 point, float radius, int layerMask = -5) { using (Searching()) return First(Physics2D.OverlapCircleList(point, radius, Legacy(layerMask))); }
-        public Collider2D OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.OverlapCircleList(point, radius, contactFilter)); }
-        public int OverlapCircle(Vector2 point, float radius, Collider2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.OverlapCircleList(point, radius, Legacy(layerMask)), results); }
-        public int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Copy(Physics2D.OverlapCircleList(point, radius, contactFilter), results); }
-        public int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Copy(Physics2D.OverlapCircleList(point, radius, contactFilter), results); }
-        public Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask = -5) { using (Searching()) return First(Physics2D.OverlapBoxList(point, size, angle, Legacy(layerMask))); }
-        public Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.OverlapBoxList(point, size, angle, contactFilter)); }
-        public int OverlapBox(Vector2 point, Vector2 size, float angle, Collider2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.OverlapBoxList(point, size, angle, Legacy(layerMask)), results); }
-        public int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Copy(Physics2D.OverlapBoxList(point, size, angle, contactFilter), results); }
-        public int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Copy(Physics2D.OverlapBoxList(point, size, angle, contactFilter), results); }
-        public Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, int layerMask = -5) { using (Searching()) return First(Physics2D.OverlapAreaList(pointA, pointB, Legacy(layerMask))); }
-        public Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter) { using (Searching()) return First(Physics2D.OverlapAreaList(pointA, pointB, contactFilter)); }
-        public int OverlapArea(Vector2 pointA, Vector2 pointB, Collider2D[] results, int layerMask = -5) { using (Searching()) return Copy(Physics2D.OverlapAreaList(pointA, pointB, Legacy(layerMask)), results); }
-        public int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Copy(Physics2D.OverlapAreaList(pointA, pointB, contactFilter), results); }
-        public int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Copy(Physics2D.OverlapAreaList(pointA, pointB, contactFilter), results); }
+        public Collider2D OverlapPoint(Vector2 point, int layerMask = -5) { using (Searching()) return Physics2D.OverlapPointFirstCore(point, Legacy(layerMask)); }
+        public Collider2D OverlapPoint(Vector2 point, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.OverlapPointFirstCore(point, contactFilter); }
+        public int OverlapPoint(Vector2 point, Collider2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.OverlapPointNonAllocCore(point, Legacy(layerMask), results); }
+        public int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Physics2D.OverlapPointNonAllocCore(point, contactFilter, results); }
+        public int OverlapPoint(Vector2 point, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Physics2D.OverlapPointIntoCore(point, contactFilter, results); }
+        public Collider2D OverlapCircle(Vector2 point, float radius, int layerMask = -5) { using (Searching()) return Physics2D.OverlapCircleFirstCore(point, radius, Legacy(layerMask)); }
+        public Collider2D OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.OverlapCircleFirstCore(point, radius, contactFilter); }
+        public int OverlapCircle(Vector2 point, float radius, Collider2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.OverlapCircleNonAllocCore(point, radius, Legacy(layerMask), results); }
+        public int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Physics2D.OverlapCircleNonAllocCore(point, radius, contactFilter, results); }
+        public int OverlapCircle(Vector2 point, float radius, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Physics2D.OverlapCircleIntoCore(point, radius, contactFilter, results); }
+        public Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, int layerMask = -5) { using (Searching()) return Physics2D.OverlapBoxFirstCore(point, size, angle, Legacy(layerMask)); }
+        public Collider2D OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.OverlapBoxFirstCore(point, size, angle, contactFilter); }
+        public int OverlapBox(Vector2 point, Vector2 size, float angle, Collider2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.OverlapBoxNonAllocCore(point, size, angle, Legacy(layerMask), results); }
+        public int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Physics2D.OverlapBoxNonAllocCore(point, size, angle, contactFilter, results); }
+        public int OverlapBox(Vector2 point, Vector2 size, float angle, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Physics2D.OverlapBoxIntoCore(point, size, angle, contactFilter, results); }
+        public Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, int layerMask = -5) { using (Searching()) return Physics2D.OverlapAreaFirstCore(pointA, pointB, Legacy(layerMask)); }
+        public Collider2D OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter) { using (Searching()) return Physics2D.OverlapAreaFirstCore(pointA, pointB, contactFilter); }
+        public int OverlapArea(Vector2 pointA, Vector2 pointB, Collider2D[] results, int layerMask = -5) { using (Searching()) return Physics2D.OverlapAreaNonAllocCore(pointA, pointB, Legacy(layerMask), results); }
+        public int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, Collider2D[] results) { using (Searching()) return Physics2D.OverlapAreaNonAllocCore(pointA, pointB, contactFilter, results); }
+        public int OverlapArea(Vector2 pointA, Vector2 pointB, ContactFilter2D contactFilter, List<Collider2D> results) { using (Searching()) return Physics2D.OverlapAreaIntoCore(pointA, pointB, contactFilter, results); }
     }
 }
 
