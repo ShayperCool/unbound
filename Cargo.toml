@@ -21,6 +21,19 @@ clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 notify = "8"
+base64 = "0.22"
+bcdec_rs = "0.2"
+crc32fast = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+libc = "0.2"
+libloading = "0.8"
+liblzma = { version = "0.4", features = ["static"] }
+lz4_flex = "0.14"
+rustc-hash = "2"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+texture2ddecoder = "0.1"
+ttf-parser = "0.25"
 unbound-compat = { path = "crates/unbound-compat" }
 unbound-graphics = { path = "crates/unbound-graphics" }
 unbound-yaml = { path = "crates/unbound-yaml" }

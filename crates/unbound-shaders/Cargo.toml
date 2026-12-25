@@ -13,10 +13,10 @@ native-lzma = ["dep:liblzma"]
 [dependencies]
 anyhow.workspace = true
 blake3.workspace = true
-liblzma = { version = "0.4", features = ["static"], optional = true }
-lz4_flex = "0.14"
+liblzma = { workspace = true, optional = true }
+lz4_flex.workspace = true
 rayon.workspace = true
-rustc-hash = "2"
+rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

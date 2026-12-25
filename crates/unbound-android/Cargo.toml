@@ -13,11 +13,11 @@ crate-type = ["cdylib", "rlib"]
 anyhow.workspace = true
 ash = "0.38"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp", "gif", "tiff"] }
-libc = "0.2"
-libloading = "0.8"
+libc.workspace = true
+libloading.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-texture2ddecoder = "0.1"
+texture2ddecoder.workspace = true
 tracing.workspace = true
 unbound-audio.workspace = true
 unbound-bundle.workspace = true

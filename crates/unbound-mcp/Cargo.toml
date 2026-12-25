@@ -8,9 +8,9 @@ description = "Model Context Protocol (MCP) server for Unbound Interactive Edit 
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8" }
-base64 = "0.22"
+base64.workspace = true
 futures-core = "0.3"
-libc = "0.2"
+libc.workspace = true
 regex-lite = "0.1"
 serde.workspace = true
 serde_json.workspace = true

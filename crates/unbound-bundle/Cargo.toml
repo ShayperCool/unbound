@@ -7,24 +7,24 @@ description = "UnityFS AssetBundle, binary SerializedFile, FSB5 audio bank, and 
 
 [dependencies]
 anyhow.workspace = true
-bcdec_rs = "0.2"
-crc32fast = "1"
-flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-lz4_flex = "0.14"
+bcdec_rs.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+lz4_flex.workspace = true
 # Optional reference C liblz4 for AssetBundle cache archives (LZ4 blocks + LZ4HC block info,
 # byte-for-byte as Unity 6000.0.71f1 Editor compresses them; enabled by desktop `unbound-assets`).
 lz4-sys = { version = "1.11", optional = true }
 # Optional C liblzma (xz-utils) for fast UnityFS LZMA AssetBundle decompression on desktop.
 # Always build the bundled 0BSD C sources statically so portable release archives never link a
 # runner's Homebrew/system liblzma shared library.
-liblzma = { version = "0.4", features = ["static"], optional = true }
+liblzma = { workspace = true, optional = true }
 # Optional rayon for parallel multi-block LZ4/uncompressed decompression and parallel CRC-32.
 rayon = { workspace = true, optional = true }
 lzma-rs = "0.3"
 serde.workspace = true
 serde_json.workspace = true
-texture2ddecoder = "0.1"
-ttf-parser = "0.25"
+texture2ddecoder.workspace = true
+ttf-parser.workspace = true
 unbound-yaml.workspace = true
 
 [features]

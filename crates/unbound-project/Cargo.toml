@@ -21,14 +21,14 @@ unbound-yaml.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Packages the Unity installation ships as tarballs, unpacked into the package store.
-flate2 = "1"
+flate2.workspace = true
 # A release's Editor archive (`.tar.xz`), streamed when the release is not installed.
-liblzma = "0.4"
-tar = { version = "0.4", default-features = false }
+liblzma.workspace = true
+tar.workspace = true
 md-5 = "0.10"
 # Open Image Denoise's release archive is checked against its SHA-256.
-sha2 = "0.10"
-base64 = "0.22"
+sha2.workspace = true
+base64.workspace = true
 # The Package Manager's user configuration (`~/.upmconfig.toml`).
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
