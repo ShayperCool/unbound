@@ -22,6 +22,7 @@
     <!-- The host's load-time rewrites of game assemblies (WideFloatsTests). -->
     <ProjectReference Include="../Unbound.Host/Unbound.Host.csproj" />
     <ProjectReference Include="../Unbound.PlayerHost/Unbound.PlayerHost.csproj" />
+    <ProjectReference Include="../Unbound.AndroidHost/Unbound.AndroidHost.csproj" />
     <ProjectReference Include="../Unbound.StandaloneHost/Unbound.StandaloneHost.csproj" />
   </ItemGroup>
 

@@ -732,6 +732,8 @@ struct PackManifest {
     has_runtime_initializer_manifest: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     runtime_initializers: Vec<PackedRuntimeInitializer>,
+    #[serde(default)]
+    active_input_handler: i32,
 }
 
 #[derive(Debug, Serialize)]
@@ -1578,6 +1580,11 @@ pub(crate) fn build_android_with_runtime(
             .into_iter()
             .map(String::from)
             .collect(),
+        active_input_handler: match settings.input_handling {
+            unbound_compat::InputHandling::InputManager => 0,
+            unbound_compat::InputHandling::InputSystem => 1,
+            unbound_compat::InputHandling::Both => 2,
+        },
         shader_headers,
         has_runtime_initializer_manifest,
         runtime_initializers,

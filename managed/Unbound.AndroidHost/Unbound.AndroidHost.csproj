@@ -22,6 +22,9 @@
     <NoWarn>$(NoWarn);IL2026;IL2057;IL2067;IL2070;IL2072;IL2075;IL2080;IL2091;IL2104;IL3050</NoWarn>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="UnityEngine.Tests" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="../UnityEngine/UnityEngine.csproj" />
     <ProjectReference Include="../Unbound.StandaloneHost/Unbound.StandaloneHost.csproj" />
     <PackageReference Include="System.Runtime.Serialization.Formatters" Version="10.0.0" />

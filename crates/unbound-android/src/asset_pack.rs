@@ -81,6 +81,9 @@ pub struct AndroidPackManifest {
     /// Pre-baked `[RuntimeInitializeOnLoadMethod]` candidates across staged game/plugin DLLs.
     #[serde(default)]
     pub runtime_initializers: Vec<PackedRuntimeInitializer>,
+    /// PlayerSettings `activeInputHandler` (0 = InputManager, 1 = InputSystem, 2 = Both).
+    #[serde(default)]
+    pub active_input_handler: i32,
 }
 
 fn default_fixed_delta_time() -> f32 {
@@ -277,6 +280,7 @@ impl Default for AndroidPackManifest {
             shader_headers: BTreeMap::new(),
             has_runtime_initializer_manifest: false,
             runtime_initializers: Vec::new(),
+            active_input_handler: 0,
         }
     }
 }
@@ -468,10 +472,18 @@ mod tests {
                 "UNITY_NO_DXT5nm".into(),
                 "UNITY_NO_SCREENSPACE_SHADOWS".into(),
             ],
+            active_input_handler: 2,
             ..AndroidPackManifest::default()
         };
         let json = serde_json::to_vec(&manifest).unwrap();
         let parsed = AndroidPackManifest::from_json_bytes(&json).unwrap();
         assert_eq!(parsed, manifest);
+
+        // Older manifests without `active_input_handler` default cleanly to 0 (legacy InputManager).
+        let mut raw: serde_json::Value = serde_json::from_slice(&json).unwrap();
+        raw.as_object_mut().unwrap().remove("active_input_handler");
+        let legacy =
+            AndroidPackManifest::from_json_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(legacy.active_input_handler, 0);
     }
 }

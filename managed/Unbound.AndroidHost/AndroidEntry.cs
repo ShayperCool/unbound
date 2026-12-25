@@ -55,6 +55,7 @@ internal sealed class AndroidBootConfig
     public bool HasRuntimeInitializerManifest { get; set; }
     public List<(string AssemblyName, string TypeFullName, string MethodName)> RuntimeInitializers { get; set; } = new();
     public List<string> FacadeNames { get; set; } = new();
+    public int ActiveInputHandler { get; set; }
 }
 
 internal sealed class AndroidStartPlayerConfig
@@ -779,6 +780,7 @@ public static unsafe class AndroidEntry
                 defaultTierHdrWhenMissing: true,
                 cfg.ShaderDefines);
 
+            StandaloneHostRuntime.ApplyInputHandling(cfg.ActiveInputHandler);
             ConfigureInputAxes(cfg);
             SeedBuiltinResources(cfg.Builtins);
             PackedShaderRegistry.RegisterImporters(
@@ -1362,7 +1364,7 @@ public static unsafe class AndroidEntry
     {
         var r = BootBinReader.OpenWithMagic(
             data, (byte)'U', (byte)'B', (byte)'C', (byte)'1', "Android binary boot config", out uint version);
-        if (version < 1 || version > 3)
+        if (version < 1 || version > 4)
             throw new InvalidDataException($"Unsupported Android binary boot config version {version}");
 
         var cfg = new AndroidBootConfig
@@ -1429,6 +1431,8 @@ public static unsafe class AndroidEntry
             cfg.FacadeNames = r.ReadStrList();
         if (version >= 3)
             cfg.ShaderDefines = r.ReadStrList();
+        if (version >= 4)
+            cfg.ActiveInputHandler = r.ReadI32();
         return cfg;
     }
 

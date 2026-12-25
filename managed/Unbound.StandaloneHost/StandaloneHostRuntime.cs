@@ -204,6 +204,12 @@ internal static class StandaloneHostRuntime
         GfxStream.SetColorSpace(QualitySettings.s_ColorSpace);
     }
 
+    internal static void ApplyInputHandling(int activeInputHandler)
+    {
+        Input.s_InputManagerDisabled = activeInputHandler == 1;
+        NativeInput.Enabled = activeInputHandler != 0;
+    }
+
     internal static Input.InputAxis[] CreateDefaultInputAxes(
         string submitAltPositive = "space",
         string cancelAltPositive = "")

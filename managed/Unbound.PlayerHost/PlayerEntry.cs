@@ -318,8 +318,7 @@ public static unsafe class PlayerEntry
             c.TimeScale);
 
         Screen.SetInitialSize(Math.Max(c.ScreenWidth, 1), Math.Max(c.ScreenHeight, 1));
-        Input.s_InputManagerDisabled = c.ActiveInputHandler == 1;
-        NativeInput.Enabled = c.ActiveInputHandler != 0;
+        StandaloneHostRuntime.ApplyInputHandling(c.ActiveInputHandler);
         if (c.InputAxes.Count > 0)
             Input.ConfigureAxes(c.InputAxes);
 

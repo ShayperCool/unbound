@@ -3022,7 +3022,7 @@ pub(crate) fn restore_coreclr_signals_if_preempted() {
 // -----------------------------------------------------------------------------
 
 pub(crate) const BOOT_CONFIG_MAGIC: &[u8; 4] = b"UBC1";
-pub(crate) const BOOT_CONFIG_VERSION: u32 = 3;
+pub(crate) const BOOT_CONFIG_VERSION: u32 = 4;
 pub(crate) const START_PLAYER_MAGIC: &[u8; 4] = b"UBS1";
 pub(crate) const START_PLAYER_VERSION: u32 = 1;
 
@@ -3477,6 +3477,8 @@ pub(crate) fn encode_boot_config_binary(
     for def in &manifest.shader_defines {
         w.write_str(def);
     }
+
+    w.write_i32(manifest.active_input_handler);
 
     w.buf
 }
@@ -5745,6 +5747,7 @@ InputManager:
                 type_full_name: "Game.Core.Bootstrap".into(),
                 method_name: "Init".into(),
             }],
+            active_input_handler: 2,
             ..AndroidPackManifest::default()
         };
         manifest
@@ -5798,6 +5801,10 @@ InputManager:
         assert!(as_lossy.contains("Game.Core.Bootstrap"));
         assert!(as_lossy.contains("Sprites-Default"));
         assert!(as_lossy.contains("UNITY_NO_SCREENSPACE_SHADOWS"));
+        assert_eq!(
+            i32::from_le_bytes(bytes[bytes.len() - 4..].try_into().unwrap()),
+            2
+        );
 
         let gpu = AndroidGpuIdentity {
             device_type: "Vulkan",

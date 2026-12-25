@@ -334,11 +334,15 @@ namespace Unbound.Runtime
             s_KeyboardConfigurationRead = true;
             using var document = JsonDocument.Parse(Native.Call("keyboard-configuration", ""));
             if (document.RootElement.ValueKind != JsonValueKind.Object) return;
-            s_KeyboardLayout = document.RootElement.GetProperty("layout").GetString();
+            if (document.RootElement.TryGetProperty("layout", out var layoutProp) && layoutProp.ValueKind == JsonValueKind.String)
+                s_KeyboardLayout = layoutProp.GetString();
             Array.Clear(s_HostKeyNames);
-            foreach (var entry in document.RootElement.GetProperty("names").EnumerateObject())
-                if (int.TryParse(entry.Name, out int key) && (uint)key < s_HostKeyNames.Length)
-                    s_HostKeyNames[key] = entry.Value.GetString();
+            if (document.RootElement.TryGetProperty("names", out var namesProp) && namesProp.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var entry in namesProp.EnumerateObject())
+                    if (int.TryParse(entry.Name, out int key) && (uint)key < s_HostKeyNames.Length)
+                        s_HostKeyNames[key] = entry.Value.GetString();
+            }
         }
 
         /// <summary>The mouse answers only the warp command (Input System 1.19
