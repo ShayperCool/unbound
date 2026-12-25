@@ -372,5 +372,60 @@ namespace UnityEngine.Tests
                 Screen.ConsumeSizeChanged();
             }
         }
+
+        [Fact]
+        public void FirstUnlockedMouseMoveDoesNotJumpByScreenHeight()
+        {
+            bool prevDisabled = Input.s_InputManagerDisabled;
+            bool prevReports = NativeInput.ReportsUnmovedPointer;
+            int prevFrame = Time.s_FrameCount;
+            int prevScreenWidth = Screen.width;
+            int prevScreenHeight = Screen.height;
+            Input.s_InputManagerDisabled = false;
+            NativeInput.ReportsUnmovedPointer = false;
+            Cursor.lockState = CursorLockMode.None;
+            Screen.ResetRenderingResolutionForTests();
+            NativeInput.ResetWindowPointer();
+
+            try
+            {
+                WithWarps(() =>
+                {
+                    TakeEvents();
+
+                    // Frame 1: cursor starts at top-left (0, 0) -> Unity bottom-left (0, 768).
+                    // NativeInput records the initial window position without emitting a frame-1 event.
+                    Time.s_FrameCount = 1;
+                    StepFrame(0f, 768f, width: 1024, height: 768);
+                    Assert.Empty(TakeEvents());
+
+                    // Frame 2: first horizontal move (+15, 0) in window space must emit delta (15, 0),
+                    // NOT (15, +768) from subtracting a zeroed s_MousePosition origin.
+                    Time.s_FrameCount = 2;
+                    StepFrame(15f, 768f, width: 1024, height: 768);
+                    var evFirst = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(15f, 768f), new Vector2(BitConverter.ToSingle(evFirst, 24), BitConverter.ToSingle(evFirst, 28)));
+                    Assert.Equal(new Vector2(15f, 0f), new Vector2(BitConverter.ToSingle(evFirst, 32), BitConverter.ToSingle(evFirst, 36)));
+
+                    // Frame 3: subsequent diagonal move (+5, -10) in Unity Y-up screen space.
+                    Time.s_FrameCount = 3;
+                    StepFrame(20f, 758f, width: 1024, height: 768);
+                    var evNext = Assert.Single(TakeEvents());
+                    Assert.Equal(new Vector2(20f, 758f), new Vector2(BitConverter.ToSingle(evNext, 24), BitConverter.ToSingle(evNext, 28)));
+                    Assert.Equal(new Vector2(5f, -10f), new Vector2(BitConverter.ToSingle(evNext, 32), BitConverter.ToSingle(evNext, 36)));
+                });
+            }
+            finally
+            {
+                Cursor.lockState = CursorLockMode.None;
+                Time.s_FrameCount = prevFrame;
+                Input.s_InputManagerDisabled = prevDisabled;
+                NativeInput.ReportsUnmovedPointer = prevReports;
+                NativeInput.ResetWindowPointer();
+                Screen.ResetRenderingResolutionForTests();
+                Screen.Update(prevScreenWidth, prevScreenHeight);
+                Screen.ConsumeSizeChanged();
+            }
+        }
     }
 }

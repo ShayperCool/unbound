@@ -909,10 +909,13 @@ namespace Unbound.Runtime
             }
             else if (window != s_WindowMouse)
             {
+                var prevWindow = s_WindowMouse;
                 s_WindowMouse = window;
-                // Unity's screen space: from the bottom left.
+                // Unity's screen space: from the bottom left. Compute delta from top-left
+                // window coordinates so the first move does not jump by ScreenHeight when
+                // s_MousePosition is still at its Frame-1 (0, 0) origin.
                 var position = new Vector2(window.x, input->ScreenHeight - window.y);
-                var delta = position - s_MousePosition;
+                var delta = new Vector2(window.x - prevWindow.x, -(window.y - prevWindow.y));
                 s_MousePosition = position;
                 QueueMouseState(delta, Vector2.zero, time);
             }
