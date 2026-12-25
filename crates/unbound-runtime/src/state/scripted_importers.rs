@@ -313,11 +313,25 @@ pub(super) enum DropBuiltin {
 /// section replaced by that ScriptedImporter's with its defaults (its script alone); a project
 /// ScriptedImporter's section left out where none imports the file (the extension's importer then
 /// reads its defaults).
+#[cfg(test)]
 pub(super) fn with_effective_importer(
     meta: &mut unbound_yaml::Value,
     effective: Option<(String, i64)>,
     drop_builtin: DropBuiltin,
 ) {
+    with_effective_importer_canonical(meta, effective, drop_builtin, |guid| {
+        guid.to_ascii_lowercase()
+    });
+}
+
+pub(super) fn with_effective_importer_canonical<F>(
+    meta: &mut unbound_yaml::Value,
+    effective: Option<(String, i64)>,
+    drop_builtin: DropBuiltin,
+    canonical_guid: F,
+) where
+    F: Fn(&str) -> String,
+{
     let Some(map) = meta.as_map_mut() else { return };
     let named = map.get("ScriptedImporter").and_then(|section| {
         let script = section.get("script")?;
@@ -328,7 +342,11 @@ pub(super) fn with_effective_importer(
     });
     match effective {
         Some((guid, file_id)) => {
-            if named.as_ref() == Some(&(guid.to_ascii_lowercase(), file_id)) {
+            let eff_canonical = canonical_guid(&guid);
+            if named
+                .as_ref()
+                .is_some_and(|(ng, nf)| *nf == file_id && canonical_guid(ng) == eff_canonical)
+            {
                 return;
             }
             let importers: Vec<String> = map
@@ -415,6 +433,7 @@ pub(super) fn builtin_uitk_of(
 
 /// Applies the effective `ScriptedImporter` (project, built-in UI Toolkit, or none for special
 /// default-imported folders and rejected collisions) to a loaded `.meta` map.
+#[cfg(test)]
 pub(super) fn apply_effective_importer_meta(
     meta: &mut unbound_yaml::Value,
     asset_path: &str,
@@ -425,6 +444,33 @@ pub(super) fn apply_effective_importer_meta(
     registry: Option<&ScriptedExtensions>,
     new_meta_measured: bool,
 ) {
+    apply_effective_importer_meta_canonical(
+        meta,
+        asset_path,
+        ext,
+        named,
+        override_hash,
+        overridden,
+        registry,
+        new_meta_measured,
+        |guid| guid.to_ascii_lowercase(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_effective_importer_meta_canonical<F>(
+    meta: &mut unbound_yaml::Value,
+    asset_path: &str,
+    ext: &str,
+    named: Option<(String, i64)>,
+    override_hash: Option<String>,
+    overridden: bool,
+    registry: Option<&ScriptedExtensions>,
+    new_meta_measured: bool,
+    canonical_guid: F,
+) where
+    F: Fn(&str) -> String,
+{
     let effective = resolve_effective_scripted(
         registry,
         Some(asset_path),
@@ -441,7 +487,7 @@ pub(super) fn apply_effective_importer_meta(
     } else {
         DropBuiltin::None
     };
-    with_effective_importer(meta, effective, drop_builtin);
+    with_effective_importer_canonical(meta, effective, drop_builtin, canonical_guid);
 }
 
 /// Stores the on-demand import context for `unbound run --player` sessions (or `None` otherwise).

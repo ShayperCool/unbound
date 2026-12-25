@@ -557,6 +557,34 @@ fn the_settings_read_are_the_effective_importers() {
     let mut tree = meta(builtin);
     super::with_effective_importer(&mut tree, None, super::DropBuiltin::None);
     assert!(tree.get("ScriptedImporter").is_some());
+
+    // A compat-aliased ScriptedImporter (e.g., Unity package importer GUID aliased to
+    // its Unbound clean-room replacement) preserves internalIDToNameTable and settings.
+    let aliased_meta = "fileFormatVersion: 2\nguid: 1\nScriptedImporter:\n  internalIDToNameTable:\n  - first:\n      114: 5082991133974614888\n    second: zoom-action\n  script: {fileID: 11500000, guid: 8404be70184654265930450def6a9037, type: 3}\n  generateWrapperCode: 1\n";
+    let mut aliased = meta(aliased_meta);
+    super::with_effective_importer_canonical(
+        &mut aliased,
+        Some(("26ba064f2e0866488965ccb4ff12b80f".into(), 11500000)),
+        super::DropBuiltin::None,
+        |g| {
+            if g.eq_ignore_ascii_case("8404be70184654265930450def6a9037") {
+                "26ba064f2e0866488965ccb4ff12b80f".into()
+            } else {
+                g.to_ascii_lowercase()
+            }
+        },
+    );
+    let aliased_section = aliased.get("ScriptedImporter").unwrap();
+    assert!(
+        aliased_section.get("internalIDToNameTable").is_some(),
+        "compat-aliased ScriptedImporter must preserve internalIDToNameTable"
+    );
+    assert_eq!(
+        aliased_section
+            .get("generateWrapperCode")
+            .and_then(|v| v.as_str()),
+        Some("1")
+    );
 }
 
 #[test]

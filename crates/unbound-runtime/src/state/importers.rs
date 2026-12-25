@@ -123,7 +123,7 @@ pub(super) fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
             .and_then(|e| e.to_str())
             .unwrap_or("");
         let overridden = named.is_some() && summary.has_importer_override;
-        apply_effective_importer_meta(
+        apply_effective_importer_meta_canonical(
             &mut meta,
             &asset.path,
             ext,
@@ -132,6 +132,12 @@ pub(super) fn load_importer_settings(guid: &str) -> Result<Vec<u8>> {
             overridden,
             registry.as_ref(),
             s.new_meta_measured,
+            |guid| {
+                Guid::parse(guid)
+                    .and_then(|g| db.by_guid(g))
+                    .map(|a| a.guid.to_string())
+                    .unwrap_or_else(|| guid.to_ascii_lowercase())
+            },
         );
     }
     // The maps of SpeedTree 9 trees: the settings the trees give them, which the Editor saves into

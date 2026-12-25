@@ -34,7 +34,7 @@ pub const MANIFEST_FORMAT_VERSION: u32 = 1;
 /// `ScriptedImporterArtifactCache.FileMagic`, `ScriptedImporterArtifactCache.FormatVersion`, and
 /// `ScriptedArtifactReader.PayloadVersion`).
 pub const EXPECTED_SICO_MAGIC: u32 = 0x4341_4953; // "SIAC"
-pub const EXPECTED_SICO_FORMAT_VERSION: i32 = 4;
+pub const EXPECTED_SICO_FORMAT_VERSION: i32 = 5;
 pub const EXPECTED_SICO_PAYLOAD_VERSION: i32 = 5;
 
 const BUILTIN_SCRIPT_GUID: &str = "0000000000000000e000000000000000";
