@@ -653,24 +653,64 @@ namespace Unbound.Runtime
                 return loaded;
             }
 
-            static Type ResolveTypeFast(string asmName, string fullName, Dictionary<string, Assembly> asmMap)
+            internal static Type ResolveTypeFast(string asmName, string fullName, Dictionary<string, Assembly> asmMap)
             {
                 if (string.IsNullOrEmpty(fullName)) return null;
-                if (!string.IsNullOrEmpty(asmName) && asmMap.TryGetValue(asmName, out var asm))
+
+                // Fast path for non-generic types: direct O(1) lookup in target assembly.
+                if (fullName.IndexOf("[[", StringComparison.Ordinal) < 0)
                 {
-                    var found = asm.GetType(fullName, throwOnError: false);
-                    if (found != null) return found;
+                    if (!string.IsNullOrEmpty(asmName) && asmMap.TryGetValue(asmName, out var asm))
+                    {
+                        var found = asm.GetType(fullName, throwOnError: false);
+                        if (found != null) return found;
+                    }
                 }
+
+                // Closed generic types (e.g. LinkedList<GameType>, Dictionary<int, List<GameType>>,
+                // Outer<GameType>+Nested) often live in a default-ALC BCL assembly while referencing
+                // type arguments loaded in GameDomain's custom AssemblyLoadContext. Supplying an
+                // explicit assemblyResolver resolves every nested generic argument from asmMap!
+                string qualified = !string.IsNullOrEmpty(asmName) ? $"{fullName}, {asmName}" : fullName;
+                try
+                {
+                    var resolved = Type.GetType(
+                        qualified,
+                        assemblyResolver: an =>
+                        {
+                            if (an?.Name != null && asmMap.TryGetValue(an.Name, out var a)) return a;
+                            try { return Assembly.Load(an); }
+                            catch (Exception) { return null; }
+                        },
+                        typeResolver: (a, name, ignoreCase) =>
+                        {
+                            if (a != null)
+                            {
+                                var t = a.GetType(name, throwOnError: false, ignoreCase: ignoreCase);
+                                if (t != null) return t;
+                            }
+                            if (!string.IsNullOrEmpty(asmName) && asmMap.TryGetValue(asmName, out var mainAsm))
+                            {
+                                var t = mainAsm.GetType(name, throwOnError: false, ignoreCase: ignoreCase);
+                                if (t != null) return t;
+                            }
+                            foreach (var kv in asmMap)
+                            {
+                                var t = kv.Value.GetType(name, throwOnError: false, ignoreCase: ignoreCase);
+                                if (t != null) return t;
+                            }
+                            return null;
+                        },
+                        throwOnError: false);
+                    if (resolved != null) return resolved;
+                }
+                catch (Exception) { }
+
                 var direct = Type.GetType(fullName, throwOnError: false);
                 if (direct != null) return direct;
-                foreach (var candidate in GameDomain.Assemblies())
+                foreach (var kv in asmMap)
                 {
-                    var found = candidate?.GetType(fullName, throwOnError: false);
-                    if (found != null) return found;
-                }
-                foreach (var candidate in AppDomain.CurrentDomain.GetAssemblies())
-                {
-                    var found = candidate?.GetType(fullName, throwOnError: false);
+                    var found = kv.Value.GetType(fullName, throwOnError: false);
                     if (found != null) return found;
                 }
                 return null;

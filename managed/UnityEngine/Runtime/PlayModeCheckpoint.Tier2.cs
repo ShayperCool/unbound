@@ -59,65 +59,131 @@ namespace Unbound.Runtime
         const byte ValStruct = 40;
         const byte ValManagedObject = 41;
         const byte ValSkipped = 42;
+        const byte ValLinkedList = 43;
 
-        const int MaxGraphDepth = 48;
+        const int MaxGraphDepth = 64;
         const int MaxCollectionElements = 262_144;
 
         // ------------------------------------------------------------------ Lazy TypePlan Cache
         // Populated ONLY on explicit Checkpoint Capture/Restore calls — zero cost during normal PlayMode!
 
+        internal readonly struct SkippedFieldSpec
+        {
+            internal readonly string FieldName;
+            internal readonly string TypeName;
+            internal readonly string SkipReason;
+
+            internal SkippedFieldSpec(string fieldName, string typeName, string skipReason)
+            {
+                FieldName = fieldName ?? "";
+                TypeName = typeName ?? "";
+                SkipReason = skipReason ?? "unsupported";
+            }
+        }
+
         sealed class TypePlan
         {
             internal readonly FieldInfo[] InstanceFields;
-            internal readonly (FieldInfo Field, string SkipReason)[] SkippedInstanceFields;
+            internal readonly SkippedFieldSpec[] SkippedInstanceFields;
             internal readonly FieldInfo[] StaticFields;
-            internal readonly (FieldInfo Field, string SkipReason)[] SkippedStaticFields;
+            internal readonly SkippedFieldSpec[] SkippedStaticFields;
             internal readonly Dictionary<string, FieldInfo> InstanceByName;
             internal readonly Dictionary<string, FieldInfo> StaticByName;
             internal readonly MethodInfo UiSetAllDirty;
+            internal readonly bool OwnsNativePointer;
+            internal readonly bool HasNonSerializableRuntimeField;
 
             internal TypePlan(Type type)
             {
                 var inst = new List<FieldInfo>();
-                var skippedInst = new List<(FieldInfo, string)>();
+                var skippedInst = new List<SkippedFieldSpec>();
                 var instMap = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
+                bool ownsNativePtr = false;
+                bool hasRuntimeField = false;
 
                 // Walk inheritance chain from derived to base, stopping at engine Component/Object base types
                 // whose state Tier 1 already owns.
-                for (var t = type; t != null && !IsTier1BaseStopType(t); t = t.BaseType)
+                for (var t = type; t != null && !IsTier1BaseStopType(t); )
                 {
-                    var fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                    FieldInfo[] fields;
+                    try
+                    {
+                        fields = t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                    }
+                    catch (Exception)
+                    {
+                        break;
+                    }
                     for (int i = 0; i < fields.Length; i++)
                     {
                         var f = fields[i];
                         if (f.IsStatic || f.IsLiteral) continue;
                         if (instMap.ContainsKey(f.Name)) continue; // derived field shadows base
-                        string skipReason = GetNonSerializableReason(f.FieldType, f);
+                        Type fieldType;
+                        string skipReason;
+                        try
+                        {
+                            fieldType = f.FieldType;
+                            skipReason = GetNonSerializableReason(fieldType, f);
+                        }
+                        catch (Exception)
+                        {
+                            skippedInst.Add(new SkippedFieldSpec(f.Name, "<unloadable>", "field_type_load_error"));
+                            continue;
+                        }
                         if (skipReason != null)
                         {
-                            skippedInst.Add((f, skipReason));
+                            if (IsNativePointerSkipReason(skipReason))
+                                ownsNativePtr = true;
+                            hasRuntimeField = true;
+                            skippedInst.Add(new SkippedFieldSpec(f.Name, SafeTypeName(fieldType), skipReason));
                             continue;
                         }
                         inst.Add(f);
                         instMap[f.Name] = f;
                     }
+
+                    try { t = t.BaseType; }
+                    catch (Exception) { break; }
                 }
 
                 var stat = new List<FieldInfo>();
-                var skippedStat = new List<(FieldInfo, string)>();
+                var skippedStat = new List<SkippedFieldSpec>();
                 var statMap = new Dictionary<string, FieldInfo>(StringComparer.Ordinal);
-                var staticFields = type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                FieldInfo[] staticFields;
+                try
+                {
+                    staticFields = type.GetFields(BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+                }
+                catch (Exception)
+                {
+                    staticFields = Array.Empty<FieldInfo>();
+                }
                 for (int i = 0; i < staticFields.Length; i++)
                 {
                     var f = staticFields[i];
                     if (f.IsLiteral || f.IsInitOnly) continue; // skip const & readonly
-                    if (f.IsDefined(typeof(ThreadStaticAttribute), false)) continue;
+                    bool isThreadStatic;
+                    try { isThreadStatic = f.IsDefined(typeof(ThreadStaticAttribute), false); }
+                    catch (Exception) { continue; }
+                    if (isThreadStatic) continue;
                     if (f.Name.IndexOf('<') >= 0 && f.Name.IndexOf("k__BackingField", StringComparison.Ordinal) < 0)
                         continue; // skip compiler-generated closure/cached delegate fields
-                    string skipReason = GetNonSerializableReason(f.FieldType, f);
+                    Type fieldType;
+                    string skipReason;
+                    try
+                    {
+                        fieldType = f.FieldType;
+                        skipReason = GetNonSerializableReason(fieldType, f);
+                    }
+                    catch (Exception)
+                    {
+                        skippedStat.Add(new SkippedFieldSpec(f.Name, "<unloadable>", "field_type_load_error"));
+                        continue;
+                    }
                     if (skipReason != null)
                     {
-                        skippedStat.Add((f, skipReason));
+                        skippedStat.Add(new SkippedFieldSpec(f.Name, SafeTypeName(fieldType), skipReason));
                         continue;
                     }
                     stat.Add(f);
@@ -130,11 +196,50 @@ namespace Unbound.Runtime
                 SkippedStaticFields = skippedStat.ToArray();
                 InstanceByName = instMap;
                 StaticByName = statMap;
+                OwnsNativePointer = ownsNativePtr;
+                HasNonSerializableRuntimeField = hasRuntimeField;
 
                 // Optional uGUI Graphic.SetAllDirty() hook (zero hard dependency on UnityEngine.UI)
                 UiSetAllDirty = FindUiDirtyMethod(type);
             }
         }
+
+        static string SafeTypeName(Type t)
+        {
+            if (t == null) return "<null>";
+            try
+            {
+                if (t.IsGenericType)
+                {
+                    string baseName = t.Name;
+                    int tick = baseName.IndexOf('`');
+                    if (tick > 0) baseName = baseName.Substring(0, tick);
+                    string ns = t.Namespace;
+                    var args = t.GetGenericArguments();
+                    var sb = new System.Text.StringBuilder(64);
+                    if (!string.IsNullOrEmpty(ns)) { sb.Append(ns); sb.Append('.'); }
+                    sb.Append(baseName);
+                    sb.Append('<');
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        if (i > 0) sb.Append(',');
+                        sb.Append(args[i].Name);
+                    }
+                    sb.Append('>');
+                    return sb.ToString();
+                }
+                return t.FullName ?? t.Name;
+            }
+            catch (Exception) { return t.Name; }
+        }
+
+        static bool IsNativePointerSkipReason(string reason) =>
+            reason == "native_pointer_or_handle"
+            || reason == "native_engine_handle"
+            || reason == "input_runtime_handle"
+            || reason == "ui_runtime_handle"
+            || reason == "threading_handle"
+            || reason == "io_or_network_handle";
 
         static readonly Dictionary<Type, TypePlan> s_TypePlans = new Dictionary<Type, TypePlan>();
         static List<Type> s_CachedStaticCandidateTypes;
@@ -156,6 +261,27 @@ namespace Unbound.Runtime
             return plan;
         }
 
+        internal static void InspectTypePlanForTest(
+            Type type,
+            out int instanceFields,
+            out int skippedInstanceFields,
+            out int staticFields,
+            out int skippedStaticFields,
+            out string[] skippedReasons)
+        {
+            var plan = new TypePlan(type);
+            instanceFields = plan.InstanceFields.Length;
+            skippedInstanceFields = plan.SkippedInstanceFields.Length;
+            staticFields = plan.StaticFields.Length;
+            skippedStaticFields = plan.SkippedStaticFields.Length;
+            var reasons = new List<string>(skippedInstanceFields + skippedStaticFields);
+            for (int i = 0; i < plan.SkippedInstanceFields.Length; i++)
+                reasons.Add(plan.SkippedInstanceFields[i].SkipReason);
+            for (int i = 0; i < plan.SkippedStaticFields.Length; i++)
+                reasons.Add(plan.SkippedStaticFields[i].SkipReason);
+            skippedReasons = reasons.ToArray();
+        }
+
         static bool IsTier1BaseStopType(Type t) =>
             t == typeof(object)
             || t == typeof(ValueType)
@@ -167,11 +293,15 @@ namespace Unbound.Runtime
 
         static MethodInfo FindUiDirtyMethod(Type type)
         {
-            for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(object); t = t.BaseType)
+            try
             {
-                if (t.FullName == "UnityEngine.UI.Graphic")
-                    return t.GetMethod("SetAllDirty", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                for (var t = type; t != null && t != typeof(MonoBehaviour) && t != typeof(object); t = t.BaseType)
+                {
+                    if (t.FullName == "UnityEngine.UI.Graphic")
+                        return t.GetMethod("SetAllDirty", BindingFlags.Instance | BindingFlags.Public, null, Type.EmptyTypes, null);
+                }
             }
+            catch (Exception) { }
             return null;
         }
 
@@ -195,13 +325,15 @@ namespace Unbound.Runtime
 
         /// <summary>Returns a non-null reason string when a field/object type is a non-serializable
         /// runtime handle (delegates, tasks, threads, native pointers, IO/network streams, coroutines,
-        /// reflection handles), or null when it can be serialized.</summary>
+        /// reflection handles, input/UI/render runtime handles), or null when it can be serialized.</summary>
         internal static string GetNonSerializableReason(Type t, FieldInfo field = null)
         {
             if (t == null) return "unknown_type";
-            if (t.IsPointer || t.IsByRef || t.IsByRefLike || t == typeof(IntPtr) || t == typeof(UIntPtr) || typeof(SafeHandle).IsAssignableFrom(t))
+            if (t.IsPointer || t.IsByRef || t.IsByRefLike || t == typeof(IntPtr) || t == typeof(UIntPtr)
+                || t == typeof(HandleRef) || typeof(SafeHandle).IsAssignableFrom(t))
                 return "native_pointer_or_handle";
-            if (typeof(Delegate).IsAssignableFrom(t))
+            if (typeof(Delegate).IsAssignableFrom(t)
+                || (t.IsGenericType && t.GetGenericTypeDefinition() == typeof(Lazy<>)))
                 return "delegate_or_event";
             if (typeof(Task).IsAssignableFrom(t)
                 || t == typeof(ValueTask)
@@ -212,6 +344,7 @@ namespace Unbound.Runtime
                 || t == typeof(CancellationTokenSource)
                 || typeof(WaitHandle).IsAssignableFrom(t)
                 || t == typeof(SemaphoreSlim)
+                || t == typeof(ReaderWriterLock)
                 || t == typeof(ReaderWriterLockSlim)
                 || t == typeof(SpinLock))
                 return "threading_handle";
@@ -234,16 +367,154 @@ namespace Unbound.Runtime
             if (t.IsDefined(typeof(CompilerGeneratedAttribute), false) && typeof(IEnumerator).IsAssignableFrom(t))
                 return "coroutine_state_machine";
             if (t != typeof(Type) && (typeof(MemberInfo).IsAssignableFrom(t) || typeof(Assembly).IsAssignableFrom(t)
-                || t == typeof(RuntimeTypeHandle) || t == typeof(RuntimeMethodHandle) || t == typeof(RuntimeFieldHandle)))
+                || t == typeof(RuntimeTypeHandle) || t == typeof(RuntimeMethodHandle) || t == typeof(RuntimeFieldHandle)
+                || typeof(System.Text.RegularExpressions.Regex).IsAssignableFrom(t)))
                 return "reflection_handle";
-            if (t.FullName != null && (t.FullName.StartsWith("Unity.Collections.NativeArray", StringComparison.Ordinal)
-                || t.FullName.StartsWith("Unity.Collections.NativeList", StringComparison.Ordinal)
-                || t.FullName.StartsWith("Unity.Collections.NativeHashMap", StringComparison.Ordinal)
-                || t.FullName.StartsWith("Unity.Jobs.JobHandle", StringComparison.Ordinal)
-                || t.FullName.StartsWith("UnityEngine.Rendering.CommandBuffer", StringComparison.Ordinal)
-                || t.FullName.StartsWith("UnityEngine.Playables.PlayableGraph", StringComparison.Ordinal)))
-                return "native_engine_handle";
+
+            // Non-UnityEngine.Object engine/UPM runtime handles backed by unmanaged buffers, GPU handles,
+            // live input bindings, UI Toolkit DOM/Yoga trees, async resource operations, or runtime
+            // delegate call lists.
+            // (UnityEngine.Object assets like InputActionAsset/InputActionReference/VisualTreeAsset/PanelSettings
+            // are serialized as compact asset references via ObjRefAsset, so skip this check for Object subclasses.)
+            if (!typeof(Object).IsAssignableFrom(t))
+            {
+                string fullName = t.FullName;
+                if (fullName != null)
+                {
+                    if (fullName.StartsWith("Unity.Collections.NativeArray", StringComparison.Ordinal)
+                        || fullName.StartsWith("Unity.Collections.NativeList", StringComparison.Ordinal)
+                        || fullName.StartsWith("Unity.Collections.NativeHashMap", StringComparison.Ordinal)
+                        || fullName.StartsWith("Unity.Jobs.JobHandle", StringComparison.Ordinal)
+                        || fullName.StartsWith("UnityEngine.Rendering.CommandBuffer", StringComparison.Ordinal)
+                        || fullName.StartsWith("UnityEngine.Playables.PlayableGraph", StringComparison.Ordinal)
+                        || fullName == "UnityEngine.ComputeBuffer"
+                        || fullName == "UnityEngine.GraphicsBuffer"
+                        || fullName == "UnityEngine.TextGenerator"
+                        || fullName.StartsWith("UnityEngine.Rendering.RTHandle", StringComparison.Ordinal)
+                        || fullName.StartsWith("UnityEngine.Rendering.BufferedRTHandleSystem", StringComparison.Ordinal)
+                        || fullName.StartsWith("UnityEngine.Rendering.RenderPipeline", StringComparison.Ordinal)
+                        || fullName.StartsWith("UnityEngine.Rendering.Universal.ScriptableRenderer", StringComparison.Ordinal)
+                        || fullName.StartsWith("UnityEngine.Rendering.Universal.UniversalCameraHistory", StringComparison.Ordinal))
+                        return "native_engine_handle";
+
+                    if (fullName == "UnityEngine.Events.InvokableCallList"
+                        || fullName == "UnityEngine.Events.BaseInvokableCall"
+                        || fullName.StartsWith("UnityEngine.Events.InvokableCall", StringComparison.Ordinal))
+                        return "delegate_or_event";
+
+                    if (fullName.StartsWith("UnityEngine.ResourceManagement.AsyncOperations.", StringComparison.Ordinal)
+                        || fullName == "UnityEngine.ResourceManagement.ResourceManager"
+                        || fullName.StartsWith("Cysharp.Threading.Tasks.", StringComparison.Ordinal))
+                        return "coroutine_or_async_op";
+
+                    if (fullName.StartsWith("Google.Protobuf.Reflection.", StringComparison.Ordinal)
+                        || fullName.StartsWith("Google.Protobuf.MessageParser", StringComparison.Ordinal)
+                        || fullName.StartsWith("System.Text.RegularExpressions.", StringComparison.Ordinal))
+                        return "reflection_handle";
+
+                    if (fullName.StartsWith("UnityEngine.InputSystem.", StringComparison.Ordinal))
+                    {
+                        if (fullName == "UnityEngine.InputSystem.InputAction"
+                            || fullName == "UnityEngine.InputSystem.InputActionMap"
+                            || fullName == "UnityEngine.InputSystem.InputActionState"
+                            || fullName == "UnityEngine.InputSystem.InputActionState+UnmanagedMemory"
+                            || fullName == "UnityEngine.InputSystem.InputControl"
+                            || fullName == "UnityEngine.InputSystem.InputDevice"
+                            || fullName == "UnityEngine.InputSystem.InputManager"
+                            || fullName == "UnityEngine.InputSystem.Users.InputUser"
+                            || fullName.StartsWith("UnityEngine.InputSystem.LowLevel.", StringComparison.Ordinal)
+                            || fullName.StartsWith("UnityEngine.InputSystem.Controls.", StringComparison.Ordinal))
+                            return "input_runtime_handle";
+                    }
+
+                    if (fullName.StartsWith("UnityEngine.UIElements.", StringComparison.Ordinal))
+                    {
+                        if (fullName == "UnityEngine.UIElements.VisualElement"
+                            || fullName == "UnityEngine.UIElements.IPanel"
+                            || fullName == "UnityEngine.UIElements.BaseVisualElementPanel"
+                            || fullName == "UnityEngine.UIElements.RuntimePanel"
+                            || fullName == "UnityEngine.UIElements.YogaNode"
+                            || fullName == "UnityEngine.UIElements.EventDispatcher"
+                            || fullName == "UnityEngine.UIElements.TextEventHandler"
+                            || fullName == "UnityEngine.UIElements.UaDynamicAtlas"
+                            || fullName == "UnityEngine.UIElements.UaDataBindingSystem"
+                            || fullName.StartsWith("UnityEngine.UIElements.UIR.", StringComparison.Ordinal))
+                            return "ui_runtime_handle";
+                    }
+                }
+
+                // Check base types across ALL namespaces so user subclasses of VisualElement
+                // (e.g. custom UI Toolkit widgets), BaseVisualElementPanel,
+                // InputControl, or AsyncOperationBase<T> are never shallow-cloned!
+                if (HasBaseTypeNamed(t, "UnityEngine.UIElements.VisualElement")
+                    || HasBaseTypeNamed(t, "UnityEngine.UIElements.BaseVisualElementPanel"))
+                    return "ui_runtime_handle";
+                if (HasBaseTypeNamed(t, "UnityEngine.InputSystem.InputControl"))
+                    return "input_runtime_handle";
+                if (HasBaseTypePrefix(t, "UnityEngine.ResourceManagement.AsyncOperations.AsyncOperationBase"))
+                    return "coroutine_or_async_op";
+            }
+            else if (t.FullName == "UnityEngine.ResourceManagement.Util.DelayedActionManager"
+                || t.FullName == "UnityEngine.ResourceManagement.Util.MonoBehaviourCallbackHooks")
+            {
+                return "coroutine_or_async_op";
+            }
+
+            // Skip homogeneous arrays/collections whose element/key/value type is itself non-serializable
+            // (e.g. Action[], List<Delegate>, List<IntPtr>, List<InputAction>, List<VisualElement>) so we
+            // don't replace a live callback/handle collection with nulls on restore.
+            if (t.IsArray)
+            {
+                var elem = t.GetElementType();
+                if (elem != null && elem != t)
+                {
+                    string elemSkip = GetNonSerializableReason(elem);
+                    if (elemSkip != null) return elemSkip;
+                }
+            }
+            else if (t.IsGenericType)
+            {
+                var def = t.GetGenericTypeDefinition();
+                if (def == typeof(List<>) || def == typeof(HashSet<>) || def == typeof(LinkedList<>) || def == typeof(Queue<>) || def == typeof(Stack<>))
+                {
+                    var elem = t.GetGenericArguments()[0];
+                    string elemSkip = GetNonSerializableReason(elem);
+                    if (elemSkip != null) return elemSkip;
+                }
+                else if (def == typeof(Dictionary<,>))
+                {
+                    var args = t.GetGenericArguments();
+                    string kSkip = GetNonSerializableReason(args[0]);
+                    if (kSkip != null) return kSkip;
+                    string vSkip = GetNonSerializableReason(args[1]);
+                    if (vSkip != null) return vSkip;
+                }
+            }
+
             return null;
+        }
+
+        static bool HasBaseTypeNamed(Type t, string targetFullName)
+        {
+            for (var cur = t; cur != null && cur != typeof(object); )
+            {
+                if (cur.FullName == targetFullName) return true;
+                try { cur = cur.BaseType; }
+                catch (Exception) { return false; }
+            }
+            return false;
+        }
+
+        static bool HasBaseTypePrefix(Type t, string targetPrefix)
+        {
+            for (var cur = t; cur != null && cur != typeof(object); )
+            {
+                string fn = cur.FullName;
+                if (fn != null && fn.StartsWith(targetPrefix, StringComparison.Ordinal)) return true;
+                try { cur = cur.BaseType; }
+                catch (Exception) { return false; }
+            }
+            return false;
         }
 
         internal static bool IsUserGameScriptType(Type type)
@@ -251,6 +522,8 @@ namespace Unbound.Runtime
             if (type == null) return false;
             var asmName = type.Assembly.GetName().Name ?? "";
             if (string.IsNullOrEmpty(asmName)) return false;
+            if (asmName.Equals("UnityEngine.Tests", StringComparison.Ordinal))
+                return true;
             if (asmName.StartsWith("System", StringComparison.Ordinal)
                 || asmName.StartsWith("Microsoft.", StringComparison.Ordinal)
                 || asmName.Equals("mscorlib", StringComparison.Ordinal)
@@ -268,8 +541,9 @@ namespace Unbound.Runtime
             if (asm == null || asm.IsDynamic) return false;
             string name = asm.GetName().Name ?? "";
             if (string.IsNullOrEmpty(name)) return false;
-            // Exclude .NET BCL, Unity/Unbound engine core, Editor, and common third-party SDK/framework DLLs
-            // whose statics hold native pointers, logger sinks, or immutable tables.
+            // Exclude .NET BCL, Unity/Unbound engine core, Editor, and well-known third-party SDK,
+            // DI, async-pool, protobuf, ad-mediation, analytics, and logging DLLs whose statics
+            // hold immutable reflection descriptors, native bridges, ad callbacks, or task queues.
             if (name.StartsWith("System", StringComparison.Ordinal)
                 || name.StartsWith("Microsoft.", StringComparison.Ordinal)
                 || name.Equals("mscorlib", StringComparison.Ordinal)
@@ -281,6 +555,36 @@ namespace Unbound.Runtime
                 || name.StartsWith("Newtonsoft.", StringComparison.Ordinal)
                 || name.StartsWith("nunit.", StringComparison.OrdinalIgnoreCase)
                 || name.StartsWith("Mono.", StringComparison.Ordinal)
+                || name.StartsWith("Google.", StringComparison.Ordinal)
+                || name.StartsWith("Firebase.", StringComparison.Ordinal)
+                || name.StartsWith("Grpc.", StringComparison.Ordinal)
+                || name.StartsWith("MaxSdk", StringComparison.Ordinal)
+                || name.StartsWith("AppLovin", StringComparison.Ordinal)
+                || name.StartsWith("Facebook.", StringComparison.Ordinal)
+                || name.StartsWith("AudienceNetwork", StringComparison.Ordinal)
+                || name.StartsWith("Adjust", StringComparison.Ordinal)
+                || name.StartsWith("AppsFlyer", StringComparison.Ordinal)
+                || name.StartsWith("Tenjin", StringComparison.Ordinal)
+                || name.StartsWith("AppMetrica", StringComparison.Ordinal)
+                || name.StartsWith("Yandex", StringComparison.Ordinal)
+                || name.StartsWith("IronSource", StringComparison.Ordinal)
+                || name.StartsWith("AdMob", StringComparison.Ordinal)
+                || name.StartsWith("Gadsme", StringComparison.Ordinal)
+                || name.StartsWith("Sentry", StringComparison.Ordinal)
+                || name.StartsWith("log4net", StringComparison.OrdinalIgnoreCase)
+                || name.StartsWith("NLog", StringComparison.Ordinal)
+                || name.StartsWith("Serilog", StringComparison.Ordinal)
+                || name.StartsWith("Sirenix.", StringComparison.Ordinal)
+                || name.StartsWith("StompyRobot.", StringComparison.Ordinal)
+                || name.StartsWith("SRDebugger", StringComparison.Ordinal)
+                || name.StartsWith("UniTask", StringComparison.Ordinal)
+                || name.StartsWith("Cysharp.", StringComparison.Ordinal)
+                || name.StartsWith("Zenject", StringComparison.Ordinal)
+                || name.StartsWith("Extenject", StringComparison.Ordinal)
+                || name.StartsWith("ModestTree", StringComparison.Ordinal)
+                || name.StartsWith("ICSharpCode.", StringComparison.Ordinal)
+                || name.StartsWith("BouncyCastle", StringComparison.Ordinal)
+                || name.StartsWith("SQLite", StringComparison.OrdinalIgnoreCase)
                 || name.Contains("Editor", StringComparison.Ordinal))
                 return false;
             return true;
@@ -310,13 +614,21 @@ namespace Unbound.Runtime
                     for (int i = 0; i < types.Length; i++)
                     {
                         var t = types[i];
-                        if (t == null || t.ContainsGenericParameters || t.IsInterface || t.IsEnum) continue;
-                        if (t.IsDefined(typeof(CompilerGeneratedAttribute), false)) continue;
-                        if (typeof(Delegate).IsAssignableFrom(t) || typeof(Attribute).IsAssignableFrom(t) || typeof(Exception).IsAssignableFrom(t))
-                            continue;
-                        var plan = GetTypePlan(t);
-                        if (plan.StaticFields.Length > 0 || plan.SkippedStaticFields.Length > 0)
-                            result.Add(t);
+                        if (t == null) continue;
+                        try
+                        {
+                            if (t.ContainsGenericParameters || t.IsInterface || t.IsEnum) continue;
+                            if (t.IsDefined(typeof(CompilerGeneratedAttribute), false)) continue;
+                            if (typeof(Delegate).IsAssignableFrom(t) || typeof(Attribute).IsAssignableFrom(t) || typeof(Exception).IsAssignableFrom(t))
+                                continue;
+                            var plan = GetTypePlan(t);
+                            if (plan.StaticFields.Length > 0 || plan.SkippedStaticFields.Length > 0)
+                                result.Add(t);
+                        }
+                        catch (Exception)
+                        {
+                            // Skip third-party types whose metadata/fields reference platform-specific missing types.
+                        }
                     }
                 }
                 s_CachedStaticCandidateTypes = result;
@@ -346,19 +658,32 @@ namespace Unbound.Runtime
 
             // 1. MonoBehaviour instance fields (all MonoBehaviours on checkpointed GameObjects,
             //    including user scripts and UPM packages like UnityEngine.UI / TMPro!).
-            int mbCount = ctx.MonoBehaviours.Count;
-            w.WriteVarU32((uint)mbCount);
-            for (int i = 0; i < mbCount; i++)
+            //    Skip engine/UPM runtime-scheduler behaviours (e.g. DelayedActionManager) whose internal
+            //    state consists of live delegate/async-op queues.
+            var capturableMbs = new List<(MonoBehaviour Mb, uint CompId, Type Type, TypePlan Plan)>(ctx.MonoBehaviours.Count);
+            for (int i = 0; i < ctx.MonoBehaviours.Count; i++)
             {
                 var (mb, compId) = ctx.MonoBehaviours[i];
                 var type = mb.GetType();
-                var plan = GetTypePlan(type);
+                string mbSkip = GetNonSerializableReason(type);
+                if (mbSkip != null)
+                {
+                    ctx.RecordSkipped(mbSkip, SafeTypeName(type), $"{type.Name} (MonoBehaviour)");
+                    continue;
+                }
+                capturableMbs.Add((mb, compId, type, GetTypePlan(type)));
+            }
+
+            w.WriteVarU32((uint)capturableMbs.Count);
+            for (int i = 0; i < capturableMbs.Count; i++)
+            {
+                var (mb, compId, type, plan) = capturableMbs[i];
                 uint schemaId = ctx.Tables.InternSchema(type, isStatic: false, plan.InstanceFields);
 
                 for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
                 {
-                    var (sf, reason) = plan.SkippedInstanceFields[s];
-                    ctx.RecordSkipped(reason, sf.FieldType.FullName ?? sf.FieldType.Name, $"{type.Name}.{sf.Name}");
+                    var sf = plan.SkippedInstanceFields[s];
+                    ctx.RecordSkipped(sf.SkipReason, sf.TypeName, $"{type.Name}.{sf.FieldName}");
                 }
 
                 recBuf.Reset();
@@ -383,8 +708,8 @@ namespace Unbound.Runtime
                     var plan = GetTypePlan(type);
                     for (int s = 0; s < plan.SkippedStaticFields.Length; s++)
                     {
-                        var (sf, reason) = plan.SkippedStaticFields[s];
-                        ctx.RecordSkipped(reason, sf.FieldType.FullName ?? sf.FieldType.Name, $"{type.Name}.{sf.Name} (static)");
+                        var sf = plan.SkippedStaticFields[s];
+                        ctx.RecordSkipped(sf.SkipReason, sf.TypeName, $"{type.Name}.{sf.FieldName} (static)");
                     }
                     if (plan.StaticFields.Length == 0) continue;
 
@@ -408,8 +733,8 @@ namespace Unbound.Runtime
                     var plan = GetTypePlan(type);
                     for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
                     {
-                        var (sf, reason) = plan.SkippedInstanceFields[s];
-                        ctx.RecordSkipped(reason, sf.FieldType.FullName ?? sf.FieldType.Name, $"{type.Name}.{sf.Name}");
+                        var sf = plan.SkippedInstanceFields[s];
+                        ctx.RecordSkipped(sf.SkipReason, sf.TypeName, $"{type.Name}.{sf.FieldName}");
                     }
                     uint schemaId = ctx.Tables.InternSchema(type, isStatic: false, plan.InstanceFields);
                     recBuf.Reset();
@@ -505,7 +830,9 @@ namespace Unbound.Runtime
         {
             if (val == null) return true;
             if (val is Object uo && uo.m_Destroyed) return true;
-            if (!declaredType.IsValueType) return false;
+            // For reference types and Nullable<T>, a non-null boxed value (e.g. (object)0 or (int?)0)
+            // is NOT the default (null) — eliding it would restore null instead of 0!
+            if (!declaredType.IsValueType || Nullable.GetUnderlyingType(declaredType) != null) return false;
             switch (val)
             {
                 case bool b: return !b;
@@ -529,9 +856,25 @@ namespace Unbound.Runtime
                 case Vector2Int v2i: return v2i.x == 0 && v2i.y == 0;
                 case Vector3Int v3i: return v3i.x == 0 && v3i.y == 0 && v3i.z == 0;
                 case LayerMask lm: return lm.value == 0;
-                case Enum e: return Convert.ToInt64(e) == 0L;
+                case Enum e: return EnumToInt64Unchecked(e) == 0L;
                 default: return false;
             }
+        }
+
+        static long EnumToInt64Unchecked(object enumVal)
+        {
+            var underlying = Enum.GetUnderlyingType(enumVal.GetType());
+            if (underlying == typeof(ulong))
+                return unchecked((long)Convert.ToUInt64(enumVal));
+            return Convert.ToInt64(enumVal);
+        }
+
+        static object Int64ToEnum(Type enumType, long raw)
+        {
+            var underlying = Enum.GetUnderlyingType(enumType);
+            if (underlying == typeof(ulong))
+                return Enum.ToObject(enumType, unchecked((ulong)raw));
+            return Enum.ToObject(enumType, raw);
         }
 
         static void WriteValue(CaptureContext ctx, object val, Type declaredType, BinWriter w, int depth, string fieldPath)
@@ -581,7 +924,7 @@ namespace Unbound.Runtime
             {
                 w.WriteU8(ValEnum);
                 w.WriteVarU32(ctx.Tables.InternType(rt));
-                w.WriteZigZag64(Convert.ToInt64(val));
+                w.WriteZigZag64(EnumToInt64Unchecked(val));
                 return;
             }
             if (rt == typeof(Vector2)) { w.WriteU8(ValVector2); w.WriteVector2((Vector2)val); return; }
@@ -615,25 +958,50 @@ namespace Unbound.Runtime
             string skip = GetNonSerializableReason(rt);
             if (skip != null)
             {
-                ctx.RecordSkipped(skip, rt.FullName ?? rt.Name, fieldPath);
+                ctx.RecordSkipped(skip, SafeTypeName(rt), fieldPath);
                 w.WriteU8(ValSkipped);
                 return;
             }
 
-            // Struct (value type): serialized inline using its TypeSchema
+            // Struct (value type): serialized inline using its TypeSchema.
+            // Non-user engine/framework structs that directly hold delegates, tasks, or native pointers
+            // (e.g. UnmanagedMemory, DelayedActionManager.DelegateInfo, CallbackArray<T>) cannot be
+            // safely reconstructed with null delegates/pointers — skip them cleanly.
             if (rt.IsValueType)
             {
                 var plan = GetTypePlan(rt);
+                if (plan.HasNonSerializableRuntimeField && !IsUserGameScriptType(rt))
+                {
+                    string reason = plan.OwnsNativePointer ? "native_pointer_or_handle"
+                        : (plan.SkippedInstanceFields.Length > 0 ? plan.SkippedInstanceFields[0].SkipReason : "runtime_handle");
+                    ctx.RecordSkipped(reason, SafeTypeName(rt), fieldPath);
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
                 for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
                     ctx.RecordSkipped(plan.SkippedInstanceFields[s].SkipReason,
-                        plan.SkippedInstanceFields[s].Field.FieldType.Name, $"{rt.Name}.{plan.SkippedInstanceFields[s].Field.Name}");
+                        plan.SkippedInstanceFields[s].TypeName, $"{rt.Name}.{plan.SkippedInstanceFields[s].FieldName}");
                 uint schemaId = ctx.Tables.InternSchema(rt, isStatic: false, plan.InstanceFields);
                 var sub = new BinWriter(64);
-                WriteFieldBag(ctx, val, plan.InstanceFields, sub, depth + 1);
+                WriteFieldBag(ctx, val, plan.InstanceFields, sub, depth);
                 w.WriteU8(ValStruct);
                 w.WriteVarU32(schemaId);
                 w.WriteLengthPrefixed(sub);
                 return;
+            }
+
+            // Non-user engine/framework reference types that directly own native pointers (e.g. unmanaged buffers)
+            // must not be shallow-cloned with null pointers on restore — skip cleanly unless they are plain
+            // managed wrappers like AnimationCurve (whose m_Ptr is unused in Unbound).
+            if (!rt.IsArray && !rt.IsGenericType && !IsUserGameScriptType(rt) && rt != typeof(AnimationCurve))
+            {
+                var prePlan = GetTypePlan(rt);
+                if (prePlan.OwnsNativePointer)
+                {
+                    ctx.RecordSkipped("native_pointer_or_handle", SafeTypeName(rt), fieldPath);
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
             }
 
             // Reference types: preserve shared & circular identity via ManagedObjIds!
@@ -753,15 +1121,40 @@ namespace Unbound.Runtime
                 return;
             }
 
+            // Generic LinkedList<T> (serialized flat so deep lists never hit MaxGraphDepth or
+            // corrupt circular doubly-linked node pointers).
+            if (rt.IsGenericType && rt.GetGenericTypeDefinition() == typeof(LinkedList<>))
+            {
+                var elemType = rt.GetGenericArguments()[0];
+                var items = new List<object>();
+                foreach (var item in (IEnumerable)val)
+                {
+                    items.Add(item);
+                    if (items.Count > MaxCollectionElements)
+                    {
+                        ctx.RecordSkipped("collection_too_large", rt.Name, fieldPath);
+                        w.WriteU8(ValSkipped);
+                        return;
+                    }
+                }
+                w.WriteU8(ValLinkedList);
+                w.WriteVarU32(mId);
+                w.WriteVarU32(ctx.Tables.InternType(elemType));
+                w.WriteVarU32((uint)items.Count);
+                for (int i = 0; i < items.Count; i++)
+                    WriteValue(ctx, items[i], elemType, w, depth + 1, fieldPath);
+                return;
+            }
+
             // Arbitrary managed class (plain C# state objects, Queue<T>, Stack<T>, user data classes, etc.)
             {
                 var plan = GetTypePlan(rt);
                 for (int s = 0; s < plan.SkippedInstanceFields.Length; s++)
                     ctx.RecordSkipped(plan.SkippedInstanceFields[s].SkipReason,
-                        plan.SkippedInstanceFields[s].Field.FieldType.Name, $"{rt.Name}.{plan.SkippedInstanceFields[s].Field.Name}");
+                        plan.SkippedInstanceFields[s].TypeName, $"{rt.Name}.{plan.SkippedInstanceFields[s].FieldName}");
                 uint schemaId = ctx.Tables.InternSchema(rt, isStatic: false, plan.InstanceFields);
                 var sub = new BinWriter(128);
-                WriteFieldBag(ctx, val, plan.InstanceFields, sub, depth + 1);
+                WriteFieldBag(ctx, val, plan.InstanceFields, sub, depth);
                 w.WriteU8(ValManagedObject);
                 w.WriteVarU32(mId);
                 w.WriteVarU32(schemaId);
@@ -1006,14 +1399,34 @@ namespace Unbound.Runtime
                     continue;
                 }
 
+                object existing = null;
+                if (fi != null)
+                {
+                    var ft = fi.FieldType;
+                    // Fetch live target for composite reference types and custom structs so ReadValue
+                    // can restore them in-place (preserving non-serializable delegates/handles & avoiding allocs).
+                    if (!ft.IsPrimitive && !ft.IsEnum && ft != typeof(string) && !typeof(Object).IsAssignableFrom(ft))
+                    {
+                        try { existing = fi.GetValue(target); }
+                        catch (Exception) { existing = null; }
+                    }
+                }
+
                 bool wasSkipped;
-                object parsed = ReadValue(ctx, ref r, fi?.FieldType, instCache, statCache, out wasSkipped);
+                object parsed = ReadValue(ctx, ref r, fi?.FieldType, existing, instCache, statCache, out wasSkipped);
                 if (fi == null)
                 {
                     ctx.Report.RecordSkipped("schema_missing_field", targetType.Name, schema.FieldNames[i]);
                     continue;
                 }
                 if (wasSkipped) continue;
+
+                // If ReadValue restored the exact live reference object in-place, skip redundant SetValue.
+                if (existing != null && !fi.FieldType.IsValueType && ReferenceEquals(existing, parsed))
+                {
+                    restored++;
+                    continue;
+                }
 
                 if (TryAssignField(target, fi, parsed))
                 {
@@ -1029,41 +1442,70 @@ namespace Unbound.Runtime
             return restored;
         }
 
-        static bool TryAssignField(object target, FieldInfo fi, object value)
+        static bool TryCoerceForType(object value, Type targetType, out object coerced)
         {
-            try
+            if (targetType == null)
             {
-                var ft = fi.FieldType;
-                if (value == null)
+                coerced = value;
+                return true;
+            }
+            if (value == null)
+            {
+                if (!targetType.IsValueType || Nullable.GetUnderlyingType(targetType) != null)
                 {
-                    if (!ft.IsValueType || Nullable.GetUnderlyingType(ft) != null)
-                    {
-                        fi.SetValue(target, null);
-                        return true;
-                    }
-                    return false;
-                }
-                if (ft.IsInstanceOfType(value))
-                {
-                    fi.SetValue(target, value);
+                    coerced = null;
                     return true;
                 }
-                // Safe schema-tolerant conversions (e.g. int <-> long <-> float <-> double, enum <-> underlying int, Nullable<T>)
-                var underlying = Nullable.GetUnderlyingType(ft) ?? ft;
+                coerced = null;
+                return false;
+            }
+            if (targetType.IsInstanceOfType(value))
+            {
+                coerced = value;
+                return true;
+            }
+            try
+            {
+                var underlying = Nullable.GetUnderlyingType(targetType) ?? targetType;
                 if (underlying.IsEnum)
                 {
                     if (value is IConvertible)
                     {
-                        fi.SetValue(target, Enum.ToObject(underlying, Convert.ToInt64(value)));
+                        coerced = Int64ToEnum(underlying, value is Enum ? EnumToInt64Unchecked(value) : Convert.ToInt64(value));
                         return true;
                     }
                 }
                 else if (underlying.IsPrimitive && value is IConvertible)
                 {
-                    fi.SetValue(target, Convert.ChangeType(value, underlying));
+                    coerced = Convert.ChangeType(value, underlying);
                     return true;
                 }
-                return false;
+            }
+            catch (Exception) { }
+            coerced = null;
+            return false;
+        }
+
+        static object CreateDefaultValue(Type targetType)
+        {
+            if (targetType == null || !targetType.IsValueType || Nullable.GetUnderlyingType(targetType) != null)
+                return null;
+            try { return Activator.CreateInstance(targetType); }
+            catch (Exception)
+            {
+                try { return RuntimeHelpers.GetUninitializedObject(targetType); }
+                catch (Exception) { return null; }
+            }
+        }
+
+        static bool TryAssignField(object target, FieldInfo fi, object value)
+        {
+            try
+            {
+                if (!TryCoerceForType(value, fi.FieldType, out object coerced))
+                    return false;
+                fi.SetValue(target, coerced);
+                return true;
             }
             catch (Exception)
             {
@@ -1075,6 +1517,7 @@ namespace Unbound.Runtime
             RestoreContext ctx,
             ref BinReader r,
             Type expectedType,
+            object existingTarget,
             FieldInfo[][] instCache,
             FieldInfo[][] statCache,
             out bool wasSkipped)
@@ -1107,7 +1550,7 @@ namespace Unbound.Runtime
                 {
                     var enumType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     long raw = r.ReadZigZag64();
-                    if (enumType != null && enumType.IsEnum) return Enum.ToObject(enumType, raw);
+                    if (enumType != null && enumType.IsEnum) return Int64ToEnum(enumType, raw);
                     return raw;
                 }
                 case ValVector2: return r.ReadVector2();
@@ -1160,34 +1603,51 @@ namespace Unbound.Runtime
                 case ValObjectArray:
                 {
                     uint mId = r.ReadVarU32();
-                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32()) ?? typeof(object);
+                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     int len = (int)r.ReadVarU32();
-                    var arr = Array.CreateInstance(elemType, len);
-                    ctx.ManagedObjects[mId] = arr;
+                    Array arr = null;
+                    if (elemType != null)
+                    {
+                        try
+                        {
+                            arr = Array.CreateInstance(elemType, len);
+                            ctx.ManagedObjects[mId] = arr;
+                        }
+                        catch (Exception) { }
+                    }
                     for (int i = 0; i < len; i++)
                     {
-                        object elem = ReadValue(ctx, ref r, elemType, instCache, statCache, out bool elemSkip);
-                        if (!elemSkip && (elem == null || elemType.IsInstanceOfType(elem)))
-                            arr.SetValue(elem, i);
+                        object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
+                        if (arr != null && !elemSkip && TryCoerceForType(elem, elemType, out object coerced))
+                            arr.SetValue(coerced, i);
                     }
+                    if (arr == null) { wasSkipped = true; return null; }
                     return arr;
                 }
                 case ValMultiDimArray:
                 {
                     uint mId = r.ReadVarU32();
-                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32()) ?? typeof(object);
+                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     int rank = r.ReadU8();
                     var dims = new int[rank];
                     int total = 1;
                     for (int d = 0; d < rank; d++) { dims[d] = (int)r.ReadVarU32(); total *= dims[d]; }
-                    var arr = Array.CreateInstance(elemType, dims);
-                    ctx.ManagedObjects[mId] = arr;
+                    Array arr = null;
+                    if (elemType != null)
+                    {
+                        try
+                        {
+                            arr = Array.CreateInstance(elemType, dims);
+                            ctx.ManagedObjects[mId] = arr;
+                        }
+                        catch (Exception) { }
+                    }
                     var indices = new int[rank];
                     for (int flat = 0; flat < total; flat++)
                     {
-                        object elem = ReadValue(ctx, ref r, elemType, instCache, statCache, out bool elemSkip);
-                        if (!elemSkip && (elem == null || elemType.IsInstanceOfType(elem)))
-                            arr.SetValue(elem, indices);
+                        object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
+                        if (arr != null && !elemSkip && TryCoerceForType(elem, elemType, out object coerced))
+                            arr.SetValue(coerced, indices);
                         for (int d = rank - 1; d >= 0; d--)
                         {
                             indices[d]++;
@@ -1195,69 +1655,186 @@ namespace Unbound.Runtime
                             indices[d] = 0;
                         }
                     }
+                    if (arr == null) { wasSkipped = true; return null; }
                     return arr;
                 }
                 case ValList:
                 {
                     uint mId = r.ReadVarU32();
-                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32()) ?? typeof(object);
+                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     int count = (int)r.ReadVarU32();
-                    var listType = typeof(List<>).MakeGenericType(elemType);
-                    var list = (IList)Activator.CreateInstance(listType, count);
-                    ctx.ManagedObjects[mId] = list;
+                    IList list = null;
+                    if (elemType != null)
+                    {
+                        try
+                        {
+                            var listType = typeof(List<>).MakeGenericType(elemType);
+                            if (existingTarget != null && existingTarget.GetType() == listType && ctx.ReusedLiveObjects.Add(existingTarget))
+                            {
+                                list = (IList)existingTarget;
+                                list.Clear();
+                            }
+                            else
+                            {
+                                list = (IList)Activator.CreateInstance(listType, count);
+                            }
+                            ctx.ManagedObjects[mId] = list;
+                        }
+                        catch (Exception) { }
+                    }
                     for (int i = 0; i < count; i++)
                     {
-                        object elem = ReadValue(ctx, ref r, elemType, instCache, statCache, out _);
-                        list.Add(elem);
+                        object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
+                        if (list == null) continue;
+                        if (elemSkip || !TryCoerceForType(elem, elemType, out object coerced))
+                            coerced = CreateDefaultValue(elemType);
+                        if (coerced != null || !elemType.IsValueType || Nullable.GetUnderlyingType(elemType) != null)
+                        {
+                            try { list.Add(coerced); }
+                            catch (Exception) { }
+                        }
                     }
+                    if (list == null) { wasSkipped = true; return null; }
                     return list;
                 }
                 case ValDictionary:
                 {
                     uint mId = r.ReadVarU32();
-                    var kType = ctx.Tables.GetTypeByIndex(r.ReadVarU32()) ?? typeof(object);
-                    var vType = ctx.Tables.GetTypeByIndex(r.ReadVarU32()) ?? typeof(object);
+                    var kType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
+                    var vType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     int count = (int)r.ReadVarU32();
-                    var dictType = typeof(Dictionary<,>).MakeGenericType(kType, vType);
-                    var dict = (IDictionary)Activator.CreateInstance(dictType, count);
-                    ctx.ManagedObjects[mId] = dict;
+                    IDictionary dict = null;
+                    if (kType != null && vType != null)
+                    {
+                        try
+                        {
+                            var dictType = typeof(Dictionary<,>).MakeGenericType(kType, vType);
+                            if (existingTarget != null && existingTarget.GetType() == dictType && ctx.ReusedLiveObjects.Add(existingTarget))
+                            {
+                                // In-place reuse preserves readonly container references AND custom IEqualityComparer<K>.
+                                dict = (IDictionary)existingTarget;
+                                dict.Clear();
+                            }
+                            else
+                            {
+                                dict = (IDictionary)Activator.CreateInstance(dictType, count);
+                            }
+                            ctx.ManagedObjects[mId] = dict;
+                        }
+                        catch (Exception) { }
+                    }
                     for (int i = 0; i < count; i++)
                     {
-                        object k = ReadValue(ctx, ref r, kType, instCache, statCache, out bool kSkip);
-                        object v = ReadValue(ctx, ref r, vType, instCache, statCache, out bool vSkip);
-                        if (!kSkip && k != null) dict[k] = vSkip ? null : v;
+                        object k = ReadValue(ctx, ref r, kType, existingTarget: null, instCache, statCache, out bool kSkip);
+                        object v = ReadValue(ctx, ref r, vType, existingTarget: null, instCache, statCache, out bool vSkip);
+                        if (dict == null || kSkip || !TryCoerceForType(k, kType, out object ck) || ck == null)
+                            continue;
+                        if (vSkip || !TryCoerceForType(v, vType, out object cv))
+                            cv = CreateDefaultValue(vType);
+                        if (cv != null || !vType.IsValueType || Nullable.GetUnderlyingType(vType) != null)
+                        {
+                            try { dict[ck] = cv; }
+                            catch (Exception) { }
+                        }
                     }
+                    if (dict == null) { wasSkipped = true; return null; }
                     return dict;
                 }
                 case ValHashSet:
                 {
                     uint mId = r.ReadVarU32();
-                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32()) ?? typeof(object);
+                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     int count = (int)r.ReadVarU32();
-                    var setType = typeof(HashSet<>).MakeGenericType(elemType);
-                    var set = Activator.CreateInstance(setType);
-                    var addMethod = setType.GetMethod("Add", new[] { elemType });
-                    ctx.ManagedObjects[mId] = set;
+                    object set = null;
+                    MethodInfo addMethod = null;
+                    if (elemType != null)
+                    {
+                        try
+                        {
+                            var setType = typeof(HashSet<>).MakeGenericType(elemType);
+                            if (existingTarget != null && existingTarget.GetType() == setType && ctx.ReusedLiveObjects.Add(existingTarget))
+                            {
+                                set = existingTarget;
+                                setType.GetMethod("Clear", Type.EmptyTypes)?.Invoke(set, null);
+                            }
+                            else
+                            {
+                                set = Activator.CreateInstance(setType);
+                            }
+                            addMethod = setType.GetMethod("Add", new[] { elemType });
+                            ctx.ManagedObjects[mId] = set;
+                        }
+                        catch (Exception) { }
+                    }
                     var argArr = new object[1];
                     for (int i = 0; i < count; i++)
                     {
-                        object elem = ReadValue(ctx, ref r, elemType, instCache, statCache, out bool elemSkip);
-                        if (!elemSkip && addMethod != null)
+                        object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
+                        if (set == null || elemSkip || addMethod == null) continue;
+                        if (!TryCoerceForType(elem, elemType, out object ce)) continue;
+                        if (ce == null && elemType.IsValueType && Nullable.GetUnderlyingType(elemType) == null) continue;
+                        argArr[0] = ce;
+                        try { addMethod.Invoke(set, argArr); }
+                        catch (Exception) { }
+                    }
+                    if (set == null) { wasSkipped = true; return null; }
+                    return set;
+                }
+                case ValLinkedList:
+                {
+                    uint mId = r.ReadVarU32();
+                    var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
+                    int count = (int)r.ReadVarU32();
+                    object linked = null;
+                    MethodInfo addLastMethod = null;
+                    if (elemType != null)
+                    {
+                        try
                         {
-                            argArr[0] = elem;
-                            addMethod.Invoke(set, argArr);
+                            var linkedType = typeof(LinkedList<>).MakeGenericType(elemType);
+                            if (existingTarget != null && existingTarget.GetType() == linkedType && ctx.ReusedLiveObjects.Add(existingTarget))
+                            {
+                                linked = existingTarget;
+                                linkedType.GetMethod("Clear", Type.EmptyTypes)?.Invoke(linked, null);
+                            }
+                            else
+                            {
+                                linked = Activator.CreateInstance(linkedType);
+                            }
+                            addLastMethod = linkedType.GetMethod("AddLast", new[] { elemType });
+                            ctx.ManagedObjects[mId] = linked;
+                        }
+                        catch (Exception) { }
+                    }
+                    var argArr = new object[1];
+                    for (int i = 0; i < count; i++)
+                    {
+                        object elem = ReadValue(ctx, ref r, elemType, existingTarget: null, instCache, statCache, out bool elemSkip);
+                        if (linked == null || addLastMethod == null) continue;
+                        if (elemSkip || !TryCoerceForType(elem, elemType, out object coerced))
+                            coerced = CreateDefaultValue(elemType);
+                        if (coerced != null || !elemType.IsValueType || Nullable.GetUnderlyingType(elemType) != null)
+                        {
+                            argArr[0] = coerced;
+                            try { addLastMethod.Invoke(linked, argArr); }
+                            catch (Exception) { }
                         }
                     }
-                    return set;
+                    if (linked == null) { wasSkipped = true; return null; }
+                    return linked;
                 }
                 case ValStruct:
                 {
                     uint schemaId = r.ReadVarU32();
                     var sub = r.ReadSubSlice();
-                    if (schemaId == 0 || schemaId >= (uint)ctx.Tables.Schemas.Length) return null;
+                    if (schemaId == 0 || schemaId >= (uint)ctx.Tables.Schemas.Length) { wasSkipped = true; return null; }
                     var stType = ctx.Tables.GetTypeByIndex(ctx.Tables.Schemas[schemaId].TypeIdx);
-                    if (stType == null) return null;
-                    object boxed = Activator.CreateInstance(stType);
+                    if (stType == null) { wasSkipped = true; return null; }
+                    // Reuse existing boxed copy when types match so non-serializable fields inside the struct survive.
+                    object boxed = (existingTarget != null && existingTarget.GetType() == stType)
+                        ? existingTarget
+                        : CreateDefaultValue(stType);
+                    if (boxed == null) { wasSkipped = true; return null; }
                     ApplyFieldBag(ctx, boxed, schemaId, isStatic: false, ref sub, instCache, statCache);
                     return boxed;
                 }
@@ -1266,12 +1843,21 @@ namespace Unbound.Runtime
                     uint mId = r.ReadVarU32();
                     uint schemaId = r.ReadVarU32();
                     var sub = r.ReadSubSlice();
-                    if (schemaId == 0 || schemaId >= (uint)ctx.Tables.Schemas.Length) return null;
+                    if (schemaId == 0 || schemaId >= (uint)ctx.Tables.Schemas.Length) { wasSkipped = true; return null; }
                     var objType = ctx.Tables.GetTypeByIndex(ctx.Tables.Schemas[schemaId].TypeIdx);
-                    if (objType == null || objType.IsAbstract || objType.IsInterface) return null;
+                    if (objType == null || objType.IsAbstract || objType.IsInterface) { wasSkipped = true; return null; }
                     object instance;
-                    try { instance = RuntimeHelpers.GetUninitializedObject(objType); }
-                    catch (Exception) { return null; }
+                    if (existingTarget != null && existingTarget.GetType() == objType && ctx.ReusedLiveObjects.Add(existingTarget))
+                    {
+                        // Restore surviving composite object in-place: preserves delegates, events,
+                        // native handles, and eliminates heap churn while still preserving exact aliasing.
+                        instance = existingTarget;
+                    }
+                    else
+                    {
+                        try { instance = RuntimeHelpers.GetUninitializedObject(objType); }
+                        catch (Exception) { wasSkipped = true; return null; }
+                    }
                     ctx.ManagedObjects[mId] = instance;
                     ApplyFieldBag(ctx, instance, schemaId, isStatic: false, ref sub, instCache, statCache);
                     return instance;

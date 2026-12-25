@@ -228,6 +228,7 @@ namespace Unbound.Runtime
 
             internal readonly Dictionary<uint, Object> IdToObject = new Dictionary<uint, Object>();
             internal readonly Dictionary<uint, object> ManagedObjects = new Dictionary<uint, object>();
+            internal readonly HashSet<object> ReusedLiveObjects = new HashSet<object>(ReferenceEqualityComparer.Instance);
             internal readonly HashSet<GameObject> RestoredGameObjects = new HashSet<GameObject>(ReferenceEqualityComparer.Instance);
             internal readonly HashSet<Component> RestoredComponents = new HashSet<Component>(ReferenceEqualityComparer.Instance);
             internal readonly List<(Component Comp, bool WasActiveAndEnabled, bool IsRecreated)> EngineComponents =

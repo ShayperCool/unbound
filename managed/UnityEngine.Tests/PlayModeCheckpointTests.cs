@@ -1,10 +1,16 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using System.Runtime.Loader;
+using System.Runtime.InteropServices;
+using System.Text.RegularExpressions;
+using System.Threading;
 using Unbound.Runtime;
 using Unbound.Tests;
 using UnityEngine.SceneManagement;
@@ -524,6 +530,293 @@ namespace UnityEngine.Tests
             Assert.Equal(15f, rb2.angularVelocity, 2);
         }
 
+        [Fact]
+        public void DeepGraph_MaxDepthSkip_InValueTypeCollections_RestoresWithoutArgumentNullException()
+        {
+            // Regression test for real-world deep graphs where MaxGraphDepth skips elements inside
+            // List<ValueType>, Dictionary<string, ValueType>, and HashSet<ValueType>.
+            var go = Track(new GameObject("DeepGraphHost"));
+            var host = go.AddComponent<CheckpointDeepEdgeCaseBehaviour>();
+            host.BuildDeepChain(depth: 70);
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out var metrics);
+            Assert.True(metrics.SkippedFieldCount > 0, "Expected deep leaf fields to record max_depth_exceeded");
+
+            // Mutate root state and restore — must NEVER throw ArgumentNullException in List<T>.Add(null)
+            host.RootChain = null;
+            host.NullableZero = 42;
+            host.BigFlags = 0;
+
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "max_depth_exceeded");
+            Assert.NotNull(host.RootChain);
+            Assert.Equal(0, host.RootChain.Depth);
+            // Walk down to the deepest restored list of value types and verify it was reconstructed safely.
+            var cur = host.RootChain;
+            int walked = 0;
+            while (cur.Child != null && walked < 80)
+            {
+                cur = cur.Child;
+                walked++;
+            }
+            Assert.True(walked >= 55, $"Expected deep chain restored up to depth budget, walked={walked}");
+            // Verify Nullable<int> == 0 and ulong high-bit enum both survived round-trip!
+            Assert.True(host.NullableZero.HasValue);
+            Assert.Equal(0, host.NullableZero.Value);
+            Assert.Equal(CheckpointBigUlongFlags.HighBit | CheckpointBigUlongFlags.LowBit, host.BigFlags);
+        }
+
+        [Fact]
+        public void InPlaceNestedRestore_PreservesDelegatesNativeHandlesAndDistinctAliasing()
+        {
+            var go = Track(new GameObject("InPlaceHost"));
+            var host = go.AddComponent<CheckpointInPlaceEdgeCaseBehaviour>();
+
+            int callbackHits = 0;
+            int structCallbackHits = 0;
+            int listCallbackHits = 0;
+
+            var helper = new CheckpointHelperWithHandle
+            {
+                Counter = 15,
+                NativePtr = new IntPtr(0xCAFE),
+                OnChanged = () => callbackHits++,
+                Callbacks = new List<Action> { () => listCallbackHits++ },
+            };
+            host.Helper = helper;
+            host.StructWithCallback = new CheckpointStructWithHandle
+            {
+                Value = 77,
+                OnTick = () => structCallbackHits++,
+            };
+            host.DirectCallbacks = new List<Action> { () => listCallbackHits += 10 };
+            host.DistinctA = new CheckpointGraphNode { Label = "First", Weight = 1 };
+            host.DistinctB = new CheckpointGraphNode { Label = "Second", Weight = 2 };
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Mutate serializable fields AND alias DistinctB = DistinctA after T0
+            host.Helper.Counter = 999;
+            host.StructWithCallback.Value = -1;
+            host.DistinctA.Label = "MutatedA";
+            host.DistinctB = host.DistinctA;
+
+            PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            // Serializable fields reverted cleanly
+            Assert.Equal(15, host.Helper.Counter);
+            Assert.Equal(77, host.StructWithCallback.Value);
+
+            // Live nested helper was restored IN-PLACE so its delegate, IntPtr, and List<Action> survived!
+            Assert.Same(helper, host.Helper);
+            Assert.Equal(new IntPtr(0xCAFE), host.Helper.NativePtr);
+            Assert.NotNull(host.Helper.OnChanged);
+            host.Helper.OnChanged();
+            Assert.Equal(1, callbackHits);
+
+            Assert.NotNull(host.Helper.Callbacks);
+            Assert.Single(host.Helper.Callbacks);
+            host.Helper.Callbacks[0]();
+            Assert.Equal(1, listCallbackHits);
+
+            // Struct non-serializable delegate survived while serializable Value reverted
+            Assert.NotNull(host.StructWithCallback.OnTick);
+            host.StructWithCallback.OnTick();
+            Assert.Equal(1, structCallbackHits);
+
+            // Homogeneous List<Action> field was skipped instead of overwritten with nulls
+            Assert.NotNull(host.DirectCallbacks);
+            Assert.Single(host.DirectCallbacks);
+            host.DirectCallbacks[0]();
+            Assert.Equal(11, listCallbackHits);
+
+            // Distinct T0 objects that became aliased at T1 must become distinct again on restore!
+            Assert.NotNull(host.DistinctA);
+            Assert.NotNull(host.DistinctB);
+            Assert.NotSame(host.DistinctA, host.DistinctB);
+            Assert.Equal("First", host.DistinctA.Label);
+            Assert.Equal("Second", host.DistinctB.Label);
+        }
+
+        [Fact]
+        public void UserSubclassOfVisualElement_IsSkippedAsUiRuntimeHandleAndPreservedInPlace()
+        {
+            // Regression test: user-namespace subclasses of UnityEngine.UIElements.VisualElement
+            // (e.g. custom UI Toolkit widgets) must be recognized across
+            // all namespaces as ui_runtime_handle so Tier 2 never clones/corrupts live UI DOM trees.
+            Assert.Equal("ui_runtime_handle", PlayModeCheckpoint.GetNonSerializableReason(typeof(CustomUserVisualElement)));
+
+            var go = Track(new GameObject("UiWidgetHost"));
+            var host = go.AddComponent<CheckpointUiWidgetHost>();
+            var liveWidget = new CustomUserVisualElement { TagValue = "live-hud" };
+            host.Widget = liveWidget;
+            host.Score = 100;
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            host.Score = 999;
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            Assert.Equal(100, host.Score);
+            Assert.Same(liveWidget, host.Widget);
+            Assert.Equal("live-hud", host.Widget.TagValue);
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "ui_runtime_handle");
+        }
+
+        [Fact]
+        public void TypePlan_UnloadableFieldType_SkipsGracefullyInsteadOfThrowingTypeLoadException()
+        {
+            // Simulates a third-party DLL type containing a platform-specific (e.g. Windows-only)
+            // field type whose FieldInfo.FieldType throws TypeLoadException at reflection time.
+            var fakeType = new FakeUnloadableType(typeof(CheckpointUnloadableStub));
+            PlayModeCheckpoint.InspectTypePlanForTest(
+                fakeType,
+                out int instFields,
+                out int skippedInst,
+                out int staticFields,
+                out int skippedStatic,
+                out string[] reasons);
+
+            Assert.Equal(1, instFields);
+            Assert.Equal(1, skippedInst);
+            Assert.Equal(1, staticFields);
+            Assert.Equal(1, skippedStatic);
+            Assert.Contains("field_type_load_error", reasons);
+        }
+
+        [Fact]
+        public void LinkedList_DeepChainAndInPlaceContainerReuse_PreservesIdentityComparersAndDistinctAliasing()
+        {
+            var go = Track(new GameObject("ContainerHost"));
+            var host = go.AddComponent<CheckpointContainerEdgeCaseBehaviour>();
+
+            // 100-node LinkedList exceeds MaxGraphDepth (64): flat ValLinkedList serialization must handle it cleanly!
+            var origLinked = host.DeepLinked;
+            for (int i = 0; i < 100; i++)
+                origLinked.AddLast(i * 3);
+
+            var origDict = host.CaseInsensitiveMap;
+            origDict["Hero"] = 42;
+            origDict["Boss"] = 99;
+
+            var origListA = host.DistinctListA;
+            origListA.Add(1);
+            origListA.Add(2);
+            var origListB = host.DistinctListB;
+            origListB.Add(10);
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Mutate all containers & alias DistinctListB = DistinctListA
+            origLinked.Clear();
+            origLinked.AddLast(-1);
+            origDict.Clear();
+            origDict["Mutated"] = 777;
+            origListA.Clear();
+            origListA.Add(999);
+            host.DistinctListB = origListA;
+
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+            Assert.Empty(report.Warnings);
+
+            // LinkedList restored in-place with all 100 elements intact
+            Assert.Same(origLinked, host.DeepLinked);
+            Assert.Equal(100, host.DeepLinked.Count);
+            int idx = 0;
+            foreach (int v in host.DeepLinked)
+            {
+                Assert.Equal(idx * 3, v);
+                idx++;
+            }
+
+            // Dictionary restored in-place preserving StringComparer.OrdinalIgnoreCase
+            Assert.Same(origDict, host.CaseInsensitiveMap);
+            Assert.Equal(2, host.CaseInsensitiveMap.Count);
+            Assert.True(host.CaseInsensitiveMap.TryGetValue("HERO", out int heroVal));
+            Assert.Equal(42, heroVal);
+            Assert.True(host.CaseInsensitiveMap.TryGetValue("boss", out int bossVal));
+            Assert.Equal(99, bossVal);
+
+            // Distinct T0 lists that became aliased at T1 must become distinct again on restore!
+            Assert.NotSame(host.DistinctListA, host.DistinctListB);
+            Assert.Equal(new[] { 1, 2 }, host.DistinctListA);
+            Assert.Equal(new[] { 10 }, host.DistinctListB);
+        }
+
+        [Fact]
+        public void ResolveTypeFast_ClosedGenericWithCustomAssemblyLoadContextArg_ResolvesCleanly()
+        {
+            // Regression test: BCL generic containers (LinkedList<T>, Dictionary<K,V>) live in the
+            // default ALC while game types live in GameDomain's custom ALC. ResolveTypeFast must resolve
+            // the closed generic type against the custom-ALC assembly in asmMap rather than returning null.
+            var alc = new AssemblyLoadContext("CheckpointTestIsolatedAlc", isCollectible: true);
+            try
+            {
+                string dllPath = typeof(PlayModeCheckpointTests).Assembly.Location;
+                Assert.False(string.IsNullOrEmpty(dllPath));
+                Assembly isolatedAsm = alc.LoadFromAssemblyPath(dllPath);
+                Type isolatedArg = isolatedAsm.GetType(typeof(CheckpointGraphNode).FullName, throwOnError: true);
+                Assert.NotSame(typeof(CheckpointGraphNode), isolatedArg);
+
+                Type isolatedLinked = typeof(LinkedList<>).MakeGenericType(isolatedArg);
+                Type isolatedDict = typeof(Dictionary<,>).MakeGenericType(typeof(int), isolatedArg);
+
+                var asmMap = new Dictionary<string, Assembly>(StringComparer.OrdinalIgnoreCase)
+                {
+                    [isolatedAsm.GetName().Name] = isolatedAsm,
+                    [isolatedLinked.Assembly.GetName().Name] = isolatedLinked.Assembly,
+                    [isolatedDict.Assembly.GetName().Name] = isolatedDict.Assembly,
+                };
+
+                Type resolvedLinked = PlayModeCheckpoint.RestoreTables.ResolveTypeFast(
+                    isolatedLinked.Assembly.GetName().Name, isolatedLinked.FullName, asmMap);
+                Type resolvedDict = PlayModeCheckpoint.RestoreTables.ResolveTypeFast(
+                    isolatedDict.Assembly.GetName().Name, isolatedDict.FullName, asmMap);
+
+                Assert.Equal(isolatedLinked, resolvedLinked);
+                Assert.Equal(isolatedDict, resolvedDict);
+            }
+            finally
+            {
+                alc.Unload();
+            }
+        }
+
+        [Fact]
+        public void RuntimeHandles_LazyRegexReaderWriterLockAndHandleRef_AreSkippedAndPreservedInPlace()
+        {
+            var go = Track(new GameObject("RuntimeHandleHost"));
+            var host = go.AddComponent<CheckpointRuntimeHandlesBehaviour>();
+            int factoryCalls = 0;
+            var lazy = new Lazy<int>(() => { factoryCalls++; return 123; });
+            var regex = new Regex(@"^\d+$", RegexOptions.Compiled);
+            var rwLock = new ReaderWriterLock();
+            host.LazyValue = lazy;
+            host.Matcher = regex;
+            host.RwLock = rwLock;
+            host.Handle = new HandleRef(host, new IntPtr(0x55AA));
+            host.Counter = 7;
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            host.Counter = 999;
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            Assert.Equal(7, host.Counter);
+            Assert.Same(lazy, host.LazyValue);
+            Assert.False(host.LazyValue.IsValueCreated);
+            Assert.Equal(123, host.LazyValue.Value);
+            Assert.Equal(1, factoryCalls);
+            Assert.Same(regex, host.Matcher);
+            Assert.Matches(host.Matcher, "42");
+            Assert.Same(rwLock, host.RwLock);
+            Assert.Equal(new IntPtr(0x55AA), host.Handle.Handle);
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "delegate_or_event");
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "reflection_handle");
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "threading_handle");
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "native_pointer_or_handle");
+        }
+
         static int IndexOfBytes(byte[] haystack, byte[] needle)
         {
             for (int i = 0; i <= haystack.Length - needle.Length; i++)
@@ -537,5 +830,164 @@ namespace UnityEngine.Tests
             }
             return -1;
         }
+    }
+
+    [Flags]
+    public enum CheckpointBigUlongFlags : ulong
+    {
+        None = 0UL,
+        LowBit = 1UL,
+        HighBit = 1UL << 63,
+    }
+
+    public sealed class CheckpointDeepNode
+    {
+        public int Depth;
+        public CheckpointDeepNode Child;
+        public List<CheckpointTestStats> ValueList;
+        public Dictionary<string, CheckpointTestStats> ValueDict;
+        public HashSet<CheckpointTestStats> ValueSet;
+    }
+
+    public sealed class CheckpointDeepEdgeCaseBehaviour : MonoBehaviour
+    {
+        public CheckpointDeepNode RootChain;
+        public int? NullableZero = 0;
+        public CheckpointBigUlongFlags BigFlags = CheckpointBigUlongFlags.HighBit | CheckpointBigUlongFlags.LowBit;
+
+        public void BuildDeepChain(int depth)
+        {
+            var root = new CheckpointDeepNode { Depth = 0 };
+            var cur = root;
+            for (int i = 1; i <= depth; i++)
+            {
+                var next = new CheckpointDeepNode
+                {
+                    Depth = i,
+                    ValueList = i >= depth - 6
+                        ? new List<CheckpointTestStats>
+                        {
+                            new CheckpointTestStats { Level = i, Mana = 1.5f, Anchor = Vector3.one },
+                            new CheckpointTestStats { Level = i + 1, Mana = 2.5f, Anchor = Vector3.up },
+                        }
+                        : null,
+                    ValueDict = i >= depth - 6
+                        ? new Dictionary<string, CheckpointTestStats>
+                        {
+                            ["k"] = new CheckpointTestStats { Level = i, Mana = 3.5f },
+                        }
+                        : null,
+                    ValueSet = i >= depth - 6
+                        ? new HashSet<CheckpointTestStats>
+                        {
+                            new CheckpointTestStats { Level = i, Mana = 4.5f },
+                        }
+                        : null,
+                };
+                cur.Child = next;
+                cur = next;
+            }
+            RootChain = root;
+        }
+    }
+
+    public sealed class CheckpointHelperWithHandle
+    {
+        public int Counter;
+        public IntPtr NativePtr;
+        public Action OnChanged;
+        public List<Action> Callbacks;
+    }
+
+    public struct CheckpointStructWithHandle
+    {
+        public int Value;
+        public Action OnTick;
+    }
+
+    public sealed class CheckpointInPlaceEdgeCaseBehaviour : MonoBehaviour
+    {
+        public CheckpointHelperWithHandle Helper;
+        public CheckpointStructWithHandle StructWithCallback;
+        public List<Action> DirectCallbacks;
+        public CheckpointGraphNode DistinctA;
+        public CheckpointGraphNode DistinctB;
+    }
+
+    sealed class CheckpointUnloadableStub
+    {
+        public int GoodInstanceField;
+        public static int GoodStaticField;
+    }
+
+    public sealed class CustomUserVisualElement : UnityEngine.UIElements.VisualElement
+    {
+        public string TagValue;
+    }
+
+    public sealed class CheckpointUiWidgetHost : MonoBehaviour
+    {
+        public int Score;
+        public CustomUserVisualElement Widget;
+    }
+
+    public sealed class CheckpointContainerEdgeCaseBehaviour : MonoBehaviour
+    {
+        public readonly LinkedList<int> DeepLinked = new LinkedList<int>();
+        public readonly Dictionary<string, int> CaseInsensitiveMap = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        public List<int> DistinctListA = new List<int>();
+        public List<int> DistinctListB = new List<int>();
+    }
+
+    public sealed class CheckpointRuntimeHandlesBehaviour : MonoBehaviour
+    {
+        public int Counter;
+        public Lazy<int> LazyValue;
+        public Regex Matcher;
+        public ReaderWriterLock RwLock;
+        public HandleRef Handle;
+    }
+
+    sealed class FakeUnloadableType : TypeDelegator
+    {
+        public FakeUnloadableType(Type inner) : base(inner) { }
+
+        public override Type BaseType => typeof(object);
+
+        public override FieldInfo[] GetFields(BindingFlags bindingAttr)
+        {
+            var real = base.GetFields(bindingAttr);
+            var list = new List<FieldInfo>(real.Length + 1);
+            list.AddRange(real);
+            bool wantStatic = (bindingAttr & BindingFlags.Static) != 0;
+            list.Add(new ThrowingFieldInfo(wantStatic ? "BrokenStaticField" : "BrokenInstanceField", wantStatic, this));
+            return list.ToArray();
+        }
+    }
+
+    sealed class ThrowingFieldInfo : FieldInfo
+    {
+        readonly string m_Name;
+        readonly bool m_IsStatic;
+        readonly Type m_Declaring;
+
+        public ThrowingFieldInfo(string name, bool isStatic, Type declaring)
+        {
+            m_Name = name;
+            m_IsStatic = isStatic;
+            m_Declaring = declaring;
+        }
+
+        public override Type FieldType => throw new TypeLoadException("Could not load type 'System.Security.Principal.WindowsImpersonationContext'.");
+        public override FieldAttributes Attributes => m_IsStatic ? (FieldAttributes.Public | FieldAttributes.Static) : FieldAttributes.Public;
+        public override string Name => m_Name;
+        public override Type DeclaringType => m_Declaring;
+        public override Type ReflectedType => m_Declaring;
+        public override RuntimeFieldHandle FieldHandle => default;
+        public override object[] GetCustomAttributes(bool inherit) => Array.Empty<object>();
+        public override object[] GetCustomAttributes(Type attributeType, bool inherit) => Array.Empty<object>();
+        public override bool IsDefined(Type attributeType, bool inherit) => false;
+        public override object GetValue(object obj) => null;
+        public override void SetValue(object obj, object value, BindingFlags invokeAttr, Binder binder, CultureInfo culture) { }
     }
 }
