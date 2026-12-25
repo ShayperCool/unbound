@@ -9,15 +9,25 @@
 //! checks), overlaid destinations are resolved in memory before touching disk, and removed/stale
 //! files are always pruned.
 
-use anyhow::{Context, Result, bail};
+#[allow(unused_imports)]
+pub use crate::incremental::CachedArtifactStamp;
+pub use crate::incremental::{
+    atomic_copy_file, blake3_file_hex as hash_file_blake3, blake3_hex as hash_bytes_blake3,
+    mtime_nanos_u128 as mtime_nanos, prune_other_entries_in_dir, store_cached_artifact,
+    try_reuse_cached_artifact, write_file_atomic as atomic_write_bytes,
+};
+use crate::incremental::{
+    clear_blocking_file_ancestors, count_files_under, hash_tree_entries, is_under_preserved,
+    load_versioned_json, normalize_rel_str as normalize_rel_path, prune_empty_dirs_deepest_first,
+    save_json_atomic, unique_tmp_suffix,
+};
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::path::{Path, PathBuf};
 use unbound_yaml::Guid;
 use walkdir::WalkDir;
 use zip::write::SimpleFileOptions;
@@ -48,92 +58,6 @@ pub const ANDROID_MANAGED_RUNTIME_CACHE_VERSION: u32 = 2;
 /// Bump whenever AAR extraction cache stamp format changes.
 pub const AAR_EXTRACT_CACHE_FORMAT_VERSION: u32 = 1;
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Returns the BLAKE3 hex digest of an in-memory byte slice.
-pub fn hash_bytes_blake3(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
-}
-
-/// Streams a file through BLAKE3 in 64 KiB chunks and returns its lowercase hex digest.
-pub fn hash_file_blake3(path: &Path) -> Result<String> {
-    let mut file =
-        File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading {} for hashing", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-/// Writes `bytes` to `dest` atomically using a sibling temporary file and rename.
-pub fn atomic_write_bytes(dest: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating parent dir for {}", dest.display()))?;
-    }
-    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unbound");
-    let tmp = dest.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), id));
-    let write_res = (|| -> Result<()> {
-        let mut f =
-            File::create(&tmp).with_context(|| format!("creating temp file {}", tmp.display()))?;
-        f.write_all(bytes)
-            .with_context(|| format!("writing temp file {}", tmp.display()))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(err);
-    }
-    fs::rename(&tmp, dest).with_context(|| {
-        let _ = fs::remove_file(&tmp);
-        format!("renaming {} -> {}", tmp.display(), dest.display())
-    })
-}
-
-/// Copies `src` to `dest` atomically via a sibling temporary file and rename.
-pub fn atomic_copy_file(src: &Path, dest: &Path) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating parent dir for {}", dest.display()))?;
-    }
-    let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("unbound");
-    let tmp = dest.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), id));
-    if let Err(err) = fs::copy(src, &tmp) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err)
-            .with_context(|| format!("copying {} -> {}", src.display(), dest.display()));
-    }
-    fs::rename(&tmp, dest).with_context(|| {
-        let _ = fs::remove_file(&tmp);
-        format!("renaming {} -> {}", tmp.display(), dest.display())
-    })
-}
-
-/// Extracts a file's modification time in nanoseconds since UNIX_EPOCH (0 if unavailable).
-pub fn mtime_nanos(meta: &fs::Metadata) -> u128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
-}
-
 /// Ensures `stage_dir` matches [`ANDROID_STAGE_FORMAT_VERSION`], wiping it cleanly whenever
 /// `clean` is true or the stored format stamp is missing/mismatched. Returns `true` if wiped.
 pub fn ensure_stage_format(stage_dir: &Path, clean: bool) -> Result<bool> {
@@ -155,25 +79,6 @@ pub fn ensure_stage_format(stage_dir: &Path, clean: bool) -> Result<bool> {
         return Ok(true);
     }
     Ok(false)
-}
-
-/// Removes all entries in `dir` whose file name is not in `keep_names`.
-pub fn prune_other_entries_in_dir(dir: &Path, keep_names: &BTreeSet<String>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if keep_names.contains(&name) {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            let _ = fs::remove_dir_all(&path);
-        } else {
-            let _ = fs::remove_file(&path);
-        }
-    }
 }
 
 // =============================================================================
@@ -232,11 +137,10 @@ impl SurgicalSync {
     pub fn open(root: &Path, manifest_rel: &str) -> Result<Self> {
         let manifest_rel = normalize_rel_path(manifest_rel)?;
         let manifest_path = root.join(&manifest_rel);
-        let prev = fs::read(&manifest_path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<StageManifest>(&bytes).ok())
-            .filter(|m| m.format_version == STAGE_MANIFEST_VERSION)
-            .unwrap_or_default();
+        let prev = load_versioned_json::<StageManifest>(&manifest_path, |m| {
+            m.format_version == STAGE_MANIFEST_VERSION
+        })
+        .unwrap_or_default();
         Ok(Self {
             root: root.to_path_buf(),
             manifest_rel,
@@ -359,30 +263,28 @@ impl SurgicalSync {
     /// path starts with `prefix` (excluding `exclude_rel` if provided). Call
     /// [`Self::resolve_hashes`] first so every entry has its hash populated.
     pub fn planned_tree_hash(&self, prefix: &str, exclude_rel: Option<&str>) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&STAGE_MANIFEST_VERSION.to_le_bytes());
-        for (rel, src) in &self.planned {
-            if !prefix.is_empty() && !rel.starts_with(prefix) {
-                continue;
-            }
-            if exclude_rel == Some(rel.as_str()) {
-                continue;
-            }
-            let hash = match src {
-                PlannedSource::Bytes { data, known_hash } => known_hash
-                    .clone()
-                    .unwrap_or_else(|| hash_bytes_blake3(data)),
-                PlannedSource::File { path, known_hash } => known_hash
-                    .clone()
-                    .unwrap_or_else(|| hash_file_blake3(path).unwrap_or_default()),
-            };
-            hasher.update(&(rel.len() as u64).to_le_bytes());
-            hasher.update(rel.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(hash.as_bytes());
-            hasher.update(b"\n");
-        }
-        hasher.finalize().to_hex().to_string()
+        let entries: Vec<(&str, String)> = self
+            .planned
+            .iter()
+            .filter(|(rel, _)| {
+                (prefix.is_empty() || rel.starts_with(prefix)) && exclude_rel != Some(rel.as_str())
+            })
+            .map(|(rel, src)| {
+                let hash = match src {
+                    PlannedSource::Bytes { data, known_hash } => known_hash
+                        .clone()
+                        .unwrap_or_else(|| hash_bytes_blake3(data)),
+                    PlannedSource::File { path, known_hash } => known_hash
+                        .clone()
+                        .unwrap_or_else(|| hash_file_blake3(path).unwrap_or_default()),
+                };
+                (rel.as_str(), hash)
+            })
+            .collect();
+        hash_tree_entries(
+            STAGE_MANIFEST_VERSION,
+            entries.iter().map(|(rel, h)| (*rel, h.as_str())),
+        )
     }
 
     /// Commits all planned files to disk, pruning stale/untracked files outside `preserve_rel_dirs`
@@ -538,7 +440,7 @@ impl SurgicalSync {
             files: new_files,
         };
         let manifest_path = self.root.join(&self.manifest_rel);
-        atomic_write_bytes(&manifest_path, &serde_json::to_vec(&manifest)?)?;
+        save_json_atomic(&manifest_path, &manifest, false)?;
         Ok((stats, manifest))
     }
 }
@@ -547,99 +449,17 @@ impl StageManifest {
     /// Deterministic BLAKE3 digest over all tracked `(rel_path, hash)` pairs matching optional
     /// prefix and exclusion filters.
     pub fn tree_hash(&self, prefix_filter: Option<&str>, exclude_rel: Option<&str>) -> String {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&STAGE_MANIFEST_VERSION.to_le_bytes());
-        for (rel, rec) in &self.files {
-            if let Some(pfx) = prefix_filter
-                && !rel.starts_with(pfx)
-            {
-                continue;
-            }
-            if exclude_rel == Some(rel.as_str()) {
-                continue;
-            }
-            hasher.update(&(rel.len() as u64).to_le_bytes());
-            hasher.update(rel.as_bytes());
-            hasher.update(b"\0");
-            hasher.update(rec.hash.as_bytes());
-            hasher.update(b"\n");
-        }
-        hasher.finalize().to_hex().to_string()
+        hash_tree_entries(
+            STAGE_MANIFEST_VERSION,
+            self.files
+                .iter()
+                .filter(|(rel, _)| {
+                    prefix_filter.is_none_or(|pfx| rel.starts_with(pfx))
+                        && exclude_rel != Some(rel.as_str())
+                })
+                .map(|(rel, rec)| (rel.as_str(), rec.hash.as_str())),
+        )
     }
-}
-
-fn normalize_rel_path(rel: &str) -> Result<String> {
-    let replaced = rel.replace('\\', "/");
-    let mut parts = Vec::new();
-    for comp in Path::new(&replaced).components() {
-        match comp {
-            Component::Normal(os) => {
-                let s = os
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("non-UTF-8 relative path: {rel}"))?;
-                if !s.is_empty() {
-                    parts.push(s);
-                }
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("invalid relative sync path: {rel}");
-            }
-        }
-    }
-    if parts.is_empty() {
-        bail!("empty relative sync path");
-    }
-    Ok(parts.join("/"))
-}
-
-fn is_under_preserved(rel: &str, preserve_norm: &[String]) -> bool {
-    preserve_norm
-        .iter()
-        .any(|p| rel == p || rel.starts_with(&format!("{p}/")))
-}
-
-fn clear_blocking_file_ancestors(
-    root: &Path,
-    parent: &Path,
-    preserve_norm: &[String],
-    removed: &mut usize,
-) -> Result<()> {
-    let Ok(rel_parent) = parent.strip_prefix(root) else {
-        return Ok(());
-    };
-    let mut cur = root.to_path_buf();
-    let mut rel_parts = Vec::new();
-    for comp in rel_parent.components() {
-        if let Component::Normal(os) = comp {
-            cur.push(os);
-            rel_parts.push(os.to_string_lossy().into_owned());
-            let rel_str = rel_parts.join("/");
-            if is_under_preserved(&rel_str, preserve_norm) {
-                break;
-            }
-            if let Ok(meta) = fs::symlink_metadata(&cur)
-                && !meta.is_dir()
-            {
-                fs::remove_file(&cur).with_context(|| {
-                    format!(
-                        "removing blocking file {} before creating directory",
-                        cur.display()
-                    )
-                })?;
-                *removed += 1;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn count_files_under(dir: &Path) -> usize {
-    WalkDir::new(dir)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .count()
 }
 
 fn prune_untracked_tree(
@@ -673,21 +493,12 @@ fn prune_untracked_tree(
         if rel_str == manifest_rel {
             continue;
         }
-        if !desired.contains_key(&rel_str) {
-            if fs::remove_file(path).is_ok() {
-                removed += 1;
-            }
+        if !desired.contains_key(&rel_str) && fs::remove_file(path).is_ok() {
+            removed += 1;
         }
     }
     // Remove empty directories deepest-first.
-    dirs_to_check.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-    for dir in dirs_to_check {
-        if let Ok(mut rd) = fs::read_dir(&dir)
-            && rd.next().is_none()
-        {
-            let _ = fs::remove_dir(&dir);
-        }
-    }
+    let _ = prune_empty_dirs_deepest_first(dirs_to_check, &BTreeSet::new());
     Ok(removed)
 }
 
@@ -843,20 +654,16 @@ pub fn package_apk_incremental(
     prev_manifest_path: &Path,
     known_stage_hashes: &BTreeMap<String, FileRecord>,
 ) -> Result<ApkPackStats> {
-    let prev_manifest: CachedZipManifest = fs::read(prev_manifest_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(|m: &CachedZipManifest| m.format_version == APK_PACK_CACHE_FORMAT_VERSION)
+    let prev_manifest: CachedZipManifest =
+        load_versioned_json::<CachedZipManifest>(prev_manifest_path, |m| {
+            m.format_version == APK_PACK_CACHE_FORMAT_VERSION
+        })
         .unwrap_or_default();
 
     if let Some(parent) = out_apk.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp_out = out_apk.with_file_name(format!(
-        ".unaligned.{}.{}.tmp",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let tmp_out = out_apk.with_file_name(format!(".unaligned.{}.tmp", unique_tmp_suffix()));
 
     let try_pack = |use_prev: bool| -> Result<(ApkPackStats, BTreeMap<String, CachedZipEntry>)> {
         let mut prev_zip = if use_prev
@@ -1025,74 +832,8 @@ pub fn package_apk_incremental(
         archive_hash,
         entries: new_entries,
     };
-    atomic_write_bytes(prev_manifest_path, &serde_json::to_vec(&manifest)?)?;
+    save_json_atomic(prev_manifest_path, &manifest, false)?;
     Ok(stats)
-}
-
-// =============================================================================
-// Signed Artifact No-Op Cache (Direct APK & Gradle APK/AAB)
-// =============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedArtifactStamp {
-    pub format_version: u32,
-    pub input_hash: String,
-    pub output_hash: String,
-}
-
-/// Checks if a cached signed artifact matches `input_hash` and is intact on disk. If so, ensures
-/// `out_path` contains the exact same bytes (skipping copy if `out_path` already matches!) and
-/// returns `Ok(true)`.
-pub fn try_reuse_cached_artifact(
-    format_version: u32,
-    stamp_path: &Path,
-    cached_artifact_path: &Path,
-    input_hash: &str,
-    out_path: &Path,
-) -> Result<bool> {
-    let Ok(bytes) = fs::read(stamp_path) else {
-        return Ok(false);
-    };
-    let Ok(stamp) = serde_json::from_slice::<CachedArtifactStamp>(&bytes) else {
-        return Ok(false);
-    };
-    if stamp.format_version != format_version || stamp.input_hash != input_hash {
-        return Ok(false);
-    }
-    if !cached_artifact_path.is_file() {
-        return Ok(false);
-    }
-    if hash_file_blake3(cached_artifact_path).ok().as_deref() != Some(stamp.output_hash.as_str()) {
-        return Ok(false);
-    }
-    if out_path.is_file()
-        && hash_file_blake3(out_path).ok().as_deref() == Some(stamp.output_hash.as_str())
-    {
-        return Ok(true);
-    }
-    atomic_copy_file(cached_artifact_path, out_path)?;
-    Ok(true)
-}
-
-/// Persists a freshly built & verified artifact into the cache along with its input/output hashes.
-pub fn store_cached_artifact(
-    format_version: u32,
-    stamp_path: &Path,
-    cached_artifact_path: &Path,
-    input_hash: &str,
-    built_artifact_path: &Path,
-) -> Result<()> {
-    let output_hash = hash_file_blake3(built_artifact_path)?;
-    if built_artifact_path != cached_artifact_path {
-        atomic_copy_file(built_artifact_path, cached_artifact_path)?;
-    }
-    let stamp = CachedArtifactStamp {
-        format_version,
-        input_hash: input_hash.to_string(),
-        output_hash,
-    };
-    atomic_write_bytes(stamp_path, &serde_json::to_vec(&stamp)?)?;
-    Ok(())
 }
 
 /// Hashes all source/project files under `workspace_root/managed/` (excluding `bin/`, `obj/`, and
@@ -1201,11 +942,8 @@ mod tests {
     use super::*;
 
     fn temp_test_dir(tag: &str) -> PathBuf {
-        let id = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "unbound_android_inc_{tag}_{}_{id}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("unbound_android_inc_{tag}_{}", unique_tmp_suffix()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

@@ -20,15 +20,23 @@ use crate::il_passes::{
     MobileAssemblyBootMetadata, MobileIlRewriteReport, MobilePluginScriptMetadata,
     MobileRuntimeInitMethodMetadata,
 };
+pub(crate) use crate::incremental::{
+    blake3_file_hex as hash_file_blake3, blake3_hex as hash_bytes_blake3,
+    fingerprint_dll_directory, hash_files_parallel, publish_cache_dir_atomic,
+    publish_cache_file_atomic, unique_tmp_suffix, write_cache_bytes_atomic,
+    write_file_atomic as write_bytes_atomic,
+};
+use crate::incremental::{
+    load_versioned_json, manifest_path_for_root, metadata_is_executable,
+    mtime_nanos_i128 as metadata_mtime_nanos, normalize_rel_path, prepare_dest_for_overwrite,
+    prune_empty_dirs_deepest_first, read_binary_payload_at, save_json_atomic, set_file_executable,
+};
 use anyhow::{Context, Result, bail};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::UNIX_EPOCH;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 /// Manifest schema version for `<project-data>/desktop-build/manifests/*.json`.
@@ -58,224 +66,7 @@ pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;
 /// Cache format version for Editor `ScriptedImporter` baking.
 pub(crate) const DESKTOP_SCRIPTED_IMPORTER_CACHE_VERSION: u32 = 4;
 
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-/// Returns a process- and thread-unique suffix (`<pid>.<seq>`) for temporary files/directories
-/// created inside parallel build stages or concurrent processes.
-pub(crate) fn unique_tmp_suffix() -> String {
-    format!(
-        "{}.{}",
-        std::process::id(),
-        ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
 const UDOC_CACHE_MAGIC: &[u8; 4] = b"UDC1";
-
-/// Computes the BLAKE3 hex digest of a file on disk using streaming I/O.
-pub(crate) fn hash_file_blake3(path: &Path) -> Result<String> {
-    let mut f =
-        fs::File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = f
-            .read(&mut buf)
-            .with_context(|| format!("reading {} for hashing", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hasher.finalize().to_hex().to_string())
-}
-
-/// Computes the BLAKE3 hex digest of an in-memory byte slice.
-pub(crate) fn hash_bytes_blake3(bytes: &[u8]) -> String {
-    blake3::hash(bytes).to_hex().to_string()
-}
-
-/// Computes BLAKE3 hex digests for a list of unique file paths in parallel.
-pub(crate) fn hash_files_parallel(paths: &[PathBuf]) -> HashMap<PathBuf, String> {
-    let unique: BTreeSet<&PathBuf> = paths.iter().collect();
-    let unique_vec: Vec<&PathBuf> = unique.into_iter().collect();
-    unique_vec
-        .into_par_iter()
-        .filter_map(|p| hash_file_blake3(p).ok().map(|h| (p.clone(), h)))
-        .collect()
-}
-
-/// Returns a file's modification timestamp in nanoseconds since `UNIX_EPOCH`, or 0 on error.
-fn metadata_mtime_nanos(meta: &fs::Metadata) -> i128 {
-    meta.modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos() as i128)
-        .unwrap_or(0)
-}
-
-fn metadata_is_executable(meta: &fs::Metadata) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        (meta.permissions().mode() & 0o111) != 0
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = meta;
-        false
-    }
-}
-
-fn set_file_executable(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(path)?.permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(path, perms)?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-/// Writes `bytes` to mutable path `dest` atomically (unique temporary sibling file + strict
-/// rename) so parallel threads and interrupted builds never collide or silently keep stale data.
-pub(crate) fn write_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_file_name(format!(
-        ".{}.tmp.{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unbound"),
-        unique_tmp_suffix()
-    ));
-    if let Err(err) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("writing temporary file {}", tmp.display()));
-    }
-    if let Err(err) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err)
-            .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()));
-    }
-    Ok(())
-}
-
-/// Writes `bytes` to an immutable, content-addressed cache file `dest` atomically, tolerating a
-/// concurrent writer publishing the exact same key.
-pub(crate) fn write_cache_bytes_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = dest.with_file_name(format!(
-        ".{}.tmp.{}",
-        dest.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unbound"),
-        unique_tmp_suffix()
-    ));
-    if let Err(err) = fs::write(&tmp, bytes) {
-        let _ = fs::remove_file(&tmp);
-        return Err(err).with_context(|| format!("writing temporary file {}", tmp.display()));
-    }
-    publish_cache_file_atomic(&tmp, dest)
-}
-
-/// Publishes a temporary file `tmp_file` into content-addressed `cache_file` atomically without
-/// pre-deleting an existing valid cache file.
-pub(crate) fn publish_cache_file_atomic(tmp_file: &Path, cache_file: &Path) -> Result<()> {
-    if let Err(err) = fs::rename(tmp_file, cache_file) {
-        let _ = fs::remove_file(tmp_file);
-        if cache_file.is_file() {
-            return Ok(());
-        }
-        return Err(err).with_context(|| {
-            format!(
-                "publishing cache file {} -> {}",
-                tmp_file.display(),
-                cache_file.display()
-            )
-        });
-    }
-    Ok(())
-}
-
-/// Publishes a populated temporary directory `work_dir` into content-addressed `entry_dir`
-/// without pre-deleting a valid concurrent entry.
-///
-/// If `rename` fails because `entry_dir` already exists and contains `sentinel_file`, the
-/// concurrent winner is preserved and `work_dir` is discarded. If `entry_dir` exists but is
-/// incomplete (missing `sentinel_file`), it is removed and publication is retried once.
-pub(crate) fn publish_cache_dir_atomic(
-    work_dir: &Path,
-    entry_dir: &Path,
-    sentinel_file: &str,
-) -> Result<()> {
-    match fs::rename(work_dir, entry_dir) {
-        Ok(()) => Ok(()),
-        Err(first_err) => {
-            if entry_dir.join(sentinel_file).is_file() {
-                let _ = fs::remove_dir_all(work_dir);
-                return Ok(());
-            }
-            if entry_dir.exists() {
-                let _ = fs::remove_dir_all(entry_dir);
-            }
-            if let Err(retry_err) = fs::rename(work_dir, entry_dir) {
-                let _ = fs::remove_dir_all(work_dir);
-                if entry_dir.join(sentinel_file).is_file() {
-                    return Ok(());
-                }
-                bail!(
-                    "failed to publish cache directory {} (initial: {first_err}; retry: {retry_err})",
-                    entry_dir.display()
-                );
-            }
-            Ok(())
-        }
-    }
-}
-
-/// Prepares `abs_dest` for overwrite when an existing path is a directory, symlink, read-only file,
-/// or (on Unix) an executable file being replaced by a non-executable one.
-fn prepare_dest_for_overwrite(abs_dest: &Path, drop_exec: bool) -> Result<()> {
-    let Ok(meta) = fs::symlink_metadata(abs_dest) else {
-        return Ok(());
-    };
-    if meta.file_type().is_dir() {
-        fs::remove_dir_all(abs_dest).with_context(|| {
-            format!(
-                "removing existing directory at destination file {}",
-                abs_dest.display()
-            )
-        })?;
-        return Ok(());
-    }
-    let needs_remove = meta.file_type().is_symlink()
-        || meta.permissions().readonly()
-        || (drop_exec && metadata_is_executable(&meta));
-    if needs_remove {
-        if !meta.file_type().is_symlink() && meta.permissions().readonly() {
-            let mut perms = meta.permissions();
-            #[allow(clippy::permissions_set_readonly_false)]
-            perms.set_readonly(false);
-            let _ = fs::set_permissions(abs_dest, perms);
-        }
-        fs::remove_file(abs_dest).with_context(|| {
-            format!(
-                "removing existing destination {} before overwrite",
-                abs_dest.display()
-            )
-        })?;
-    }
-    Ok(())
-}
 
 /// Per-target cache directories under `<project-data>/desktop-build/cache/<target>/`.
 #[derive(Debug, Clone)]
@@ -331,8 +122,7 @@ impl DesktopCacheLayout {
     }
 
     pub(crate) fn manifest_path_for_bundle(&self, canonical_bundle_root: &Path) -> PathBuf {
-        let key = hash_bytes_blake3(canonical_bundle_root.to_string_lossy().as_bytes());
-        self.manifests_dir.join(format!("{}.json", &key[..32]))
+        manifest_path_for_root(&self.manifests_dir, canonical_bundle_root, false, Some(32))
     }
 }
 
@@ -428,14 +218,11 @@ impl BundleSyncSession {
         let canonical_str = canonical_bundle_root.to_string_lossy().into_owned();
         let prev_manifest: Option<BundleManifest> =
             if !clean && bundle_root.is_dir() && manifest_path.is_file() {
-                fs::read_to_string(&manifest_path)
-                    .ok()
-                    .and_then(|s| serde_json::from_str::<BundleManifest>(&s).ok())
-                    .filter(|m| {
-                        m.format_version == DESKTOP_INCREMENTAL_FORMAT_VERSION
-                            && m.target == target.as_str()
-                            && m.bundle_root == canonical_str
-                    })
+                load_versioned_json(&manifest_path, |m: &BundleManifest| {
+                    m.format_version == DESKTOP_INCREMENTAL_FORMAT_VERSION
+                        && m.target == target.as_str()
+                        && m.bundle_root == canonical_str
+                })
             } else {
                 None
             };
@@ -786,17 +573,7 @@ impl BundleSyncSession {
         }
 
         // Sort deepest directories first so nested empty trees collapse in one pass.
-        all_dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-        for dir in all_dirs {
-            if keep_dirs.contains(&dir) {
-                continue;
-            }
-            if fs::read_dir(&dir).is_ok_and(|mut it| it.next().is_none())
-                && fs::remove_dir(&dir).is_ok()
-            {
-                self.stats.pruned_dirs += 1;
-            }
-        }
+        self.stats.pruned_dirs += prune_empty_dirs_deepest_first(all_dirs, &keep_dirs);
 
         Ok(())
     }
@@ -813,23 +590,8 @@ impl BundleSyncSession {
             unity_version: self.unity_version.clone(),
             files: self.current_files.clone(),
         };
-        let bytes = serde_json::to_vec(&manifest)?;
-        write_bytes_atomic(&self.manifest_path, &bytes)
+        save_json_atomic(&self.manifest_path, &manifest, false)
     }
-}
-
-fn normalize_rel_path(rel: &Path) -> Result<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("unsafe relative path '{}'", rel.display());
-            }
-        }
-    }
-    Ok(parts.join("/"))
 }
 
 // ---------------------------------------------------------------------------
@@ -897,12 +659,7 @@ pub(crate) fn read_udoc_cache_header(path: &Path) -> Option<(UdocCacheHeader, u6
 
 /// Reads the `.udoc` payload starting at `payload_offset` from a `.udoc` cache file.
 pub(crate) fn read_udoc_cache_payload(path: &Path, payload_offset: u64) -> Result<Vec<u8>> {
-    use std::io::Seek;
-    let mut f = fs::File::open(path)?;
-    f.seek(io::SeekFrom::Start(payload_offset))?;
-    let mut payload = Vec::new();
-    f.read_to_end(&mut payload)?;
-    Ok(payload)
+    read_binary_payload_at(path, payload_offset)
 }
 
 /// Validates that every recorded transitive dependency in `header.deps` still has the exact same
@@ -1079,51 +836,16 @@ impl CachedIlPassManifest {
 pub(crate) fn try_load_il_cache_entry(entry_dir: &Path) -> Option<(CachedIlPassManifest, PathBuf)> {
     let manifest_path = entry_dir.join("manifest.json");
     let dlls_dir = entry_dir.join("dlls");
-    let text = fs::read_to_string(&manifest_path).ok()?;
-    let manifest: CachedIlPassManifest = serde_json::from_str(&text).ok()?;
-    if manifest.format_version != DESKTOP_IL_CACHE_VERSION {
-        return None;
-    }
+    let manifest: CachedIlPassManifest =
+        load_versioned_json(&manifest_path, |m: &CachedIlPassManifest| {
+            m.format_version == DESKTOP_IL_CACHE_VERSION
+        })?;
     for file_name in manifest.output_dlls.keys() {
         if !dlls_dir.join(file_name).is_file() {
             return None;
         }
     }
     Some((manifest, dlls_dir))
-}
-
-/// Computes a deterministic BLAKE3 fingerprint of all `.dll` files directly inside `dir`.
-pub(crate) fn fingerprint_dll_directory(dir: &Path) -> Result<String> {
-    if !dir.is_dir() {
-        return Ok(String::new());
-    }
-    let mut entries: Vec<(String, PathBuf)> = fs::read_dir(dir)
-        .with_context(|| format!("reading DLL directory {}", dir.display()))?
-        .filter_map(|e| {
-            let p = e.ok()?.path();
-            if !p.is_file() {
-                return None;
-            }
-            let name = p.file_name()?.to_str()?.to_string();
-            if !name.to_ascii_lowercase().ends_with(".dll") {
-                return None;
-            }
-            Some((name, p))
-        })
-        .collect();
-    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-    let paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
-    let hashes = hash_files_parallel(&paths);
-    let mut h = blake3::Hasher::new();
-    for (name, p) in entries {
-        h.update(name.as_bytes());
-        h.update(b"\0");
-        if let Some(digest) = hashes.get(&p) {
-            h.update(digest.as_bytes());
-        }
-        h.update(b"\0");
-    }
-    Ok(h.finalize().to_hex().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1358,19 +1080,14 @@ pub(crate) fn sync_generated_shaders_dir(
         }
     }
     // Remove any empty subdirectories left behind.
-    let mut dirs: Vec<PathBuf> = WalkDir::new(&dir)
+    let dirs: Vec<PathBuf> = WalkDir::new(&dir)
         .follow_links(false)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_type().is_dir() && e.path() != dir)
         .map(|e| e.into_path())
         .collect();
-    dirs.sort_by(|a, b| b.components().count().cmp(&a.components().count()));
-    for d in dirs {
-        if fs::read_dir(&d).is_ok_and(|mut it| it.next().is_none()) {
-            let _ = fs::remove_dir(&d);
-        }
-    }
+    let _ = prune_empty_dirs_deepest_first(dirs, &BTreeSet::new());
     Ok(())
 }
 
@@ -1443,10 +1160,5 @@ pub(crate) fn read_audio_cache_header(
 
 /// Reads the audio payload bytes from a `.uac` file starting at `payload_offset`.
 pub(crate) fn read_audio_cache_payload(path: &Path, payload_offset: u64) -> Result<Vec<u8>> {
-    use std::io::Seek;
-    let mut f = fs::File::open(path)?;
-    f.seek(io::SeekFrom::Start(payload_offset))?;
-    let mut payload = Vec::new();
-    f.read_to_end(&mut payload)?;
-    Ok(payload)
+    read_binary_payload_at(path, payload_offset)
 }
