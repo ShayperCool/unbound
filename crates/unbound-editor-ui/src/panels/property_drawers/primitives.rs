@@ -4,8 +4,8 @@ use super::{
     drag_undo::PropTarget,
     serialized::PropPendingEdit,
     values::{
-        enum_options_for_prop, flags_enum_summary, is_unit_range_prop_name, json_to_ivec2,
-        json_to_ivec3, json_to_rect, json_to_vec2, json_to_vec3, json_to_vec4,
+        enum_options_for_prop, enum_values_for_prop, flags_enum_summary, is_unit_range_prop_name,
+        json_to_ivec2, json_to_ivec3, json_to_rect, json_to_vec2, json_to_vec3, json_to_vec4,
     },
 };
 use crate::{
@@ -322,6 +322,9 @@ pub(super) fn draw_enum_prop(
         .get("value")
         .and_then(|v| v.as_i64())
         .unwrap_or(cur_idx);
+    let options = enum_options_for_prop(prop);
+    let enum_values = enum_values_for_prop(prop, options.len());
+
     let cur_name = prop
         .value
         .get("name")
@@ -329,16 +332,18 @@ pub(super) fn draw_enum_prop(
         .or_else(|| prop.value.as_str())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+        .or_else(|| {
+            enum_values
+                .iter()
+                .position(|&v| v == cur_int)
+                .and_then(|pos| options.get(pos).cloned())
+                .or_else(|| {
+                    usize::try_from(cur_idx)
+                        .ok()
+                        .and_then(|pos| options.get(pos).cloned())
+                })
+        })
         .unwrap_or_else(|| format!("Value ({cur_int})"));
-
-    let options = enum_options_for_prop(prop);
-    let enum_values: Vec<i64> = prop
-        .value
-        .get("enumValues")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
-        .filter(|v: &Vec<i64>| v.len() == options.len())
-        .unwrap_or_else(|| (0..options.len()).map(|i| 1i64 << (i.min(62))).collect());
 
     if prop.is_flags_enum && !options.is_empty() {
         let mut mask = cur_int;
@@ -406,8 +411,11 @@ pub(super) fn draw_enum_prop(
             .show_ui(ui, |ui| {
                 if !options.is_empty() {
                     for (i, opt) in options.iter().enumerate() {
-                        let selected =
-                            !mixed && (opt.eq_ignore_ascii_case(&cur_name) || i as i64 == cur_idx);
+                        let opt_val = enum_values.get(i).copied().unwrap_or(i as i64);
+                        let selected = !mixed
+                            && (opt.eq_ignore_ascii_case(&cur_name)
+                                || opt_val == cur_int
+                                || i as i64 == cur_idx);
                         if ui.selectable_label(selected, opt).clicked() {
                             pending.commit = Some(json!(opt));
                         }
@@ -538,12 +546,12 @@ pub(super) fn draw_vector_or_bounds_prop(
         }
         "Bounds" => {
             let mut center = json_to_vec3(prop.value.get("center").unwrap_or(&Value::Null));
-            let mut size = json_to_vec3(
-                prop.value
-                    .get("size")
-                    .or_else(|| prop.value.get("extents"))
-                    .unwrap_or(&Value::Null),
-            );
+            let mut extent = if let Some(ext) = prop.value.get("extents") {
+                json_to_vec3(ext)
+            } else {
+                let s = json_to_vec3(prop.value.get("size").unwrap_or(&Value::Null));
+                [s[0] * 0.5, s[1] * 0.5, s[2] * 0.5]
+            };
             let mut change = DragChange::default();
             widgets::property_row(ui, theme, label, overridden, |ui| {
                 let val_w = ui.available_width().max(60.0);
@@ -553,15 +561,16 @@ pub(super) fn draw_vector_or_bounds_prop(
                     ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(RichText::new("Center").size(10.0).color(theme.text_3));
                     change = change.merge(widgets::vec3_editor_drag(ui, theme, &mut center, 0.05));
-                    ui.label(RichText::new("Size").size(10.0).color(theme.text_3));
-                    change = change.merge(widgets::vec3_editor_drag(ui, theme, &mut size, 0.05));
+                    ui.label(RichText::new("Extent").size(10.0).color(theme.text_3));
+                    change = change.merge(widgets::vec3_editor_drag(ui, theme, &mut extent, 0.05));
                 });
             });
             if change.changed || change.stopped {
                 pending.drag = Some((
                     json!({
                         "center": { "x": center[0], "y": center[1], "z": center[2] },
-                        "size": { "x": size[0], "y": size[1], "z": size[2] },
+                        "extents": { "x": extent[0], "y": extent[1], "z": extent[2] },
+                        "size": { "x": extent[0] * 2.0, "y": extent[1] * 2.0, "z": extent[2] * 2.0 },
                     }),
                     change,
                 ));

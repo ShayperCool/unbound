@@ -159,18 +159,52 @@ pub(super) fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
     }
     let lower_name = prop.name.to_ascii_lowercase();
     let lower_type = prop.type_name.to_ascii_lowercase();
-    let static_opts: &[&str] = if lower_type.contains("shadowcastingmode")
-        || lower_name.contains("castshadows")
-    {
+    let static_opts: &[&str] = if lower_type.contains("skinquality") || lower_name == "m_quality" {
+        &["Auto", "Bone1", "Bone2", "Bone4"]
+    } else if lower_type.contains("shadowcastingmode") || lower_name.contains("castshadows") {
         &["Off", "On", "TwoSided", "ShadowsOnly"]
+    } else if lower_type.contains("lightprobeusage") || lower_name.contains("lightprobeusage") {
+        &["Off", "BlendProbes", "UseProxyVolume", "CustomProvided"]
+    } else if lower_type.contains("reflectionprobeusage")
+        || lower_name.contains("reflectionprobeusage")
+    {
+        &["Off", "BlendProbes", "BlendProbesAndSkybox", "Simple"]
+    } else if lower_type.contains("motionvectorgenerationmode") || lower_name == "m_motionvectors" {
+        &["Camera", "Object", "ForceNoMotion"]
+    } else if lower_type.contains("receivegi") || lower_name == "m_receivegi" {
+        &["Lightmaps", "LightProbes"]
     } else if lower_type.contains("lighttype") {
         &["Spot", "Directional", "Point", "Area"]
-    } else if lower_type.contains("lightshadows") || lower_name.contains("shadows") {
+    } else if lower_type.contains("lightmapbaketype") || lower_name == "m_lightmapping" {
+        &["Realtime", "Baked", "Mixed"]
+    } else if lower_type.contains("lightrendermode") {
+        &["Auto", "ForcePixel", "ForceVertex"]
+    } else if lower_type.contains("lightshadows") || lower_name == "m_shadows" {
         &["None", "Hard", "Soft"]
+    } else if lower_type.contains("reflectionprobeclearflags") {
+        &["Skybox", "SolidColor"]
     } else if lower_type.contains("cameraclearflags") || lower_name.contains("clearflags") {
         &["Skybox", "SolidColor", "Depth", "Nothing"]
+    } else if lower_type.contains("renderingpath") || lower_name == "m_renderingpath" {
+        &[
+            "UsePlayerSettings",
+            "VertexLit",
+            "Forward",
+            "DeferredLighting",
+            "DeferredShading",
+        ]
+    } else if lower_type.contains("reflectionprobemode") {
+        &["Baked", "Realtime", "Custom"]
+    } else if lower_type.contains("reflectionproberefreshmode") || lower_name == "m_refreshmode" {
+        &["OnAwake", "EveryFrame", "ViaScripting"]
+    } else if lower_type.contains("reflectionprobetimeslicingmode")
+        || lower_name == "m_timeslicingmode"
+    {
+        &["AllFacesAtOnce", "IndividualFaces", "NoTimeSlicing"]
     } else if lower_type.contains("rendermode") || lower_name.contains("rendermode") {
         &["ScreenSpaceOverlay", "ScreenSpaceCamera", "WorldSpace"]
+    } else if lower_type.contains("collisiondetectionmode2d") {
+        &["Discrete", "Continuous"]
     } else if lower_type.contains("collisiondetectionmode")
         || lower_name.contains("collisiondetection")
     {
@@ -180,10 +214,21 @@ pub(super) fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
             "ContinuousDynamic",
             "ContinuousSpeculative",
         ]
+    } else if lower_type.contains("rigidbodytype2d") || lower_name == "m_bodytype" {
+        &["Dynamic", "Kinematic", "Static"]
+    } else if lower_type.contains("rigidbodysleepmode2d") || lower_name == "m_sleepingmode" {
+        &["NeverSleep", "StartAwake", "StartAsleep"]
     } else if lower_type.contains("rigidbodyinterpolation") || lower_name.contains("interpolate") {
         &["None", "Interpolate", "Extrapolate"]
+    } else if lower_type.contains("compositeoperation") || lower_name == "m_compositeoperation" {
+        &["None", "Merge", "Intersect", "Difference", "Flip"]
+    } else if lower_name == "m_direction" {
+        &["X-Axis", "Y-Axis", "Z-Axis"]
     } else if lower_type.contains("rolloffmode") || lower_name.contains("rolloffmode") {
         &["Logarithmic", "Linear", "Custom"]
+    } else if lower_type.contains("audiovelocityupdatemode") || lower_name == "m_velocityupdatemode"
+    {
+        &["Auto", "Fixed", "Dynamic"]
     } else if lower_type.contains("wrapmode") || lower_name.contains("wrapmode") {
         &["Default", "Once", "Loop", "PingPong", "ClampForever"]
     } else if lower_type.contains("scalemode") || lower_name.contains("uiscalemode") {
@@ -194,14 +239,74 @@ pub(super) fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
         ]
     } else if lower_name.contains("screenmatchmode") {
         &["MatchWidthOrHeight", "Expand", "Shrink"]
+    } else if lower_type.contains("animationcullingtype") {
+        &["AlwaysAnimate", "BasedOnRenderers"]
+    } else if lower_type.contains("particlesystemcullingmode") {
+        &["Automatic", "PauseAndCatchup", "Pause", "AlwaysSimulate"]
     } else if lower_name.contains("cullingmode") {
         &["AlwaysAnimate", "CullUpdateTransforms", "CullCompletely"]
+    } else if lower_type.contains("animationupdatemode") {
+        &["Normal", "Fixed"]
     } else if lower_name.contains("updatemode") {
         &["Normal", "Fixed", "UnscaledTime"]
     } else if lower_name.contains("drawmode") {
         &["Simple", "Sliced", "Tiled"]
     } else if lower_name.contains("maskinteraction") {
         &["None", "VisibleInsideMask", "VisibleOutsideMask"]
+    } else if lower_type.contains("spritesortpoint") || lower_name == "m_spritesortpoint" {
+        &["Center", "Pivot"]
+    } else if lower_type.contains("linealignment") {
+        &["View", "TransformZ"]
+    } else if lower_type.contains("linetexturemode") || lower_name == "m_texturemode" {
+        &[
+            "Stretch",
+            "Tile",
+            "DistributePerSegment",
+            "RepeatPerSegment",
+            "Static",
+        ]
+    } else if lower_type.contains("lodfademode") || lower_name == "m_fademode" {
+        &["None", "CrossFade", "SpeedTree"]
+    } else if lower_type.contains("particlesystemsimulationspace")
+        || lower_name == "simulationspace"
+    {
+        &["Local", "World", "Custom"]
+    } else if lower_type.contains("particlesystemscalingmode") || lower_name == "scalingmode" {
+        &["Hierarchy", "Local", "Shape"]
+    } else if lower_type.contains("particlesystemstopaction") || lower_name == "stopaction" {
+        &["None", "Disable", "Destroy", "Callback"]
+    } else if lower_type.contains("obstacleavoidancetype")
+        || lower_name == "m_obstacleavoidancetype"
+    {
+        &[
+            "NoObstacleAvoidance",
+            "LowQualityObstacleAvoidance",
+            "MedQualityObstacleAvoidance",
+            "GoodQualityObstacleAvoidance",
+            "HighQualityObstacleAvoidance",
+        ]
+    } else if lower_type.contains("transition") || lower_name == "m_transition" {
+        &["None", "ColorTint", "SpriteSwap", "Animation"]
+    } else if lower_type.contains("textanchor") {
+        &[
+            "UpperLeft",
+            "UpperCenter",
+            "UpperRight",
+            "MiddleLeft",
+            "MiddleCenter",
+            "MiddleRight",
+            "LowerLeft",
+            "LowerCenter",
+            "LowerRight",
+        ]
+    } else if lower_type.contains("fontstyle") || lower_name == "m_fontstyle" {
+        &["Normal", "Bold", "Italic", "BoldAndItalic"]
+    } else if lower_type.contains("horizontalwrapmode") || lower_name == "m_horizontaloverflow" {
+        &["Wrap", "Overflow"]
+    } else if lower_type.contains("verticalwrapmode") || lower_name == "m_verticaloverflow" {
+        &["Truncate", "Overflow"]
+    } else if lower_type.contains("blockingobjects") || lower_name == "m_blockingobjects" {
+        &["None", "TwoD", "ThreeD", "All"]
     } else if lower_name.contains("fillmethod") {
         &[
             "Horizontal",
@@ -216,6 +321,33 @@ pub(super) fn enum_options_for_prop(prop: &SerializedProp) -> Vec<String> {
         &[]
     };
     static_opts.iter().map(|s| (*s).to_string()).collect()
+}
+
+pub(super) fn enum_values_for_prop(prop: &SerializedProp, option_count: usize) -> Vec<i64> {
+    if let Some(arr) = prop.value.get("enumValues").and_then(|v| v.as_array()) {
+        let vals: Vec<i64> = arr.iter().filter_map(|x| x.as_i64()).collect();
+        if vals.len() == option_count {
+            return vals;
+        }
+    }
+    let lower_name = prop.name.to_ascii_lowercase();
+    let lower_type = prop.type_name.to_ascii_lowercase();
+    if (lower_type.contains("skinquality") || lower_name == "m_quality") && option_count == 4 {
+        return vec![0, 1, 2, 4];
+    }
+    if (lower_type.contains("receivegi") || lower_name == "m_receivegi") && option_count == 2 {
+        return vec![1, 2];
+    }
+    if (lower_type.contains("renderingpath") || lower_name == "m_renderingpath")
+        && option_count == 5
+    {
+        return vec![-1, 0, 1, 2, 3];
+    }
+    if prop.is_flags_enum {
+        (0..option_count).map(|i| 1i64 << (i.min(62))).collect()
+    } else {
+        (0..option_count).map(|i| i as i64).collect()
+    }
 }
 
 pub(super) fn infer_json_prop_type(v: &Value) -> &'static str {

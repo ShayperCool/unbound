@@ -317,8 +317,13 @@ pub fn draw_rect_transform_card(
                 let hdr_w = (card_avail_w - 20.0).max(100.0);
                 ui.set_min_width(hdr_w);
                 ui.set_max_width(hdr_w);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 7.0;
+                ui.allocate_ui_with_layout(
+                    vec2(hdr_w, 20.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_height(20.0);
+                        ui.set_max_height(20.0);
+                        ui.spacing_mut().item_spacing.x = 7.0;
                     let chev = if collapsed {
                         IconKind::ChevronRight
                     } else {
@@ -1284,6 +1289,28 @@ impl<'a> BuiltinCtx<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn foldout_section(
+        &mut self,
+        ui: &mut Ui,
+        props: &mut [SerializedProp],
+        key: &str,
+        title: &str,
+        default_open: bool,
+        fields: &[&str],
+        body: impl FnOnce(&mut Self, &mut Ui, &mut [SerializedProp]),
+    ) {
+        if !self.has_any_unconsumed(props, fields) {
+            return;
+        }
+        self.foldout(ui, key, title, default_open, |ctx, ui| {
+            body(ctx, ui, props);
+        });
+        // Mark all fields belonging to this foldout consumed even when collapsed so
+        // `draw_remaining` never leaks collapsed foldout properties outside the section.
+        self.mark_internal_hidden(props, fields);
+    }
+
     fn draw_remaining(&mut self, ui: &mut Ui, props: &mut [SerializedProp]) {
         for (i, prop) in props.iter_mut().enumerate() {
             if self.consumed[i]
@@ -1347,25 +1374,89 @@ fn enum_matches(
     }
 }
 
+/// Complete list of Unity `6000.0` standard built-in component types with dedicated
+/// Inspector bodies (in addition to `Transform` and `RectTransform` card drawers).
+pub const STANDARD_BUILTIN_BODY_TYPES: &[&str] = &[
+    "UnityEngine.MeshFilter",
+    "UnityEngine.MeshRenderer",
+    "UnityEngine.SkinnedMeshRenderer",
+    "UnityEngine.Camera",
+    "UnityEngine.Light",
+    "UnityEngine.ReflectionProbe",
+    "UnityEngine.LightProbeGroup",
+    "UnityEngine.Animator",
+    "UnityEngine.Animation",
+    "UnityEngine.Rigidbody",
+    "UnityEngine.Rigidbody2D",
+    "UnityEngine.BoxCollider",
+    "UnityEngine.SphereCollider",
+    "UnityEngine.CapsuleCollider",
+    "UnityEngine.MeshCollider",
+    "UnityEngine.CharacterController",
+    "UnityEngine.BoxCollider2D",
+    "UnityEngine.CircleCollider2D",
+    "UnityEngine.PolygonCollider2D",
+    "UnityEngine.AudioSource",
+    "UnityEngine.AudioListener",
+    "UnityEngine.SpriteRenderer",
+    "UnityEngine.LineRenderer",
+    "UnityEngine.TrailRenderer",
+    "UnityEngine.LODGroup",
+    "UnityEngine.ParticleSystem",
+    "UnityEngine.Canvas",
+    "UnityEngine.UI.CanvasScaler",
+    "UnityEngine.UI.GraphicRaycaster",
+    "UnityEngine.UI.Image",
+    "UnityEngine.UI.RawImage",
+    "UnityEngine.UI.Text",
+    "UnityEngine.UI.Button",
+    "TMPro.TextMeshProUGUI",
+    "TMPro.TextMeshPro",
+    "TMPro.TMP_Text",
+    "UnityEngine.AI.NavMeshAgent",
+    "UnityEngine.Terrain",
+];
+
 fn resolve_builtin_short_name(comp_type: &str) -> Option<&'static str> {
     match comp_type {
         "UnityEngine.Camera" | "Camera" => Some("Camera"),
         "UnityEngine.Light" | "Light" => Some("Light"),
+        "UnityEngine.ReflectionProbe" | "ReflectionProbe" => Some("ReflectionProbe"),
+        "UnityEngine.LightProbeGroup" | "LightProbeGroup" => Some("LightProbeGroup"),
         "UnityEngine.MeshFilter" | "MeshFilter" => Some("MeshFilter"),
         "UnityEngine.MeshRenderer" | "MeshRenderer" => Some("MeshRenderer"),
         "UnityEngine.SkinnedMeshRenderer" | "SkinnedMeshRenderer" => Some("SkinnedMeshRenderer"),
         "UnityEngine.Canvas" | "Canvas" => Some("Canvas"),
         "UnityEngine.UI.CanvasScaler" | "CanvasScaler" => Some("CanvasScaler"),
+        "UnityEngine.UI.GraphicRaycaster" | "GraphicRaycaster" => Some("GraphicRaycaster"),
         "UnityEngine.UI.Image" | "Image" => Some("Image"),
         "UnityEngine.UI.RawImage" | "RawImage" => Some("RawImage"),
+        "UnityEngine.UI.Text" | "Text" => Some("Text"),
+        "UnityEngine.UI.Button" | "Button" => Some("Button"),
+        "TMPro.TextMeshProUGUI" | "TextMeshProUGUI" => Some("TextMeshProUGUI"),
+        "TMPro.TextMeshPro" | "TextMeshPro" => Some("TextMeshPro"),
+        "TMPro.TMP_Text" | "TMP_Text" => Some("TMP_Text"),
         "UnityEngine.BoxCollider" | "BoxCollider" => Some("BoxCollider"),
         "UnityEngine.SphereCollider" | "SphereCollider" => Some("SphereCollider"),
         "UnityEngine.CapsuleCollider" | "CapsuleCollider" => Some("CapsuleCollider"),
         "UnityEngine.MeshCollider" | "MeshCollider" => Some("MeshCollider"),
+        "UnityEngine.CharacterController" | "CharacterController" => Some("CharacterController"),
+        "UnityEngine.BoxCollider2D" | "BoxCollider2D" => Some("BoxCollider2D"),
+        "UnityEngine.CircleCollider2D" | "CircleCollider2D" => Some("CircleCollider2D"),
+        "UnityEngine.PolygonCollider2D" | "PolygonCollider2D" => Some("PolygonCollider2D"),
         "UnityEngine.Rigidbody" | "Rigidbody" => Some("Rigidbody"),
+        "UnityEngine.Rigidbody2D" | "Rigidbody2D" => Some("Rigidbody2D"),
         "UnityEngine.AudioSource" | "AudioSource" => Some("AudioSource"),
+        "UnityEngine.AudioListener" | "AudioListener" => Some("AudioListener"),
         "UnityEngine.SpriteRenderer" | "SpriteRenderer" => Some("SpriteRenderer"),
+        "UnityEngine.LineRenderer" | "LineRenderer" => Some("LineRenderer"),
+        "UnityEngine.TrailRenderer" | "TrailRenderer" => Some("TrailRenderer"),
+        "UnityEngine.LODGroup" | "LODGroup" => Some("LODGroup"),
+        "UnityEngine.ParticleSystem" | "ParticleSystem" => Some("ParticleSystem"),
         "UnityEngine.Animator" | "Animator" => Some("Animator"),
+        "UnityEngine.Animation" | "Animation" => Some("Animation"),
+        "UnityEngine.AI.NavMeshAgent" | "NavMeshAgent" => Some("NavMeshAgent"),
+        "UnityEngine.Terrain" | "Terrain" => Some("Terrain"),
         _ => None,
     }
 }
@@ -1413,6 +1504,8 @@ pub fn try_draw_builtin_component_body(
     match short {
         "Camera" => draw_camera_body(ui, props, &mut ctx),
         "Light" => draw_light_body(ui, props, &mut ctx),
+        "ReflectionProbe" => draw_reflection_probe_body(ui, props, &mut ctx),
+        "LightProbeGroup" => draw_light_probe_group_body(ui, props, &mut ctx),
         "MeshFilter" => {
             ctx.draw(ui, props, "m_Mesh", Some("Mesh"));
             ctx.draw_remaining(ui, props);
@@ -1422,14 +1515,31 @@ pub fn try_draw_builtin_component_body(
         }
         "Canvas" => draw_canvas_body(ui, props, &mut ctx),
         "CanvasScaler" => draw_canvas_scaler_body(ui, props, &mut ctx),
+        "GraphicRaycaster" => draw_graphic_raycaster_body(ui, props, &mut ctx),
         "Image" | "RawImage" => draw_image_body(ui, props, &mut ctx, short == "RawImage"),
+        "Text" => draw_ui_text_body(ui, props, &mut ctx),
+        "Button" => draw_ui_button_body(ui, props, &mut ctx),
+        "TextMeshProUGUI" | "TextMeshPro" | "TMP_Text" => draw_tmp_text_body(ui, props, &mut ctx),
         "BoxCollider" | "SphereCollider" | "CapsuleCollider" | "MeshCollider" => {
             draw_collider_body(ui, props, &mut ctx, short, editing_collider_comp_id);
         }
+        "CharacterController" => draw_character_controller_body(ui, props, &mut ctx),
+        "BoxCollider2D" | "CircleCollider2D" | "PolygonCollider2D" => {
+            draw_collider2d_body(ui, props, &mut ctx, short);
+        }
         "Rigidbody" => draw_rigidbody_body(ui, props, &mut ctx),
+        "Rigidbody2D" => draw_rigidbody2d_body(ui, props, &mut ctx),
         "AudioSource" => draw_audio_source_body(ui, props, &mut ctx),
+        "AudioListener" => draw_audio_listener_body(ui, props, &mut ctx),
         "SpriteRenderer" => draw_sprite_renderer_body(ui, props, &mut ctx),
+        "LineRenderer" => draw_line_renderer_body(ui, props, &mut ctx),
+        "TrailRenderer" => draw_trail_renderer_body(ui, props, &mut ctx),
+        "LODGroup" => draw_lod_group_body(ui, props, &mut ctx),
+        "ParticleSystem" => draw_particle_system_body(ui, props, &mut ctx),
         "Animator" => draw_animator_body(ui, props, &mut ctx),
+        "Animation" => draw_animation_body(ui, props, &mut ctx),
+        "NavMeshAgent" => draw_nav_mesh_agent_body(ui, props, &mut ctx),
+        "Terrain" => draw_terrain_body(ui, props, &mut ctx),
         _ => return false,
     }
 
@@ -1615,47 +1725,63 @@ fn draw_light_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinC
     ctx.draw_remaining(ui, props);
 }
 
-fn draw_mesh_renderer_body(
+fn draw_renderer_common_sections(
     ui: &mut Ui,
     props: &mut [SerializedProp],
     ctx: &mut BuiltinCtx<'_>,
     is_skinned: bool,
 ) {
-    if is_skinned {
-        ctx.draw(ui, props, "m_Quality", Some("Quality"));
-        ctx.draw(
-            ui,
-            props,
-            "m_UpdateWhenOffscreen",
-            Some("Update When Offscreen"),
-        );
-        ctx.draw(
-            ui,
-            props,
-            "m_SkinnedMotionVectors",
-            Some("Skinned Motion Vectors"),
-        );
-        ctx.draw(ui, props, "m_Mesh", Some("Mesh"));
-        ctx.draw(ui, props, "m_RootBone", Some("Root Bone"));
-    }
-
-    // Unity places Materials (ReorderableList) prominently at the top of MeshRenderer!
+    // Unity places Materials (ReorderableList) prominently on all Renderer inspectors.
     ctx.draw(ui, props, "m_Materials", Some("Materials"));
 
-    if ctx.has_any_unconsumed(props, &["m_CastShadows", "m_ReceiveShadows"]) {
-        ctx.foldout(ui, "lighting", "Lighting", true, |ctx, ui| {
+    const LIGHTING_FIELDS: &[&str] = &[
+        "m_CastShadows",
+        "m_ReceiveShadows",
+        "m_StaticShadowCaster",
+        "m_ReceiveGI",
+        "m_ScaleInLightmap",
+        "m_StitchLightmapSeams",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "lighting",
+        "Lighting",
+        true,
+        LIGHTING_FIELDS,
+        |ctx, ui, props| {
             ctx.draw(ui, props, "m_CastShadows", Some("Cast Shadows"));
             ctx.draw(ui, props, "m_ReceiveShadows", Some("Receive Shadows"));
-        });
-    }
+            ctx.draw(
+                ui,
+                props,
+                "m_StaticShadowCaster",
+                Some("Static Shadow Caster"),
+            );
+            ctx.draw(
+                ui,
+                props,
+                "m_ReceiveGI",
+                Some("Receive Global Illumination"),
+            );
+            ctx.draw(ui, props, "m_ScaleInLightmap", Some("Scale In Lightmap"));
+            ctx.draw(ui, props, "m_StitchLightmapSeams", Some("Stitch Seams"));
+        },
+    );
 
     const PROBE_FIELDS: &[&str] = &[
         "m_LightProbeUsage",
         "m_ReflectionProbeUsage",
         "m_ProbeAnchor",
     ];
-    if ctx.has_any_unconsumed(props, PROBE_FIELDS) {
-        ctx.foldout(ui, "probes", "Probes", false, |ctx, ui| {
+    ctx.foldout_section(
+        ui,
+        props,
+        "probes",
+        "Probes",
+        false,
+        PROBE_FIELDS,
+        |ctx, ui, props| {
             ctx.draw(ui, props, "m_LightProbeUsage", Some("Light Probes"));
             ctx.draw(
                 ui,
@@ -1664,25 +1790,135 @@ fn draw_mesh_renderer_body(
                 Some("Reflection Probes"),
             );
             ctx.draw(ui, props, "m_ProbeAnchor", Some("Anchor Override"));
-        });
-    }
+        },
+    );
 
     const EXTRA_FIELDS: &[&str] = &[
         "m_MotionVectors",
-        "m_RenderingLayerMask",
         "m_DynamicOccludee",
-        "m_StaticShadowCaster",
+        "m_RenderingLayerMask",
+        "m_SkinnedMotionVectors",
+        "m_RendererPriority",
+        "m_AdditionalVertexStreams",
         "m_SortingLayerID",
         "m_SortingOrder",
     ];
-    if ctx.has_any_unconsumed(props, EXTRA_FIELDS) {
-        ctx.foldout(ui, "additional", "Additional Settings", false, |ctx, ui| {
-            for &f in EXTRA_FIELDS {
-                ctx.draw(ui, props, f, None);
+    ctx.foldout_section(
+        ui,
+        props,
+        "additional",
+        "Additional Settings",
+        false,
+        EXTRA_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_MotionVectors", Some("Motion Vectors"));
+            ctx.draw(ui, props, "m_DynamicOccludee", Some("Dynamic Occlusion"));
+            ctx.draw(
+                ui,
+                props,
+                "m_RenderingLayerMask",
+                Some("Rendering Layer Mask"),
+            );
+            if is_skinned {
+                ctx.draw(
+                    ui,
+                    props,
+                    "m_SkinnedMotionVectors",
+                    Some("Skinned Motion Vectors"),
+                );
             }
-        });
+            ctx.draw(ui, props, "m_RendererPriority", Some("Renderer Priority"));
+            ctx.draw(
+                ui,
+                props,
+                "m_AdditionalVertexStreams",
+                Some("Additional Vertex Streams"),
+            );
+            ctx.draw(ui, props, "m_SortingLayerID", Some("Sorting Layer"));
+            ctx.draw(ui, props, "m_SortingOrder", Some("Order in Layer"));
+        },
+    );
+}
+
+fn draw_blend_shapes_section(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    let Some(idx) = ctx.find_idx(props, "m_BlendShapeWeights") else {
+        return;
+    };
+    ctx.consumed[idx] = true;
+    let weights_len = props[idx].value.as_array().map(Vec::len).unwrap_or(0);
+    let title = if weights_len > 0 {
+        format!("BlendShapes ({weights_len})")
+    } else {
+        "BlendShapes".to_string()
+    };
+    let mut updated_weights: Option<(Vec<f32>, DragChange)> = None;
+    let ov = property_drawers::is_path_overridden(ctx.overridden, &props[idx].property_path);
+    ctx.foldout(ui, "blendshapes", &title, weights_len > 0, |ctx, ui| {
+        if let Some(arr) = props[idx].value.as_array() {
+            if arr.is_empty() {
+                ui.label(
+                    RichText::new("No BlendShapes on mesh.")
+                        .size(10.5)
+                        .italics()
+                        .color(ctx.theme.text_3),
+                );
+            } else {
+                let mut vals: Vec<f32> = arr
+                    .iter()
+                    .map(|v| v.as_f64().unwrap_or(0.0) as f32)
+                    .collect();
+                let mut any_change = DragChange::default();
+                for (i, w) in vals.iter_mut().enumerate() {
+                    let row_lbl = format!("BlendShape {i}");
+                    widgets::property_row(ui, ctx.theme, &row_lbl, ov, |ui| {
+                        let resp = ui.add(egui::Slider::new(w, 0.0..=100.0));
+                        any_change = any_change.merge(DragChange::from_response(&resp));
+                    });
+                }
+                if any_change.changed || any_change.stopped {
+                    updated_weights = Some((vals, any_change));
+                }
+            }
+        }
+    });
+    if let Some((vals, ch)) = updated_weights {
+        let json_arr = Value::Array(vals.into_iter().map(|v| json!(v)).collect());
+        props[idx].value = json_arr.clone();
+        ctx.target.commit_drag(
+            ctx.live_drag,
+            ctx.bridge,
+            &props[idx].property_path,
+            json_arr,
+            "Edit BlendShape Weights",
+            ch,
+        );
+    }
+}
+
+fn draw_mesh_renderer_body(
+    ui: &mut Ui,
+    props: &mut [SerializedProp],
+    ctx: &mut BuiltinCtx<'_>,
+    is_skinned: bool,
+) {
+    if is_skinned {
+        // Unity 6000 SkinnedMeshRenderer layout order:
+        // Bounds (Center + Extent), Quality, Update When Offscreen, Mesh, Root Bone,
+        // BlendShapes, Materials, Lighting, Probes, Additional Settings.
+        ctx.draw(ui, props, "m_AABB", Some("Bounds"));
+        ctx.draw(ui, props, "m_Quality", Some("Quality"));
+        ctx.draw(
+            ui,
+            props,
+            "m_UpdateWhenOffscreen",
+            Some("Update When Offscreen"),
+        );
+        ctx.draw(ui, props, "m_Mesh", Some("Mesh"));
+        ctx.draw(ui, props, "m_RootBone", Some("Root Bone"));
+        draw_blend_shapes_section(ui, props, ctx);
     }
 
+    draw_renderer_common_sections(ui, props, ctx, is_skinned);
     ctx.draw_remaining(ui, props);
 }
 
@@ -2000,24 +2236,24 @@ fn draw_collider_body(
         "m_IncludeLayers",
         "m_ExcludeLayers",
     ];
-    if ctx.has_any_unconsumed(props, LAYER_FIELDS) {
-        ctx.foldout(
-            ui,
-            "layer_overrides",
-            "Layer Overrides",
-            false,
-            |ctx, ui| {
-                ctx.draw(
-                    ui,
-                    props,
-                    "m_LayerOverridePriority",
-                    Some("Layer Override Priority"),
-                );
-                ctx.draw(ui, props, "m_IncludeLayers", Some("Include Layers"));
-                ctx.draw(ui, props, "m_ExcludeLayers", Some("Exclude Layers"));
-            },
-        );
-    }
+    ctx.foldout_section(
+        ui,
+        props,
+        "layer_overrides",
+        "Layer Overrides",
+        false,
+        LAYER_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(
+                ui,
+                props,
+                "m_LayerOverridePriority",
+                Some("Layer Override Priority"),
+            );
+            ctx.draw(ui, props, "m_IncludeLayers", Some("Include Layers"));
+            ctx.draw(ui, props, "m_ExcludeLayers", Some("Exclude Layers"));
+        },
+    );
     ctx.draw_remaining(ui, props);
 }
 
@@ -2133,16 +2369,40 @@ fn draw_audio_source_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut B
     ctx.draw_float_slider(ui, props, "m_Pitch", "Pitch", -3.0..=3.0);
     ctx.draw_float_slider(ui, props, "Pan2D", "Stereo Pan", -1.0..=1.0);
     ctx.draw_float_slider(ui, props, "m_SpatialBlend", "Spatial Blend", 0.0..=1.0);
+    ctx.draw_float_slider(ui, props, "ReverbZoneMix", "Reverb Zone Mix", 0.0..=1.1);
 
-    const SOUND_3D: &[&str] = &["DopplerLevel", "rolloffMode", "MinDistance", "MaxDistance"];
-    if ctx.has_any_unconsumed(props, SOUND_3D) {
-        ctx.foldout(ui, "sound_3d", "3D Sound Settings", false, |ctx, ui| {
+    const SOUND_3D: &[&str] = &[
+        "DopplerLevel",
+        "Spread",
+        "rolloffMode",
+        "MinDistance",
+        "MaxDistance",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "sound_3d",
+        "3D Sound Settings",
+        false,
+        SOUND_3D,
+        |ctx, ui, props| {
             ctx.draw_float_slider(ui, props, "DopplerLevel", "Doppler Level", 0.0..=5.0);
+            ctx.draw_float_slider(ui, props, "Spread", "Spread", 0.0..=360.0);
             ctx.draw(ui, props, "rolloffMode", Some("Volume Rolloff"));
             ctx.draw(ui, props, "MinDistance", Some("Min Distance"));
             ctx.draw(ui, props, "MaxDistance", Some("Max Distance"));
-        });
-    }
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_audio_listener_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(
+        ui,
+        props,
+        "m_VelocityUpdateMode",
+        Some("Velocity Update Mode"),
+    );
     ctx.draw_remaining(ui, props);
 }
 
@@ -2205,6 +2465,7 @@ fn draw_sprite_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
         ctx.mark_hidden(props, &["m_Size"]);
     }
     ctx.draw(ui, props, "m_MaskInteraction", Some("Mask Interaction"));
+    ctx.draw(ui, props, "m_SpriteSortPoint", Some("Sprite Sort Point"));
     ctx.draw(ui, props, "m_Materials", Some("Materials"));
 
     const EXTRA: &[&str] = &[
@@ -2212,15 +2473,32 @@ fn draw_sprite_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mu
         "m_SortingOrder",
         "m_CastShadows",
         "m_ReceiveShadows",
+        "m_RenderingLayerMask",
+        "m_MotionVectors",
+        "m_DynamicOccludee",
     ];
-    if ctx.has_any_unconsumed(props, EXTRA) {
-        ctx.foldout(ui, "additional", "Additional Settings", true, |ctx, ui| {
+    ctx.foldout_section(
+        ui,
+        props,
+        "additional",
+        "Additional Settings",
+        true,
+        EXTRA,
+        |ctx, ui, props| {
             ctx.draw(ui, props, "m_SortingLayerID", Some("Sorting Layer"));
             ctx.draw(ui, props, "m_SortingOrder", Some("Order in Layer"));
             ctx.draw(ui, props, "m_CastShadows", Some("Cast Shadows"));
             ctx.draw(ui, props, "m_ReceiveShadows", Some("Receive Shadows"));
-        });
-    }
+            ctx.draw(
+                ui,
+                props,
+                "m_RenderingLayerMask",
+                Some("Rendering Layer Mask"),
+            );
+            ctx.draw(ui, props, "m_MotionVectors", Some("Motion Vectors"));
+            ctx.draw(ui, props, "m_DynamicOccludee", Some("Dynamic Occlusion"));
+        },
+    );
     ctx.draw_remaining(ui, props);
 }
 
@@ -2236,19 +2514,754 @@ fn draw_animator_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut Built
         "m_KeepAnimatorStateOnDisable",
         "m_WriteDefaultValuesOnDisable",
     ];
-    if ctx.has_any_unconsumed(props, ADV) {
-        ctx.foldout(ui, "advanced", "Advanced", false, |ctx, ui| {
+    ctx.foldout_section(
+        ui,
+        props,
+        "advanced",
+        "Advanced",
+        false,
+        ADV,
+        |ctx, ui, props| {
             for &f in ADV {
                 ctx.draw(ui, props, f, None);
             }
-        });
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_animation_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_Animation", Some("Animation"));
+    ctx.draw(ui, props, "m_Animations", Some("Animations"));
+    ctx.draw(ui, props, "m_PlayAutomatically", Some("Play Automatically"));
+    ctx.draw(ui, props, "m_AnimatePhysics", Some("Animate Physics"));
+    ctx.draw(ui, props, "m_UpdateMode", Some("Update Mode"));
+    ctx.draw(ui, props, "m_CullingType", Some("Culling Type"));
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_reflection_probe_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    let is_realtime = enum_matches(props, "m_Mode", "Realtime", 1);
+    let is_custom = enum_matches(props, "m_Mode", "Custom", 2);
+
+    ctx.draw(ui, props, "m_Mode", Some("Type"));
+    if is_realtime {
+        ctx.draw(ui, props, "m_RefreshMode", Some("Refresh Mode"));
+        ctx.draw(ui, props, "m_TimeSlicingMode", Some("Time Slicing"));
+    } else {
+        ctx.mark_hidden(props, &["m_RefreshMode", "m_TimeSlicingMode"]);
     }
+    if is_custom {
+        ctx.draw(ui, props, "m_CustomBakedTexture", Some("Cubemap"));
+    } else {
+        ctx.mark_hidden(props, &["m_CustomBakedTexture"]);
+    }
+
+    const RUNTIME_FIELDS: &[&str] = &[
+        "m_Importance",
+        "m_IntensityMultiplier",
+        "m_BoxProjection",
+        "m_BlendDistance",
+        "m_BoxSize",
+        "m_BoxOffset",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "runtime",
+        "Runtime Settings",
+        true,
+        RUNTIME_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_Importance", Some("Importance"));
+            ctx.draw(ui, props, "m_IntensityMultiplier", Some("Intensity"));
+            ctx.draw(ui, props, "m_BoxProjection", Some("Box Projection"));
+            ctx.draw(ui, props, "m_BlendDistance", Some("Blend Distance"));
+            ctx.draw(ui, props, "m_BoxSize", Some("Box Size"));
+            ctx.draw(ui, props, "m_BoxOffset", Some("Box Offset"));
+        },
+    );
+
+    const CAPTURE_FIELDS: &[&str] = &[
+        "m_Resolution",
+        "m_HDR",
+        "m_ShadowDistance",
+        "m_ClearFlags",
+        "m_BackGroundColor",
+        "m_CullingMask",
+        "m_UseOcclusionCulling",
+        "m_NearClip",
+        "m_FarClip",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "capture",
+        "Cubemap Capture Settings",
+        true,
+        CAPTURE_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_Resolution", Some("Resolution"));
+            ctx.draw(ui, props, "m_HDR", Some("HDR"));
+            ctx.draw(ui, props, "m_ShadowDistance", Some("Shadow Distance"));
+            ctx.draw(ui, props, "m_ClearFlags", Some("Clear Flags"));
+            ctx.draw(ui, props, "m_BackGroundColor", Some("Background"));
+            ctx.draw(ui, props, "m_CullingMask", Some("Culling Mask"));
+            ctx.draw(
+                ui,
+                props,
+                "m_UseOcclusionCulling",
+                Some("Use Occlusion Culling"),
+            );
+            ctx.draw(ui, props, "m_NearClip", Some("Clipping Planes Near"));
+            ctx.draw(ui, props, "m_FarClip", Some("Clipping Planes Far"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_light_probe_group_body(
+    ui: &mut Ui,
+    props: &mut [SerializedProp],
+    ctx: &mut BuiltinCtx<'_>,
+) {
+    ctx.draw(ui, props, "m_Dering", Some("Dering"));
+    ctx.draw(ui, props, "m_SourcePositions", Some("Probe Positions"));
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_character_controller_body(
+    ui: &mut Ui,
+    props: &mut [SerializedProp],
+    ctx: &mut BuiltinCtx<'_>,
+) {
+    ctx.draw(ui, props, "m_SlopeLimit", Some("Slope Limit"));
+    ctx.draw(ui, props, "m_StepOffset", Some("Step Offset"));
+    ctx.draw(ui, props, "m_SkinWidth", Some("Skin Width"));
+    ctx.draw(ui, props, "m_MinMoveDistance", Some("Min Move Distance"));
+    ctx.draw(ui, props, "m_Center", Some("Center"));
+    ctx.draw(ui, props, "m_Radius", Some("Radius"));
+    ctx.draw(ui, props, "m_Height", Some("Height"));
+
+    const LAYER_FIELDS: &[&str] = &[
+        "m_LayerOverridePriority",
+        "m_IncludeLayers",
+        "m_ExcludeLayers",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "layer_overrides",
+        "Layer Overrides",
+        false,
+        LAYER_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(
+                ui,
+                props,
+                "m_LayerOverridePriority",
+                Some("Layer Override Priority"),
+            );
+            ctx.draw(ui, props, "m_IncludeLayers", Some("Include Layers"));
+            ctx.draw(ui, props, "m_ExcludeLayers", Some("Exclude Layers"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_rigidbody2d_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    let is_static = enum_matches(props, "m_BodyType", "Static", 2);
+    let is_kinematic = enum_matches(props, "m_BodyType", "Kinematic", 1);
+
+    ctx.draw(ui, props, "m_BodyType", Some("Body Type"));
+    ctx.draw(ui, props, "m_Material", Some("Material"));
+    ctx.draw(ui, props, "m_Simulated", Some("Simulated"));
+    if !is_static && !is_kinematic {
+        ctx.draw(ui, props, "m_UseAutoMass", Some("Use Auto Mass"));
+        ctx.draw(ui, props, "m_Mass", Some("Mass"));
+        ctx.draw_any(
+            ui,
+            props,
+            &["m_LinearDamping", "m_LinearDrag"],
+            Some("Linear Damping"),
+        );
+        ctx.draw_any(
+            ui,
+            props,
+            &["m_AngularDamping", "m_AngularDrag"],
+            Some("Angular Damping"),
+        );
+        ctx.draw(ui, props, "m_GravityScale", Some("Gravity Scale"));
+    } else {
+        ctx.mark_hidden(
+            props,
+            &[
+                "m_UseAutoMass",
+                "m_Mass",
+                "m_LinearDamping",
+                "m_LinearDrag",
+                "m_AngularDamping",
+                "m_AngularDrag",
+                "m_GravityScale",
+            ],
+        );
+    }
+    ctx.draw(
+        ui,
+        props,
+        "m_CollisionDetection",
+        Some("Collision Detection"),
+    );
+    ctx.draw(ui, props, "m_SleepingMode", Some("Sleeping Mode"));
+    ctx.draw(ui, props, "m_Interpolate", Some("Interpolate"));
+
+    // Unity 2D Constraints foldout: Freeze Position X/Y & Freeze Rotation Z.
+    if let Some(idx) = ctx.find_idx(props, "m_Constraints") {
+        ctx.consumed[idx] = true;
+        let mut bits = props[idx].value.as_i64().unwrap_or(0) as i32;
+        let ov = property_drawers::is_path_overridden(ctx.overridden, &props[idx].property_path);
+        let mut changed = false;
+        ctx.foldout(ui, "constraints2d", "Constraints", true, |ctx, ui| {
+            widgets::property_row(ui, ctx.theme, "Freeze Position", ov, |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (lbl, bit) in [("X", 1), ("Y", 2)] {
+                    let mut on = (bits & bit) != 0;
+                    if ui
+                        .checkbox(
+                            &mut on,
+                            RichText::new(lbl).size(FIELD_FONT).color(ctx.theme.text),
+                        )
+                        .changed()
+                    {
+                        if on {
+                            bits |= bit;
+                        } else {
+                            bits &= !bit;
+                        }
+                        changed = true;
+                    }
+                }
+            });
+            widgets::property_row(ui, ctx.theme, "Freeze Rotation", ov, |ui| {
+                let mut on = (bits & 4) != 0;
+                if ui
+                    .checkbox(
+                        &mut on,
+                        RichText::new("Z").size(FIELD_FONT).color(ctx.theme.text),
+                    )
+                    .changed()
+                {
+                    if on {
+                        bits |= 4;
+                    } else {
+                        bits &= !4;
+                    }
+                    changed = true;
+                }
+            });
+        });
+        if changed {
+            props[idx].value = json!(bits);
+            ctx.target.commit_value(
+                ctx.bridge,
+                &props[idx].property_path,
+                json!(bits),
+                "Edit Constraints",
+            );
+        }
+    }
+
+    const LAYER_FIELDS: &[&str] = &["m_IncludeLayers", "m_ExcludeLayers"];
+    ctx.foldout_section(
+        ui,
+        props,
+        "layer_overrides",
+        "Layer Overrides",
+        false,
+        LAYER_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_IncludeLayers", Some("Include Layers"));
+            ctx.draw(ui, props, "m_ExcludeLayers", Some("Exclude Layers"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_collider2d_body(
+    ui: &mut Ui,
+    props: &mut [SerializedProp],
+    ctx: &mut BuiltinCtx<'_>,
+    short: &str,
+) {
+    ctx.draw(ui, props, "m_Material", Some("Material"));
+    ctx.draw(ui, props, "m_IsTrigger", Some("Is Trigger"));
+    ctx.draw(ui, props, "m_UsedByEffector", Some("Used By Effector"));
+    ctx.draw(
+        ui,
+        props,
+        "m_CompositeOperation",
+        Some("Composite Operation"),
+    );
+    if matches!(short, "BoxCollider2D" | "PolygonCollider2D") {
+        ctx.draw(ui, props, "m_AutoTiling", Some("Auto Tiling"));
+    }
+    ctx.draw(ui, props, "m_Offset", Some("Offset"));
+    match short {
+        "BoxCollider2D" => {
+            ctx.draw(ui, props, "m_Size", Some("Size"));
+            ctx.draw(ui, props, "m_EdgeRadius", Some("Edge Radius"));
+        }
+        "CircleCollider2D" => {
+            ctx.draw(ui, props, "m_Radius", Some("Radius"));
+        }
+        "PolygonCollider2D" => {
+            ctx.draw(ui, props, "m_UseDelaunayMesh", Some("Use Delaunay Mesh"));
+            ctx.draw(ui, props, "m_Points", Some("Points"));
+        }
+        _ => {}
+    }
+
+    const LAYER_FIELDS: &[&str] = &[
+        "m_LayerOverridePriority",
+        "m_IncludeLayers",
+        "m_ExcludeLayers",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "layer_overrides",
+        "Layer Overrides",
+        false,
+        LAYER_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(
+                ui,
+                props,
+                "m_LayerOverridePriority",
+                Some("Layer Override Priority"),
+            );
+            ctx.draw(ui, props, "m_IncludeLayers", Some("Include Layers"));
+            ctx.draw(ui, props, "m_ExcludeLayers", Some("Exclude Layers"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_line_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_Loop", Some("Loop"));
+    ctx.draw(ui, props, "m_Positions", Some("Positions"));
+    ctx.draw(ui, props, "m_WidthMultiplier", Some("Width"));
+    ctx.draw(ui, props, "m_StartColor", Some("Start Color"));
+    ctx.draw(ui, props, "m_EndColor", Some("End Color"));
+    ctx.draw(ui, props, "m_NumCornerVertices", Some("Corner Vertices"));
+    ctx.draw(ui, props, "m_NumCapVertices", Some("End Cap Vertices"));
+    ctx.draw(ui, props, "m_Alignment", Some("Alignment"));
+    ctx.draw(ui, props, "m_TextureMode", Some("Texture Mode"));
+    ctx.draw(ui, props, "m_TextureScale", Some("Texture Scale"));
+    ctx.draw(ui, props, "m_ShadowBias", Some("Shadow Bias"));
+    ctx.draw(
+        ui,
+        props,
+        "m_GenerateLightingData",
+        Some("Generate Lighting Data"),
+    );
+    ctx.draw(ui, props, "m_UseWorldSpace", Some("Use World Space"));
+    draw_renderer_common_sections(ui, props, ctx, false);
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_trail_renderer_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_Time", Some("Time"));
+    ctx.draw(
+        ui,
+        props,
+        "m_MinVertexDistance",
+        Some("Min Vertex Distance"),
+    );
+    ctx.draw(ui, props, "m_Autodestruct", Some("Autodestruct"));
+    ctx.draw(ui, props, "m_Emitting", Some("Emitting"));
+    ctx.draw(ui, props, "m_WidthMultiplier", Some("Width"));
+    ctx.draw(ui, props, "m_StartColor", Some("Start Color"));
+    ctx.draw(ui, props, "m_EndColor", Some("End Color"));
+    ctx.draw(ui, props, "m_NumCornerVertices", Some("Corner Vertices"));
+    ctx.draw(ui, props, "m_NumCapVertices", Some("End Cap Vertices"));
+    ctx.draw(ui, props, "m_Alignment", Some("Alignment"));
+    ctx.draw(ui, props, "m_TextureMode", Some("Texture Mode"));
+    ctx.draw(ui, props, "m_TextureScale", Some("Texture Scale"));
+    ctx.draw(ui, props, "m_ShadowBias", Some("Shadow Bias"));
+    ctx.draw(
+        ui,
+        props,
+        "m_GenerateLightingData",
+        Some("Generate Lighting Data"),
+    );
+    draw_renderer_common_sections(ui, props, ctx, false);
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_lod_group_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    let is_cross_fade = enum_matches(props, "m_FadeMode", "CrossFade", 1);
+    ctx.draw(ui, props, "m_FadeMode", Some("Fade Mode"));
+    if is_cross_fade {
+        ctx.draw(
+            ui,
+            props,
+            "m_AnimateCrossFading",
+            Some("Animate Cross-fading"),
+        );
+    } else {
+        ctx.mark_hidden(props, &["m_AnimateCrossFading"]);
+    }
+    ctx.draw(ui, props, "m_LODs", Some("LODs"));
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_particle_system_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "lengthInSec", Some("Duration"));
+    ctx.draw(ui, props, "looping", Some("Looping"));
+    ctx.draw(ui, props, "prewarm", Some("Prewarm"));
+    ctx.draw(ui, props, "startDelay", Some("Start Delay"));
+    ctx.draw(ui, props, "startLifetime", Some("Start Lifetime"));
+    ctx.draw(ui, props, "startSpeed", Some("Start Speed"));
+    ctx.draw(ui, props, "startSize", Some("Start Size"));
+    ctx.draw(ui, props, "startRotation", Some("Start Rotation"));
+    ctx.draw(ui, props, "startColor", Some("Start Color"));
+    ctx.draw(ui, props, "gravityModifier", Some("Gravity Modifier"));
+    ctx.draw(ui, props, "simulationSpace", Some("Simulation Space"));
+    ctx.draw(ui, props, "simulationSpeed", Some("Simulation Speed"));
+    ctx.draw(ui, props, "scalingMode", Some("Scaling Mode"));
+    ctx.draw(ui, props, "playOnAwake", Some("Play On Awake"));
+    ctx.draw(ui, props, "maxParticles", Some("Max Particles"));
+    ctx.draw(ui, props, "stopAction", Some("Stop Action"));
+    ctx.draw(ui, props, "cullingMode", Some("Culling Mode"));
+
+    const EMISSION_FIELDS: &[&str] = &["EmissionModule.enabled", "EmissionModule.rateOverTime"];
+    ctx.foldout_section(
+        ui,
+        props,
+        "ps_emission",
+        "Emission",
+        true,
+        EMISSION_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "EmissionModule.enabled", Some("Enabled"));
+            ctx.draw(
+                ui,
+                props,
+                "EmissionModule.rateOverTime",
+                Some("Rate over Time"),
+            );
+        },
+    );
+
+    const SHAPE_FIELDS: &[&str] = &["ShapeModule.enabled", "ShapeModule.radius"];
+    ctx.foldout_section(
+        ui,
+        props,
+        "ps_shape",
+        "Shape",
+        false,
+        SHAPE_FIELDS,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "ShapeModule.enabled", Some("Enabled"));
+            ctx.draw(ui, props, "ShapeModule.radius", Some("Radius"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_graphic_raycaster_body(
+    ui: &mut Ui,
+    props: &mut [SerializedProp],
+    ctx: &mut BuiltinCtx<'_>,
+) {
+    ctx.draw(
+        ui,
+        props,
+        "m_IgnoreReversedGraphics",
+        Some("Ignore Reversed Graphics"),
+    );
+    ctx.draw(ui, props, "m_BlockingObjects", Some("Blocking Objects"));
+    ctx.draw(ui, props, "m_BlockingMask", Some("Blocking Mask"));
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_ui_text_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_Text", Some("Text"));
+    ctx.draw(ui, props, "m_FontData", Some("Font Data"));
+    ctx.draw(ui, props, "m_Font", Some("Font"));
+    ctx.draw(ui, props, "m_FontStyle", Some("Font Style"));
+    ctx.draw(ui, props, "m_FontSize", Some("Font Size"));
+    ctx.draw(ui, props, "m_LineSpacing", Some("Line Spacing"));
+    ctx.draw(ui, props, "m_RichText", Some("Rich Text"));
+    ctx.draw(ui, props, "m_Alignment", Some("Alignment"));
+    ctx.draw(ui, props, "m_AlignByGeometry", Some("Align By Geometry"));
+    ctx.draw(
+        ui,
+        props,
+        "m_HorizontalOverflow",
+        Some("Horizontal Overflow"),
+    );
+    ctx.draw(ui, props, "m_VerticalOverflow", Some("Vertical Overflow"));
+    ctx.draw(ui, props, "m_BestFit", Some("Best Fit"));
+    ctx.draw(ui, props, "m_Color", Some("Color"));
+    ctx.draw(ui, props, "m_Material", Some("Material"));
+    ctx.draw(ui, props, "m_RaycastTarget", Some("Raycast Target"));
+    ctx.draw(ui, props, "m_RaycastPadding", Some("Raycast Padding"));
+    ctx.draw(ui, props, "m_Maskable", Some("Maskable"));
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_ui_button_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    let is_color_tint = enum_matches(props, "m_Transition", "ColorTint", 1);
+    let is_sprite_swap = enum_matches(props, "m_Transition", "SpriteSwap", 2);
+    let is_animation = enum_matches(props, "m_Transition", "Animation", 3);
+
+    ctx.draw(ui, props, "m_Interactable", Some("Interactable"));
+    ctx.draw(ui, props, "m_Transition", Some("Transition"));
+    if is_color_tint || is_sprite_swap {
+        ctx.draw(ui, props, "m_TargetGraphic", Some("Target Graphic"));
+    } else {
+        ctx.mark_hidden(props, &["m_TargetGraphic"]);
+    }
+    if is_color_tint {
+        ctx.draw(ui, props, "m_Colors", Some("Colors"));
+        ctx.mark_hidden(props, &["m_SpriteState", "m_AnimationTriggers"]);
+    } else if is_sprite_swap {
+        ctx.draw(ui, props, "m_SpriteState", Some("Sprite State"));
+        ctx.mark_hidden(props, &["m_Colors", "m_AnimationTriggers"]);
+    } else if is_animation {
+        ctx.draw(ui, props, "m_AnimationTriggers", Some("Animation Triggers"));
+        ctx.mark_hidden(props, &["m_Colors", "m_SpriteState"]);
+    } else {
+        ctx.mark_hidden(props, &["m_Colors", "m_SpriteState", "m_AnimationTriggers"]);
+    }
+    ctx.draw(ui, props, "m_Navigation", Some("Navigation"));
+    ctx.draw(ui, props, "m_OnClick", Some("On Click ()"));
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_tmp_text_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_text", Some("Text Input"));
+    ctx.draw(ui, props, "m_fontAsset", Some("Font Asset"));
+    ctx.draw(ui, props, "m_sharedMaterial", Some("Material Preset"));
+    ctx.draw(ui, props, "m_fontStyle", Some("Font Style"));
+    ctx.draw(ui, props, "m_fontSize", Some("Font Size"));
+    ctx.draw(ui, props, "m_enableAutoSizing", Some("Auto Size"));
+    ctx.draw(ui, props, "m_fontColor", Some("Vertex Color"));
+    ctx.draw(ui, props, "m_enableVertexGradient", Some("Color Gradient"));
+    ctx.draw(ui, props, "m_textAlignment", Some("Alignment"));
+    ctx.draw(ui, props, "m_enableWordWrapping", Some("Wrapping"));
+    ctx.draw(ui, props, "m_OverflowMode", Some("Overflow"));
+    ctx.draw(ui, props, "m_HorizontalAlignment", Some("Horizontal"));
+    ctx.draw(ui, props, "m_VerticalAlignment", Some("Vertical"));
+
+    const EXTRA: &[&str] = &[
+        "m_margin",
+        "m_isRichText",
+        "m_RaycastTarget",
+        "m_RaycastPadding",
+        "m_Maskable",
+        "m_parseCtrlCharacters",
+        "m_characterSpacing",
+        "m_wordSpacing",
+        "m_lineSpacing",
+        "m_paragraphSpacing",
+        "m_spriteAsset",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "tmp_extra",
+        "Extra Settings",
+        false,
+        EXTRA,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_margin", Some("Margins"));
+            ctx.draw(ui, props, "m_isRichText", Some("Rich Text"));
+            ctx.draw(ui, props, "m_RaycastTarget", Some("Raycast Target"));
+            ctx.draw(ui, props, "m_RaycastPadding", Some("Raycast Padding"));
+            ctx.draw(ui, props, "m_Maskable", Some("Maskable"));
+            ctx.draw(
+                ui,
+                props,
+                "m_parseCtrlCharacters",
+                Some("Parse Escape Characters"),
+            );
+            ctx.draw(ui, props, "m_characterSpacing", Some("Character Spacing"));
+            ctx.draw(ui, props, "m_wordSpacing", Some("Word Spacing"));
+            ctx.draw(ui, props, "m_lineSpacing", Some("Line Spacing"));
+            ctx.draw(ui, props, "m_paragraphSpacing", Some("Paragraph Spacing"));
+            ctx.draw(ui, props, "m_spriteAsset", Some("Sprite Asset"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_nav_mesh_agent_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_AgentTypeID", Some("Agent Type"));
+    ctx.draw(ui, props, "m_BaseOffset", Some("Base Offset"));
+
+    const STEERING: &[&str] = &[
+        "m_Speed",
+        "m_AngularSpeed",
+        "m_Acceleration",
+        "m_StoppingDistance",
+        "m_AutoBraking",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "steering",
+        "Steering",
+        true,
+        STEERING,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_Speed", Some("Speed"));
+            ctx.draw(ui, props, "m_AngularSpeed", Some("Angular Speed"));
+            ctx.draw(ui, props, "m_Acceleration", Some("Acceleration"));
+            ctx.draw(ui, props, "m_StoppingDistance", Some("Stopping Distance"));
+            ctx.draw(ui, props, "m_AutoBraking", Some("Auto Braking"));
+        },
+    );
+
+    const AVOIDANCE: &[&str] = &[
+        "m_Radius",
+        "m_Height",
+        "m_ObstacleAvoidanceType",
+        "m_AvoidancePriority",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "avoidance",
+        "Obstacle Avoidance",
+        true,
+        AVOIDANCE,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_Radius", Some("Radius"));
+            ctx.draw(ui, props, "m_Height", Some("Height"));
+            ctx.draw(ui, props, "m_ObstacleAvoidanceType", Some("Quality"));
+            ctx.draw_int_slider(ui, props, "m_AvoidancePriority", "Priority", 0..=99);
+        },
+    );
+
+    const PATHING: &[&str] = &[
+        "m_AutoTraverseOffMeshLink",
+        "m_AutoRepath",
+        "m_WalkableMask",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "pathfinding",
+        "Path Finding",
+        true,
+        PATHING,
+        |ctx, ui, props| {
+            ctx.draw(
+                ui,
+                props,
+                "m_AutoTraverseOffMeshLink",
+                Some("Auto Traverse Off Mesh Link"),
+            );
+            ctx.draw(ui, props, "m_AutoRepath", Some("Auto Repath"));
+            ctx.draw(ui, props, "m_WalkableMask", Some("Area Mask"));
+        },
+    );
+    ctx.draw_remaining(ui, props);
+}
+
+fn draw_terrain_body(ui: &mut Ui, props: &mut [SerializedProp], ctx: &mut BuiltinCtx<'_>) {
+    ctx.draw(ui, props, "m_TerrainData", Some("Terrain Data"));
+
+    const BASIC: &[&str] = &[
+        "m_GroupingID",
+        "m_AllowAutoConnect",
+        "m_DrawHeightmap",
+        "m_DrawInstanced",
+        "m_HeightmapPixelError",
+        "m_SplatMapDistance",
+        "m_ShadowCastingMode",
+        "m_MaterialTemplate",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "terrain_basic",
+        "Basic Terrain",
+        true,
+        BASIC,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_GroupingID", Some("Grouping ID"));
+            ctx.draw(ui, props, "m_AllowAutoConnect", Some("Auto Connect"));
+            ctx.draw(ui, props, "m_DrawHeightmap", Some("Draw"));
+            ctx.draw(ui, props, "m_DrawInstanced", Some("Draw Instanced"));
+            ctx.draw(ui, props, "m_HeightmapPixelError", Some("Pixel Error"));
+            ctx.draw(ui, props, "m_SplatMapDistance", Some("Base Map Dist."));
+            ctx.draw(ui, props, "m_ShadowCastingMode", Some("Cast Shadows"));
+            ctx.draw(ui, props, "m_MaterialTemplate", Some("Material"));
+        },
+    );
+
+    const TREES: &[&str] = &[
+        "m_DrawTreesAndFoliage",
+        "m_DetailObjectDistance",
+        "m_DetailObjectDensity",
+        "m_TreeDistance",
+        "m_TreeBillboardDistance",
+        "m_TreeCrossFadeLength",
+        "m_TreeMaximumFullLODCount",
+        "m_BakeLightProbesForTrees",
+    ];
+    ctx.foldout_section(
+        ui,
+        props,
+        "terrain_trees",
+        "Tree & Detail Objects",
+        false,
+        TREES,
+        |ctx, ui, props| {
+            ctx.draw(ui, props, "m_DrawTreesAndFoliage", Some("Draw"));
+            ctx.draw(ui, props, "m_DetailObjectDistance", Some("Detail Distance"));
+            ctx.draw_float_slider(
+                ui,
+                props,
+                "m_DetailObjectDensity",
+                "Detail Density",
+                0.0..=1.0,
+            );
+            ctx.draw(ui, props, "m_TreeDistance", Some("Tree Distance"));
+            ctx.draw(
+                ui,
+                props,
+                "m_TreeBillboardDistance",
+                Some("Billboard Start"),
+            );
+            ctx.draw(ui, props, "m_TreeCrossFadeLength", Some("Fade Length"));
+            ctx.draw(
+                ui,
+                props,
+                "m_TreeMaximumFullLODCount",
+                Some("Max Mesh Trees"),
+            );
+            ctx.draw(
+                ui,
+                props,
+                "m_BakeLightProbesForTrees",
+                Some("Bake Light Probes For Trees"),
+            );
+        },
+    );
     ctx.draw_remaining(ui, props);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{bridge::EditorBridge, theme::ThemePreset};
+    use std::sync::Arc;
+    use unbound_mcp::SharedState;
 
     #[test]
     fn rect_transform_offsets_round_trip_matches_unity_equations() {
@@ -2277,8 +3290,272 @@ mod tests {
             resolve_builtin_short_name("UnityEngine.UI.Image"),
             Some("Image")
         );
+        assert_eq!(
+            resolve_builtin_short_name("UnityEngine.Terrain"),
+            Some("Terrain")
+        );
+        assert_eq!(
+            resolve_builtin_short_name("TMPro.TextMeshProUGUI"),
+            Some("TextMeshProUGUI")
+        );
         assert_eq!(resolve_builtin_short_name("MyGame.Camera"), None);
         assert_eq!(resolve_builtin_short_name("MyGame.UI.Image"), None);
+        assert_eq!(resolve_builtin_short_name("MyGame.UI.Button"), None);
         assert_eq!(resolve_builtin_short_name("ThirdParty.Light"), None);
+        assert_eq!(resolve_builtin_short_name("MyGame.Terrain"), None);
+    }
+
+    #[test]
+    fn all_standard_builtin_components_have_dedicated_inspectors_and_render_cleanly() {
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        let layers = vec![(0, "Default".to_string()), (5, "UI".to_string())];
+        let ctx = egui::Context::default();
+
+        for &comp_type in STANDARD_BUILTIN_BODY_TYPES {
+            assert!(
+                resolve_builtin_short_name(comp_type).is_some(),
+                "missing dedicated inspector for {comp_type}"
+            );
+            let mut props = vec![
+                SerializedProp {
+                    property_path: "m_Enabled".into(),
+                    name: "m_Enabled".into(),
+                    property_type: "Boolean".into(),
+                    type_name: "bool".into(),
+                    value: json!(true),
+                    ..Default::default()
+                },
+                SerializedProp {
+                    property_path: "m_Speed".into(),
+                    name: "m_Speed".into(),
+                    property_type: "Float".into(),
+                    type_name: "float".into(),
+                    value: json!(3.5),
+                    ..Default::default()
+                },
+            ];
+            let mut picker = None;
+            let mut live_drag = None;
+            let mut edit_col = None;
+            let mut handled = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 600.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                let target = PropTarget::Component {
+                    go_id: "go:1:1",
+                    comp_id: "comp:1:10",
+                    extra_comp_ids: &[],
+                    comp_type,
+                    is_prefab_instance: false,
+                };
+                handled = try_draw_builtin_component_body(
+                    ui,
+                    &theme,
+                    comp_type,
+                    &mut props,
+                    target,
+                    None,
+                    &layers,
+                    &mut picker,
+                    &mut live_drag,
+                    &mut edit_col,
+                    &bridge,
+                );
+            });
+            out.textures_delta.clear();
+            assert!(handled, "{comp_type} was not handled by builtin_inspectors");
+        }
+    }
+
+    #[test]
+    fn skinned_mesh_renderer_renders_unity_6000_fields_without_enum_fallbacks() {
+        let theme = Theme::from_preset(ThemePreset::Noir);
+        let bridge = EditorBridge::new(Arc::new(SharedState::new()));
+        let layers = vec![(0, "Default".to_string())];
+        let ctx = egui::Context::default();
+
+        let mut props = vec![
+            SerializedProp {
+                property_path: "m_AABB".into(),
+                name: "m_AABB".into(),
+                property_type: "Bounds".into(),
+                type_name: "Bounds".into(),
+                value: json!({
+                    "center": { "x": 0.0, "y": 1.0, "z": 0.0 },
+                    "size": { "x": 1.0, "y": 2.0, "z": 1.0 }
+                }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Quality".into(),
+                name: "m_Quality".into(),
+                property_type: "Enum".into(),
+                type_name: "SkinQuality".into(),
+                // Simulate raw enum without "name" to verify Value (4) fallback never happens
+                value: json!({ "index": 3, "value": 4 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_UpdateWhenOffscreen".into(),
+                name: "m_UpdateWhenOffscreen".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Mesh".into(),
+                name: "m_Mesh".into(),
+                property_type: "ObjectReference".into(),
+                type_name: "PPtr<$Mesh>".into(),
+                value: json!({ "instanceId": 42, "name": "HeroRig" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_RootBone".into(),
+                name: "m_RootBone".into(),
+                property_type: "ObjectReference".into(),
+                type_name: "PPtr<$Transform>".into(),
+                value: json!({ "instanceId": 43, "name": "Hips" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_BlendShapeWeights".into(),
+                name: "m_BlendShapeWeights".into(),
+                property_type: "Array".into(),
+                type_name: "float[]".into(),
+                value: json!([25.0, 60.0]),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Materials".into(),
+                name: "m_Materials".into(),
+                property_type: "Array".into(),
+                type_name: "Material[]".into(),
+                value: json!([{ "instanceId": 50, "name": "HeroMat", "assetPath": "Assets/Mats/HeroMat.mat" }]),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_CastShadows".into(),
+                name: "m_CastShadows".into(),
+                property_type: "Enum".into(),
+                type_name: "ShadowCastingMode".into(),
+                value: json!({ "index": 1, "value": 1, "name": "On" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_ReceiveShadows".into(),
+                name: "m_ReceiveShadows".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_LightProbeUsage".into(),
+                name: "m_LightProbeUsage".into(),
+                property_type: "Enum".into(),
+                type_name: "LightProbeUsage".into(),
+                value: json!({ "index": 1, "value": 1 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_MotionVectors".into(),
+                name: "m_MotionVectors".into(),
+                property_type: "Enum".into(),
+                type_name: "MotionVectorGenerationMode".into(),
+                value: json!({ "index": 1, "value": 1 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_SkinnedMotionVectors".into(),
+                name: "m_SkinnedMotionVectors".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+        ];
+
+        let mut picker = None;
+        let mut live_drag = None;
+        let mut edit_col = None;
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(360.0, 1200.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            let target = PropTarget::Component {
+                go_id: "go:1:1",
+                comp_id: "comp:1:20",
+                extra_comp_ids: &[],
+                comp_type: "UnityEngine.SkinnedMeshRenderer",
+                is_prefab_instance: false,
+            };
+            let handled = try_draw_builtin_component_body(
+                ui,
+                &theme,
+                "UnityEngine.SkinnedMeshRenderer",
+                &mut props,
+                target,
+                None,
+                &layers,
+                &mut picker,
+                &mut live_drag,
+                &mut edit_col,
+                &bridge,
+            );
+            assert!(handled);
+        });
+        out.textures_delta.clear();
+
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+
+        for expected in [
+            "Bounds",
+            "Center",
+            "Extent",
+            "Quality",
+            "Bone4",
+            "Update When Offscreen",
+            "Mesh",
+            "Root Bone",
+            "BlendShapes (2)",
+            "Materials",
+            "Lighting",
+            "Probes",
+            "Additional Settings",
+        ] {
+            assert!(
+                texts.iter().any(|t| t == expected),
+                "expected SkinnedMeshRenderer label `{expected}` in {texts:?}"
+            );
+        }
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Value (")),
+            "found raw enum fallback in SkinnedMeshRenderer: {texts:?}"
+        );
+        // Collapsed foldouts ("Probes", "Additional Settings") must NOT leak their fields outside.
+        for leaked in [
+            "Light Probe Usage",
+            "Light Probes",
+            "Motion Vectors",
+            "Skinned Motion Vectors",
+        ] {
+            assert!(
+                !texts.iter().any(|t| t == leaked),
+                "collapsed foldout leaked field `{leaked}` into SkinnedMeshRenderer: {texts:?}"
+            );
+        }
     }
 }

@@ -367,3 +367,565 @@ fn multi_object_shared_components_and_mixed_value_rendering() {
     out_debug.textures_delta.clear();
     assert!(!out_debug.shapes.is_empty());
 }
+
+fn collect_header_rects(
+    shapes: &[egui::epaint::ClippedShape],
+    header_fill: egui::Color32,
+) -> Vec<egui::Rect> {
+    let mut rects: Vec<egui::Rect> = shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::Shape::Rect(r)
+                if r.fill == header_fill
+                    && r.rect.width() >= 260.0
+                    && r.rect.height() >= 22.0
+                    && r.rect.height() <= 36.0 =>
+            {
+                Some(r.rect)
+            }
+            _ => None,
+        })
+        .collect();
+    rects.sort_by(|a, b| a.min.y.total_cmp(&b.min.y));
+    rects
+}
+
+fn collect_texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<(String, egui::Rect)> {
+    shapes
+        .iter()
+        .filter_map(|cs| match &cs.shape {
+            egui::Shape::Text(t) => Some((
+                t.galley.text().to_string(),
+                egui::Rect::from_min_size(t.pos, t.galley.size()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+fn make_skinned_inspector_state() -> (EditorState, Arc<EditorBridge>) {
+    let shared_state = Arc::new(SharedState::new());
+    let bridge = EditorBridge::new(shared_state);
+    let mut state = EditorState::new(ThemePreset::Noir);
+    let hero = GameObjectNode {
+        id: "go:1:10".into(),
+        instance_id: 10,
+        name: "HeroCharacter".into(),
+        active_self: true,
+        active_in_hierarchy: true,
+        tag: "Player".into(),
+        layer: 0,
+        components: vec![
+            ComponentSummary {
+                id: "comp:1:100".into(),
+                type_name: "UnityEngine.Transform".into(),
+                short_name: "Transform".into(),
+                enabled: None,
+            },
+            ComponentSummary {
+                id: "comp:1:101".into(),
+                type_name: "UnityEngine.SkinnedMeshRenderer".into(),
+                short_name: "SkinnedMeshRenderer".into(),
+                enabled: Some(true),
+            },
+            ComponentSummary {
+                id: "comp:1:102".into(),
+                type_name: "UnityEngine.BoxCollider".into(),
+                short_name: "BoxCollider".into(),
+                enabled: Some(true),
+            },
+        ],
+        ..Default::default()
+    };
+    state.scenes = vec![SceneTree {
+        name: "Main".into(),
+        is_loaded: true,
+        is_active: true,
+        roots: vec![hero],
+        ..Default::default()
+    }];
+    state.selected_ids = vec!["go:1:10".into()];
+    state.active_selection_id = Some("go:1:10".into());
+    state.inspected_transform = Some(TransformData {
+        go_id: "go:1:10".into(),
+        local_position: [0.0, 0.0, 0.0],
+        local_euler_angles: [0.0, 0.0, 0.0],
+        local_scale: [1.0, 1.0, 1.0],
+        ..Default::default()
+    });
+    state.inspected_component_props.insert(
+        "comp:1:101".into(),
+        vec![
+            SerializedProp {
+                property_path: "m_AABB".into(),
+                name: "m_AABB".into(),
+                property_type: "Bounds".into(),
+                type_name: "Bounds".into(),
+                value: json!({
+                    "center": { "x": 0.0, "y": 0.9, "z": 0.0 },
+                    "size": { "x": 0.8, "y": 1.8, "z": 0.6 }
+                }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Quality".into(),
+                name: "m_Quality".into(),
+                property_type: "Enum".into(),
+                type_name: "SkinQuality".into(),
+                value: json!({ "index": 3, "value": 4 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_UpdateWhenOffscreen".into(),
+                name: "m_UpdateWhenOffscreen".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(false),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Mesh".into(),
+                name: "m_Mesh".into(),
+                property_type: "ObjectReference".into(),
+                type_name: "PPtr<$Mesh>".into(),
+                value: json!({ "instanceId": 200, "name": "Hero_Mesh" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_RootBone".into(),
+                name: "m_RootBone".into(),
+                property_type: "ObjectReference".into(),
+                type_name: "PPtr<$Transform>".into(),
+                value: json!({ "instanceId": 201, "name": "Root_Jnt" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Materials".into(),
+                name: "m_Materials".into(),
+                property_type: "Array".into(),
+                type_name: "Material[]".into(),
+                value: json!([{
+                    "instanceId": 300,
+                    "name": "HeroBody",
+                    "assetPath": "Assets/Materials/HeroBody.mat"
+                }]),
+                ..Default::default()
+            },
+        ],
+    );
+    state.inspected_component_props.insert(
+        "comp:1:102".into(),
+        vec![
+            SerializedProp {
+                property_path: "m_IsTrigger".into(),
+                name: "m_IsTrigger".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(false),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Center".into(),
+                name: "m_Center".into(),
+                property_type: "Vector3".into(),
+                type_name: "Vector3".into(),
+                value: json!({ "x": 0.0, "y": 0.9, "z": 0.0 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Size".into(),
+                name: "m_Size".into(),
+                property_type: "Vector3".into(),
+                type_name: "Vector3".into(),
+                value: json!({ "x": 0.8, "y": 1.8, "z": 0.6 }),
+                ..Default::default()
+            },
+        ],
+    );
+    (state, bridge)
+}
+
+#[test]
+fn component_and_material_headers_have_zero_pixel_jitter_on_toggle() {
+    let (mut state, bridge) = make_skinned_inspector_state();
+    let header_fill = state.theme.elevated;
+    let ctx = egui::Context::default();
+    state.theme.apply_to_egui(&ctx);
+
+    let run_once = |state: &mut EditorState| -> egui::FullOutput {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(360.0, 1200.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            show(ui, state, &bridge);
+        });
+        out.textures_delta.clear();
+        out
+    };
+
+    // Warmup frame so egui stabilizes layout state, then capture expanded baseline
+    let _ = run_once(&mut state);
+    let expanded_out = run_once(&mut state);
+    let expanded_hdrs = collect_header_rects(&expanded_out.shapes, header_fill);
+    assert_eq!(
+        expanded_hdrs.len(),
+        4,
+        "expected 4 headers (Transform, SkinnedMeshRenderer, BoxCollider, Material): {expanded_hdrs:?}"
+    );
+
+    // Collapse SkinnedMeshRenderer: Transform (0) and SkinnedMeshRenderer (1) headers MUST NOT move by even 0.01px!
+    state.inspector_collapsed_comps.insert("comp:1:101".into());
+    let _ = run_once(&mut state);
+    let collapsed_out = run_once(&mut state);
+    let collapsed_hdrs = collect_header_rects(&collapsed_out.shapes, header_fill);
+    assert_eq!(collapsed_hdrs.len(), 4);
+
+    for idx in [0usize, 1usize] {
+        let a = expanded_hdrs[idx];
+        let b = collapsed_hdrs[idx];
+        assert_eq!(
+            (a.min.x, a.min.y, a.max.x, a.max.y),
+            (b.min.x, b.min.y, b.max.x, b.max.y),
+            "header {idx} jittered on collapse: expanded={a:?} vs collapsed={b:?}"
+        );
+    }
+    // Stacked cards below also keep exact width & height (0.0 px horizontal/height jitter)
+    for idx in [2usize, 3usize] {
+        let a = expanded_hdrs[idx];
+        let b = collapsed_hdrs[idx];
+        assert_eq!(a.min.x, b.min.x, "header {idx} min.x jitter");
+        assert_eq!(a.max.x, b.max.x, "header {idx} max.x jitter");
+        assert_eq!(a.height(), b.height(), "header {idx} height jitter");
+    }
+
+    // Re-expand SkinnedMeshRenderer: all 4 headers MUST return to exact 0.0 px delta
+    state.inspector_collapsed_comps.remove("comp:1:101");
+    let _ = run_once(&mut state);
+    let reexpanded_out = run_once(&mut state);
+    let reexpanded_hdrs = collect_header_rects(&reexpanded_out.shapes, header_fill);
+    assert_eq!(expanded_hdrs, reexpanded_hdrs);
+
+    // Expand embedded Material sub-inspector: header 3 MUST keep 0.0 px delta in all 4 coords
+    // and its Select button must stay strictly inside the card width (no right-edge clipping)
+    let mat_path = "Assets/Materials/HeroBody.mat";
+    state.inspector_expanded_materials.insert(mat_path.into());
+    state.inspector_material_assets.insert(
+        mat_path.into(),
+        unbound_runtime::editor_gui_ubi1::NativeImporterData {
+            asset_path: mat_path.into(),
+            importer_type: "Material".into(),
+            guid: "mat-guid".into(),
+            main_asset_instance_id: 300,
+            payload: unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(
+                unbound_runtime::editor_gui_ubi1::MaterialAssetData {
+                    shader_name: "Universal Render Pipeline/Lit".into(),
+                    render_queue: 2000,
+                    raw_render_queue: -1,
+                    shader_render_queue: 2000,
+                    enable_instancing: true,
+                    double_sided_gi: false,
+                    properties: vec![unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                        name: "_BaseColor".into(),
+                        display_name: "Base Color".into(),
+                        prop_type: 0,
+                        value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Color([
+                            0.8, 0.8, 0.8, 1.0,
+                        ]),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ),
+        },
+    );
+    let _ = run_once(&mut state);
+    let mat_expanded_out = run_once(&mut state);
+    let mat_expanded_hdrs = collect_header_rects(&mat_expanded_out.shapes, header_fill);
+    assert_eq!(mat_expanded_hdrs.len(), 4);
+    assert_eq!(
+        expanded_hdrs[3], mat_expanded_hdrs[3],
+        "Material sub-inspector header jittered on expand: collapsed={:?} vs expanded={:?}",
+        expanded_hdrs[3], mat_expanded_hdrs[3]
+    );
+    let texts = collect_texts(&mat_expanded_out.shapes);
+    let select_rect = texts
+        .iter()
+        .find(|(t, _)| t == "Select")
+        .map(|(_, r)| *r)
+        .expect("Select button text missing in Material header");
+    assert!(
+        select_rect.right() <= mat_expanded_hdrs[3].right(),
+        "Select button clipped past Material header right edge: {select_rect:?} vs {:?}",
+        mat_expanded_hdrs[3]
+    );
+}
+
+#[test]
+fn embedded_and_standalone_material_inspector_hides_raw_yaml_in_normal_mode() {
+    let (mut state, bridge) = make_skinned_inspector_state();
+    let mat_path = "Assets/Materials/HeroBody.mat";
+    state.inspector_expanded_materials.insert(mat_path.into());
+
+    let raw_material_props = vec![
+        SerializedProp {
+            property_path: "m_Shader".into(),
+            name: "m_Shader".into(),
+            property_type: "ObjectReference".into(),
+            type_name: "PPtr<$Shader>".into(),
+            value: json!({ "instanceId": 99, "name": "Universal Render Pipeline/Lit" }),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_ValidKeywords".into(),
+            name: "m_ValidKeywords".into(),
+            property_type: "Array".into(),
+            type_name: "string[]".into(),
+            value: json!(["_NORMALMAP"]),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_InvalidKeywords".into(),
+            name: "m_InvalidKeywords".into(),
+            property_type: "Array".into(),
+            type_name: "string[]".into(),
+            value: json!([]),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_LightmapFlags".into(),
+            name: "m_LightmapFlags".into(),
+            property_type: "Integer".into(),
+            type_name: "int".into(),
+            value: json!(4),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_StringTagMap".into(),
+            name: "m_StringTagMap".into(),
+            property_type: "Generic".into(),
+            type_name: "map".into(),
+            value: json!({}),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_DisabledShaderPasses".into(),
+            name: "m_DisabledShaderPasses".into(),
+            property_type: "Array".into(),
+            type_name: "string[]".into(),
+            value: json!([]),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_LockedProperties".into(),
+            name: "m_LockedProperties".into(),
+            property_type: "String".into(),
+            type_name: "string".into(),
+            value: json!(""),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_BuildTextureStacks".into(),
+            name: "m_BuildTextureStacks".into(),
+            property_type: "Array".into(),
+            type_name: "array".into(),
+            value: json!([]),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_CustomRenderQueue".into(),
+            name: "m_CustomRenderQueue".into(),
+            property_type: "Integer".into(),
+            type_name: "int".into(),
+            value: json!(2000),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_EnableInstancingVariants".into(),
+            name: "m_EnableInstancingVariants".into(),
+            property_type: "Boolean".into(),
+            type_name: "bool".into(),
+            value: json!(true),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_DoubleSidedGI".into(),
+            name: "m_DoubleSidedGI".into(),
+            property_type: "Boolean".into(),
+            type_name: "bool".into(),
+            value: json!(false),
+            ..Default::default()
+        },
+        SerializedProp {
+            property_path: "m_SavedProperties".into(),
+            name: "m_SavedProperties".into(),
+            property_type: "Generic".into(),
+            type_name: "UnityPropertySheet".into(),
+            value: json!({
+                "m_TexEnvs": [{
+                    "first": "_BaseMap",
+                    "second": {
+                        "m_Texture": { "name": "Hero_Albedo" },
+                        "m_Scale": { "x": 1.0, "y": 1.0 },
+                        "m_Offset": { "x": 0.0, "y": 0.0 }
+                    }
+                }],
+                "m_Floats": [{ "first": "_Smoothness", "second": 0.65 }],
+                "m_Colors": [{ "first": "_BaseColor", "second": { "r": 1.0, "g": 0.9, "b": 0.8, "a": 1.0 } }]
+            }),
+            ..Default::default()
+        },
+    ];
+    state
+        .inspector_material_props
+        .insert(mat_path.into(), raw_material_props.clone());
+
+    let ctx = egui::Context::default();
+    let render_texts = |state: &mut EditorState| -> Vec<String> {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                pos2(0.0, 0.0),
+                vec2(380.0, 1400.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            show(ui, state, &bridge);
+        });
+        out.textures_delta.clear();
+        collect_texts(&out.shapes)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect()
+    };
+
+    // 1. Embedded fallback mode (normal): clean parsed properties, ZERO raw YAML internals
+    let texts = render_texts(&mut state);
+    for forbidden in [
+        "Valid Keywords",
+        "Invalid Keywords",
+        "Lightmap Flags",
+        "String Tag Map",
+        "Disabled Shader Passes",
+        "Locked Properties",
+        "Saved Properties",
+        "Build Texture Stacks",
+    ] {
+        assert!(
+            !texts.iter().any(|t| t == forbidden),
+            "raw YAML internal `{forbidden}` leaked into embedded Material inspector: {texts:?}"
+        );
+    }
+    for expected in [
+        "Shader",
+        "Shader Properties",
+        "Base Map",
+        "Smoothness",
+        "Base Color",
+        "Advanced Options",
+        "Render Queue",
+        "Enable GPU Instancing",
+        "Double Sided GI",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "expected `{expected}` in embedded Material inspector: {texts:?}"
+        );
+    }
+
+    // 2. Embedded debug mode: raw YAML internals ARE visible
+    state.inspector_debug_mode = true;
+    let debug_texts = render_texts(&mut state);
+    assert!(
+        debug_texts.iter().any(|t| t == "Valid Keywords"),
+        "expected raw Debug fields in Debug mode: {debug_texts:?}"
+    );
+
+    // 3. Standalone .mat Asset Inspector with UBI1 URP Lit payload (normal mode):
+    // Surface Options / Surface Inputs / Advanced Options + zero raw YAML
+    state.inspector_debug_mode = false;
+    state.selected_ids.clear();
+    state.active_selection_id = None;
+    state.selected_asset_path = Some(mat_path.into());
+    state.inspected_asset_props = raw_material_props;
+    state.inspected_importer_draft = Some(unbound_runtime::editor_gui_ubi1::NativeImporterData {
+        asset_path: mat_path.into(),
+        importer_type: "Material".into(),
+        guid: "mat-guid".into(),
+        main_asset_instance_id: 300,
+        payload: unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(
+            unbound_runtime::editor_gui_ubi1::MaterialAssetData {
+                shader_name: "Universal Render Pipeline/Lit".into(),
+                render_queue: 2000,
+                raw_render_queue: -1,
+                shader_render_queue: 2000,
+                enable_instancing: true,
+                double_sided_gi: false,
+                properties: vec![
+                    unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                        name: "_Surface".into(),
+                        display_name: "Surface Type".into(),
+                        prop_type: 2,
+                        value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Float(
+                            0.0,
+                        ),
+                        ..Default::default()
+                    },
+                    unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                        name: "_BaseMap".into(),
+                        display_name: "Base Map".into(),
+                        prop_type: 4,
+                        value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Texture {
+                            asset_path: "Assets/Textures/Hero_Albedo.png".into(),
+                            name: "Hero_Albedo".into(),
+                            instance_id: 77,
+                            scale: [1.0, 1.0],
+                            offset: [0.0, 0.0],
+                        },
+                        ..Default::default()
+                    },
+                    unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                        name: "_Metallic".into(),
+                        display_name: "Metallic".into(),
+                        prop_type: 3,
+                        range_min: 0.0,
+                        range_max: 1.0,
+                        value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Range(
+                            0.25,
+                        ),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ),
+    });
+    let standalone_texts = render_texts(&mut state);
+    for expected in [
+        "Shader",
+        "Surface Options",
+        "Surface Type",
+        "Opaque",
+        "Surface Inputs",
+        "Base Map",
+        "Metallic",
+        "Advanced Options",
+        "Render Queue",
+        "Enable GPU Instancing",
+        "Double Sided GI",
+    ] {
+        assert!(
+            standalone_texts.iter().any(|t| t == expected),
+            "expected `{expected}` in standalone Material inspector: {standalone_texts:?}"
+        );
+    }
+    for forbidden in ["Valid Keywords", "Saved Properties", "Build Texture Stacks"] {
+        assert!(
+            !standalone_texts.iter().any(|t| t == forbidden),
+            "raw YAML `{forbidden}` leaked into standalone Material inspector"
+        );
+    }
+}

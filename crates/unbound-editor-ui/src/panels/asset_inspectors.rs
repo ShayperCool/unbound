@@ -169,6 +169,7 @@ pub fn show_specialized_asset_inspector(
                 &mut dispatch_gui_events,
                 asset_path,
                 bridge,
+                false,
             );
             let switched_back_to_properties =
                 prev_use_shader_gui && !state.inspected_material_use_shader_gui;
@@ -1339,8 +1340,431 @@ fn show_audio_importer(
 
 // ── 4. Material Inspector + Searchable Shader Picker + ShaderGUI ───────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaterialPropSection {
+    SurfaceOptions,
+    SurfaceInputs,
+    Advanced,
+    Other,
+}
+
+fn classify_standard_material_prop(name: &str) -> MaterialPropSection {
+    match name {
+        "_Surface"
+        | "_WorkflowMode"
+        | "_Blend"
+        | "_Cull"
+        | "_AlphaClip"
+        | "_Cutoff"
+        | "_ReceiveShadows"
+        | "_Mode"
+        | "_ZWrite"
+        | "_SrcBlend"
+        | "_DstBlend"
+        | "_SrcBlendAlpha"
+        | "_DstBlendAlpha"
+        | "_RenderFace"
+        | "_BlendModePreserveSpecular"
+        | "_AlphaToMask" => MaterialPropSection::SurfaceOptions,
+        "_BaseMap"
+        | "_BaseColor"
+        | "_MainTex"
+        | "_Color"
+        | "_MetallicGlossMap"
+        | "_Metallic"
+        | "_Smoothness"
+        | "_Glossiness"
+        | "_GlossMapScale"
+        | "_SmoothnessTextureChannel"
+        | "_SpecGlossMap"
+        | "_SpecColor"
+        | "_BumpMap"
+        | "_BumpScale"
+        | "_ParallaxMap"
+        | "_Parallax"
+        | "_OcclusionMap"
+        | "_OcclusionStrength"
+        | "_EmissionMap"
+        | "_EmissionColor"
+        | "_DetailMask"
+        | "_DetailAlbedoMap"
+        | "_DetailAlbedoMapScale"
+        | "_DetailNormalMap"
+        | "_DetailNormalMapScale"
+        | "_UVSec"
+        | "_ClearCoatMask"
+        | "_ClearCoatSmoothness" => MaterialPropSection::SurfaceInputs,
+        "_SpecularHighlights"
+        | "_EnvironmentReflections"
+        | "_QueueOffset"
+        | "_GlossyReflections" => MaterialPropSection::Advanced,
+        _ => MaterialPropSection::Other,
+    }
+}
+
+fn is_urp_or_standard_shader(
+    shader_name: &str,
+    props: &[unbound_runtime::editor_gui_ubi1::MaterialShaderProp],
+) -> bool {
+    let lower = shader_name.to_ascii_lowercase();
+    let known_shader = lower.starts_with("universal render pipeline/")
+        || lower == "standard"
+        || lower.starts_with("standard ")
+        || lower.starts_with("standard/")
+        || lower.starts_with("hdrp/")
+        || lower.starts_with("legacy shaders/")
+        || lower.starts_with("mobile/")
+        || lower.starts_with("sprites/")
+        || lower.starts_with("particles/");
+    if !known_shader {
+        return false;
+    }
+    props.iter().any(|p| {
+        matches!(
+            classify_standard_material_prop(&p.name),
+            MaterialPropSection::SurfaceOptions | MaterialPropSection::SurfaceInputs
+        )
+    })
+}
+
+fn parse_shaderlab_enum_attr(prop_name: &str, attributes: &[String]) -> Option<Vec<(String, i32)>> {
+    for attr in attributes {
+        if let Some(inner) = attr
+            .strip_prefix("KeywordEnum(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let opts: Vec<(String, i32)> = inner
+                .split(',')
+                .enumerate()
+                .map(|(i, s)| (s.trim().to_string(), i as i32))
+                .filter(|(s, _)| !s.is_empty())
+                .collect();
+            if !opts.is_empty() {
+                return Some(opts);
+            }
+        }
+        if let Some(inner) = attr.strip_prefix("Enum(").and_then(|s| s.strip_suffix(')')) {
+            let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+            if parts.len() >= 2 && parts.len() % 2 == 0 {
+                let mut opts = Vec::new();
+                let mut valid = true;
+                for pair in parts.chunks_exact(2) {
+                    if let Ok(v) = pair[1].parse::<i32>() {
+                        opts.push((pair[0].to_string(), v));
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && !opts.is_empty() {
+                    return Some(opts);
+                }
+            }
+        }
+    }
+
+    match prop_name {
+        "_Surface" => Some(vec![("Opaque".into(), 0), ("Transparent".into(), 1)]),
+        "_WorkflowMode" => Some(vec![("Specular".into(), 0), ("Metallic".into(), 1)]),
+        "_Blend" => Some(vec![
+            ("Alpha".into(), 0),
+            ("Premultiply".into(), 1),
+            ("Additive".into(), 2),
+            ("Multiply".into(), 3),
+        ]),
+        "_Cull" | "_RenderFace" => Some(vec![
+            ("Both".into(), 0),
+            ("Back".into(), 1),
+            ("Front".into(), 2),
+        ]),
+        "_Mode" => Some(vec![
+            ("Opaque".into(), 0),
+            ("Cutout".into(), 1),
+            ("Fade".into(), 2),
+            ("Transparent".into(), 3),
+        ]),
+        "_SmoothnessTextureChannel" => Some(vec![
+            ("Metallic Alpha".into(), 0),
+            ("Albedo Alpha".into(), 1),
+        ]),
+        _ => None,
+    }
+}
+
+fn is_material_toggle_prop(prop_name: &str, attributes: &[String]) -> bool {
+    attributes
+        .iter()
+        .any(|a| a.starts_with("Toggle") || a.starts_with("ToggleUI"))
+        || matches!(
+            prop_name,
+            "_AlphaClip"
+                | "_ReceiveShadows"
+                | "_SpecularHighlights"
+                | "_EnvironmentReflections"
+                | "_GlossyReflections"
+                | "_ZWrite"
+        )
+}
+
+fn draw_material_foldout(
+    ui: &mut Ui,
+    theme: &Theme,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    title: &str,
+    default_open: bool,
+    body: impl FnOnce(&mut Ui),
+) {
+    let fold_id = egui::Id::NULL.with(("mat_section_fold", id_salt, title));
+    let mut open = ui.data_mut(|d| d.get_temp::<bool>(fold_id).unwrap_or(default_open));
+    let clicked = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let ico = if open {
+                IconKind::ChevronDown
+            } else {
+                IconKind::ChevronRight
+            };
+            let chev = widgets::icon_widget(ui, 11.0, ico, theme.text_3).interact(Sense::click());
+            let lbl = ui.add(
+                egui::Label::new(RichText::new(title).size(11.5).strong().color(theme.text))
+                    .sense(Sense::click()),
+            );
+            chev.clicked() || lbl.clicked()
+        })
+        .inner;
+    if clicked {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(fold_id, open));
+    }
+    if open {
+        ui.add_space(2.0);
+        ui.indent(fold_id, |ui| {
+            ui.spacing_mut().item_spacing.y =
+                crate::theme::PROPERTY_PITCH - crate::theme::FIELD_HEIGHT;
+            body(ui);
+        });
+    }
+}
+
+fn draw_material_shader_prop(
+    ui: &mut Ui,
+    theme: &Theme,
+    asset_path: &str,
+    prop: &mut unbound_runtime::editor_gui_ubi1::MaterialShaderProp,
+) {
+    const FLAG_NO_SCALE_OFFSET: u32 = 1 << 2;
+    const FLAG_HDR: u32 = 1 << 4;
+
+    // Honor ShaderLab [Header(...)] and [Space] attributes
+    let mut is_int_range = false;
+    for attr in &prop.attributes {
+        if let Some(inner) = attr
+            .strip_prefix("Header(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(inner.replace('_', " "))
+                    .size(11.0)
+                    .strong()
+                    .color(theme.text),
+            );
+        } else if attr.starts_with("Space") {
+            ui.add_space(6.0);
+        } else if attr.starts_with("IntRange") {
+            is_int_range = true;
+        }
+    }
+
+    let is_toggle = is_material_toggle_prop(&prop.name, &prop.attributes);
+    let enum_opts = parse_shaderlab_enum_attr(&prop.name, &prop.attributes);
+
+    let pretty_fallback;
+    let label = if prop.display_name.is_empty() {
+        pretty_fallback = crate::panels::property_drawers::pretty_prop_label(&prop.name);
+        pretty_fallback.as_str()
+    } else {
+        prop.display_name.as_str()
+    };
+
+    match &mut prop.value {
+        MaterialShaderPropValue::Color(c) => {
+            let is_hdr = (prop.flags & FLAG_HDR) != 0;
+            widgets::property_row(ui, theme, label, false, |ui| {
+                ui.horizontal(|ui| {
+                    let mut srgb = [
+                        c[0].clamp(0.0, 1.0),
+                        c[1].clamp(0.0, 1.0),
+                        c[2].clamp(0.0, 1.0),
+                        c[3].clamp(0.0, 1.0),
+                    ];
+                    if ui.color_edit_button_rgba_unmultiplied(&mut srgb).changed() {
+                        *c = srgb;
+                    }
+                    if is_hdr {
+                        widgets::pill_badge(
+                            ui,
+                            theme.elevated,
+                            theme.sem_warn,
+                            theme.border_strong,
+                            "HDR",
+                            false,
+                        );
+                    }
+                });
+            });
+        }
+        MaterialShaderPropValue::Range(val) => {
+            let lo = prop.range_min.min(prop.range_max);
+            let hi = prop.range_min.max(prop.range_max);
+            widgets::property_row(ui, theme, label, false, |ui| {
+                if is_int_range {
+                    let mut iv = val.round() as i32;
+                    let ilo = lo.round() as i32;
+                    let ihi = hi.round() as i32;
+                    if ui.add(egui::Slider::new(&mut iv, ilo..=ihi)).changed() {
+                        *val = iv as f32;
+                    }
+                } else {
+                    ui.add(egui::Slider::new(val, lo..=hi));
+                }
+            });
+        }
+        MaterialShaderPropValue::Float(val) => {
+            widgets::property_row(ui, theme, label, false, |ui| {
+                if let Some(ref opts) = enum_opts {
+                    let mut cur = val.round() as i32;
+                    let cur_lbl = opts
+                        .iter()
+                        .find(|(_, v)| *v == cur)
+                        .map(|(s, _)| s.as_str())
+                        .unwrap_or("Custom");
+                    widgets::field_combo(ui, theme, ("mat_enum", asset_path, &prop.name), cur_lbl)
+                        .show_ui(ui, |ui| {
+                            for (opt_name, opt_val) in opts {
+                                if ui.selectable_value(&mut cur, *opt_val, opt_name).changed() {
+                                    *val = cur as f32;
+                                }
+                            }
+                        });
+                } else if is_toggle {
+                    let mut on = *val >= 0.5;
+                    if ui.checkbox(&mut on, "").changed() {
+                        *val = if on { 1.0 } else { 0.0 };
+                    }
+                } else {
+                    widgets::scalar_drag_f32(ui, theme, val, 0.02, 3);
+                }
+            });
+        }
+        MaterialShaderPropValue::Int(val) => {
+            widgets::property_row(ui, theme, label, false, |ui| {
+                if let Some(ref opts) = enum_opts {
+                    let cur_lbl = opts
+                        .iter()
+                        .find(|(_, v)| *v == *val)
+                        .map(|(s, _)| s.as_str())
+                        .unwrap_or("Custom");
+                    widgets::field_combo(
+                        ui,
+                        theme,
+                        ("mat_int_enum", asset_path, &prop.name),
+                        cur_lbl,
+                    )
+                    .show_ui(ui, |ui| {
+                        for (opt_name, opt_val) in opts {
+                            ui.selectable_value(val, *opt_val, opt_name);
+                        }
+                    });
+                } else {
+                    ui.add(egui::DragValue::new(val).speed(1));
+                }
+            });
+        }
+        MaterialShaderPropValue::Vector(v) => {
+            widgets::property_row(ui, theme, label, false, |ui| {
+                let _ = widgets::vec4_editor_drag(ui, theme, v, 0.05);
+            });
+        }
+        MaterialShaderPropValue::Texture {
+            asset_path: tex_path,
+            name: tex_name,
+            instance_id,
+            scale,
+            offset,
+        } => {
+            widgets::property_row(ui, theme, label, false, |ui| {
+                let row_w = ui.available_width().max(60.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, crate::theme::FIELD_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let has_tex = !tex_path.is_empty() || *instance_id != 0;
+                        widgets::icon_widget(
+                            ui,
+                            13.0,
+                            IconKind::Texture,
+                            if has_tex {
+                                theme.sem_prefab
+                            } else {
+                                theme.text_3
+                            },
+                        );
+                        let disp = if !tex_name.is_empty() {
+                            tex_name.as_str()
+                        } else if !tex_path.is_empty() {
+                            tex_path.rsplit('/').next().unwrap_or(tex_path)
+                        } else {
+                            "None (Texture)"
+                        };
+                        let clear_w = if has_tex { 20.0 } else { 0.0 };
+                        let lbl_w = (ui.available_width() - clear_w).max(24.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(lbl_w, crate::theme::FIELD_HEIGHT),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(lbl_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(disp).size(11.0).color(if has_tex {
+                                            theme.text
+                                        } else {
+                                            theme.text_3
+                                        }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(tex_path.as_str());
+                            },
+                        );
+                        if has_tex
+                            && ui
+                                .small_button("×")
+                                .on_hover_text("Clear texture")
+                                .clicked()
+                        {
+                            tex_path.clear();
+                            tex_name.clear();
+                            *instance_id = 0;
+                        }
+                    },
+                );
+            });
+            if (prop.flags & FLAG_NO_SCALE_OFFSET) == 0 {
+                widgets::property_row(ui, theme, "  Tiling", false, |ui| {
+                    let _ = widgets::vec2_editor_drag(ui, theme, scale, 0.05);
+                });
+                widgets::property_row(ui, theme, "  Offset", false, |ui| {
+                    let _ = widgets::vec2_editor_drag(ui, theme, offset, 0.05);
+                });
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn show_material_inspector(
+pub(crate) fn show_material_inspector(
     ui: &mut Ui,
     theme: &Theme,
     mat: &mut MaterialAssetData,
@@ -1358,34 +1782,37 @@ fn show_material_inspector(
     dispatch_gui_events: &mut Vec<crate::imgui_stream::GuiEvent>,
     asset_path: &str,
     bridge: &EditorBridge,
+    embedded: bool,
 ) {
-    // Shader Selector Card
-    card_frame(ui, theme, |ui| {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Shader")
-                    .size(11.0)
-                    .strong()
-                    .color(theme.text),
-            );
+    let draw_section = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
+        if embedded {
+            content(ui);
+        } else {
+            card_frame(ui, theme, |ui| content(ui));
+        }
+    };
+
+    // Shader Selector Header
+    draw_section(ui, &mut |ui| {
+        widgets::property_row(ui, theme, "Shader", false, |ui| {
             let btn_label = if mat.shader_name.is_empty() {
                 "None (Select Shader...)"
             } else {
                 mat.shader_name.as_str()
             };
-            let btn_w = ui.available_width().max(120.0);
-            let (btn_rect, btn_resp) =
-                ui.allocate_exact_size(Vec2::new(btn_w, 22.0), Sense::click());
+            let btn_w = ui.available_width().max(80.0);
+            let (btn_rect, btn_resp) = ui
+                .allocate_exact_size(Vec2::new(btn_w, crate::theme::FIELD_HEIGHT), Sense::click());
             let btn_fill = if btn_resp.hovered() || *picker_open {
                 theme.hover
             } else {
-                theme.elevated
+                theme.input
             };
             ui.painter().rect(
                 btn_rect,
                 theme.small_radius(),
                 btn_fill,
-                Stroke::new(1.0, theme.border_strong),
+                Stroke::new(1.0, theme.border),
                 egui::StrokeKind::Inside,
             );
             let text_clip = Rect::from_min_max(
@@ -1397,7 +1824,7 @@ fn show_material_inspector(
             );
             let galley = ui.painter().layout_no_wrap(
                 btn_label.to_owned(),
-                egui::FontId::proportional(11.0),
+                egui::FontId::proportional(crate::theme::FIELD_FONT),
                 theme.text,
             );
             ui.painter().with_clip_rect(text_clip).galley(
@@ -1417,7 +1844,7 @@ fn show_material_inspector(
                 IconKind::ChevronDown,
                 theme.text_2,
             );
-            if btn_resp.clicked() {
+            if btn_resp.on_hover_text(btn_label).clicked() {
                 *picker_open = !*picker_open;
                 if *picker_open && shader_catalog.is_empty() {
                     bridge.request_native(NativeGuiRequest::ShaderListGet);
@@ -1433,13 +1860,11 @@ fn show_material_inspector(
                 .corner_radius(theme.small_radius())
                 .inner_margin(Margin::same(6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(picker_search)
-                                .hint_text("Search shaders...")
-                                .desired_width(ui.available_width().max(100.0)),
-                        );
-                    });
+                    ui.add(
+                        egui::TextEdit::singleline(picker_search)
+                            .hint_text("Search shaders...")
+                            .desired_width(ui.available_width().max(80.0)),
+                    );
                     ui.add_space(4.0);
                     let q = picker_search.to_ascii_lowercase();
                     egui::ScrollArea::vertical()
@@ -1492,7 +1917,13 @@ fn show_material_inspector(
         }
     });
 
-    ui.add_space(4.0);
+    if !embedded {
+        ui.add_space(4.0);
+    } else {
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+    }
 
     // Custom ShaderGUI / MaterialEditor stream view
     if *use_shader_gui
@@ -1500,7 +1931,7 @@ fn show_material_inspector(
         && stream.has_custom_editor
         && !stream.commands.is_empty()
     {
-        card_frame(ui, theme, |ui| {
+        draw_section(ui, &mut |ui| {
             let events = imgui_stream::render_gui_stream_with_textures(
                 ui,
                 theme,
@@ -1514,267 +1945,412 @@ fn show_material_inspector(
         return;
     }
 
-    // Structured ShaderLab Properties Card
-    card_frame(ui, theme, |ui| {
-        ui.label(
-            RichText::new("Shader Properties")
-                .size(11.5)
-                .strong()
-                .color(theme.text),
-        );
-        ui.add_space(2.0);
-
+    // Structured Unity-style ShaderLab Properties
+    draw_section(ui, &mut |ui| {
         const FLAG_HIDE: u32 = 1 << 0;
-        const FLAG_NO_SCALE_OFFSET: u32 = 1 << 2;
-        const FLAG_HDR: u32 = 1 << 4;
+        let use_standard_groups = is_urp_or_standard_shader(&mat.shader_name, &mat.properties);
 
-        let mut visible_count = 0usize;
-        for prop in &mut mat.properties {
-            if (prop.flags & FLAG_HIDE) != 0 {
-                continue;
-            }
-            visible_count += 1;
+        if use_standard_groups {
+            let has_surface_opts = mat.properties.iter().any(|p| {
+                (p.flags & FLAG_HIDE) == 0
+                    && classify_standard_material_prop(&p.name)
+                        == MaterialPropSection::SurfaceOptions
+            });
+            let has_surface_inputs = mat.properties.iter().any(|p| {
+                (p.flags & FLAG_HIDE) == 0
+                    && classify_standard_material_prop(&p.name)
+                        == MaterialPropSection::SurfaceInputs
+            });
+            let has_other = mat.properties.iter().any(|p| {
+                (p.flags & FLAG_HIDE) == 0
+                    && classify_standard_material_prop(&p.name) == MaterialPropSection::Other
+            });
 
-            // Honor ShaderLab [Header(...)] and [Space] attributes
-            let mut is_toggle = false;
-            for attr in &prop.attributes {
-                if let Some(inner) = attr
-                    .strip_prefix("Header(")
-                    .and_then(|s| s.strip_suffix(')'))
-                {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(inner.replace('_', " "))
-                            .size(11.0)
-                            .strong()
-                            .color(theme.text),
-                    );
-                } else if attr.starts_with("Space") {
-                    ui.add_space(6.0);
-                } else if attr.starts_with("Toggle") {
-                    is_toggle = true;
-                }
-            }
-
-            let label = if prop.display_name.is_empty() {
-                prop.name.as_str()
-            } else {
-                prop.display_name.as_str()
-            };
-
-            match &mut prop.value {
-                MaterialShaderPropValue::Color(c) => {
-                    let is_hdr = (prop.flags & FLAG_HDR) != 0;
-                    widgets::property_row(ui, theme, label, false, |ui| {
-                        ui.horizontal(|ui| {
-                            let mut srgb = [
-                                c[0].clamp(0.0, 1.0),
-                                c[1].clamp(0.0, 1.0),
-                                c[2].clamp(0.0, 1.0),
-                                c[3].clamp(0.0, 1.0),
-                            ];
-                            if ui.color_edit_button_rgba_unmultiplied(&mut srgb).changed() {
-                                *c = srgb;
-                            }
-                            if is_hdr {
-                                widgets::pill_badge(
-                                    ui,
-                                    theme.elevated,
-                                    theme.sem_warn,
-                                    theme.border_strong,
-                                    "HDR",
-                                    false,
-                                );
-                            }
-                        });
-                    });
-                }
-                MaterialShaderPropValue::Range(val) => {
-                    let lo = prop.range_min.min(prop.range_max);
-                    let hi = prop.range_min.max(prop.range_max);
-                    widgets::property_row(ui, theme, label, false, |ui| {
-                        ui.add(egui::Slider::new(val, lo..=hi));
-                    });
-                }
-                MaterialShaderPropValue::Float(val) => {
-                    widgets::property_row(ui, theme, label, false, |ui| {
-                        if is_toggle {
-                            let mut on = *val >= 0.5;
-                            if ui.checkbox(&mut on, "").changed() {
-                                *val = if on { 1.0 } else { 0.0 };
-                            }
-                        } else {
-                            ui.add(egui::DragValue::new(val).speed(0.02));
+            if has_surface_opts {
+                draw_material_foldout(ui, theme, asset_path, "Surface Options", true, |ui| {
+                    for prop in &mut mat.properties {
+                        if (prop.flags & FLAG_HIDE) == 0
+                            && classify_standard_material_prop(&prop.name)
+                                == MaterialPropSection::SurfaceOptions
+                        {
+                            draw_material_shader_prop(ui, theme, asset_path, prop);
                         }
-                    });
-                }
-                MaterialShaderPropValue::Int(val) => {
-                    widgets::property_row(ui, theme, label, false, |ui| {
-                        ui.add(egui::DragValue::new(val).speed(1));
-                    });
-                }
-                MaterialShaderPropValue::Vector(v) => {
-                    widgets::property_row(ui, theme, label, false, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 3.0;
-                            for comp in v.iter_mut() {
-                                ui.add(egui::DragValue::new(comp).speed(0.05));
-                            }
-                        });
-                    });
-                }
-                MaterialShaderPropValue::Texture {
-                    asset_path: tex_path,
-                    name: tex_name,
-                    instance_id,
-                    scale,
-                    offset,
-                } => {
-                    widgets::property_row(ui, theme, label, false, |ui| {
-                        ui.horizontal(|ui| {
-                            let disp = if !tex_name.is_empty() {
-                                tex_name.as_str()
-                            } else if !tex_path.is_empty() {
-                                tex_path.rsplit('/').next().unwrap_or(tex_path)
-                            } else {
-                                "None (Texture)"
-                            };
-                            ui.add(
-                                egui::Label::new(RichText::new(disp).size(10.5).color(
-                                    if tex_path.is_empty() && *instance_id == 0 {
-                                        theme.text_3
-                                    } else {
-                                        theme.text
-                                    },
-                                ))
-                                .truncate(),
-                            )
-                            .on_hover_text(tex_path.as_str());
-                            if (!tex_path.is_empty() || *instance_id != 0)
-                                && ui
-                                    .small_button("×")
-                                    .on_hover_text("Clear texture")
-                                    .clicked()
-                            {
-                                tex_path.clear();
-                                tex_name.clear();
-                                *instance_id = 0;
-                            }
-                        });
-                    });
-                    if (prop.flags & FLAG_NO_SCALE_OFFSET) == 0 {
-                        widgets::property_row(ui, theme, "  Tiling", false, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("X").size(10.0).color(theme.text_3));
-                                ui.add(egui::DragValue::new(&mut scale[0]).speed(0.05));
-                                ui.label(RichText::new("Y").size(10.0).color(theme.text_3));
-                                ui.add(egui::DragValue::new(&mut scale[1]).speed(0.05));
-                            });
-                        });
-                        widgets::property_row(ui, theme, "  Offset", false, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("X").size(10.0).color(theme.text_3));
-                                ui.add(egui::DragValue::new(&mut offset[0]).speed(0.05));
-                                ui.label(RichText::new("Y").size(10.0).color(theme.text_3));
-                                ui.add(egui::DragValue::new(&mut offset[1]).speed(0.05));
-                            });
-                        });
                     }
-                }
+                });
+                ui.add_space(2.0);
             }
-        }
 
-        if visible_count == 0 {
-            ui.label(
-                RichText::new("No visible ShaderLab properties.")
-                    .size(10.5)
-                    .color(theme.text_3),
-            );
+            if has_surface_inputs {
+                draw_material_foldout(ui, theme, asset_path, "Surface Inputs", true, |ui| {
+                    for prop in &mut mat.properties {
+                        if (prop.flags & FLAG_HIDE) == 0
+                            && classify_standard_material_prop(&prop.name)
+                                == MaterialPropSection::SurfaceInputs
+                        {
+                            draw_material_shader_prop(ui, theme, asset_path, prop);
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+            }
+
+            if has_other {
+                draw_material_foldout(ui, theme, asset_path, "Shader Properties", true, |ui| {
+                    for prop in &mut mat.properties {
+                        if (prop.flags & FLAG_HIDE) == 0
+                            && classify_standard_material_prop(&prop.name)
+                                == MaterialPropSection::Other
+                        {
+                            draw_material_shader_prop(ui, theme, asset_path, prop);
+                        }
+                    }
+                });
+                ui.add_space(2.0);
+            }
+        } else {
+            let mut visible_count = 0usize;
+            for prop in &mut mat.properties {
+                if (prop.flags & FLAG_HIDE) != 0 {
+                    continue;
+                }
+                visible_count += 1;
+                draw_material_shader_prop(ui, theme, asset_path, prop);
+            }
+            if visible_count == 0 {
+                ui.label(
+                    RichText::new("No visible shader properties.")
+                        .size(10.5)
+                        .color(theme.text_3),
+                );
+            }
+            ui.add_space(2.0);
         }
 
         ui.separator();
-        ui.label(
-            RichText::new("Advanced Options")
-                .size(11.0)
-                .strong()
-                .color(theme.text),
-        );
-
-        let queue_preset = if mat.raw_render_queue < 0 {
-            -1
-        } else {
-            mat.render_queue
-        };
-        let mut next_preset = queue_preset;
-        widgets::property_row(ui, theme, "Render Queue", false, |ui| {
-            ui.horizontal(|ui| {
-                egui::ComboBox::from_id_salt(("mat_rq", asset_path))
-                    .selected_text(match queue_preset {
-                        -1 => "From Shader",
-                        1000 => "Background (1000)",
-                        2000 => "Geometry (2000)",
-                        2450 => "AlphaTest (2450)",
-                        3000 => "Transparent (3000)",
-                        4000 => "Overlay (4000)",
-                        _ => "Custom",
-                    })
-                    .width(120.0)
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut next_preset, -1, "From Shader");
-                        ui.selectable_value(&mut next_preset, 1000, "Background (1000)");
-                        ui.selectable_value(&mut next_preset, 2000, "Geometry (2000)");
-                        ui.selectable_value(&mut next_preset, 2450, "AlphaTest (2450)");
-                        ui.selectable_value(&mut next_preset, 3000, "Transparent (3000)");
-                        ui.selectable_value(&mut next_preset, 4000, "Overlay (4000)");
-                    });
-                if next_preset != queue_preset {
-                    if next_preset < 0 {
-                        mat.raw_render_queue = -1;
-                        mat.render_queue = mat.shader_render_queue;
-                    } else {
-                        mat.raw_render_queue = next_preset;
-                        mat.render_queue = next_preset;
+        ui.add_space(2.0);
+        draw_material_foldout(ui, theme, asset_path, "Advanced Options", true, |ui| {
+            if use_standard_groups {
+                for prop in &mut mat.properties {
+                    if (prop.flags & FLAG_HIDE) == 0
+                        && classify_standard_material_prop(&prop.name)
+                            == MaterialPropSection::Advanced
+                    {
+                        draw_material_shader_prop(ui, theme, asset_path, prop);
                     }
                 }
-                let mut q_val = mat.render_queue;
-                if ui
-                    .add(egui::DragValue::new(&mut q_val).range(0..=5000))
-                    .changed()
-                {
-                    mat.render_queue = q_val;
-                    mat.raw_render_queue = q_val;
-                }
+            }
+
+            let queue_preset = if mat.raw_render_queue < 0 {
+                -1
+            } else {
+                mat.render_queue
+            };
+            let mut next_preset = queue_preset;
+            widgets::property_row(ui, theme, "Render Queue", false, |ui| {
+                let row_w = ui.available_width().max(90.0);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(row_w, crate::theme::FIELD_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let combo_w = (row_w - 58.0).max(54.0);
+                        egui::ComboBox::from_id_salt(("mat_rq", asset_path))
+                            .icon(widgets::combo_arrow)
+                            .selected_text(crate::theme::field_text(
+                                match queue_preset {
+                                    -1 => "From Shader",
+                                    1000 => "Background (1000)",
+                                    2000 => "Geometry (2000)",
+                                    2450 => "AlphaTest (2450)",
+                                    3000 => "Transparent (3000)",
+                                    4000 => "Overlay (4000)",
+                                    _ => "Custom",
+                                },
+                                theme,
+                            ))
+                            .width(combo_w)
+                            .truncate()
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut next_preset, -1, "From Shader");
+                                ui.selectable_value(&mut next_preset, 1000, "Background (1000)");
+                                ui.selectable_value(&mut next_preset, 2000, "Geometry (2000)");
+                                ui.selectable_value(&mut next_preset, 2450, "AlphaTest (2450)");
+                                ui.selectable_value(&mut next_preset, 3000, "Transparent (3000)");
+                                ui.selectable_value(&mut next_preset, 4000, "Overlay (4000)");
+                            });
+                        if next_preset != queue_preset {
+                            if next_preset < 0 {
+                                mat.raw_render_queue = -1;
+                                mat.render_queue = mat.shader_render_queue;
+                            } else {
+                                mat.raw_render_queue = next_preset;
+                                mat.render_queue = next_preset;
+                            }
+                        }
+                        let mut q_val = mat.render_queue;
+                        if ui
+                            .add_sized(
+                                Vec2::new(52.0, crate::theme::FIELD_HEIGHT),
+                                egui::DragValue::new(&mut q_val).range(0..=5000),
+                            )
+                            .changed()
+                        {
+                            mat.render_queue = q_val;
+                            mat.raw_render_queue = q_val;
+                        }
+                    },
+                );
+            });
+
+            widgets::property_row(ui, theme, "Enable GPU Instancing", false, |ui| {
+                ui.checkbox(&mut mat.enable_instancing, "");
+            });
+            widgets::property_row(ui, theme, "Double Sided GI", false, |ui| {
+                ui.checkbox(&mut mat.double_sided_gi, "");
             });
         });
+    });
+}
 
-        widgets::property_row(ui, theme, "Enable GPU Instancing", false, |ui| {
-            ui.checkbox(&mut mat.enable_instancing, "");
-        });
-        widgets::property_row(ui, theme, "Double Sided GI", false, |ui| {
-            ui.checkbox(&mut mat.double_sided_gi, "");
-        });
+/// Clean Unity-style fallback Material renderer when only raw `SerializedProp`s are available
+/// (before `NativeImporterData` arrives). Extracts `m_Shader`, `m_SavedProperties`
+/// (`m_TexEnvs`, `m_Floats`, `m_Colors`), `m_CustomRenderQueue`, `m_EnableInstancingVariants`,
+/// and `m_DoubleSidedGI`, and NEVER dumps raw YAML internals in normal mode.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_material_serialized_fallback(
+    ui: &mut Ui,
+    theme: &Theme,
+    asset_path: &str,
+    props: &mut [crate::state::SerializedProp],
+    available_layers: &[(i32, String)],
+    object_picker: &mut Option<crate::state::ObjectPickerState>,
+    active_live_drag: &mut Option<crate::state::LiveDragUndoState>,
+    bridge: &EditorBridge,
+) {
+    let target = crate::panels::property_drawers::PropTarget::Asset { asset_path };
+    if let Some(shader_prop) = props.iter_mut().find(|p| p.name == "m_Shader") {
+        crate::panels::property_drawers::draw_serialized_prop_with_label(
+            ui,
+            theme,
+            shader_prop,
+            Some("Shader"),
+            target,
+            None,
+            available_layers,
+            object_picker,
+            active_live_drag,
+            bridge,
+        );
+    }
 
-        if !mat.keywords.is_empty() {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new("Enabled Keywords")
-                    .size(10.5)
-                    .color(theme.text_2),
-            );
-            ui.horizontal_wrapped(|ui| {
-                for kw in &mat.keywords {
-                    widgets::pill_badge(
+    // Parse m_SavedProperties (m_TexEnvs / m_Floats / m_Colors) into clean editable rows
+    let saved_snapshot = props
+        .iter()
+        .find(|p| p.name == "m_SavedProperties")
+        .map(|p| p.value.clone());
+    let mut drew_any_shader_prop = false;
+
+    if let Some(saved) = saved_snapshot {
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+        draw_material_foldout(ui, theme, asset_path, "Shader Properties", true, |ui| {
+            // Texture slots
+            if let Some(tex_arr) = saved.get("m_TexEnvs").and_then(|v| v.as_array()) {
+                for entry in tex_arr {
+                    let Some(prop_name) = entry
+                        .get("first")
+                        .or_else(|| entry.get("name"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    drew_any_shader_prop = true;
+                    let second = entry.get("second").unwrap_or(entry);
+                    let tex_name = second
+                        .get("m_Texture")
+                        .and_then(|t| t.get("name"))
+                        .and_then(|s| s.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("None (Texture)");
+                    let label = crate::panels::property_drawers::pretty_prop_label(prop_name);
+                    widgets::property_row(ui, theme, &label, false, |ui| {
+                        ui.horizontal(|ui| {
+                            widgets::icon_widget(
+                                ui,
+                                13.0,
+                                IconKind::Texture,
+                                if tex_name != "None (Texture)" {
+                                    theme.sem_prefab
+                                } else {
+                                    theme.text_3
+                                },
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(tex_name).size(11.0).color(
+                                    if tex_name != "None (Texture)" {
+                                        theme.text
+                                    } else {
+                                        theme.text_3
+                                    },
+                                ))
+                                .truncate(),
+                            );
+                        });
+                    });
+                    if let Some(scale_v) = second.get("m_Scale") {
+                        let mut scale = [
+                            scale_v.get("x").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                            scale_v.get("y").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                        ];
+                        widgets::property_row(ui, theme, "  Tiling", false, |ui| {
+                            let ch = widgets::vec2_editor_drag(ui, theme, &mut scale, 0.05);
+                            if ch.changed || ch.stopped {
+                                target.commit_drag(
+                                    active_live_drag,
+                                    bridge,
+                                    &format!("m_SavedProperties.m_TexEnvs.{prop_name}.m_Scale"),
+                                    serde_json::json!({ "x": scale[0], "y": scale[1] }),
+                                    &format!("Edit {label} Tiling"),
+                                    ch,
+                                );
+                            }
+                        });
+                    }
+                    if let Some(off_v) = second.get("m_Offset") {
+                        let mut offset = [
+                            off_v.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                            off_v.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32,
+                        ];
+                        widgets::property_row(ui, theme, "  Offset", false, |ui| {
+                            let ch = widgets::vec2_editor_drag(ui, theme, &mut offset, 0.05);
+                            if ch.changed || ch.stopped {
+                                target.commit_drag(
+                                    active_live_drag,
+                                    bridge,
+                                    &format!("m_SavedProperties.m_TexEnvs.{prop_name}.m_Offset"),
+                                    serde_json::json!({ "x": offset[0], "y": offset[1] }),
+                                    &format!("Edit {label} Offset"),
+                                    ch,
+                                );
+                            }
+                        });
+                    }
+                }
+            }
+
+            // Colors
+            if let Some(col_arr) = saved.get("m_Colors").and_then(|v| v.as_array()) {
+                for entry in col_arr {
+                    let Some(prop_name) = entry
+                        .get("first")
+                        .or_else(|| entry.get("name"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    drew_any_shader_prop = true;
+                    let c = entry.get("second").unwrap_or(entry);
+                    let mut rgba = [
+                        c.get("r").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                        c.get("g").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                        c.get("b").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                        c.get("a").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32,
+                    ];
+                    let label = crate::panels::property_drawers::pretty_prop_label(prop_name);
+                    widgets::property_row(ui, theme, &label, false, |ui| {
+                        if ui.color_edit_button_rgba_unmultiplied(&mut rgba).changed() {
+                            target.commit_value(
+                                bridge,
+                                &format!("m_SavedProperties.m_Colors.{prop_name}"),
+                                serde_json::json!({
+                                    "r": rgba[0],
+                                    "g": rgba[1],
+                                    "b": rgba[2],
+                                    "a": rgba[3],
+                                }),
+                                &format!("Edit {label}"),
+                            );
+                        }
+                    });
+                }
+            }
+
+            // Floats
+            if let Some(flt_arr) = saved.get("m_Floats").and_then(|v| v.as_array()) {
+                for entry in flt_arr {
+                    let Some(prop_name) = entry
+                        .get("first")
+                        .or_else(|| entry.get("name"))
+                        .and_then(|v| v.as_str())
+                    else {
+                        continue;
+                    };
+                    drew_any_shader_prop = true;
+                    let mut val =
+                        entry.get("second").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                    let label = crate::panels::property_drawers::pretty_prop_label(prop_name);
+                    widgets::property_row(ui, theme, &label, false, |ui| {
+                        let resp = widgets::scalar_drag_f32(ui, theme, &mut val, 0.02, 3);
+                        let ch = widgets::DragChange::from_response(&resp);
+                        if ch.changed || ch.stopped {
+                            target.commit_drag(
+                                active_live_drag,
+                                bridge,
+                                &format!("m_SavedProperties.m_Floats.{prop_name}"),
+                                serde_json::json!(val),
+                                &format!("Edit {label}"),
+                                ch,
+                            );
+                        }
+                    });
+                }
+            }
+
+            if !drew_any_shader_prop {
+                ui.label(
+                    RichText::new("Loading shader properties...")
+                        .size(10.5)
+                        .color(theme.text_3),
+                );
+            }
+        });
+    }
+
+    // Advanced Options (Render Queue, Enable GPU Instancing, Double Sided GI)
+    let has_adv = props.iter().any(|p| {
+        matches!(
+            p.name.as_str(),
+            "m_CustomRenderQueue" | "m_EnableInstancingVariants" | "m_DoubleSidedGI"
+        )
+    });
+    if has_adv {
+        ui.add_space(2.0);
+        ui.separator();
+        ui.add_space(2.0);
+        draw_material_foldout(ui, theme, asset_path, "Advanced Options", true, |ui| {
+            for (field, label) in [
+                ("m_CustomRenderQueue", "Render Queue"),
+                ("m_EnableInstancingVariants", "Enable GPU Instancing"),
+                ("m_DoubleSidedGI", "Double Sided GI"),
+            ] {
+                if let Some(prop) = props.iter_mut().find(|p| p.name == field) {
+                    crate::panels::property_drawers::draw_serialized_prop_with_label(
                         ui,
-                        theme.elevated,
-                        theme.text_2,
-                        theme.border_strong,
-                        kw,
-                        false,
+                        theme,
+                        prop,
+                        Some(label),
+                        target,
+                        None,
+                        available_layers,
+                        object_picker,
+                        active_live_drag,
+                        bridge,
                     );
                 }
-            });
-        }
-    });
+            }
+        });
+    }
 }
 
 // ── 5. Assembly Definition (.asmdef) Inspector ─────────────────────────────────────────────────
@@ -1930,7 +2506,7 @@ fn show_script_text_inspector(
 
         ui.add_space(4.0);
         egui::Frame::NONE
-            .fill(Color32::from_rgb(24, 26, 30))
+            .fill(theme.input)
             .stroke(Stroke::new(1.0, theme.border))
             .corner_radius(theme.small_radius())
             .inner_margin(Margin::same(8))

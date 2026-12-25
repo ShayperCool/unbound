@@ -1069,10 +1069,18 @@ impl EditorApp {
                 }
             }
             for mat_path in &self.state.inspector_expanded_materials {
+                self.bridge.request_native(NativeGuiRequest::ImporterGet {
+                    path: mat_path.clone(),
+                });
                 self.bridge
                     .request_native(NativeGuiRequest::MaterialProperties {
                         path: mat_path.clone(),
                     });
+            }
+            if !self.state.inspector_expanded_materials.is_empty()
+                && self.state.shader_catalog.is_empty()
+            {
+                self.bridge.request_native(NativeGuiRequest::ShaderListGet);
             }
         } else if let Some(asset_path) = self.state.selected_asset_path.clone() {
             let switched = self.state.inspected_asset_path.as_deref() != Some(asset_path.as_str());

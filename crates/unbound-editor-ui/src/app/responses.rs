@@ -360,6 +360,16 @@ impl EditorApp {
                 }
             }
             NativeGuiResponse::ImporterData { path, result } => {
+                if let Ok(ref data) = result
+                    && matches!(
+                        data.payload,
+                        unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(_)
+                    )
+                {
+                    self.state
+                        .inspector_material_assets
+                        .insert(path.clone(), data.clone());
+                }
                 if self.state.selected_asset_path.as_deref() == Some(path.as_str()) {
                     match result {
                         Ok(data) => {

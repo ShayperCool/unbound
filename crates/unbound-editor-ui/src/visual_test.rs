@@ -5072,3 +5072,282 @@ fn status_snapshot_sync_reuses_unchanged_revision_and_updates_on_mutation() {
     assert_eq!(app.state.active_tool, EditorTool::Scale);
     assert!(app.last_status_snapshot_rev > rev_after_first);
 }
+
+#[test]
+fn inspector_noir_skinned_and_material() {
+    let mut app = fixture();
+    let hero_id = "go:1:900".to_string();
+    let smr_id = "comp:1:901".to_string();
+    let mat_path = "Assets/Materials/HeroSuit.mat".to_string();
+    let hero = GameObjectNode {
+        id: hero_id.clone(),
+        instance_id: 900,
+        name: "HeroAvatar".into(),
+        path: "HeroAvatar".into(),
+        active_self: true,
+        active_in_hierarchy: true,
+        tag: "Player".into(),
+        layer: 0,
+        components: vec![
+            ComponentSummary {
+                id: "comp:1:900".into(),
+                type_name: "UnityEngine.Transform".into(),
+                short_name: "Transform".into(),
+                enabled: None,
+            },
+            ComponentSummary {
+                id: smr_id.clone(),
+                type_name: "UnityEngine.SkinnedMeshRenderer".into(),
+                short_name: "SkinnedMeshRenderer".into(),
+                enabled: Some(true),
+            },
+        ],
+        ..Default::default()
+    };
+    app.state.scenes[0].roots.push(hero);
+    app.state.rebuild_hierarchy_index();
+    app.state.selected_ids = vec![hero_id.clone()];
+    app.state.active_selection_id = Some(hero_id.clone());
+    // Collapse Transform so SkinnedMeshRenderer and the expanded Material inspector both fit
+    // cleanly inside the 1344x840 visual capture viewport.
+    app.state
+        .inspector_collapsed_comps
+        .insert("comp:1:900".into());
+    app.state.inspected_transform = Some(TransformData {
+        go_id: hero_id,
+        local_position: [0.0, 0.0, 0.0],
+        local_euler_angles: [0.0, 180.0, 0.0],
+        local_scale: [1.0, 1.0, 1.0],
+        ..Default::default()
+    });
+    app.state.inspected_component_props.insert(
+        smr_id,
+        vec![
+            SerializedProp {
+                property_path: "m_AABB".into(),
+                name: "m_AABB".into(),
+                property_type: "Bounds".into(),
+                type_name: "Bounds".into(),
+                value: json!({
+                    "center": { "x": 0.0, "y": 0.9, "z": 0.0 },
+                    "size": { "x": 0.8, "y": 1.8, "z": 0.6 }
+                }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Quality".into(),
+                name: "m_Quality".into(),
+                property_type: "Enum".into(),
+                type_name: "SkinQuality".into(),
+                value: json!({ "index": 3, "value": 4 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_UpdateWhenOffscreen".into(),
+                name: "m_UpdateWhenOffscreen".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Mesh".into(),
+                name: "m_Mesh".into(),
+                property_type: "ObjectReference".into(),
+                type_name: "PPtr<$Mesh>".into(),
+                value: json!({ "instanceId": 910, "name": "Hero_Body" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_RootBone".into(),
+                name: "m_RootBone".into(),
+                property_type: "ObjectReference".into(),
+                type_name: "PPtr<$Transform>".into(),
+                value: json!({ "instanceId": 911, "name": "Hips" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_BlendShapeWeights".into(),
+                name: "m_BlendShapeWeights".into(),
+                property_type: "Array".into(),
+                type_name: "float[]".into(),
+                value: json!([35.0]),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_Materials".into(),
+                name: "m_Materials".into(),
+                property_type: "Array".into(),
+                type_name: "Material[]".into(),
+                value: json!([{
+                    "instanceId": 912,
+                    "name": "HeroSuit",
+                    "assetPath": mat_path
+                }]),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_CastShadows".into(),
+                name: "m_CastShadows".into(),
+                property_type: "Enum".into(),
+                type_name: "ShadowCastingMode".into(),
+                value: json!({ "index": 1, "value": 1, "name": "On" }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_ReceiveShadows".into(),
+                name: "m_ReceiveShadows".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_LightProbeUsage".into(),
+                name: "m_LightProbeUsage".into(),
+                property_type: "Enum".into(),
+                type_name: "LightProbeUsage".into(),
+                value: json!({ "index": 1, "value": 1 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_MotionVectors".into(),
+                name: "m_MotionVectors".into(),
+                property_type: "Enum".into(),
+                type_name: "MotionVectorGenerationMode".into(),
+                value: json!({ "index": 1, "value": 1 }),
+                ..Default::default()
+            },
+            SerializedProp {
+                property_path: "m_SkinnedMotionVectors".into(),
+                name: "m_SkinnedMotionVectors".into(),
+                property_type: "Boolean".into(),
+                type_name: "bool".into(),
+                value: json!(true),
+                ..Default::default()
+            },
+        ],
+    );
+    app.state
+        .inspector_expanded_materials
+        .insert(mat_path.clone());
+    app.state.inspector_material_assets.insert(
+        mat_path.clone(),
+        unbound_runtime::editor_gui_ubi1::NativeImporterData {
+            asset_path: mat_path,
+            importer_type: "Material".into(),
+            guid: "hero-suit-mat".into(),
+            main_asset_instance_id: 912,
+            payload: unbound_runtime::editor_gui_ubi1::NativeImporterPayload::Material(
+                unbound_runtime::editor_gui_ubi1::MaterialAssetData {
+                    shader_name: "Universal Render Pipeline/Lit".into(),
+                    render_queue: 2000,
+                    raw_render_queue: -1,
+                    shader_render_queue: 2000,
+                    enable_instancing: true,
+                    double_sided_gi: false,
+                    properties: vec![
+                        unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                            name: "_Surface".into(),
+                            display_name: "Surface Type".into(),
+                            prop_type: 2,
+                            value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Float(
+                                0.0,
+                            ),
+                            ..Default::default()
+                        },
+                        unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                            name: "_BaseMap".into(),
+                            display_name: "Base Map".into(),
+                            prop_type: 4,
+                            value:
+                                unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Texture {
+                                    asset_path: "Assets/Textures/HeroSuit_Albedo.png".into(),
+                                    name: "HeroSuit_Albedo".into(),
+                                    instance_id: 920,
+                                    scale: [1.0, 1.0],
+                                    offset: [0.0, 0.0],
+                                },
+                            ..Default::default()
+                        },
+                        unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                            name: "_BaseColor".into(),
+                            display_name: "Base Color".into(),
+                            prop_type: 0,
+                            value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Color(
+                                [0.85, 0.85, 0.88, 1.0],
+                            ),
+                            ..Default::default()
+                        },
+                        unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                            name: "_Metallic".into(),
+                            display_name: "Metallic".into(),
+                            prop_type: 3,
+                            range_min: 0.0,
+                            range_max: 1.0,
+                            value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Range(
+                                0.2,
+                            ),
+                            ..Default::default()
+                        },
+                        unbound_runtime::editor_gui_ubi1::MaterialShaderProp {
+                            name: "_Smoothness".into(),
+                            display_name: "Smoothness".into(),
+                            prop_type: 3,
+                            range_min: 0.0,
+                            range_max: 1.0,
+                            value: unbound_runtime::editor_gui_ubi1::MaterialShaderPropValue::Range(
+                                0.65,
+                            ),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ),
+        },
+    );
+
+    let scale = std::env::var("UNBOUND_UI_SCALE").map_or(1, |s| s.parse::<u32>().unwrap());
+    let tall_input = || {
+        let mut raw = input(scale);
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0., 0.), vec2(1344., 1240.)));
+        raw
+    };
+    let mut output = app.ui_frame(tall_input());
+    for _ in 0..2 {
+        output.append(app.ui_frame(tall_input()));
+    }
+    let texts: Vec<String> = output
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+            _ => None,
+        })
+        .collect();
+    for expected in [
+        "Skinned Mesh Renderer",
+        "Bounds",
+        "Quality",
+        "Bone4",
+        "HeroSuit (Material)",
+        "Surface Options",
+        "Surface Inputs",
+        "Base Map",
+        "Base Color",
+        "Metallic",
+        "Smoothness",
+        "Advanced Options",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == expected),
+            "expected `{expected}` in visual capture fixture: {texts:?}"
+        );
+    }
+    if let Some(path) = std::env::var_os("UNBOUND_UI_CAPTURE").map(std::path::PathBuf::from) {
+        capture(&mut app, output, 1344 * scale, 1240 * scale, &path);
+    } else {
+        output.textures_delta.clear();
+    }
+}

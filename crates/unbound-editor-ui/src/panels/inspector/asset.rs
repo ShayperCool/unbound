@@ -2,12 +2,16 @@
 
 use crate::{
     bridge::{EditorBridge, NativeGuiCommand, NativeGuiRequest, RefreshFlags},
-    panels::property_drawers::{self, ObjectPingRequest, PropTarget},
+    panels::{
+        asset_inspectors,
+        property_drawers::{self, ObjectPingRequest, PropTarget},
+    },
     state::{EditorState, SerializedProp},
     theme::Theme,
     widgets::{self, IconKind},
 };
-use egui::{Margin, RichText, Sense, Stroke, Ui};
+use egui::{Margin, RichText, Sense, Stroke, Ui, vec2};
+use unbound_runtime::editor_gui_ubi1::{ImporterApplyAction, NativeImporterPayload};
 
 use super::handle_object_ping;
 
@@ -48,6 +52,9 @@ pub(super) fn show_material_sub_inspector(
         .trim_end_matches(".mat");
     let mut toggle = false;
     let mut select_mat = false;
+    let mut trigger_set_shader: Option<String> = None;
+    let mut apply_material_data: Option<unbound_runtime::editor_gui_ubi1::NativeImporterData> =
+        None;
 
     let card_avail_w = ui.available_width().max(120.0);
     egui::Frame::NONE
@@ -55,66 +62,86 @@ pub(super) fn show_material_sub_inspector(
         .stroke(Stroke::new(1.0, theme.border))
         .corner_radius(theme.small_radius())
         .show(ui, |ui| {
-            ui.set_min_width(card_avail_w);
-            ui.set_max_width(card_avail_w);
+            // Subtract 2px for the outer 1px stroke on left & right so the card fits cleanly
+            // inside `card_avail_w` without widening the Inspector scroll container.
+            let card_inner_w = (card_avail_w - 2.0).max(118.0);
+            ui.set_min_width(card_inner_w);
+            ui.set_max_width(card_inner_w);
             ui.spacing_mut().item_spacing.y = 0.0;
 
             egui::Frame::NONE
                 .fill(theme.elevated)
                 .inner_margin(Margin::symmetric(10, 4))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let chev = if expanded {
-                            IconKind::ChevronDown
-                        } else {
-                            IconKind::ChevronRight
-                        };
-                        let cr = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
-                            .interact(Sense::click());
-                        widgets::icon_widget(ui, 15.0, IconKind::Material, theme.sem_prefab);
-                        let tr = ui.add(
-                            egui::Label::new(
-                                crate::theme::heading(&format!("{mat_name} (Material)"))
-                                    .color(theme.text),
-                            )
-                            .truncate()
-                            .sense(Sense::click()),
-                        );
-                        if cr.clicked() || tr.clicked() {
-                            toggle = true;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Select").on_hover_text(mat_path).clicked() {
-                                select_mat = true;
+                    let hdr_w = (card_inner_w - 20.0).max(100.0);
+                    ui.set_min_width(hdr_w);
+                    ui.set_max_width(hdr_w);
+                    ui.allocate_ui_with_layout(
+                        vec2(hdr_w, 20.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_height(20.0);
+                            ui.set_max_height(20.0);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let chev = if expanded {
+                                IconKind::ChevronDown
+                            } else {
+                                IconKind::ChevronRight
+                            };
+                            let cr = widgets::icon_widget(ui, 12.0, chev, theme.text_3)
+                                .interact(Sense::click());
+                            widgets::icon_widget(ui, 15.0, IconKind::Material, theme.sem_prefab);
+                            let title_max_w = (hdr_w - 104.0).max(40.0);
+                            let tr = ui
+                                .allocate_ui_with_layout(
+                                    vec2(title_max_w, 18.0),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(title_max_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                crate::theme::heading(&format!(
+                                                    "{mat_name} (Material)"
+                                                ))
+                                                .color(theme.text),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                    },
+                                )
+                                .inner;
+                            if cr.clicked() || tr.clicked() {
+                                toggle = true;
                             }
-                        });
-                    });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.small_button("Select").on_hover_text(mat_path).clicked() {
+                                        select_mat = true;
+                                    }
+                                },
+                            );
+                        },
+                    );
                 });
 
             if expanded {
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
+                        let body_w = (card_inner_w - 20.0).max(100.0);
+                        ui.set_min_width(body_w);
+                        ui.set_max_width(body_w);
                         ui.spacing_mut().item_spacing.y =
                             crate::theme::PROPERTY_PITCH - crate::theme::FIELD_HEIGHT;
-                        if let Some(props) = state.inspector_material_props.get_mut(mat_path) {
-                            if props.is_empty() {
-                                ui.label(
-                                    RichText::new("No editable material properties.")
-                                        .size(10.5)
-                                        .italics()
-                                        .color(theme.text_3),
-                                );
-                            } else {
+
+                        if state.inspector_debug_mode {
+                            if let Some(props) = state.inspector_material_props.get_mut(mat_path) {
                                 let target = PropTarget::Asset {
                                     asset_path: mat_path,
                                 };
                                 for prop in props.iter_mut() {
-                                    if matches!(prop.name.as_str(), "m_Name" | "m_ObjectHideFlags")
-                                    {
-                                        continue;
-                                    }
                                     property_drawers::draw_serialized_prop(
                                         ui,
                                         theme,
@@ -127,6 +154,75 @@ pub(super) fn show_material_sub_inspector(
                                         bridge,
                                     );
                                 }
+                            } else {
+                                ui.label(
+                                    RichText::new("Loading material properties...")
+                                        .size(10.5)
+                                        .color(theme.text_3),
+                                );
+                            }
+                        } else if let Some(mut mat_data) =
+                            state.inspector_material_assets.remove(mat_path)
+                        {
+                            let before = mat_data.clone();
+                            let picker_open = state
+                                .inspector_material_picker_open
+                                .entry(mat_path.to_string())
+                                .or_insert(false);
+                            let picker_search = state
+                                .inspector_material_picker_search
+                                .entry(mat_path.to_string())
+                                .or_default();
+                            let use_shader_gui = state
+                                .inspector_material_use_shader_gui
+                                .entry(mat_path.to_string())
+                                .or_insert(false);
+                            let mut dispatch_gui_events = Vec::new();
+                            if let NativeImporterPayload::Material(ref mut mat) = mat_data.payload {
+                                asset_inspectors::show_material_inspector(
+                                    ui,
+                                    theme,
+                                    mat,
+                                    &state.shader_catalog,
+                                    picker_open,
+                                    picker_search,
+                                    use_shader_gui,
+                                    None,
+                                    &mut state.inspector_custom_foldouts,
+                                    &state.custom_gui_texture_ids,
+                                    &mut trigger_set_shader,
+                                    &mut dispatch_gui_events,
+                                    mat_path,
+                                    bridge,
+                                    true,
+                                );
+                            }
+                            if mat_data != before {
+                                apply_material_data = Some(mat_data.clone());
+                            }
+                            state
+                                .inspector_material_assets
+                                .insert(mat_path.to_string(), mat_data);
+                        } else if let Some(props) = state.inspector_material_props.get_mut(mat_path)
+                        {
+                            if props.is_empty() {
+                                ui.label(
+                                    RichText::new("No editable material properties.")
+                                        .size(10.5)
+                                        .italics()
+                                        .color(theme.text_3),
+                                );
+                            } else {
+                                asset_inspectors::show_material_serialized_fallback(
+                                    ui,
+                                    theme,
+                                    mat_path,
+                                    props,
+                                    available_layers,
+                                    &mut state.object_picker,
+                                    &mut state.active_live_drag,
+                                    bridge,
+                                );
                             }
                         } else {
                             ui.label(
@@ -139,6 +235,29 @@ pub(super) fn show_material_sub_inspector(
             }
         });
 
+    if let Some(shader_name) = trigger_set_shader {
+        state.inspector_material_assets.remove(mat_path);
+        bridge.send_command(
+            NativeGuiCommand::MaterialSetShader {
+                path: mat_path.to_string(),
+                shader_name: shader_name.clone(),
+            },
+            format!("Set Shader {shader_name}"),
+            RefreshFlags::new(false, true, false),
+        );
+        state.project_thumbnails.invalidate_path(mat_path);
+    } else if let Some(data) = apply_material_data {
+        bridge.send_command(
+            NativeGuiCommand::ImporterApply {
+                data,
+                action: ImporterApplyAction::Apply,
+            },
+            format!("Edit Material {mat_name}"),
+            RefreshFlags::new(false, true, false),
+        );
+        state.project_thumbnails.invalidate_path(mat_path);
+    }
+
     if toggle {
         if expanded {
             state.inspector_expanded_materials.remove(mat_path);
@@ -146,9 +265,15 @@ pub(super) fn show_material_sub_inspector(
             state
                 .inspector_expanded_materials
                 .insert(mat_path.to_string());
+            bridge.request_native(NativeGuiRequest::ImporterGet {
+                path: mat_path.to_string(),
+            });
             bridge.request_native(NativeGuiRequest::MaterialProperties {
                 path: mat_path.to_string(),
             });
+            if state.shader_catalog.is_empty() {
+                bridge.request_native(NativeGuiRequest::ShaderListGet);
+            }
         }
     }
     if select_mat {
@@ -335,9 +460,12 @@ pub(super) fn show_asset_inspector(
         });
 
     // Specialized Unity 6000.0 Asset Importer / Material / .asmdef / Script / Prefab / Scene Inspector
-    let specialized_handled = crate::panels::asset_inspectors::show_specialized_asset_inspector(
-        ui, state, bridge, theme, asset_path,
-    );
+    let is_material_asset = asset_path.to_ascii_lowercase().ends_with(".mat");
+    let specialized_handled = if state.inspector_debug_mode && is_material_asset {
+        false
+    } else {
+        asset_inspectors::show_specialized_asset_inspector(ui, state, bridge, theme, asset_path)
+    };
 
     // Editable Asset Serialized Properties (fallback for ScriptableObject & generic assets)
     let available_layers = state.available_layers();
@@ -352,26 +480,39 @@ pub(super) fn show_asset_inspector(
                 let inner_w = (props_card_w - 22.0).max(100.0);
                 ui.set_min_width(inner_w);
                 ui.set_max_width(inner_w);
-                ui.label(
-                    RichText::new("Asset Properties")
-                        .size(11.5)
-                        .strong()
-                        .color(theme.text),
-                );
-                ui.add_space(4.0);
-                let target = PropTarget::Asset { asset_path };
-                for prop in state.inspected_asset_props.iter_mut() {
-                    property_drawers::draw_serialized_prop(
+                if is_material_asset && !state.inspector_debug_mode {
+                    asset_inspectors::show_material_serialized_fallback(
                         ui,
                         theme,
-                        prop,
-                        target,
-                        None,
+                        asset_path,
+                        &mut state.inspected_asset_props,
                         &available_layers,
                         &mut state.object_picker,
                         &mut state.active_live_drag,
                         bridge,
                     );
+                } else {
+                    ui.label(
+                        RichText::new("Asset Properties")
+                            .size(11.5)
+                            .strong()
+                            .color(theme.text),
+                    );
+                    ui.add_space(4.0);
+                    let target = PropTarget::Asset { asset_path };
+                    for prop in state.inspected_asset_props.iter_mut() {
+                        property_drawers::draw_serialized_prop(
+                            ui,
+                            theme,
+                            prop,
+                            target,
+                            None,
+                            &available_layers,
+                            &mut state.object_picker,
+                            &mut state.active_live_drag,
+                            bridge,
+                        );
+                    }
                 }
             });
     }
