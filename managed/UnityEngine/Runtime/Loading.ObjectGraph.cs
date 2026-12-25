@@ -47,11 +47,14 @@ namespace Unbound.Runtime
             // objects are plain objects (measured: tests/projects/editorcallbacks).
             var instances = kind == Kind.Bundle || kind == Kind.Scene && Application.IsPlayingRuntime ? null : PrefabLinks.Instances(documents, isAsset);
 
-            // Play mode copies a scene's prefab instances (runtime ids, made after the file's own
-            // objects); the lists below keep document order whatever the order objects are made in.
+            // Editor Play mode copies a scene's prefab instances (negative runtime ids made after
+            // the file's own objects); built standalone players bake prefab instances into the
+            // scene with positive file instance ids after scene-own objects (measured on Unity
+            // 6000.0.71f1). The lists below keep document order whatever the order objects are made in.
             HashSet<YDocument> copies = null;
             var creation = kind == Kind.Scene && Application.IsPlayingRuntime && Compat.SceneFileInstanceIdsMeasured
                 ? CreationOrder(documents, out copies) : documents;
+            if (ProjectInfo.IsStandalonePlayer) copies = null;
             using (isAsset || Compat.SceneFileInstanceIdsMeasured ? ObjectRegistry.AsAssets() : default)
             {
                 // GameObjects first: components attach to them.

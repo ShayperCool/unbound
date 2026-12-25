@@ -1172,9 +1172,11 @@ namespace Unbound.Runtime
         /// <summary>Scene objects read from files use positive instance IDs, independently of asset
         /// persistence, measured by instanceids and lazyinstance on 6000.0.71f1; loaded AssetBundle
         /// objects are persistent with positive IDs; YAML saves preserve loaded broken external
-        /// LazyLoadReference targets and write {fileID: 0} for unmapped nonzero IDs; in Play mode a
-        /// scene's prefab instances' objects are copies with negative IDs made after the file's own
-        /// (activationcontrols). Other releases are unmeasured.</summary>
+        /// LazyLoadReference targets and write {fileID: 0} for unmapped nonzero IDs; in Editor Play
+        /// mode a scene's prefab instances' objects are copies with negative IDs made after the
+        /// file's own (activationcontrols), while built standalone players bake prefab instances
+        /// with positive instance IDs after scene-own objects (measured on Unity 6000.0.71f1).
+        /// Other releases are unmeasured.</summary>
         internal static bool SceneFileInstanceIdsMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>The order of activation callbacks: OnDisable in hierarchy post-order, scripts
