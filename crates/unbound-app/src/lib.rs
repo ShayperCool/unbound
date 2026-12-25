@@ -943,6 +943,7 @@ fn run_internal(
         display_poll_tick: 0,
         published_monitor: None,
         last_overlay_vsync: None,
+        consecutive_stale_skips: 0,
         frame_pacer: FramePacer::default(),
         last_activity_at: Instant::now(),
         last_hierarchy_rev: unbound_runtime::hierarchy_revision(),
@@ -1015,6 +1016,8 @@ struct App {
     published_monitor: Option<PublishedMonitor>,
     /// Most recent Editor overlay VSync override observed during `drive()`.
     last_overlay_vsync: Option<bool>,
+    /// Consecutive standalone `Presenter::present` steps skipped due to an unchanged `frame_id`.
+    consecutive_stale_skips: u32,
     /// Post-present frame pacer scheduling `ControlFlow::WaitUntil` deadlines without blocking
     /// or spinning the `winit` event-loop thread.
     frame_pacer: FramePacer,
@@ -2081,8 +2084,12 @@ impl App {
             } else {
                 let pres_start =
                     unbound_runtime::stage_profile::is_first_frame_pending().then(Instant::now);
-                let presented = presenter.present(window, minimized);
-                presented_with_hardware_vsync = presented && presenter.is_hardware_vsync_active();
+                let outcome = presenter.present(window, minimized);
+                presented_with_hardware_vsync = resolve_hardware_vsync_pacing(
+                    outcome,
+                    presenter.is_hardware_vsync_active(),
+                    &mut self.consecutive_stale_skips,
+                );
                 if let Some(start) = pres_start {
                     unbound_runtime::stage_profile::emit_first_frame_present(
                         start.elapsed().as_secs_f64() * 1000.0,
@@ -4015,6 +4022,35 @@ impl FramePacer {
     }
 }
 
+/// Resolves whether hardware VSync owns frame pacing for a standalone `Presenter::present` step.
+///
+/// With one in-flight frame on the async render thread, the step immediately after submitting a
+/// batch can observe the previous `frame_id` (`SkippedStale`) before the render thread publishes
+/// the new frame. Treating that single in-flight skip as hardware-VSync-paced prevents inserting
+/// a software `1 / refresh_hz` wait before `Fifo` engages (which would halve throughput and
+/// oscillate `dt`). Two or more consecutive stale skips mean no new frame is being produced, so
+/// we fall back to software `1 / refresh_hz` `WaitUntil` pacing instead of spinning uncapped.
+fn resolve_hardware_vsync_pacing(
+    outcome: render::PresentOutcome,
+    hardware_vsync_active: bool,
+    consecutive_stale_skips: &mut u32,
+) -> bool {
+    match outcome {
+        render::PresentOutcome::Presented => {
+            *consecutive_stale_skips = 0;
+            hardware_vsync_active
+        }
+        render::PresentOutcome::SkippedStale => {
+            *consecutive_stale_skips = consecutive_stale_skips.saturating_add(1);
+            hardware_vsync_active && *consecutive_stale_skips == 1
+        }
+        render::PresentOutcome::NotPresented => {
+            *consecutive_stale_skips = 0;
+            false
+        }
+    }
+}
+
 /// Unity's `CursorLockMode` as a grab mode. On measured macOS (`mac_warp_measured`) and Linux X11
 /// (`linux_warp_measured`) Editor Play mode families, cursor confinement is unsupported (Unity
 /// 6000.0 `Cursor.lockState`: standalone Windows/Linux players only), so `Confined` maps to
@@ -4218,6 +4254,59 @@ mod present_mode_tests {
         // Standalone vSyncCount = 2 divides host refresh (2 / 120 * 0.95) and ignores targetFrameRate.
         let div2 = post_present_frame_period(2, 30, 120.0, true).expect("vSyncCount=2 period");
         assert!((div2.as_secs_f64() - 2.0 / 120.0 * 0.95).abs() < 1e-6);
+    }
+
+    #[test]
+    fn hardware_vsync_pacing_tolerates_single_in_flight_stale_skip_then_falls_back() {
+        use super::{
+            post_present_frame_period, render::PresentOutcome, resolve_hardware_vsync_pacing,
+        };
+
+        let mut stale_skips = 0u32;
+        // Normal hardware VSync present resets stale count and lets Fifo own pacing.
+        let hw = resolve_hardware_vsync_pacing(PresentOutcome::Presented, true, &mut stale_skips);
+        assert!(hw);
+        assert_eq!(stale_skips, 0);
+        assert_eq!(post_present_frame_period(1, -1, 60.0, hw), None);
+
+        // Single SkippedStale while the async render thread finishes the in-flight batch keeps
+        // hardware VSync active so no spurious 16.67ms software sleep halves throughput.
+        let hw_skip1 =
+            resolve_hardware_vsync_pacing(PresentOutcome::SkippedStale, true, &mut stale_skips);
+        assert!(hw_skip1);
+        assert_eq!(stale_skips, 1);
+        assert_eq!(post_present_frame_period(1, -1, 60.0, hw_skip1), None);
+
+        // Consecutive SkippedStale (no new frame produced, e.g. paused/static) falls back to
+        // software 1/refresh_hz WaitUntil pacing instead of spinning uncapped.
+        let hw_skip2 =
+            resolve_hardware_vsync_pacing(PresentOutcome::SkippedStale, true, &mut stale_skips);
+        assert!(!hw_skip2);
+        assert_eq!(stale_skips, 2);
+        let fallback =
+            post_present_frame_period(1, -1, 60.0, hw_skip2).expect("60 Hz fallback period");
+        assert!((fallback.as_secs_f64() - 1.0 / 60.0).abs() < 1e-6);
+
+        // Next Presented frame clears the stale streak and restores hardware VSync ownership.
+        let hw_recover =
+            resolve_hardware_vsync_pacing(PresentOutcome::Presented, true, &mut stale_skips);
+        assert!(hw_recover);
+        assert_eq!(stale_skips, 0);
+
+        // NotPresented (minimized/occluded) clears stale streak and forces software fallback.
+        let _ = resolve_hardware_vsync_pacing(PresentOutcome::SkippedStale, true, &mut stale_skips);
+        assert_eq!(stale_skips, 1);
+        let hw_occluded =
+            resolve_hardware_vsync_pacing(PresentOutcome::NotPresented, true, &mut stale_skips);
+        assert!(!hw_occluded);
+        assert_eq!(stale_skips, 0);
+
+        // Control: when hardware VSync is inactive (AutoNoVsync), SkippedStale never claims VSync.
+        assert!(!resolve_hardware_vsync_pacing(
+            PresentOutcome::SkippedStale,
+            false,
+            &mut stale_skips
+        ));
     }
 
     #[test]

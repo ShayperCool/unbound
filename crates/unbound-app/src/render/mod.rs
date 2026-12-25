@@ -20,6 +20,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Outcome of a standalone [`Presenter::present`] attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PresentOutcome {
+    /// A swapchain texture was acquired and presented on this step.
+    Presented,
+    /// Skipped presenting because the render thread had not yet published a newer `frame_id`
+    /// since the last present (and no initial present, reconfigure, or redraw was pending).
+    SkippedStale,
+    /// No present occurred for another reason (minimized, no frame published yet, occluded/timeout,
+    /// or `AutoNoVsync` drawable still in flight).
+    NotPresented,
+}
+
 #[cfg(test)]
 pub(crate) fn gpu_test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: Mutex<()> = Mutex::new(());
@@ -1306,8 +1319,7 @@ impl Presenter {
 
     /// Processes pending window captures, presents the latest complete frame when the window is
     /// not minimized, and polls the GPU device so async readback callbacks fire.
-    /// Returns `true` when a swapchain texture was acquired and presented on this step.
-    pub fn present(&mut self, window: &winit::window::Window, minimized: bool) -> bool {
+    pub fn present(&mut self, window: &winit::window::Window, minimized: bool) -> PresentOutcome {
         let mut reconfigured = false;
         if !minimized && self.surface_dirty {
             self.surface.configure(&self.device, &self.config);
@@ -1316,9 +1328,10 @@ impl Presenter {
             reconfigured = true;
         }
         self.capture_window();
-        let mut presented = false;
+        let mut outcome = PresentOutcome::NotPresented;
         if !minimized {
             let frame = self.captures.latest.lock().unwrap().clone();
+            let frame_id = frame.as_ref().map(|f| f.frame);
             let unpresented = if self.present_mode == PresentMode::AutoNoVsync {
                 self.unpresented_drawables()
             } else {
@@ -1330,16 +1343,25 @@ impl Presenter {
                 self.needs_initial_present,
                 reconfigured,
                 self.redraw_requested,
-                frame.as_ref().map(|f| f.frame),
+                frame_id,
                 self.last_presented_frame,
                 unpresented,
                 since_last_present,
             ) {
-                presented = self.present_surface(window, frame.as_ref());
+                if self.present_surface(window, frame.as_ref()) {
+                    outcome = PresentOutcome::Presented;
+                }
+            } else if !self.needs_initial_present
+                && !reconfigured
+                && !self.redraw_requested
+                && frame_id.is_some()
+                && self.last_presented_frame == frame_id
+            {
+                outcome = PresentOutcome::SkippedStale;
             }
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
-        presented
+        outcome
     }
 
     /// Processes any queued captures and polls the GPU device without presenting a new frame.
