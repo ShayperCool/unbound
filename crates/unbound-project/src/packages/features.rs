@@ -89,6 +89,7 @@ pub(super) fn select_feature_version(
     name: &str,
     installed_recommendation: Option<&str>,
     pin: Option<&str>,
+    offline: bool,
 ) -> Option<FeatureChoice> {
     if let Some(package) = read_package_json(&builtin.join(name)) {
         return Some(FeatureChoice {
@@ -104,7 +105,7 @@ pub(super) fn select_feature_version(
         );
         return None;
     };
-    if std::env::var_os("UNBOUND_OFFLINE").is_some() {
+    if offline {
         tracing::warn!("feature package {name}: offline; default version cannot be resolved");
         return None;
     }

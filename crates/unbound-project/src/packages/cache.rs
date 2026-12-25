@@ -217,6 +217,7 @@ pub(super) struct SourceContext<'a> {
     pub(super) project_caches_len: usize,
     pub(super) user_dirs: usize,
     pub(super) grants: Option<&'a BTreeSet<String>>,
+    pub(super) offline: bool,
 }
 
 impl SourceContext<'_> {
@@ -383,7 +384,7 @@ impl SourceContext<'_> {
                         name,
                         &spec,
                         hash,
-                        std::env::var_os("UNBOUND_OFFLINE").is_some(),
+                        self.offline,
                     ) {
                         Ok(root) => read_package_json(&root).map(|json| (root, json.version)),
                         Err(e) => match other.filter(|_| self.grants.is_none()) {
@@ -428,6 +429,7 @@ impl SourceContext<'_> {
                                 self.store,
                                 name,
                                 version,
+                                self.offline,
                             ),
                         });
                     let mut fallback = |cached: Option<(PathBuf, String)>| {

@@ -36,7 +36,15 @@ pub fn resolve_with_policy(
     rules: PackageResolutionRules,
     policy: &PackagePolicy,
 ) -> Result<Resolution> {
-    resolve_inner(project, install, rules, policy, None, hub::grants())
+    resolve_inner(
+        project,
+        install,
+        rules,
+        policy,
+        None,
+        hub::grants(),
+        std::env::var_os("UNBOUND_OFFLINE").is_some(),
+    )
 }
 
 pub(super) fn resolve_inner(
@@ -46,6 +54,7 @@ pub(super) fn resolve_inner(
     policy: &PackagePolicy,
     planning: Option<&hub::Planning<'_>>,
     grants: Option<&BTreeSet<String>>,
+    offline: bool,
 ) -> Result<Resolution> {
     let packages_dir = project.join("Packages");
     let manifest: Manifest = serde_json::from_slice(
@@ -133,6 +142,7 @@ pub(super) fn resolve_inner(
         project_caches_len,
         user_dirs,
         grants,
+        offline,
     };
     let editor_packages =
         if !has_lock && (rules.editor_minimum_versions || rules.builtin_feature_defaults) {
@@ -166,9 +176,15 @@ pub(super) fn resolve_inner(
             let pin = direct
                 .filter(|(_, source, _)| source == "registry")
                 .map(|(version, _, _)| version.as_str());
-            if let Some(choice) =
-                select_feature_version(&manifest, install, &builtin, &name, recommendation, pin)
-            {
+            if let Some(choice) = select_feature_version(
+                &manifest,
+                install,
+                &builtin,
+                &name,
+                recommendation,
+                pin,
+                offline,
+            ) {
                 features.insert(name, choice);
             }
         }

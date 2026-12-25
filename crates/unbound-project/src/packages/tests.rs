@@ -96,22 +96,53 @@ fn npm_tarball(files: &[(&str, &str)]) -> Vec<u8> {
     std::io::Write::write_all(&mut encoder, &tar).unwrap();
     encoder.finish().unwrap()
 }
-fn serve_registry(
-    responses: BTreeMap<String, String>,
-) -> (
-    String,
-    std::sync::Arc<std::sync::atomic::AtomicBool>,
-    std::thread::JoinHandle<()>,
-) {
+/// Resolves a project with `offline` explicitly controlled so tests backed by an in-process
+/// localhost [`serve_registry`] do not depend on whether `UNBOUND_OFFLINE` is set in the
+/// environment.
+fn resolve_with_offline(
+    project: &Path,
+    install: &UnityInstall,
+    rules: PackageResolutionRules,
+    policy: &PackagePolicy,
+    offline: bool,
+) -> Result<Resolution> {
+    resolve_inner(project, install, rules, policy, None, None, offline)
+}
+
+struct MockRegistry {
+    url: String,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+}
+
+impl MockRegistry {
+    fn requests(&self) -> usize {
+        self.requests.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for MockRegistry {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+fn serve_registry(responses: BTreeMap<String, String>) -> MockRegistry {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_thread = Arc::clone(&requests);
     let stop = Arc::new(AtomicBool::new(false));
     let stop_thread = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
@@ -123,6 +154,7 @@ fn serve_registry(
             let _ = stream.set_nonblocking(false);
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).unwrap_or(0);
+            requests_thread.fetch_add(1, Ordering::SeqCst);
             let req = String::from_utf8_lossy(&buf[..n]);
             let path = req
                 .lines()
@@ -140,7 +172,12 @@ fn serve_registry(
             let _ = stream.write_all(reply.as_bytes());
         }
     });
-    (format!("http://{addr}"), stop, handle)
+    MockRegistry {
+        url: format!("http://{addr}"),
+        requests,
+        stop,
+        server: Some(handle),
+    }
 }
 fn write_unbound_pkg(
     store: &Path,

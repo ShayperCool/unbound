@@ -220,12 +220,13 @@ fn feature_reconcile_converges_without_alternating_on_self_upgrading_cycle() {
         "/com.probe.member".into(),
         r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
     );
-    let (registry, stop, server) = serve_registry(responses);
+    let registry = serve_registry(responses);
     let project = root.join("project");
     write(
         &project.join("Packages/manifest.json"),
         &format!(
-            r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.root":"1.0.0"}}}}"#
+            r#"{{"scopedRegistries":[{{"name":"test","url":"{}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.root":"1.0.0"}}}}"#,
+            registry.url
         ),
     );
     let data = root.join("Data");
@@ -288,9 +289,10 @@ fn feature_reconcile_converges_without_alternating_on_self_upgrading_cycle() {
         builtin_feature_defaults: true,
         ..PackageResolutionRules::default()
     };
-    let resolution = resolve(&project, &install, rules).unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = server.join();
+    let resolution =
+        resolve_with_offline(&project, &install, rules, &PackagePolicy::default(), false).unwrap();
+    assert!(registry.requests() > 0);
+    drop(registry);
     let selected = versions(&resolution);
     assert_eq!(
         selected.get("com.probe.cycle").map(String::as_str),
@@ -312,12 +314,13 @@ fn feature_lock_refuses_to_write_default_when_registry_lookup_fails() {
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&root);
-    let (registry, stop, server) = serve_registry(BTreeMap::new());
+    let registry = serve_registry(BTreeMap::new());
     let project = root.join("project");
     write(
         &project.join("Packages/manifest.json"),
         &format!(
-            r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.member":"1.0.0"}}}}"#
+            r#"{{"scopedRegistries":[{{"name":"test","url":"{}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.member":"1.0.0"}}}}"#,
+            registry.url
         ),
     );
     let data = root.join("Data");
@@ -343,9 +346,13 @@ fn feature_lock_refuses_to_write_default_when_registry_lookup_fails() {
         builtin_feature_defaults: true,
         ..PackageResolutionRules::default()
     };
-    let resolution = resolve(&project, &install, rules).unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = server.join();
+    let resolution =
+        resolve_with_offline(&project, &install, rules, &PackagePolicy::default(), false).unwrap();
+    assert!(
+        registry.requests() > 0,
+        "test must query the mock registry to exercise lookup failure"
+    );
+    drop(registry);
     assert!(resolution.missing.is_empty());
     assert!(resolution.inexact.is_empty());
     let err = lock_text(&project, &resolution.packages, &resolution.feature_lock)
@@ -374,12 +381,13 @@ fn feature_reconcile_does_not_memoize_missing_candidates_hiding_later_fallback()
         "/com.probe.member".into(),
         r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
     );
-    let (registry, stop, server) = serve_registry(responses);
+    let registry = serve_registry(responses);
     let project = root.join("project");
     write(
         &project.join("Packages/manifest.json"),
         &format!(
-            r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.mid":"1.0.0","com.probe.zzz":"1.0.0"}}}}"#
+            r#"{{"scopedRegistries":[{{"name":"test","url":"{}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.probe.mid":"1.0.0","com.probe.zzz":"1.0.0"}}}}"#,
+            registry.url
         ),
     );
     let data = root.join("Data");
@@ -437,13 +445,94 @@ fn feature_reconcile_does_not_memoize_missing_candidates_hiding_later_fallback()
         builtin_feature_defaults: true,
         ..PackageResolutionRules::default()
     };
-    let resolution = resolve(&project, &install, rules).unwrap();
-    stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = server.join();
+    let resolution =
+        resolve_with_offline(&project, &install, rules, &PackagePolicy::default(), false).unwrap();
+    assert!(registry.requests() > 0);
+    drop(registry);
     let _ = std::fs::remove_dir_all(&store_entry);
     let _ = std::fs::remove_dir_all(&root);
     let selected = versions(&resolution);
     assert_eq!(selected.get(&late).map(String::as_str), Some("2.0.0"));
     assert!(resolution.missing.is_empty());
     assert!(resolution.inexact.contains(&(late, "1.0.0".to_string())));
+}
+
+#[test]
+fn offline_mode_skips_feature_registry_lookup_and_package_downloads() {
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!(
+        "unbound-feature-offline-{pid}-{:?}",
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    let uncached = format!("com.probe.uncached-{pid}");
+    let mut responses = BTreeMap::new();
+    responses.insert(
+        "/com.probe.member".into(),
+        r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
+    );
+    let registry = serve_registry(responses);
+    let project = root.join("project");
+    write(
+        &project.join("Packages/manifest.json"),
+        &format!(
+            r#"{{"scopedRegistries":[{{"name":"test","url":"{}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","{uncached}":"1.0.0"}}}}"#,
+            registry.url
+        ),
+    );
+    let data = root.join("Data");
+    write(
+        &data.join("Resources/PackageManager/BuiltInPackages/com.probe.feature/package.json"),
+        r#"{"name":"com.probe.feature","type":"feature","version":"1.0.0","dependencies":{"com.probe.member":"default"}}"#,
+    );
+    write(
+        &data.join("Resources/PackageManager/Editor/manifest.json"),
+        r#"{"packages":{"com.probe.member":{"version":"1.0.0"}}}"#,
+    );
+    package(
+        &project.join("Library/PackageCache/com.probe.member@1.0.0"),
+        "com.probe.member",
+        "1.0.0",
+        "",
+    );
+    let install = UnityInstall {
+        data,
+        version: UnityVersion::new(6000, 0, 71),
+    };
+    let rules = PackageResolutionRules {
+        builtin_feature_defaults: true,
+        ..PackageResolutionRules::default()
+    };
+
+    // Offline must never contact the registry for feature defaults or uncached downloads.
+    let offline =
+        resolve_with_offline(&project, &install, rules, &PackagePolicy::default(), true).unwrap();
+    assert_eq!(
+        registry.requests(),
+        0,
+        "offline resolution must not send HTTP requests to scoped registries"
+    );
+    assert!(
+        !offline
+            .feature_lock
+            .recommendations
+            .contains_key("com.probe.member")
+    );
+    assert!(offline.missing.iter().any(|(name, _, _)| name == &uncached));
+
+    // Control: the exact same project contacts the registry when online (both feature lookup
+    // and uncached package lookup).
+    let online =
+        resolve_with_offline(&project, &install, rules, &PackagePolicy::default(), false).unwrap();
+    assert!(registry.requests() >= 2);
+    assert_eq!(
+        online
+            .feature_lock
+            .recommendations
+            .get("com.probe.member")
+            .map(String::as_str),
+        Some("1.0.0")
+    );
+    drop(registry);
+    let _ = std::fs::remove_dir_all(&root);
 }

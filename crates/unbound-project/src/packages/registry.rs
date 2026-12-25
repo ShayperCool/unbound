@@ -29,18 +29,19 @@ pub(super) fn unpack_bundled(
 
 /// `name@version` downloaded from `registry` (an npm registry: the package's document names its
 /// tarball) and unpacked into the store; None when the registry does not have that version.
-/// `UNBOUND_OFFLINE` forbids the download.
+/// `offline` (`UNBOUND_OFFLINE`) forbids the download.
 pub(super) fn download_package(
     registry: &str,
     store: &Path,
     name: &str,
     version: &str,
+    offline: bool,
 ) -> Result<Option<PathBuf>> {
     let root = store.join(format!("{name}@{version}"));
     if read_package_json(&root).is_some_and(|json| json.name == name && json.version == version) {
         return Ok(Some(root));
     }
-    if std::env::var_os("UNBOUND_OFFLINE").is_some() {
+    if offline {
         return Ok(None);
     }
     let credentials = crate::upm_config::user();

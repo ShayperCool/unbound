@@ -493,7 +493,7 @@ fn mixed_provider_never_resolves_both_unity_and_unbound_replacements() {
             "/com.probe.member".into(),
             r#"{"versions":{"1.0.0":{"unity":"6000.0"}}}"#.into(),
         );
-        let (registry, stop, server) = serve_registry(responses);
+        let registry = serve_registry(responses);
         let project = root.join("case9");
         let data = root.join("case9-data");
         write(
@@ -532,7 +532,8 @@ fn mixed_provider_never_resolves_both_unity_and_unbound_replacements() {
         write(
             &project.join("Packages/manifest.json"),
             &format!(
-                r#"{{"scopedRegistries":[{{"name":"test","url":"{registry}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.unity.alpha":"1.0.0"}}}}"#
+                r#"{{"scopedRegistries":[{{"name":"test","url":"{}","scopes":["com.probe"]}}],"dependencies":{{"com.probe.feature":"1.0.0","com.unity.alpha":"1.0.0"}}}}"#,
+                registry.url
             ),
         );
         let case9_install = UnityInstall {
@@ -550,9 +551,13 @@ fn mixed_provider_never_resolves_both_unity_and_unbound_replacements() {
             builtin_feature_defaults: true,
             ..PackageResolutionRules::default()
         };
-        let res = resolve_with_policy(&project, &case9_install, rules, &policy).unwrap();
-        stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = server.join();
+        let res = resolve_with_offline(&project, &case9_install, rules, &policy, false).unwrap();
+        assert!(
+            registry.requests() > 0,
+            "case9 must resolve com.probe.member from mock registry so feature reconciliation runs"
+        );
+        drop(registry);
+        assert!(res.packages.iter().any(|p| p.name == "com.probe.member"));
         assert!(res.packages.iter().any(|p| p.name == "com.unbound.alpha"));
         assert!(res.packages.iter().any(|p| p.name == "com.unity.beta"));
         assert!(

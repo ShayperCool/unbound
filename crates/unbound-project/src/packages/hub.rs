@@ -132,13 +132,15 @@ pub fn preview(
     check: &dyn Fn(&str) -> Result<()>,
 ) -> Result<Preview> {
     let project = crate::canonical(project)?;
+    let offline = std::env::var_os("UNBOUND_OFFLINE").is_some();
     let plan = Planning {
         candidates,
         check,
+        offline,
         metadata: RefCell::default(),
         notices: RefCell::default(),
     };
-    let resolution = resolve_inner(&project, install, rules, policy, Some(&plan), None)?;
+    let resolution = resolve_inner(&project, install, rules, policy, Some(&plan), None, offline)?;
     let allowed = plan.notices.into_inner();
     let grants: BTreeSet<_> = allowed.keys().cloned().collect();
     let mut unity: Vec<Notice> = allowed.into_values().collect();
@@ -197,6 +199,7 @@ pub fn preview(
 pub(super) struct Planning<'a> {
     candidates: &'a [Candidate],
     check: &'a dyn Fn(&str) -> Result<()>,
+    offline: bool,
     metadata: RefCell<HashMap<PathBuf, BTreeMap<String, String>>>,
     pub(super) notices: RefCell<BTreeMap<String, Notice>>,
 }
@@ -279,7 +282,7 @@ impl Planning<'_> {
             }
         } else if kind == PackageSource::Registry && expand {
             anyhow::ensure!(
-                std::env::var_os("UNBOUND_OFFLINE").is_none(),
+                !self.offline,
                 "Offline and missing metadata for {name}@{version}"
             );
             let doc = registry_document(registry, name, crate::upm_config::user())?
@@ -555,7 +558,15 @@ mod tests {
             ..Default::default()
         };
         let launch = |grants: &BTreeSet<String>| {
-            resolve_inner(&a.root, &a.install, a.rules, &policy, None, Some(grants))
+            resolve_inner(
+                &a.root,
+                &a.install,
+                a.rules,
+                &policy,
+                None,
+                Some(grants),
+                true,
+            )
         };
         assert!(
             launch(&BTreeSet::new())
@@ -600,7 +611,8 @@ mod tests {
                 s.rules,
                 &PackagePolicy::default(),
                 None,
-                Some(&previous.grants)
+                Some(&previous.grants),
+                true,
             )
             .is_err()
         );
