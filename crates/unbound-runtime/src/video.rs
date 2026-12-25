@@ -199,23 +199,59 @@ impl VideoPipe for FfmpegPipe {
     }
 }
 
+type ActiveChildSlot = Mutex<Option<(u64, Child)>>;
+
 type PipeOpener = Arc<
-    dyn Fn(&str, i64, f64, AlphaDecoder, &Mutex<Option<Child>>) -> Result<Box<dyn VideoPipe>>
+    dyn Fn(&str, i64, f64, AlphaDecoder, u64, &ActiveChildSlot) -> Result<Box<dyn VideoPipe>>
         + Send
         + Sync,
 >;
 
-fn kill_and_wait_child(slot: &Mutex<Option<Child>>) {
+fn kill_and_wait_child(slot: &ActiveChildSlot) {
     let child = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(mut child) = child {
+    if let Some((_, mut child)) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Kills and reaps any active child spawned for a generation strictly older than `before_gen`.
+/// Prevents a seek race where the caller's post-bump cleanup would otherwise kill the newly
+/// spawned child of `before_gen`.
+fn kill_and_wait_child_before(slot: &ActiveChildSlot, before_gen: u64) {
+    let child = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(g, _)| *g < before_gen) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, mut child)) = child {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+/// Kills and reaps the active child only if it belongs to `generation`.
+fn kill_and_wait_child_matching(slot: &ActiveChildSlot, generation: u64) {
+    let child = {
+        let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|(g, _)| *g == generation) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some((_, mut child)) = child {
         let _ = child.kill();
         let _ = child.wait();
     }
 }
 
 fn ffmpeg_pipe_opener() -> PipeOpener {
-    Arc::new(|path, frame, fps, alpha, active_child| {
-        kill_and_wait_child(active_child);
+    Arc::new(|path, frame, fps, alpha, generation, active_child| {
+        kill_and_wait_child_before(active_child, generation);
         let time = frame.max(0) as f64 / fps.max(1e-6);
         let mut command = Command::new("ffmpeg");
         command.args(["-v", "error", "-nostdin", "-ss", &format!("{time:.6}")]);
@@ -241,8 +277,8 @@ fn ffmpeg_pipe_opener() -> PipeOpener {
         let displaced = active_child
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(child);
-        if let Some(mut old) = displaced {
+            .replace((generation, child));
+        if let Some((_, mut old)) = displaced {
             let _ = old.kill();
             let _ = old.wait();
         }
@@ -256,6 +292,9 @@ struct DecoderShared {
     generation: u64,
     /// Pending start/seek frame requested by the caller.
     seek_target: Option<i64>,
+    /// Generation and start frame currently being opened by the worker outside `shared`.
+    /// Prevents a spurious `Condvar::wait` wakeup in `frame()` from cancelling an in-progress open.
+    opening: Option<(u64, i64)>,
     /// Generation the background reader is currently streaming.
     active_gen: u64,
     /// Next frame index the active pipe is expected to emit.
@@ -297,15 +336,24 @@ struct DecoderInner {
     opener: PipeOpener,
     shared: Mutex<DecoderShared>,
     cv: Condvar,
-    /// Active `ffmpeg` child stored separately from `shared` so shutdown/seek can kill & reap it
-    /// immediately to unblock a pending `read_exact` without holding `shared`.
-    active_child: Mutex<Option<Child>>,
+    /// Active `(generation, Child)` stored separately from `shared` so shutdown/seek can kill &
+    /// reap superseded children immediately to unblock a pending `read_exact` without holding
+    /// `shared`, while never killing a newer generation's freshly spawned child.
+    active_child: ActiveChildSlot,
     shutdown: AtomicBool,
 }
 
 impl DecoderInner {
     fn kill_active_child(&self) {
         kill_and_wait_child(&self.active_child);
+    }
+
+    fn kill_child_before(&self, before_gen: u64) {
+        kill_and_wait_child_before(&self.active_child, before_gen);
+    }
+
+    fn kill_child_matching(&self, generation: u64) {
+        kill_and_wait_child_matching(&self.active_child, generation);
     }
 
     fn worker_loop(self: Arc<Self>) {
@@ -326,11 +374,12 @@ impl DecoderInner {
                 {
                     let target = shared.seek_target.take();
                     let generation = shared.generation;
+                    shared.opening = target.map(|t| (generation, t));
                     shared.recycle_ready(self.frame_bytes);
                     shared.pipe_running = false;
                     drop(shared);
                     pipe = None;
-                    self.kill_active_child();
+                    self.kill_child_before(generation);
                     if self.shutdown.load(Ordering::SeqCst) {
                         break;
                     }
@@ -340,22 +389,26 @@ impl DecoderInner {
                             start_frame,
                             self.fps,
                             self.alpha,
+                            generation,
                             &self.active_child,
                         ) {
                             Ok(new_pipe) => {
                                 if self.shutdown.load(Ordering::SeqCst) {
                                     drop(new_pipe);
-                                    self.kill_active_child();
+                                    self.kill_child_matching(generation);
                                     break;
                                 }
                                 let mut shared =
                                     self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                if shared.opening.is_some_and(|(g, _)| g == generation) {
+                                    shared.opening = None;
+                                }
                                 if shared.generation != generation
                                     || self.shutdown.load(Ordering::SeqCst)
                                 {
                                     drop(shared);
                                     drop(new_pipe);
-                                    self.kill_active_child();
+                                    self.kill_child_matching(generation);
                                     continue;
                                 }
                                 pipe = Some(new_pipe);
@@ -371,6 +424,9 @@ impl DecoderInner {
                             Err(err) => {
                                 let mut shared =
                                     self.shared.lock().unwrap_or_else(|e| e.into_inner());
+                                if shared.opening.is_some_and(|(g, _)| g == generation) {
+                                    shared.opening = None;
+                                }
                                 if shared.generation == generation {
                                     shared.active_gen = generation;
                                     shared.pipe_running = false;
@@ -400,7 +456,7 @@ impl DecoderInner {
                     shared.recycle(buf, self.frame_bytes);
                     drop(shared);
                     pipe = None;
-                    self.kill_active_child();
+                    self.kill_child_matching(pipe_gen);
                     continue;
                 }
                 shared.ready.push_back((pipe_next, buf));
@@ -409,7 +465,7 @@ impl DecoderInner {
                 self.cv.notify_all();
             } else {
                 pipe = None;
-                self.kill_active_child();
+                self.kill_child_matching(pipe_gen);
                 let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                 shared.recycle(buf, self.frame_bytes);
                 if shared.generation == pipe_gen {
@@ -464,18 +520,18 @@ impl Decoder {
         }
     }
 
-    fn ensure_worker_started(&self) {
+    fn ensure_worker_started(&self) -> Result<()> {
         let mut slot = self.worker.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some() || self.inner.shutdown.load(Ordering::SeqCst) {
-            return;
+            return Ok(());
         }
         let inner = self.inner.clone();
-        if let Ok(handle) = std::thread::Builder::new()
+        let handle = std::thread::Builder::new()
             .name("unbound-video-decode".into())
             .spawn(move || inner.worker_loop())
-        {
-            *slot = Some(handle);
-        }
+            .context("spawning background video decoder thread")?;
+        *slot = Some(handle);
+        Ok(())
     }
 
     fn shutdown(&self) {
@@ -515,7 +571,10 @@ impl Decoder {
     /// past the end. Served from the background reader's prefetch queue with pooled buffers so
     /// sequential frames never block on `ffmpeg` or allocate ~12 MB raw buffers per frame.
     fn frame(&self, n: i64) -> Result<Option<Vec<u8>>> {
-        self.ensure_worker_started();
+        if n < 0 {
+            return Ok(None);
+        }
+        self.ensure_worker_started()?;
         let mut shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if self.inner.shutdown.load(Ordering::SeqCst) {
@@ -550,12 +609,13 @@ impl Decoder {
                     }
                     // `idx > n`: caller sought backwards past the buffered window; restart pipe.
                     shared.generation += 1;
+                    let new_gen = shared.generation;
                     shared.seek_target = Some(n);
                     shared.recycle_ready(self.inner.frame_bytes);
                     shared.eof_gen = None;
                     shared.error = None;
                     drop(shared);
-                    self.inner.kill_active_child();
+                    self.inner.kill_child_before(new_gen);
                     shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
                     self.inner.cv.notify_all();
                     continue;
@@ -577,11 +637,12 @@ impl Decoder {
                     let ahead = n - shared.stream_next;
                     if ahead < 0 || ahead as f64 > self.inner.fps * 2.0 {
                         shared.generation += 1;
+                        let new_gen = shared.generation;
                         shared.seek_target = Some(n);
                         shared.eof_gen = None;
                         shared.error = None;
                         drop(shared);
-                        self.inner.kill_active_child();
+                        self.inner.kill_child_before(new_gen);
                         shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
                         self.inner.cv.notify_all();
                         continue;
@@ -596,12 +657,20 @@ impl Decoder {
                     continue;
                 }
             } else if shared.seek_target.is_none() {
-                shared.generation += 1;
-                shared.seek_target = Some(n);
-                shared.eof_gen = None;
-                shared.error = None;
-                self.inner.cv.notify_all();
-                continue;
+                // If the worker is already opening the exact `(generation, n)` we want, keep
+                // waiting instead of cancelling the in-progress open on a spurious wakeup.
+                if shared.opening != Some((shared.generation, n)) {
+                    shared.generation += 1;
+                    let new_gen = shared.generation;
+                    shared.seek_target = Some(n);
+                    shared.eof_gen = None;
+                    shared.error = None;
+                    drop(shared);
+                    self.inner.kill_child_before(new_gen);
+                    shared = self.inner.shared.lock().unwrap_or_else(|e| e.into_inner());
+                    self.inner.cv.notify_all();
+                    continue;
+                }
             }
             shared = self
                 .inner
@@ -1119,7 +1188,7 @@ mod tests {
 
         let opens = Arc::new(AtomicUsize::new(0));
         let opens_clone = opens.clone();
-        let opener: PipeOpener = Arc::new(move |_, start, _, _, _| {
+        let opener: PipeOpener = Arc::new(move |_, start, _, _, _, _| {
             opens_clone.fetch_add(1, Ordering::Relaxed);
             Ok(Box::new(SyntheticPipe {
                 cursor: start.max(0),
@@ -1136,6 +1205,10 @@ mod tests {
             AlphaDecoder::Default,
             opener,
         ));
+
+        // Negative frame indices return Ok(None) immediately without spawning or livelocking.
+        assert!(decoder.frame(-1).unwrap().is_none());
+        assert_eq!(opens.load(Ordering::Relaxed), 0);
 
         // Stream 24 sequential frames and verify raw buffer pointers stay within the bounded pool
         // (no per-frame heap allocation once warmed).
@@ -1163,11 +1236,78 @@ mod tests {
         assert!(decoder.frame(30).unwrap().is_none());
         decoder.shutdown();
 
+        // Spurious condvar wakeup while `opener` is still running must NOT cancel and respawn.
+        let open_started = Arc::new((Mutex::new(false), Condvar::new()));
+        let open_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let open_started_bg = open_started.clone();
+        let open_release_bg = open_release.clone();
+        let slow_open_count = Arc::new(AtomicUsize::new(0));
+        let slow_open_count_bg = slow_open_count.clone();
+        let slow_open_fn: PipeOpener = Arc::new(move |_, start, _, _, _, _| {
+            slow_open_count_bg.fetch_add(1, Ordering::Relaxed);
+            {
+                let (m, cv) = &*open_started_bg;
+                *m.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (m, cv) = &*open_release_bg;
+                let mut ok = m.lock().unwrap();
+                while !*ok {
+                    ok = cv.wait(ok).unwrap();
+                }
+            }
+            Ok(Box::new(SyntheticPipe {
+                cursor: start.max(0),
+                limit: 5,
+                gate: None,
+            }))
+        });
+        let slow_open_dec = Arc::new(Decoder::new(
+            "slow_open.webm".into(),
+            8,
+            8,
+            30.0,
+            AlphaDecoder::None,
+            slow_open_fn,
+        ));
+        let dec_for_thread = slow_open_dec.clone();
+        let wait_thread = std::thread::spawn(move || dec_for_thread.frame(0));
+        {
+            let (m, cv) = &*open_started;
+            let mut started = m.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+        // Trigger spurious wakeups on `cv` while `opener` is blocked.
+        for _ in 0..5 {
+            slow_open_dec.inner.cv.notify_all();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        {
+            let (m, cv) = &*open_release;
+            *m.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let first_buf = wait_thread
+            .join()
+            .unwrap()
+            .unwrap()
+            .expect("expected frame 0");
+        assert_eq!(first_buf[0], 0);
+        assert_eq!(
+            slow_open_count.load(Ordering::Relaxed),
+            1,
+            "spurious wakeups during pipe open must not cancel and respawn the opener"
+        );
+        slow_open_dec.shutdown();
+
         // Concurrency test: while Decoder A is blocked in its background reader, global `decoders()`
         // map lock is completely uncontended so Decoder B can be inserted, looked up, and closed.
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
         let gate_clone = gate.clone();
-        let slow_opener: PipeOpener = Arc::new(move |_, start, _, _, _| {
+        let slow_opener: PipeOpener = Arc::new(move |_, start, _, _, _, _| {
             Ok(Box::new(SyntheticPipe {
                 cursor: start.max(0),
                 limit: 5,
@@ -1232,7 +1372,7 @@ mod tests {
         let pid_out = child_pid.clone();
         // Spawn a real subprocess (`sleep 60`) with stdout piped so `read_exact` blocks until
         // `Decoder::shutdown` kills and reaps the child.
-        let opener: PipeOpener = Arc::new(move |_, _, _, _, active_child| {
+        let opener: PipeOpener = Arc::new(move |_, _, _, _, generation, active_child| {
             let mut child = Command::new("sleep")
                 .arg("60")
                 .stdin(Stdio::null())
@@ -1241,7 +1381,7 @@ mod tests {
                 .spawn()?;
             pid_out.store(u64::from(child.id()), Ordering::SeqCst);
             let stdout = child.stdout.take().context("no stdout")?;
-            *active_child.lock().unwrap() = Some(child);
+            *active_child.lock().unwrap() = Some((generation, child));
             Ok(Box::new(FfmpegPipe { stdout }))
         });
 
