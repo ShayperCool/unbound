@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 31;
+const PRECOMPILE_CACHE_VERSION: u32 = 32;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -1312,7 +1312,7 @@ fn build_candidate_keyword_sets_with_profile(
     let mut base_sets: Vec<Vec<String>> = vec![Vec::new()];
     let mut base_seen: HashSet<Vec<String>> = HashSet::new();
     base_seen.insert(Vec::new());
-    for m in material_sets.iter().take(12) {
+    for m in material_sets.iter().take(24) {
         let mut norm = m.clone();
         norm.sort();
         norm.dedup();
@@ -1340,16 +1340,29 @@ fn build_candidate_keyword_sets_with_profile(
 
     let mut dynamic_extras: Vec<&[&str]> = Vec::new();
     if is_ui {
+        dynamic_extras.push(&["FOG_LINEAR"]);
+        dynamic_extras.push(&["PIXELSNAP_ON"]);
         dynamic_extras.push(&["UNITY_UI_CLIP_RECT"]);
         dynamic_extras.push(&["UNITY_UI_ALPHACLIP"]);
         dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP"]);
+        dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "FOG_LINEAR"]);
+        dynamic_extras.push(&["UNITY_UI_ALPHACLIP", "FOG_LINEAR"]);
+        dynamic_extras.push(&["UNITY_UI_CLIP_RECT", "UNITY_UI_ALPHACLIP", "FOG_LINEAR"]);
     }
     if shader_name.starts_with("TextMeshPro/") {
         dynamic_extras.push(&["OUTLINE_ON"]);
         dynamic_extras.push(&["UNDERLAY_ON"]);
         dynamic_extras.push(&["OUTLINE_ON", "UNDERLAY_ON"]);
+        dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON"]);
+        dynamic_extras.push(&["FOG_LINEAR", "UNDERLAY_ON"]);
+        dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON", "UNDERLAY_ON"]);
     }
     if mode_lower == "forwardbase" || mode_lower.is_empty() {
+        dynamic_extras.push(&["FOG_LINEAR"]);
+        dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_SCREEN"]);
+        if mode_lower.is_empty() {
+            dynamic_extras.push(&["PIXELSNAP_ON"]);
+        }
         dynamic_extras.push(&["DIRECTIONAL"]);
         dynamic_extras.push(&["DIRECTIONAL", "SHADOWS_SCREEN"]);
         dynamic_extras.push(&["DIRECTIONAL", "LIGHTMAP_ON"]);
@@ -1415,6 +1428,8 @@ fn build_candidate_keyword_sets_with_profile(
     if mode_lower == "shadowcaster" {
         dynamic_extras.push(&["SHADOWS_DEPTH"]);
         dynamic_extras.push(&["SHADOWS_CUBE"]);
+        dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_DEPTH"]);
+        dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_CUBE"]);
         if has_urp {
             dynamic_extras.push(&["_CASTING_PUNCTUAL_LIGHT_SHADOW"]);
         }
@@ -1736,6 +1751,10 @@ fn build_candidate_keyword_sets_with_profile(
                 "_RENDER_PASS_ENABLED",
             ]);
         }
+        if mode_lower == "srpdefaultunlit" {
+            dynamic_extras.push(&["FOG_LINEAR"]);
+            dynamic_extras.push(&["FOG_EXP2"]);
+        }
         if mode_lower == "universalforward"
             || mode_lower == "universalforwardonly"
             || mode_lower == "universal2d"
@@ -1910,6 +1929,7 @@ fn build_candidate_keyword_sets_with_profile(
                 "FOG_LINEAR",
             ]);
             if mode_lower == "universal2d" {
+                dynamic_extras.push(&["PIXELSNAP_ON"]);
                 // URP 2D Light2D blend-style channel combinations (4 blend styles, bitmask 1..15).
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_0"]);
                 dynamic_extras.push(&["USE_SHAPE_LIGHT_TYPE_1"]);
@@ -3743,6 +3763,88 @@ GraphicsSettings:
         let ui_sets = build_candidate_keyword_sets("UI/Default", None, &[], false);
         assert!(!ui_sets.contains(&vec!["UNDERLAY_ON".to_string()]));
         assert!(!ui_sets.contains(&vec!["OUTLINE_ON".to_string()]));
+    }
+
+    #[test]
+    fn fog_shadows_ui_tmp_and_custom_sprite_variants_are_collected_without_blowup() {
+        // Built-in RP Standard: ShadowCaster and ForwardBase with FOG_LINEAR + shadows + material keywords.
+        let std_mats = vec![vec![
+            "_GLOSSYREFLECTIONS_OFF".to_string(),
+            "_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A".to_string(),
+        ]];
+        let std_shadow =
+            build_candidate_keyword_sets("Standard", Some("ShadowCaster"), &std_mats, false);
+        assert!(std_shadow.contains(&vec!["FOG_LINEAR".to_string(), "SHADOWS_DEPTH".to_string(),]));
+        assert!(std_shadow.contains(&vec![
+            "FOG_LINEAR".to_string(),
+            "SHADOWS_DEPTH".to_string(),
+            "_GLOSSYREFLECTIONS_OFF".to_string(),
+            "_SMOOTHNESS_TEXTURE_ALBEDO_CHANNEL_A".to_string(),
+        ]));
+        assert!(
+            std_shadow.len() < 64,
+            "ShadowCaster candidate count blew up: {}",
+            std_shadow.len()
+        );
+
+        let std_fwd =
+            build_candidate_keyword_sets("Standard", Some("ForwardBase"), &std_mats, false);
+        assert!(std_fwd.contains(&vec![
+            "FOG_LINEAR".to_string(),
+            "SHADOWS_SCREEN".to_string(),
+        ]));
+
+        // UI/Default & TextMeshPro/Distance Field with FOG_LINEAR.
+        let ui_sets = build_candidate_keyword_sets("UI/Default", None, &[], false);
+        assert!(ui_sets.contains(&vec!["FOG_LINEAR".to_string()]));
+
+        let tmp_sets = build_candidate_keyword_sets("TextMeshPro/Distance Field", None, &[], false);
+        assert!(tmp_sets.contains(&vec!["FOG_LINEAR".to_string(), "UNDERLAY_ON".to_string(),]));
+
+        // Custom URP shader with SRPDefaultUnlit + material keywords + FOG_LINEAR.
+        let custom_mats = vec![
+            vec!["_DISABLE_DEPTH_TEX".to_string()],
+            vec![
+                "_DISABLE_DEPTH_TEX".to_string(),
+                "_SHARP_INERSECTION".to_string(),
+            ],
+            vec![
+                "_SHARP_INERSECTION".to_string(),
+                "_SMOOTH_INTERSECTION".to_string(),
+            ],
+        ];
+        let custom_urp = build_candidate_keyword_sets(
+            "Custom/WaterEffect",
+            Some("SRPDefaultUnlit"),
+            &custom_mats,
+            true,
+        );
+        assert!(custom_urp.contains(&vec!["FOG_LINEAR".to_string()]));
+        assert!(custom_urp.contains(&vec!["_DISABLE_DEPTH_TEX".to_string()]));
+        assert!(custom_urp.contains(&vec![
+            "_DISABLE_DEPTH_TEX".to_string(),
+            "_SHARP_INERSECTION".to_string(),
+        ]));
+        assert!(custom_urp.contains(&vec![
+            "_SHARP_INERSECTION".to_string(),
+            "_SMOOTH_INTERSECTION".to_string(),
+        ]));
+        assert!(custom_urp.contains(&vec![
+            "FOG_LINEAR".to_string(),
+            "_DISABLE_DEPTH_TEX".to_string(),
+        ]));
+        assert!(
+            custom_urp.len() < 64,
+            "Custom URP candidate count blew up: {}",
+            custom_urp.len()
+        );
+
+        // Custom Sprite shader (untagged pass or Universal2D) gets PIXELSNAP_ON.
+        let custom_sprite = build_candidate_keyword_sets("Custom/MySprite", None, &[], false);
+        assert!(custom_sprite.contains(&vec!["PIXELSNAP_ON".to_string()]));
+        let custom_sprite_2d =
+            build_candidate_keyword_sets("Custom/MySprite", Some("Universal2D"), &[], true);
+        assert!(custom_sprite_2d.contains(&vec!["PIXELSNAP_ON".to_string()]));
     }
 
     #[test]
