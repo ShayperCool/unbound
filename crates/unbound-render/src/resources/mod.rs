@@ -18,16 +18,17 @@ pub use formats::{
 };
 pub use mesh::{
     COLOR_UNORM8_VERTEX_ATTRIBUTES, COLOR_VERTEX_ATTRIBUTES, ColorVertex, EXTRA_VERTEX_ATTRIBUTES,
-    ExtraVertex, GpuMesh, NT_VERTEX_ATTRIBUTES, NormalTangentVertex, POS_VERTEX_ATTRIBUTES,
-    PositionVertex, SECTION_ABSENT, SubMesh, Topology, UV0_VERTEX_ATTRIBUTES,
-    UV1_VERTEX_ATTRIBUTES, UV2_VERTEX_ATTRIBUTES, UV3_VERTEX_ATTRIBUTES, Uv0Vertex,
-    VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_COLOR, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
+    ExtraVertex, GpuMesh, GpuMeshBuffers, NT_VERTEX_ATTRIBUTES, NormalTangentVertex,
+    POS_VERTEX_ATTRIBUTES, PositionVertex, SECTION_ABSENT, SubMesh, Topology,
+    UV0_VERTEX_ATTRIBUTES, UV1_VERTEX_ATTRIBUTES, UV2_VERTEX_ATTRIBUTES, UV3_VERTEX_ATTRIBUTES,
+    Uv0Vertex, VERTEX_STREAM_BASE_ALL, VERTEX_STREAM_COLOR, VERTEX_STREAM_EXTRA, VERTEX_STREAM_NT,
     VERTEX_STREAM_POS, VERTEX_STREAM_UV0, VERTEX_STREAM_UV1, VERTEX_STREAM_UV2, VERTEX_STREAM_UV3,
     Vertex, VertexSections, build_extra, build_mesh_indices_cow, build_mesh_soa,
-    color_unorm8_vertex_layout, color_vertex_layout, extra_vertex_layout, nt_vertex_layout,
-    pos_vertex_layout, uv0_vertex_layout, uv1_vertex_layout, uv2_vertex_layout, uv3_vertex_layout,
-    write_buffer, write_mesh_soa_into, write_mesh_soa_to_mapped, write_normal_tangent_section,
-    write_normal_tangent_section_raw, write_positions_section,
+    color_unorm8_vertex_layout, color_vertex_layout, compute_present_stream_mask,
+    extra_vertex_layout, nt_vertex_layout, pos_vertex_layout, uv0_vertex_layout, uv1_vertex_layout,
+    uv2_vertex_layout, uv3_vertex_layout, write_buffer, write_mesh_soa_into,
+    write_mesh_soa_to_mapped, write_normal_tangent_section, write_normal_tangent_section_raw,
+    write_positions_section,
 };
 pub use sampler::{
     STORED_DEPTH, SamplerKey, TEX2D_ARRAY, compare_function, create_sampler, depth_comparison_mode,

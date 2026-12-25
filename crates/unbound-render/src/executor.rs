@@ -285,32 +285,10 @@ struct MultiDrawBatch {
     total_indices: u64,
 }
 
-struct PlannedDraw {
-    bindings: DrawBindings,
-    vertex: wgpu::Buffer,
-    /// Section offsets of the split SoA attribute streams inside `vertex`.
-    vertex_sections: resources::VertexSections,
-    /// 8-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
-    vertex_stream_mask: u8,
-    /// Channels 4..7, for programs that read them.
-    extra: Option<wgpu::Buffer>,
-    index: wgpu::Buffer,
-    /// The mesh's 32-bit indices, or a buffer's 16-bit ones (`DrawIndices`).
-    index_format: wgpu::IndexFormat,
-    range: Range<u32>,
-    base_vertex: i32,
-    /// The vertex the vertex buffers are bound from, in place of a positive base vertex where
-    /// `SV_VertexID` leaves the base vertex out (`DeviceConventions::vertex_id_from_draw_start`).
-    first_bound_vertex: u32,
-    offset: u32,
-    stencil_ref: u32,
-    viewport: [f32; 4],
-    scissor: [u32; 4],
-    /// The compiled program: its id and the frame-buffer offsets of its uniform bindings.
-    program: (u32, compiled::DrawOffsets),
-    /// Instances drawn (SV_InstanceID 0..n).
-    instances: u32,
-    first_instance: u32,
+#[derive(Default)]
+struct PlannedDrawRare {
+    /// External index buffer overriding `mesh.index` (`Command::DrawIndices`).
+    override_index: Option<(wgpu::Buffer, wgpu::IndexFormat)>,
     /// Counts read on the GPU: the arguments buffer, its offset, whether indexed.
     indirect: Option<(wgpu::Buffer, u64, bool)>,
     /// Coalesced non-contiguous static-batched index ranges drawn from `multi_draw_indirect_buf`.
@@ -318,10 +296,72 @@ struct PlannedDraw {
     /// A BatchRendererGroup draw's instance data window, copied into its uniform block before
     /// the draw (uniform buffer mode, [`super::dots::window`]).
     window: Option<WindowCopy>,
+    /// Optional Frame Debugger metadata; `None` whenever Frame Debugger is disabled (zero allocs).
+    debug_meta: Option<crate::frame_debugger::FrameDebugDrawMeta>,
+}
+
+struct PlannedDraw {
+    bindings: DrawBindings,
+    /// Shared immutable GPU vertex/index buffers and section offsets for the mesh version.
+    mesh: Arc<resources::GpuMeshBuffers>,
+    /// Rare per-draw fields (indirect args, multi-draw, DOTS window, override indices, frame debug)
+    /// boxed out-of-line so ordinary draws stay compact in L1/L2 cache.
+    rare: Option<Box<PlannedDrawRare>>,
+    /// The compiled program: its id and the frame-buffer offsets of its uniform bindings.
+    program: (u32, compiled::DrawOffsets),
+    viewport: [f32; 4],
+    scissor: [u32; 4],
+    range: Range<u32>,
+    base_vertex: i32,
+    /// The vertex the vertex buffers are bound from, in place of a positive base vertex where
+    /// `SV_VertexID` leaves the base vertex out (`DeviceConventions::vertex_id_from_draw_start`).
+    first_bound_vertex: u32,
+    offset: u32,
+    stencil_ref: u32,
+    /// Instances drawn (SV_InstanceID 0..n).
+    instances: u32,
+    first_instance: u32,
+    /// 8-bit `VERTEX_STREAM_*` mask of streams declared by `pipeline`.
+    vertex_stream_mask: u8,
     /// Whether this draw's program binds a writable storage buffer (false on SRP cache hits).
     writes_buffers: bool,
-    /// Optional Frame Debugger metadata; `None` whenever Frame Debugger is disabled (zero allocs).
-    debug_meta: Option<Box<crate::frame_debugger::FrameDebugDrawMeta>>,
+}
+
+impl PlannedDraw {
+    #[inline]
+    fn rare_mut(&mut self) -> &mut PlannedDrawRare {
+        self.rare
+            .get_or_insert_with(|| Box::new(PlannedDrawRare::default()))
+    }
+
+    #[inline]
+    fn has_indirect(&self) -> bool {
+        self.rare.as_ref().is_some_and(|r| r.indirect.is_some())
+    }
+
+    #[inline]
+    fn take_window(&mut self) -> Option<WindowCopy> {
+        self.rare.as_mut().and_then(|r| r.window.take())
+    }
+
+    #[inline]
+    fn set_indirect(&mut self, indirect: Option<(wgpu::Buffer, u64, bool)>) {
+        if let Some(ind) = indirect {
+            self.rare_mut().indirect = Some(ind);
+        } else if let Some(r) = self.rare.as_mut() {
+            r.indirect = None;
+        }
+    }
+
+    #[inline]
+    fn set_multi_draw(&mut self, md: MultiDrawBatch) {
+        self.rare_mut().multi_draw = Some(md);
+    }
+
+    #[inline]
+    fn set_override_index(&mut self, index: wgpu::Buffer, format: wgpu::IndexFormat) {
+        self.rare_mut().override_index = Some((index, format));
+    }
 }
 
 /// What a draw plans, in its passes' order.

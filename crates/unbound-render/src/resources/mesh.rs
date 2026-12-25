@@ -1,5 +1,7 @@
 use crate::protocol::owned;
 use bytemuck::{Pod, Zeroable};
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// Compact split vertex streams stored in up to 7 contiguous 16-byte-aligned sections inside a
 /// single mesh vertex buffer (`Pos`, optional `Uv0`, `NormalTangent`, `Color` [Float32x4 or
@@ -192,14 +194,74 @@ pub struct SubMesh {
     pub topology: Topology,
 }
 
-pub struct GpuMesh {
+/// Computes the 8-bit `VERTEX_STREAM_*` mask of vertex attribute streams present in `sections`
+/// and optional `extra` buffer, for O(1) missing-stream checks on the draw hot path.
+#[inline]
+pub fn compute_present_stream_mask(sections: &VertexSections, has_extra: bool) -> u8 {
+    let mut mask = VERTEX_STREAM_POS;
+    if sections.uv0_offset != SECTION_ABSENT {
+        mask |= VERTEX_STREAM_UV0;
+    }
+    if sections.nt_offset != SECTION_ABSENT {
+        mask |= VERTEX_STREAM_NT;
+    }
+    if sections.color_offset != SECTION_ABSENT {
+        mask |= VERTEX_STREAM_COLOR;
+    }
+    if sections.uv1_offset != SECTION_ABSENT {
+        mask |= VERTEX_STREAM_UV1;
+    }
+    if sections.uv2_offset != SECTION_ABSENT {
+        mask |= VERTEX_STREAM_UV2;
+    }
+    if sections.uv3_offset != SECTION_ABSENT {
+        mask |= VERTEX_STREAM_UV3;
+    }
+    if has_extra {
+        mask |= VERTEX_STREAM_EXTRA;
+    }
+    mask
+}
+
+/// Immutable GPU buffer bundle for one mesh version, shared via `Arc` between `GpuMesh` and
+/// every `PlannedDraw` referencing it (1 atomic refcount instead of cloning 2–3 `wgpu::Buffer`
+/// handles and copying 72 B of `VertexSections` per draw).
+#[derive(Clone)]
+pub struct GpuMeshBuffers {
     pub vertex: wgpu::Buffer,
     /// Section offsets of the 7 split SoA attribute streams inside `vertex`.
     pub sections: VertexSections,
+    /// Bitmask of `VERTEX_STREAM_*` streams present in `vertex`/`extra`.
+    pub present_stream_mask: u8,
     /// Channels 4..7 (`ExtraVertex`), when the mesh has them.
     pub extra: Option<wgpu::Buffer>,
     pub index: wgpu::Buffer,
     pub index_format: wgpu::IndexFormat,
+}
+
+impl GpuMeshBuffers {
+    #[inline]
+    pub fn new(
+        vertex: wgpu::Buffer,
+        sections: VertexSections,
+        extra: Option<wgpu::Buffer>,
+        index: wgpu::Buffer,
+        index_format: wgpu::IndexFormat,
+    ) -> Self {
+        let present_stream_mask = compute_present_stream_mask(&sections, extra.is_some());
+        Self {
+            vertex,
+            sections,
+            present_stream_mask,
+            extra,
+            index,
+            index_format,
+        }
+    }
+}
+
+pub struct GpuMesh {
+    pub buffers: Arc<GpuMeshBuffers>,
     pub submeshes: Vec<SubMesh>,
     /// True when every vertex position is `(0, 0, 0)` (e.g. procedural stand-in meshes used by
     /// `CommandBuffer.DrawProcedural` / URP `Blitter`, which generate clip positions from
@@ -210,6 +272,15 @@ pub struct GpuMesh {
     pub index_pattern_tag: u64,
     /// Number of valid indices uploaded into `index` under `index_pattern_tag`.
     pub uploaded_index_count: u32,
+}
+
+impl Deref for GpuMesh {
+    type Target = GpuMeshBuffers;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.buffers
+    }
 }
 
 /// Packs a mesh's vertices into 4 contiguous SoA attribute sections inside `out_bytes`

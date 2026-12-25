@@ -191,7 +191,7 @@ impl UnityRenderer {
         multi_draw: Option<MultiDrawBatch>,
     ) {
         if let Some(md) = multi_draw
-            && d.indirect.is_none()
+            && !d.has_indirect()
             && d.base_vertex == 0
         {
             if d.instances != 1 || d.first_instance != 0 {
@@ -202,22 +202,21 @@ impl UnityRenderer {
                     self.batch.multi_draw_indirect_args[base + r * 5 + 4] = d.first_instance;
                 }
             }
-            d.multi_draw = Some(md);
+            d.set_multi_draw(md);
         }
     }
 
     /// A direct draw where `SV_VertexID` counts from the draw's first vertex
     /// ([`first_vertex_binding`]).
     pub(super) fn draw_from_first_vertex(&self, d: &mut PlannedDraw) {
-        if d.base_vertex == 0
-            || !self.gpu.conventions.vertex_id_from_draw_start
-            || d.indirect.is_some()
+        if d.base_vertex == 0 || !self.gpu.conventions.vertex_id_from_draw_start || d.has_indirect()
         {
             return;
         }
         let vertices = [
-            Some(u64::from(d.vertex_sections.vertices)),
-            d.extra
+            Some(u64::from(d.mesh.sections.vertices)),
+            d.mesh
+                .extra
                 .as_ref()
                 .map(|e| e.size() / size_of::<resources::ExtraVertex>() as u64),
         ]
@@ -681,27 +680,16 @@ impl UnityRenderer {
             *gpu_batch_fallback = true;
             return SimpleSrpResult::Miss;
         }
-        let vertex = mesh.vertex.clone();
-        let vertex_sections = mesh.sections;
-        let index = mesh.index.clone();
-        let mesh_index_format = mesh.index_format;
+        let mesh_buffers = Arc::clone(&mesh.buffers);
         let stream_mask = cached.vertex_stream_mask;
-        let extra_size =
-            u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
-        let extra = if cached.extra_vertex_inputs {
-            Some(mesh.extra.clone().unwrap_or_else(|| {
-                zero_extra_parts(&self.gpu.device, &mut self.resources.zero_extra, extra_size)
-            }))
-        } else {
-            None
-        };
         ensure_default_vertex_buffers(
             &self.gpu.device,
             &mut self.resources.zero_uv,
             &mut self.resources.default_nt,
             &mut self.resources.white_color,
+            &mut self.resources.zero_extra,
             stream_mask,
-            vertex_sections,
+            &mesh_buffers,
         );
         cached.last_frame = self.frame.frame_number;
         if cached.pending_batch != self.batch.batch_id {
@@ -1006,29 +994,28 @@ impl UnityRenderer {
             sub.start..sub.start + sub.count
         };
         let instances = instanced_batch.map_or(1, |(inst, _)| inst.count);
+        let rare = window.map(|w| {
+            Box::new(PlannedDrawRare {
+                window: Some(w),
+                ..PlannedDrawRare::default()
+            })
+        });
         SimpleSrpResult::Hit(PlannedDraw {
             bindings: DrawBindings::Srp(Arc::clone(&cached.bindings)),
-            vertex,
-            vertex_sections,
-            vertex_stream_mask: stream_mask,
-            extra,
-            index,
-            index_format: mesh_index_format,
-            range,
-            base_vertex: sub.base_vertex,
-            offset,
-            stencil_ref: cached.stencil_ref,
+            mesh: mesh_buffers,
+            rare,
+            program: (id, program_offsets),
             viewport,
             scissor,
-            program: (id, program_offsets),
+            range,
+            base_vertex: sub.base_vertex,
+            first_bound_vertex: 0,
+            offset,
+            stencil_ref: cached.stencil_ref,
             instances,
             first_instance: 0,
-            first_bound_vertex: 0,
-            indirect: None,
-            multi_draw: None,
-            window,
+            vertex_stream_mask: stream_mask,
             writes_buffers: false,
-            debug_meta: None,
         })
     }
 
@@ -1240,17 +1227,11 @@ impl UnityRenderer {
         if shape.count > 0 {
             sub.count = sub.count.min(shape.count);
         }
-        let (vertex, vertex_sections, index, mesh_index_format, all_positions_zero) = (
-            mesh.vertex.clone(),
-            mesh.sections,
-            mesh.index.clone(),
-            mesh.index_format,
-            mesh.all_positions_zero,
-        );
+        let (mesh_buffers, all_positions_zero) =
+            (Arc::clone(&mesh.buffers), mesh.all_positions_zero);
+        let vertex_sections = mesh_buffers.sections;
+        let mesh_index_format = mesh_buffers.index_format;
         let effective_index16 = shape.index16 || mesh_index_format == wgpu::IndexFormat::Uint16;
-        let has_mesh_extra = mesh.extra.is_some();
-        let extra_size =
-            u64::from(vertex_sections.vertices) * size_of::<resources::ExtraVertex>() as u64;
         let (viewport, viewport_scissor) = self.clamped_viewport_and_scissor(tw, th);
         if viewport[2] <= 0.0 || viewport[3] <= 0.0 {
             return None;
@@ -2056,19 +2037,6 @@ impl UnityRenderer {
                     }
                 }
             }
-            let extra = if self.shaders.compiled.program(id).extra_vertex_inputs {
-                Some(if has_mesh_extra {
-                    self.resources
-                        .meshes
-                        .get(&draw.mesh)
-                        .and_then(|m| m.extra.clone())
-                        .unwrap_or_else(|| self.zero_extra(extra_size))
-                } else {
-                    self.zero_extra(extra_size)
-                })
-            } else {
-                None
-            };
             // A program reading its color targets (framebuffer fetch, Metal) reads a copy of each
             // made right before the draw (`unbound_shaders::fetch`).
             let reads = self.shaders.compiled.program(id).framebuffer_fetch;
@@ -2780,7 +2748,6 @@ impl UnityRenderer {
                     stencil_ref,
                     main_handle,
                     mat_has_buffer_props,
-                    extra_vertex_inputs: self.shaders.compiled.program(id).extra_vertex_inputs,
                     vertex_stream_mask: self.shaders.compiled.vertex_stream_mask(id),
                     patch_control_points: self.shaders.compiled.patch_control_points(id),
                     declares_sprite_color: self.shaders.compiled.declares_sprite_color(id),
@@ -2830,7 +2797,7 @@ impl UnityRenderer {
                     .filter(|n| !n.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("Pass {pass_index}"));
-                Some(Box::new(crate::frame_debugger::FrameDebugDrawMeta {
+                Some(crate::frame_debugger::FrameDebugDrawMeta {
                     shader_name: resolved.shader.clone(),
                     pass_name,
                     light_mode: pass.program.light_mode.clone().unwrap_or_default(),
@@ -2848,7 +2815,7 @@ impl UnityRenderer {
                     stencil_enabled: eff_state.stencil.is_some(),
                     stencil_ref: eff_stencil_ref,
                     wireframe: self.state.wireframe || eff_state.wireframe,
-                }))
+                })
             } else {
                 None
             };
@@ -2858,24 +2825,34 @@ impl UnityRenderer {
                 &mut self.resources.zero_uv,
                 &mut self.resources.default_nt,
                 &mut self.resources.white_color,
+                &mut self.resources.zero_extra,
                 stream_mask,
-                vertex_sections,
+                &mesh_buffers,
             );
+            let rare = if window.is_some() || debug_meta.is_some() {
+                Some(Box::new(PlannedDrawRare {
+                    window,
+                    debug_meta,
+                    ..PlannedDrawRare::default()
+                }))
+            } else {
+                None
+            };
             planned.push(Planned::Draw(PlannedDraw {
-                bindings: DrawBindings::Owned {
+                bindings: DrawBindings::Owned(Box::new(OwnedDrawBindings {
                     pipeline,
                     material: material_bg,
                     texture: texture_bg,
                     buffers: buffers_bg,
-                },
-                vertex: vertex.clone(),
-                vertex_sections,
-                vertex_stream_mask: stream_mask,
-                extra,
-                index: index.clone(),
-                index_format: mesh_index_format,
+                })),
+                mesh: Arc::clone(&mesh_buffers),
+                rare,
+                program: (id, program_offsets),
+                viewport,
+                scissor,
                 range,
                 base_vertex: sub.base_vertex,
+                first_bound_vertex: 0,
                 offset: if draw.tint == commands::DrawTint::Vertices
                     && self.shaders.compiled.declares_sprite_color(id)
                 {
@@ -2884,17 +2861,10 @@ impl UnityRenderer {
                     offset
                 },
                 stencil_ref,
-                viewport,
-                scissor,
-                program: (id, program_offsets),
                 instances,
                 first_instance: 0,
-                first_bound_vertex: 0,
-                indirect: None,
-                multi_draw: None,
-                window,
+                vertex_stream_mask: stream_mask,
                 writes_buffers,
-                debug_meta,
             }));
         }
         self.batch.pass_indices_scratch = pass_indices;

@@ -415,16 +415,17 @@ pub(super) fn scan_draw_properties(
     }
 }
 
-pub(super) fn zero_extra_parts(
+pub(super) fn ensure_zero_extra(
     device: &wgpu::Device,
     slot: &mut Option<wgpu::Buffer>,
-    size: u64,
-) -> wgpu::Buffer {
-    let size = size.max(size_of::<resources::ExtraVertex>() as u64);
+    vertices: u32,
+) {
+    let stride = size_of::<resources::ExtraVertex>() as u64;
+    let size = (u64::from(vertices) * stride).max(stride);
     if let Some(b) = slot.as_ref()
         && b.size() >= size
     {
-        return b.clone();
+        return;
     }
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("unbound zero extra vertices"),
@@ -432,8 +433,7 @@ pub(super) fn zero_extra_parts(
         usage: wgpu::BufferUsages::VERTEX,
         mapped_at_creation: false,
     });
-    *slot = Some(buffer.clone());
-    buffer
+    *slot = Some(buffer);
 }
 
 pub(super) fn ensure_zero_uv(
@@ -555,25 +555,50 @@ pub(super) fn ensure_default_vertex_buffers(
     zero_uv: &mut Option<wgpu::Buffer>,
     default_nt: &mut Option<wgpu::Buffer>,
     white_color: &mut Option<wgpu::Buffer>,
+    zero_extra: &mut Option<wgpu::Buffer>,
     stream_mask: u8,
-    vertex_sections: resources::VertexSections,
+    mesh: &resources::GpuMeshBuffers,
 ) {
-    let needs_uv = ((stream_mask & resources::VERTEX_STREAM_UV0 != 0)
-        && vertex_sections.uv0_offset == resources::SECTION_ABSENT)
-        || ((stream_mask & resources::VERTEX_STREAM_UV1 != 0)
-            && vertex_sections.uv1_offset == resources::SECTION_ABSENT)
-        || ((stream_mask & resources::VERTEX_STREAM_UV2 != 0)
-            && vertex_sections.uv2_offset == resources::SECTION_ABSENT)
-        || ((stream_mask & resources::VERTEX_STREAM_UV3 != 0)
-            && vertex_sections.uv3_offset == resources::SECTION_ABSENT);
-    if needs_uv {
-        ensure_zero_uv(device, zero_uv, vertex_sections.vertices);
+    let missing = stream_mask & !mesh.present_stream_mask;
+    if missing == 0 {
+        return;
     }
-    if (stream_mask & resources::VERTEX_STREAM_NT != 0) && !vertex_sections.has_nt() {
-        ensure_default_nt(device, default_nt, vertex_sections.vertices);
+    ensure_default_vertex_buffers_slow(
+        device,
+        zero_uv,
+        default_nt,
+        white_color,
+        zero_extra,
+        missing,
+        mesh.sections.vertices,
+    );
+}
+
+#[cold]
+fn ensure_default_vertex_buffers_slow(
+    device: &wgpu::Device,
+    zero_uv: &mut Option<wgpu::Buffer>,
+    default_nt: &mut Option<wgpu::Buffer>,
+    white_color: &mut Option<wgpu::Buffer>,
+    zero_extra: &mut Option<wgpu::Buffer>,
+    missing: u8,
+    vertices: u32,
+) {
+    const UV_MASK: u8 = resources::VERTEX_STREAM_UV0
+        | resources::VERTEX_STREAM_UV1
+        | resources::VERTEX_STREAM_UV2
+        | resources::VERTEX_STREAM_UV3;
+    if missing & UV_MASK != 0 {
+        ensure_zero_uv(device, zero_uv, vertices);
     }
-    if (stream_mask & resources::VERTEX_STREAM_COLOR != 0) && !vertex_sections.has_color() {
-        ensure_white_color(device, white_color, vertex_sections.vertices);
+    if missing & resources::VERTEX_STREAM_NT != 0 {
+        ensure_default_nt(device, default_nt, vertices);
+    }
+    if missing & resources::VERTEX_STREAM_COLOR != 0 {
+        ensure_white_color(device, white_color, vertices);
+    }
+    if missing & resources::VERTEX_STREAM_EXTRA != 0 {
+        ensure_zero_extra(device, zero_extra, vertices);
     }
 }
 
@@ -897,15 +922,19 @@ pub(super) struct SrpBindBundle {
     pub(super) buffers: Option<wgpu::BindGroup>,
 }
 
+/// Owned pipeline and bind groups for non-SRP draws, boxed out-of-line so [`DrawBindings`] stays
+/// 16 bytes for the 99% SRP-cached draw path.
+pub(super) struct OwnedDrawBindings {
+    pub(super) pipeline: wgpu::RenderPipeline,
+    pub(super) material: wgpu::BindGroup,
+    pub(super) texture: Option<wgpu::BindGroup>,
+    pub(super) buffers: Option<wgpu::BindGroup>,
+}
+
 /// Pipeline and bind groups attached to a [`PlannedDraw`].
 pub(super) enum DrawBindings {
     Srp(Arc<SrpBindBundle>),
-    Owned {
-        pipeline: wgpu::RenderPipeline,
-        material: wgpu::BindGroup,
-        texture: Option<wgpu::BindGroup>,
-        buffers: Option<wgpu::BindGroup>,
-    },
+    Owned(Box<OwnedDrawBindings>),
 }
 
 /// Cached resolved single-pass material/pipeline/bind-group state for SRP Batcher deduplication
@@ -954,7 +983,6 @@ pub(super) struct SrpMaterialCache {
     pub(super) stencil_ref: u32,
     pub(super) main_handle: u64,
     pub(super) mat_has_buffer_props: bool,
-    pub(super) extra_vertex_inputs: bool,
     pub(super) vertex_stream_mask: u8,
     pub(super) patch_control_points: u32,
     pub(super) declares_sprite_color: bool,

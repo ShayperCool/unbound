@@ -1295,15 +1295,18 @@ impl UnityRenderer {
                                                     .expect("validated indirect args")
                                                     .1;
                                                 d.instances = instances.max(1);
-                                                d.indirect =
-                                                    Some((source, u64::from(offset), indexed));
+                                                d.set_indirect(Some((
+                                                    source,
+                                                    u64::from(offset),
+                                                    indexed,
+                                                )));
                                                 has_indirect = true;
                                             } else {
                                                 d.instances =
                                                     effective_direct_instances(instances, 1);
                                             }
                                         }
-                                        let window_copy = d.window.take();
+                                        let window_copy = d.take_window();
                                         let need_new_pass = pass.writes_buffers
                                             && (window_copy.is_some() || has_indirect);
                                         if need_new_pass {
@@ -1403,8 +1406,11 @@ impl UnityRenderer {
                                                     .expect("validated indirect args")
                                                     .1;
                                                 d.instances = instances.max(1);
-                                                d.indirect =
-                                                    Some((source, u64::from(offset), indexed));
+                                                d.set_indirect(Some((
+                                                    source,
+                                                    u64::from(offset),
+                                                    indexed,
+                                                )));
                                             } else {
                                                 d.instances =
                                                     effective_direct_instances(instances, 1);
@@ -1412,7 +1418,7 @@ impl UnityRenderer {
                                         }
                                         self.sync_msaa_targets(Some(&target), &mut passes);
                                         let mut pass = self.new_pass(target);
-                                        if let Some(copy) = d.window.take() {
+                                        if let Some(copy) = d.take_window() {
                                             pass.windows.push(copy);
                                         }
                                         self.draw_from_first_vertex(&mut d);
@@ -1801,7 +1807,9 @@ impl UnityRenderer {
                                     } else {
                                         instances
                                     };
-                                    p.indirect = buffer.clone().map(|b| (b, draw_offset, indexed));
+                                    p.set_indirect(
+                                        buffer.clone().map(|b| (b, draw_offset, indexed)),
+                                    );
                                 }
                             }
                         }
@@ -1816,14 +1824,14 @@ impl UnityRenderer {
                                 self.batch.planned_scratch = planned;
                                 continue;
                             };
+                            let index_format = if size == commands::DRAW_INDEX32_SIZE {
+                                wgpu::IndexFormat::Uint32
+                            } else {
+                                wgpu::IndexFormat::Uint16
+                            };
                             for p in &mut planned {
                                 if let Planned::Draw(p) = p {
-                                    p.index = index.clone();
-                                    p.index_format = if size == commands::DRAW_INDEX32_SIZE {
-                                        wgpu::IndexFormat::Uint32
-                                    } else {
-                                        wgpu::IndexFormat::Uint16
-                                    };
+                                    p.set_override_index(index.clone(), index_format);
                                     p.range = first..first + count;
                                     p.base_vertex = shape.base_vertex;
                                 }
@@ -1846,7 +1854,7 @@ impl UnityRenderer {
                                     // `d.instances == 0` encodes an unmultiplied single-instance
                                     // draw (OpenGL Core zero-count procedural draws,
                                     // tests/projects/instancemultiplier).
-                                    if d.indirect.is_none() && mesh_instance.is_none() {
+                                    if !d.has_indirect() && mesh_instance.is_none() {
                                         d.instances = effective_direct_instances(
                                             d.instances,
                                             self.state.instance_multiplier,
@@ -1897,7 +1905,7 @@ impl UnityRenderer {
                                     // The window is copied after what came before the draw: before
                                     // its pass unless a draw in it could have written the buffer;
                                     // then the pass ends here.
-                                    if let Some(copy) = d.window.take() {
+                                    if let Some(copy) = d.take_window() {
                                         match passes.last_mut() {
                                             Some(Op::Pass(pass)) if !pass.writes_buffers => {
                                                 pass.windows.push(copy)

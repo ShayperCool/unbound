@@ -641,11 +641,6 @@ impl UnityRenderer {
         self
     }
 
-    /// A buffer of at least `size` zero bytes, for channels 4..7 of meshes without them.
-    pub(super) fn zero_extra(&mut self, size: u64) -> wgpu::Buffer {
-        zero_extra_parts(&self.gpu.device, &mut self.resources.zero_extra, size)
-    }
-
     /// Puts a texture's new storage in place of `previous` (its texture and sampler): what
     /// referred to the previous texture is released, the new one's mips and resolve history
     /// prepared. `packet` describes it.
@@ -781,10 +776,10 @@ impl UnityRenderer {
             .filter_map(|p| match p {
                 Planned::Draw(d) => Some(DrawInputs {
                     vertex_inputs: self.shaders.compiled.reads_vertex_inputs(d.program.0),
-                    indirect: d.indirect.is_some(),
-                    vertex_bytes: u64::from(d.vertex_sections.vertices)
+                    indirect: d.has_indirect(),
+                    vertex_bytes: u64::from(d.mesh.sections.vertices)
                         * size_of::<resources::Vertex>() as u64,
-                    extra_bytes: d.extra.as_ref().map(wgpu::Buffer::size),
+                    extra_bytes: d.mesh.extra.as_ref().map(wgpu::Buffer::size),
                 }),
                 _ => None,
             })
@@ -1720,12 +1715,17 @@ impl UnityRenderer {
                     }
                     self.invalidate_mesh_buffers(item.handle, false);
                     if let Some(existing) = self.resources.meshes.get_mut(&item.handle) {
-                        existing.sections = item.mesh.sections;
-                        existing.index_format = if item.mesh.index_is_u16 {
+                        let bufs = Arc::make_mut(&mut existing.buffers);
+                        bufs.sections = item.mesh.sections;
+                        bufs.index_format = if item.mesh.index_is_u16 {
                             wgpu::IndexFormat::Uint16
                         } else {
                             wgpu::IndexFormat::Uint32
                         };
+                        bufs.present_stream_mask = resources::compute_present_stream_mask(
+                            &bufs.sections,
+                            bufs.extra.is_some(),
+                        );
                         existing.all_positions_zero = item.mesh.all_positions_zero;
                         if !item.mesh.indices_unchanged {
                             existing.index_pattern_tag = item.mesh.index_pattern_tag;
@@ -1860,12 +1860,17 @@ impl UnityRenderer {
                 }
                 self.invalidate_mesh_buffers(handle, false);
                 if let Some(existing) = self.resources.meshes.get_mut(&handle) {
-                    existing.sections = mesh.sections;
-                    existing.index_format = if mesh.index_is_u16 {
+                    let bufs = Arc::make_mut(&mut existing.buffers);
+                    bufs.sections = mesh.sections;
+                    bufs.index_format = if mesh.index_is_u16 {
                         wgpu::IndexFormat::Uint16
                     } else {
                         wgpu::IndexFormat::Uint32
                     };
+                    bufs.present_stream_mask = resources::compute_present_stream_mask(
+                        &bufs.sections,
+                        bufs.extra.is_some(),
+                    );
                     existing.all_positions_zero = mesh.all_positions_zero;
                     if !mesh.indices_unchanged {
                         existing.index_pattern_tag = mesh.index_pattern_tag;
@@ -1904,14 +1909,25 @@ impl UnityRenderer {
         let old = self.resources.meshes.remove(&handle);
         let (old_vertex, old_extra, old_index, old_idx_tag, old_idx_count, old_idx_fmt) = match old
         {
-            Some(m) => (
-                Some(m.vertex),
-                m.extra,
-                Some(m.index),
-                m.index_pattern_tag,
-                m.uploaded_index_count,
-                Some(m.index_format),
-            ),
+            Some(m) => {
+                let (v, e, i, fmt) = match Arc::try_unwrap(m.buffers) {
+                    Ok(b) => (b.vertex, b.extra, b.index, b.index_format),
+                    Err(arc) => (
+                        arc.vertex.clone(),
+                        arc.extra.clone(),
+                        arc.index.clone(),
+                        arc.index_format,
+                    ),
+                };
+                (
+                    Some(v),
+                    e,
+                    Some(i),
+                    m.index_pattern_tag,
+                    m.uploaded_index_count,
+                    Some(fmt),
+                )
+            }
             None => (None, None, None, 0, 0, None),
         };
         let keep_unchanged_indices = mesh.indices_unchanged
@@ -2039,11 +2055,13 @@ impl UnityRenderer {
         self.resources.meshes.insert(
             handle,
             GpuMesh {
-                vertex,
-                sections,
-                extra,
-                index,
-                index_format,
+                buffers: Arc::new(resources::GpuMeshBuffers::new(
+                    vertex,
+                    sections,
+                    extra,
+                    index,
+                    index_format,
+                )),
                 submeshes,
                 all_positions_zero,
                 index_pattern_tag,
@@ -2194,8 +2212,13 @@ impl UnityRenderer {
                         }
                     }
                     if let Some(m) = self.resources.meshes.get_mut(&handle) {
-                        m.vertex = new_buf.clone();
-                        m.sections = target_sections;
+                        m.buffers = Arc::new(resources::GpuMeshBuffers::new(
+                            new_buf.clone(),
+                            target_sections,
+                            m.buffers.extra.clone(),
+                            m.buffers.index.clone(),
+                            m.buffers.index_format,
+                        ));
                     }
                     self.retire_mesh_buffer(MESH_VERTEX_USAGE, vertex_buf);
                     vertex_buf = new_buf;
@@ -2298,7 +2321,14 @@ impl UnityRenderer {
                 let extra_vertices = resources::build_extra(&mesh);
                 let old = self.resources.meshes.remove(&handle);
                 let (old_vertex, old_extra, old_index) = match old {
-                    Some(m) => (Some(m.vertex), m.extra, Some(m.index)),
+                    Some(m) => match Arc::try_unwrap(m.buffers) {
+                        Ok(b) => (Some(b.vertex), b.extra, Some(b.index)),
+                        Err(arc) => (
+                            Some(arc.vertex.clone()),
+                            arc.extra.clone(),
+                            Some(arc.index.clone()),
+                        ),
+                    },
                     None => (None, None, None),
                 };
                 let vertex_size = (total_bytes as u64).max(16).next_multiple_of(4);
@@ -2418,11 +2448,13 @@ impl UnityRenderer {
                 self.resources.meshes.insert(
                     handle,
                     GpuMesh {
-                        vertex,
-                        sections,
-                        extra,
-                        index,
-                        index_format: wgpu::IndexFormat::Uint32,
+                        buffers: Arc::new(resources::GpuMeshBuffers::new(
+                            vertex,
+                            sections,
+                            extra,
+                            index,
+                            wgpu::IndexFormat::Uint32,
+                        )),
                         submeshes,
                         all_positions_zero,
                         index_pattern_tag: 0,

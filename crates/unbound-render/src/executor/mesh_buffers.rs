@@ -316,8 +316,13 @@ impl UnityRenderer {
                             });
                     }
                 }
-                mesh_mut.vertex = new_buf;
-                mesh_mut.sections = full;
+                mesh_mut.buffers = std::sync::Arc::new(super::resources::GpuMeshBuffers::new(
+                    new_buf,
+                    full,
+                    mesh_mut.buffers.extra.clone(),
+                    mesh_mut.buffers.index.clone(),
+                    mesh_mut.buffers.index_format,
+                ));
             }
         }
         let Some(mesh) = self.resources.meshes.get(&m.mesh) else {
