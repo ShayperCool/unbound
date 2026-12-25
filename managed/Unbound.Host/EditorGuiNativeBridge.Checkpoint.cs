@@ -25,6 +25,7 @@ public static unsafe partial class EditorGuiNativeBridge
         public uint Tier2ScriptableObjectCount;
         public uint SkippedFieldCount;
         public uint WarningCount;
+        public uint _Pad0;
         public double CaptureMs;
         public double Tier1CaptureMs;
         public double Tier2CaptureMs;

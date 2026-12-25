@@ -239,6 +239,10 @@ namespace Unbound.Runtime
                 new List<(Rigidbody, Vector3, Quaternion, Vector3, Vector3, bool)>();
             internal readonly List<(Rigidbody2D Rb, Vector2 Pos, float Rot, Vector2 LinVel, float AngVel, bool WasSleeping)> PendingRigidbodies2D =
                 new List<(Rigidbody2D, Vector2, float, Vector2, float, bool)>();
+            internal readonly List<(NavMeshAgent Agent, bool WasOnNav, bool WasStopped, bool HadPath, Vector3 NextPos, Vector3 Vel, Vector3 Dest)> PendingNavMeshAgents =
+                new List<(NavMeshAgent, bool, bool, bool, Vector3, Vector3, Vector3)>();
+            internal readonly List<(AudioSource Src, bool WasPlaying, float SavedTime)> PendingAudioSources =
+                new List<(AudioSource, bool, float)>();
 
             internal RestoreContext(RestoreTables tables, RestoreReport report, uint flags)
             {
@@ -770,6 +774,7 @@ namespace Unbound.Runtime
             w.WriteBool(hasActivePlayer);
             if (!hasActivePlayer) return;
 
+            int animDataStartPos = w.Position;
             try
             {
                 var parameters = anim.parameters;
@@ -807,7 +812,9 @@ namespace Unbound.Runtime
             }
             catch (Exception)
             {
-                // Fallback if controller graph isn't fully compiled yet
+                // Roll back any partial writes before emitting empty parameter/layer counts
+                // so the Animator payload stays well-formed.
+                w.Truncate(animDataStartPos);
                 w.WriteVarU32(0);
                 w.WriteVarU32(0);
             }
@@ -1014,8 +1021,9 @@ namespace Unbound.Runtime
             }
 
             // 2. Destroy all GameObjects spawned AFTER checkpoint (not in expectedGoInstanceIds).
-            // Run up to 2 passes in case an OnDestroy callback spawned another temporary object.
-            for (int sweep = 0; sweep < 2; sweep++)
+            // Run up to 16 passes (exiting immediately when empty) to handle arbitrarily deep
+            // alternating post-checkpoint / surviving hierarchies or OnDestroy spawns.
+            for (int sweep = 0; sweep < 16; sweep++)
             {
                 var toDestroy = new List<GameObject>();
                 CollectPostCheckpointObjects(expectedGoInstanceIds, toDestroy);
@@ -1394,6 +1402,45 @@ namespace Unbound.Runtime
                     }
                     if (item.WasSleeping) rb.Sleep();
                     else rb.WakeUp();
+                }
+            }
+
+            // Finalize NavMeshAgent & AudioSource runtime state AFTER Step 8 OnEngineEnable(),
+            // which otherwise zeroes NavMeshAgent velocity/path or auto-plays playOnAwake AudioSources.
+            for (int i = 0; i < ctx.PendingNavMeshAgents.Count; i++)
+            {
+                var item = ctx.PendingNavMeshAgents[i];
+                var agent = item.Agent;
+                if (agent == null || agent.m_Destroyed) continue;
+                if (item.WasOnNav && agent.m_GameObject != null && agent.m_GameObject.ActiveInHierarchyNoThrow && agent.m_Enabled)
+                {
+                    agent.Warp(item.NextPos);
+                    agent.m_Velocity = item.Vel;
+                    agent.isStopped = item.WasStopped;
+                    if (item.HadPath) agent.SetDestination(item.Dest);
+                }
+                else
+                {
+                    agent.m_NextPosition = item.NextPos;
+                    agent.m_Velocity = item.Vel;
+                }
+            }
+            for (int i = 0; i < ctx.PendingAudioSources.Count; i++)
+            {
+                var item = ctx.PendingAudioSources[i];
+                var src = item.Src;
+                if (src == null || src.m_Destroyed) continue;
+                if (src.m_GameObject != null && src.m_GameObject.ActiveInHierarchyNoThrow && src.m_Enabled)
+                {
+                    if (item.WasPlaying && src.m_Clip != null)
+                    {
+                        src.Play();
+                        if (item.SavedTime > 0f) src.time = item.SavedTime;
+                    }
+                    else if (src.isPlaying)
+                    {
+                        src.Stop();
+                    }
                 }
             }
         }
@@ -1807,18 +1854,8 @@ namespace Unbound.Runtime
                     Vector3 dest = hadPath ? r.ReadVector3() : Vector3.zero;
 
                     agent.updatePosition = updatePos;
-                    if (wasOnNav && agent.m_GameObject != null && agent.m_GameObject.ActiveInHierarchyNoThrow && agent.m_Enabled)
-                    {
-                        agent.Warp(nextPos);
-                        agent.m_Velocity = vel;
-                        agent.isStopped = wasStopped;
-                        if (hadPath) agent.SetDestination(dest);
-                    }
-                    else
-                    {
-                        agent.m_NextPosition = nextPos;
-                        agent.m_Velocity = vel;
-                    }
+                    // Defer Warp/velocity/SetDestination until after Step 8 OnEngineEnable().
+                    ctx.PendingNavMeshAgents.Add((agent, wasOnNav, wasStopped, hadPath, nextPos, vel, dest));
                     break;
                 }
                 case Tier1Kind.AudioSource:
@@ -1836,18 +1873,8 @@ namespace Unbound.Runtime
                     src.minDistance = r.ReadF32();
                     src.maxDistance = r.ReadF32();
                     float savedTime = r.ReadF32();
-                    if (src.m_GameObject != null && src.m_GameObject.ActiveInHierarchyNoThrow && src.m_Enabled)
-                    {
-                        if (wasPlaying && src.m_Clip != null)
-                        {
-                            src.Play();
-                            if (savedTime > 0f) src.time = savedTime;
-                        }
-                        else if (src.isPlaying)
-                        {
-                            src.Stop();
-                        }
-                    }
+                    // Defer Play/Stop/time until after Step 8 OnEngineEnable() so playOnAwake does not clobber state.
+                    ctx.PendingAudioSources.Add((src, wasPlaying, savedTime));
                     break;
                 }
                 case Tier1Kind.ParticleSystem:

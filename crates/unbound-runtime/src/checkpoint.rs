@@ -133,10 +133,14 @@ pub struct NativeCheckpointCaptureMetrics {
     pub tier2_scriptable_object_count: u32,
     pub skipped_field_count: u32,
     pub warning_count: u32,
+    pub _pad0: u32,
     pub capture_ms: f64,
     pub tier1_capture_ms: f64,
     pub tier2_capture_ms: f64,
 }
+
+const _: () = assert!(std::mem::size_of::<NativeCheckpointCaptureMetrics>() == 96);
+const _: () = assert!(std::mem::size_of::<NativeCheckpointRestoreHeader>() == 88);
 
 /// Fixed-layout C ABI restore header matching `EditorGuiNativeBridge.NativeCheckpointRestoreHeader`.
 #[repr(C)]
@@ -311,20 +315,76 @@ pub fn compress_payload(raw: &[u8], codec: CheckpointCompression) -> Result<(Vec
     Ok((out, start.elapsed().as_secs_f64() * 1000.0))
 }
 
+/// Maximum raw (uncompressed) `UBCK` payload allowed when decompressing a `UBCP` container (512 MiB).
+pub const MAX_UBCK_RAW_BYTES: usize = 512 * 1024 * 1024;
+const MAX_UBCP_META_BYTES: usize = 16 * 1024 * 1024;
+
+pub fn validate_checkpoint_id(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("checkpoint 'id' cannot be empty");
+    }
+    if trimmed.len() > 128 {
+        bail!("checkpoint 'id' exceeds 128 characters");
+    }
+    if trimmed.starts_with('.') || trimmed.contains("..") {
+        bail!("checkpoint 'id' cannot start with '.' or contain '..'");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+    {
+        bail!("checkpoint 'id' may only contain ASCII letters, digits, '-', '_', and '.'");
+    }
+    Ok(trimmed)
+}
+
 pub fn decompress_payload(
     compressed: &[u8],
     codec: CheckpointCompression,
     expected_raw_len: usize,
 ) -> Result<(Vec<u8>, f64)> {
+    if expected_raw_len > MAX_UBCK_RAW_BYTES {
+        bail!(
+            "checkpoint raw size {expected_raw_len} exceeds maximum allowed {MAX_UBCK_RAW_BYTES} bytes"
+        );
+    }
     let start = Instant::now();
     let out = match codec {
-        CheckpointCompression::None => compressed.to_vec(),
-        CheckpointCompression::Lz4 => lz4_flex::decompress_size_prepended(compressed)
-            .map_err(|e| anyhow::anyhow!("LZ4 checkpoint decompression failed: {e}"))?,
+        CheckpointCompression::None => {
+            if compressed.len() != expected_raw_len {
+                bail!(
+                    "uncompressed checkpoint size mismatch: header={expected_raw_len}, payload={}",
+                    compressed.len()
+                );
+            }
+            compressed.to_vec()
+        }
+        CheckpointCompression::Lz4 => {
+            if compressed.len() < 4 {
+                bail!("truncated LZ4 checkpoint payload (missing 4-byte size prefix)");
+            }
+            let prepended_len =
+                u32::from_le_bytes([compressed[0], compressed[1], compressed[2], compressed[3]])
+                    as usize;
+            if prepended_len != expected_raw_len {
+                bail!(
+                    "LZ4 checkpoint size mismatch: header={expected_raw_len}, lz4_prefix={prepended_len}"
+                );
+            }
+            lz4_flex::decompress(&compressed[4..], expected_raw_len)
+                .map_err(|e| anyhow::anyhow!("LZ4 checkpoint decompression failed: {e}"))?
+        }
         CheckpointCompression::Deflate => {
-            let mut dec = DeflateDecoder::new(compressed);
-            let mut buf = Vec::with_capacity(expected_raw_len);
+            let cap = expected_raw_len.min(compressed.len().saturating_mul(8).max(4096));
+            let mut dec = DeflateDecoder::new(compressed).take(expected_raw_len as u64 + 1);
+            let mut buf = Vec::with_capacity(cap);
             dec.read_to_end(&mut buf)?;
+            if buf.len() > expected_raw_len {
+                bail!(
+                    "Deflate checkpoint decompressed beyond expected raw size ({expected_raw_len} bytes)"
+                );
+            }
             buf
         }
     };
@@ -415,7 +475,13 @@ fn decode_meta_block(bytes: &[u8]) -> Result<MetaFields> {
     let compress_ms = r.read_f64()?;
 
     let event_count = r.read_var_u32()? as usize;
-    let mut input_log = Vec::with_capacity(event_count);
+    let remaining = bytes.len().saturating_sub(r.pos);
+    if event_count > remaining {
+        bail!(
+            "corrupted checkpoint metadata: input event count {event_count} exceeds remaining {remaining} bytes"
+        );
+    }
+    let mut input_log = Vec::with_capacity(event_count.min(4096));
     for _ in 0..event_count {
         let frame_offset = r.read_var_u32()?;
         let kind_tag = r.read_u8()?;
@@ -570,16 +636,24 @@ pub fn encode_ubcp(
 
 /// Parses `UBCP` v1 header + metadata without decompressing the payload (fast `list`/`inspect`).
 pub fn inspect_ubcp(bytes: &[u8], path: Option<PathBuf>) -> Result<(CheckpointSummary, usize)> {
-    if bytes.len() < UBCP_HEADER_SIZE {
+    inspect_ubcp_with_total_len(bytes, bytes.len(), path)
+}
+
+fn inspect_ubcp_with_total_len(
+    header_and_meta: &[u8],
+    total_container_bytes: usize,
+    path: Option<PathBuf>,
+) -> Result<(CheckpointSummary, usize)> {
+    if header_and_meta.len() < UBCP_HEADER_SIZE {
         bail!(
             "checkpoint buffer too short ({} bytes < {UBCP_HEADER_SIZE})",
-            bytes.len()
+            header_and_meta.len()
         );
     }
-    if &bytes[0..4] != UBCP_MAGIC {
+    if &header_and_meta[0..4] != UBCP_MAGIC {
         bail!("invalid checkpoint container magic; expected UBCP");
     }
-    let mut r = SliceReader::new(&bytes[4..UBCP_HEADER_SIZE]);
+    let mut r = SliceReader::new(&header_and_meta[4..UBCP_HEADER_SIZE]);
     let version = r.read_u16()?;
     if version != UBCP_VERSION {
         bail!("unsupported UBCP container version {version}");
@@ -600,21 +674,29 @@ pub fn inspect_ubcp(bytes: &[u8], path: Option<PathBuf>) -> Result<(CheckpointSu
     let tier2_bytes = r.read_u32()?;
     let checksum = r.read_u32()?;
     let meta_len = r.read_u32()? as usize;
+    if meta_len > MAX_UBCP_META_BYTES {
+        bail!("checkpoint metadata length {meta_len} exceeds limit {MAX_UBCP_META_BYTES}");
+    }
 
     let payload_offset = UBCP_HEADER_SIZE
         .checked_add(meta_len)
         .ok_or_else(|| anyhow::anyhow!("metadata length overflow"))?;
+    if payload_offset > header_and_meta.len() {
+        bail!(
+            "truncated UBCP metadata: expected {payload_offset} bytes, got {}",
+            header_and_meta.len()
+        );
+    }
     let payload_end = payload_offset
         .checked_add(compressed_bytes as usize)
         .ok_or_else(|| anyhow::anyhow!("payload length overflow"))?;
-    if payload_end > bytes.len() {
+    if payload_end > total_container_bytes {
         bail!(
-            "truncated UBCP container: expected {payload_end} bytes, got {}",
-            bytes.len()
+            "truncated UBCP container: expected {payload_end} bytes, got {total_container_bytes}"
         );
     }
 
-    let meta = decode_meta_block(&bytes[UBCP_HEADER_SIZE..payload_offset])?;
+    let meta = decode_meta_block(&header_and_meta[UBCP_HEADER_SIZE..payload_offset])?;
     let summary = CheckpointSummary {
         id: meta.id,
         name: meta.name,
@@ -629,7 +711,7 @@ pub fn inspect_ubcp(bytes: &[u8], path: Option<PathBuf>) -> Result<(CheckpointSu
         component_count,
         raw_bytes,
         compressed_bytes,
-        container_bytes: bytes.len() as u32,
+        container_bytes: total_container_bytes as u32,
         tables_bytes,
         globals_bytes,
         tier1_bytes,
@@ -648,6 +730,36 @@ pub fn inspect_ubcp(bytes: &[u8], path: Option<PathBuf>) -> Result<(CheckpointSu
         input_log: meta.input_log,
     };
     Ok((summary, payload_offset))
+}
+
+fn inspect_ubcp_file(path: &Path) -> Result<CheckpointSummary> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let total_len = file.metadata()?.len() as usize;
+    if total_len < UBCP_HEADER_SIZE {
+        bail!("checkpoint file too short ({total_len} bytes < {UBCP_HEADER_SIZE})");
+    }
+    let mut hdr = [0u8; UBCP_HEADER_SIZE];
+    file.read_exact(&mut hdr)?;
+    let meta_len = u32::from_le_bytes(
+        hdr[UBCP_HEADER_SIZE - 4..UBCP_HEADER_SIZE]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    if meta_len > MAX_UBCP_META_BYTES {
+        bail!("checkpoint metadata length {meta_len} exceeds limit {MAX_UBCP_META_BYTES}");
+    }
+    let prefix_len = UBCP_HEADER_SIZE
+        .checked_add(meta_len)
+        .ok_or_else(|| anyhow::anyhow!("metadata length overflow"))?;
+    if prefix_len > total_len {
+        bail!("truncated UBCP metadata in {}", path.display());
+    }
+    let mut prefix = Vec::with_capacity(prefix_len);
+    prefix.extend_from_slice(&hdr);
+    prefix.resize(prefix_len, 0);
+    file.read_exact(&mut prefix[UBCP_HEADER_SIZE..])?;
+    Ok(inspect_ubcp_with_total_len(&prefix, total_len, Some(path.to_path_buf()))?.0)
 }
 
 /// Decodes, decompresses, and integrity-verifies a `UBCP` container into raw `UBCK` bytes.
@@ -704,17 +816,7 @@ impl CheckpointStore {
 
     pub fn allocate_id(&mut self, requested: Option<&str>) -> Result<String> {
         if let Some(raw) = requested {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                bail!("checkpoint 'id' cannot be empty");
-            }
-            if !trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-            {
-                bail!("checkpoint 'id' may only contain ASCII letters, digits, '-', '_', and '.'");
-            }
-            return Ok(trimmed.to_string());
+            return Ok(validate_checkpoint_id(raw)?.to_string());
         }
         loop {
             let candidate = format!("cp-{:04}", self.next_seq);
@@ -794,9 +896,10 @@ impl CheckpointStore {
                 .with_context(|| format!("failed to read checkpoint file {}", p.display()))?;
             return decode_ubcp(&bytes, Some(p.to_path_buf()));
         }
-        let Some(key) = id else {
+        let Some(raw_key) = id else {
             bail!("checkpoint restore requires 'id' or 'path'");
         };
+        let key = validate_checkpoint_id(raw_key)?;
         if let Some(stored) = self.entries.get(key) {
             return decode_ubcp(&stored.container_bytes, stored.summary.path.clone());
         }
@@ -811,20 +914,18 @@ impl CheckpointStore {
 
     pub fn inspect(&self, id: Option<&str>, path: Option<&Path>) -> Result<CheckpointSummary> {
         if let Some(p) = path {
-            let bytes = fs::read(p)
-                .with_context(|| format!("failed to read checkpoint file {}", p.display()))?;
-            return Ok(inspect_ubcp(&bytes, Some(p.to_path_buf()))?.0);
+            return inspect_ubcp_file(p);
         }
-        let Some(key) = id else {
+        let Some(raw_key) = id else {
             bail!("checkpoint inspect requires 'id' or 'path'");
         };
+        let key = validate_checkpoint_id(raw_key)?;
         if let Some(stored) = self.entries.get(key) {
             return Ok(stored.summary.clone());
         }
         let disk_path = self.dir.join(format!("{key}.ubcp"));
         if disk_path.exists() {
-            let bytes = fs::read(&disk_path)?;
-            return Ok(inspect_ubcp(&bytes, Some(disk_path))?.0);
+            return inspect_ubcp_file(&disk_path);
         }
         bail!("checkpoint '{key}' not found");
     }
@@ -840,9 +941,7 @@ impl CheckpointStore {
                 if p.extension().and_then(|e| e.to_str()) != Some("ubcp") {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(&p)
-                    && let Ok((summary, _)) = inspect_ubcp(&bytes, Some(p))
-                {
+                if let Ok(summary) = inspect_ubcp_file(&p) {
                     by_id.entry(summary.id.clone()).or_insert(summary);
                 }
             }
@@ -851,14 +950,34 @@ impl CheckpointStore {
     }
 
     pub fn delete(&mut self, id: &str) -> Result<bool> {
-        let mut removed = self.entries.remove(id).is_some();
-        let disk_path = self.dir.join(format!("{id}.ubcp"));
+        let key = validate_checkpoint_id(id)?;
+        let mut removed = self.entries.remove(key).is_some();
+        let disk_path = self.dir.join(format!("{key}.ubcp"));
         if disk_path.exists() {
             fs::remove_file(&disk_path)
                 .with_context(|| format!("failed to delete {}", disk_path.display()))?;
             removed = true;
         }
         Ok(removed)
+    }
+
+    /// Evicts any cached in-memory entry whose persisted file matches `path`.
+    pub fn evict_path(&mut self, path: &Path) -> bool {
+        let canonical = fs::canonicalize(path).ok();
+        let before = self.entries.len();
+        self.entries.retain(|_, stored| {
+            let Some(stored_path) = stored.summary.path.as_deref() else {
+                return true;
+            };
+            if stored_path == path {
+                return false;
+            }
+            if let (Some(c_target), Ok(c_stored)) = (&canonical, fs::canonicalize(stored_path)) {
+                return c_target != &c_stored;
+            }
+            true
+        });
+        self.entries.len() < before
     }
 }
 
@@ -980,6 +1099,7 @@ mod tests {
             tier2_scriptable_object_count: 3,
             skipped_field_count: 2,
             warning_count: 1,
+            _pad0: 0,
             capture_ms: 1.4,
             tier1_capture_ms: 0.6,
             tier2_capture_ms: 0.7,
@@ -1098,5 +1218,88 @@ mod tests {
         assert_eq!(report.skipped_fields[0].reason, "delegate_or_event");
         assert_eq!(report.skipped_fields[0].count, 3);
         assert_eq!(report.warnings, vec!["Stopped 1 coroutine"]);
+    }
+
+    #[test]
+    fn checkpoint_store_rejects_path_traversal_and_evicts_deleted_path() {
+        let tmp =
+            std::env::temp_dir().join(format!("unbound-cp-store-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut store = CheckpointStore::new(&tmp);
+
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "a/b",
+            "a\\b",
+            ".hidden",
+            "foo..bar",
+        ] {
+            assert!(
+                store.allocate_id(Some(bad)).is_err(),
+                "expected reject for {bad:?}"
+            );
+            assert!(store.load_for_restore(Some(bad), None).is_err());
+            assert!(store.inspect(Some(bad), None).is_err());
+            assert!(store.delete(bad).is_err());
+        }
+
+        let raw = vec![7u8; 256];
+        let metrics = NativeCheckpointCaptureMetrics {
+            raw_bytes: raw.len() as u32,
+            ..Default::default()
+        };
+        let saved = store
+            .save(
+                Some("safe-id.v1"),
+                Some("Safe"),
+                &raw,
+                metrics,
+                CHECKPOINT_DEFAULT_FLAGS,
+                CheckpointCompression::Lz4,
+                Vec::new(),
+                true,
+                None,
+            )
+            .unwrap();
+        let path = saved.path.clone().unwrap();
+        assert!(path.exists());
+        assert_eq!(store.list().len(), 1);
+
+        // Deleting by path must remove both disk file and cached entry
+        assert!(store.evict_path(&path));
+        fs::remove_file(&path).unwrap();
+        assert!(store.list().is_empty());
+        assert!(store.load_for_restore(Some("safe-id.v1"), None).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn decompress_payload_rejects_oversized_and_mismatched_streams() {
+        // Oversized header rejected immediately without allocation
+        let err = decompress_payload(
+            &[0u8; 16],
+            CheckpointCompression::Deflate,
+            MAX_UBCK_RAW_BYTES + 1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum"));
+
+        // Deflate bomb exceeding declared expected_raw_len is stopped early
+        let big = vec![0u8; 64 * 1024];
+        let (compressed, _) = compress_payload(&big, CheckpointCompression::Deflate).unwrap();
+        let err =
+            decompress_payload(&compressed, CheckpointCompression::Deflate, 1024).unwrap_err();
+        assert!(err.to_string().contains("beyond expected raw size"));
+
+        // LZ4 forged prepended length mismatch rejected before allocation
+        let (mut lz4_bytes, _) = compress_payload(&[1u8; 128], CheckpointCompression::Lz4).unwrap();
+        lz4_bytes[0..4].copy_from_slice(&999_999u32.to_le_bytes());
+        let err = decompress_payload(&lz4_bytes, CheckpointCompression::Lz4, 128).unwrap_err();
+        assert!(err.to_string().contains("size mismatch"));
     }
 }

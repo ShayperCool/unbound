@@ -241,6 +241,14 @@ namespace Unbound.Runtime
                 m_Pos += bytes.Length;
             }
 
+            internal void WriteArrayBytes(Array src, int byteCount)
+            {
+                if (byteCount <= 0) return;
+                Ensure(byteCount);
+                System.Buffer.BlockCopy(src, 0, m_Buf, m_Pos, byteCount);
+                m_Pos += byteCount;
+            }
+
             internal void WriteRawString(string s)
             {
                 if (string.IsNullOrEmpty(s)) { WriteVarU32(0); return; }
@@ -278,6 +286,11 @@ namespace Unbound.Runtime
 
             internal void Reset() => m_Pos = 0;
 
+            internal void Truncate(int position)
+            {
+                if (position >= 0 && position <= m_Pos) m_Pos = position;
+            }
+
             internal byte[] ToArray()
             {
                 var result = new byte[m_Pos];
@@ -305,8 +318,16 @@ namespace Unbound.Runtime
 
             void Require(int count)
             {
-                if (count < 0 || m_Pos + count > m_End)
+                if (count < 0 || count > m_End - m_Pos)
                     throw new InvalidDataException($"Unexpected end of checkpoint stream (need {count}, remaining {m_End - m_Pos}).");
+            }
+
+            internal void CopyBytesToArray(Array dst, int byteCount)
+            {
+                if (byteCount <= 0) return;
+                Require(byteCount);
+                System.Buffer.BlockCopy(m_Buf, m_Pos, dst, 0, byteCount);
+                m_Pos += byteCount;
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -577,14 +598,18 @@ namespace Unbound.Runtime
             internal static RestoreTables ReadFrom(ref BinReader r)
             {
                 var t = new RestoreTables();
-                int strCount = (int)r.ReadVarU32();
+                int strCount = checked((int)r.ReadVarU32());
+                if (strCount < 0 || strCount > r.Remaining)
+                    throw new InvalidDataException($"Invalid checkpoint string table count {strCount} (remaining {r.Remaining}).");
                 t.Strings = new string[strCount + 1];
                 t.Strings[0] = "";
                 for (int i = 1; i <= strCount; i++)
                     t.Strings[i] = r.ReadRawString();
 
                 var asmMap = BuildAssemblyLookup();
-                int typeCount = (int)r.ReadVarU32();
+                int typeCount = checked((int)r.ReadVarU32());
+                if (typeCount < 0 || typeCount > r.Remaining)
+                    throw new InvalidDataException($"Invalid checkpoint type table count {typeCount} (remaining {r.Remaining}).");
                 t.Types = new Type[typeCount + 1];
                 t.TypeNames = new string[typeCount + 1];
                 t.TypeNames[0] = "";
@@ -596,7 +621,9 @@ namespace Unbound.Runtime
                     t.Types[i] = ResolveTypeFast(asmName, fullName, asmMap);
                 }
 
-                int assetCount = (int)r.ReadVarU32();
+                int assetCount = checked((int)r.ReadVarU32());
+                if (assetCount < 0 || assetCount > r.Remaining)
+                    throw new InvalidDataException($"Invalid checkpoint asset table count {assetCount} (remaining {r.Remaining}).");
                 t.Assets = new (string, long, byte, Type)[assetCount + 1];
                 t.ResolvedAssets = new Object[assetCount + 1];
                 t.ResolvedAssetDone = new bool[assetCount + 1];
@@ -609,13 +636,17 @@ namespace Unbound.Runtime
                     t.Assets[i] = (guid, fileId, refType, expected);
                 }
 
-                int schemaCount = (int)r.ReadVarU32();
+                int schemaCount = checked((int)r.ReadVarU32());
+                if (schemaCount < 0 || schemaCount > r.Remaining)
+                    throw new InvalidDataException($"Invalid checkpoint schema table count {schemaCount} (remaining {r.Remaining}).");
                 t.Schemas = new (uint, string[], byte[])[schemaCount + 1];
                 t.Schemas[0] = (0, Array.Empty<string>(), Array.Empty<byte>());
                 for (int i = 1; i <= schemaCount; i++)
                 {
                     uint typeIdx = r.ReadVarU32();
-                    int fieldCount = (int)r.ReadVarU32();
+                    int fieldCount = checked((int)r.ReadVarU32());
+                    if (fieldCount < 0 || fieldCount > r.Remaining)
+                        throw new InvalidDataException($"Invalid checkpoint schema field count {fieldCount} (remaining {r.Remaining}).");
                     var names = new string[fieldCount];
                     var kinds = new byte[fieldCount];
                     for (int f = 0; f < fieldCount; f++)

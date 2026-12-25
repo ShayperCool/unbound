@@ -10,7 +10,6 @@ using System.Threading.Tasks;
 using System.Runtime.Loader;
 using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
-using System.Threading;
 using Unbound.Runtime;
 using Unbound.Tests;
 using UnityEngine.SceneManagement;
@@ -817,6 +816,124 @@ namespace UnityEngine.Tests
             Assert.Contains(report.SkippedGroups, g => g.Reason == "native_pointer_or_handle");
         }
 
+        [Fact]
+        public void StaticAndScriptableObject_SharedManagedObject_RestoresWithoutNullingScriptableObjectField()
+        {
+            // Regression test (P1): CaptureTier2 serializes Statics before ScriptableObjects, so a
+            // managed object first reached from a static field is written in full under Statics and
+            // as a ValManagedBackRef inside the ScriptableObject. RestoreTier2 must apply Statics
+            // before ScriptableObjects so that ValManagedBackRef resolves instead of nulling the field!
+            var so = Track(ScriptableObject.CreateInstance<CheckpointSharedStaticSo>());
+            var sharedList = new List<string> { "alpha", "beta" };
+            CheckpointSharedStaticHolder.SharedList = sharedList;
+            so.SharedList = sharedList;
+            so.ConfigSoRef = so; // ensure SO is also referenced via static
+
+            var go = Track(new GameObject("SoHolder"));
+            var mb = go.AddComponent<CheckpointSoRefBehaviour>();
+            mb.Asset = so;
+
+            PlayModeCheckpoint.s_TestExtraStaticTypes = new[] { typeof(CheckpointSharedStaticHolder) };
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Mutate both references before restore
+            CheckpointSharedStaticHolder.SharedList = new List<string> { "mutated" };
+            so.SharedList = new List<string> { "also_mutated" };
+
+            PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            Assert.NotNull(CheckpointSharedStaticHolder.SharedList);
+            Assert.NotNull(so.SharedList);
+            Assert.Same(CheckpointSharedStaticHolder.SharedList, so.SharedList);
+            Assert.Equal(new[] { "alpha", "beta" }, so.SharedList);
+        }
+
+        [Fact]
+        public void OversizedAliasedCollection_SkippedOnCapture_DoesNotNullSecondAliasedField()
+        {
+            // Regression test (P1): when two fields alias a collection exceeding MaxCollectionElements,
+            // skipping the first field must NOT poison ManagedObjIds and cause the second field to emit
+            // a dangling ValManagedBackRef that overwrites it with null on restore.
+            var go = Track(new GameObject("BigArrayHost"));
+            var host = go.AddComponent<CheckpointAliasedOversizedBehaviour>();
+            var huge = new byte[300_000];
+            huge[0] = 42;
+            host.Primary = huge;
+            host.Alias = huge;
+            host.Tag = 123;
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            host.Tag = 999;
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+
+            Assert.Equal(123, host.Tag);
+            Assert.Same(huge, host.Primary);
+            Assert.Same(huge, host.Alias);
+            Assert.Equal(42, host.Alias[0]);
+            Assert.Contains(report.SkippedGroups, g => g.Reason == "collection_too_large");
+        }
+
+        [Fact]
+        public void RecreatedAudioSource_PlayOnAwakeStoppedAtT0_NotRestartedByOnEngineEnable()
+        {
+            // Regression test (P1): an active AudioSource with playOnAwake=true that was stopped
+            // before T0 must remain stopped when recreated during restore (OnEngineEnable runs before
+            // deferred AudioSource Play/Stop finalization).
+            var go = Track(new GameObject("AudioHost"));
+            var src = go.AddComponent<AudioSource>();
+            src.clip = AudioClip.Create("TestTone", 4410, 1, 44100, false);
+            src.playOnAwake = true;
+            src.Stop();
+            Assert.False(src.isPlaying);
+
+            byte[] snapshot = PlayModeCheckpoint.Capture(PlayModeCheckpoint.DefaultFlags, out _);
+
+            // Destroy the GameObject after T0 so restore has to recreate it and invoke OnEngineEnable()
+            Object.DestroyImmediate(go);
+
+            var report = PlayModeCheckpoint.Restore(snapshot, PlayModeCheckpoint.DefaultFlags);
+            Assert.Equal(1u, report.RecreatedObjects);
+
+            var restoredGo = GameObject.Find("AudioHost");
+            Assert.NotNull(restoredGo);
+            Track(restoredGo);
+            var restoredSrc = restoredGo.GetComponent<AudioSource>();
+            Assert.NotNull(restoredSrc);
+            Assert.True(restoredSrc.playOnAwake);
+            Assert.False(restoredSrc.isPlaying);
+        }
+
+        [Fact]
+        public void CorruptedCheckpointPayload_OversizedTableCounts_ThrowsInvalidDataException()
+        {
+            // Regression test (P1): corrupted UBCK headers claiming huge table counts must fail fast
+            // with InvalidDataException before attempting large allocations.
+            var w = new PlayModeCheckpoint.BinWriter(128);
+            // 64-byte UBCK header: magic + version=1 + flags=0 + tablesOffset=64, tablesBytes=8
+            w.WriteU32(0x4B434255u); // 'UBCK'
+            w.WriteU16(1);
+            w.WriteU16(0);
+            w.WriteU32(PlayModeCheckpoint.DefaultFlags);
+            w.WriteI32(1);
+            w.WriteF64(0.0);
+            w.WriteU32(64); // tablesOffset
+            w.WriteU32(8);  // tablesBytes
+            w.WriteU32(72); // globalsOffset
+            w.WriteU32(0);  // globalsBytes
+            w.WriteU32(72); // tier1Offset
+            w.WriteU32(0);  // tier1Bytes
+            w.WriteU32(72); // tier2Offset
+            w.WriteU32(0);  // tier2Bytes
+            while (w.Position < 64) w.WriteU8(0);
+            // Tables section: strCount = 100_000_000 (varint) with only 3 bytes remaining!
+            w.WriteVarU32(100_000_000u);
+            w.WriteU32(0);
+            byte[] bad = w.ToArray();
+
+            Assert.Throws<InvalidDataException>(() => PlayModeCheckpoint.Restore(bad, PlayModeCheckpoint.DefaultFlags));
+        }
+
         static int IndexOfBytes(byte[] haystack, byte[] needle)
         {
             for (int i = 0; i <= haystack.Length - needle.Length; i++)
@@ -946,6 +1063,29 @@ namespace UnityEngine.Tests
         public Regex Matcher;
         public ReaderWriterLock RwLock;
         public HandleRef Handle;
+    }
+
+    public static class CheckpointSharedStaticHolder
+    {
+        public static List<string> SharedList;
+    }
+
+    public sealed class CheckpointSharedStaticSo : ScriptableObject
+    {
+        public List<string> SharedList;
+        public ScriptableObject ConfigSoRef;
+    }
+
+    public sealed class CheckpointSoRefBehaviour : MonoBehaviour
+    {
+        public CheckpointSharedStaticSo Asset;
+    }
+
+    public sealed class CheckpointAliasedOversizedBehaviour : MonoBehaviour
+    {
+        public int Tag;
+        public byte[] Primary;
+        public byte[] Alias;
     }
 
     sealed class FakeUnloadableType : TypeDelegator

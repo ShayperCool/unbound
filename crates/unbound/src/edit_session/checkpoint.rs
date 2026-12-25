@@ -68,12 +68,17 @@ impl EditSession {
             let obj = item
                 .as_object()
                 .ok_or_else(|| format!("input_log[{idx}] must be an object."))?;
-            let frame_offset = obj
+            let frame_offset_raw = obj
                 .get("frame")
                 .or_else(|| obj.get("frame_offset"))
                 .and_then(Value::as_u64)
-                .ok_or_else(|| format!("input_log[{idx}] requires integer 'frame' >= 0."))?
-                as u32;
+                .ok_or_else(|| format!("input_log[{idx}] requires integer 'frame' >= 0."))?;
+            if frame_offset_raw > 100_000 {
+                return Err(format!(
+                    "input_log[{idx}] 'frame' {frame_offset_raw} exceeds 100000 limit."
+                ));
+            }
+            let frame_offset = frame_offset_raw as u32;
             let kind_str = obj
                 .get("kind")
                 .and_then(Value::as_str)
@@ -103,12 +108,13 @@ impl EditSession {
                     InputEventKind::MouseMove { x, y }
                 }
                 "mouse_button" => {
-                    let button = obj.get("button").and_then(Value::as_u64).unwrap_or(0) as u8;
-                    if button > 6 {
+                    let button_raw = obj.get("button").and_then(Value::as_u64).unwrap_or(0);
+                    if button_raw > 6 {
                         return Err(format!(
-                            "input_log[{idx}] mouse button {button} out of range 0..=6."
+                            "input_log[{idx}] mouse button {button_raw} out of range 0..=6."
                         ));
                     }
+                    let button = button_raw as u8;
                     let down = obj.get("down").and_then(Value::as_bool).unwrap_or(true);
                     InputEventKind::MouseButton { button, down }
                 }
@@ -502,7 +508,8 @@ impl EditSession {
                 Err(err) => self.error_out("checkpoint_delete_failed", &format!("{err:#}")),
             }
         } else if let Some(p) = path {
-            let deleted = if p.exists() {
+            let evicted = self.checkpoints.evict_path(&p);
+            let removed_file = if p.exists() {
                 if let Err(err) = std::fs::remove_file(&p) {
                     return self.error_out(
                         "checkpoint_delete_failed",
@@ -516,7 +523,7 @@ impl EditSession {
             ToolOutput::Json(json!({
                 "ok": true,
                 "path": p.display().to_string(),
-                "deleted": deleted,
+                "deleted": evicted || removed_file,
             }))
         } else {
             self.error_out(
@@ -591,7 +598,14 @@ impl EditSession {
             }
             computed as u32
         } else {
-            max_event_frame.map_or(0, |m| m.saturating_add(1))
+            let computed = max_event_frame.map_or(0, |m| m.saturating_add(1));
+            if computed > 100_000 {
+                return self.error_out(
+                    "invalid_argument",
+                    "Derived replay frame count from input_log exceeds the 100000-frame limit.",
+                );
+            }
+            computed
         };
 
         // Pause Play mode if currently free-running so deterministic replay does not
@@ -617,20 +631,25 @@ impl EditSession {
         }
 
         // Schedule all input_log events relative to the current restored frame.
+        // If any event fails validation (e.g. unknown key name), clear the scripted input queue so
+        // partial events do not leak into subsequent steps.
         for ev in &events {
             match &ev.kind {
                 InputEventKind::KeyDown { key } => {
                     if let Err(e) = self.game.inject_key(ev.frame_offset, key, true) {
+                        self.game.reset_scripted_input();
                         return self.error_out("invalid_argument", &e.to_string());
                     }
                 }
                 InputEventKind::KeyUp { key } => {
                     if let Err(e) = self.game.inject_key(ev.frame_offset, key, false) {
+                        self.game.reset_scripted_input();
                         return self.error_out("invalid_argument", &e.to_string());
                     }
                 }
                 InputEventKind::KeyPress { key, hold_frames } => {
                     if let Err(e) = self.game.inject_key(ev.frame_offset, key, true) {
+                        self.game.reset_scripted_input();
                         return self.error_out("invalid_argument", &e.to_string());
                     }
                     if let Err(e) = self.game.inject_key(
@@ -638,6 +657,7 @@ impl EditSession {
                         key,
                         false,
                     ) {
+                        self.game.reset_scripted_input();
                         return self.error_out("invalid_argument", &e.to_string());
                     }
                 }

@@ -242,6 +242,9 @@ namespace Unbound.Runtime
             || reason == "io_or_network_handle";
 
         static readonly Dictionary<Type, TypePlan> s_TypePlans = new Dictionary<Type, TypePlan>();
+        static readonly Dictionary<Type, (MethodInfo Clear, MethodInfo Add)> s_CollectionMethods =
+            new Dictionary<Type, (MethodInfo, MethodInfo)>();
+        static readonly object s_FieldReadFailedSentinel = new object();
         static List<Type> s_CachedStaticCandidateTypes;
         static string s_CachedStaticCandidateHash;
         internal static Type[] s_TestExtraStaticTypes;
@@ -249,8 +252,20 @@ namespace Unbound.Runtime
         internal static void ClearTier2Caches()
         {
             s_TypePlans.Clear();
+            s_CollectionMethods.Clear();
             s_CachedStaticCandidateTypes = null;
             s_CachedStaticCandidateHash = null;
+        }
+
+        static (MethodInfo Clear, MethodInfo Add) GetCollectionMethods(Type closedCollectionType, string addMethodName, Type elemType)
+        {
+            if (s_CollectionMethods.TryGetValue(closedCollectionType, out var cached))
+                return cached;
+            var clear = closedCollectionType.GetMethod("Clear", Type.EmptyTypes);
+            var add = closedCollectionType.GetMethod(addMethodName, new[] { elemType });
+            var pair = (clear, add);
+            s_CollectionMethods[closedCollectionType] = pair;
+            return pair;
         }
 
         static TypePlan GetTypePlan(Type type)
@@ -806,8 +821,12 @@ namespace Unbound.Runtime
                 }
                 catch (Exception ex)
                 {
-                    ctx.RecordSkipped("field_read_exception", fields[i].FieldType.Name,
+                    ctx.RecordSkipped("field_read_exception", SafeTypeName(fields[i].FieldType),
                         $"{fields[i].DeclaringType?.Name}.{fields[i].Name}: {ex.Message}");
+                    // Emit bit=1 + ValSkipped so restore leaves the field untouched rather than
+                    // resetting it to CLR default (null/0).
+                    values[i] = s_FieldReadFailedSentinel;
+                    bitset[i >> 3] |= (byte)(1 << (i & 7));
                     continue;
                 }
                 if (IsClrDefaultValue(val, fields[i].FieldType)) continue;
@@ -820,7 +839,14 @@ namespace Unbound.Runtime
             for (int i = 0; i < count; i++)
             {
                 if ((bitset[i >> 3] & (1 << (i & 7))) == 0) continue;
-                WriteValue(ctx, values[i], fields[i].FieldType, w, depth + 1, $"{fields[i].DeclaringType?.Name}.{fields[i].Name}");
+                if (ReferenceEquals(values[i], s_FieldReadFailedSentinel))
+                {
+                    w.WriteU8(ValSkipped);
+                }
+                else
+                {
+                    WriteValue(ctx, values[i], fields[i].FieldType, w, depth + 1, $"{fields[i].DeclaringType?.Name}.{fields[i].Name}");
+                }
                 written++;
             }
             return (uint)count;
@@ -1011,6 +1037,42 @@ namespace Unbound.Runtime
                 w.WriteVarU32(existingId);
                 return;
             }
+
+            // Pre-validate oversized collections BEFORE assigning an mId in ManagedObjIds so a second
+            // field aliasing the skipped collection never emits a dangling ValManagedBackRef.
+            if (rt.IsArray)
+            {
+                var arr = (Array)val;
+                if (arr.Length > MaxCollectionElements)
+                {
+                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (len={arr.Length})");
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
+            }
+            else if (rt.IsGenericType)
+            {
+                var gdef = rt.GetGenericTypeDefinition();
+                if (gdef == typeof(List<>) && ((IList)val).Count > MaxCollectionElements)
+                {
+                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={((IList)val).Count})");
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
+                if (gdef == typeof(Dictionary<,>) && ((IDictionary)val).Count > MaxCollectionElements)
+                {
+                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={((IDictionary)val).Count})");
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
+                if ((gdef == typeof(HashSet<>) || gdef == typeof(LinkedList<>)) && val is ICollection col && col.Count > MaxCollectionElements)
+                {
+                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={col.Count})");
+                    w.WriteU8(ValSkipped);
+                    return;
+                }
+            }
+
             uint mId = ctx.NextManagedId++;
             ctx.ManagedObjIds[val] = mId;
 
@@ -1019,12 +1081,6 @@ namespace Unbound.Runtime
             {
                 var arr = (Array)val;
                 var elemType = rt.GetElementType();
-                if (arr.Length > MaxCollectionElements)
-                {
-                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (len={arr.Length})");
-                    w.WriteU8(ValSkipped);
-                    return;
-                }
                 if (arr.Rank == 1 && TryWritePrimitiveArray(arr, elemType, mId, w))
                     return;
 
@@ -1056,12 +1112,6 @@ namespace Unbound.Runtime
             if (rt.IsGenericType && rt.GetGenericTypeDefinition() == typeof(List<>))
             {
                 var list = (IList)val;
-                if (list.Count > MaxCollectionElements)
-                {
-                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={list.Count})");
-                    w.WriteU8(ValSkipped);
-                    return;
-                }
                 var elemType = rt.GetGenericArguments()[0];
                 w.WriteU8(ValList);
                 w.WriteVarU32(mId);
@@ -1076,12 +1126,6 @@ namespace Unbound.Runtime
             if (rt.IsGenericType && rt.GetGenericTypeDefinition() == typeof(Dictionary<,>))
             {
                 var dict = (IDictionary)val;
-                if (dict.Count > MaxCollectionElements)
-                {
-                    ctx.RecordSkipped("collection_too_large", rt.Name, $"{fieldPath} (count={dict.Count})");
-                    w.WriteU8(ValSkipped);
-                    return;
-                }
                 var args = rt.GetGenericArguments();
                 w.WriteU8(ValDictionary);
                 w.WriteVarU32(mId);
@@ -1107,6 +1151,7 @@ namespace Unbound.Runtime
                     items.Add(item);
                     if (items.Count > MaxCollectionElements)
                     {
+                        ctx.ManagedObjIds.Remove(val);
                         ctx.RecordSkipped("collection_too_large", rt.Name, fieldPath);
                         w.WriteU8(ValSkipped);
                         return;
@@ -1132,6 +1177,7 @@ namespace Unbound.Runtime
                     items.Add(item);
                     if (items.Count > MaxCollectionElements)
                     {
+                        ctx.ManagedObjIds.Remove(val);
                         ctx.RecordSkipped("collection_too_large", rt.Name, fieldPath);
                         w.WriteU8(ValSkipped);
                         return;
@@ -1176,17 +1222,13 @@ namespace Unbound.Runtime
             else if (elemType == typeof(bool)) { primTag = ValBool; elemSize = 1; }
             else return false;
 
-            int byteLen = arr.Length * elemSize;
+            int byteLen = checked(arr.Length * elemSize);
             w.WriteU8(ValPrimitiveArray);
             w.WriteVarU32(mId);
             w.WriteU8(primTag);
             w.WriteVarU32((uint)arr.Length);
             if (byteLen > 0)
-            {
-                var tmp = new byte[byteLen];
-                System.Buffer.BlockCopy(arr, 0, tmp, 0, byteLen);
-                w.WriteBytes(tmp);
-            }
+                w.WriteArrayBytes(arr, byteLen);
             return true;
         }
 
@@ -1302,7 +1344,23 @@ namespace Unbound.Runtime
                 }
             }
 
-            // 6. Apply ScriptableObject fields
+            // 6. Apply Static fields BEFORE ScriptableObject fields — matching CaptureTier2 order
+            //    (MonoBehaviours -> Statics -> ScriptableObjects) so any managed object first reached
+            //    from a static field is registered in ctx.ManagedObjects before a ScriptableObject
+            //    resolves a ValManagedBackRef to it! (ScriptableObject shells are already in
+            //    ctx.ManagedObjects from Step 2.)
+            if ((ctx.Flags & FlagIncludeStatics) != 0)
+            {
+                for (int i = 0; i < staticRecords.Length; i++)
+                {
+                    var rec = staticRecords[i];
+                    var sub = rec.Payload;
+                    uint applied = ApplyFieldBag(ctx, target: null, rec.SchemaId, isStatic: true, ref sub, schemaFieldCache, schemaStaticCache);
+                    ctx.Report.Tier2StaticFieldsRestored += applied;
+                }
+            }
+
+            // 7. Apply ScriptableObject fields
             if ((ctx.Flags & FlagIncludeScriptableObjects) != 0)
             {
                 for (int i = 0; i < soRecords.Length; i++)
@@ -1313,18 +1371,6 @@ namespace Unbound.Runtime
                     uint applied = ApplyFieldBag(ctx, rec.So, rec.SchemaId, isStatic: false, ref sub, schemaFieldCache, schemaStaticCache);
                     ctx.Report.Tier2ScriptableObjectsRestored++;
                     ctx.Report.Tier2FieldsRestored += applied;
-                }
-            }
-
-            // 7. Apply Static fields
-            if ((ctx.Flags & FlagIncludeStatics) != 0)
-            {
-                for (int i = 0; i < staticRecords.Length; i++)
-                {
-                    var rec = staticRecords[i];
-                    var sub = rec.Payload;
-                    uint applied = ApplyFieldBag(ctx, target: null, rec.SchemaId, isStatic: true, ref sub, schemaFieldCache, schemaStaticCache);
-                    ctx.Report.Tier2StaticFieldsRestored += applied;
                 }
             }
         }
@@ -1573,30 +1619,49 @@ namespace Unbound.Runtime
                 case ValManagedBackRef:
                 {
                     uint mId = r.ReadVarU32();
-                    return ctx.ManagedObjects.TryGetValue(mId, out var obj) ? obj : null;
+                    if (ctx.ManagedObjects.TryGetValue(mId, out var obj))
+                        return obj;
+                    // Never clobber a live field with null if the referenced object was skipped or missing.
+                    wasSkipped = true;
+                    return null;
                 }
                 case ValPrimitiveArray:
                 {
                     uint mId = r.ReadVarU32();
                     byte primTag = r.ReadU8();
-                    int len = (int)r.ReadVarU32();
-                    (Array arr, int elemSize) = primTag switch
+                    uint rawLen = r.ReadVarU32();
+                    if (rawLen > (uint)MaxCollectionElements)
+                        throw new InvalidDataException($"Checkpoint primitive array length {rawLen} exceeds limit {MaxCollectionElements}.");
+                    int len = (int)rawLen;
+                    int elemSize = primTag switch
                     {
-                        ValByte => ((Array)new byte[len], 1),
-                        ValBool => (new bool[len], 1),
-                        ValInt16 => (new short[len], 2),
-                        ValInt32 => (new int[len], 4),
-                        ValUInt32 => (new uint[len], 4),
-                        ValInt64 => (new long[len], 8),
-                        ValSingle => (new float[len], 4),
-                        ValDouble => (new double[len], 8),
-                        _ => (new byte[0], 0),
+                        ValByte => 1,
+                        ValBool => 1,
+                        ValInt16 => 2,
+                        ValInt32 => 4,
+                        ValUInt32 => 4,
+                        ValInt64 => 8,
+                        ValSingle => 4,
+                        ValDouble => 8,
+                        _ => throw new InvalidDataException($"Unknown primitive array tag {primTag}."),
                     };
-                    if (elemSize > 0 && len > 0)
+                    int byteLen = checked(len * elemSize);
+                    if (byteLen > r.Remaining)
+                        throw new InvalidDataException($"Checkpoint primitive array needs {byteLen} bytes, remaining {r.Remaining}.");
+                    Array arr = primTag switch
                     {
-                        var bytes = r.ReadBytes(len * elemSize);
-                        System.Buffer.BlockCopy(bytes.ToArray(), 0, arr, 0, bytes.Length);
-                    }
+                        ValByte => new byte[len],
+                        ValBool => new bool[len],
+                        ValInt16 => new short[len],
+                        ValInt32 => new int[len],
+                        ValUInt32 => new uint[len],
+                        ValInt64 => new long[len],
+                        ValSingle => new float[len],
+                        ValDouble => new double[len],
+                        _ => Array.Empty<byte>(),
+                    };
+                    if (byteLen > 0)
+                        r.CopyBytesToArray(arr, byteLen);
                     ctx.ManagedObjects[mId] = arr;
                     return arr;
                 }
@@ -1604,7 +1669,10 @@ namespace Unbound.Runtime
                 {
                     uint mId = r.ReadVarU32();
                     var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
-                    int len = (int)r.ReadVarU32();
+                    uint rawLen = r.ReadVarU32();
+                    if (rawLen > (uint)MaxCollectionElements || rawLen > (uint)r.Remaining)
+                        throw new InvalidDataException($"Checkpoint object array length {rawLen} out of bounds (remaining {r.Remaining}).");
+                    int len = (int)rawLen;
                     Array arr = null;
                     if (elemType != null)
                     {
@@ -1629,9 +1697,23 @@ namespace Unbound.Runtime
                     uint mId = r.ReadVarU32();
                     var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     int rank = r.ReadU8();
+                    if (rank <= 0 || rank > 32)
+                        throw new InvalidDataException($"Checkpoint multi-dim array has invalid rank {rank}.");
                     var dims = new int[rank];
-                    int total = 1;
-                    for (int d = 0; d < rank; d++) { dims[d] = (int)r.ReadVarU32(); total *= dims[d]; }
+                    long totalLong = 1;
+                    for (int d = 0; d < rank; d++)
+                    {
+                        uint dim = r.ReadVarU32();
+                        if (dim > (uint)MaxCollectionElements)
+                            throw new InvalidDataException($"Checkpoint multi-dim array dimension {dim} exceeds limit {MaxCollectionElements}.");
+                        dims[d] = (int)dim;
+                        totalLong = checked(totalLong * dim);
+                        if (totalLong > MaxCollectionElements)
+                            throw new InvalidDataException($"Checkpoint multi-dim array total length {totalLong} exceeds limit {MaxCollectionElements}.");
+                    }
+                    if (totalLong > r.Remaining)
+                        throw new InvalidDataException($"Checkpoint multi-dim array total {totalLong} exceeds remaining {r.Remaining}.");
+                    int total = (int)totalLong;
                     Array arr = null;
                     if (elemType != null)
                     {
@@ -1662,7 +1744,10 @@ namespace Unbound.Runtime
                 {
                     uint mId = r.ReadVarU32();
                     var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
-                    int count = (int)r.ReadVarU32();
+                    uint rawCount = r.ReadVarU32();
+                    if (rawCount > (uint)MaxCollectionElements || rawCount > (uint)r.Remaining)
+                        throw new InvalidDataException($"Checkpoint List<T> count {rawCount} out of bounds (remaining {r.Remaining}).");
+                    int count = (int)rawCount;
                     IList list = null;
                     if (elemType != null)
                     {
@@ -1702,7 +1787,10 @@ namespace Unbound.Runtime
                     uint mId = r.ReadVarU32();
                     var kType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
                     var vType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
-                    int count = (int)r.ReadVarU32();
+                    uint rawCount = r.ReadVarU32();
+                    if (rawCount > (uint)MaxCollectionElements || rawCount > (uint)(r.Remaining / 2))
+                        throw new InvalidDataException($"Checkpoint Dictionary<K,V> count {rawCount} out of bounds (remaining {r.Remaining}).");
+                    int count = (int)rawCount;
                     IDictionary dict = null;
                     if (kType != null && vType != null)
                     {
@@ -1744,7 +1832,10 @@ namespace Unbound.Runtime
                 {
                     uint mId = r.ReadVarU32();
                     var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
-                    int count = (int)r.ReadVarU32();
+                    uint rawCount = r.ReadVarU32();
+                    if (rawCount > (uint)MaxCollectionElements || rawCount > (uint)r.Remaining)
+                        throw new InvalidDataException($"Checkpoint HashSet<T> count {rawCount} out of bounds (remaining {r.Remaining}).");
+                    int count = (int)rawCount;
                     object set = null;
                     MethodInfo addMethod = null;
                     if (elemType != null)
@@ -1752,16 +1843,17 @@ namespace Unbound.Runtime
                         try
                         {
                             var setType = typeof(HashSet<>).MakeGenericType(elemType);
+                            var methods = GetCollectionMethods(setType, "Add", elemType);
                             if (existingTarget != null && existingTarget.GetType() == setType && ctx.ReusedLiveObjects.Add(existingTarget))
                             {
                                 set = existingTarget;
-                                setType.GetMethod("Clear", Type.EmptyTypes)?.Invoke(set, null);
+                                methods.Clear?.Invoke(set, null);
                             }
                             else
                             {
                                 set = Activator.CreateInstance(setType);
                             }
-                            addMethod = setType.GetMethod("Add", new[] { elemType });
+                            addMethod = methods.Add;
                             ctx.ManagedObjects[mId] = set;
                         }
                         catch (Exception) { }
@@ -1784,7 +1876,10 @@ namespace Unbound.Runtime
                 {
                     uint mId = r.ReadVarU32();
                     var elemType = ctx.Tables.GetTypeByIndex(r.ReadVarU32());
-                    int count = (int)r.ReadVarU32();
+                    uint rawCount = r.ReadVarU32();
+                    if (rawCount > (uint)MaxCollectionElements || rawCount > (uint)r.Remaining)
+                        throw new InvalidDataException($"Checkpoint LinkedList<T> count {rawCount} out of bounds (remaining {r.Remaining}).");
+                    int count = (int)rawCount;
                     object linked = null;
                     MethodInfo addLastMethod = null;
                     if (elemType != null)
@@ -1792,16 +1887,17 @@ namespace Unbound.Runtime
                         try
                         {
                             var linkedType = typeof(LinkedList<>).MakeGenericType(elemType);
+                            var methods = GetCollectionMethods(linkedType, "AddLast", elemType);
                             if (existingTarget != null && existingTarget.GetType() == linkedType && ctx.ReusedLiveObjects.Add(existingTarget))
                             {
                                 linked = existingTarget;
-                                linkedType.GetMethod("Clear", Type.EmptyTypes)?.Invoke(linked, null);
+                                methods.Clear?.Invoke(linked, null);
                             }
                             else
                             {
                                 linked = Activator.CreateInstance(linkedType);
                             }
-                            addLastMethod = linkedType.GetMethod("AddLast", new[] { elemType });
+                            addLastMethod = methods.Add;
                             ctx.ManagedObjects[mId] = linked;
                         }
                         catch (Exception) { }

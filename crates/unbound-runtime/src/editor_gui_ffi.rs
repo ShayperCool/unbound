@@ -1114,10 +1114,12 @@ impl EditorGuiFfi {
         let mut ptr = std::ptr::null_mut();
         let mut len = 0i32;
         let mut header = crate::checkpoint::NativeCheckpointRestoreHeader::default();
+        let raw_len = i32::try_from(raw_ubck.len())
+            .map_err(|_| anyhow::anyhow!("checkpoint payload exceeds i32::MAX bytes"))?;
         let rc = unsafe {
             (self.restore_checkpoint)(
                 raw_ubck.as_ptr(),
-                raw_ubck.len().min(i32::MAX as usize) as i32,
+                raw_len,
                 flags,
                 &mut ptr,
                 &mut len,
