@@ -405,6 +405,21 @@ namespace Unbound.Runtime
             }
         }
 
+        internal static int ActiveCount => s_Running.CountValue;
+
+        internal static int StopAllActive()
+        {
+            int count = 0;
+            for (var c = s_Running.Head; c != null;)
+            {
+                var next = c.Next;
+                c.Finish();
+                count++;
+                c = next;
+            }
+            return count;
+        }
+
         internal static void StopAll(MonoBehaviour owner)
         {
             for (var c = s_Running.Head; c != null;)

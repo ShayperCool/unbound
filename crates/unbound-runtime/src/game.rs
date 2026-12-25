@@ -1320,6 +1320,17 @@ impl Game {
         self.typing.push((target, text.to_string()));
     }
 
+    /// Clears all pending scripted input events and held scripted keys/buttons (used when
+    /// restoring a PlayMode checkpoint before deterministic replay).
+    pub fn reset_scripted_input(&mut self) {
+        self.taps.clear();
+        self.typing.clear();
+        self.script.clear();
+        self.held.fill(0);
+        self.keys.fill(0);
+        self.pointer = None;
+    }
+
     /// Polls the active project file watcher, returning settled changes if any occurred.
     pub fn poll_watcher_changes(&mut self) -> Option<Changes> {
         let changes = self.watcher.as_mut()?.poll();

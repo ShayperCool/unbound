@@ -1017,6 +1017,7 @@ namespace Unbound.Runtime
                 SerializationRules.ClearCache();
                 ScriptMessages.ClearCache();
                 Physics2DWorld.ClearCaches();
+                PlayModeCheckpoint.ClearDomainCaches();
             }
             long msIdentity = swLoad?.ElapsedMilliseconds ?? 0;
             var contentEntries = new SortedDictionary<string, string>(StringComparer.Ordinal);
@@ -1424,6 +1425,7 @@ namespace Unbound.Runtime
             ScriptMessages.ExecutionOrders.Clear();
             Messaging.ClearCaches();
             Physics2DWorld.ClearCaches();
+            PlayModeCheckpoint.ClearDomainCaches();
             Unbound.Runtime.Playables.PlayableGraphData.ForgetAll();
             var old = s_Context;
             s_Context = null;
@@ -2066,6 +2068,7 @@ namespace Unbound.Runtime
             ScriptMessages.ClearCache();
             Messaging.ClearCaches();
             Physics2DWorld.ClearCaches();
+            PlayModeCheckpoint.ClearDomainCaches();
             RuntimeInitializers.ClearDomainCaches();
             EditorHooks.Current.ClearEditorDomainCaches();
             Lifecycle.RefreshRegistrations();

@@ -725,6 +725,20 @@ type ReadMultiTransformFn =
 type ReadPropsMultiFn =
     unsafe extern "system" fn(*const i32, i32, u8, *mut *mut u8, *mut i32) -> i32;
 type ReadRuntimeStatsFn = unsafe extern "system" fn(*mut NativeRuntimeStats) -> i32;
+type CaptureCheckpointFn = unsafe extern "system" fn(
+    u32,
+    *mut *mut u8,
+    *mut i32,
+    *mut crate::checkpoint::NativeCheckpointCaptureMetrics,
+) -> i32;
+type RestoreCheckpointFn = unsafe extern "system" fn(
+    *const u8,
+    i32,
+    u32,
+    *mut *mut u8,
+    *mut i32,
+    *mut crate::checkpoint::NativeCheckpointRestoreHeader,
+) -> i32;
 
 /// Fixed-layout Transform snapshot matching `Unbound.Host.EditorGuiNativeBridge.NativeTransformSnapshot`.
 #[repr(C)]
@@ -1010,6 +1024,8 @@ pub struct EditorGuiFfi {
     read_runtime_stats: ReadRuntimeStatsFn,
     read_status: ReadBuf0Fn,
     execute_gui_op: DispatchEventsFn,
+    capture_checkpoint: CaptureCheckpointFn,
+    restore_checkpoint: RestoreCheckpointFn,
 }
 
 impl EditorGuiFfi {
@@ -1037,6 +1053,8 @@ impl EditorGuiFfi {
                 read_runtime_stats: runtime.function(BRIDGE_TYPE, "ReadRuntimeStats")?,
                 read_status: runtime.function(BRIDGE_TYPE, "ReadStatus")?,
                 execute_gui_op: runtime.function(BRIDGE_TYPE, "ExecuteGuiOp")?,
+                capture_checkpoint: runtime.function(BRIDGE_TYPE, "CapturePlayModeCheckpoint")?,
+                restore_checkpoint: runtime.function(BRIDGE_TYPE, "RestorePlayModeCheckpoint")?,
             })
         }
     }
@@ -1057,6 +1075,70 @@ impl EditorGuiFfi {
             unsafe { (self.free_buffer)(ptr) };
         }
         res
+    }
+
+    /// Captures a Two-Tier Semantic PlayMode Checkpoint as raw binary `UBCK` bytes plus typed
+    /// C ABI metrics (zero JSON across FFI).
+    pub fn capture_playmode_checkpoint(
+        &self,
+        flags: u32,
+    ) -> Result<(Vec<u8>, crate::checkpoint::NativeCheckpointCaptureMetrics)> {
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let mut metrics = crate::checkpoint::NativeCheckpointCaptureMetrics::default();
+        let rc = unsafe { (self.capture_checkpoint)(flags, &mut ptr, &mut len, &mut metrics) };
+        if rc != 0 {
+            let err_msg = self
+                .take_buffer(ptr, len, |slice| {
+                    Ok(String::from_utf8_lossy(slice).into_owned())
+                })
+                .unwrap_or_default();
+            if err_msg.is_empty() {
+                bail!("EditorGuiNativeBridge.CapturePlayModeCheckpoint returned {rc}");
+            }
+            bail!("CapturePlayModeCheckpoint failed (rc={rc}): {err_msg}");
+        }
+        let raw = self.take_buffer(ptr, len, |slice| Ok(slice.to_vec()))?;
+        Ok((raw, metrics))
+    }
+
+    /// Restores a Two-Tier Semantic PlayMode Checkpoint from raw binary `UBCK` bytes and returns
+    /// the typed `RestoreFidelityReport` decoded from binary `UBCR` (zero JSON across FFI).
+    pub fn restore_playmode_checkpoint(
+        &self,
+        raw_ubck: &[u8],
+        flags: u32,
+        decompress_ms: f64,
+    ) -> Result<crate::checkpoint::RestoreFidelityReport> {
+        let start = std::time::Instant::now();
+        let mut ptr = std::ptr::null_mut();
+        let mut len = 0i32;
+        let mut header = crate::checkpoint::NativeCheckpointRestoreHeader::default();
+        let rc = unsafe {
+            (self.restore_checkpoint)(
+                raw_ubck.as_ptr(),
+                raw_ubck.len().min(i32::MAX as usize) as i32,
+                flags,
+                &mut ptr,
+                &mut len,
+                &mut header,
+            )
+        };
+        if rc != 0 {
+            let err_msg = self
+                .take_buffer(ptr, len, |slice| {
+                    Ok(String::from_utf8_lossy(slice).into_owned())
+                })
+                .unwrap_or_default();
+            if err_msg.is_empty() {
+                bail!("EditorGuiNativeBridge.RestorePlayModeCheckpoint returned {rc}");
+            }
+            bail!("RestorePlayModeCheckpoint failed (rc={rc}): {err_msg}");
+        }
+        let total_restore_ms = decompress_ms + start.elapsed().as_secs_f64() * 1000.0;
+        self.take_buffer(ptr, len, |slice| {
+            crate::checkpoint::decode_ubcr_report(header, slice, decompress_ms, total_restore_ms)
+        })
     }
 
     pub fn read_hierarchy(&self) -> Result<Vec<NativeSceneTree>> {

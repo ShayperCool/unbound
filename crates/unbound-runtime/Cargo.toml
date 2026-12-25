@@ -39,10 +39,11 @@ walkdir.workspace = true
 memmap2 = "0.9"
 memchr = "2"
 libloading.workspace = true
+flate2.workspace = true
+lz4_flex.workspace = true
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 arboard = { version = "=3.7.0", default-features = false, features = ["wayland-data-control"] }
 
 [dev-dependencies]
-flate2.workspace = true
 syn = { version = "2", features = ["full"] }

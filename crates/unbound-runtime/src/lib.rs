@@ -3,6 +3,7 @@
 pub use unbound_audio as audio;
 pub mod baked_gi;
 pub mod bundles;
+pub mod checkpoint;
 pub mod clipboard;
 pub mod config;
 pub mod content_build;

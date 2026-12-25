@@ -6456,6 +6456,7 @@ dependencies = [
  "flate2",
  "half",
  "libloading",
+ "lz4_flex",
  "memchr",
  "memmap2",
  "notify",
