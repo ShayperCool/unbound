@@ -108,21 +108,21 @@ impl ThemeSpec {
                 name: "Noir".into(),
                 dark_mode: true,
                 radius: 6.0,
-                bg: "#13161B".into(),
-                chrome: "#232830".into(),
-                panel: "#1B1F25".into(),
-                panel_alt: "#1E232A".into(),
-                elevated: "#303741".into(),
-                input: "#13161B".into(),
-                hover: "#FFFFFF0F".into(),
+                bg: "#0A0A0A".into(),
+                chrome: "#181818".into(),
+                panel: "#121212".into(),
+                panel_alt: "#161616".into(),
+                elevated: "#202020".into(),
+                input: "#0C0C0C".into(),
+                hover: "#FFFFFF12".into(),
                 selected: "#233F60".into(),
                 selected_strong: "#254972".into(),
-                border: "#353C46".into(),
-                border_subtle: "#282E36".into(),
-                border_strong: "#424B58".into(),
-                text: "#E2E7EF".into(),
-                text_2: "#C2CBD7".into(),
-                text_3: "#A2ADBC".into(),
+                border: "#2A2A2A".into(),
+                border_subtle: "#1E1E1E".into(),
+                border_strong: "#3A3A3A".into(),
+                text: "#E6E6E6".into(),
+                text_2: "#B4B4B4".into(),
+                text_3: "#8A8A8A".into(),
                 sem_x: "#E5484D".into(),
                 sem_y: "#30A46C".into(),
                 sem_z: "#3B82F6".into(),
@@ -845,18 +845,105 @@ mod tests {
     #[test]
     fn noir_uses_distinct_dock_panel_field_and_selection_surfaces() {
         let noir = Theme::from_preset(ThemePreset::Noir);
-        assert_eq!(noir.bg, Color32::from_rgb(0x13, 0x16, 0x1B));
-        assert_eq!(noir.chrome, Color32::from_rgb(0x23, 0x28, 0x30));
-        assert_eq!(noir.panel, Color32::from_rgb(0x1B, 0x1F, 0x25));
-        assert_eq!(noir.panel_alt, Color32::from_rgb(0x1E, 0x23, 0x2A));
-        assert_eq!(noir.elevated, Color32::from_rgb(0x30, 0x37, 0x41));
-        assert_eq!(noir.input, Color32::from_rgb(0x13, 0x16, 0x1B));
+        assert_eq!(noir.bg, Color32::from_rgb(0x0A, 0x0A, 0x0A));
+        assert_eq!(noir.chrome, Color32::from_rgb(0x18, 0x18, 0x18));
+        assert_eq!(noir.panel, Color32::from_rgb(0x12, 0x12, 0x12));
+        assert_eq!(noir.panel_alt, Color32::from_rgb(0x16, 0x16, 0x16));
+        assert_eq!(noir.elevated, Color32::from_rgb(0x20, 0x20, 0x20));
+        assert_eq!(noir.input, Color32::from_rgb(0x0C, 0x0C, 0x0C));
         assert_eq!(noir.selected_strong, Color32::from_rgb(0x25, 0x49, 0x72));
-        assert_eq!(noir.border, Color32::from_rgb(0x35, 0x3C, 0x46));
-        assert_eq!(noir.text, Color32::from_rgb(0xE2, 0xE7, 0xEF));
+        assert_eq!(noir.border, Color32::from_rgb(0x2A, 0x2A, 0x2A));
+        assert_eq!(noir.border_subtle, Color32::from_rgb(0x1E, 0x1E, 0x1E));
+        assert_eq!(noir.border_strong, Color32::from_rgb(0x3A, 0x3A, 0x3A));
+        assert_eq!(noir.text, Color32::from_rgb(0xE6, 0xE6, 0xE6));
+        assert_eq!(noir.text_2, Color32::from_rgb(0xB4, 0xB4, 0xB4));
+        assert_eq!(noir.text_3, Color32::from_rgb(0x8A, 0x8A, 0x8A));
         assert_eq!(noir.sem_x, Color32::from_rgb(0xE5, 0x48, 0x4D));
         assert_eq!(noir.sem_y, Color32::from_rgb(0x30, 0xA4, 0x6C));
         assert_eq!(noir.sem_z, Color32::from_rgb(0x3B, 0x82, 0xF6));
         assert_eq!(noir.sem_prefab, Color32::from_rgb(0x83, 0xBA, 0xFF));
+    }
+
+    #[test]
+    fn noir_chrome_and_surfaces_are_strictly_achromatic() {
+        let noir = Theme::from_preset(ThemePreset::Noir);
+        let assert_achromatic = |name: &str, col: Color32| {
+            let max_c = col.r().max(col.g()).max(col.b());
+            let min_c = col.r().min(col.g()).min(col.b());
+            let spread = max_c - min_c;
+            assert!(
+                spread <= 2,
+                "Noir {name} has color cast ({col:?}, max-min={spread} > 2)"
+            );
+        };
+
+        for (name, col) in [
+            ("bg", noir.bg),
+            ("chrome", noir.chrome),
+            ("panel", noir.panel),
+            ("panel_alt", noir.panel_alt),
+            ("elevated", noir.elevated),
+            ("input", noir.input),
+            ("hover", noir.hover),
+            ("border", noir.border),
+            ("border_subtle", noir.border_subtle),
+            ("border_strong", noir.border_strong),
+            ("text", noir.text),
+            ("text_2", noir.text_2),
+            ("text_3", noir.text_3),
+        ] {
+            assert_achromatic(name, col);
+        }
+
+        let ctx = egui::Context::default();
+        noir.apply_to_egui(&ctx);
+        let visuals = ctx.style_of(egui::Theme::Dark).visuals.clone();
+        for (name, col) in [
+            ("visuals.panel_fill", visuals.panel_fill),
+            ("visuals.window_fill", visuals.window_fill),
+            ("visuals.extreme_bg_color", visuals.extreme_bg_color),
+            ("visuals.faint_bg_color", visuals.faint_bg_color),
+            ("visuals.window_stroke", visuals.window_stroke.color),
+            (
+                "widgets.noninteractive.bg_fill",
+                visuals.widgets.noninteractive.bg_fill,
+            ),
+            (
+                "widgets.noninteractive.weak_bg_fill",
+                visuals.widgets.noninteractive.weak_bg_fill,
+            ),
+            (
+                "widgets.noninteractive.bg_stroke",
+                visuals.widgets.noninteractive.bg_stroke.color,
+            ),
+            (
+                "widgets.noninteractive.fg_stroke",
+                visuals.widgets.noninteractive.fg_stroke.color,
+            ),
+            ("widgets.inactive.bg_fill", visuals.widgets.inactive.bg_fill),
+            (
+                "widgets.inactive.weak_bg_fill",
+                visuals.widgets.inactive.weak_bg_fill,
+            ),
+            (
+                "widgets.inactive.bg_stroke",
+                visuals.widgets.inactive.bg_stroke.color,
+            ),
+            (
+                "widgets.inactive.fg_stroke",
+                visuals.widgets.inactive.fg_stroke.color,
+            ),
+            ("widgets.hovered.bg_fill", visuals.widgets.hovered.bg_fill),
+            (
+                "widgets.hovered.bg_stroke",
+                visuals.widgets.hovered.bg_stroke.color,
+            ),
+            (
+                "widgets.hovered.fg_stroke",
+                visuals.widgets.hovered.fg_stroke.color,
+            ),
+        ] {
+            assert_achromatic(name, col);
+        }
     }
 }
