@@ -57,9 +57,15 @@ namespace UnityEngine.Tests
             Undo.ClearAll();
             for (int i = m_Made.Count - 1; i >= 0; i--)
                 if (m_Made[i] != null && !m_Made[i].m_Destroyed) Object.DestroyImmediate(m_Made[i], true);
-            foreach (var root in m_MainScene.Roots.ToArray())
-                if (root != null && !root.m_Destroyed) Object.DestroyImmediate(root);
-            SceneRegistry.Loaded.Remove(m_MainScene);
+            foreach (var s in SceneRegistry.Loaded.ToArray())
+            {
+                if (s != null && (ReferenceEquals(s, m_MainScene) || s.Name == "PerfSafetyScene"))
+                {
+                    foreach (var root in s.Roots.ToArray())
+                        if (root != null && !root.m_Destroyed) Object.DestroyImmediate(root);
+                    SceneRegistry.Loaded.Remove(s);
+                }
+            }
             SceneRegistry.Active = m_PreviousActiveScene;
             foreach (var f in m_Files)
                 AssetDatabaseRuntime.Invalidate(f.Guid);
@@ -221,7 +227,7 @@ namespace UnityEngine.Tests
             {
                 Assert.Equal(1, hookCalls);
                 Assert.Equal(new Vector3(3f, 4f, 5f), go.transform.localPosition);
-                var entry = Assert.Single(snapshot.Entries, e => e.Name == "PerfSafetyScene");
+                var entry = Assert.Single(snapshot.Entries, e => e.Name == "PerfSafetyScene" && e.IsActive);
                 Assert.NotNull(entry.SnapshotFile);
                 string yaml = File.ReadAllText(entry.SnapshotFile);
                 Assert.Contains("m_LocalPosition: {x: 3, y: 4, z: 5}", yaml);
@@ -244,7 +250,7 @@ namespace UnityEngine.Tests
             {
                 Assert.False(EditorGuiNativeBridge.HasActiveAnimPreviewForTests);
                 Assert.Equal(new Vector3(3f, 4f, 5f), go.transform.localPosition);
-                var entry = Assert.Single(animSnapshot.Entries, e => e.Name == "PerfSafetyScene");
+                var entry = Assert.Single(animSnapshot.Entries, e => e.Name == "PerfSafetyScene" && e.IsActive);
                 Assert.NotNull(entry.SnapshotFile);
                 string yaml = File.ReadAllText(entry.SnapshotFile);
                 Assert.Contains("m_LocalPosition: {x: 3, y: 4, z: 5}", yaml);
