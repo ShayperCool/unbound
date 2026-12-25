@@ -172,7 +172,9 @@ pub fn decode_download(
         is_tracker: is_tracker as i32,
         ..info(decoded.channels, decoded.rate, frames as u64)
     };
-    state().audio.add_clip(
+    let s = state();
+    s.release_bundle_audio_source(handle);
+    s.audio.add_clip(
         handle,
         crate::audio::Clip::new(decoded.channels as usize, decoded.rate, decoded.samples),
     );
@@ -190,6 +192,61 @@ pub(super) fn split_bundle_audio_key(key: &str) -> (&str, bool) {
     }
 }
 
+/// Probes an AssetBundle FSB5 clip's metadata and retains only its compact compressed FSB5 slice
+/// so unplayed bundle clips hold 0 decoded PCM bytes, `UnloadAudioData()` releases decoded PCM,
+/// and `AssetBundle.Unload(false)` still allows later playback, `GetData`, and `AudioSettings.Reset`.
+pub(super) fn import_bundle_audio_into(
+    s: &RuntimeState,
+    handle: u64,
+    guid: &str,
+) -> Result<crate::audio::protocol::AudioClipInfo> {
+    let (key, ambisonic) = split_bundle_audio_key(guid);
+    let (fsb_bytes, subsound) = match crate::bundles::audio_bytes(key) {
+        Ok(source) => source,
+        Err(err) => s
+            .bundle_audio_sources
+            .lock_or_recover()
+            .get(&handle)
+            .cloned()
+            .ok_or(err)?,
+    };
+    let (frames, channels, rate) = {
+        let sound = unbound_assets::fsb5::probe(&fsb_bytes, subsound)?;
+        (sound.frames, sound.channels, sound.rate)
+    };
+    let info = crate::audio::protocol::AudioClipInfo {
+        frames: frames as i32,
+        channels: channels as i32,
+        frequency: rate as i32,
+        ambisonic: ambisonic as i32,
+        ..Default::default()
+    };
+    s.bundle_audio_sources
+        .lock_or_recover()
+        .insert(handle, (fsb_bytes, subsound));
+    let mut clip = crate::audio::Clip::unloaded(channels.max(1), rate.max(1), frames);
+    clip.ambisonic = ambisonic;
+    s.audio.add_backed_clip(handle, clip, guid.to_string());
+    Ok(info)
+}
+
+/// Hydrates an unloaded AssetBundle clip from its retained compact FSB5 bytes outside all locks.
+pub(super) fn load_bundle_audio_into(s: &RuntimeState, handle: u64) -> Result<bool> {
+    let source = s
+        .bundle_audio_sources
+        .lock_or_recover()
+        .get(&handle)
+        .cloned();
+    let Some((fsb_bytes, subsound)) = source else {
+        return Ok(false);
+    };
+    let decoded = unbound_assets::fsb5::decode(&fsb_bytes, subsound)?;
+    let pcm = crate::audio::mixer::prepare_clip_pcm(decoded.samples);
+    let (installed, displaced) = s.audio.set_clip_pcm(handle, pcm);
+    drop(displaced);
+    Ok(installed)
+}
+
 /// Imports an asset audio clip's metadata into a mixer clip handle without eagerly retaining
 /// decoded PCM in RAM. PCM samples are hydrated on demand via [`load_audio_clip_data`] when the
 /// clip is explicitly loaded, played, or accessed through `GetData`/`SetData`, and freed again by
@@ -198,26 +255,9 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     use unbound_assets::audio::LoadType;
     let s = state();
     if guid.starts_with("bundle:") {
-        // A player clip of an AssetBundle: its properties are the managed side's to read; the
-        // managed key ends in BUNDLE_AMBISONIC_SUFFIX when the clip is ambisonic.
-        // Keep AssetBundle clips resident (with lossless i16 compaction) so calling
-        // AssetBundle.Unload(false) after loading the clip never breaks later playback or GetData.
-        let (key, ambisonic) = split_bundle_audio_key(guid);
-        let decoded = crate::bundles::audio(key)?;
-        let frames = decoded.samples.len() / decoded.channels.max(1);
-        let info = crate::audio::protocol::AudioClipInfo {
-            frames: frames as i32,
-            channels: decoded.channels as i32,
-            frequency: decoded.rate as i32,
-            ambisonic: ambisonic as i32,
-            ..Default::default()
-        };
-        let pcm = crate::audio::mixer::prepare_clip_pcm(decoded.samples);
-        let mut clip = crate::audio::Clip::unloaded(decoded.channels, decoded.rate, frames);
-        clip.ambisonic = ambisonic;
-        s.audio.add_clip_pcm(handle, clip, pcm);
-        return Ok(info);
+        return import_bundle_audio_into(s, handle, guid);
     }
+    s.release_bundle_audio_source(handle);
     if let Some(pack) = &s.standalone_pack {
         let importer = s.audio_importer_snapshot();
         return pack.import_audio(handle, guid, &s.audio, &importer);
@@ -275,6 +315,9 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let Some(backing) = backing else {
         return Ok(true);
     };
+    if backing.starts_with("bundle:") {
+        return load_bundle_audio_into(s, handle);
+    }
     if let Some(pack) = &s.standalone_pack {
         let importer = s.audio_importer_snapshot();
         return pack.load_audio_clip_data(handle, &backing, &s.audio, &importer);

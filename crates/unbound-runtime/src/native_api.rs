@@ -2411,7 +2411,9 @@ extern "C" fn audio_create_clip(
                 vec![0.0; frames * channels],
             )
         };
-        state::state().audio.add_clip(handle, clip);
+        let s = state::state();
+        s.release_bundle_audio_source(handle);
+        s.audio.add_clip(handle, clip);
     })
 }
 
@@ -2437,7 +2439,9 @@ extern "C" fn audio_clip_data(
 
 extern "C" fn audio_release_clip(handle: u64) {
     ffi_guard!("audio_release_clip", (), {
-        state::state().audio.release_clip(handle);
+        let s = state::state();
+        s.release_bundle_audio_source(handle);
+        s.audio.release_clip(handle);
     })
 }
 

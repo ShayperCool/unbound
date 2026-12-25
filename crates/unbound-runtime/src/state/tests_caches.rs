@@ -977,6 +977,7 @@ fn small_prefab_variant_is_cached_and_models_prefetch_to_disk() {
         audio_importer: RwLock::new(AudioImporter::default()),
         audio_meta: Mutex::new(AudioMetaCache::load(&dir.join("Imports"))),
         loaded_audio_guids: Mutex::new(HashSet::new()),
+        bundle_audio_sources: Mutex::new(HashMap::new()),
         scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
         yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
         loaded_atlas_blobs: RwLock::new(HashSet::new()),
@@ -1251,6 +1252,271 @@ fn release_texture_evicts_textures_map_and_handles_rebind_and_stale_handles() {
     }
     assert!(state.textures.read_or_recover().is_empty());
     assert!(state.texture_handles.read_or_recover().is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bundle_audio_clips_hydrate_lazily_and_survive_bundle_close() {
+    use unbound_assets::bundle::{Archive, Bundle, OpenBundle};
+    use unbound_yaml::Value;
+
+    let bundle_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/bundleaudio/Reference/bundles/audio");
+    let raw = std::fs::read(&bundle_path).expect("read bundleaudio fixture");
+    let opened: serde_json::Value =
+        serde_json::from_str(&crate::bundles::open(&raw, 0).expect("open audio bundle")).unwrap();
+    let bundle_id = opened["id"].as_u64().unwrap();
+    let serialized_file = opened["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["serialized"].as_bool() == Some(true))
+        .expect("serialized file in audio bundle")["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Inspect AudioClip (class_id 83) entries directly from the archive to extract bundle audio keys.
+    let parsed = OpenBundle::new(Archive::from_bundle(Bundle::parse(&raw).unwrap()));
+    let docs = parsed.archive.documents(&serialized_file).unwrap();
+    let mut keys: Vec<(String, String)> = Vec::new();
+    for doc in &docs {
+        if doc.class_id != 83 {
+            continue;
+        }
+        let Value::Map(map) = &doc.body else { continue };
+        let name = map
+            .get("m_Name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let Some(Value::Map(res)) = map.get("m_Resource") else {
+            continue;
+        };
+        let Some(source) = res.get("m_Source").and_then(Value::as_str) else {
+            continue;
+        };
+        let stream = source.rsplit('/').next().unwrap_or(source);
+        let offset = res
+            .get("m_Offset")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let size = res
+            .get("m_Size")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let subsound = map
+            .get("m_SubsoundIndex")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        if !stream.is_empty() && size > 0 {
+            keys.push((
+                name,
+                format!("bundle:{bundle_id}/{stream}:{offset}:{size}:{subsound}"),
+            ));
+        }
+    }
+    assert!(
+        !keys.is_empty(),
+        "expected AudioClip entries in bundleaudio fixture"
+    );
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-bundle-audio-lazy-{}-{}",
+        std::process::id(),
+        super::next_session_nonce()
+    ));
+    let assets = dir.join("Assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    let db = Arc::new(AssetDb::scan(&[unbound_project::assetdb::Root {
+        dir: &assets,
+        virtual_path: "Assets".into(),
+    }]));
+    let db_for_locator = db.clone();
+    let locator: Locator =
+        Box::new(move |guid| db_for_locator.by_guid(guid).map(|a| a.file.clone()));
+    let state = RuntimeState {
+        project_root: dir.clone(),
+        unity_data: dir.clone(),
+        asset_roots: vec![(assets.clone(), "Assets".into())],
+        scan_roots: vec![assets.clone()],
+        editable_roots: vec![assets.clone()],
+        read_only: false,
+        new_meta_measured: false,
+        guid_only_cubes: Default::default(),
+        scripted_extensions: RwLock::new(None),
+        player_import_ctx: RwLock::new(None),
+        release: "6000.0.71f1".into(),
+        startup_new_metas: Mutex::new(Vec::new()),
+        font_colr_native_hinting: false,
+        new_meta: unbound_assets::new_meta::MetaContext::default(),
+        remembered_guids: seed_remembered_guids(&db),
+        db: RwLock::new(db),
+        db_fingerprint: RwLock::new(None),
+        session_nonce: super::next_session_nonce(),
+        session_yaml_epoch: AtomicU64::new(0),
+        loader: DocumentLoader::new(locator),
+        resources: RwLock::new(HashMap::new()),
+        texture_mip_biases: Default::default(),
+        backend: RwLock::new(Arc::new(NullBackend)),
+        imports: AssetCache::new(dir.join("Imports")),
+        texture_importer: RwLock::new(TextureImporter::default()),
+        model_importer: unbound_assets::ModelImporter::default(),
+        textures: RwLock::new(HashMap::new()),
+        texture_handles: RwLock::new(HashMap::new()),
+        texture_sources: RwLock::new(HashMap::new()),
+        texture_source_by_guid: RwLock::new(HashMap::new()),
+        texture_importer_rev: AtomicU64::new(0),
+        meta_summaries: RwLock::new(HashMap::new()),
+        main_type_cache: RwLock::new(None),
+        yaml_main_ids: RwLock::new(HashMap::new()),
+        generated: RwLock::new(HashMap::new()),
+        shaders: RwLock::new(None),
+        startup_time: std::time::SystemTime::now(),
+        shader_file_cache: RwLock::new(None),
+        asset_watcher: None,
+        has_symlinks: AtomicBool::new(false),
+        builtin_shader_roots: Vec::new(),
+        builtin_shaders: RwLock::new(None),
+        audio_importer: RwLock::new(AudioImporter::default()),
+        audio_meta: Mutex::new(AudioMetaCache::load(&dir.join("Imports"))),
+        loaded_audio_guids: Mutex::new(HashSet::new()),
+        bundle_audio_sources: Mutex::new(HashMap::new()),
+        scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
+        yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
+        loaded_atlas_blobs: RwLock::new(HashSet::new()),
+        models: Mutex::new(ModelCache::new(MODEL_CACHE_MAX_BYTES)),
+        models_non_empty: AtomicBool::new(false),
+        audio: crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), false),
+        play_mode_atlases: None,
+        atlas_index: RwLock::new(None),
+        atlas_pack_lock: Mutex::new(()),
+        atlases: RwLock::new(None),
+        traced_texels: Mutex::new(None),
+        shader_declarations: RwLock::new(None),
+        render_pipeline: RwLock::new(String::new()),
+        standalone_pack: None,
+    };
+
+    // Capture expected decoded samples while the bundle is open, then import lazily.
+    // Unsupported clips (e.g. <32 kHz FMOD Vorbis) must still fail loudly at import time.
+    let mut expected = Vec::new();
+    let mut unsupported_count = 0usize;
+    let mut total_compressed_bytes = 0usize;
+    let mut total_eager_pcm_bytes = 0usize;
+    for (idx, (name, key)) in keys.iter().enumerate() {
+        let handle = 700_000 + idx as u64;
+        match crate::bundles::audio(key) {
+            Err(_) => {
+                assert!(
+                    super::media::import_bundle_audio_into(&state, handle, key).is_err(),
+                    "unsupported bundle clip {name} must still fail loudly at import time"
+                );
+                assert!(
+                    !state
+                        .bundle_audio_sources
+                        .lock_or_recover()
+                        .contains_key(&handle),
+                    "failed import for {name} must not retain FSB5 bytes"
+                );
+                unsupported_count += 1;
+                continue;
+            }
+            Ok(decoded) => {
+                total_eager_pcm_bytes += decoded.samples.len() * std::mem::size_of::<f32>();
+                let info = super::media::import_bundle_audio_into(&state, handle, key)
+                    .unwrap_or_else(|e| panic!("lazy import for {name}: {e:#}"));
+                let expected_frames = decoded.samples.len() / decoded.channels.max(1);
+                assert_eq!(info.frames as usize, expected_frames, "frames for {name}");
+                assert_eq!(
+                    info.channels as usize, decoded.channels,
+                    "channels for {name}"
+                );
+                assert_eq!(info.frequency as u32, decoded.rate, "rate for {name}");
+                total_compressed_bytes += state
+                    .bundle_audio_sources
+                    .lock_or_recover()
+                    .get(&handle)
+                    .map_or(0, |(b, _)| b.len());
+                expected.push((handle, name.clone(), key.clone(), decoded));
+            }
+        }
+    }
+    assert!(
+        !expected.is_empty(),
+        "expected supported clips in bundleaudio"
+    );
+    assert!(
+        unsupported_count > 0,
+        "expected unsupported <32 kHz Vorbis control in bundleaudio"
+    );
+
+    // 1. Regression assertion: unplayed AssetBundle clips retain 0 decoded PCM bytes, and their
+    //    retained compact FSB5 slices are strictly smaller than eager decoded PCM.
+    assert_eq!(
+        state.audio.clip_memory().1,
+        0,
+        "unplayed AssetBundle clips must hold 0 PCM bytes"
+    );
+    assert!(
+        total_compressed_bytes < total_eager_pcm_bytes,
+        "compact FSB5 retention ({total_compressed_bytes} B) should be smaller than eager PCM ({total_eager_pcm_bytes} B)"
+    );
+
+    // 2. Simulate AssetBundle.Unload(false) by closing the native archive.
+    crate::bundles::close(bundle_id);
+
+    // 3. Positive control: every clip still hydrates identically after AssetBundle.Unload(false),
+    //    frees PCM back to 0 on UnloadAudioData, re-hydrates cleanly, and survives AudioSettings.Reset.
+    for (handle, name, key, decoded) in &expected {
+        assert!(
+            super::media::load_bundle_audio_into(&state, *handle).unwrap(),
+            "hydrate after Unload(false) for {name}"
+        );
+        assert!(
+            state.audio.clip_memory().1 > 0,
+            "hydrated clip {name} should occupy PCM bytes"
+        );
+        let probe_len = decoded.samples.len().min(64);
+        let mut actual = vec![0.0f32; probe_len];
+        assert!(state.audio.clip_data(*handle, 0, &mut actual, false));
+        assert_eq!(
+            &actual[..],
+            &decoded.samples[..probe_len],
+            "hydrated samples mismatch for {name}"
+        );
+
+        let (unloaded, freed) = state.audio.unload_clip_samples(*handle);
+        drop(freed);
+        assert!(unloaded, "UnloadAudioData must free PCM for {name}");
+        assert_eq!(
+            state.audio.clip_memory().1,
+            0,
+            "PCM bytes must return to 0 after UnloadAudioData for {name}"
+        );
+
+        // Re-hydrate after UnloadAudioData -> identical samples.
+        assert!(super::media::load_bundle_audio_into(&state, *handle).unwrap());
+        let mut rehydrated = vec![0.0f32; probe_len];
+        assert!(state.audio.clip_data(*handle, 0, &mut rehydrated, false));
+        assert_eq!(rehydrated, actual);
+
+        // Simulate AudioSettings.Reset reloading an unloaded bundle's clip handle.
+        let reset_info = super::media::import_bundle_audio_into(&state, *handle, key)
+            .unwrap_or_else(|e| panic!("reset reload for {name}: {e:#}"));
+        assert_eq!(reset_info.channels as usize, decoded.channels);
+        assert_eq!(state.audio.clip_memory().1, 0);
+
+        // Releasing the clip frees both mixer entry and retained FSB5 source.
+        state.release_bundle_audio_source(*handle);
+        state.audio.release_clip(*handle);
+    }
+    assert!(state.bundle_audio_sources.lock_or_recover().is_empty());
+    assert_eq!(state.audio.clip_memory(), (0, 0));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -168,6 +168,24 @@ pub fn parse(bytes: &[u8], index: usize) -> Result<Sound<'_>> {
     })
 }
 
+/// Parses sound `index` and verifies its codec (and Vorbis setup header, when applicable) is
+/// supported by [`decode`] without decoding any PCM samples.
+pub fn probe(bytes: &[u8], index: usize) -> Result<Sound<'_>> {
+    let sound = parse(bytes, index)?;
+    match sound.codec {
+        Codec::Pcm16 | Codec::ImaAdpcm => {}
+        Codec::Vorbis => {
+            let crc = sound
+                .vorbis_crc
+                .context("an FSB5 Vorbis sound without its setup chunk")?;
+            find_headers(sound.channels, sound.rate, crc)
+                .context("a Vorbis clip (FMOD) does not decode")?;
+        }
+        other => bail!("{} audio (FMOD) is not supported", other.name()),
+    }
+    Ok(sound)
+}
+
 /// Decodes the sound `index` of a bank.
 pub fn decode(bytes: &[u8], index: usize) -> Result<Decoded> {
     let sound = parse(bytes, index)?;

@@ -84,9 +84,8 @@ pub fn documents(key: &str) -> Result<Vec<u8>> {
     Ok(unbound_scene::encode_documents(&docs))
 }
 
-/// The audio of a clip in a loaded archive: the FSB5 bank at `offset` (`size` bytes) of the stream
-/// file, its sound `sound`, decoded.
-pub fn audio(key: &str) -> Result<unbound_assets::fsb5::Decoded> {
+/// The raw FSB5 bank bytes and subsound index for a clip in a loaded archive (`bundle:<id>/<stream>:<offset>:<size>:<sound>`).
+pub fn audio_bytes(key: &str) -> Result<(Arc<[u8]>, usize)> {
     let key = key.strip_prefix("bundle:").unwrap_or(key);
     let (id, rest) = key
         .split_once('/')
@@ -98,6 +97,9 @@ pub fn audio(key: &str) -> Result<unbound_assets::fsb5::Decoded> {
         anyhow::bail!("a bundle audio key is bundle:<id>/<stream>:<offset>:<size>:<sound>");
     };
     let id: u64 = id.parse().context("a bundle id is a number")?;
+    let subsound: usize = sound
+        .parse()
+        .context("a bundle subsound index is a number")?;
     let bundle = bundles()
         .lock()
         .unwrap()
@@ -110,7 +112,14 @@ pub fn audio(key: &str) -> Result<unbound_assets::fsb5::Decoded> {
         .with_context(|| {
             format!("the bundle has no audio data at {stream}:{offset} ({size} bytes)")
         })?;
-    unbound_assets::fsb5::decode(&bytes, sound.parse()?)
+    Ok((Arc::from(bytes), subsound))
+}
+
+/// The audio of a clip in a loaded archive: the FSB5 bank at `offset` (`size` bytes) of the stream
+/// file, its sound `sound`, decoded.
+pub fn audio(key: &str) -> Result<unbound_assets::fsb5::Decoded> {
+    let (bytes, subsound) = audio_bytes(key)?;
+    unbound_assets::fsb5::decode(&bytes, subsound)
 }
 
 #[cfg(test)]

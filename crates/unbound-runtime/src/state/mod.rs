@@ -252,6 +252,10 @@ pub struct RuntimeState {
     audio_meta: Mutex<AudioMetaCache>,
     /// Audio asset GUIDs already imported into the active session (skipped by scene prefetch).
     loaded_audio_guids: Mutex<HashSet<Guid>>,
+    /// Compact compressed FSB5 bytes retained per loaded AssetBundle clip handle so unplayed
+    /// bundle clips hold 0 decoded PCM bytes, `UnloadAudioData()` frees PCM cleanly, and
+    /// `AssetBundle.Unload(false)` still allows later playback, `GetData`, and `AudioSettings.Reset`.
+    bundle_audio_sources: Mutex<HashMap<u64, (Arc<[u8]>, usize)>>,
     /// Bounded, generation-tagged warm-handoff cache populated by background scene prefetching.
     scene_prefetch: Mutex<crate::scene_prefetch::ScenePrefetchCache>,
     /// Stamped per-file cache of external GUIDs scanned from Unity YAML files.
@@ -441,6 +445,11 @@ impl RuntimeState {
 
     pub(crate) fn current_audio_importer(&self) -> AudioImporter {
         self.audio_importer.read_or_recover().clone()
+    }
+
+    /// Releases any retained compressed AssetBundle FSB5 source associated with `handle`.
+    pub fn release_bundle_audio_source(&self, handle: u64) {
+        self.bundle_audio_sources.lock_or_recover().remove(&handle);
     }
 
     /// Records an imported or generated texture's sprite metadata under `(guid, handle)` and
@@ -777,6 +786,7 @@ pub(crate) fn initialize_with_db_and_watcher(
             &unbound_project::unbound_dir(&project.root).join("Imports"),
         )),
         loaded_audio_guids: Mutex::new(HashSet::new()),
+        bundle_audio_sources: Mutex::new(HashMap::new()),
         scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
         yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
         loaded_atlas_blobs: RwLock::new(HashSet::new()),
@@ -868,6 +878,7 @@ pub fn initialize_standalone(
         }),
         audio_meta: Mutex::new(AudioMetaCache::empty()),
         loaded_audio_guids: Mutex::new(HashSet::new()),
+        bundle_audio_sources: Mutex::new(HashMap::new()),
         scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
         yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
         loaded_atlas_blobs: RwLock::new(HashSet::new()),

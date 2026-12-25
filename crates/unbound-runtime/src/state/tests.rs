@@ -1066,6 +1066,7 @@ pub(crate) fn test_runtime_state(root: &Path, read_only: bool) -> RuntimeState {
             &unbound_project::unbound_dir(root).join("Imports"),
         )),
         loaded_audio_guids: Mutex::new(HashSet::new()),
+        bundle_audio_sources: Mutex::new(HashMap::new()),
         scene_prefetch: Mutex::new(crate::scene_prefetch::ScenePrefetchCache::default()),
         yaml_guid_cache: crate::scene_prefetch::YamlGuidCache::default(),
         loaded_atlas_blobs: RwLock::new(HashSet::new()),
