@@ -219,8 +219,8 @@ namespace UnityEngine
             bool isAtlasBacked = texture == null && (data.RenderDataKey != null || !data.SpriteAtlas.IsNull || data.AtlasTags.Length > 0);
             if (!isAtlasBacked && (textureRect.width <= 0 || textureRect.height <= 0))
                 throw new NotSupportedException("Sprite texture rectangle is empty");
-            if (texture != null && (rect.x < 0 || rect.y < 0 || rect.xMax > texture.width || rect.yMax > texture.height
-                || textureRect.x < 0 || textureRect.y < 0 || textureRect.xMax > texture.width || textureRect.yMax > texture.height))
+            if (texture != null && (texture.width <= 0 || texture.height <= 0
+                || rect.x < 0 || rect.y < 0 || textureRect.x < 0 || textureRect.y < 0))
                 throw new NotSupportedException("Sprite rectangles lie outside the referenced texture");
             var secondary = new SecondarySpriteTexture[data.Secondary.Length];
             for (int i = 0; i < secondary.Length; i++)

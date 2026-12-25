@@ -414,6 +414,63 @@ namespace UnityEngine.Tests
             Assert.Equal((0.25f, 0.75f, 1, 0), (weights[3].weight0, weights[3].weight1, weights[3].boneIndex0, weights[3].boneIndex1));
         }
 
+        [Fact]
+        public void SerializedSpriteWithRectExceedingDownscaledTextureLoadsCleanly()
+        {
+            // Built-in UI sprites (e.g. UISprite, Background) and AssetBundle sprites whose
+            // referenced Texture2D was downscaled or resolved to a smaller runtime texture can
+            // have m_Rect / m_RD.textureRect larger than texture.width / texture.height; Unity
+            // loads these serialized sprites cleanly without rejecting them and computes UVs
+            // from uvTransform divided by the referenced texture dimensions.
+            var docs = Documents("Rectangle");
+            var rd = docs[0].Body.Get("m_RD");
+            var smallTex = new Texture2D(16, 16) { name = "DownscaledUI", IsPersistentAsset = true };
+            Set(rd, "texture", YNode.MakeMap(("fileID", YNode.MakeScalar("2800000"))));
+            var file = ObjectGraphBuilder.Build(docs, "Assets/DownscaledSprite.asset", null, ObjectGraphBuilder.Kind.Asset, null,
+                f => f.Objects[2800000] = smallTex);
+            m_Loaded.Add(file);
+            try
+            {
+                var sprite = Assert.IsType<Sprite>(file.MainObject);
+                Assert.Same(smallTex, sprite.texture);
+                Assert.Equal(new Rect(8, 12, 40, 32), sprite.rect);
+                Assert.Equal(new Rect(8, 12, 40, 32), sprite.textureRect);
+                Assert.Equal(4, sprite.vertices.Length);
+                Assert.All(sprite.vertices, v => Assert.True(float.IsFinite(v.x) && float.IsFinite(v.y)));
+                Assert.Equal(4, sprite.uv.Length);
+                Assert.All(sprite.uv, uv => Assert.True(float.IsFinite(uv.x) && float.IsFinite(uv.y)));
+                // On 64x64 uv[0] is (8/64, 44/64) = (0.125, 0.6875); on 16x16 it scales 4x to (0.5, 2.75).
+                Assert.Equal(new Vector2(0.5f, 2.75f), sprite.uv[0]);
+                Assert.Equal(new Vector4(0.5f, 0.75f, 3f, 2.75f), Sprites.DataUtility.GetOuterUV(sprite));
+                Assert.Equal(new Vector4(11f / 16f, 17f / 16f, 41f / 16f, 35f / 16f), Sprites.DataUtility.GetInnerUV(sprite));
+            }
+            finally
+            {
+                Object.DestroyImmediate(smallTex, true);
+            }
+        }
+
+        [Theory]
+        [InlineData("m_Rect", "x")]
+        [InlineData("m_RD.textureRect", "y")]
+        public void SerializedSpriteWithNegativeRectOriginIsStillRejected(string target, string axis)
+        {
+            var docs = Documents("Rectangle");
+            var rectNode = target == "m_Rect" ? docs[0].Body.Get("m_Rect") : docs[0].Body.Get("m_RD").Get("textureRect");
+            Set(rectNode, axis, YNode.MakeScalar("-1"));
+            var logger = Debug.unityLogger;
+            var previous = logger.logHandler;
+            var capture = new Errors(previous);
+            logger.logHandler = capture;
+            LoadedFile loaded;
+            try { loaded = Load(docs); }
+            finally { logger.logHandler = previous; }
+            Assert.Empty(loaded.Objects);
+            Assert.Null(loaded.MainObject);
+            string error = Assert.Single(capture.Messages);
+            Assert.Contains("Sprite rectangles lie outside the referenced texture", error);
+        }
+
         static YNode Seq(params YNode[] items) => new YNode { Kind = YKind.Seq, Items = items };
 
         static void Remove(YNode node, string key)
