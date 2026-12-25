@@ -368,7 +368,7 @@ mod tests {
     /// source: `dispatch` needs an initialized runtime).
     #[test]
     fn the_dispatch_routes_both_calls_here() {
-        let file = syn::parse_file(include_str!("state.rs")).unwrap();
+        let file = syn::parse_file(include_str!("state/dispatch.rs")).unwrap();
         let dispatch = file
             .items
             .iter()
@@ -376,7 +376,7 @@ mod tests {
                 syn::Item::Fn(f) if f.sig.ident == "dispatch" => Some(f),
                 _ => None,
             })
-            .expect("state.rs has a dispatch function");
+            .expect("state/dispatch.rs has a dispatch function");
         let arms: Vec<(String, String)> = dispatch
             .block
             .stmts
