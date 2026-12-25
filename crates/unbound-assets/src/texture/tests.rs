@@ -356,9 +356,7 @@ fn decodes_color_mapped_tga() {
     // Unity's order is bottom-up too.
     assert_eq!(
         tex.mips[0].data,
-        [
-            255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255
-        ]
+        [255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255]
     );
 }
 
@@ -447,11 +445,10 @@ fn convolved_byte_cubes_stay_bytes() {
         // box-filtered one.
         let corner = &tex.mips[4 * 4 + 1].data;
         assert_ne!(&corner[..3], &plain.mips[4 * 4 + 1].data[..3]);
-        assert!(
-            tex.mips
-                .iter()
-                .all(|m| m.data.chunks(4).all(|p| p[3] == 255))
-        );
+        assert!(tex
+            .mips
+            .iter()
+            .all(|m| m.data.chunks(4).all(|p| p[3] == 255)));
     }
     let flat = byte_cube(1, 1, 0);
     assert_eq!(flat.mips.len(), 6);
@@ -594,12 +591,11 @@ fn cubemap_faces_are_compressed_top_down() {
         .import(Path::new("Crunched.png"), &bytes, &crunched)
         .unwrap();
     assert!(tex.blocks.is_none() && tex.crunched.is_none());
-    assert!(
-        tex.approximation
-            .as_deref()
-            .unwrap()
-            .contains("Crunch-compressed cubemaps")
-    );
+    assert!(tex
+        .approximation
+        .as_deref()
+        .unwrap()
+        .contains("Crunch-compressed cubemaps"));
     assert!(near(&tex.mips[0].data[..4], bottom));
 
     // Faces that are not a multiple of 4 texels are unmeasured: uncompressed, with the warning
@@ -611,12 +607,11 @@ fn cubemap_faces_are_compressed_top_down() {
         .unwrap();
     assert_eq!(tex.width, 2);
     assert!(tex.blocks.is_none());
-    assert!(
-        tex.approximation
-            .as_deref()
-            .unwrap()
-            .contains("not a multiple of 4")
-    );
+    assert!(tex
+        .approximation
+        .as_deref()
+        .unwrap()
+        .contains("not a multiple of 4"));
 
     // Floats: BC6H, the pixels kept as they were.
     let data: Vec<f32> = (0..48 * 8)
@@ -660,13 +655,12 @@ fn a_baked_reflection_imports_as_a_convolved_cubemap() {
     );
     assert_eq!(tex.mips.len(), 6 * 7);
     for mip in &tex.mips {
-        assert!(
-            mip.data
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|c| f32::from_le_bytes(*c).is_finite())
-        );
+        assert!(mip
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|c| f32::from_le_bytes(*c).is_finite()));
     }
 }
 
@@ -780,13 +774,11 @@ fn compressed_mips_decode_close_to_the_pixels() {
     }
     // Not divisible by 4: left uncompressed.
     let odd = png(6, 6, |_, _| [1, 2, 3, 255]);
-    assert!(
-        importer
-            .import(Path::new("Assets/o.png"), &odd, &meta)
-            .unwrap()
-            .bc7
-            .is_none()
-    );
+    assert!(importer
+        .import(Path::new("Assets/o.png"), &odd, &meta)
+        .unwrap()
+        .bc7
+        .is_none());
 }
 
 #[test]
@@ -1117,10 +1109,9 @@ fn hdr_max_size_resize_matches_the_editor() {
         ("Gamma", true, "Standalone"),
         ("Android", true, "Android"),
     ] {
-        let reference = std::fs::read_to_string(
-            probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
-        )
-        .unwrap();
+        let reference = read_reference_jsonl(
+            &probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
+        );
         let level = reference
             .lines()
             .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -1166,6 +1157,37 @@ fn hdr_max_size_resize_matches_the_editor() {
     }
 }
 
+/// Read a probe JSONL reference file, transparently falling back to `<path>.gz` (and decompressing
+/// `.gz` inputs via `flate2`) when the reference is stored gzip-compressed.
+fn read_reference_jsonl(path: &Path) -> String {
+    let resolved = if !path.exists() && path.extension().is_none_or(|e| e != "gz") {
+        let mut gz = path.as_os_str().to_os_string();
+        gz.push(".gz");
+        let gz_path = std::path::PathBuf::from(gz);
+        if gz_path.exists() {
+            gz_path
+        } else {
+            path.to_path_buf()
+        }
+    } else {
+        path.to_path_buf()
+    };
+    if resolved.extension().is_some_and(|e| e == "gz") {
+        use std::io::Read;
+        let file = std::fs::File::open(&resolved)
+            .unwrap_or_else(|e| panic!("failed to open {}: {e}", resolved.display()));
+        let mut decoder = flate2::read::GzDecoder::new(file);
+        let mut out = String::new();
+        decoder
+            .read_to_string(&mut out)
+            .unwrap_or_else(|e| panic!("failed to decompress {}: {e}", resolved.display()));
+        out
+    } else {
+        std::fs::read_to_string(&resolved)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", resolved.display()))
+    }
+}
+
 /// Standard base64 (with padding) to bytes.
 fn decode_base64(text: &str) -> Vec<u8> {
     let value = |c: u8| match c {
@@ -1194,10 +1216,9 @@ fn flipbook_arrays_and_volumes_match_the_editor() {
     // every slice and mip level byte for byte (GetPixels32 of the Editor's capture).
     let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/projects/texturearrays");
     for (profile, target) in [("Gamma", "Standalone"), ("Android", "Android")] {
-        let reference: std::collections::HashMap<String, String> = std::fs::read_to_string(
-            probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
+        let reference: std::collections::HashMap<String, String> = read_reference_jsonl(
+            &probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
         )
-        .unwrap()
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
         .map(|v| {
@@ -1940,10 +1961,9 @@ fn non_power_of_two_astc_hdr_fallback_filters_radiance_before_clamping() {
         assert_eq!(tex.format, TextureFormat::Rgba8);
         assert!(tex.blocks.is_none());
         assert!(tex.approximation.is_none());
-        let reference = std::fs::read_to_string(
-            probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
-        )
-        .unwrap();
+        let reference = read_reference_jsonl(
+            &probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
+        );
         let row = reference
             .lines()
             .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -2052,13 +2072,11 @@ fn automatic_crunch_selection_is_scoped_even_when_high_quality_ignores_the_flag(
         .import(Path::new("Assets/t.png"), &bytes, &meta)
         .unwrap();
     assert!(unmeasured.blocks.is_none());
-    assert!(
-        unmeasured
-            .approximation
-            .as_ref()
-            .unwrap()
-            .contains("this release")
-    );
+    assert!(unmeasured
+        .approximation
+        .as_ref()
+        .unwrap()
+        .contains("this release"));
     importer.project.encoders = unbound_compat::TextureCompressionRules::for_version(
         unbound_compat::UnityVersion::new(6000, 0, 71),
     );
@@ -2108,6 +2126,8 @@ fn individual_block_reads_match_bulk_decoding_without_a_pixel_buffer() {
 fn hdr_crunch_uses_rgbm_in_both_project_colour_spaces() {
     let probe =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/projects/texturecompression");
+    let reference =
+        read_reference_jsonl(&probe.join("Reference/unity-6000.0.71f1/AndroidGamma.jsonl"));
     for case in [
         "HdrCrunchAuto",
         "HdrCrunchQ0",
@@ -2123,9 +2143,6 @@ fn hdr_crunch_uses_rgbm_in_both_project_colour_spaces() {
             &std::fs::read_to_string(source.with_extension("exr.meta")).unwrap(),
         )
         .unwrap();
-        let reference =
-            std::fs::read_to_string(probe.join("Reference/unity-6000.0.71f1/AndroidGamma.jsonl"))
-                .unwrap();
         let expected = reference
             .lines()
             .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -2299,6 +2316,23 @@ fn android_uncompressed_automatic_hdr_uses_rgbm_and_eac_checks_default_format() 
 fn hdr_size_fallbacks_filter_before_encoding_rgb_or_rgbm_bytes() {
     let probe =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/projects/texturecompression");
+    let profiles = [
+        ("Gamma", "Standalone", true, 3),
+        ("Linear", "Standalone", false, 3),
+        ("AndroidGamma", "Android", true, 4),
+        ("AndroidLinear", "Android", false, 4),
+    ];
+    let references: std::collections::HashMap<&str, String> = profiles
+        .iter()
+        .map(|&(profile, _, _, _)| {
+            (
+                profile,
+                read_reference_jsonl(
+                    &probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
+                ),
+            )
+        })
+        .collect();
     for (case, srgb_flag) in [
         ("HdrNpotCrunch", true),
         ("HdrNpotNormal", true),
@@ -2310,12 +2344,7 @@ fn hdr_size_fallbacks_filter_before_encoding_rgb_or_rgbm_bytes() {
             &std::fs::read_to_string(source.with_extension("exr.meta")).unwrap(),
         )
         .unwrap();
-        for (profile, target, gamma, channels) in [
-            ("Gamma", "Standalone", true, 3),
-            ("Linear", "Standalone", false, 3),
-            ("AndroidGamma", "Android", true, 4),
-            ("AndroidLinear", "Android", false, 4),
-        ] {
+        for (profile, target, gamma, channels) in profiles {
             let importer = TextureImporter {
                 build_target: target.into(),
                 gamma,
@@ -2337,12 +2366,10 @@ fn hdr_size_fallbacks_filter_before_encoding_rgb_or_rgbm_bytes() {
             assert!(texture.blocks.is_none() && texture.crunched.is_none());
             if channels == 3 {
                 assert!(!texture.has_alpha);
-                assert!(
-                    texture
-                        .mips
-                        .iter()
-                        .all(|m| m.data.chunks_exact(4).all(|p| p[3] == 255))
-                );
+                assert!(texture
+                    .mips
+                    .iter()
+                    .all(|m| m.data.chunks_exact(4).all(|p| p[3] == 255)));
             }
             assert_eq!(
                 texture.reported_format(),
@@ -2352,10 +2379,7 @@ fn hdr_size_fallbacks_filter_before_encoding_rgb_or_rgbm_bytes() {
                     unity_format::RGBA32
                 })
             );
-            let reference = std::fs::read_to_string(
-                probe.join(format!("Reference/unity-6000.0.71f1/{profile}.jsonl")),
-            )
-            .unwrap();
+            let reference = &references[profile];
             let expected = reference
                 .lines()
                 .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -2454,7 +2478,7 @@ fn a_bc6h_imports_pixels_are_its_decoded_blocks() {
 /// inputs.
 #[test]
 fn tree_maps_join_the_texture_cache_key() {
-    use crate::speedtree9_textures::{TreeTextures, test_tree};
+    use crate::speedtree9_textures::{test_tree, TreeTextures};
     use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("unbound-tree-maps-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -3650,12 +3674,10 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
         TextureSourceHeader::from_texture(&bypassed_etc2).has_alpha,
         TextureSourceHeader::from_texture(&exact_etc2).has_alpha
     );
-    assert!(
-        bypassed_etc2.mips[0]
-            .data
-            .chunks_exact(4)
-            .all(|p| p[3] == 255)
-    );
+    assert!(bypassed_etc2.mips[0]
+        .data
+        .chunks_exact(4)
+        .all(|p| p[3] == 255));
 
     // 2b. Android ETC2_RGBA1 punchthrough alpha: alpha < 128 -> [0,0,0,0], >= 128 -> a=255.
     let meta_etc2_rgba1 = unbound_yaml::parse_value(
@@ -3709,12 +3731,10 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     .unwrap();
     assert_eq!(astc_sc.reported_format(), Some(50));
     assert_eq!(astc_sc.gpu_channel(), None);
-    assert!(
-        astc_sc.mips[0]
-            .data
-            .chunks_exact(4)
-            .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255)
-    );
+    assert!(astc_sc.mips[0]
+        .data
+        .chunks_exact(4)
+        .all(|p| p[0] == p[1] && p[1] == p[2] && p[3] == 255));
     let meta_single_alpha = unbound_yaml::parse_value(
         "TextureImporter:\n\
          \x20 serializedVersion: 13\n\
@@ -3742,12 +3762,10 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
     .unwrap();
     assert_eq!(astc_alpha.reported_format(), Some(50));
     assert_eq!(astc_alpha.gpu_channel(), None);
-    assert!(
-        astc_alpha.mips[0]
-            .data
-            .chunks_exact(4)
-            .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0)
-    );
+    assert!(astc_alpha.mips[0]
+        .data
+        .chunks_exact(4)
+        .all(|p| p[0] == 0 && p[1] == 0 && p[2] == 0));
     assert_eq!(astc_alpha.mips[0].data[3], 96);
     assert_eq!(astc_alpha.mips[0].data[16 * 4 + 3], 255);
 
@@ -3773,12 +3791,10 @@ fn desktop_mobile_compression_bypass_preserves_format_and_channel_semantics() {
         TextureSourceHeader::from_texture(&eac_sc).has_alpha,
         TextureSourceHeader::from_texture(&exact_eac_sc).has_alpha
     );
-    assert!(
-        eac_sc.mips[0]
-            .data
-            .chunks_exact(4)
-            .all(|p| p[1] == 0 && p[2] == 0 && p[3] == 255)
-    );
+    assert!(eac_sc.mips[0]
+        .data
+        .chunks_exact(4)
+        .all(|p| p[1] == 0 && p[2] == 0 && p[3] == 255));
 
     // 4. Android ETC2_RGBA8 Crunch: bypass skips Crunch encode/transcode and keeps format 65.
     let meta_crunch = unbound_yaml::parse_value(

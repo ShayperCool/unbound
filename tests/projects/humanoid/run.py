@@ -11,6 +11,7 @@ Editors run through the shared heavy-job launcher, on the GPU (a private Xvfb an
 """
 import argparse
 import filecmp
+import gzip
 import json
 import os
 from pathlib import Path
@@ -68,13 +69,27 @@ def editor(work):
     return int(any(codes))
 
 
+def read_reference_bytes(path):
+    return gzip.decompress(path.read_bytes()) if path.suffix == '.gz' else path.read_bytes()
+
+
+def write_reference_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix == '.gz':
+        path.write_bytes(gzip.compress(data, compresslevel=9, mtime=0))
+    else:
+        path.write_bytes(data)
+
+
 def publish(work, append_prefixes):
     a, b = work/'native1'/'values.jsonl', work/'native2'/'values.jsonl'
     if not filecmp.cmp(a, b, shallow=False):
         sys.exit('the two Editor captures differ; not publishing')
-    target = reference_file(PROBE, 'jsonl')
+    target_gz = reference_file(PROBE, 'jsonl.gz')
+    target_plain = reference_file(PROBE, 'jsonl')
+    target = target_gz if target_gz.exists() or not target_plain.exists() else target_plain
     if append_prefixes:
-        old = target.read_bytes()
+        old = read_reference_bytes(target)
         existing = {json.loads(line)['k'] for line in old.splitlines()}
         additions = {}
         selected = set()
@@ -97,11 +112,10 @@ def publish(work, append_prefixes):
             sys.exit('no records for '+', '.join(sorted(set(append_prefixes) - selected)))
         if not old.endswith(b'\n'):
             sys.exit(f'{target}: existing reference needs a final newline')
-        target.write_bytes(old + b''.join(additions.values()))
+        write_reference_bytes(target, old + b''.join(additions.values()))
         print(f'appended {len(additions)} records to {target}')
         return 0
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(a, target)
+    write_reference_bytes(target, a.read_bytes())
     print('published', target)
     return 0
 

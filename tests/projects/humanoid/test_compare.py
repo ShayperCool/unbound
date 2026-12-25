@@ -5,6 +5,7 @@ beyond it and a sum beyond its bound are differences, and an uncovered value kee
     python3 -m unittest discover -s tests/projects/humanoid -p test_compare.py
 """
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -71,6 +72,26 @@ class BoundedClassTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(len(summary['differences']), 1)
         self.assertNotIn('beyond the bound', summary['differences'][0])
+
+    def test_gzip_reference_and_fallback_resolution(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ref_plain = os.path.join(directory, 'unity-ref.jsonl')
+            ref_gz = ref_plain + '.gz'
+            act_plain = os.path.join(directory, 'actual.jsonl')
+            payload = ''.join(json.dumps({'k': k, 'v': v}) + '\n' for k, v in self.reference.items()).encode('utf-8')
+            with open(ref_gz, 'wb') as handle:
+                handle.write(gzip.compress(payload, compresslevel=9, mtime=0))
+            with open(act_plain, 'wb') as handle:
+                handle.write(payload)
+            for ref_arg in (ref_gz, ref_plain):
+                argv = sys.argv
+                sys.argv = ['compare.py', ref_arg, act_plain, '-q']
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        code = compare.main()
+                finally:
+                    sys.argv = argv
+                self.assertEqual(code, 0)
 
 
 if __name__ == '__main__':

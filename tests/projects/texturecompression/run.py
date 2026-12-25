@@ -18,6 +18,7 @@ VirtualGL).
 """
 import argparse
 import filecmp
+import gzip
 import json
 import os
 from pathlib import Path
@@ -115,6 +116,20 @@ def editor(work):
         server.terminate()
 
 
+def reference_jsonl(profile):
+    root = reference_root(PROBE)
+    gz = root/f'{profile}.jsonl.gz'
+    plain = root/f'{profile}.jsonl'
+    return gz if gz.exists() or not plain.exists() else plain
+
+
+def read_jsonl_text(path):
+    if path.suffix == '.gz':
+        with gzip.open(path, 'rt', encoding='utf-8') as handle:
+            return handle.read()
+    return path.read_text(encoding='utf-8')
+
+
 def publish(work):
     target = reference_root(PROBE)
     target.mkdir(parents=True, exist_ok=True)
@@ -125,15 +140,16 @@ def publish(work):
         for log in (work/'native1'/f'{profile}.log', work/'native2'/f'{profile}.log'):
             if 'NVIDIA' not in next((l for l in open(log, errors='replace') if 'Renderer:' in l), ''):
                 sys.exit(f'{log}: the Editor did not render on the NVIDIA GPU; not publishing')
-        previous = target/f'{profile}.jsonl'
+        previous = reference_jsonl(profile)
         if previous.exists():
-            old = {r['k']: r['v'] for r in map(json.loads, previous.read_text().splitlines())}
+            old = {r['k']: r['v'] for r in map(json.loads, read_jsonl_text(previous).splitlines())}
             new = {r['k']: r['v'] for r in map(json.loads, a.read_text().splitlines())}
             changed = [key for key, value in old.items() if new.get(key) != value]
             if changed:
                 sys.exit(f'{profile}: existing reference rows changed: {changed}')
-        shutil.copyfile(a, target/f'{profile}.jsonl')
-        print('published', target/f'{profile}.jsonl')
+        dest = target/f'{profile}.jsonl.gz'
+        dest.write_bytes(gzip.compress(a.read_bytes(), compresslevel=9, mtime=0))
+        print('published', dest)
     return 0
 
 
@@ -159,9 +175,10 @@ def unbound(work):
 def gate(work):
     code = unbound(work)
     for profile in PROFILES:
-        subprocess.run([sys.executable, str(PROBE/'block_report.py'), str(reference_root(PROBE)/f'{profile}.jsonl'),
+        ref = reference_jsonl(profile)
+        subprocess.run([sys.executable, str(PROBE/'block_report.py'), str(ref),
                         str(work/'unbound'/f'{profile}.jsonl')], check=True)
-        code |= subprocess.run([sys.executable, str(PROBE/'compare.py'), str(reference_root(PROBE)/f'{profile}.jsonl'),
+        code |= subprocess.run([sys.executable, str(PROBE/'compare.py'), str(ref),
                                 str(work/'unbound'/f'{profile}.jsonl'), '--residuals', str(PROBE/'residuals.json'),
                                 '--profile', profile]).returncode
     return code

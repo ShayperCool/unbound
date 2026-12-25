@@ -14,14 +14,26 @@ import argparse
 import base64
 import binascii
 import fnmatch
+import gzip
 import json
+import os
 from pathlib import Path
 import struct
 import sys
 
 
+def resolve_path(path):
+    path_str = str(path)
+    if not os.path.exists(path_str) and not path_str.endswith('.gz') and os.path.exists(path_str + '.gz'):
+        return path_str + '.gz'
+    return path_str
+
+
 def load(path):
-    rows = [json.loads(line) for line in open(path, encoding='utf-8') if line.strip()]
+    resolved = resolve_path(path)
+    opener = gzip.open if resolved.endswith('.gz') else open
+    with opener(resolved, 'rt', encoding='utf-8') as handle:
+        rows = [json.loads(line) for line in handle if line.strip()]
     values = {row['k']: row['v'] for row in rows}
     if len(values) != len(rows) or not rows:
         sys.exit(f'{path}: empty or duplicate keys')

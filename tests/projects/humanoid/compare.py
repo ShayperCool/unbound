@@ -7,6 +7,7 @@ first two parts, e.g. `HumanA.handler`); exits non-zero on any difference.
     compare.py Reference/unity-6000.0.71f1.jsonl <capture>/values.jsonl [-q] [--json <summary>] [--section PREFIX]...
 """
 import collections
+import gzip
 import json
 import math
 import os
@@ -16,8 +17,17 @@ import sys
 TOLERANCE = 2e-4
 
 
+def resolve_path(path):
+    if not os.path.exists(path) and not path.endswith('.gz') and os.path.exists(path + '.gz'):
+        return path + '.gz'
+    return path
+
+
 def load(path):
-    rows = [json.loads(line) for line in open(path, encoding='utf-8') if line.strip()]
+    resolved = resolve_path(path)
+    opener = gzip.open if resolved.endswith('.gz') else open
+    with opener(resolved, 'rt', encoding='utf-8') as handle:
+        rows = [json.loads(line) for line in handle if line.strip()]
     values = {row['k']: row['v'] for row in rows}
     if len(values) != len(rows) or not rows:
         sys.exit(f'{path}: empty or duplicate keys')

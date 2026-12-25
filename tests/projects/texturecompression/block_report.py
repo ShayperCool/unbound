@@ -3,6 +3,7 @@
 import argparse
 import base64
 from collections import defaultdict
+import gzip
 import json
 import os
 import subprocess
@@ -28,13 +29,36 @@ def logical_blocks(width, height, mips, footprint):
                * ((max(1, height >> mip) + footprint - 1) // footprint) for mip in range(mips))
 
 
+def resolve_path(path):
+    p = Path(path)
+    if not p.exists() and p.suffix != '.gz':
+        gz = Path(str(p) + '.gz')
+        if gz.exists():
+            return gz
+    return p
+
+
+def profile_from_reference(path):
+    name = Path(path).name
+    if name.endswith('.gz'):
+        name = name[:-3]
+    if name.endswith('.jsonl'):
+        name = name[:-6]
+    return Path(name).stem
+
+
 def read(path):
+    resolved = resolve_path(path)
+    opener = gzip.open if resolved.suffix == '.gz' else open
     result = {}
-    for line in Path(path).read_text().splitlines():
-        row = json.loads(line)
-        if row['k'] in result:
-            raise ValueError(f'duplicate key {row["k"]}')
-        result[row['k']] = row['v']
+    with opener(resolved, 'rt', encoding='utf-8') as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row['k'] in result:
+                raise ValueError(f'duplicate key {row["k"]}')
+            result[row['k']] = row['v']
     return result
 
 
@@ -136,4 +160,4 @@ if __name__ == '__main__':
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--profile', help='capture profile; defaults to the reference filename stem')
     args = parser.parse_args()
-    report(read(args.reference), read(args.candidate), args.profile or args.reference.stem)
+    report(read(args.reference), read(args.candidate), args.profile or profile_from_reference(args.reference))
