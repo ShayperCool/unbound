@@ -1920,8 +1920,10 @@ UA3_API const ua3_contact_point* ua3_world_contact_points( uint32_t id )
 // colliders (including height fields) have no public mesh triangle index.
 uint32_t mesh_triangle_index( const PxShape* shape, uint32_t index )
 {
+    if ( !shape || index == UINT32_MAX || shape->getGeometryType() != PxGeometryType::eTRIANGLEMESH )
+        return UINT32_MAX;
     PxTriangleMeshGeometry geometry;
-    if ( !shape || !shape->getTriangleMeshGeometry( geometry ) || index >= geometry.triangleMesh->getNbTriangles() )
+    if ( !shape->getTriangleMeshGeometry( geometry ) || index >= geometry.triangleMesh->getNbTriangles() )
         return UINT32_MAX;
     const PxU32* remap = geometry.triangleMesh->getTrianglesRemap();
     return remap ? remap[index] : index;
@@ -4345,18 +4347,47 @@ public:
 	}
 };
 
-PxQueryFilterData query_filter( uint64_t maskBits, bool skipInitial = false )
+class ClosestQueryFilter : public PxQueryFilterCallback
 {
-	PxQueryFilterData data( PxFilterData( static_cast<PxU32>( maskBits ), 0, 0, 0 ),
-							PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC | PxQueryFlag::ePREFILTER | PxQueryFlag::eNO_BLOCK );
+public:
+	bool hitTriggers = false;
+	float bestDistance = PX_MAX_F32;
+
+	PxQueryHitType::Enum preFilter( const PxFilterData&, const PxShape* shape, const PxRigidActor*, PxHitFlags& ) override
+	{
+		if ( !hitTriggers && ( shape->getFlags() & PxShapeFlag::eTRIGGER_SHAPE ) )
+		{
+			return PxQueryHitType::eNONE;
+		}
+		return PxQueryHitType::eBLOCK;
+	}
+	PxQueryHitType::Enum postFilter( const PxFilterData&, const PxQueryHit& hit ) override
+	{
+		const float d = static_cast<const PxLocationHit&>( hit ).distance;
+		if ( d <= 0.0f || d >= bestDistance )
+		{
+			return PxQueryHitType::eNONE;
+		}
+		bestDistance = d;
+		return PxQueryHitType::eBLOCK;
+	}
+};
+
+PxQueryFilterData query_filter( uint64_t maskBits, bool skipInitial = false, bool needPreFilter = true )
+{
+	PxQueryFlags flags = PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC | PxQueryFlag::eNO_BLOCK;
+	if ( needPreFilter )
+	{
+		flags |= PxQueryFlag::ePREFILTER;
+	}
     // eNO_BLOCK converts every post-filter result into a touch, including eNONE.
     // The pre/post filters already return touches for accepted hits.
     if (skipInitial)
     {
-        data.flags.clear(PxQueryFlag::eNO_BLOCK);
-        data.flags |= PxQueryFlag::ePOSTFILTER;
+        flags.clear(PxQueryFlag::eNO_BLOCK);
+        flags |= PxQueryFlag::ePOSTFILTER;
     }
-	return data;
+	return PxQueryFilterData( PxFilterData( static_cast<PxU32>( maskBits ), 0, 0, 0 ), flags );
 }
 
 // Stream query touches through fixed stack storage. The count includes hits beyond the
@@ -4480,18 +4511,33 @@ UA3_API int ua3_raycast( uint32_t id, ua3_vec3 originIn, ua3_vec3 translationIn,
 		return 0;
 	}
 	SceneReadGuard sceneLock( world->scene );
+	const bool hitTriggerShapes = ( hitTriggers & QueryHitTriggers ) != 0;
+	PxHitFlags flags = PxHitFlag::ePOSITION | PxHitFlag::eNORMAL | PxHitFlag::eFACE_INDEX | PxHitFlag::eUV;
+	if ( hitTriggers & QueryMultipleFaces ) flags |= PxHitFlag::eMESH_MULTIPLE;
+	const PxVec3 unitDir = translation / length;
+	if ( closest != 0 )
+	{
+		PxRaycastBuffer buffer;
+		ClosestQueryFilter filter;
+		filter.hitTriggers = hitTriggerShapes;
+		PxQueryFlags qflags = PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC | PxQueryFlag::ePOSTFILTER;
+		if ( !hitTriggerShapes ) qflags |= PxQueryFlag::ePREFILTER;
+		PxQueryFilterData qfd( PxFilterData( static_cast<PxU32>( maskBits ), 0, 0, 0 ), qflags );
+		world->scene->raycast( origin, unitDir, length, buffer, cast_flags( flags, hitTriggers ), qfd, &filter );
+		if ( !buffer.hasBlock ) return 0;
+		if ( hits != nullptr && capacity > 0 ) hits[0] = query_hit( buffer.block, length );
+		return 1;
+	}
 	const bool multiple = (hitTriggers & QueryMultipleFaces) != 0;
     if (multiple) ua3_query_reserve(capacity);
-    CastCollector<PxRaycastHit> buffer(hits, capacity, length, closest != 0,
+    CastCollector<PxRaycastHit> buffer(hits, capacity, length, false,
         multiple ? rayFaceScratch.data() : nullptr, multiple ? static_cast<PxU32>(PxMax(capacity, static_cast<int>(QueryChunkSize))) : QueryChunkSize);
 	QueryFilter filter;
-	filter.hitTriggers = ( hitTriggers & QueryHitTriggers ) != 0;
+	filter.hitTriggers = hitTriggerShapes;
     filter.skipInitial = true;
-	PxHitFlags flags = PxHitFlag::ePOSITION | PxHitFlag::eNORMAL | PxHitFlag::eFACE_INDEX | PxHitFlag::eUV;
-	if (hitTriggers & QueryMultipleFaces) flags |= PxHitFlag::eMESH_MULTIPLE;
-	world->scene->raycast( origin, translation / length, length, buffer,
+	world->scene->raycast( origin, unitDir, length, buffer,
 						   cast_flags( flags, hitTriggers ),
-						   query_filter( maskBits, filter.skipInitial ), &filter );
+						   query_filter( maskBits, true, !hitTriggerShapes ), &filter );
 	return buffer.count;
 }
 
@@ -4517,16 +4563,32 @@ UA3_API int ua3_shapecast( uint32_t id, int kind, ua3_vec3 aIn, ua3_vec3 bIn, ua
 	SceneReadGuard sceneLock( world->scene );
 	PxTransform pose;
 	PxGeometryHolder geometry = query_geometry( kind, a, b, rotation, radius, pose );
+	const bool hitTriggerShapes = ( hitTriggers & QueryHitTriggers ) != 0;
+	const bool initialDepth = ( hitTriggers & QueryInitialDepth ) != 0;
+	const PxVec3 unitDir = translation / length;
+	PxHitFlags sweepFlags = PxHitFlag::ePOSITION | PxHitFlag::eNORMAL | PxHitFlag::eFACE_INDEX;
+	if ( closest != 0 && !initialDepth )
+	{
+		PxSweepBuffer buffer;
+		ClosestQueryFilter filter;
+		filter.hitTriggers = hitTriggerShapes;
+		PxQueryFlags qflags = PxQueryFlag::eSTATIC | PxQueryFlag::eDYNAMIC | PxQueryFlag::ePOSTFILTER;
+		if ( !hitTriggerShapes ) qflags |= PxQueryFlag::ePREFILTER;
+		PxQueryFilterData qfd( PxFilterData( static_cast<PxU32>( maskBits ), 0, 0, 0 ), qflags );
+		world->scene->sweep( geometry.any(), pose, unitDir, length, buffer,
+							 cast_flags( sweepFlags, hitTriggers ), qfd, &filter );
+		if ( !buffer.hasBlock ) return 0;
+		if ( hits != nullptr && capacity > 0 ) hits[0] = query_hit( buffer.block, length );
+		return 1;
+	}
 	CastCollector<PxSweepHit> buffer(hits, capacity, length, closest != 0);
 	QueryFilter filter;
-	filter.hitTriggers = ( hitTriggers & QueryHitTriggers ) != 0;
-    const bool initialDepth = (hitTriggers & QueryInitialDepth) != 0;
+	filter.hitTriggers = hitTriggerShapes;
     filter.skipInitial = !initialDepth && (closest != 0 || (hitTriggers & QuerySkipInitial) != 0);
-    PxHitFlags sweepFlags = PxHitFlag::ePOSITION | PxHitFlag::eNORMAL | PxHitFlag::eFACE_INDEX;
     if (initialDepth) sweepFlags |= PxHitFlag::eMTD;
-	world->scene->sweep( geometry.any(), pose, translation / length, length, buffer,
-						 cast_flags( sweepFlags, hitTriggers ), query_filter( maskBits, filter.skipInitial ),
-						 &filter );
+	world->scene->sweep( geometry.any(), pose, unitDir, length, buffer,
+						 cast_flags( sweepFlags, hitTriggers ), query_filter( maskBits, filter.skipInitial, !hitTriggerShapes ),
+						 ( !hitTriggerShapes || filter.skipInitial ) ? &filter : nullptr );
 	return buffer.count;
 }
 
@@ -4548,9 +4610,11 @@ UA3_API int ua3_overlap( uint32_t id, int kind, ua3_vec3 aIn, ua3_vec3 bIn, ua3_
 	PxTransform pose;
 	PxGeometryHolder geometry = query_geometry( kind, a, b, rotation, radius, pose );
 	OverlapCollector buffer(shapes, capacity);
+	const bool hitTriggerShapes = hitTriggers != 0;
 	QueryFilter filter;
-	filter.hitTriggers = hitTriggers != 0;
-	world->scene->overlap( geometry.any(), pose, buffer, query_filter( maskBits ), &filter );
+	filter.hitTriggers = hitTriggerShapes;
+	world->scene->overlap( geometry.any(), pose, buffer, query_filter( maskBits, false, !hitTriggerShapes ),
+						   hitTriggerShapes ? nullptr : &filter );
 	return buffer.count;
 }
 
