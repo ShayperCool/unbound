@@ -59,19 +59,24 @@ namespace UnityEngine
 
         bool ChannelPresent(VertexAttribute attr)
         {
-            if (m_DeferredModel)
+            if (m_DeferredModel || m_CpuDataReleased)
             {
+                int vc = m_DeferredModel ? m_DeferredVertexCount : m_ReleasedVertexCount;
+                int chMask = m_DeferredModel ? m_DeferredChannels : m_ReleasedChannels;
                 switch (attr)
                 {
-                    case VertexAttribute.Position: return m_HasPositionChannel || m_DeferredVertexCount > 0;
-                    case VertexAttribute.Normal: return (m_DeferredChannels & DeferredNormalBit) != 0;
-                    case VertexAttribute.Tangent: return (m_DeferredChannels & DeferredTangentBit) != 0;
-                    case VertexAttribute.Color: return (m_DeferredChannels & DeferredColorBit) != 0;
+                    case VertexAttribute.Position:
+                        return m_Layout != null
+                            ? LayoutHas(attr)
+                            : m_HasPositionChannel || vc > 0;
+                    case VertexAttribute.Normal: return (chMask & DeferredNormalBit) != 0;
+                    case VertexAttribute.Tangent: return (chMask & DeferredTangentBit) != 0;
+                    case VertexAttribute.Color: return (chMask & DeferredColorBit) != 0;
                     case VertexAttribute.BlendWeight:
                     case VertexAttribute.BlendIndices: return false;
                     default:
                         int ch = (int)attr - (int)VertexAttribute.TexCoord0;
-                        return ch >= 0 && ch < 8 && (m_DeferredChannels & (1 << (DeferredUv0Shift + ch))) != 0;
+                        return ch >= 0 && ch < 8 && (chMask & (1 << (DeferredUv0Shift + ch))) != 0;
                 }
             }
             switch (attr)
@@ -302,6 +307,7 @@ namespace UnityEngine
         {
             if (vertexCount < 0) throw new ArgumentException("Vertex count can not be negative", nameof(vertexCount));
             EnsureModelLoaded();
+            ClearReleasedCpuState();
             if (attributes.Length <= MaxVertexAttributes)
             {
                 Span<VertexAttributeDescriptor> stackLayout = stackalloc VertexAttributeDescriptor[MaxVertexAttributes];

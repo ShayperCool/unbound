@@ -425,5 +425,227 @@ namespace UnityEngine.Tests
             Assert.False(drop.HasVertexAttribute(VertexAttribute.Normal));
             Assert.False(drop.HasVertexAttribute(VertexAttribute.TexCoord0));
         }
+
+        static Mesh MakeProceduralMesh(string name = "ProceduralProp")
+        {
+            var m = new Mesh { name = name };
+            m.vertices = new[]
+            {
+                new Vector3(0, 0, 0),
+                new Vector3(1, 0, 0),
+                new Vector3(0, 1, 0),
+                new Vector3(1, 1, 1),
+            };
+            m.normals = new[] { Vector3.up, Vector3.up, Vector3.up, Vector3.up };
+            m.tangents = new[]
+            {
+                new Vector4(1, 0, 0, 1),
+                new Vector4(1, 0, 0, 1),
+                new Vector4(1, 0, 0, 1),
+                new Vector4(1, 0, 0, 1),
+            };
+            m.colors32 = new[]
+            {
+                new Color32(255, 0, 0, 255),
+                new Color32(0, 255, 0, 255),
+                new Color32(0, 0, 255, 255),
+                new Color32(255, 255, 255, 255),
+            };
+            m.uv = new[]
+            {
+                new Vector2(0, 0),
+                new Vector2(1, 0),
+                new Vector2(0, 1),
+                new Vector2(1, 1),
+            };
+            m.subMeshCount = 2;
+            m.SetTriangles(new[] { 0, 1, 2 }, 0);
+            m.SetTriangles(new[] { 1, 2, 3 }, 1);
+            m.RecalculateBounds();
+            return m;
+        }
+
+        [Fact]
+        public void UploadMeshDataReleasesCpuArraysInStandaloneWhilePreservingMetadataAndPositiveControls()
+        {
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            try
+            {
+                // Standalone player: UploadMeshData(true) releases managed CPU geometry arrays.
+                ProjectInfo.IsDesktopPlayer = true;
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.True(ProjectInfo.IsStandalonePlayer);
+
+                var mesh = MakeProceduralMesh("StandaloneStatic");
+                var keepReadable = MakeProceduralMesh("StandaloneReadable");
+                var skinned = MakeProceduralMesh("StandaloneSkinned");
+                var withBlendShape = MakeProceduralMesh("StandaloneBlended");
+                try
+                {
+                    long bytesBefore = mesh.CpuGeometryBytes;
+                    Assert.True(bytesBefore > 0);
+                    int expectedVertexCount = mesh.vertexCount;
+                    var expectedBounds = mesh.bounds;
+                    var expectedAttributes = mesh.GetVertexAttributes();
+                    int expectedStride = mesh.GetVertexBufferStride(0);
+                    int expectedSub0Count = (int)mesh.GetIndexCount(0);
+                    int expectedSub1Count = (int)mesh.GetIndexCount(1);
+                    var expectedSub0 = mesh.GetSubMesh(0);
+                    var expectedSub1 = mesh.GetSubMesh(1);
+
+                    mesh.UploadMeshData(markNoLongerReadable: true);
+
+                    Assert.False(mesh.isReadable);
+                    Assert.True(mesh.m_CpuDataReleased);
+                    Assert.Equal(0, mesh.CpuGeometryBytes);
+                    Assert.Empty(mesh.m_Vertices);
+                    Assert.Null(mesh.m_Normals);
+                    Assert.Null(mesh.m_Tangents);
+                    Assert.Null(mesh.m_Colors);
+                    Assert.Null(mesh.m_UVs[0]);
+                    Assert.False(mesh.m_Dirty);
+                    Assert.NotEqual(0UL, mesh.m_Handle);
+
+                    // Metadata, layout, submeshes, uploaded index ranges, and RuntimeSize remain intact.
+                    Assert.Equal(expectedVertexCount, mesh.vertexCount);
+                    Assert.Equal(expectedBounds, mesh.bounds);
+                    Assert.Equal(expectedAttributes, mesh.GetVertexAttributes());
+                    Assert.Equal(expectedStride, mesh.GetVertexBufferStride(0));
+                    Assert.Equal((uint)expectedSub0Count, mesh.GetIndexCount(0));
+                    Assert.Equal((uint)expectedSub1Count, mesh.GetIndexCount(1));
+                    Assert.Equal(expectedSub0, mesh.GetSubMesh(0));
+                    Assert.Equal(expectedSub1, mesh.GetSubMesh(1));
+                    Assert.Equal((0u, 3u, 0), mesh.UploadedIndexRange(0));
+                    Assert.Equal((3u, 3u, 0), mesh.UploadedIndexRange(1));
+                    Assert.True(MemorySizes.RuntimeSize(mesh) > 0);
+
+                    ulong handle = mesh.m_Handle;
+                    int syncVersion = mesh.m_SyncVersion;
+                    Assert.Equal(handle, mesh.SyncFast());
+                    Assert.Equal(handle, mesh.Sync());
+                    Assert.Equal(syncVersion, mesh.m_SyncVersion);
+
+                    // Clear(keepVertexLayout: true) resets released state while keeping the vertex layout.
+                    mesh.Clear(true);
+                    Assert.False(mesh.m_CpuDataReleased);
+                    Assert.Equal(0, mesh.vertexCount);
+                    Assert.True(mesh.HasVertexAttribute(VertexAttribute.Normal));
+                    Assert.True(mesh.HasVertexAttribute(VertexAttribute.TexCoord0));
+
+                    // Positive control 1: markNoLongerReadable == false keeps CPU arrays readable.
+                    keepReadable.UploadMeshData(markNoLongerReadable: false);
+                    Assert.True(keepReadable.isReadable);
+                    Assert.False(keepReadable.m_CpuDataReleased);
+                    Assert.Equal(bytesBefore, keepReadable.CpuGeometryBytes);
+
+                    // Positive control 2: Skinned meshes retain CPU arrays for deformation.
+                    skinned.boneWeights = new BoneWeight[4];
+                    skinned.UploadMeshData(markNoLongerReadable: true);
+                    Assert.False(skinned.isReadable);
+                    Assert.False(skinned.m_CpuDataReleased);
+                    Assert.True(skinned.CpuGeometryBytes > 0);
+
+                    // Positive control 3: Blendshape meshes retain CPU arrays for deformation.
+                    withBlendShape.AddBlendShapeFrame("Smile", 100f, new Vector3[4], null, null);
+                    withBlendShape.UploadMeshData(markNoLongerReadable: true);
+                    Assert.False(withBlendShape.isReadable);
+                    Assert.False(withBlendShape.m_CpuDataReleased);
+                    Assert.True(withBlendShape.CpuGeometryBytes > 0);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(mesh);
+                    Object.DestroyImmediate(keepReadable);
+                    Object.DestroyImmediate(skinned);
+                    Object.DestroyImmediate(withBlendShape);
+                }
+
+                // Positive control 4: Editor mode retains CPU arrays so GetTriangles(List<int>, submesh) works.
+                ProjectInfo.IsDesktopPlayer = false;
+                Assert.False(ProjectInfo.IsStandalonePlayer);
+                var editorMesh = MakeProceduralMesh("EditorStatic");
+                try
+                {
+                    editorMesh.UploadMeshData(markNoLongerReadable: true);
+                    Assert.False(editorMesh.isReadable);
+                    Assert.False(editorMesh.m_CpuDataReleased);
+                    Assert.True(editorMesh.CpuGeometryBytes > 0);
+                    var tris = new List<int>();
+                    editorMesh.GetTriangles(tris, 1);
+                    Assert.Equal(new[] { 1, 2, 3 }, tris);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(editorMesh);
+                }
+            }
+            finally
+            {
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
+
+        [Fact]
+        public void DeferredModelSyncFallbackUploadsAndReDehydratesCpuArraysWhileRemainingHydratable()
+        {
+            var json = SampleJson();
+            var eager = EagerMesh(json);
+            int jsonCalls = 0;
+            int directAttempts = 0;
+            using var hooks = WithHooks(
+                (guid, idx) => { jsonCalls++; return json; },
+                (handle, guid, idx) => { directAttempts++; return false; });
+
+            var mesh = new Mesh { name = "MobileFallbackProp" };
+            try
+            {
+                mesh.ReadSerialized(DeferredBody(), null);
+                Assert.True(mesh.m_DeferredModel);
+                Assert.Equal(0, mesh.CpuGeometryBytes);
+
+                // Sync falls back to EnsureModelLoaded() -> Native.UploadMesh, then re-dehydrates CPU arrays.
+                ulong handle = mesh.Sync();
+                Assert.NotEqual(0UL, handle);
+                Assert.Equal(1, directAttempts);
+                Assert.Equal(1, jsonCalls);
+                Assert.True(mesh.m_DeferredModel);
+                Assert.False(mesh.isReadable);
+                Assert.False(mesh.m_Dirty);
+                Assert.Equal(0, mesh.CpuGeometryBytes);
+                Assert.Equal(eager.vertexCount, mesh.vertexCount);
+                Assert.Equal(eager.bounds, mesh.bounds);
+                Assert.Equal(eager.GetVertexAttributes(), mesh.GetVertexAttributes());
+                Assert.Equal((0u, 3u, 0), mesh.UploadedIndexRange(0));
+                Assert.Equal((3u, 3u, 0), mesh.UploadedIndexRange(1));
+
+                // Subsequent Sync is a fast no-op without re-hydrating.
+                int syncVer = mesh.m_SyncVersion;
+                Assert.Equal(handle, mesh.SyncFast());
+                Assert.Equal(handle, mesh.Sync());
+                Assert.Equal(1, jsonCalls);
+                Assert.Equal(syncVer, mesh.m_SyncVersion);
+
+                // EngineReads (e.g., MeshCollider) still lazily re-hydrates identical geometry on demand.
+                using (Mesh.EngineReads())
+                {
+                    Assert.Equal(eager.vertices, mesh.vertices);
+                    Assert.Equal(eager.GetTriangles(1), mesh.GetTriangles(1));
+                }
+                Assert.Equal(2, jsonCalls);
+                Assert.False(mesh.m_DeferredModel);
+                Assert.False(mesh.m_Dirty);
+                Assert.Equal(syncVer, mesh.m_SyncVersion);
+            }
+            finally
+            {
+                Object.DestroyImmediate(mesh);
+                Object.DestroyImmediate(eager);
+            }
+        }
     }
 }

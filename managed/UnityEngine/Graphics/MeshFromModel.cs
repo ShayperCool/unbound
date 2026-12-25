@@ -89,6 +89,7 @@ namespace UnityEngine
 
         void ReadDeferredModel(YNode body, string guid, int index)
         {
+            ClearReleasedCpuState();
             m_DeferredModel = true;
             m_ModelGuid = guid;
             m_ModelMeshIndex = index;
@@ -178,6 +179,7 @@ namespace UnityEngine
 
         void RevertToDeferred(Mesh saved)
         {
+            ClearReleasedCpuState();
             m_Vertices = Array.Empty<Vector3>();
             m_Normals = null;
             m_Tangents = null;

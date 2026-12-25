@@ -610,6 +610,7 @@ namespace UnityEngine
             combined.m_ModelGuid = null;
             combined.m_DeferredVertexCount = 0;
             combined.m_DeferredChannels = 0;
+            combined.ClearReleasedCpuState();
             combined.m_Dirty = true;
             combined.UpdateBounds();
 

@@ -259,6 +259,42 @@ namespace UnityEngine
         /// <summary>Changes whenever vertex data, bone weights, or blend shapes change so cached
         /// deformed meshes (e.g. SkinnedMeshRenderer) know when the source mesh was edited.</summary>
         internal int m_DeformVersion;
+        /// <summary>True when a non-readable mesh must retain CPU-side vertex/index arrays after
+        /// <see cref="UploadMeshData"/>: Editor sessions allow CPU reads such as
+        /// <c>GetTriangles(List&lt;int&gt;, submesh)</c>, whereas standalone players drop CPU copies
+        /// after GPU upload to save RAM (matching Unity 6000.0 Mesh.UploadMeshData).</summary>
+        static bool KeepUnreadableCpuCopy => !ProjectInfo.IsStandalonePlayer;
+
+        internal bool m_CpuDataReleased;
+        internal int m_ReleasedVertexCount;
+        internal int m_ReleasedChannels;
+
+        internal void ClearReleasedCpuState()
+        {
+            m_CpuDataReleased = false;
+            m_ReleasedVertexCount = 0;
+            m_ReleasedChannels = 0;
+        }
+
+        /// <summary>Total bytes currently held in managed CPU vertex and index arrays.</summary>
+        internal long CpuGeometryBytes
+        {
+            get
+            {
+                long total = (long)m_Vertices.Length * 12;
+                if (m_Normals != null) total += (long)m_Normals.Length * 12;
+                if (m_Tangents != null) total += (long)m_Tangents.Length * 16;
+                if (m_Colors != null) total += (long)m_Colors.Length * 4;
+                for (int i = 0; i < m_UVs.Length; i++)
+                    if (m_UVs[i] != null) total += (long)m_UVs[i].Length * 16;
+                for (int i = 0; i < m_SubMeshes.Count; i++)
+                    total += (long)m_SubMeshes[i].Indices.Length * 4;
+                if (m_IndexBuffer != null) total += (long)m_IndexBuffer.Length * 4;
+                if (m_CachedFlatTriangles != null) total += (long)m_CachedFlatTriangles.Length * 4;
+                return total;
+            }
+        }
+
         /// <summary>Whether scripts may read the data (the renderer and the engine's own systems
         /// always can).</summary>
         bool m_IsReadable = true;
@@ -353,6 +389,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
+            ClearReleasedCpuState();
             m_Vertices = CopyOf(source.m_Vertices, m_Vertices, reuseArrays);
             m_Normals = CopyOf(source.m_Normals, m_Normals, reuseArrays);
             m_Tangents = CopyOf(source.m_Tangents, m_Tangents, reuseArrays);
@@ -516,7 +553,9 @@ namespace UnityEngine
         }
         public int vertexCount => m_DeferredModel
             ? m_DeferredVertexCount
-            : (m_NativeSkinReadbackPending ? m_NativeSkinVertexCount : m_Vertices.Length);
+            : m_CpuDataReleased
+                ? m_ReleasedVertexCount
+                : (m_NativeSkinReadbackPending ? m_NativeSkinVertexCount : m_Vertices.Length);
         /// <summary>Changing the format sets subMeshCount to one and clears the index buffer
         /// (documented, 6000.0 Mesh.indexFormat). Assigning the current format is not a change and
         /// keeps the indices (Unity's handling of it is unmeasured).</summary>
@@ -659,6 +698,7 @@ namespace UnityEngine
         internal void AdoptVertices(Vector3[] value, bool scriptSet = false)
         {
             EnsureModelLoaded();
+            ClearReleasedCpuState();
             bool resized = m_Vertices.Length != value.Length;
             m_Vertices = value;
             if (resized) InvalidateBlendShapeBuffers();
@@ -696,6 +736,7 @@ namespace UnityEngine
         internal void AdoptDeformedGeometry(Vector3[] positions, Vector3[] normals, Vector4[] tangents, Bounds bounds)
         {
             EnsureModelLoaded();
+            ClearReleasedCpuState();
             bool resized = m_Vertices.Length != positions.Length;
             bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == positions.Length && positions.Length > 0;
             m_Vertices = positions;
@@ -740,6 +781,7 @@ namespace UnityEngine
         internal void AdoptNativeDeformedGeometry(ulong outputId, int vertexCount, bool hasNormals, bool hasTangents, Bounds bounds)
         {
             if (m_DeferredModel) EnsureModelLoaded();
+            ClearReleasedCpuState();
             int prevCount = m_NativeSkinReadbackPending ? m_NativeSkinVertexCount : m_Vertices.Length;
             bool resized = prevCount != vertexCount;
             bool canPartial = !resized && !m_Dirty && m_FullUploadedVertexCount == vertexCount && vertexCount > 0;
@@ -1692,6 +1734,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
+            ClearReleasedCpuState();
             ClearPackedChannels(keepVertexLayout);
             if (m_Vertices.Length > 0) m_CachedVertices = m_Vertices;
             if (m_Normals != null && m_Normals.Length > 0) m_CachedNormals = m_Normals;
@@ -2089,7 +2132,78 @@ namespace UnityEngine
             {
                 m_IsReadable = false;
                 ReleaseCachedScratchArrays();
+                if (!KeepUnreadableCpuCopy)
+                    ReleaseUploadedCpuArrays();
             }
+        }
+
+        bool CanReleaseUploadedCpuArrays() =>
+            !m_DeferredModel
+            && !m_CpuDataReleased
+            && m_Handle != 0
+            && !m_Dirty
+            && m_Vertices.Length > 0
+            && m_StreamVertexCount < 0
+            && m_StreamIndexCount < 0
+            && !m_HasStreamedSubMeshCounts
+            && m_BoneWeights == null
+            && RuntimeSkinWeights == null
+            && !HasBindposes
+            && m_BlendShapes.Count == 0
+            && m_NativeSkinSourceId == 0
+            && !m_NativeSkinReadbackPending
+            && !HasGraphicsBufferSync;
+
+        int CurrentChannelMask()
+        {
+            int mask = 0;
+            if (m_Normals != null) mask |= DeferredNormalBit;
+            if (m_Tangents != null) mask |= DeferredTangentBit;
+            if (m_Colors != null) mask |= DeferredColorBit;
+            for (int ch = 0; ch < 8; ch++)
+                if (m_UVs[ch] != null) mask |= 1 << (DeferredUv0Shift + ch);
+            return mask;
+        }
+
+        void ClearUploadedCpuArrays(bool preserveCustomLayout)
+        {
+            if (preserveCustomLayout && m_Layout == null && m_PackedChannels != null)
+                m_Layout = Layout();
+            for (int i = 0; i < m_SubMeshes.Count; i++)
+            {
+                var s = m_SubMeshes[i];
+                s.DeferredIndexCount = s.IndexCount;
+                s.Indices = Array.Empty<int>();
+                s.CachedIndices = null;
+            }
+            m_Vertices = Array.Empty<Vector3>();
+            m_Normals = null;
+            m_Tangents = null;
+            m_Colors = null;
+            for (int i = 0; i < m_UVs.Length; i++) m_UVs[i] = null;
+            m_IndexBuffer = null;
+            m_CachedFlatTriangles = null;
+            m_CachedFlatTrianglesVersion = -1;
+            ClearPackedChannels(false);
+            ReleaseCachedScratchArrays();
+        }
+
+        void ReleaseUploadedCpuArrays()
+        {
+            if (!CanReleaseUploadedCpuArrays()) return;
+            m_ReleasedVertexCount = m_Vertices.Length;
+            m_ReleasedChannels = CurrentChannelMask();
+            ClearUploadedCpuArrays(preserveCustomLayout: true);
+            m_CpuDataReleased = true;
+        }
+
+        void ReDehydrateDeferredModelAfterUpload(int fallbackVertexCount, int fallbackChannels)
+        {
+            if (!CanReleaseUploadedCpuArrays() || m_IsReadable || string.IsNullOrEmpty(m_ModelGuid)) return;
+            m_DeferredVertexCount = fallbackVertexCount > 0 ? fallbackVertexCount : m_Vertices.Length;
+            m_DeferredChannels = fallbackChannels != 0 ? fallbackChannels : CurrentChannelMask();
+            ClearUploadedCpuArrays(preserveCustomLayout: false);
+            m_DeferredModel = true;
         }
 
         void ReleaseCachedScratchArrays()
@@ -2211,6 +2325,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
+            ClearReleasedCpuState();
             indexFormat = index32 ? IndexFormat.UInt32 : IndexFormat.UInt16;
             if (m_SubMeshes.Count != 1)
             {
@@ -2253,6 +2368,7 @@ namespace UnityEngine
             m_ModelGuid = null;
             m_DeferredVertexCount = 0;
             m_DeferredChannels = 0;
+            ClearReleasedCpuState();
             m_IndexFormat = IndexFormat.UInt32;
             m_IndexBuffer = null;
             m_Layout = null;
@@ -2370,6 +2486,9 @@ namespace UnityEngine
         {
             if (!m_Dirty && m_Handle != 0 && !HasGraphicsBufferSync)
                 return m_Handle;
+            bool reDehydrateDeferredAfterUpload = false;
+            int savedDeferredVertexCount = 0;
+            int savedDeferredChannels = 0;
             if (m_DeferredModel)
             {
                 if (m_Handle == 0) m_Handle = RenderHandles.Next();
@@ -2406,8 +2525,12 @@ namespace UnityEngine
                         return m_Handle;
                     }
                     // Mobile standalone hosts without a native `upload-model-mesh` fast path hydrate
-                    // from packed `.umesh` via `model-mesh` / `DeferredMeshHydrator` and upload via
-                    // `Native.UploadMesh` below.
+                    // from packed `.umesh` via `model-mesh` / `DeferredMeshHydrator`, upload via
+                    // `Native.UploadMesh` below, and re-dehydrate immediately so non-readable model
+                    // meshes do not retain CPU arrays permanently.
+                    reDehydrateDeferredAfterUpload = !m_IsReadable && !string.IsNullOrEmpty(m_ModelGuid) && !HasGraphicsBufferSync;
+                    savedDeferredVertexCount = m_DeferredVertexCount;
+                    savedDeferredChannels = m_DeferredChannels;
                     EnsureModelLoaded();
                 }
             }
@@ -2529,6 +2652,8 @@ namespace UnityEngine
                 s_UploadIndices = null;
             if (s_UploadSubmeshes != null && s_UploadSubmeshes.Length > MaxRetainedUploadSubmeshes)
                 s_UploadSubmeshes = null;
+            if (reDehydrateDeferredAfterUpload)
+                ReDehydrateDeferredModelAfterUpload(savedDeferredVertexCount, savedDeferredChannels);
             SyncGraphicsBinding();
             return m_Handle;
         }
@@ -2810,6 +2935,7 @@ namespace UnityEngine
         internal override void OnEngineDestroy()
         {
             ReleaseCachedScratchArrays();
+            ClearReleasedCpuState();
             m_Vertices = Array.Empty<Vector3>();
             m_Normals = null;
             m_Tangents = null;
