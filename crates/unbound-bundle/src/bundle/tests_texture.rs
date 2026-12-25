@@ -9,8 +9,8 @@ use unbound_yaml::{Map, Value};
 use super::Bundle;
 use super::archive::{Archive, ArchiveStorage};
 use super::documents::{
-    hex, inline_cubemap, inline_sprite, inline_texture, inline_texture_with_mode, scalar_i64,
-    slim_shader, unhex,
+    TextureInlineMode, hex, inline_cubemap, inline_sprite, inline_texture,
+    inline_texture_with_mode, scalar_i64, slim_shader, unhex,
 };
 use super::texture::{
     decode_eac_norm_rgba_f32, decode_pvrtc_to_rgba8, decode_texture_mips, pvrtc_mip_chain_len,
@@ -98,7 +98,7 @@ fn compact_inlining_keeps_compressed_blocks_without_rgba_expansion() {
             files: Vec::new(),
         },
         &mut body,
-        true,
+        TextureInlineMode::Compact,
     )
     .unwrap();
     let Value::Map(map) = body else {
@@ -124,10 +124,70 @@ fn compact_inlining_keeps_compressed_blocks_without_rgba_expansion() {
             files: Vec::new(),
         },
         &mut truncated,
-        true,
+        TextureInlineMode::Compact,
     )
     .unwrap_err();
     assert!(err.to_string().contains("mip 3"));
+
+    // Positive control: Editor compact mode keeps plain block-compressed textures compact too
+    // while preserving `m_SourceTextureData` on decoded non-readable PVRTC textures.
+    let mut editor_dxt = Value::Map(Map::from(vec![
+        ("m_Width".into(), Value::Scalar("8".into())),
+        ("m_Height".into(), Value::Scalar("4".into())),
+        ("m_TextureFormat".into(), Value::Scalar("10".into())),
+        ("m_MipCount".into(), Value::Scalar("4".into())),
+        ("m_IsReadable".into(), Value::Scalar("0".into())),
+        ("image data".into(), Value::Scalar(hex(&raw))),
+    ]));
+    inline_texture_with_mode(
+        &Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: Vec::new(),
+        },
+        &mut editor_dxt,
+        TextureInlineMode::CompactKeepDecodedSource,
+    )
+    .unwrap();
+    let Value::Map(editor_dxt_map) = editor_dxt else {
+        panic!("texture map")
+    };
+    assert_eq!(scalar_i64(&editor_dxt_map, "m_TextureFormat"), Some(10));
+    assert!(editor_dxt_map.get("m_SourceTextureData").is_none());
+    assert_eq!(
+        editor_dxt_map.get("image data"),
+        Some(&Value::Scalar(hex(&raw)))
+    );
+
+    let pvrtc_bytes = vec![0x5Au8; 32 * 2];
+    let mut editor_pvrtc = Value::Map(Map::from(vec![
+        ("m_Width".into(), Value::Scalar("8".into())),
+        ("m_Height".into(), Value::Scalar("8".into())),
+        ("m_TextureFormat".into(), Value::Scalar("32".into())),
+        ("m_MipCount".into(), Value::Scalar("2".into())),
+        ("m_IsReadable".into(), Value::Scalar("0".into())),
+        ("image data".into(), Value::Scalar(hex(&pvrtc_bytes))),
+    ]));
+    inline_texture_with_mode(
+        &Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: Vec::new(),
+        },
+        &mut editor_pvrtc,
+        TextureInlineMode::CompactKeepDecodedSource,
+    )
+    .unwrap();
+    let Value::Map(editor_pvrtc_map) = editor_pvrtc else {
+        panic!("texture map")
+    };
+    assert_eq!(scalar_i64(&editor_pvrtc_map, "m_TextureFormat"), Some(4));
+    assert_eq!(
+        scalar_i64(&editor_pvrtc_map, "m_SourceTextureFormat"),
+        Some(32)
+    );
+    assert_eq!(
+        editor_pvrtc_map.get("m_SourceTextureData"),
+        Some(&Value::Scalar(hex(&pvrtc_bytes)))
+    );
 }
 
 #[test]
@@ -148,7 +208,7 @@ fn compact_inlining_decodes_pvrtc_mips_and_preserves_source_format() {
             files: Vec::new(),
         },
         &mut body,
-        true,
+        TextureInlineMode::Compact,
     )
     .unwrap();
     let Value::Map(map) = body else {
@@ -486,7 +546,7 @@ fn compact_mode_keeps_non_readable_blocks_compact_and_decodes_readable_blocks() 
     };
 
     let mut non_readable = make_etc2_tex(0);
-    inline_texture_with_mode(&empty, &mut non_readable, true).unwrap();
+    inline_texture_with_mode(&empty, &mut non_readable, TextureInlineMode::Compact).unwrap();
     assert_eq!(
         non_readable.get("m_TextureFormat").and_then(Value::as_str),
         Some("45"),
@@ -502,7 +562,7 @@ fn compact_mode_keeps_non_readable_blocks_compact_and_decodes_readable_blocks() 
     );
 
     let mut readable = make_etc2_tex(1);
-    inline_texture_with_mode(&empty, &mut readable, true).unwrap();
+    inline_texture_with_mode(&empty, &mut readable, TextureInlineMode::Compact).unwrap();
     assert_eq!(
         readable.get("m_TextureFormat").and_then(Value::as_str),
         Some("4"),

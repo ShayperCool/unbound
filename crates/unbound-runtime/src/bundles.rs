@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use unbound_assets::bundle::{Archive, OpenBundle, parse_documents_key};
+use unbound_assets::bundle::{Archive, OpenBundle, TextureInlineMode, parse_documents_key};
 
 fn bundles() -> &'static Mutex<HashMap<u64, Arc<OpenBundle>>> {
     static BUNDLES: OnceLock<Mutex<HashMap<u64, Arc<OpenBundle>>>> = OnceLock::new();
@@ -73,6 +73,16 @@ pub fn close(id: u64) {
 /// `closure:` and suffixing `#seed1,seed2,...[|skip1,skip2,...]` decodes the transitive local
 /// PPtr closure reachable from `seeds` without touching unrelated assets in the archive.
 pub fn documents(key: &str) -> Result<Vec<u8>> {
+    documents_with_texture_mode(key, TextureInlineMode::CompactKeepDecodedSource)
+}
+
+/// Like [`documents`], for standalone players where non-readable CPU copies of decoded
+/// non-block formats (PVRTC/Crunch) are dropped after GPU upload.
+pub fn documents_standalone(key: &str) -> Result<Vec<u8>> {
+    documents_with_texture_mode(key, TextureInlineMode::Compact)
+}
+
+fn documents_with_texture_mode(key: &str, texture_mode: TextureInlineMode) -> Result<Vec<u8>> {
     let (id, file, mode) = parse_documents_key(key)?;
     let bundle = bundles()
         .lock()
@@ -80,7 +90,7 @@ pub fn documents(key: &str) -> Result<Vec<u8>> {
         .get(&id)
         .cloned()
         .with_context(|| format!("bundle {id} is not loaded"))?;
-    let docs = bundle.documents_for_request(file, mode, false)?;
+    let docs = bundle.documents_for_request_with_texture_mode(file, mode, texture_mode)?;
     Ok(unbound_scene::encode_documents(&docs))
 }
 
@@ -127,9 +137,14 @@ mod tests {
     use super::*;
     use unbound_assets::bundle::Bundle;
 
+    // Tests opening `lz4/things` share the process-global bundle registry; serialize them so
+    // `a_crc_mismatch_registers_nothing` observes only its own archive handles.
+    static THINGS_BUNDLE_LOCK: Mutex<()> = Mutex::new(());
+
     /// A mismatching CRC leaves no archive of those files loaded; the matching one registers it.
     #[test]
     fn a_crc_mismatch_registers_nothing() {
+        let _guard = THINGS_BUNDLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/projects/assetbundles/Reference/bundles/lz4/things");
         let manifest = std::fs::read_to_string(path.with_extension("manifest")).unwrap();
@@ -189,5 +204,53 @@ mod tests {
         let result = audio(&format!("bundle:{id}/tracker.resS:0:{len}:0"));
         close(id);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn desktop_bundle_documents_keep_non_readable_block_textures_compact() {
+        use unbound_assets::bundle::Archive;
+
+        let _guard = THINGS_BUNDLE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/assetbundles/Reference/bundles/lz4/things");
+        let data = std::fs::read(&path).expect("read lz4/things bundle");
+        let opened: serde_json::Value =
+            serde_json::from_str(&open(&data, 0).expect("open things bundle")).unwrap();
+        let id = opened["id"].as_u64().unwrap();
+        let serialized_file = opened["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["serialized"].as_bool() == Some(true))
+            .expect("serialized file")["path"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let encoded_editor =
+            documents(&format!("{id}/{serialized_file}")).expect("encode editor docs");
+        let encoded_standalone = documents_standalone(&format!("{id}/{serialized_file}"))
+            .expect("encode standalone docs");
+        close(id);
+
+        let archive = Archive::open_slice(&data, 0).unwrap();
+        let compact =
+            unbound_scene::encode_documents(&archive.documents_compact(&serialized_file).unwrap());
+        let expanded =
+            unbound_scene::encode_documents(&archive.documents(&serialized_file).unwrap());
+        assert_eq!(
+            encoded_standalone, compact,
+            "desktop standalone bundles::documents_standalone must match compact mode"
+        );
+        assert_eq!(
+            encoded_editor, compact,
+            "desktop editor bundles::documents must keep plain block-compressed textures compact"
+        );
+        assert!(
+            encoded_editor.len() <= expanded.len(),
+            "compact bundle payload ({}) must not exceed expanded payload ({})",
+            encoded_editor.len(),
+            expanded.len()
+        );
     }
 }

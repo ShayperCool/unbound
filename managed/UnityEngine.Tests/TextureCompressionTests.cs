@@ -960,5 +960,83 @@ namespace UnityEngine.Tests
                 GraphicsDeviceProfile.Select(previous.Type.ToString());
             }
         }
+
+        [Fact]
+        public void CompactSerializedNonReadableBlockTexturesDropCpuBytesInStandaloneAndStayCompactInEditor()
+        {
+            const string block = "ff00000000000000ffff000000000000";
+            string blocksHex = string.Concat(Enumerable.Repeat(block, 16));
+            byte[] expectedBlocks = Convert.FromHexString(blocksHex);
+            string MakeYaml(bool readable) => @"Texture2D:
+  m_Name: CompactBundledDxt5
+  m_Width: 16
+  m_Height: 16
+  m_CompleteImageSize: 256
+  m_TextureFormat: 12
+  m_MipCount: 1
+  m_IsReadable: " + (readable ? "1" : "0") + @"
+  m_ColorSpace: 1
+  image data: 256
+  _typelessdata: " + blocksHex + @"
+";
+
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            try
+            {
+                // Standalone player: non-readable compact block texture drops all CPU bytes after upload.
+                ProjectInfo.IsDesktopPlayer = true;
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                Assert.True(ProjectInfo.IsStandalonePlayer);
+
+                var standaloneUnreadable = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
+                var standaloneReadable = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    standaloneUnreadable.ReadSerialized(TestYaml.DocumentBody(MakeYaml(false)), null);
+                    Assert.Equal(TextureFormat.DXT5, standaloneUnreadable.format);
+                    Assert.False(standaloneUnreadable.isReadable);
+                    Assert.Equal(0, standaloneUnreadable.RawBytes);
+
+                    // Positive control 1: readable texture retains its compressed blocks even in standalone.
+                    standaloneReadable.ReadSerialized(TestYaml.DocumentBody(MakeYaml(true)), null);
+                    Assert.Equal(TextureFormat.DXT5, standaloneReadable.format);
+                    Assert.True(standaloneReadable.isReadable);
+                    Assert.Equal(expectedBlocks.Length, standaloneReadable.RawBytes);
+                    Assert.Equal(expectedBlocks, standaloneReadable.GetRawTextureData());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(standaloneUnreadable);
+                    Object.DestroyImmediate(standaloneReadable);
+                }
+
+                // Positive control 2: Editor keeps only the compact 256-byte DXT5 blocks (not 1024-byte RGBA32)
+                // so GetRawTextureData() preserves Editor parity without 4x-10x RGBA expansion.
+                ProjectInfo.IsDesktopPlayer = false;
+                Assert.False(ProjectInfo.IsStandalonePlayer);
+                var editorUnreadable = new Texture2D(1, 1) { hideFlags = HideFlags.HideAndDontSave };
+                try
+                {
+                    editorUnreadable.ReadSerialized(TestYaml.DocumentBody(MakeYaml(false)), null);
+                    Assert.Equal(TextureFormat.DXT5, editorUnreadable.format);
+                    Assert.False(editorUnreadable.isReadable);
+                    Assert.Equal(expectedBlocks.Length, editorUnreadable.RawBytes);
+                    Assert.Equal(expectedBlocks, editorUnreadable.GetRawTextureData());
+                }
+                finally
+                {
+                    Object.DestroyImmediate(editorUnreadable);
+                }
+            }
+            finally
+            {
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+            }
+        }
     }
 }

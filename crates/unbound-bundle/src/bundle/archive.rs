@@ -15,7 +15,7 @@ use crate::serialized::SerializedFileIndex;
 use super::chunked::{
     ChunkSource, ChunkedArchive, CrcSpanSource, verify_crc_chunked_blocks, verify_crc_slice,
 };
-use super::documents::{external_reference, prepare_documents_with_mode};
+use super::documents::{TextureInlineMode, external_reference, prepare_documents_with_mode};
 use super::layout::{Layout, Node, read_exact_at_offset};
 use super::{Bundle, StreamSource};
 
@@ -242,25 +242,25 @@ impl Archive {
 
     /// A serialized file's objects as documents, with texture/mesh/shader conversions applied.
     pub fn documents(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
-        self.documents_with_texture_mode(path, false)
+        self.documents_with_texture_mode(path, TextureInlineMode::Expanded)
     }
 
     /// Like [`documents`](Self::documents), but keeps plain block-compressed textures (DXT/BC/ETC/ASTC)
     /// as their compressed blocks in `image data` instead of expanding every mip to RGBA32 and
-    /// duplicating `m_SourceTextureData`. Cuts peak memory by ~8-10x on mobile standalone builds
-    /// whose `Texture2D.ReadSerializedBlocks` uploads compressed blocks directly to the GPU.
+    /// duplicating `m_SourceTextureData`. Cuts peak memory by ~8-10x on builds whose
+    /// `Texture2D.ReadSerializedBlocks` uploads compressed blocks directly to the GPU.
     pub fn documents_compact(&self, path: &str) -> Result<Vec<unbound_yaml::Document>> {
-        self.documents_with_texture_mode(path, true)
+        self.documents_with_texture_mode(path, TextureInlineMode::Compact)
     }
 
-    fn documents_with_texture_mode(
+    pub(crate) fn documents_with_texture_mode(
         &self,
         path: &str,
-        keep_compressed_blocks: bool,
+        texture_mode: TextureInlineMode,
     ) -> Result<Vec<unbound_yaml::Document>> {
         let data = self.file_bytes(path)?;
         let mut docs = crate::serialized::documents_with(&data, external_reference)?;
-        prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
+        prepare_documents_with_mode(self, &mut docs, texture_mode)?;
         Ok(docs)
     }
 
@@ -325,7 +325,7 @@ impl Archive {
         path: &str,
         ids: &[i64],
     ) -> Result<Vec<unbound_yaml::Document>> {
-        self.documents_for_ids_with_texture_mode(path, ids, false)
+        self.documents_for_ids_with_texture_mode(path, ids, TextureInlineMode::Expanded)
     }
 
     /// Like [`documents_for_ids`](Self::documents_for_ids), keeping plain block-compressed
@@ -335,14 +335,14 @@ impl Archive {
         path: &str,
         ids: &[i64],
     ) -> Result<Vec<unbound_yaml::Document>> {
-        self.documents_for_ids_with_texture_mode(path, ids, true)
+        self.documents_for_ids_with_texture_mode(path, ids, TextureInlineMode::Compact)
     }
 
     fn documents_for_ids_with_texture_mode(
         &self,
         path: &str,
         ids: &[i64],
-        keep_compressed_blocks: bool,
+        texture_mode: TextureInlineMode,
     ) -> Result<Vec<unbound_yaml::Document>> {
         if ids.is_empty() {
             return Ok(Vec::new());
@@ -354,7 +354,7 @@ impl Archive {
             external_reference,
             |_, path_id| wanted.contains(&path_id),
         )?;
-        prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
+        prepare_documents_with_mode(self, &mut docs, texture_mode)?;
         Ok(docs)
     }
 
@@ -379,7 +379,7 @@ impl Archive {
         seeds: &[i64],
         skip: &HashSet<i64>,
     ) -> Result<Vec<unbound_yaml::Document>> {
-        self.documents_for_closure_with_texture_mode(path, seeds, skip, false)
+        self.documents_for_closure_with_texture_mode(path, seeds, skip, TextureInlineMode::Expanded)
     }
 
     /// Like [`documents_for_closure`](Self::documents_for_closure), keeping plain block-compressed
@@ -402,7 +402,7 @@ impl Archive {
         seeds: &[i64],
         skip: &HashSet<i64>,
     ) -> Result<Vec<unbound_yaml::Document>> {
-        self.documents_for_closure_with_texture_mode(path, seeds, skip, true)
+        self.documents_for_closure_with_texture_mode(path, seeds, skip, TextureInlineMode::Compact)
     }
 
     fn documents_for_closure_with_texture_mode(
@@ -410,7 +410,7 @@ impl Archive {
         path: &str,
         seeds: &[i64],
         skip: &HashSet<i64>,
-        keep_compressed_blocks: bool,
+        texture_mode: TextureInlineMode,
     ) -> Result<Vec<unbound_yaml::Document>> {
         if seeds.is_empty() {
             return Ok(Vec::new());
@@ -422,7 +422,7 @@ impl Archive {
             seeds,
             skip,
         )?;
-        prepare_documents_with_mode(self, &mut docs, keep_compressed_blocks)?;
+        prepare_documents_with_mode(self, &mut docs, texture_mode)?;
         Ok(docs)
     }
 }
@@ -498,22 +498,27 @@ impl OpenBundle {
         mode: DocumentsRequest,
         compact: bool,
     ) -> Result<Vec<unbound_yaml::Document>> {
+        let texture_mode = if compact {
+            TextureInlineMode::Compact
+        } else {
+            TextureInlineMode::Expanded
+        };
+        self.documents_for_request_with_texture_mode(file, mode, texture_mode)
+    }
+
+    pub fn documents_for_request_with_texture_mode(
+        &self,
+        file: &str,
+        mode: DocumentsRequest,
+        texture_mode: TextureInlineMode,
+    ) -> Result<Vec<unbound_yaml::Document>> {
         match mode {
             DocumentsRequest::Header => self.archive.header_documents(file),
             DocumentsRequest::Ids(ids) => {
-                if compact {
-                    self.archive.documents_for_ids_compact(file, &ids)
-                } else {
-                    self.archive.documents_for_ids(file, &ids)
-                }
+                self.archive
+                    .documents_for_ids_with_texture_mode(file, &ids, texture_mode)
             }
-            DocumentsRequest::Full => {
-                if compact {
-                    self.archive.documents_compact(file)
-                } else {
-                    self.archive.documents(file)
-                }
-            }
+            DocumentsRequest::Full => self.archive.documents_with_texture_mode(file, texture_mode),
             DocumentsRequest::Closure { seeds, skip } => {
                 if seeds.is_empty() {
                     return Ok(Vec::new());
@@ -530,25 +535,22 @@ impl OpenBundle {
                 let docs = {
                     let seen = decoded_lock.read().unwrap_or_else(|e| e.into_inner());
                     if skip.is_empty() {
-                        if compact {
-                            self.archive
-                                .documents_for_closure_compact_with_skip_set(file, &seeds, &seen)?
-                        } else {
-                            self.archive
-                                .documents_for_closure_with_skip_set(file, &seeds, &seen)?
-                        }
+                        self.archive.documents_for_closure_with_texture_mode(
+                            file,
+                            &seeds,
+                            &seen,
+                            texture_mode,
+                        )?
                     } else {
                         let mut combined = HashSet::with_capacity(seen.len() + skip.len());
                         combined.extend(seen.iter().copied());
                         combined.extend(skip.iter().copied());
-                        if compact {
-                            self.archive.documents_for_closure_compact_with_skip_set(
-                                file, &seeds, &combined,
-                            )?
-                        } else {
-                            self.archive
-                                .documents_for_closure_with_skip_set(file, &seeds, &combined)?
-                        }
+                        self.archive.documents_for_closure_with_texture_mode(
+                            file,
+                            &seeds,
+                            &combined,
+                            texture_mode,
+                        )?
                     }
                 };
                 if !docs.is_empty() {

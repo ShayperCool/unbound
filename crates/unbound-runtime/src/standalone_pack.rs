@@ -1290,7 +1290,7 @@ impl StandalonePack {
     /// Resolves `NativeApi::load_documents` directly from packed `.udoc`, `.umesh`, or settings docs.
     pub fn load_documents(&self, key: &str) -> Result<Vec<u8>> {
         if let Some(bundle) = key.strip_prefix("bundle:") {
-            return crate::bundles::documents(bundle);
+            return crate::bundles::documents_standalone(bundle);
         }
         if let Some(inner) = key.strip_prefix("offmain:") {
             return self.load_documents(inner);

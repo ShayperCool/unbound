@@ -33,6 +33,7 @@ pub use self::cache::{
     cache_form, cache_form_with,
 };
 pub(crate) use self::compression::compress_lz4_chunk;
+pub use self::documents::TextureInlineMode;
 pub use self::layout::{Block, CrcMismatch, Layout, Node};
 pub use self::texture::{
     decode_bc6h_to_rgba_f32, decode_eac_norm_rgba_f32, decode_unity_blocks_to_rgba_f32,

@@ -10,21 +10,36 @@ use crate::serialized::External;
 use super::StreamSource;
 use super::texture::{compressed_mip_chain_len, decode_texture_mips, pvrtc_mip_chain_len};
 
+/// How AssetBundle textures are represented in decoded serialized-file documents.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum TextureInlineMode {
+    /// Legacy expanded mode: decode every compressed mip to RGBA32 and duplicate raw source bytes
+    /// in `m_SourceTextureData`.
+    Expanded,
+    /// Keep plain block-compressed textures (BC/DXT/ETC/EAC/ASTC) as compact compressed blocks,
+    /// while preserving `m_SourceTextureData` for formats that must be CPU-decoded (PVRTC/Crunch)
+    /// so desktop Editor `GetRawTextureData()` retains parity.
+    CompactKeepDecodedSource,
+    /// Keep plain block-compressed textures compact and omit `m_SourceTextureData` on non-readable
+    /// CPU-decoded formats (standalone and mobile builds where non-readable CPU copies are dropped).
+    Compact,
+}
+
 pub(super) fn prepare_documents_with(
     source: &impl StreamSource,
     docs: &mut [unbound_yaml::Document],
 ) -> Result<()> {
-    prepare_documents_with_mode(source, docs, false)
+    prepare_documents_with_mode(source, docs, TextureInlineMode::Expanded)
 }
 
 pub(super) fn prepare_documents_with_mode(
     source: &impl StreamSource,
     docs: &mut [unbound_yaml::Document],
-    keep_compressed_blocks: bool,
+    texture_mode: TextureInlineMode,
 ) -> Result<()> {
     for doc in docs {
         if doc.class_id == 28 {
-            inline_texture_with_mode(source, &mut doc.body, keep_compressed_blocks)
+            inline_texture_with_mode(source, &mut doc.body, texture_mode)
                 .with_context(|| format!("texture {}", doc.file_id))?;
         }
         if doc.class_id == 89 {
@@ -110,7 +125,7 @@ pub(super) fn unhex(text: &str) -> Vec<u8> {
 /// decoded to RGBA32 (`m_TextureFormat` 4; `m_SourceTextureFormat` keeps the bundle's).
 #[cfg(test)]
 pub(super) fn inline_texture(bundle: &impl StreamSource, body: &mut Value) -> Result<()> {
-    inline_texture_with_mode(bundle, body, false)
+    inline_texture_with_mode(bundle, body, TextureInlineMode::Expanded)
 }
 
 /// Extracts raw texture/cubemap bytes from `m_StreamData` (clearing the stream descriptor) or
@@ -153,7 +168,7 @@ fn take_stream_or_image_data(bundle: &impl StreamSource, map: &mut Map) -> Resul
 pub(super) fn inline_texture_with_mode(
     bundle: &impl StreamSource,
     body: &mut Value,
-    keep_compressed_blocks: bool,
+    texture_mode: TextureInlineMode,
 ) -> Result<()> {
     let Value::Map(map) = body else { return Ok(()) };
     let mut pixels = take_stream_or_image_data(bundle, map)?;
@@ -162,6 +177,7 @@ pub(super) fn inline_texture_with_mode(
     let height = scalar_i64(map, "m_Height").unwrap_or(0).max(0) as usize;
     let mips = scalar_i64(map, "m_MipCount").unwrap_or(1).max(1) as usize;
     let is_readable = scalar_i64(map, "m_IsReadable").unwrap_or(0) != 0;
+    let keep_compressed_blocks = texture_mode != TextureInlineMode::Expanded;
     let kept_compressed = if keep_compressed_blocks && !is_readable {
         if let Some(total) = compressed_mip_chain_len(format, &pixels, width, height, mips)? {
             pixels.truncate(total);
@@ -179,14 +195,14 @@ pub(super) fn inline_texture_with_mode(
     {
         // Preserve `m_SourceTextureFormat` and `m_SourceMipCount` so `Texture2D.format` /
         // `graphicsFormat` reflect the asset's original format; omit `m_SourceTextureData` only in
-        // compact non-readable mobile mode to save memory.
+        // standalone/mobile compact mode for non-readable textures where CPU copies are dropped.
         set(
             map,
             "m_SourceTextureFormat",
             Value::Scalar(format.to_string()),
         );
         set(map, "m_SourceMipCount", Value::Scalar(mips.to_string()));
-        if !keep_compressed_blocks || is_readable {
+        if texture_mode != TextureInlineMode::Compact || is_readable {
             set(map, "m_SourceTextureData", Value::Scalar(hex(&pixels)));
         }
         pixels = decoded;
