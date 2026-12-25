@@ -15,10 +15,11 @@ use std::{
 use unbound_assets::{
     AssetCache,
     font::{
-        BuiltinFontImporter, FontFace, FontSettings, GlyphBitmap, LEGACY_RUNTIME_PATH_ID,
-        TextCoreTile,
+        BuiltinFontImporter, FaceMetrics, FontFace, FontSettings, GlyphBitmap,
+        LEGACY_RUNTIME_PATH_ID, TextCoreTile,
     },
 };
+use unbound_bundle::font_wire;
 use unbound_yaml::Guid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -348,80 +349,124 @@ pub struct OpenRequest {
     pub face_index: u32,
 }
 
-/// Loads a face and describes it: `{handle, unitsPerEm, ascender, ..., settings}`.
-pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
+struct OpenedFont {
+    handle: u64,
+    metrics: FaceMetrics,
+    source: PathBuf,
+    found: bool,
+    settings: Option<FontSettings>,
+}
+
+fn open_source(
+    source_req: font_wire::OpenSourceBin<'_>,
+    face_index: u32,
+    unity_data: &Path,
+) -> Result<OpenedFont> {
     let s = crate::state::state();
     let mut settings = None;
     // An OS font request that found none of its names gets the built-in font instead.
     let mut found = true;
-    let (handle, source) = if let Some(guid) = &request.guid {
-        let guid = Guid::parse(guid).context("bad guid")?;
-        let db = s.db();
-        let asset = db.by_guid(guid).context("no such asset")?;
-        settings = Some(read_cached_font_settings(&asset.file));
-        (
-            load_file(&asset.file, request.face_index)?,
-            asset.file.clone(),
-        )
-    } else if let Some(file) = &request.file {
-        (
-            load_file(Path::new(file), request.face_index)?,
-            PathBuf::from(file),
-        )
-    } else if let Some(data) = &request.data {
-        let bytes = decode_base64(data).context("font data is not base64")?;
-        let key = PathBuf::from(format!("memory:{}", blake3::hash(&bytes).to_hex()));
-        (load((key.clone(), request.face_index), || Ok(bytes))?, key)
-    } else if let Some(path_id) = request.editor_resource {
-        let key = PathBuf::from(format!("editor-resource:{path_id}"));
-        let cached = opened_map()
-            .lock()
-            .unwrap()
-            .get(&(key.clone(), request.face_index))
-            .filter(|entry| entry.stamp == CacheStamp::Immutable)
-            .map(|entry| entry.handle);
-        if let Some(handle) = cached {
-            (handle, key)
-        } else {
-            let bytes = crate::editor_resources::font_data(unity_data, path_id)?;
-            if bytes.is_empty() {
-                // OS-referenced Editor fonts (e.g. System Warning, System Normal Bold) carry empty
-                // m_FontData and list OS fallback families in m_FontNames.
-                let names = if !request.names.is_empty() {
-                    request.names.clone()
-                } else {
-                    crate::editor_resources::font_names(unity_data, path_id).unwrap_or_default()
-                };
-                if let Some((path, index)) = find_os_font(&names) {
-                    (load_file(&path, index)?, path)
-                } else {
-                    found = false;
-                    builtin_face(unity_data)?
-                }
+    let (handle, source) = match source_req {
+        font_wire::OpenSourceBin::Guid(guid) => {
+            let guid = Guid::parse(guid).context("bad guid")?;
+            let db = s.db();
+            let asset = db.by_guid(guid).context("no such asset")?;
+            settings = Some(read_cached_font_settings(&asset.file));
+            (load_file(&asset.file, face_index)?, asset.file.clone())
+        }
+        font_wire::OpenSourceBin::File(file) => {
+            (load_file(Path::new(file), face_index)?, PathBuf::from(file))
+        }
+        font_wire::OpenSourceBin::Data(bytes) => {
+            let key = PathBuf::from(format!("memory:{}", blake3::hash(bytes).to_hex()));
+            (load((key.clone(), face_index), || Ok(bytes.to_vec()))?, key)
+        }
+        font_wire::OpenSourceBin::EditorResource { path_id, names } => {
+            let key = PathBuf::from(format!("editor-resource:{path_id}"));
+            let cached = opened_map()
+                .lock()
+                .unwrap()
+                .get(&(key.clone(), face_index))
+                .filter(|entry| entry.stamp == CacheStamp::Immutable)
+                .map(|entry| entry.handle);
+            if let Some(handle) = cached {
+                (handle, key)
             } else {
-                (load((key.clone(), request.face_index), || Ok(bytes))?, key)
+                let bytes = crate::editor_resources::font_data(unity_data, path_id)?;
+                if bytes.is_empty() {
+                    // OS-referenced Editor fonts (e.g. System Warning, System Normal Bold) carry empty
+                    // m_FontData and list OS fallback families in m_FontNames.
+                    let fallback_names = if !names.is_empty() {
+                        names
+                    } else {
+                        crate::editor_resources::font_names(unity_data, path_id).unwrap_or_default()
+                    };
+                    if let Some((path, index)) = find_os_font(&fallback_names) {
+                        (load_file(&path, index)?, path)
+                    } else {
+                        found = false;
+                        builtin_face(unity_data)?
+                    }
+                } else {
+                    (load((key.clone(), face_index), || Ok(bytes))?, key)
+                }
             }
         }
-    } else if let Some(name) = &request.builtin {
-        if name != "LegacyRuntime" {
-            bail!("unknown built-in font {name}");
+        font_wire::OpenSourceBin::Builtin(name) => {
+            if name != "LegacyRuntime" {
+                bail!("unknown built-in font {name}");
+            }
+            builtin_face(unity_data)?
         }
-        builtin_face(unity_data)?
-    } else if let Some((path, index)) = find_os_font(&request.names) {
-        (load_file(&path, index)?, path)
-    } else {
-        found = false;
-        builtin_face(unity_data)?
+        font_wire::OpenSourceBin::Names(names) => {
+            if let Some((path, index)) = find_os_font(&names) {
+                (load_file(&path, index)?, path)
+            } else {
+                found = false;
+                builtin_face(unity_data)?
+            }
+        }
     };
-    let m = face(handle).context("no such face")?.metrics().clone();
+    let metrics = face(handle).context("no such face")?.metrics().clone();
     tracing::debug!(
         "font {handle}: {} {} from {}",
-        m.family,
-        m.style,
+        metrics.family,
+        metrics.style,
         source.display()
     );
+    Ok(OpenedFont {
+        handle,
+        metrics,
+        source,
+        found,
+        settings,
+    })
+}
+
+/// Loads a face and describes it: `{handle, unitsPerEm, ascender, ..., settings}`.
+pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
+    let decoded_data;
+    let source_req = if let Some(guid) = &request.guid {
+        font_wire::OpenSourceBin::Guid(guid)
+    } else if let Some(file) = &request.file {
+        font_wire::OpenSourceBin::File(file)
+    } else if let Some(data) = &request.data {
+        decoded_data = decode_base64(data).context("font data is not base64")?;
+        font_wire::OpenSourceBin::Data(&decoded_data)
+    } else if let Some(path_id) = request.editor_resource {
+        font_wire::OpenSourceBin::EditorResource {
+            path_id,
+            names: request.names.clone(),
+        }
+    } else if let Some(name) = &request.builtin {
+        font_wire::OpenSourceBin::Builtin(name)
+    } else {
+        font_wire::OpenSourceBin::Names(request.names.clone())
+    };
+    let opened = open_source(source_req, request.face_index, unity_data)?;
+    let m = &opened.metrics;
     let mut info = json!({
-        "handle": handle,
+        "handle": opened.handle,
         "unitsPerEm": m.units_per_em,
         "ascender": m.ascender,
         "descender": m.descender,
@@ -430,10 +475,10 @@ pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
         "yMin": m.y_min,
         "family": m.family,
         "style": m.style,
-        "path": source,
-        "found": found,
+        "path": opened.source,
+        "found": opened.found,
     });
-    if let Some(settings) = settings {
+    if let Some(settings) = opened.settings {
         info["settings"] = json!({
             "fontSize": settings.font_size,
             "textureCase": settings.texture_case,
@@ -447,6 +492,160 @@ pub fn open(request: &OpenRequest, unity_data: &Path) -> Result<Json> {
         });
     }
     Ok(info)
+}
+
+/// Binary FFI dispatcher for all `font-*-bin` methods (`Native.CallBinary`).
+pub fn dispatch_binary(method: &str, blob: &[u8], unity_data: &Path) -> Option<Result<Vec<u8>>> {
+    match method {
+        "font-open-bin" => Some((|| {
+            let req = font_wire::decode_open_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let opened = open_source(req.source, req.face_index, unity_data)?;
+            let m = &opened.metrics;
+            let path_str = opened.source.to_string_lossy();
+            let settings = opened.settings.map(|s| font_wire::FontSettingsBin {
+                header: font_wire::FontSettingsBinHeader {
+                    font_size: s.font_size,
+                    texture_case: s.texture_case,
+                    character_spacing: s.character_spacing,
+                    character_padding: s.character_padding,
+                    rendering_mode: s.rendering_mode,
+                    ascent_calculation_mode: s.ascent_calculation_mode,
+                    should_round_advance_value: u8::from(s.should_round_advance_value),
+                    reserved: [0; 3],
+                },
+                font_names: s.font_names,
+                fallback_fonts: s.fallback_fonts.iter().map(|g| g.to_string()).collect(),
+            });
+            let reply = font_wire::OpenReplyBin {
+                header: font_wire::FontOpenReplyHeader {
+                    handle: opened.handle,
+                    units_per_em: i32::from(m.units_per_em),
+                    ascender: i32::from(m.ascender),
+                    descender: i32::from(m.descender),
+                    line_gap: i32::from(m.line_gap),
+                    y_max: i32::from(m.y_max),
+                    y_min: i32::from(m.y_min),
+                    found: u8::from(opened.found),
+                    has_settings: u8::from(settings.is_some()),
+                    reserved: 0,
+                    reserved2: 0,
+                },
+                family: &m.family,
+                style: &m.style,
+                path: path_str.as_ref(),
+                settings,
+            };
+            Ok(font_wire::encode_open_reply(&reply))
+        })()),
+        "font-face-bin" => Some((|| {
+            let handle = font_wire::decode_handle_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(handle).context("no such face")?;
+            let m = f.metrics();
+            let d = f.details();
+            let header = font_wire::FontFaceMetricsHeader {
+                units_per_em: i32::from(m.units_per_em),
+                ascender: i32::from(m.ascender),
+                descender: i32::from(m.descender),
+                line_gap: i32::from(m.line_gap),
+                underline_position: i32::from(d.underline.0),
+                underline_thickness: i32::from(d.underline.1),
+                strikeout_position: i32::from(d.strikeout.0),
+                strikeout_thickness: i32::from(d.strikeout.1),
+                superscript_offset: i32::from(d.superscript.0),
+                superscript_size: i32::from(d.superscript.1),
+                subscript_offset: i32::from(d.subscript.0),
+                subscript_size: i32::from(d.subscript.1),
+                glyph_count: u32::from(f.glyph_count()),
+                face_count: f.face_count(),
+                color: u8::from(f.has_color()),
+                reserved: [0; 3],
+            };
+            Ok(font_wire::encode_face_reply(&header, &m.family, &m.style))
+        })()),
+        "font-strike-bin" => Some((|| {
+            let (handle, pixels) =
+                font_wire::decode_strike_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(handle).context("no such face")?;
+            let strike = f.textcore_strike(pixels).map(|s| font_wire::FontStrikeBin {
+                has_strike: 1,
+                reserved: [0; 3],
+                point_size: s.ppem,
+                ascender: s.ascender,
+                descender: s.descender,
+                line_height: s.height,
+            });
+            Ok(font_wire::encode_strike_reply(strike))
+        })()),
+        "font-kerning-bin" => Some((|| {
+            let req = font_wire::decode_kerning_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(req.handle).context("no such face")?;
+            let pairs = f.kerning(req.firsts.as_deref(), req.seconds.as_deref());
+            Ok(font_wire::encode_kerning_reply(&pairs))
+        })()),
+        "font-legacy-kerning-bin" => Some((|| {
+            let req =
+                font_wire::decode_legacy_kerning_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(req.handle).context("no such face")?;
+            let pairs = if req.unscaled {
+                f.legacy_kerning_units(req.pixels)
+            } else {
+                f.legacy_kerning(req.pixels)
+            };
+            Ok(font_wire::encode_legacy_kerning_reply(&pairs))
+        })()),
+        "font-pair-adjustments-bin" => Some((|| {
+            let req =
+                font_wire::decode_pair_adjustments_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(req.handle).context("no such face")?;
+            let records = f.pair_adjustments_to(req.glyphs.as_deref(), req.lookup, req.second);
+            Ok(font_wire::encode_pair_adjustments_reply(&records))
+        })()),
+        "font-single-adjustments-bin" => Some((|| {
+            let req = font_wire::decode_single_adjustments_request(blob)
+                .map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(req.handle).context("no such face")?;
+            let records = f.single_adjustments(&req.glyphs, req.lookup);
+            Ok(font_wire::encode_single_adjustments_reply(&records))
+        })()),
+        "font-ligatures-bin" => Some((|| {
+            let req = font_wire::decode_ligatures_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(req.handle).context("no such face")?;
+            let records = f.ligatures(req.glyphs.as_deref(), req.lookup);
+            Ok(font_wire::encode_ligatures_reply(&records))
+        })()),
+        "font-marks-bin" => Some((|| {
+            let req = font_wire::decode_marks_request(blob).map_err(|e| anyhow::anyhow!(e))?;
+            let f = face(req.handle).context("no such face")?;
+            let records = f.marks(
+                req.glyphs.as_deref(),
+                req.lookup,
+                req.mark_to_mark,
+                req.zero_terminated,
+                req.preserve_missing,
+            );
+            Ok(font_wire::encode_marks_reply(&records))
+        })()),
+        "font-os-fonts-bin" => Some((|| {
+            let fonts = os_fonts();
+            let mut names: Vec<&str> = fonts.iter().map(|f| f.family.as_str()).collect();
+            names.dedup();
+            let path_strings: Vec<std::borrow::Cow<'_, str>> =
+                fonts.iter().map(|f| f.path.to_string_lossy()).collect();
+            let paths: Vec<&str> = path_strings.iter().map(|p| p.as_ref()).collect();
+            let faces: Vec<font_wire::OsFontEntryRef<'_>> = fonts
+                .iter()
+                .zip(paths.iter())
+                .map(|(f, &path)| font_wire::OsFontEntryRef {
+                    index: f.index,
+                    family: &f.family,
+                    style: &f.style,
+                    path,
+                })
+                .collect();
+            Ok(font_wire::encode_os_fonts_reply(&names, &paths, &faces))
+        })()),
+        _ => None,
+    }
 }
 
 pub fn has_char(handle: u64, codepoint: u32) -> bool {
@@ -1038,6 +1237,175 @@ mod tests {
         assert_eq!(rescanned.len(), 2);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn binary_font_ffi_matches_json_metrics_kerning_and_features() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pair_font = root.join("../../tests/projects/fontpairs/Assets/Fonts/PairOnly.ttf");
+        assert!(pair_font.is_file(), "missing PairOnly.ttf fixture");
+        let h_pair = load_file_with_hinting(&pair_font, 0, false).unwrap();
+
+        // font-face-bin parity vs describe()
+        let mut handle_req = Vec::new();
+        handle_req.extend_from_slice(&h_pair.to_le_bytes());
+        let face_bin = dispatch_binary("font-face-bin", &handle_req, root)
+            .unwrap()
+            .unwrap();
+        let face_json = describe(h_pair).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(face_bin[0..4].try_into().unwrap()),
+            face_json["unitsPerEm"].as_i64().unwrap() as i32
+        );
+        assert_eq!(
+            i32::from_le_bytes(face_bin[4..8].try_into().unwrap()),
+            face_json["ascender"].as_i64().unwrap() as i32
+        );
+        assert_eq!(
+            i32::from_le_bytes(face_bin[8..12].try_into().unwrap()),
+            face_json["descender"].as_i64().unwrap() as i32
+        );
+        assert_eq!(
+            u32::from_le_bytes(face_bin[48..52].try_into().unwrap()),
+            face_json["glyphCount"].as_u64().unwrap() as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(face_bin[52..56].try_into().unwrap()),
+            face_json["faceCount"].as_u64().unwrap() as u32
+        );
+        assert_eq!(face_bin[56] != 0, face_json["color"].as_bool().unwrap());
+
+        // font-strike-bin parity (scalable font -> has_strike = 0)
+        let mut strike_req = Vec::new();
+        strike_req.extend_from_slice(&h_pair.to_le_bytes());
+        strike_req.extend_from_slice(&32i32.to_le_bytes());
+        let strike_bin = dispatch_binary("font-strike-bin", &strike_req, root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(strike_bin.len(), 20);
+        assert_eq!(strike_bin[0], 0);
+        assert!(strike(h_pair, 32).unwrap().is_null());
+
+        // font-pair-adjustments-bin parity vs pair_adjustments()
+        let mut pair_req = Vec::new();
+        pair_req.extend_from_slice(&h_pair.to_le_bytes());
+        pair_req.extend_from_slice(&[0u8; 4]); // flags=0 (all glyphs, no lookup, no second)
+        pair_req.extend_from_slice(&0i32.to_le_bytes());
+        pair_req.extend_from_slice(&0u32.to_le_bytes());
+        pair_req.extend_from_slice(&0u32.to_le_bytes());
+        let pair_bin = dispatch_binary("font-pair-adjustments-bin", &pair_req, root)
+            .unwrap()
+            .unwrap();
+        let pair_json = pair_adjustments(h_pair, None, None, None).unwrap();
+        let pair_arr = pair_json.as_array().unwrap();
+        let count = u32::from_le_bytes(pair_bin[0..4].try_into().unwrap()) as usize;
+        assert_eq!(count, pair_arr.len());
+        assert_eq!(pair_bin.len(), 4 + count * 24);
+        assert_eq!(
+            u32::from_le_bytes(pair_bin[4..8].try_into().unwrap()),
+            pair_arr[0]["first"].as_u64().unwrap() as u32
+        );
+        assert_eq!(
+            u32::from_le_bytes(pair_bin[8..12].try_into().unwrap()),
+            pair_arr[0]["second"].as_u64().unwrap() as u32
+        );
+
+        // font-kerning-bin parity vs kerning()
+        let mut kern_req = Vec::new();
+        kern_req.extend_from_slice(&h_pair.to_le_bytes());
+        kern_req.extend_from_slice(&[0u8; 4]);
+        kern_req.extend_from_slice(&0u32.to_le_bytes());
+        kern_req.extend_from_slice(&0u32.to_le_bytes());
+        let kern_bin = dispatch_binary("font-kerning-bin", &kern_req, root)
+            .unwrap()
+            .unwrap();
+        let kern_json = kerning(h_pair, None, None).unwrap();
+        let kern_count = u32::from_le_bytes(kern_bin[0..4].try_into().unwrap()) as usize;
+        assert_eq!(kern_count, kern_json.as_array().unwrap().len());
+        assert_eq!(kern_bin.len(), 4 + kern_count * 8);
+
+        // font-legacy-kerning-bin parity vs legacy_kerning()
+        let mut leg_req = Vec::new();
+        leg_req.extend_from_slice(&h_pair.to_le_bytes());
+        leg_req.extend_from_slice(&32i32.to_le_bytes());
+        leg_req.extend_from_slice(&[0u8; 4]);
+        let leg_bin = dispatch_binary("font-legacy-kerning-bin", &leg_req, root)
+            .unwrap()
+            .unwrap();
+        let leg_json = legacy_kerning(h_pair, 32, false).unwrap();
+        let leg_count = u32::from_le_bytes(leg_bin[0..4].try_into().unwrap()) as usize;
+        assert_eq!(leg_count, leg_json.as_array().unwrap().len());
+        assert_eq!(leg_bin.len(), 4 + leg_count * 8);
+
+        // font-ligatures-bin parity
+        let lig_font = root.join("../../tests/projects/fontfeatures/Assets/Fonts/Controlled.ttf");
+        let h_lig = load_file_with_hinting(&lig_font, 0, false).unwrap();
+        let mut lig_req = Vec::new();
+        lig_req.extend_from_slice(&h_lig.to_le_bytes());
+        lig_req.extend_from_slice(&[0u8; 4]);
+        lig_req.extend_from_slice(&0i32.to_le_bytes());
+        lig_req.extend_from_slice(&0u32.to_le_bytes());
+        let lig_bin = dispatch_binary("font-ligatures-bin", &lig_req, root)
+            .unwrap()
+            .unwrap();
+        let lig_json = ligatures(h_lig, None, None).unwrap();
+        let lig_count = u32::from_le_bytes(lig_bin[0..4].try_into().unwrap()) as usize;
+        assert_eq!(lig_count, lig_json.as_array().unwrap().len());
+        assert!(lig_count > 0);
+
+        // font-single-adjustments-bin parity
+        let singles_font = root.join("../../tests/projects/fontsingles/Assets/Fonts/Singles.ttf");
+        let h_singles = load_file_with_hinting(&singles_font, 0, false).unwrap();
+        let ids: Vec<u32> = ['A', 'f', 'i', 'l', 't']
+            .into_iter()
+            .map(|c| glyph_index(h_singles, c as u32))
+            .collect();
+        let mut s_req = Vec::new();
+        s_req.extend_from_slice(&h_singles.to_le_bytes());
+        s_req.extend_from_slice(&0i32.to_le_bytes());
+        s_req.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        for &id in &ids {
+            s_req.extend_from_slice(&id.to_le_bytes());
+        }
+        let s_bin = dispatch_binary("font-single-adjustments-bin", &s_req, root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(s_bin[0..4].try_into().unwrap()), 2);
+        assert_eq!(i16::from_le_bytes(s_bin[8..10].try_into().unwrap()), 11);
+        assert_eq!(i16::from_le_bytes(s_bin[10..12].try_into().unwrap()), -12);
+        assert_eq!(i16::from_le_bytes(s_bin[12..14].try_into().unwrap()), 13);
+        assert_eq!(i16::from_le_bytes(s_bin[14..16].try_into().unwrap()), -14);
+
+        // font-marks-bin parity
+        let marks_font = root.join("../../tests/projects/fontmarks/Assets/Fonts/Marks.ttf");
+        let h_marks = load_file_with_hinting(&marks_font, 0, false).unwrap();
+        let mut m_req = Vec::new();
+        m_req.extend_from_slice(&h_marks.to_le_bytes());
+        m_req.push(font_wire::MARK_FLAG_PRESERVE_MISSING);
+        m_req.extend_from_slice(&[0u8; 3]);
+        m_req.extend_from_slice(&0i32.to_le_bytes());
+        m_req.extend_from_slice(&0u32.to_le_bytes());
+        let m_bin = dispatch_binary("font-marks-bin", &m_req, root)
+            .unwrap()
+            .unwrap();
+        assert_eq!(u32::from_le_bytes(m_bin[0..4].try_into().unwrap()), 8);
+        assert_eq!(i16::from_le_bytes(m_bin[12..14].try_into().unwrap()), 300);
+        assert_eq!(i16::from_le_bytes(m_bin[14..16].try_into().unwrap()), 700);
+        assert_eq!(i16::from_le_bytes(m_bin[16..18].try_into().unwrap()), 20);
+        assert_eq!(i16::from_le_bytes(m_bin[18..20].try_into().unwrap()), 120);
+        assert_eq!(m_bin[4 + 5 * 20 + 16], 1, "mark[5] missingAnchor");
+
+        // font-os-fonts-bin succeeds and rejects malformed handle requests cleanly
+        let os_bin = dispatch_binary("font-os-fonts-bin", &[], root)
+            .unwrap()
+            .unwrap();
+        assert!(os_bin.len() >= 12);
+        assert!(
+            dispatch_binary("font-face-bin", &[1, 2], root)
+                .unwrap()
+                .is_err()
+        );
+        assert!(dispatch_binary("font-unknown-bin", &[], root).is_none());
     }
 
     #[test]

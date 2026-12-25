@@ -55,6 +55,13 @@ pub(crate) fn dispatch_binary(
             let out = asset_main_types_batch_binary(request, blob)?;
             Ok(("{}".to_string(), out))
         }
+        other if other.starts_with("font-") => {
+            let s = state();
+            match crate::fonts::dispatch_binary(other, blob, &s.unity_data) {
+                Some(res) => Ok((String::new(), res?)),
+                None => anyhow::bail!("unknown binary font method `{other}`"),
+            }
+        }
         other => anyhow::bail!("unknown binary method `{other}`"),
     }
 }

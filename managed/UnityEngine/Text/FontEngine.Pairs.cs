@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text.Json;
 using Unbound.Runtime;
@@ -24,6 +25,56 @@ namespace UnityEngine.TextCore.LowLevel
         static GlyphPairAdjustmentRecord[] PairRecords(IEnumerable<uint> glyphs, int? lookup, bool exact, uint? second = null)
         {
             if (s_Face == null) return exact ? Array.Empty<GlyphPairAdjustmentRecord>() : null;
+            if (Native.HasCallBinary)
+            {
+                int glyphCount = FontBinaryFfi.CountItems(glyphs);
+                int byteLen = 24 + glyphCount * 4;
+                Span<byte> stackBuf = stackalloc byte[256];
+                byte[] rented = FontBinaryFfi.RentIfNeeded(byteLen, stackBuf, out var dst);
+                try
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(dst.Slice(0, 8), s_Face.Handle);
+                    byte flags = 0;
+                    if (glyphs != null) flags |= FontBinaryFfi.PairFlagHasGlyphs;
+                    if (lookup.HasValue) flags |= FontBinaryFfi.PairFlagHasLookup;
+                    if (second.HasValue) flags |= FontBinaryFfi.PairFlagHasSecond;
+                    dst[8] = flags;
+                    dst[9] = 0; dst[10] = 0; dst[11] = 0;
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(12, 4), lookup ?? 0);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(16, 4), second ?? 0u);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(20, 4), (uint)glyphCount);
+                    int pos = 24;
+                    FontBinaryFfi.WriteU32List(dst, ref pos, glyphs);
+                    if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodPairAdjustments, dst.Slice(0, pos), out var outBlob, out var err))
+                        throw new InvalidOperationException($"native `font-pair-adjustments-bin` failed: {err}");
+                    try
+                    {
+                        var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                        int count = checked((int)r.ReadU32());
+                        var result = FeatureBuffer(count, ref s_PairAdjustmentRecords, exact);
+                        if (result == null) return null;
+                        for (int i = 0; i < count; i++)
+                        {
+                            uint first = r.ReadU32();
+                            uint sec = r.ReadU32();
+                            var fVal = new GlyphValueRecord(r.ReadI16(), r.ReadI16(), r.ReadI16(), r.ReadI16());
+                            var sVal = new GlyphValueRecord(r.ReadI16(), r.ReadI16(), r.ReadI16(), r.ReadI16());
+                            result[i] = new GlyphPairAdjustmentRecord(
+                                new GlyphAdjustmentRecord(first, fVal),
+                                new GlyphAdjustmentRecord(sec, sVal));
+                        }
+                        return result;
+                    }
+                    finally
+                    {
+                        Native.Free(outBlob);
+                    }
+                }
+                finally
+                {
+                    FontBinaryFfi.ReturnIfRented(rented);
+                }
+            }
             string req = WriteFeatureRequest(w =>
             {
                 w.WriteNumber("handle", s_Face.Handle);
@@ -146,8 +197,38 @@ namespace UnityEngine.TextCore.LowLevel
             return true;
         }
 
-        static IEnumerable<GlyphPairAdjustmentRecord> ReadLegacyPairs(bool unscaled)
+        static List<GlyphPairAdjustmentRecord> ReadLegacyPairs(bool unscaled)
         {
+            if (Native.HasCallBinary)
+            {
+                Span<byte> reqBin = stackalloc byte[16];
+                BinaryPrimitives.WriteUInt64LittleEndian(reqBin.Slice(0, 8), s_Face.Handle);
+                BinaryPrimitives.WriteInt32LittleEndian(reqBin.Slice(8, 4), FaceSize);
+                reqBin[12] = unscaled ? (byte)1 : (byte)0;
+                reqBin[13] = 0; reqBin[14] = 0; reqBin[15] = 0;
+                if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodLegacyKerning, reqBin, out var outBlob, out var err))
+                    throw new InvalidOperationException($"native `font-legacy-kerning-bin` failed: {err}");
+                try
+                {
+                    var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                    int count = checked((int)r.ReadU32());
+                    var binList = new List<GlyphPairAdjustmentRecord>(count);
+                    for (int i = 0; i < count; i++)
+                    {
+                        ushort first = r.ReadU16();
+                        ushort second = r.ReadU16();
+                        float value = r.ReadF32();
+                        binList.Add(new GlyphPairAdjustmentRecord(
+                            new GlyphAdjustmentRecord(first, new GlyphValueRecord(0, 0, value, 0)),
+                            new GlyphAdjustmentRecord(second, default)));
+                    }
+                    return binList;
+                }
+                finally
+                {
+                    Native.Free(outBlob);
+                }
+            }
             string req = System.FormattableString.Invariant($"{{\"handle\":{s_Face.Handle},\"pixels\":{FaceSize},\"unscaled\":{(unscaled ? "true" : "false")}}}");
             string reply = Native.Call("font-legacy-kerning", req);
             var list = new List<GlyphPairAdjustmentRecord>();

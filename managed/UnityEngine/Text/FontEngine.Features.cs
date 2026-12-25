@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text.Json;
 using Unbound.Runtime;
@@ -81,6 +82,56 @@ namespace UnityEngine.TextCore.LowLevel
             if (lookup.HasValue && lookup.Value != -1 && Compat.FontFeatureLookupIndexQueriesMeasured) return null;
             if (s_Face == null) return all ? Array.Empty<LigatureSubstitutionRecord>() : null;
             int? effLookup = lookup == -1 ? null : lookup;
+            if (Native.HasCallBinary)
+            {
+                int glyphCount = FontBinaryFfi.CountItems(glyphs);
+                int byteLen = 20 + glyphCount * 4;
+                Span<byte> stackBuf = stackalloc byte[256];
+                byte[] rented = FontBinaryFfi.RentIfNeeded(byteLen, stackBuf, out var dst);
+                try
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(dst.Slice(0, 8), s_Face.Handle);
+                    byte flags = 0;
+                    if (glyphs != null) flags |= FontBinaryFfi.LigatureFlagHasGlyphs;
+                    if (effLookup.HasValue) flags |= FontBinaryFfi.LigatureFlagHasLookup;
+                    dst[8] = flags;
+                    dst[9] = 0; dst[10] = 0; dst[11] = 0;
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(12, 4), effLookup ?? 0);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(16, 4), (uint)glyphCount);
+                    int pos = 20;
+                    FontBinaryFfi.WriteU32List(dst, ref pos, glyphs);
+                    if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodLigatures, dst.Slice(0, pos), out var outBlob, out var err))
+                        throw new InvalidOperationException($"native `font-ligatures-bin` failed: {err}");
+                    try
+                    {
+                        var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                        int count = checked((int)r.ReadU32());
+                        var result = FeatureBuffer(count, ref s_LigatureRecords, all);
+                        if (result == null) return null;
+                        for (int i = 0; i < count; i++)
+                        {
+                            uint glyph = r.ReadU32();
+                            int compCount = checked((int)r.ReadU32());
+                            var comps = compCount == 0 ? Array.Empty<uint>() : new uint[compCount];
+                            for (int c = 0; c < compCount; c++) comps[c] = r.ReadU32();
+                            result[i] = new LigatureSubstitutionRecord
+                            {
+                                componentGlyphIDs = comps,
+                                ligatureGlyphID = glyph,
+                            };
+                        }
+                        return result;
+                    }
+                    finally
+                    {
+                        Native.Free(outBlob);
+                    }
+                }
+                finally
+                {
+                    FontBinaryFfi.ReturnIfRented(rented);
+                }
+            }
             string req = WriteFeatureRequest(w =>
             {
                 w.WriteNumber("handle", s_Face.Handle);
@@ -127,6 +178,45 @@ namespace UnityEngine.TextCore.LowLevel
         static GlyphAdjustmentRecord[] SingleAdjustments(int lookup, IEnumerable<uint> glyphs)
         {
             if (s_Face == null) return null;
+            if (Native.HasCallBinary)
+            {
+                int glyphCount = FontBinaryFfi.CountItems(glyphs);
+                int byteLen = 16 + glyphCount * 4;
+                Span<byte> stackBuf = stackalloc byte[256];
+                byte[] rented = FontBinaryFfi.RentIfNeeded(byteLen, stackBuf, out var dst);
+                try
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(dst.Slice(0, 8), s_Face.Handle);
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(8, 4), lookup);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(12, 4), (uint)glyphCount);
+                    int pos = 16;
+                    FontBinaryFfi.WriteU32List(dst, ref pos, glyphs);
+                    if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodSingleAdjustments, dst.Slice(0, pos), out var outBlob, out var err))
+                        throw new InvalidOperationException($"native `font-single-adjustments-bin` failed: {err}");
+                    try
+                    {
+                        var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                        int count = checked((int)r.ReadU32());
+                        var result = FeatureBuffer(count, ref s_SingleAdjustmentRecords, false);
+                        if (result == null) return null;
+                        for (int i = 0; i < count; i++)
+                        {
+                            uint glyph = r.ReadU32();
+                            var vals = new GlyphValueRecord(r.ReadI16(), r.ReadI16(), r.ReadI16(), r.ReadI16());
+                            result[i] = new GlyphAdjustmentRecord(glyph, vals);
+                        }
+                        return result;
+                    }
+                    finally
+                    {
+                        Native.Free(outBlob);
+                    }
+                }
+                finally
+                {
+                    FontBinaryFfi.ReturnIfRented(rented);
+                }
+            }
             string req = WriteFeatureRequest(w =>
             {
                 w.WriteNumber("handle", s_Face.Handle);

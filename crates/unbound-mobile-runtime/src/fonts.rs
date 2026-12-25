@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use unbound_bundle::font_features::FontFeatures;
+use unbound_bundle::font_wire;
 
 /// Unity `GlyphRenderMode` color flag bit (`COLOR = 69652`, `COLOR_HINTED = 69656`).
 const GLYPH_RENDER_MODE_COLOR_BIT: i32 = 0x10000;
@@ -543,64 +544,76 @@ pub fn loaded_font_bytes() -> usize {
         .loaded_font_bytes()
 }
 
-/// Handles `Native.Call("font-open", ...)`.
-pub fn open(
-    request_json: &str,
+fn open_source_mobile(
+    source_req: font_wire::OpenSourceBin<'_>,
+    face_index: u32,
     resolve_guid: impl Fn(&str) -> Option<PathBuf>,
     resolve_path: impl Fn(&str) -> Option<PathBuf>,
-) -> Result<Value, String> {
-    let req: OpenRequest = serde_json::from_str(request_json)
-        .map_err(|e| format!("invalid font-open request: {e}"))?;
-
+) -> Result<(u64, Arc<LoadedFont>, Option<PathBuf>, bool), String> {
     let found = true;
     let mut path_entry: Option<(PathBuf, u32, (u64, u128))> = None;
-    let (bytes, family_hint) = if let Some(ref b64) = req.data {
-        let bytes = decode_base64(b64).ok_or_else(|| "invalid base64 font data".to_string())?;
-        (bytes, "Embedded".to_string())
-    } else {
-        let (path, fallback_hint) = if let Some(ref guid) = req.guid {
-            let path =
-                resolve_guid(guid).ok_or_else(|| format!("no font asset for guid {guid}"))?;
-            (path, "Font")
-        } else if let Some(ref file) = req.file {
-            let path = if Path::new(file).is_file() {
-                PathBuf::from(file)
-            } else if let Some(p) = resolve_path(file) {
-                p
-            } else {
-                return Err(format!("font file not found: {file}"));
+    let mut resolved_path: Option<PathBuf> = None;
+    let (bytes, family_hint) = match source_req {
+        font_wire::OpenSourceBin::Data(raw) => (raw.to_vec(), "Embedded".to_string()),
+        other => {
+            let (path, fallback_hint) = match other {
+                font_wire::OpenSourceBin::Guid(guid) => {
+                    let path = resolve_guid(guid)
+                        .ok_or_else(|| format!("no font asset for guid {guid}"))?;
+                    (path, "Font")
+                }
+                font_wire::OpenSourceBin::File(file) => {
+                    let path = if Path::new(file).is_file() {
+                        PathBuf::from(file)
+                    } else if let Some(p) = resolve_path(file) {
+                        p
+                    } else {
+                        return Err(format!("font file not found: {file}"));
+                    };
+                    (path, "Font")
+                }
+                font_wire::OpenSourceBin::Builtin(b) => {
+                    let preferred = vec![b.to_string()];
+                    let path = find_system_font(&preferred)
+                        .ok_or_else(|| "no system font found".to_string())?;
+                    (path, "System")
+                }
+                font_wire::OpenSourceBin::Names(names) => {
+                    let path = find_system_font(&names)
+                        .ok_or_else(|| "no system font found".to_string())?;
+                    (path, "System")
+                }
+                font_wire::OpenSourceBin::EditorResource { names, .. } => {
+                    let path = find_system_font(&names)
+                        .ok_or_else(|| "no system font found".to_string())?;
+                    (path, "System")
+                }
+                font_wire::OpenSourceBin::Data(_) => unreachable!(),
             };
-            (path, "Font")
-        } else {
-            let preferred = req
-                .names
-                .clone()
-                .unwrap_or_else(|| req.builtin.clone().map(|b| vec![b]).unwrap_or_default());
-            let path =
-                find_system_font(&preferred).ok_or_else(|| "no system font found".to_string())?;
-            (path, "System")
-        };
 
-        if let Some(stamp) = file_stamp(&path) {
-            if let Some((handle, face)) = {
-                let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
-                reg.lookup_by_path(&path, req.face_index, stamp)
-            } {
-                return Ok(open_response(handle, &face, found));
+            resolved_path = Some(path.clone());
+            if let Some(stamp) = file_stamp(&path) {
+                if let Some((handle, face)) = {
+                    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+                    reg.lookup_by_path(&path, face_index, stamp)
+                } {
+                    return Ok((handle, face, resolved_path, found));
+                }
+                path_entry = Some((path.clone(), face_index, stamp));
             }
-            path_entry = Some((path.clone(), req.face_index, stamp));
-        }
 
-        let hint = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(fallback_hint)
-            .to_string();
-        let bytes = std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
-        (bytes, hint)
+            let hint = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(fallback_hint)
+                .to_string();
+            let bytes =
+                std::fs::read(&path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+            (bytes, hint)
+        }
     };
 
-    let data_key = hash_font_data_key(&bytes, req.face_index);
+    let data_key = hash_font_data_key(&bytes, face_index);
     if let Some((handle, face)) = {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         let hit = reg.lookup_by_data(data_key, &bytes);
@@ -612,17 +625,234 @@ pub fn open(
         }
         hit
     } {
-        return Ok(open_response(handle, &face, found));
+        return Ok((handle, face, resolved_path, found));
     }
 
-    let loaded = parse_loaded_font(bytes, req.face_index, data_key, family_hint)
+    let loaded = parse_loaded_font(bytes, face_index, data_key, family_hint)
         .ok_or_else(|| "failed to parse TrueType/OpenType font".to_string())?;
     let (handle, face) = {
         let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
         reg.insert_or_reuse(loaded, path_entry)
     };
 
+    Ok((handle, face, resolved_path, found))
+}
+
+/// Handles `Native.Call("font-open", ...)`.
+pub fn open(
+    request_json: &str,
+    resolve_guid: impl Fn(&str) -> Option<PathBuf>,
+    resolve_path: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<Value, String> {
+    let req: OpenRequest = serde_json::from_str(request_json)
+        .map_err(|e| format!("invalid font-open request: {e}"))?;
+    let decoded_data;
+    let source_req = if let Some(ref b64) = req.data {
+        decoded_data = decode_base64(b64).ok_or_else(|| "invalid base64 font data".to_string())?;
+        font_wire::OpenSourceBin::Data(&decoded_data)
+    } else if let Some(ref guid) = req.guid {
+        font_wire::OpenSourceBin::Guid(guid)
+    } else if let Some(ref file) = req.file {
+        font_wire::OpenSourceBin::File(file)
+    } else if let Some(names) = req.names {
+        font_wire::OpenSourceBin::Names(names)
+    } else if let Some(ref builtin) = req.builtin {
+        font_wire::OpenSourceBin::Builtin(builtin)
+    } else {
+        font_wire::OpenSourceBin::Names(Vec::new())
+    };
+    let (handle, face, _, found) =
+        open_source_mobile(source_req, req.face_index, resolve_guid, resolve_path)?;
     Ok(open_response(handle, &face, found))
+}
+
+/// Shared `NativeApi.CallBinary` dispatcher for all `font-*-bin` RPCs on Android and iOS.
+pub fn handle_font_call_binary(
+    method: &str,
+    blob: &[u8],
+    resolve_guid: impl Fn(&str) -> Option<PathBuf>,
+    resolve_path: impl Fn(&str) -> Option<PathBuf>,
+) -> Option<Result<Vec<u8>, String>> {
+    match method {
+        "font-open-bin" => Some((|| {
+            let req = font_wire::decode_open_request(blob)?;
+            let (handle, face, path, found) =
+                open_source_mobile(req.source, req.face_index, resolve_guid, resolve_path)?;
+            let path_str = path
+                .as_ref()
+                .map(|p| p.to_string_lossy())
+                .unwrap_or(std::borrow::Cow::Borrowed(""));
+            let reply = font_wire::OpenReplyBin {
+                header: font_wire::FontOpenReplyHeader {
+                    handle,
+                    units_per_em: face.units_per_em,
+                    ascender: face.ascender,
+                    descender: face.descender,
+                    line_gap: face.line_gap,
+                    y_max: face.y_max,
+                    y_min: face.y_min,
+                    found: u8::from(found),
+                    has_settings: 0,
+                    reserved: 0,
+                    reserved2: 0,
+                },
+                family: &face.family,
+                style: &face.style,
+                path: path_str.as_ref(),
+                settings: None,
+            };
+            Ok(font_wire::encode_open_reply(&reply))
+        })()),
+        "font-face-bin" => Some((|| {
+            let handle = font_wire::decode_handle_request(blob)?;
+            let face = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+            let header = font_wire::FontFaceMetricsHeader {
+                units_per_em: face.units_per_em,
+                ascender: face.ascender,
+                descender: face.descender,
+                line_gap: face.line_gap,
+                underline_position: i32::from(face.underline.0),
+                underline_thickness: i32::from(face.underline.1),
+                strikeout_position: i32::from(face.strikeout.0),
+                strikeout_thickness: i32::from(face.strikeout.1),
+                superscript_offset: i32::from(face.superscript.0),
+                superscript_size: i32::from(face.superscript.1),
+                subscript_offset: i32::from(face.subscript.0),
+                subscript_size: i32::from(face.subscript.1),
+                glyph_count: face.glyph_count as u32,
+                face_count: face.face_count,
+                color: u8::from(face.has_color),
+                reserved: [0; 3],
+            };
+            Ok(font_wire::encode_face_reply(
+                &header,
+                &face.family,
+                &face.style,
+            ))
+        })()),
+        "font-strike-bin" => Some((|| {
+            let (handle, pixels) = font_wire::decode_strike_request(blob)?;
+            let loaded = get_face(handle).ok_or_else(|| format!("unknown font handle {handle}"))?;
+            let strike = loaded.ttf_face().and_then(|ttf| {
+                let has_outlines = ttf.tables().glyf.is_some()
+                    || ttf.tables().cff.is_some()
+                    || ttf.tables().cff2.is_some();
+                if !has_outlines && ttf.tables().cbdt.is_some() {
+                    let ppem_i32 = pixels.max(1);
+                    let ppem = ppem_i32 as f32;
+                    let upem = f32::from(ttf.units_per_em().max(1));
+                    let scale = ppem / upem;
+                    let asc = f32::from(ttf.ascender()) * scale;
+                    let desc = f32::from(ttf.descender()) * scale;
+                    let height = (asc - desc + f32::from(ttf.line_gap()) * scale).max(ppem);
+                    Some(font_wire::FontStrikeBin {
+                        has_strike: 1,
+                        reserved: [0; 3],
+                        point_size: ppem_i32,
+                        ascender: asc,
+                        descender: desc,
+                        line_height: height,
+                    })
+                } else {
+                    None
+                }
+            });
+            Ok(font_wire::encode_strike_reply(strike))
+        })()),
+        "font-kerning-bin" => Some((|| {
+            let req = font_wire::decode_kerning_request(blob)?;
+            let loaded = get_face(req.handle)
+                .ok_or_else(|| format!("unknown font handle {}", req.handle))?;
+            let ttf = loaded
+                .ttf_face()
+                .ok_or_else(|| "font face unavailable".to_string())?;
+            let pairs = unbound_bundle::font_features::kerning(
+                &ttf,
+                req.firsts.as_deref(),
+                req.seconds.as_deref(),
+            );
+            Ok(font_wire::encode_kerning_reply(&pairs))
+        })()),
+        "font-legacy-kerning-bin" => Some((|| {
+            let req = font_wire::decode_legacy_kerning_request(blob)?;
+            let loaded = get_face(req.handle)
+                .ok_or_else(|| format!("unknown font handle {}", req.handle))?;
+            let ttf = loaded
+                .ttf_face()
+                .ok_or_else(|| "font face unavailable".to_string())?;
+            let pairs =
+                unbound_bundle::font_features::legacy_kerning(&ttf, req.pixels, req.unscaled);
+            Ok(font_wire::encode_legacy_kerning_reply(&pairs))
+        })()),
+        "font-pair-adjustments-bin" => Some((|| {
+            let req = font_wire::decode_pair_adjustments_request(blob)?;
+            let loaded = get_face(req.handle)
+                .ok_or_else(|| format!("unknown font handle {}", req.handle))?;
+            let ttf = loaded
+                .ttf_face()
+                .ok_or_else(|| "font face unavailable".to_string())?;
+            let features = loaded
+                .features()
+                .ok_or_else(|| "font features unavailable".to_string())?;
+            let records =
+                features.pair_adjustments_to(&ttf, req.glyphs.as_deref(), req.lookup, req.second);
+            Ok(font_wire::encode_pair_adjustments_reply(&records))
+        })()),
+        "font-single-adjustments-bin" => Some((|| {
+            let req = font_wire::decode_single_adjustments_request(blob)?;
+            let loaded = get_face(req.handle)
+                .ok_or_else(|| format!("unknown font handle {}", req.handle))?;
+            let features = loaded
+                .features()
+                .ok_or_else(|| "font features unavailable".to_string())?;
+            let records = features.single_adjustments(&req.glyphs, req.lookup);
+            Ok(font_wire::encode_single_adjustments_reply(&records))
+        })()),
+        "font-ligatures-bin" => Some((|| {
+            let req = font_wire::decode_ligatures_request(blob)?;
+            let loaded = get_face(req.handle)
+                .ok_or_else(|| format!("unknown font handle {}", req.handle))?;
+            let features = loaded
+                .features()
+                .ok_or_else(|| "font features unavailable".to_string())?;
+            let records = features.ligatures(req.glyphs.as_deref(), req.lookup);
+            Ok(font_wire::encode_ligatures_reply(&records))
+        })()),
+        "font-marks-bin" => Some((|| {
+            let req = font_wire::decode_marks_request(blob)?;
+            let loaded = get_face(req.handle)
+                .ok_or_else(|| format!("unknown font handle {}", req.handle))?;
+            let features = loaded
+                .features()
+                .ok_or_else(|| "font features unavailable".to_string())?;
+            let records = features.marks(
+                req.glyphs.as_deref(),
+                req.lookup,
+                req.mark_to_mark,
+                req.zero_terminated,
+                req.preserve_missing,
+            );
+            Ok(font_wire::encode_marks_reply(&records))
+        })()),
+        "font-os-fonts-bin" => Some((|| {
+            let (names, paths, faces) = collect_os_fonts();
+            let name_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+            let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            let face_refs: Vec<font_wire::OsFontEntryRef<'_>> = faces
+                .iter()
+                .map(|(family, style, path, index)| font_wire::OsFontEntryRef {
+                    index: *index,
+                    family: family.as_str(),
+                    style: style.as_str(),
+                    path: path.as_str(),
+                })
+                .collect();
+            Ok(font_wire::encode_os_fonts_reply(
+                &name_refs, &path_refs, &face_refs,
+            ))
+        })()),
+        _ => None,
+    }
 }
 
 #[derive(Deserialize)]
@@ -943,7 +1173,7 @@ pub fn glyph_index(handle: u64, codepoint: u32) -> u32 {
     u32::from(face.font.glyph_id(ch).0)
 }
 
-pub fn os_fonts() -> Value {
+fn collect_os_fonts() -> (Vec<String>, Vec<String>, Vec<(String, String, String, u32)>) {
     let mut seen_names = std::collections::HashSet::new();
     let mut names = Vec::new();
     let mut paths = Vec::new();
@@ -983,12 +1213,7 @@ pub fn os_fonts() -> Value {
                         if idx == 0 {
                             paths.push(path_str.clone());
                         }
-                        faces.push(json!({
-                            "family": family,
-                            "style": style,
-                            "path": path_str,
-                            "index": idx
-                        }));
+                        faces.push((family, style, path_str.clone(), idx));
                         added_any = true;
                     }
                 }
@@ -998,15 +1223,26 @@ pub fn os_fonts() -> Value {
                     names.push(fallback_family.clone());
                 }
                 paths.push(path_str.clone());
-                faces.push(json!({
-                    "family": fallback_family,
-                    "style": "Regular",
-                    "path": path_str,
-                    "index": 0
-                }));
+                faces.push((fallback_family, "Regular".to_string(), path_str, 0));
             }
         }
     }
+    (names, paths, faces)
+}
+
+pub fn os_fonts() -> Value {
+    let (names, paths, raw_faces) = collect_os_fonts();
+    let faces: Vec<Value> = raw_faces
+        .into_iter()
+        .map(|(family, style, path, index)| {
+            json!({
+                "family": family,
+                "style": style,
+                "path": path,
+                "index": index
+            })
+        })
+        .collect();
     json!({ "names": names, "paths": paths, "faces": faces })
 }
 
@@ -1955,5 +2191,94 @@ mod tests {
         assert!(describe(h3).is_ok());
         assert!(release(h3));
         let _ = std::fs::remove_file(&tmp_font_path);
+    }
+
+    #[test]
+    fn binary_font_ffi_round_trip_matches_json_on_mobile() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let pair_font = root.join("../../tests/projects/fontpairs/Assets/Fonts/PairOnly.ttf");
+        let raw_bytes = std::fs::read(&pair_font).expect("read PairOnly.ttf");
+
+        // Open via raw bytes (zero Base64, zero JSON)
+        let mut open_req = vec![font_wire::OPEN_KIND_DATA, 0, 0, 0];
+        open_req.extend_from_slice(&0u32.to_le_bytes());
+        open_req.extend_from_slice(&(raw_bytes.len() as u32).to_le_bytes());
+        open_req.extend_from_slice(&raw_bytes);
+        let open_bin = handle_font_call_binary("font-open-bin", &open_req, |_| None, |_| None)
+            .unwrap()
+            .unwrap();
+        assert!(open_bin.len() >= 40);
+        let handle = u64::from_le_bytes(open_bin[0..8].try_into().unwrap());
+        assert!(handle > 0);
+        let upem = i32::from_le_bytes(open_bin[8..12].try_into().unwrap());
+        assert!(upem > 0);
+        assert_eq!(open_bin[32], 1, "found");
+
+        // font-face-bin matches JSON describe()
+        let face_bin =
+            handle_font_call_binary("font-face-bin", &handle.to_le_bytes(), |_| None, |_| None)
+                .unwrap()
+                .unwrap();
+        let face_json = describe(handle).unwrap();
+        assert_eq!(
+            i32::from_le_bytes(face_bin[0..4].try_into().unwrap()),
+            face_json["unitsPerEm"].as_i64().unwrap() as i32
+        );
+        assert_eq!(
+            u32::from_le_bytes(face_bin[48..52].try_into().unwrap()),
+            face_json["glyphCount"].as_u64().unwrap() as u32
+        );
+
+        // font-pair-adjustments-bin matches JSON pair_adjustments()
+        let mut pair_req = Vec::new();
+        pair_req.extend_from_slice(&handle.to_le_bytes());
+        pair_req.extend_from_slice(&[0u8; 4]);
+        pair_req.extend_from_slice(&0i32.to_le_bytes());
+        pair_req.extend_from_slice(&0u32.to_le_bytes());
+        pair_req.extend_from_slice(&0u32.to_le_bytes());
+        let pair_bin =
+            handle_font_call_binary("font-pair-adjustments-bin", &pair_req, |_| None, |_| None)
+                .unwrap()
+                .unwrap();
+        let pair_json = pair_adjustments(handle, None, None, None).unwrap();
+        let count = u32::from_le_bytes(pair_bin[0..4].try_into().unwrap()) as usize;
+        assert_eq!(count, 12);
+        assert_eq!(count, pair_json.as_array().unwrap().len());
+        assert_eq!(pair_bin.len(), 4 + count * 24);
+
+        // font-kerning-bin matches JSON kerning()
+        let mut kern_req = Vec::new();
+        kern_req.extend_from_slice(&handle.to_le_bytes());
+        kern_req.extend_from_slice(&[0u8; 4]);
+        kern_req.extend_from_slice(&0u32.to_le_bytes());
+        kern_req.extend_from_slice(&0u32.to_le_bytes());
+        let kern_bin = handle_font_call_binary("font-kerning-bin", &kern_req, |_| None, |_| None)
+            .unwrap()
+            .unwrap();
+        let kern_json = kerning(handle, None, None).unwrap();
+        assert_eq!(
+            u32::from_le_bytes(kern_bin[0..4].try_into().unwrap()) as usize,
+            kern_json.as_array().unwrap().len()
+        );
+
+        // font-strike-bin returns 20-byte struct with has_strike == 0 for scalable font
+        let mut strike_req = Vec::new();
+        strike_req.extend_from_slice(&handle.to_le_bytes());
+        strike_req.extend_from_slice(&32i32.to_le_bytes());
+        let strike_bin =
+            handle_font_call_binary("font-strike-bin", &strike_req, |_| None, |_| None)
+                .unwrap()
+                .unwrap();
+        assert_eq!(strike_bin.len(), 20);
+        assert_eq!(strike_bin[0], 0);
+
+        // Unknown / truncated payloads fail cleanly
+        assert!(
+            handle_font_call_binary("font-face-bin", &[0u8; 3], |_| None, |_| None)
+                .unwrap()
+                .is_err()
+        );
+        assert!(handle_font_call_binary("font-unknown-bin", &[], |_| None, |_| None).is_none());
+        assert!(release(handle));
     }
 }

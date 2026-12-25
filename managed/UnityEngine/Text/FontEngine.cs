@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text.Json;
 using Unbound.Runtime;
@@ -175,7 +176,7 @@ namespace UnityEngine.TextCore.LowLevel
         public static FontEngineError LoadFontFace(byte[] sourceFontFile, float pointSize, int faceIndex)
         {
             if (sourceFontFile == null || sourceFontFile.Length == 0) return FontEngineError.Invalid_File;
-            var source = NativeGlyphSource.OpenData(Convert.ToBase64String(sourceFontFile), faceIndex, quiet: true);
+            var source = NativeGlyphSource.OpenData(sourceFontFile, faceIndex, quiet: true);
             if (source == null) return FontEngineError.Invalid_File_Format;
             return Load(new LoadedFace { Handle = source.Handle, Data = sourceFontFile, FaceIndex = faceIndex }, pointSize);
         }
@@ -217,32 +218,73 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Descriptions.TryGetValue(handle, out var info)) return info;
             try
             {
+                if (Native.HasCallBinary)
+                {
+                    Span<byte> req = stackalloc byte[8];
+                    BinaryPrimitives.WriteUInt64LittleEndian(req, handle);
+                    if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodFace, req, out var outBlob, out _))
+                        return null;
+                    try
+                    {
+                        var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                        info = new FaceJson
+                        {
+                            UnitsPerEm = r.ReadI32(),
+                            Ascender = r.ReadI32(),
+                            Descender = r.ReadI32(),
+                            LineGap = r.ReadI32(),
+                            Underline = new[] { r.ReadI32(), r.ReadI32() },
+                        };
+                        r.Slice(24); // strikeout(8) + superscript(8) + subscript(8)
+                        info.GlyphCount = checked((int)r.ReadU32());
+                        info.FaceCount = checked((int)r.ReadU32());
+                        info.Color = r.ReadU8() != 0;
+                        r.Slice(3); // reserved
+                        info.Family = r.ReadString();
+                        info.Style = r.ReadString();
+                        return s_Descriptions[handle] = info;
+                    }
+                    finally
+                    {
+                        Native.Free(outBlob);
+                    }
+                }
                 string reply = Native.Call("font-face", $"{{\"handle\":{handle}}}");
                 using var doc = JsonDocument.Parse(reply);
-                var r = doc.RootElement;
+                var rJson = doc.RootElement;
                 info = new FaceJson();
-                if (r.TryGetProperty("unitsPerEm", out var p) && p.ValueKind == JsonValueKind.Number) info.UnitsPerEm = p.GetInt32();
-                if (r.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) info.Ascender = p.GetInt32();
-                if (r.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) info.Descender = p.GetInt32();
-                if (r.TryGetProperty("lineGap", out p) && p.ValueKind == JsonValueKind.Number) info.LineGap = p.GetInt32();
-                if (r.TryGetProperty("family", out p) && p.ValueKind == JsonValueKind.String) info.Family = p.GetString();
-                if (r.TryGetProperty("style", out p) && p.ValueKind == JsonValueKind.String) info.Style = p.GetString();
-                if (r.TryGetProperty("underline", out p) && p.ValueKind == JsonValueKind.Array)
+                if (rJson.TryGetProperty("unitsPerEm", out var p) && p.ValueKind == JsonValueKind.Number) info.UnitsPerEm = p.GetInt32();
+                if (rJson.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) info.Ascender = p.GetInt32();
+                if (rJson.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) info.Descender = p.GetInt32();
+                if (rJson.TryGetProperty("lineGap", out p) && p.ValueKind == JsonValueKind.Number) info.LineGap = p.GetInt32();
+                if (rJson.TryGetProperty("family", out p) && p.ValueKind == JsonValueKind.String) info.Family = p.GetString();
+                if (rJson.TryGetProperty("style", out p) && p.ValueKind == JsonValueKind.String) info.Style = p.GetString();
+                if (rJson.TryGetProperty("underline", out p) && p.ValueKind == JsonValueKind.Array)
                 {
                     var arr = new int[p.GetArrayLength()];
                     int idx = 0;
                     foreach (var el in p.EnumerateArray()) arr[idx++] = el.GetInt32();
                     info.Underline = arr;
                 }
-                if (r.TryGetProperty("glyphCount", out p) && p.ValueKind == JsonValueKind.Number) info.GlyphCount = p.GetInt32();
-                if (r.TryGetProperty("faceCount", out p) && p.ValueKind == JsonValueKind.Number) info.FaceCount = p.GetInt32();
-                if (r.TryGetProperty("color", out p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)) info.Color = p.GetBoolean();
+                if (rJson.TryGetProperty("glyphCount", out p) && p.ValueKind == JsonValueKind.Number) info.GlyphCount = p.GetInt32();
+                if (rJson.TryGetProperty("faceCount", out p) && p.ValueKind == JsonValueKind.Number) info.FaceCount = p.GetInt32();
+                if (rJson.TryGetProperty("color", out p) && (p.ValueKind == JsonValueKind.True || p.ValueKind == JsonValueKind.False)) info.Color = p.GetBoolean();
             }
             catch (Exception)
             {
                 return null;
             }
             return s_Descriptions[handle] = info;
+        }
+
+        internal static void ClearCacheForTests()
+        {
+            s_Face = null;
+            s_Strike = null;
+            s_Descriptions.Clear();
+            s_Strikes.Clear();
+            s_LegacyPairHandle = 0;
+            s_LegacyPairSize = int.MinValue;
         }
 
         public static FontEngineError UnloadFontFace()
@@ -274,16 +316,52 @@ namespace UnityEngine.TextCore.LowLevel
             if (s_Strikes.TryGetValue((handle, pixels), out var strike)) return strike;
             try
             {
+                if (Native.HasCallBinary)
+                {
+                    Span<byte> req = stackalloc byte[12];
+                    BinaryPrimitives.WriteUInt64LittleEndian(req.Slice(0, 8), handle);
+                    BinaryPrimitives.WriteInt32LittleEndian(req.Slice(8, 4), pixels);
+                    if (Native.TryCallBinaryRaw(FontBinaryFfi.MethodStrike, req, out var outBlob, out _))
+                    {
+                        try
+                        {
+                            var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                            bool hasStrike = r.ReadU8() != 0;
+                            r.Slice(3);
+                            if (hasStrike)
+                            {
+                                strike = new StrikeJson
+                                {
+                                    PointSize = r.ReadI32(),
+                                    Ascender = r.ReadF32(),
+                                    Descender = r.ReadF32(),
+                                    LineHeight = r.ReadF32(),
+                                };
+                            }
+                            else
+                            {
+                                strike = null;
+                            }
+                        }
+                        finally
+                        {
+                            Native.Free(outBlob);
+                        }
+                        return s_Strikes[(handle, pixels)] = strike;
+                    }
+                    strike = null;
+                    return s_Strikes[(handle, pixels)] = strike;
+                }
                 string reply = Native.Call("font-strike", System.FormattableString.Invariant($"{{\"handle\":{handle},\"pixels\":{pixels}}}"));
                 using var doc = JsonDocument.Parse(reply);
-                var r = doc.RootElement;
-                if (r.ValueKind == JsonValueKind.Object)
+                var rJson = doc.RootElement;
+                if (rJson.ValueKind == JsonValueKind.Object)
                 {
                     strike = new StrikeJson();
-                    if (r.TryGetProperty("pointSize", out var p) && p.ValueKind == JsonValueKind.Number) strike.PointSize = p.GetInt32();
-                    if (r.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) strike.Ascender = p.GetSingle();
-                    if (r.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) strike.Descender = p.GetSingle();
-                    if (r.TryGetProperty("lineHeight", out p) && p.ValueKind == JsonValueKind.Number) strike.LineHeight = p.GetSingle();
+                    if (rJson.TryGetProperty("pointSize", out var p) && p.ValueKind == JsonValueKind.Number) strike.PointSize = p.GetInt32();
+                    if (rJson.TryGetProperty("ascender", out p) && p.ValueKind == JsonValueKind.Number) strike.Ascender = p.GetSingle();
+                    if (rJson.TryGetProperty("descender", out p) && p.ValueKind == JsonValueKind.Number) strike.Descender = p.GetSingle();
+                    if (rJson.TryGetProperty("lineHeight", out p) && p.ValueKind == JsonValueKind.Number) strike.LineHeight = p.GetSingle();
                 }
                 else
                 {
@@ -312,7 +390,7 @@ namespace UnityEngine.TextCore.LowLevel
                 {
                     var source = s_Face.FilePath != null
                         ? NativeGlyphSource.OpenFile(s_Face.FilePath, i, quiet: true)
-                        : NativeGlyphSource.OpenData(Convert.ToBase64String(s_Face.Data), i, quiet: true);
+                        : NativeGlyphSource.OpenData(s_Face.Data, i, quiet: true);
                     info = source != null ? Describe(source.Handle) : null;
                 }
                 if (info != null) names.Add(info.Family + " - " + info.Style);
@@ -687,56 +765,112 @@ namespace UnityEngine.TextCore.LowLevel
         // ---- Kerning ----
 
         /// <summary>Pairs from the native face: first glyph, second glyph, x advance in font units.</summary>
-        static List<int[]> Kerning(IEnumerable<uint> firsts, IEnumerable<uint> seconds)
+        static List<(uint First, uint Second, int Advance)> Kerning(IEnumerable<uint> firsts, IEnumerable<uint> seconds)
         {
-            if (s_Face == null) return new List<int[]>();
+            if (s_Face == null) return new List<(uint, uint, int)>();
             try
             {
+                if (Native.HasCallBinary)
+                {
+                    int firstCount = FontBinaryFfi.CountU16Items(firsts);
+                    int secondCount = FontBinaryFfi.CountU16Items(seconds);
+                    int byteLen = 20 + (firstCount + secondCount) * 2;
+                    Span<byte> stackBuf = stackalloc byte[256];
+                    byte[] rented = FontBinaryFfi.RentIfNeeded(byteLen, stackBuf, out var dst);
+                    try
+                    {
+                        BinaryPrimitives.WriteUInt64LittleEndian(dst.Slice(0, 8), s_Face.Handle);
+                        byte flags = 0;
+                        if (firsts != null) flags |= FontBinaryFfi.KerningFlagHasFirsts;
+                        if (seconds != null) flags |= FontBinaryFfi.KerningFlagHasSeconds;
+                        dst[8] = flags;
+                        dst[9] = 0; dst[10] = 0; dst[11] = 0;
+                        BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(12, 4), (uint)firstCount);
+                        BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(16, 4), (uint)secondCount);
+                        int pos = 20;
+                        FontBinaryFfi.WriteU16List(dst, ref pos, firsts);
+                        FontBinaryFfi.WriteU16List(dst, ref pos, seconds);
+                        if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodKerning, dst.Slice(0, pos), out var outBlob, out _))
+                            return new List<(uint, uint, int)>();
+                        try
+                        {
+                            var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                            int count = checked((int)r.ReadU32());
+                            var list = new List<(uint, uint, int)>(count);
+                            for (int i = 0; i < count; i++)
+                            {
+                                ushort first = r.ReadU16();
+                                ushort second = r.ReadU16();
+                                short advance = r.ReadI16();
+                                r.Slice(2); // reserved
+                                list.Add((first, second, advance));
+                            }
+                            return list;
+                        }
+                        finally
+                        {
+                            Native.Free(outBlob);
+                        }
+                    }
+                    finally
+                    {
+                        FontBinaryFfi.ReturnIfRented(rented);
+                    }
+                }
                 using var ms = new System.IO.MemoryStream(128);
                 using (var w = new Utf8JsonWriter(ms))
                 {
                     w.WriteStartObject();
                     w.WriteNumber("handle", s_Face.Handle);
-                    w.WriteStartArray("firsts");
-                    foreach (var v in firsts) w.WriteNumberValue(v);
-                    w.WriteEndArray();
-                    w.WriteStartArray("seconds");
-                    foreach (var v in seconds) w.WriteNumberValue(v);
-                    w.WriteEndArray();
+                    if (firsts != null)
+                    {
+                        w.WriteStartArray("firsts");
+                        foreach (var v in firsts) w.WriteNumberValue(v);
+                        w.WriteEndArray();
+                    }
+                    else w.WriteNull("firsts");
+                    if (seconds != null)
+                    {
+                        w.WriteStartArray("seconds");
+                        foreach (var v in seconds) w.WriteNumberValue(v);
+                        w.WriteEndArray();
+                    }
+                    else w.WriteNull("seconds");
                     w.WriteEndObject();
                 }
                 var request = System.Text.Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
                 var reply = Native.Call("font-kerning", request);
-                var list = new List<int[]>();
+                var jsonList = new List<(uint, uint, int)>();
                 using var doc = JsonDocument.Parse(reply);
                 if (doc.RootElement.ValueKind == JsonValueKind.Array)
                 {
                     foreach (var item in doc.RootElement.EnumerateArray())
                     {
-                        if (item.ValueKind != JsonValueKind.Array) continue;
-                        var pair = new int[item.GetArrayLength()];
-                        int idx = 0;
-                        foreach (var n in item.EnumerateArray()) pair[idx++] = n.GetInt32();
-                        list.Add(pair);
+                        if (item.ValueKind != JsonValueKind.Array || item.GetArrayLength() < 3) continue;
+                        var it = item.EnumerateArray();
+                        it.MoveNext(); uint p0 = (uint)it.Current.GetInt32();
+                        it.MoveNext(); uint p1 = (uint)it.Current.GetInt32();
+                        it.MoveNext(); int p2 = it.Current.GetInt32();
+                        jsonList.Add((p0, p1, p2));
                     }
                 }
-                return list;
+                return jsonList;
             }
             catch (Exception)
             {
-                return new List<int[]>();
+                return new List<(uint, uint, int)>();
             }
         }
 
-        static GlyphPairAdjustmentRecord[] Records(List<int[]> pairs, float scale)
+        static GlyphPairAdjustmentRecord[] Records(List<(uint First, uint Second, int Advance)> pairs, float scale)
         {
             var records = new GlyphPairAdjustmentRecord[pairs.Count];
             for (int i = 0; i < records.Length; i++)
             {
                 var p = pairs[i];
                 records[i] = new GlyphPairAdjustmentRecord(
-                    new GlyphAdjustmentRecord((uint)p[0], new GlyphValueRecord(0f, 0f, p[2] * scale, 0f)),
-                    new GlyphAdjustmentRecord((uint)p[1], default));
+                    new GlyphAdjustmentRecord(p.First, new GlyphValueRecord(0f, 0f, p.Advance * scale, 0f)),
+                    new GlyphAdjustmentRecord(p.Second, default));
             }
             return records;
         }
@@ -767,8 +901,8 @@ namespace UnityEngine.TextCore.LowLevel
             if (newGlyphIndexes == null || allGlyphIndexes == null) return Array.Empty<GlyphPairAdjustmentRecord>();
             var pairs = Kerning(newGlyphIndexes, allGlyphIndexes);
             pairs.AddRange(Kerning(allGlyphIndexes, newGlyphIndexes));
-            var seen = new HashSet<(int, int)>();
-            pairs.RemoveAll(p => !seen.Add((p[0], p[1])));
+            var seen = new HashSet<(uint, uint)>();
+            pairs.RemoveAll(p => !seen.Add((p.First, p.Second)));
             return Records(pairs, PixelScale);
         }
 

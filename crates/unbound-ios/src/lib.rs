@@ -811,6 +811,32 @@ pub unsafe extern "C" fn unbound_ios_call_binary(
                 }
             }
         }
+        other if other.starts_with("font-") => {
+            match unbound_mobile_runtime::fonts::handle_font_call_binary(
+                other,
+                blob_slice,
+                resources::resolve_font_guid,
+                resources::resolve_font_path,
+            ) {
+                Some(Ok(out_bytes)) => {
+                    unsafe {
+                        *out_blob = NativeBuffer::from_vec(out_bytes);
+                    }
+                    0
+                }
+                Some(Err(err)) => {
+                    ios_log_error(&err);
+                    unsafe { *out_json = NativeBuffer::from_vec(err.into_bytes()) };
+                    1
+                }
+                None => {
+                    let msg = format!("unsupported iOS binary font call '{other}'");
+                    ios_log_error(&msg);
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
         other => {
             if let Some(res) = unbound_mobile_runtime::rpc::handle_common_mobile_call_binary(
                 other, &req_str, blob_slice,

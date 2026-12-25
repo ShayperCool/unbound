@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.Text.Json;
 using Unbound.Runtime;
@@ -60,6 +61,100 @@ namespace UnityEngine.TextCore.LowLevel
             bool exact, ref T[] cache, Func<MarkJson, T> convert)
         {
             if (s_Face == null) return exact ? Array.Empty<T>() : null;
+            if (Native.HasCallBinary)
+            {
+                int glyphCount = FontBinaryFfi.CountItems(glyphs);
+                int byteLen = 20 + glyphCount * 4;
+                Span<byte> stackBuf = stackalloc byte[256];
+                byte[] rented = FontBinaryFfi.RentIfNeeded(byteLen, stackBuf, out var dst);
+                try
+                {
+                    BinaryPrimitives.WriteUInt64LittleEndian(dst.Slice(0, 8), s_Face.Handle);
+                    byte flags = 0;
+                    if (glyphs != null) flags |= FontBinaryFfi.MarkFlagHasGlyphs;
+                    if (lookup.HasValue) flags |= FontBinaryFfi.MarkFlagHasLookup;
+                    if (markToMark) flags |= FontBinaryFfi.MarkFlagMarkToMark;
+                    if (zeroTerminated) flags |= FontBinaryFfi.MarkFlagZeroTerminated;
+                    if (Compat.FontMarkNullAnchorMeasured) flags |= FontBinaryFfi.MarkFlagPreserveMissing;
+                    dst[8] = flags;
+                    dst[9] = 0; dst[10] = 0; dst[11] = 0;
+                    BinaryPrimitives.WriteInt32LittleEndian(dst.Slice(12, 4), lookup ?? 0);
+                    BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(16, 4), (uint)glyphCount);
+                    int pos = 20;
+                    FontBinaryFfi.WriteU32List(dst, ref pos, glyphs);
+                    if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodMarks, dst.Slice(0, pos), out var outBlob, out var err))
+                        throw new InvalidOperationException($"native `font-marks-bin` failed: {err}");
+                    try
+                    {
+                        var r = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                        int count = checked((int)r.ReadU32());
+                        var result = FeatureBuffer(count, ref cache, exact);
+                        if (result == null) return null;
+                        if (result is MarkToBaseAdjustmentRecord[] baseArr)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                uint baseId = r.ReadU32();
+                                uint markId = r.ReadU32();
+                                short bx = r.ReadI16(), by = r.ReadI16();
+                                short mx = r.ReadI16(), my = r.ReadI16();
+                                r.Slice(4); // missing_anchor + reserved[3]
+                                baseArr[i] = new MarkToBaseAdjustmentRecord
+                                {
+                                    baseGlyphID = baseId,
+                                    markGlyphID = markId,
+                                    baseGlyphAnchorPoint = new GlyphAnchorPoint { xCoordinate = bx, yCoordinate = by },
+                                    markPositionAdjustment = new MarkPositionAdjustment(mx, my),
+                                };
+                            }
+                            return result;
+                        }
+                        if (result is MarkToMarkAdjustmentRecord[] markArr)
+                        {
+                            for (int i = 0; i < count; i++)
+                            {
+                                uint baseId = r.ReadU32();
+                                uint markId = r.ReadU32();
+                                short bx = r.ReadI16(), by = r.ReadI16();
+                                short mx = r.ReadI16(), my = r.ReadI16();
+                                r.Slice(4); // missing_anchor + reserved[3]
+                                markArr[i] = new MarkToMarkAdjustmentRecord
+                                {
+                                    baseMarkGlyphID = baseId,
+                                    combiningMarkGlyphID = markId,
+                                    baseMarkGlyphAnchorPoint = new GlyphAnchorPoint { xCoordinate = bx, yCoordinate = by },
+                                    combiningMarkPositionAdjustment = new MarkPositionAdjustment(mx, my),
+                                };
+                            }
+                            return result;
+                        }
+                        for (int i = 0; i < count; i++)
+                        {
+                            uint baseId = r.ReadU32();
+                            uint markId = r.ReadU32();
+                            short bx = r.ReadI16(), by = r.ReadI16();
+                            short mx = r.ReadI16(), my = r.ReadI16();
+                            r.Slice(4);
+                            result[i] = convert(new MarkJson
+                            {
+                                Base = baseId,
+                                BaseAnchor = new int[] { bx, by },
+                                Mark = markId,
+                                MarkAnchor = new int[] { mx, my },
+                            });
+                        }
+                        return result;
+                    }
+                    finally
+                    {
+                        Native.Free(outBlob);
+                    }
+                }
+                finally
+                {
+                    FontBinaryFfi.ReturnIfRented(rented);
+                }
+            }
             string req = WriteFeatureRequest(w =>
             {
                 w.WriteNumber("handle", s_Face.Handle);

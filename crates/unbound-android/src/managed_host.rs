@@ -2427,6 +2427,40 @@ pub unsafe extern "C" fn unbound_android_call_binary(
                 }
             }
         }
+        other if other.starts_with("font-") => {
+            let resolve_guid = |guid: &str| {
+                let lower = guid.to_ascii_lowercase();
+                let (pack_path, local_file) = extracted_assets().lock().ok().and_then(|t| {
+                    t.by_guid
+                        .get(&lower)
+                        .map(|e| (e.pack_path.clone(), e.local_file.clone()))
+                })?;
+                ensure_extracted_asset(&pack_path, &local_file)
+            };
+            let resolve_path = |path: &str| resolve_local_document_path(path);
+            match crate::fonts::handle_font_call_binary(
+                other,
+                blob_slice,
+                resolve_guid,
+                resolve_path,
+            ) {
+                Some(Ok(out_bytes)) => {
+                    unsafe {
+                        *out_blob = NativeBuffer::from_vec(out_bytes);
+                    }
+                    0
+                }
+                Some(Err(err)) => {
+                    unsafe { *out_json = NativeBuffer::from_vec(err.into_bytes()) };
+                    1
+                }
+                None => {
+                    let msg = format!("unsupported Android binary font call '{other}'");
+                    unsafe { *out_json = NativeBuffer::from_vec(msg.into_bytes()) };
+                    1
+                }
+            }
+        }
         other => {
             if let Some(res) = unbound_mobile_runtime::rpc::handle_common_mobile_call_binary(
                 other, &req_str, blob_slice,

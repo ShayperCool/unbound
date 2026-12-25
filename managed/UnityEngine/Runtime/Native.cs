@@ -201,6 +201,7 @@ namespace Unbound.Runtime
         }
 
         internal static bool HasCallBinary => s_Ready && CallOverride == null && s_Api.CallBinary != null;
+        internal static bool HasFontGlyphIndex => s_Ready && CallOverride == null && s_Api.FontGlyphIndex != null;
 
         /// <summary>Reads a binary slice descriptor (<c>{ offset, len }</c>) from
         /// <paramref name="blob"/>, or decodes a legacy Base64 string when a JSON-only caller
@@ -394,6 +395,52 @@ namespace Unbound.Runtime
             finally
             {
                 if (Trace.PerfOn) Trace.Perf("native " + method, started);
+            }
+        }
+
+        /// <summary>A binary-only control call with zero JSON request/reply serialization and direct
+        /// access to the returned <see cref="NativeBuffer"/> (caller must call <see cref="Free"/>).</summary>
+        internal static bool TryCallBinaryRaw(ReadOnlySpan<byte> methodUtf8, ReadOnlySpan<byte> requestBlob,
+            out NativeBuffer outBlob, out string error)
+        {
+            outBlob = default;
+            error = null;
+            var fn = CallOverride == null ? s_Api.CallBinary : null;
+            if (!s_Ready || fn == null)
+            {
+                error = "the native side does not support binary calls";
+                return false;
+            }
+            long started = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try
+            {
+                NativeBuffer jsonBuf = default, blobBuf = default;
+                int status;
+                fixed (byte* mp = methodUtf8)
+                fixed (byte* bp = requestBlob)
+                    status = fn(mp, methodUtf8.Length, null, 0, bp, requestBlob.Length, &jsonBuf, &blobBuf);
+                if (status != 0)
+                {
+                    try
+                    {
+                        error = jsonBuf.Length > 0 && jsonBuf.Data != null
+                            ? Encoding.UTF8.GetString(jsonBuf.Data, checked((int)jsonBuf.Length))
+                            : "";
+                    }
+                    finally
+                    {
+                        Free(jsonBuf);
+                        Free(blobBuf);
+                    }
+                    return false;
+                }
+                Free(jsonBuf);
+                outBlob = blobBuf;
+                return true;
+            }
+            finally
+            {
+                if (Trace.PerfOn) Trace.Perf("native " + Encoding.UTF8.GetString(methodUtf8), started);
             }
         }
 

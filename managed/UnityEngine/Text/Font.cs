@@ -273,6 +273,35 @@ namespace UnityEngine
             if (s_OsFonts != null) return s_OsFonts;
             try
             {
+                if (Native.HasCallBinary && Native.TryCallBinaryRaw(FontBinaryFfi.MethodOsFonts, ReadOnlySpan<byte>.Empty, out var outBlob, out _))
+                {
+                    try
+                    {
+                        var reader = new FontBinaryFfi.SpanReader(FontBinaryFfi.AsSpan(outBlob));
+                        var binList = new OsFontList
+                        {
+                            Names = reader.ReadStringArray(),
+                            Paths = reader.ReadStringArray(),
+                        };
+                        int faceCount = checked((int)reader.ReadU32());
+                        var faces = faceCount == 0 ? Array.Empty<OsFace>() : new OsFace[faceCount];
+                        for (int i = 0; i < faceCount; i++)
+                        {
+                            int index = checked((int)reader.ReadU32());
+                            string family = reader.ReadString();
+                            string style = reader.ReadString();
+                            string path = reader.ReadString();
+                            faces[i] = new OsFace { Family = family, Style = style, Path = path, Index = index };
+                        }
+                        binList.Faces = faces;
+                        s_OsFonts = binList;
+                        return s_OsFonts;
+                    }
+                    finally
+                    {
+                        Native.Free(outBlob);
+                    }
+                }
                 string reply = Native.Call("font-os-fonts", "{}");
                 using var doc = JsonDocument.Parse(reply);
                 var r = doc.RootElement;
@@ -460,7 +489,7 @@ namespace UnityEngine
             var fontData = isDynamicData ? body.HexBytes("m_FontData") : Array.Empty<byte>();
             if (fontData.Length > 0)
             {
-                var source = NativeGlyphSource.OpenData(Convert.ToBase64String(fontData), quiet: true);
+                var source = NativeGlyphSource.OpenData(fontData, quiet: true);
                 if (source != null)
                 {
                     float serializedAscent = m_Ascent;

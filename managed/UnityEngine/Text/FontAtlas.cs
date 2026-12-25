@@ -156,6 +156,145 @@ namespace Unbound.Runtime
             };
         }
 
+        /// <summary>Opens a face via binary FFI (`font-open-bin`), returning null on failure.</summary>
+        static OpenJson CallOpenBinary(ReadOnlySpan<byte> requestBlob, bool quiet = false)
+        {
+            if (!Native.TryCallBinaryRaw(FontBinaryFfi.MethodOpen, requestBlob, out var outBlob, out var error))
+            {
+                if (!quiet && !string.IsNullOrEmpty(error)) Debug.LogWarning($"Unbound: native `font-open-bin` failed: {error}");
+                return null;
+            }
+            try
+            {
+                return ParseOpenBinary(FontBinaryFfi.AsSpan(outBlob));
+            }
+            catch (Exception e)
+            {
+                if (!quiet) Debug.LogWarning($"Unbound: {e.Message}");
+                return null;
+            }
+            finally
+            {
+                Native.Free(outBlob);
+            }
+        }
+
+        static OpenJson ParseOpenBinary(ReadOnlySpan<byte> data)
+        {
+            if (data.Length < 40) return null;
+            var r = new FontBinaryFfi.SpanReader(data);
+            var info = new OpenJson
+            {
+                Handle = r.ReadU64(),
+                UnitsPerEm = r.ReadI32(),
+                Ascender = r.ReadI32(),
+                Descender = r.ReadI32(),
+                LineGap = r.ReadI32(),
+                YMax = r.ReadI32(),
+                YMin = r.ReadI32(),
+                Found = r.ReadU8() != 0,
+            };
+            bool hasSettings = r.ReadU8() != 0;
+            r.Slice(6); // u16 reserved + u32 reserved2
+            info.Family = r.ReadString();
+            info.Style = r.ReadString();
+            string path = r.ReadString();
+            info.Path = path.Length > 0 ? path : null;
+            if (hasSettings)
+            {
+                var s = new FontSettingsJson
+                {
+                    FontSize = r.ReadI32(),
+                    TextureCase = r.ReadI32(),
+                    CharacterSpacing = r.ReadI32(),
+                    CharacterPadding = r.ReadI32(),
+                    RenderingMode = r.ReadI32(),
+                    AscentCalculationMode = r.ReadI32(),
+                    ShouldRoundAdvanceValue = r.ReadU8() != 0,
+                };
+                r.Slice(3); // reserved
+                s.FontNames = r.ReadStringArray();
+                s.FallbackFonts = r.ReadStringArray();
+                info.Settings = s;
+            }
+            return info;
+        }
+
+        static OpenJson CallOpenStringKind(byte kind, int faceIndex, string text, bool quiet)
+        {
+            int len = 8 + FontBinaryFfi.MeasureStringBytes(text);
+            Span<byte> stackBuf = stackalloc byte[256];
+            byte[] rented = FontBinaryFfi.RentIfNeeded(len, stackBuf, out var dst);
+            try
+            {
+                dst[0] = kind;
+                dst[1] = 0; dst[2] = 0; dst[3] = 0;
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(4, 4), (uint)faceIndex);
+                int pos = 8;
+                FontBinaryFfi.WriteString(dst, ref pos, text);
+                return CallOpenBinary(dst.Slice(0, pos), quiet);
+            }
+            finally
+            {
+                FontBinaryFfi.ReturnIfRented(rented);
+            }
+        }
+
+        static OpenJson CallOpenNamesBinary(string[] names, bool quiet)
+        {
+            int count = names?.Length ?? 0;
+            int len = 12;
+            for (int i = 0; i < count; i++) len += FontBinaryFfi.MeasureStringBytes(names[i]);
+            Span<byte> stackBuf = stackalloc byte[512];
+            byte[] rented = FontBinaryFfi.RentIfNeeded(len, stackBuf, out var dst);
+            try
+            {
+                dst[0] = FontBinaryFfi.OpenKindNames;
+                dst[1] = 0; dst[2] = 0; dst[3] = 0;
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(4, 4), 0u);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(8, 4), (uint)count);
+                int pos = 12;
+                for (int i = 0; i < count; i++)
+                    FontBinaryFfi.WriteString(dst, ref pos, names[i]);
+                return CallOpenBinary(dst.Slice(0, pos), quiet);
+            }
+            finally
+            {
+                FontBinaryFfi.ReturnIfRented(rented);
+            }
+        }
+
+        static OpenJson CallOpenDataBinary(ReadOnlySpan<byte> rawData, int faceIndex, bool quiet)
+        {
+            int len = 12 + rawData.Length;
+            Span<byte> stackBuf = stackalloc byte[256];
+            byte[] rented = FontBinaryFfi.RentIfNeeded(len, stackBuf, out var dst);
+            try
+            {
+                dst[0] = FontBinaryFfi.OpenKindData;
+                dst[1] = 0; dst[2] = 0; dst[3] = 0;
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(4, 4), (uint)faceIndex);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(8, 4), (uint)rawData.Length);
+                rawData.CopyTo(dst.Slice(12));
+                return CallOpenBinary(dst, quiet);
+            }
+            finally
+            {
+                FontBinaryFfi.ReturnIfRented(rented);
+            }
+        }
+
+        static OpenJson CallOpenEditorResourceBinary(long pathId, bool quiet)
+        {
+            Span<byte> dst = stackalloc byte[20];
+            dst[0] = FontBinaryFfi.OpenKindEditorResource;
+            dst[1] = 0; dst[2] = 0; dst[3] = 0;
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(4, 4), 0u);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt64LittleEndian(dst.Slice(8, 8), pathId);
+            System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(dst.Slice(16, 4), 0u);
+            return CallOpenBinary(dst, quiet);
+        }
+
         /// <summary>Opens a face from a pre-serialized JSON request; null when it fails.</summary>
         static OpenJson CallOpenJson(string requestJson, bool quiet = false)
         {
@@ -269,7 +408,9 @@ namespace Unbound.Runtime
                         return FromInfo(cached.Info);
                 }
             }
-            var info = CallOpenJson(WriteJsonObject(w => w.WriteString("guid", key)), quiet);
+            var info = s_CallForTests == null && Native.HasCallBinary
+                ? CallOpenStringKind(FontBinaryFfi.OpenKindGuid, 0, key, quiet)
+                : CallOpenJson(WriteJsonObject(w => w.WriteString("guid", key)), quiet);
             if (key.Length > 0)
             {
                 if (info != null && TryGetFileStamp(info.Path, out long assetLen, out long assetTicks))
@@ -309,11 +450,13 @@ namespace Unbound.Runtime
                         return FromInfo(cached.Info);
                 }
             }
-            var info = CallOpenJson(WriteJsonObject(w =>
-            {
-                w.WriteString("file", path);
-                if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
-            }), quiet);
+            var info = s_CallForTests == null && Native.HasCallBinary
+                ? CallOpenStringKind(FontBinaryFfi.OpenKindFile, faceIndex, path, quiet)
+                : CallOpenJson(WriteJsonObject(w =>
+                {
+                    w.WriteString("file", path);
+                    if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
+                }), quiet);
             if (info != null && hasStamp)
             {
                 lock (s_CacheLock) s_FileCache[key] = (len, ticks, info);
@@ -325,19 +468,42 @@ namespace Unbound.Runtime
             return FromInfo(info);
         }
 
-        internal static NativeGlyphSource OpenData(string base64Data, int faceIndex = 0, bool quiet = false) =>
-            OpenJsonRequest(WriteJsonObject(w =>
+        internal static NativeGlyphSource OpenData(byte[] rawData, int faceIndex = 0, bool quiet = false)
+        {
+            if (rawData == null || rawData.Length == 0) return null;
+            if (s_CallForTests == null && Native.HasCallBinary)
+                return FromInfo(CallOpenDataBinary(rawData, faceIndex, quiet));
+            return OpenData(Convert.ToBase64String(rawData), faceIndex, quiet);
+        }
+
+        internal static NativeGlyphSource OpenData(string base64Data, int faceIndex = 0, bool quiet = false)
+        {
+            if (s_CallForTests == null && Native.HasCallBinary && !string.IsNullOrEmpty(base64Data))
+            {
+                try
+                {
+                    return FromInfo(CallOpenDataBinary(Convert.FromBase64String(base64Data), faceIndex, quiet));
+                }
+                catch (FormatException)
+                {
+                    return null;
+                }
+            }
+            return OpenJsonRequest(WriteJsonObject(w =>
             {
                 w.WriteString("data", base64Data ?? "");
                 if (faceIndex != 0) w.WriteNumber("faceIndex", faceIndex);
             }), quiet);
+        }
 
         internal static NativeGlyphSource OpenBuiltin(string builtin, bool quiet = false)
         {
             var key = builtin ?? "";
             lock (s_CacheLock)
                 if (s_BuiltinCache.TryGetValue(key, out var cached)) return FromInfo(cached);
-            var info = CallOpenJson(WriteJsonObject(w => w.WriteString("builtin", key)), quiet);
+            var info = s_CallForTests == null && Native.HasCallBinary
+                ? CallOpenStringKind(FontBinaryFfi.OpenKindBuiltin, 0, key, quiet)
+                : CallOpenJson(WriteJsonObject(w => w.WriteString("builtin", key)), quiet);
             if (info != null)
             {
                 lock (s_CacheLock) s_BuiltinCache[key] = info;
@@ -352,16 +518,18 @@ namespace Unbound.Runtime
                 : string.Join("\0", names);
             lock (s_CacheLock)
                 if (s_NamesCache.TryGetValue(key, out var cached)) return FromInfo(cached);
-            var info = CallOpenJson(WriteJsonObject(w =>
-            {
-                w.WriteStartArray("names");
-                if (names != null)
+            var info = s_CallForTests == null && Native.HasCallBinary
+                ? CallOpenNamesBinary(names, quiet)
+                : CallOpenJson(WriteJsonObject(w =>
                 {
-                    for (int i = 0; i < names.Length; i++)
-                        w.WriteStringValue(names[i] ?? "");
-                }
-                w.WriteEndArray();
-            }), quiet);
+                    w.WriteStartArray("names");
+                    if (names != null)
+                    {
+                        for (int i = 0; i < names.Length; i++)
+                            w.WriteStringValue(names[i] ?? "");
+                    }
+                    w.WriteEndArray();
+                }), quiet);
             if (info != null)
             {
                 lock (s_CacheLock) s_NamesCache[key] = info;
@@ -373,7 +541,9 @@ namespace Unbound.Runtime
         {
             lock (s_CacheLock)
                 if (s_EditorResourceCache.TryGetValue(pathId, out var cached)) return FromInfo(cached);
-            var info = CallOpenJson(WriteJsonObject(w => w.WriteNumber("editorResource", pathId)), quiet);
+            var info = s_CallForTests == null && Native.HasCallBinary
+                ? CallOpenEditorResourceBinary(pathId, quiet)
+                : CallOpenJson(WriteJsonObject(w => w.WriteNumber("editorResource", pathId)), quiet);
             if (info != null)
             {
                 lock (s_CacheLock) s_EditorResourceCache[pathId] = info;
@@ -526,15 +696,22 @@ namespace Unbound.Runtime
 
         internal override bool HasCharacter(int codepoint)
         {
-            if (!HasGlyphData) return false;
+            if (!HasGlyphData || codepoint < 0) return false;
             if (m_Has.TryGetValue(codepoint, out var has)) return has;
-            try
+            if (Native.HasFontGlyphIndex)
             {
-                has = Native.Call("font-has-character", $"{{\"handle\":{m_Handle},\"codepoint\":{codepoint}}}") == "true";
+                has = Native.FontGlyphIndex(m_Handle, (uint)codepoint) != 0;
             }
-            catch (Exception)
+            else
             {
-                has = false;
+                try
+                {
+                    has = Native.Call("font-has-character", $"{{\"handle\":{m_Handle},\"codepoint\":{codepoint}}}") == "true";
+                }
+                catch (Exception)
+                {
+                    has = false;
+                }
             }
             return m_Has[codepoint] = has;
         }
