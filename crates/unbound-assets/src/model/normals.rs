@@ -715,15 +715,15 @@ mod tests {
         out
     }
 
-    /// On x86_64, non-transcendental modes match the Linux Editor reference bit for bit; angle-
-    /// weighted modes call host `libm` `acosf`, whose last bit varies across glibc releases
-    /// (e.g. glibc 2.35 on Ubuntu 22.04 vs glibc 2.41+ CORE-MATH `acosf`), and other processors
-    /// divide for the face reciprocal, so those compare within `1e-6`.
+    /// `NormLegacy` uses only IEEE-754 arithmetic and matches the Linux Editor reference bit for
+    /// bit; the other modes use `face_normal`'s SSE `rcpss` (whose 12-bit approximation table
+    /// varies between AMD and Intel x86_64 CPUs, and non-x86_64 divides) and, for angle weighting,
+    /// host `libm` `acosf` (whose last bit varies between glibc 2.35 and glibc 2.41+ CORE-MATH),
+    /// so they compare within `1e-6`.
     #[test]
     fn weighting_modes_match_the_editor_reference() {
         for (variant, vertex, n, expected) in tent_normals() {
-            let uses_libm_acos = matches!(variant, "NormAngle" | "NormCalc");
-            if cfg!(target_arch = "x86_64") && !uses_libm_acos {
+            if cfg!(target_arch = "x86_64") && variant == "NormLegacy" {
                 assert_eq!(n, expected, "{variant}, vertex {vertex}");
             } else {
                 for c in 0..3 {
