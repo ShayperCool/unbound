@@ -500,7 +500,7 @@ namespace UnityEngine
 
         public static bool Linecast(Vector3 start, Vector3 end, out RaycastHit hitInfo) => Linecast(start, end, out hitInfo, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static RaycastHit[] RaycastAll(Vector3 origin, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_RaycastAll"); return Q.Raycast(origin, direction, maxDistance, layerMask, queryTriggerInteraction, closest: false).ToArray(); }
+        public static RaycastHit[] RaycastAll(Vector3 origin, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_RaycastAll"); return Q.RaycastAll(origin, direction, maxDistance, layerMask, queryTriggerInteraction); }
 
         public static RaycastHit[] RaycastAll(Vector3 origin, Vector3 direction, float maxDistance, int layerMask) => RaycastAll(origin, direction, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -530,7 +530,7 @@ namespace UnityEngine
         // reports no error (6000.0 Scripting API), so the query, and the world preparation it
         // starts, never runs for it.
         public static int RaycastNonAlloc(Vector3 origin, Vector3 direction, RaycastHit[] results, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Internal_RaycastNonAlloc"); return results == null ? 0 :
-            Q.Fill(Q.Raycast(origin, direction, maxDistance, layerMask, queryTriggerInteraction, closest: false), results); }
+            Q.RaycastNonAlloc(origin, direction, results, maxDistance, layerMask, queryTriggerInteraction); }
 
         public static int RaycastNonAlloc(Vector3 origin, Vector3 direction, RaycastHit[] results, float maxDistance, int layerMask) => RaycastNonAlloc(origin, direction, results, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -540,10 +540,7 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ spheres
 
-        static List<RaycastHit> SphereCastHits(Vector3 origin, float radius, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction q, bool closest) =>
-            Q.Cast(B3.Proxy.Sphere, origin, origin, Quaternion.identity, radius, direction, maxDistance, layerMask, q, closest);
-
-        public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out RaycastHit hitInfo, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Query_SphereCast"); return Q.First(SphereCastHits(origin, radius, direction, maxDistance, layerMask, queryTriggerInteraction, true), out hitInfo); }
+        public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out RaycastHit hitInfo, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Query_SphereCast"); return Q.CastSingle(B3.Proxy.Sphere, origin, origin, Quaternion.identity, radius, direction, maxDistance, layerMask, queryTriggerInteraction, out hitInfo); }
 
         public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out RaycastHit hitInfo, float maxDistance, int layerMask) => SphereCast(origin, radius, direction, out hitInfo, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -552,7 +549,7 @@ namespace UnityEngine
         public static bool SphereCast(Vector3 origin, float radius, Vector3 direction, out RaycastHit hitInfo) => SphereCast(origin, radius, direction, out hitInfo, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static bool SphereCast(Ray ray, float radius, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            SphereCastHits(ray.origin, radius, ray.direction, maxDistance, layerMask, queryTriggerInteraction, true).Count > 0;
+            Q.CastSingle(B3.Proxy.Sphere, ray.origin, ray.origin, Quaternion.identity, radius, ray.direction, maxDistance, layerMask, queryTriggerInteraction, out _);
 
         public static bool SphereCast(Ray ray, float radius, float maxDistance, int layerMask) => SphereCast(ray, radius, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -570,7 +567,7 @@ namespace UnityEngine
         public static bool SphereCast(Ray ray, float radius, out RaycastHit hitInfo) => SphereCast(ray.origin, radius, ray.direction, out hitInfo, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static RaycastHit[] SphereCastAll(Vector3 origin, float radius, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            SphereCastHits(origin, radius, direction, maxDistance, layerMask, queryTriggerInteraction, false).ToArray();
+            Q.CastAll(B3.Proxy.Sphere, origin, origin, Quaternion.identity, radius, direction, maxDistance, layerMask, queryTriggerInteraction);
 
         public static RaycastHit[] SphereCastAll(Vector3 origin, float radius, Vector3 direction, float maxDistance, int layerMask) => SphereCastAll(origin, radius, direction, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -588,7 +585,7 @@ namespace UnityEngine
         public static RaycastHit[] SphereCastAll(Ray ray, float radius) => SphereCastAll(ray.origin, radius, ray.direction, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static int SphereCastNonAlloc(Vector3 origin, float radius, Vector3 direction, RaycastHit[] results, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            Q.Fill(SphereCastHits(origin, radius, direction, maxDistance, layerMask, queryTriggerInteraction, false), results);
+            Q.CastNonAlloc(B3.Proxy.Sphere, origin, origin, Quaternion.identity, radius, direction, results, maxDistance, layerMask, queryTriggerInteraction);
 
         public static int SphereCastNonAlloc(Vector3 origin, float radius, Vector3 direction, RaycastHit[] results, float maxDistance, int layerMask) => SphereCastNonAlloc(origin, radius, direction, results, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -605,20 +602,20 @@ namespace UnityEngine
 
         public static int SphereCastNonAlloc(Ray ray, float radius, RaycastHit[] results) => SphereCastNonAlloc(ray.origin, radius, ray.direction, results, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static Collider[] OverlapSphere(Vector3 position, float radius, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("OverlapSphere_Internal"); return Q.Overlap(B3.Proxy.Sphere, position, position, Quaternion.identity, radius, layerMask, queryTriggerInteraction).ToArray(); }
+        public static Collider[] OverlapSphere(Vector3 position, float radius, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("OverlapSphere_Internal"); return Q.OverlapArray(B3.Proxy.Sphere, position, position, Quaternion.identity, radius, layerMask, queryTriggerInteraction); }
 
         public static Collider[] OverlapSphere(Vector3 position, float radius, int layerMask) => OverlapSphere(position, radius, layerMask, QueryTriggerInteraction.UseGlobal);
 
         public static Collider[] OverlapSphere(Vector3 position, float radius) => OverlapSphere(position, radius, AllLayers, QueryTriggerInteraction.UseGlobal);
 
         public static int OverlapSphereNonAlloc(Vector3 position, float radius, Collider[] results, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            Q.Fill(Q.Overlap(B3.Proxy.Sphere, position, position, Quaternion.identity, radius, layerMask, queryTriggerInteraction), results);
+            Q.OverlapNonAlloc(B3.Proxy.Sphere, position, position, Quaternion.identity, radius, results, layerMask, queryTriggerInteraction);
 
         public static int OverlapSphereNonAlloc(Vector3 position, float radius, Collider[] results, int layerMask) => OverlapSphereNonAlloc(position, radius, results, layerMask, QueryTriggerInteraction.UseGlobal);
 
         public static int OverlapSphereNonAlloc(Vector3 position, float radius, Collider[] results) => OverlapSphereNonAlloc(position, radius, results, AllLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static bool CheckSphere(Vector3 position, float radius, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("CheckSphere_Internal"); return Q.Overlap(B3.Proxy.Sphere, position, position, Quaternion.identity, radius, layerMask, queryTriggerInteraction).Count > 0; }
+        public static bool CheckSphere(Vector3 position, float radius, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("CheckSphere_Internal"); return Q.CheckOverlap(B3.Proxy.Sphere, position, position, Quaternion.identity, radius, layerMask, queryTriggerInteraction); }
 
         public static bool CheckSphere(Vector3 position, float radius, int layerMask) => CheckSphere(position, radius, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -626,11 +623,8 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ capsules
 
-        static List<RaycastHit> CapsuleCastHits(Vector3 point1, Vector3 point2, float radius, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction q, bool closest) =>
-            Q.Cast(B3.Proxy.Capsule, point1, point2, Quaternion.identity, radius, direction, maxDistance, layerMask, q, closest);
-
         public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            CapsuleCastHits(point1, point2, radius, direction, maxDistance, layerMask, queryTriggerInteraction, true).Count > 0;
+            Q.CastSingle(B3.Proxy.Capsule, point1, point2, Quaternion.identity, radius, direction, maxDistance, layerMask, queryTriggerInteraction, out _);
 
         public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, float maxDistance, int layerMask) => CapsuleCast(point1, point2, radius, direction, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -638,7 +632,7 @@ namespace UnityEngine
 
         public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction) => CapsuleCast(point1, point2, radius, direction, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, out RaycastHit hitInfo, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Query_CapsuleCast"); return Q.First(CapsuleCastHits(point1, point2, radius, direction, maxDistance, layerMask, queryTriggerInteraction, true), out hitInfo); }
+        public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, out RaycastHit hitInfo, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Query_CapsuleCast"); return Q.CastSingle(B3.Proxy.Capsule, point1, point2, Quaternion.identity, radius, direction, maxDistance, layerMask, queryTriggerInteraction, out hitInfo); }
 
         public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, out RaycastHit hitInfo, float maxDistance, int layerMask) => CapsuleCast(point1, point2, radius, direction, out hitInfo, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -647,7 +641,7 @@ namespace UnityEngine
         public static bool CapsuleCast(Vector3 point1, Vector3 point2, float radius, Vector3 direction, out RaycastHit hitInfo) => CapsuleCast(point1, point2, radius, direction, out hitInfo, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static RaycastHit[] CapsuleCastAll(Vector3 point1, Vector3 point2, float radius, Vector3 direction, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            CapsuleCastHits(point1, point2, radius, direction, maxDistance, layerMask, queryTriggerInteraction, false).ToArray();
+            Q.CastAll(B3.Proxy.Capsule, point1, point2, Quaternion.identity, radius, direction, maxDistance, layerMask, queryTriggerInteraction);
 
         public static RaycastHit[] CapsuleCastAll(Vector3 point1, Vector3 point2, float radius, Vector3 direction, float maxDistance, int layerMask) => CapsuleCastAll(point1, point2, radius, direction, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -656,7 +650,7 @@ namespace UnityEngine
         public static RaycastHit[] CapsuleCastAll(Vector3 point1, Vector3 point2, float radius, Vector3 direction) => CapsuleCastAll(point1, point2, radius, direction, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static int CapsuleCastNonAlloc(Vector3 point1, Vector3 point2, float radius, Vector3 direction, RaycastHit[] results, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            Q.Fill(CapsuleCastHits(point1, point2, radius, direction, maxDistance, layerMask, queryTriggerInteraction, false), results);
+            Q.CastNonAlloc(B3.Proxy.Capsule, point1, point2, Quaternion.identity, radius, direction, results, maxDistance, layerMask, queryTriggerInteraction);
 
         public static int CapsuleCastNonAlloc(Vector3 point1, Vector3 point2, float radius, Vector3 direction, RaycastHit[] results, float maxDistance, int layerMask) => CapsuleCastNonAlloc(point1, point2, radius, direction, results, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -664,20 +658,20 @@ namespace UnityEngine
 
         public static int CapsuleCastNonAlloc(Vector3 point1, Vector3 point2, float radius, Vector3 direction, RaycastHit[] results) => CapsuleCastNonAlloc(point1, point2, radius, direction, results, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static Collider[] OverlapCapsule(Vector3 point0, Vector3 point1, float radius, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("OverlapCapsule_Internal"); return Q.Overlap(B3.Proxy.Capsule, point0, point1, Quaternion.identity, radius, layerMask, queryTriggerInteraction).ToArray(); }
+        public static Collider[] OverlapCapsule(Vector3 point0, Vector3 point1, float radius, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("OverlapCapsule_Internal"); return Q.OverlapArray(B3.Proxy.Capsule, point0, point1, Quaternion.identity, radius, layerMask, queryTriggerInteraction); }
 
         public static Collider[] OverlapCapsule(Vector3 point0, Vector3 point1, float radius, int layerMask) => OverlapCapsule(point0, point1, radius, layerMask, QueryTriggerInteraction.UseGlobal);
 
         public static Collider[] OverlapCapsule(Vector3 point0, Vector3 point1, float radius) => OverlapCapsule(point0, point1, radius, AllLayers, QueryTriggerInteraction.UseGlobal);
 
         public static int OverlapCapsuleNonAlloc(Vector3 point0, Vector3 point1, float radius, Collider[] results, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            Q.Fill(Q.Overlap(B3.Proxy.Capsule, point0, point1, Quaternion.identity, radius, layerMask, queryTriggerInteraction), results);
+            Q.OverlapNonAlloc(B3.Proxy.Capsule, point0, point1, Quaternion.identity, radius, results, layerMask, queryTriggerInteraction);
 
         public static int OverlapCapsuleNonAlloc(Vector3 point0, Vector3 point1, float radius, Collider[] results, int layerMask) => OverlapCapsuleNonAlloc(point0, point1, radius, results, layerMask, QueryTriggerInteraction.UseGlobal);
 
         public static int OverlapCapsuleNonAlloc(Vector3 point0, Vector3 point1, float radius, Collider[] results) => OverlapCapsuleNonAlloc(point0, point1, radius, results, AllLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static bool CheckCapsule(Vector3 start, Vector3 end, float radius, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("CheckCapsule_Internal"); return Q.Overlap(B3.Proxy.Capsule, start, end, Quaternion.identity, radius, layerMask, queryTriggerInteraction).Count > 0; }
+        public static bool CheckCapsule(Vector3 start, Vector3 end, float radius, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("CheckCapsule_Internal"); return Q.CheckOverlap(B3.Proxy.Capsule, start, end, Quaternion.identity, radius, layerMask, queryTriggerInteraction); }
 
         public static bool CheckCapsule(Vector3 start, Vector3 end, float radius, int layerMask) => CheckCapsule(start, end, radius, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -685,13 +679,10 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ boxes
 
-        static List<RaycastHit> BoxCastHits(Vector3 center, Vector3 halfExtents, Vector3 direction, Quaternion orientation, float maxDistance, int layerMask, QueryTriggerInteraction q, bool closest) =>
-            Q.Cast(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, direction, maxDistance, layerMask, q, closest);
-
         static Vector3 Abs(Vector3 v) => new Vector3(Mathf.Abs(v.x), Mathf.Abs(v.y), Mathf.Abs(v.z));
 
         public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            BoxCastHits(center, halfExtents, direction, orientation, maxDistance, layerMask, queryTriggerInteraction, true).Count > 0;
+            Q.CastSingle(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, direction, maxDistance, layerMask, queryTriggerInteraction, out _);
 
         public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, Quaternion orientation, float maxDistance, int layerMask) => BoxCast(center, halfExtents, direction, orientation, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -701,7 +692,7 @@ namespace UnityEngine
 
         public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction) => BoxCast(center, halfExtents, direction, Quaternion.identity, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, out RaycastHit hitInfo, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Query_BoxCast"); return Q.First(BoxCastHits(center, halfExtents, direction, orientation, maxDistance, layerMask, queryTriggerInteraction, true), out hitInfo); }
+        public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, out RaycastHit hitInfo, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { if (direction.sqrMagnitude > 0f) MainThreadCheck.Check("Query_BoxCast"); return Q.CastSingle(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, direction, maxDistance, layerMask, queryTriggerInteraction, out hitInfo); }
 
         public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, out RaycastHit hitInfo, Quaternion orientation, float maxDistance, int layerMask) => BoxCast(center, halfExtents, direction, out hitInfo, orientation, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -712,7 +703,7 @@ namespace UnityEngine
         public static bool BoxCast(Vector3 center, Vector3 halfExtents, Vector3 direction, out RaycastHit hitInfo) => BoxCast(center, halfExtents, direction, out hitInfo, Quaternion.identity, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static RaycastHit[] BoxCastAll(Vector3 center, Vector3 halfExtents, Vector3 direction, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            BoxCastHits(center, halfExtents, direction, orientation, maxDistance, layerMask, queryTriggerInteraction, false).ToArray();
+            Q.CastAll(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, direction, maxDistance, layerMask, queryTriggerInteraction);
 
         public static RaycastHit[] BoxCastAll(Vector3 center, Vector3 halfExtents, Vector3 direction, Quaternion orientation, float maxDistance, int layerMask) => BoxCastAll(center, halfExtents, direction, orientation, maxDistance, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -723,7 +714,7 @@ namespace UnityEngine
         public static RaycastHit[] BoxCastAll(Vector3 center, Vector3 halfExtents, Vector3 direction) => BoxCastAll(center, halfExtents, direction, Quaternion.identity, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
         public static int BoxCastNonAlloc(Vector3 center, Vector3 halfExtents, Vector3 direction, RaycastHit[] results, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("Mathf.Infinity")] float maxDistance, [Internal.DefaultValue("DefaultRaycastLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            Q.Fill(BoxCastHits(center, halfExtents, direction, orientation, maxDistance, layerMask, queryTriggerInteraction, false), results);
+            Q.CastNonAlloc(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, direction, results, maxDistance, layerMask, queryTriggerInteraction);
 
         public static int BoxCastNonAlloc(Vector3 center, Vector3 halfExtents, Vector3 direction, RaycastHit[] results, Quaternion orientation) => BoxCastNonAlloc(center, halfExtents, direction, results, orientation, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
@@ -733,7 +724,7 @@ namespace UnityEngine
 
         public static int BoxCastNonAlloc(Vector3 center, Vector3 halfExtents, Vector3 direction, RaycastHit[] results) => BoxCastNonAlloc(center, halfExtents, direction, results, Quaternion.identity, Mathf.Infinity, DefaultRaycastLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static Collider[] OverlapBox(Vector3 center, Vector3 halfExtents, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("OverlapBox_Internal"); return Q.Overlap(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, layerMask, queryTriggerInteraction).ToArray(); }
+        public static Collider[] OverlapBox(Vector3 center, Vector3 halfExtents, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("AllLayers")] int layerMask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("OverlapBox_Internal"); return Q.OverlapArray(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, layerMask, queryTriggerInteraction); }
 
         public static Collider[] OverlapBox(Vector3 center, Vector3 halfExtents, Quaternion orientation, int layerMask) => OverlapBox(center, halfExtents, orientation, layerMask, QueryTriggerInteraction.UseGlobal);
 
@@ -742,7 +733,7 @@ namespace UnityEngine
         public static Collider[] OverlapBox(Vector3 center, Vector3 halfExtents) => OverlapBox(center, halfExtents, Quaternion.identity, AllLayers, QueryTriggerInteraction.UseGlobal);
 
         public static int OverlapBoxNonAlloc(Vector3 center, Vector3 halfExtents, Collider[] results, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("AllLayers")] int mask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) =>
-            Q.Fill(Q.Overlap(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, mask, queryTriggerInteraction), results);
+            Q.OverlapNonAlloc(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, results, mask, queryTriggerInteraction);
 
         public static int OverlapBoxNonAlloc(Vector3 center, Vector3 halfExtents, Collider[] results, Quaternion orientation, int mask) => OverlapBoxNonAlloc(center, halfExtents, results, orientation, mask, QueryTriggerInteraction.UseGlobal);
 
@@ -750,7 +741,7 @@ namespace UnityEngine
 
         public static int OverlapBoxNonAlloc(Vector3 center, Vector3 halfExtents, Collider[] results) => OverlapBoxNonAlloc(center, halfExtents, results, Quaternion.identity, AllLayers, QueryTriggerInteraction.UseGlobal);
 
-        public static bool CheckBox(Vector3 center, Vector3 halfExtents, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("DefaultRaycastLayers")] int layermask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("CheckBox_Internal"); return Q.Overlap(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, layermask, queryTriggerInteraction).Count > 0; }
+        public static bool CheckBox(Vector3 center, Vector3 halfExtents, [Internal.DefaultValue("Quaternion.identity")] Quaternion orientation, [Internal.DefaultValue("DefaultRaycastLayers")] int layermask, [Internal.DefaultValue("QueryTriggerInteraction.UseGlobal")] QueryTriggerInteraction queryTriggerInteraction) { MainThreadCheck.Check("CheckBox_Internal"); return Q.CheckOverlap(B3.Proxy.Box, center, Abs(halfExtents), orientation, 0f, layermask, queryTriggerInteraction); }
 
         public static bool CheckBox(Vector3 center, Vector3 halfExtents, Quaternion orientation, int layerMask) => CheckBox(center, halfExtents, orientation, layerMask, QueryTriggerInteraction.UseGlobal);
 

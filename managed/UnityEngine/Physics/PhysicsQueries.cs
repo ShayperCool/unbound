@@ -184,6 +184,50 @@ namespace Unbound.Runtime
             return hit;
         }
 
+        static bool FirstHit(int count, float length, Vector3 direction, out RaycastHit hitInfo)
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var hit = ConvertedHit(i, length, direction);
+                if (hit.m_Collider != 0)
+                {
+                    hitInfo = hit;
+                    return true;
+                }
+            }
+            hitInfo = default;
+            return false;
+        }
+
+        static int FillHits(int count, float length, Vector3 direction, RaycastHit[] results)
+        {
+            int written = 0;
+            int limit = results.Length;
+            for (int i = 0; i < count && written < limit; i++)
+            {
+                var hit = ConvertedHit(i, length, direction);
+                if (hit.m_Collider != 0) results[written++] = hit;
+            }
+            return written;
+        }
+
+        static RaycastHit[] CollectArray(int count, float length, Vector3 direction)
+        {
+            if (count <= 0) return Array.Empty<RaycastHit>();
+            int valid = 0;
+            for (int i = 0; i < count; i++)
+                if (W.ColliderOf(s_Hits[i].Shape) != null) valid++;
+            if (valid == 0) return Array.Empty<RaycastHit>();
+            var result = new RaycastHit[valid];
+            int written = 0;
+            for (int i = 0; i < count && written < valid; i++)
+            {
+                var hit = ConvertedHit(i, length, direction);
+                if (hit.m_Collider != 0) result[written++] = hit;
+            }
+            return result;
+        }
+
         static List<RaycastHit> Collect(int count, float length, Vector3 direction)
         {
             var result = new List<RaycastHit>(count);
@@ -229,32 +273,43 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static List<RaycastHit> Raycast(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, bool closest) =>
-            Collect(ReadCast(true, default, origin, default, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest, false), Length(maxDistance), direction.normalized);
+        internal static RaycastHit[] RaycastAll(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers) =>
+            CollectArray(ReadCast(true, default, origin, default, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest: false, bounded: false), Length(maxDistance), direction.normalized);
+
+        internal static int RaycastNonAlloc(Vector3 origin, Vector3 direction, RaycastHit[] results, float maxDistance, int layerMask, QueryTriggerInteraction triggers)
+        {
+            int count = ReadCast(true, default, origin, default, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest: false, bounded: false);
+            return count > 0 ? FillHits(count, Length(maxDistance), direction.normalized, results) : 0;
+        }
 
         internal static bool RaycastSingle(Vector3 origin, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, out RaycastHit hitInfo)
         {
             int count = ReadCast(true, default, origin, default, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest: true, bounded: false);
-            if (count > 0)
-            {
-                float length = Length(maxDistance);
-                var normalized = direction.normalized;
-                for (int i = 0; i < count; i++)
-                {
-                    var hit = ConvertedHit(i, length, normalized);
-                    if (hit.m_Collider != 0)
-                    {
-                        hitInfo = hit;
-                        return true;
-                    }
-                }
-            }
+            if (count > 0) return FirstHit(count, Length(maxDistance), direction.normalized, out hitInfo);
             hitInfo = default;
             return false;
         }
 
         internal static List<RaycastHit> Cast(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, bool closest) =>
             Collect(ReadCast(false, kind, a, b, rotation, radius, direction, maxDistance, layerMask, triggers, closest, false), Length(maxDistance), direction.normalized);
+
+        internal static bool CastSingle(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers, out RaycastHit hitInfo)
+        {
+            int count = ReadCast(false, kind, a, b, rotation, radius, direction, maxDistance, layerMask, triggers, closest: true, bounded: false);
+            if (count > 0) return FirstHit(count, Length(maxDistance), direction.normalized, out hitInfo);
+            hitInfo = default;
+            return false;
+        }
+
+        internal static RaycastHit[] CastAll(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, Vector3 direction, float maxDistance, int layerMask, QueryTriggerInteraction triggers) =>
+            CollectArray(ReadCast(false, kind, a, b, rotation, radius, direction, maxDistance, layerMask, triggers, closest: false, bounded: false), Length(maxDistance), direction.normalized);
+
+        internal static int CastNonAlloc(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, Vector3 direction, RaycastHit[] results, float maxDistance, int layerMask, QueryTriggerInteraction triggers)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            int count = ReadCast(false, kind, a, b, rotation, radius, direction, maxDistance, layerMask, triggers, closest: false, bounded: false);
+            return count > 0 ? FillHits(count, Length(maxDistance), direction.normalized, results) : 0;
+        }
 
         /// <summary>The particle Collision module's world sweep: the closest hit of a sphere, without
         /// allocating once its hit buffer has grown. A sphere that starts inside a collider hits it
@@ -349,16 +404,44 @@ namespace Unbound.Runtime
             }
         }
 
-        internal static List<Collider> Overlap(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, int layerMask, QueryTriggerInteraction triggers)
+        internal static Collider[] OverlapArray(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, int layerMask, QueryTriggerInteraction triggers)
         {
             int count = ReadOverlap(kind, a, b, rotation, radius, layerMask, triggers, false);
-            var result = new List<Collider>(count);
+            if (count <= 0) return Array.Empty<Collider>();
+            int valid = 0;
             for (int i = 0; i < count; i++)
+                if (W.ColliderOf(s_Shapes[i]) != null) valid++;
+            if (valid == 0) return Array.Empty<Collider>();
+            var result = new Collider[valid];
+            int written = 0;
+            for (int i = 0; i < count && written < valid; i++)
             {
                 var collider = W.ColliderOf(s_Shapes[i]);
-                if (collider != null) result.Add(collider);
+                if (collider != null) result[written++] = collider;
             }
             return result;
+        }
+
+        internal static int OverlapNonAlloc(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, Collider[] results, int layerMask, QueryTriggerInteraction triggers)
+        {
+            if (results == null) throw new ArgumentNullException(nameof(results));
+            int count = ReadOverlap(kind, a, b, rotation, radius, layerMask, triggers, false);
+            int written = 0;
+            int limit = results.Length;
+            for (int i = 0; i < count && written < limit; i++)
+            {
+                var collider = W.ColliderOf(s_Shapes[i]);
+                if (collider != null) results[written++] = collider;
+            }
+            return written;
+        }
+
+        internal static bool CheckOverlap(B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, int layerMask, QueryTriggerInteraction triggers)
+        {
+            int count = ReadOverlap(kind, a, b, rotation, radius, layerMask, triggers, false);
+            for (int i = 0; i < count; i++)
+                if (W.ColliderOf(s_Shapes[i]) != null) return true;
+            return false;
         }
 
         internal static int BatchOverlap(PhysicsScene scene, B3.Proxy kind, Vector3 a, Vector3 b, Quaternion rotation, float radius, QueryParameters parameters, Collider[] results, int capacity)
@@ -411,30 +494,6 @@ namespace Unbound.Runtime
                     return Cast(B3.Proxy.Box, bounds.center, bounds.extents, Quaternion.identity, 0f, direction, maxDistance, layerMask, triggers, closest);
                 }
             }
-        }
-
-        // ------------------------------------------------------------------ result helpers
-
-        internal static bool First(List<RaycastHit> hits, out RaycastHit hit)
-        {
-            hit = hits.Count > 0 ? hits[0] : default;
-            return hits.Count > 0;
-        }
-
-        internal static int Fill(List<RaycastHit> hits, RaycastHit[] results)
-        {
-            if (results == null) throw new ArgumentNullException(nameof(results));
-            int n = Math.Min(hits.Count, results.Length);
-            for (int i = 0; i < n; i++) results[i] = hits[i];
-            return n;
-        }
-
-        internal static int Fill(List<Collider> colliders, Collider[] results)
-        {
-            if (results == null) throw new ArgumentNullException(nameof(results));
-            int n = Math.Min(colliders.Count, results.Length);
-            for (int i = 0; i < n; i++) results[i] = colliders[i];
-            return n;
         }
     }
 }
