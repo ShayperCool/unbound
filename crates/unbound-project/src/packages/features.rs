@@ -188,16 +188,9 @@ pub(super) fn feature_graph_requests(
     let mut by_name: BTreeMap<&str, &Package> = BTreeMap::new();
     for package in &resolution.packages {
         by_name.insert(package.name.as_str(), package);
-        if let Some(orig) = package.replaces.as_deref() {
-            by_name.insert(orig, package);
-        } else if let Some(orig) = package
-            .compat
-            .as_ref()
-            .map(|c| c.replaces.as_str())
-            .filter(|r| !r.is_empty())
-        {
-            by_name.entry(orig).or_insert(package);
-        }
+    }
+    for (orig, package) in super::types::effective_package_replaces(&resolution.packages) {
+        by_name.entry(orig).or_insert(package);
     }
     let mut reachable = BTreeSet::new();
     let mut requests = roots.to_vec();

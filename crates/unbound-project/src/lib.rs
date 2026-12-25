@@ -931,18 +931,24 @@ impl Project {
         builtin_shaders::release_revision(&self.install, self.version, text.as_deref())
     }
 
+    /// Virtual `Packages/<alias>/...` mappings for this project's resolved packages, respecting
+    /// collisions with actual resolved packages.
+    pub fn virtual_package_aliases(&self) -> Vec<(&str, &Package)> {
+        packages::virtual_package_aliases(&self.packages)
+    }
+
     /// Package `(name, root)` mappings for shader `#include "Packages/<name>/..."` resolution.
-    /// Includes each resolved package's own name plus, for replaced packages with
-    /// `virtualPathAlias == true`, the original `com.unity.*` package name pointing to the same root.
+    /// Includes each resolved package's own name plus, for `com.unbound.*` packages (replaced or
+    /// direct) with `virtualPathAlias == true`, the `com.unity.*` package name pointing to the
+    /// same root unless an actual resolved package already owns that name.
     pub fn shader_include_packages(&self) -> Vec<(String, PathBuf)> {
-        let mut out = Vec::with_capacity(self.packages.len());
+        let aliases = self.virtual_package_aliases();
+        let mut out = Vec::with_capacity(self.packages.len() + aliases.len());
         for p in &self.packages {
             out.push((p.name.clone(), p.root.clone()));
-            if p.virtual_path_alias()
-                && let Some(orig) = &p.replaces
-            {
-                out.push((orig.clone(), p.root.clone()));
-            }
+        }
+        for (alias, p) in aliases {
+            out.push((alias.to_owned(), p.root.clone()));
         }
         out
     }
@@ -1473,9 +1479,6 @@ impl Project {
         let mut asmdef_guid_aliases: Vec<(String, String)> = Vec::new();
         for p in &self.packages {
             package_versions.insert(p.name.clone(), p.version.clone());
-            if let Some(orig) = &p.replaces {
-                package_versions.insert(orig.clone(), p.compat_version_or_version().to_string());
-            }
             if let Some(compat) = &p.compat {
                 for (guid, rel_path) in &compat.asmdef_guid_map {
                     let rel_norm = rel_path.replace('\\', "/");
@@ -1485,6 +1488,11 @@ impl Project {
                     asmdef_guid_aliases.push((guid.to_ascii_lowercase(), target_vpath));
                 }
             }
+        }
+        for (orig, p) in packages::effective_package_replaces(&self.packages) {
+            package_versions
+                .entry(orig.to_string())
+                .or_insert_with(|| p.compat_version_or_version().to_string());
         }
         for (alias_name, alias_version) in &self.replaced_package_aliases {
             package_versions
@@ -3600,6 +3608,312 @@ mod tests {
                 .iter()
                 .any(|d| d == "ENABLE_UNITY_COLLECTIONS_CHECKS"),
             "Player compile mode must include ENABLE_UNITY_COLLECTIONS_CHECKS"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn direct_unbound_transitive_dep_registers_virtual_alias_and_respects_controls() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-direct-virtual-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let install = UnityInstall {
+            data: root.join("UnityEditor/Data"),
+            version: UnityVersion::new(6000, 0, 71),
+        };
+        std::fs::create_dir_all(install.builtin_packages_dir()).unwrap();
+
+        // Unbound store:
+        // - com.unbound.render-pipelines.universal replaces com.unity.render-pipelines.universal
+        //   and depends directly on com.unbound.render-pipelines.core.
+        // - com.unbound.render-pipelines.core declares compat.replaces = com.unity.render-pipelines.core
+        //   and virtualPathAlias = true.
+        let store = root.join("unbound-store");
+        let urp_root = store.join("com.unbound.render-pipelines.universal");
+        std::fs::create_dir_all(urp_root.join("Shaders")).unwrap();
+        std::fs::write(
+            urp_root.join("package.json"),
+            r#"{"name":"com.unbound.render-pipelines.universal","version":"17.0.3","dependencies":{"com.unbound.render-pipelines.core":"17.0.3"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            urp_root.join("unbound-compat.json"),
+            r#"{"schemaVersion":1,"replaces":"com.unity.render-pipelines.universal","compatVersion":"17.0.3","supportedVersions":">=17.0.0 <18.0.0","virtualPathAlias":true}"#,
+        )
+        .unwrap();
+
+        let core_root = store.join("com.unbound.render-pipelines.core");
+        std::fs::create_dir_all(core_root.join("ShaderLibrary")).unwrap();
+        std::fs::write(
+            core_root.join("package.json"),
+            r#"{"name":"com.unbound.render-pipelines.core","version":"17.0.3"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            core_root.join("unbound-compat.json"),
+            r#"{"schemaVersion":1,"replaces":"com.unity.render-pipelines.core","compatVersion":"17.0.3","supportedVersions":">=17.0.0 <18.0.0","virtualPathAlias":true}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            core_root.join("ShaderLibrary/Common.hlsl"),
+            "// from unbound core\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core_root.join("ShaderLibrary/Common.hlsl.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core_root.join("ShaderLibrary/OnlyInUnbound.hlsl"),
+            "// only in unbound\n",
+        )
+        .unwrap();
+        std::fs::write(
+            core_root.join("ShaderLibrary/OnlyInUnbound.hlsl.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\n",
+        )
+        .unwrap();
+
+        // Project has ONLY com.unity.render-pipelines.universal in manifest.json
+        // (no packages-lock.json, no com.unity.render-pipelines.core).
+        let project_root = root.join("Project");
+        std::fs::create_dir_all(project_root.join("Assets/Scripts")).unwrap();
+        std::fs::create_dir_all(project_root.join("Packages")).unwrap();
+        std::fs::create_dir_all(project_root.join("ProjectSettings")).unwrap();
+        std::fs::write(
+            project_root.join("Packages/manifest.json"),
+            r#"{"dependencies":{"com.unity.render-pipelines.universal":"17.0.3"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join("Assets/Scripts/Game.asmdef"),
+            r#"{
+                "name": "Game",
+                "versionDefines": [
+                    {"name": "com.unity.render-pipelines.core", "expression": "17.0.0", "define": "HAS_SRP_CORE_17"},
+                    {"name": "com.unity.render-pipelines.core", "expression": "[17.0.3,17.0.3]", "define": "IS_SRP_CORE_17_0_3"},
+                    {"name": "com.unity.render-pipelines.core", "expression": "[17.0.1,17.0.1]", "define": "IS_SRP_CORE_17_0_1"}
+                ]
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project_root.join("Assets/Scripts/Game.cs"),
+            "public class Game {}\n",
+        )
+        .unwrap();
+
+        let version = install.version;
+        let policy = PackagePolicy {
+            provider: PackageProvider::Unbound,
+            overrides: BTreeMap::new(),
+            unbound_package_dirs: vec![store.clone()],
+        };
+        let resolution = packages::resolve_with_policy(
+            &project_root,
+            &install,
+            unbound_compat::PackageResolutionRules::default(),
+            &policy,
+        )
+        .unwrap();
+        assert!(resolution.unreplaced_unity.is_empty());
+
+        // Direct transitive dependency preserves replaces == None (for check_direct invariant).
+        let resolved_core = resolution
+            .packages
+            .iter()
+            .find(|p| p.name == "com.unbound.render-pipelines.core")
+            .expect("com.unbound.render-pipelines.core must resolve transitively");
+        assert_eq!(resolved_core.replaces, None);
+        assert!(resolved_core.virtual_path_alias());
+
+        let make_project = |pkgs: Vec<Package>| Project {
+            root: project_root.clone(),
+            assets: project_root.join("Assets"),
+            packages_root: project_root.clone(),
+            library_redirect: None,
+            open_options: OpenOptions::default(),
+            version,
+            profile: Profile::for_version(version).unwrap(),
+            install: install.clone(),
+            settings: Settings::default(),
+            packages: pkgs,
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: policy.clone(),
+            unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let project = make_project(resolution.packages.clone());
+
+        // 1. shader_include_packages() maps com.unity.render-pipelines.core -> core_root.
+        let shader_pkgs = project.shader_include_packages();
+        assert!(
+            shader_pkgs
+                .iter()
+                .any(|(n, r)| n == "com.unity.render-pipelines.core" && r == &core_root),
+            "expected com.unity.render-pipelines.core alias in shader_include_packages, got {shader_pkgs:?}"
+        );
+
+        // 2. AssetDb resolves Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl.
+        let db = project.asset_db();
+        let common = db
+            .by_path("Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl")
+            .expect("AssetDb must resolve virtual alias for direct com.unbound.* dependency");
+        assert_eq!(common.file, core_root.join("ShaderLibrary/Common.hlsl"));
+        assert_eq!(
+            db.alias_paths_for_path(
+                "Packages/com.unbound.render-pipelines.core/ShaderLibrary/Common.hlsl"
+            ),
+            vec!["Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl".to_string()]
+        );
+
+        // 3. script_graph package_versions fires versionDefines for com.unity.render-pipelines.core.
+        let graph = project
+            .script_graph(unbound_compat::CompileMode::Player, "Standalone")
+            .unwrap();
+        let game = graph
+            .assemblies
+            .iter()
+            .find(|a| a.name == "Game")
+            .expect("Game assembly");
+        assert!(
+            game.defines.iter().any(|d| d == "HAS_SRP_CORE_17"),
+            "com.unity.render-pipelines.core versionDefine must fire for direct com.unbound.* dep, got {:?}",
+            game.defines
+        );
+        assert!(
+            game.defines.iter().any(|d| d == "IS_SRP_CORE_17_0_3"),
+            "compatVersion 17.0.3 must be exposed to versionDefines"
+        );
+
+        // Control 1: If an actual com.unity.render-pipelines.core package IS present in
+        // resolution.packages, the direct com.unbound.* package must NOT overwrite/shadow it
+        // in either package order.
+        let unity_core_root = root.join("unity-core");
+        std::fs::create_dir_all(unity_core_root.join("ShaderLibrary")).unwrap();
+        std::fs::write(
+            unity_core_root.join("package.json"),
+            r#"{"name":"com.unity.render-pipelines.core","version":"17.0.1"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            unity_core_root.join("ShaderLibrary/Common.hlsl"),
+            "// from unity core\n",
+        )
+        .unwrap();
+        std::fs::write(
+            unity_core_root.join("ShaderLibrary/Common.hlsl.meta"),
+            "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\n",
+        )
+        .unwrap();
+        let unity_core_pkg = Package {
+            name: "com.unity.render-pipelines.core".into(),
+            version: "17.0.1".into(),
+            source: PackageSource::Registry,
+            root: unity_core_root.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        };
+        for pkgs in [
+            vec![resolved_core.clone(), unity_core_pkg.clone()],
+            vec![unity_core_pkg.clone(), resolved_core.clone()],
+        ] {
+            let colliding = make_project(pkgs);
+            let shader_matches: Vec<_> = colliding
+                .shader_include_packages()
+                .into_iter()
+                .filter(|(n, _)| n == "com.unity.render-pipelines.core")
+                .collect();
+            assert_eq!(
+                shader_matches,
+                vec![(
+                    "com.unity.render-pipelines.core".to_string(),
+                    unity_core_root.clone()
+                )],
+                "actual com.unity.* package must not be shadowed in shader_include_packages"
+            );
+
+            let db_col = colliding.asset_db();
+            let resolved_common = db_col
+                .by_path("Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl")
+                .expect("actual unity package asset must resolve");
+            assert_eq!(
+                resolved_common.file,
+                unity_core_root.join("ShaderLibrary/Common.hlsl")
+            );
+            assert!(
+                db_col
+                    .by_path(
+                        "Packages/com.unity.render-pipelines.core/ShaderLibrary/OnlyInUnbound.hlsl"
+                    )
+                    .is_none(),
+                "direct com.unbound.* package must not leak virtual alias paths onto actual com.unity.* package"
+            );
+            assert!(
+                db_col
+                    .alias_paths_for_path(
+                        "Packages/com.unbound.render-pipelines.core/ShaderLibrary/Common.hlsl"
+                    )
+                    .is_empty()
+            );
+
+            let graph_col = colliding
+                .script_graph(unbound_compat::CompileMode::Player, "Standalone")
+                .unwrap();
+            let game_col = graph_col
+                .assemblies
+                .iter()
+                .find(|a| a.name == "Game")
+                .unwrap();
+            assert!(
+                game_col.defines.iter().any(|d| d == "IS_SRP_CORE_17_0_1"),
+                "actual com.unity.* package version 17.0.1 must win in versionDefines"
+            );
+            assert!(
+                !game_col.defines.iter().any(|d| d == "IS_SRP_CORE_17_0_3"),
+                "direct com.unbound.* compatVersion must not overwrite actual com.unity.* version"
+            );
+        }
+
+        // Control 2: If virtualPathAlias is false, no virtual path alias is registered for the
+        // direct com.unbound.* dependency.
+        let mut core_no_alias = resolved_core.clone();
+        core_no_alias.compat.as_mut().unwrap().virtual_path_alias = false;
+        assert!(!core_no_alias.virtual_path_alias());
+        let no_alias_project = make_project(vec![core_no_alias]);
+        assert!(
+            !no_alias_project
+                .shader_include_packages()
+                .iter()
+                .any(|(n, _)| n == "com.unity.render-pipelines.core"),
+            "virtualPathAlias: false must not emit shader include alias"
+        );
+        let db_no_alias = no_alias_project.asset_db();
+        assert!(
+            db_no_alias
+                .by_path("Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl")
+                .is_none(),
+            "virtualPathAlias: false must not resolve virtual path in AssetDb"
+        );
+        assert!(
+            db_no_alias
+                .alias_paths_for_path(
+                    "Packages/com.unbound.render-pipelines.core/ShaderLibrary/Common.hlsl"
+                )
+                .is_empty()
         );
 
         let _ = std::fs::remove_dir_all(&root);

@@ -616,10 +616,11 @@ pub(super) fn resolve_inner(
                     }
                     missing_reason = Some(effective_reason);
                 }
-                if resolution.packages.iter().any(|p| {
-                    p.replaces.as_deref() == Some(name.as_str())
-                        || p.compat.as_ref().is_some_and(|c| c.replaces == name)
-                }) {
+                if resolution
+                    .packages
+                    .iter()
+                    .any(|p| p.effective_replaces() == Some(name.as_str()))
+                {
                     continue;
                 }
             }

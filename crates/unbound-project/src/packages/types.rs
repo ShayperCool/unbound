@@ -3,7 +3,7 @@ use crate::semver;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -80,19 +80,125 @@ impl Package {
             .unwrap_or(&self.version)
     }
 
-    /// Whether `Packages/<replaces>/...` should alias to this package's root.
-    pub fn virtual_path_alias(&self) -> bool {
-        self.replaces.is_some()
-            && self
-                .compat
-                .as_ref()
-                .is_some_and(|compat| compat.virtual_path_alias)
+    /// Original `com.unity.*` package name this package represents: `self.replaces` when resolved
+    /// as a transparent replacement, or non-empty `compat.replaces` when resolved as a direct
+    /// `com.unbound.*` dependency (excluding self-references).
+    pub fn effective_replaces(&self) -> Option<&str> {
+        self.replaces
+            .as_deref()
+            .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case(&self.name))
+            .or_else(|| {
+                self.compat
+                    .as_ref()
+                    .map(|compat| compat.replaces.as_str())
+                    .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case(&self.name))
+            })
     }
 
-    /// Whether this package is `name` directly or transparently replaces `name`.
-    pub fn matches_name(&self, name: &str) -> bool {
-        self.name == name || self.replaces.as_deref() == Some(name)
+    /// Target `com.unity.*` package name for `Packages/<alias>/...` virtual path aliasing when
+    /// `compat.virtual_path_alias == true` and an effective replacement name is declared.
+    ///
+    /// Prefer [`Self::virtual_alias_in`] or [`virtual_package_aliases`] when the full resolved
+    /// package slice is available so a direct `com.unbound.*` dependency never shadows an actual
+    /// resolved package with that name.
+    pub fn virtual_alias_name(&self) -> Option<&str> {
+        let compat = self.compat.as_ref()?;
+        if !compat.virtual_path_alias {
+            return None;
+        }
+        self.effective_replaces()
     }
+
+    /// Returns this package's `Packages/<alias>/...` virtual alias target when
+    /// `compat.virtual_path_alias == true` and no package in `packages` already owns that exact
+    /// package name (case-insensitive).
+    pub fn virtual_alias_in(&self, packages: &[Package]) -> Option<&str> {
+        let alias = self.virtual_alias_name()?;
+        if packages
+            .iter()
+            .any(|other| other.name.eq_ignore_ascii_case(alias))
+        {
+            return None;
+        }
+        Some(alias)
+    }
+
+    /// Whether `Packages/<alias>/...` should alias to this package's root.
+    pub fn virtual_path_alias(&self) -> bool {
+        self.virtual_alias_name().is_some()
+    }
+
+    /// Whether this package is `name` directly or represents `name` via `replaces` / `compat.replaces`.
+    pub fn matches_name(&self, name: &str) -> bool {
+        self.name == name || self.effective_replaces() == Some(name)
+    }
+
+    /// Resolves the package owning `Packages/<pkg_name>/...`: matches an exact package `name`
+    /// first (case-insensitive), then falls back to virtual path aliases (preferring explicit
+    /// `replaces` over direct `com.unbound.*` packages, with zero allocations).
+    pub fn find_for_virtual_path<'a>(
+        packages: &'a [Package],
+        pkg_name: &str,
+    ) -> Option<&'a Package> {
+        if let Some(exact) = packages
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(pkg_name))
+        {
+            return Some(exact);
+        }
+        for only_explicit_replaces in [true, false] {
+            if let Some(pkg) = packages.iter().find(|p| {
+                p.replaces.is_some() == only_explicit_replaces
+                    && p.virtual_alias_name()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(pkg_name))
+            }) {
+                return Some(pkg);
+            }
+        }
+        None
+    }
+}
+
+fn collect_package_aliases<'a>(
+    packages: &'a [Package],
+    extract: impl Fn(&'a Package) -> Option<&'a str>,
+) -> Vec<(&'a str, &'a Package)> {
+    let mut seen: HashSet<String> = packages
+        .iter()
+        .map(|p| p.name.to_ascii_lowercase())
+        .collect();
+    let mut out = Vec::new();
+    for only_explicit_replaces in [true, false] {
+        for pkg in packages {
+            if pkg.replaces.is_some() != only_explicit_replaces {
+                continue;
+            }
+            if let Some(alias) = extract(pkg)
+                && seen.insert(alias.to_ascii_lowercase())
+            {
+                out.push((alias, pkg));
+            }
+        }
+    }
+    out
+}
+
+/// Returns deduplicated `(unity_name, package)` pairs for every resolved package that represents
+/// a `com.unity.*` package (via `replaces` or `compat.replaces`), excluding names already owned
+/// by an actual package in `packages` (case-insensitive).
+///
+/// Packages with an explicit `replaces` take precedence over direct `com.unbound.*` packages.
+pub fn effective_package_replaces(packages: &[Package]) -> Vec<(&str, &Package)> {
+    collect_package_aliases(packages, Package::effective_replaces)
+}
+
+/// Returns deduplicated `(alias_name, package)` pairs for every resolved package that provides a
+/// `Packages/<alias_name>/...` virtual path alias (`compat.virtual_path_alias == true`), excluding
+/// names already owned by an actual package in `packages` (case-insensitive).
+///
+/// Packages with an explicit `replaces` take precedence over direct `com.unbound.*` packages.
+pub fn virtual_package_aliases(packages: &[Package]) -> Vec<(&str, &Package)> {
+    collect_package_aliases(packages, Package::virtual_alias_name)
 }
 
 /// A non-module `com.unity.*` package that required `PackageProvider::Unbound` (globally or via
@@ -237,6 +343,14 @@ pub struct Resolution {
     /// duplicating assemblies.
     pub replaced_package_aliases: BTreeMap<String, String>,
     pub feature_lock: FeatureLock,
+}
+
+impl Resolution {
+    /// Virtual `Packages/<alias>/...` mappings for this resolution, respecting collisions with
+    /// actual resolved packages.
+    pub fn virtual_package_aliases(&self) -> Vec<(&str, &Package)> {
+        virtual_package_aliases(&self.packages)
+    }
 }
 
 /// Formats a clear diagnostic error for unreplaced `com.unity.*` packages.

@@ -1014,35 +1014,33 @@ impl AssetDb {
         self.guid_aliases.clear();
         self.aliases_by_index.clear();
         self.path_prefix_aliases.clear();
+        for (orig, package) in crate::packages::virtual_package_aliases(packages) {
+            let from_lower = format!("packages/{}", orig.to_ascii_lowercase());
+            let to_lower = format!("packages/{}", package.name.to_ascii_lowercase());
+            if !self
+                .path_prefix_aliases
+                .iter()
+                .any(|alias| alias.from_lower == from_lower)
+            {
+                self.path_prefix_aliases.push(PathPrefixAlias {
+                    from_lower,
+                    to_lower: to_lower.clone(),
+                    from_display: format!("Packages/{orig}"),
+                });
+            }
+            if let Some(&root_idx) = self.by_path.get(&to_lower) {
+                let orig_root_guid = package_root_guid(orig);
+                if !self.by_guid.contains_key(&orig_root_guid)
+                    && !self.guid_aliases.contains_key(&orig_root_guid)
+                {
+                    self.guid_aliases.insert(orig_root_guid, root_idx);
+                }
+            }
+        }
         for package in packages {
             let Some(compat) = &package.compat else {
                 continue;
             };
-            if package.virtual_path_alias()
-                && let Some(orig) = &package.replaces
-            {
-                let from_lower = format!("packages/{}", orig.to_ascii_lowercase());
-                let to_lower = format!("packages/{}", package.name.to_ascii_lowercase());
-                if !self
-                    .path_prefix_aliases
-                    .iter()
-                    .any(|alias| alias.from_lower == from_lower)
-                {
-                    self.path_prefix_aliases.push(PathPrefixAlias {
-                        from_lower,
-                        to_lower: to_lower.clone(),
-                        from_display: format!("Packages/{orig}"),
-                    });
-                }
-                if let Some(&root_idx) = self.by_path.get(&to_lower) {
-                    let orig_root_guid = package_root_guid(orig);
-                    if !self.by_guid.contains_key(&orig_root_guid)
-                        && !self.guid_aliases.contains_key(&orig_root_guid)
-                    {
-                        self.guid_aliases.insert(orig_root_guid, root_idx);
-                    }
-                }
-            }
             for (guid_str, rel_path) in compat.guid_map.iter().chain(compat.asmdef_guid_map.iter())
             {
                 let Some(alias_guid) = Guid::parse(guid_str) else {

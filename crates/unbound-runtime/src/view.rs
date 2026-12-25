@@ -228,13 +228,11 @@ pub fn build(project: &Project) -> Result<PathBuf> {
         if !target.exists() {
             link(&package.root, &target)?;
         }
-        if package.virtual_path_alias()
-            && let Some(orig) = &package.replaces
-        {
-            let alias_target = packages.join(orig);
-            if !alias_target.exists() {
-                link(&package.root, &alias_target)?;
-            }
+    }
+    for (orig, package) in project.virtual_package_aliases() {
+        let alias_target = packages.join(orig);
+        if !alias_target.exists() {
+            link(&package.root, &alias_target)?;
         }
     }
     // Preserve literal directory names for embedded packages inside Packages/ (for example
@@ -1437,6 +1435,126 @@ mod tests {
             "from-unity"
         );
         assert!(!view2.join("Packages/com.unbound.sample").exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn project_view_direct_unbound_virtual_alias_and_controls() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-view-direct-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("Project");
+        let unbound_core = base.join("store/com.unbound.render-pipelines.core");
+        let unity_core = base.join("cache/com.unity.render-pipelines.core");
+        std::fs::create_dir_all(root.join("Assets")).unwrap();
+        std::fs::create_dir_all(root.join("Packages")).unwrap();
+        std::fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        std::fs::create_dir_all(unbound_core.join("ShaderLibrary")).unwrap();
+        std::fs::create_dir_all(unity_core.join("ShaderLibrary")).unwrap();
+        std::fs::write(
+            unbound_core.join("ShaderLibrary/Common.hlsl"),
+            "// from-unbound-core",
+        )
+        .unwrap();
+        std::fs::write(
+            unity_core.join("ShaderLibrary/Common.hlsl"),
+            "// from-unity-core",
+        )
+        .unwrap();
+
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let make_project = |packages: Vec<Package>| Project {
+            root: root.clone(),
+            assets: root.join("Assets"),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: base.join("install/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages,
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
+            replaced_package_aliases: Default::default(),
+            package_feature_lock: Default::default(),
+        };
+
+        let direct_unbound = Package {
+            name: "com.unbound.render-pipelines.core".into(),
+            version: "17.0.3".into(),
+            source: PackageSource::Unbound,
+            root: unbound_core.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: Some("17.0.3".into()),
+            compat: Some(unbound_project::UnboundCompat {
+                schema_version: 1,
+                replaces: "com.unity.render-pipelines.core".into(),
+                compat_version: "17.0.3".into(),
+                supported_versions: ">=17.0.0 <18.0.0".into(),
+                virtual_path_alias: true,
+                asmdef_guid_map: Default::default(),
+                guid_map: Default::default(),
+            }),
+        };
+
+        // Main case: direct com.unbound.* dep with virtualPathAlias: true creates the symlink.
+        let view = build(&make_project(vec![direct_unbound.clone()])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                view.join("Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl")
+            )
+            .unwrap(),
+            "// from-unbound-core"
+        );
+
+        // Control 1: actual com.unity.* package wins even when listed AFTER direct com.unbound.*.
+        let actual_unity = Package {
+            name: "com.unity.render-pipelines.core".into(),
+            version: "17.0.1".into(),
+            source: PackageSource::Registry,
+            root: unity_core.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        };
+        let view_col = build(&make_project(vec![direct_unbound.clone(), actual_unity])).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(
+                view_col.join("Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl")
+            )
+            .unwrap(),
+            "// from-unity-core"
+        );
+
+        // Control 2: virtualPathAlias: false does not create the Packages/com.unity.* symlink.
+        let mut no_alias = direct_unbound;
+        no_alias.compat.as_mut().unwrap().virtual_path_alias = false;
+        let view_no_alias = build(&make_project(vec![no_alias])).unwrap();
+        assert!(
+            !view_no_alias
+                .join("Packages/com.unity.render-pipelines.core")
+                .exists()
+        );
+        assert!(
+            view_no_alias
+                .join("Packages/com.unbound.render-pipelines.core/ShaderLibrary/Common.hlsl")
+                .is_file()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -34,10 +34,8 @@ pub(crate) const ESSENTIAL_PROJECT_SETTINGS_FILES: &[&str] = &[
 pub(crate) fn resolve_unity_source_path(project: &Project, unity_path: &str) -> PathBuf {
     if let Some(rest) = unity_path.strip_prefix("Packages/")
         && let Some((pkg_name, rel)) = rest.split_once('/')
-        && let Some(pkg) = project.packages.iter().find(|p| {
-            p.name == pkg_name
-                || (p.virtual_path_alias() && p.replaces.as_deref() == Some(pkg_name))
-        })
+        && let Some(pkg) =
+            unbound_project::Package::find_for_virtual_path(&project.packages, pkg_name)
     {
         return pkg.root.join(rel);
     }
@@ -192,5 +190,96 @@ mod tests {
         );
         assert!(is_editor_path(Path::new("Assets/Scripts/Editor/Foo.cs")));
         assert!(!is_editor_path(Path::new("Assets/Scripts/Runtime/Foo.cs")));
+    }
+
+    #[test]
+    fn resolve_unity_source_path_direct_unbound_virtual_alias_and_controls() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-pack-direct-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let root = base.join("Project");
+        let unbound_core = base.join("store/com.unbound.render-pipelines.core");
+        let unity_core = base.join("cache/com.unity.render-pipelines.core");
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let make_project = |packages: Vec<unbound_project::Package>| Project {
+            root: root.clone(),
+            assets: root.join("Assets"),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: base.join("install/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages,
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let direct_unbound = unbound_project::Package {
+            name: "com.unbound.render-pipelines.core".into(),
+            version: "17.0.3".into(),
+            source: unbound_project::PackageSource::Unbound,
+            root: unbound_core.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: Some("17.0.3".into()),
+            compat: Some(unbound_project::UnboundCompat {
+                schema_version: 1,
+                replaces: "com.unity.render-pipelines.core".into(),
+                compat_version: "17.0.3".into(),
+                supported_versions: ">=17.0.0 <18.0.0".into(),
+                virtual_path_alias: true,
+                asmdef_guid_map: BTreeMap::new(),
+                guid_map: BTreeMap::new(),
+            }),
+        };
+
+        let query = "Packages/com.unity.render-pipelines.core/ShaderLibrary/Common.hlsl";
+
+        // Main case: direct com.unbound.* dep resolves virtual path alias.
+        let project = make_project(vec![direct_unbound.clone()]);
+        assert_eq!(
+            resolve_unity_source_path(&project, query),
+            unbound_core.join("ShaderLibrary/Common.hlsl")
+        );
+
+        // Control 1: actual com.unity.* package wins even when placed AFTER direct com.unbound.*.
+        let actual_unity = unbound_project::Package {
+            name: "com.unity.render-pipelines.core".into(),
+            version: "17.0.1".into(),
+            source: unbound_project::PackageSource::Registry,
+            root: unity_core.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        };
+        let colliding = make_project(vec![direct_unbound.clone(), actual_unity]);
+        assert_eq!(
+            resolve_unity_source_path(&colliding, query),
+            unity_core.join("ShaderLibrary/Common.hlsl")
+        );
+
+        // Control 2: virtualPathAlias: false does not resolve via the alias.
+        let mut no_alias = direct_unbound;
+        no_alias.compat.as_mut().unwrap().virtual_path_alias = false;
+        let project_no_alias = make_project(vec![no_alias]);
+        assert_eq!(
+            resolve_unity_source_path(&project_no_alias, query),
+            root.join(query)
+        );
     }
 }

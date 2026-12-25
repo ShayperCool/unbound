@@ -304,6 +304,35 @@ impl Project {
                 feed(&mut hasher, alias_ver);
             }
         }
+        let mut effective_replaces: Vec<(&str, &str, &str)> =
+            crate::packages::effective_package_replaces(&self.packages)
+                .into_iter()
+                .map(|(orig, p)| (orig, p.name.as_str(), p.compat_version_or_version()))
+                .collect();
+        effective_replaces.sort();
+        if !effective_replaces.is_empty() {
+            feed(&mut hasher, "effective_replaces");
+            hasher.update(&(effective_replaces.len() as u64).to_le_bytes());
+            for (orig, name, compat_ver) in &effective_replaces {
+                feed(&mut hasher, orig);
+                feed(&mut hasher, name);
+                feed(&mut hasher, compat_ver);
+            }
+        }
+        let mut virtual_aliases: Vec<(&str, &str)> = self
+            .virtual_package_aliases()
+            .into_iter()
+            .map(|(alias, p)| (alias, p.name.as_str()))
+            .collect();
+        virtual_aliases.sort();
+        if !virtual_aliases.is_empty() {
+            feed(&mut hasher, "virtual_aliases");
+            hasher.update(&(virtual_aliases.len() as u64).to_le_bytes());
+            for (alias, name) in &virtual_aliases {
+                feed(&mut hasher, alias);
+                feed(&mut hasher, name);
+            }
+        }
         hasher.finalize().to_hex().to_string()
     }
 

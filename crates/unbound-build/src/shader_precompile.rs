@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 30;
+const PRECOMPILE_CACHE_VERSION: u32 = 31;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -537,6 +537,11 @@ impl ProjectShaderScan {
         let mut wanted_shader_names = BTreeSet::new();
         let mut include_files: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut compute_by_key: BTreeMap<String, (PathBuf, Vec<u8>)> = BTreeMap::new();
+        let virtual_aliases: HashMap<&str, &str> = project
+            .virtual_package_aliases()
+            .into_iter()
+            .map(|(alias, pkg)| (pkg.name.as_str(), alias))
+            .collect();
 
         let mut scan_roots: Vec<(&Path, ScanRootKind<'_>)> = Vec::new();
         scan_roots.push((project.assets.as_path(), ScanRootKind::Assets));
@@ -649,9 +654,7 @@ impl ProjectShaderScan {
                                 let rel_norm = rel.to_string_lossy().replace('\\', "/");
                                 let key = format!("Packages/{}/{rel_norm}", pkg.name);
                                 compute_by_key.insert(key, (path.to_path_buf(), bytes.clone()));
-                                if pkg.virtual_path_alias()
-                                    && let Some(orig) = &pkg.replaces
-                                {
+                                if let Some(orig) = virtual_aliases.get(pkg.name.as_str()) {
                                     let alias_key = format!("Packages/{orig}/{rel_norm}");
                                     compute_by_key
                                         .entry(alias_key)
@@ -932,6 +935,13 @@ pub fn precompile_project_shaders(
         cache_hasher.update(b"\0");
     }
     hash_collected_shader_includes(&mut cache_hasher, &scan.include_files);
+    cache_hasher.update(b"pkg_includes\0");
+    for (name, root) in project.shader_include_packages() {
+        cache_hasher.update(name.as_bytes());
+        cache_hasher.update(b"=");
+        cache_hasher.update(root.to_string_lossy().as_bytes());
+        cache_hasher.update(b"\0");
+    }
 
     for name in &closed_shaders {
         let Some(path) = index.path_of(name).cloned() else {
@@ -5560,6 +5570,151 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         );
         assert!(mat_usage.contains_key("Custom/TestOne"));
         assert!(instanced.contains("Custom/TestOne"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn project_shader_scan_direct_unbound_virtual_alias_and_controls() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound-shader-scan-direct-alias-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("Project");
+        let unbound_core = tmp.join("store/com.unbound.render-pipelines.core");
+        let unity_core = tmp.join("cache/com.unity.render-pipelines.core");
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(unbound_core.join("Shaders")).unwrap();
+        fs::create_dir_all(unity_core.join("Shaders")).unwrap();
+        fs::write(
+            unbound_core.join("Shaders/CoreHelper.compute"),
+            "// unbound\n#pragma kernel CSMain\n",
+        )
+        .unwrap();
+        fs::write(
+            unbound_core.join("Shaders/OnlyInUnbound.compute"),
+            "// only-unbound\n#pragma kernel CSMain\n",
+        )
+        .unwrap();
+        fs::write(
+            unity_core.join("Shaders/CoreHelper.compute"),
+            "// unity\n#pragma kernel CSMain\n",
+        )
+        .unwrap();
+
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        let make_project = |packages: Vec<unbound_project::Package>| Project {
+            root: root.clone(),
+            assets: root.join("Assets"),
+            packages_root: root.clone(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: tmp.join("install/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages,
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
+            package_feature_lock: Default::default(),
+        };
+
+        let direct_unbound = unbound_project::Package {
+            name: "com.unbound.render-pipelines.core".into(),
+            version: "17.0.3".into(),
+            source: unbound_project::PackageSource::Unbound,
+            root: unbound_core.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: Some("17.0.3".into()),
+            compat: Some(unbound_project::UnboundCompat {
+                schema_version: 1,
+                replaces: "com.unity.render-pipelines.core".into(),
+                compat_version: "17.0.3".into(),
+                supported_versions: ">=17.0.0 <18.0.0".into(),
+                virtual_path_alias: true,
+                asmdef_guid_map: BTreeMap::new(),
+                guid_map: BTreeMap::new(),
+            }),
+        };
+
+        // Main case: direct com.unbound.* dep registers compute shader virtual alias.
+        let scan = ProjectShaderScan::scan(
+            &make_project(vec![direct_unbound.clone()]),
+            &[],
+            &[],
+            None,
+            &[],
+            false,
+        );
+        let aliased = scan
+            .compute_files
+            .iter()
+            .find(|(k, _, _)| {
+                k == "Packages/com.unity.render-pipelines.core/Shaders/CoreHelper.compute"
+            })
+            .expect("compute shader virtual alias must be registered for direct com.unbound.* dep");
+        assert_eq!(aliased.1, unbound_core.join("Shaders/CoreHelper.compute"));
+
+        // Control 1: actual com.unity.* package wins even when listed AFTER direct com.unbound.*.
+        let actual_unity = unbound_project::Package {
+            name: "com.unity.render-pipelines.core".into(),
+            version: "17.0.1".into(),
+            source: unbound_project::PackageSource::Registry,
+            root: unity_core.clone(),
+            testable: false,
+            replaces: None,
+            replaced_requested_version: None,
+            compat_version: None,
+            compat: None,
+        };
+        let scan_col = ProjectShaderScan::scan(
+            &make_project(vec![direct_unbound.clone(), actual_unity]),
+            &[],
+            &[],
+            None,
+            &[],
+            false,
+        );
+        let unity_entry = scan_col
+            .compute_files
+            .iter()
+            .find(|(k, _, _)| {
+                k == "Packages/com.unity.render-pipelines.core/Shaders/CoreHelper.compute"
+            })
+            .expect("actual unity package compute shader must exist");
+        assert_eq!(unity_entry.1, unity_core.join("Shaders/CoreHelper.compute"));
+        assert!(
+            !scan_col.compute_files.iter().any(|(k, _, _)| {
+                k == "Packages/com.unity.render-pipelines.core/Shaders/OnlyInUnbound.compute"
+            }),
+            "direct com.unbound.* package must not emit compute aliases when actual com.unity.* package is present"
+        );
+
+        // Control 2: virtualPathAlias: false does not register compute shader virtual alias.
+        let mut no_alias = direct_unbound;
+        no_alias.compat.as_mut().unwrap().virtual_path_alias = false;
+        let scan_no_alias =
+            ProjectShaderScan::scan(&make_project(vec![no_alias]), &[], &[], None, &[], false);
+        assert!(scan_no_alias.compute_files.iter().any(|(k, _, _)| {
+            k == "Packages/com.unbound.render-pipelines.core/Shaders/CoreHelper.compute"
+        }));
+        assert!(
+            !scan_no_alias.compute_files.iter().any(|(k, _, _)| {
+                k == "Packages/com.unity.render-pipelines.core/Shaders/CoreHelper.compute"
+            }),
+            "virtualPathAlias: false must not register compute shader virtual alias"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

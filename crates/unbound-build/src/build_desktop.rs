@@ -2525,7 +2525,13 @@ fn stage_vfx_package_runtime_shaders(
     let Some(vfx_pkg) = project
         .packages
         .iter()
-        .find(|p| p.matches_name("com.unity.visualeffectgraph"))
+        .find(|p| p.name == "com.unity.visualeffectgraph")
+        .or_else(|| {
+            project
+                .packages
+                .iter()
+                .find(|p| p.matches_name("com.unity.visualeffectgraph"))
+        })
     else {
         return Ok(());
     };

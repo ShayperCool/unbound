@@ -37,8 +37,8 @@ pub use role::{
 pub use types::{
     FeatureLock, Package, PackageSource, PackageVersionUpgrade, Resolution, UnboundCompat,
     UnreplacedUnityPackage, compute_package_version_upgrades, dismiss_package_upgrade_notice,
-    format_package_version_upgrades_log, format_unreplaced_unity_error,
-    is_package_upgrade_notice_dismissed, major_minor_of,
+    effective_package_replaces, format_package_version_upgrades_log, format_unreplaced_unity_error,
+    is_package_upgrade_notice_dismissed, major_minor_of, virtual_package_aliases,
 };
 pub use unbound_index::{UnboundPackageIndex, UnboundReplacementPreview, find_unbound_replacement};
 
