@@ -1,8 +1,11 @@
 # <img src="assets/icon.svg" width="36" height="36" align="left" alt="">Unbound
 
-**Work on your game without Unity.** Unbound is an open-source game engine and editor for
-Unity 6 projects. Open your existing project, edit scenes and prefabs, and see changes to
-your C# scripts while the game runs. You can open the same files again in the Unity Editor.
+**Work on your game without Unity.** Unbound is an open-source drop-in replacement engine
+and editor for Unity 6 projects. Open an existing project, edit scenes and prefabs, and see
+changes to your C# scripts while the game runs. Replace `com.unity.*` packages with
+MIT-licensed clean-room [`com.unbound.*`](https://github.com/ShayperCool/unbound-packages)
+replacements to build and ship games legally without bundling Unity packages or the Unity
+runtime. You can still open the same files in the Unity Editor.
 
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/PWeDB9STqA)
 [![Latest Release](https://img.shields.io/github/v/release/ShayperCool/unbound?label=Release)](https://github.com/ShayperCool/unbound/releases/latest)
@@ -10,10 +13,34 @@ your C# scripts while the game runs. You can open the same files again in the Un
 
 ![Unbound Editor showing a selected hot air balloon above floating islands, with the Hierarchy and Inspector on either side](docs/images/unbound-editor.png)
 
-[Website](https://shaypercool.github.io/unbound-site/) · [Discord](https://discord.gg/PWeDB9STqA) ·
+[Website](https://unboundengine.dev/) ·
+[Packages](https://github.com/ShayperCool/unbound-packages) ·
+[Discord](https://discord.gg/PWeDB9STqA) · [Platforms](#supported-platforms) ·
 [Install](#install) · [Open a project](#open-a-project) · [Try the example](#try-the-example) ·
 [CLI](#use) · [MCP setup](#interactive-edit-mode--mcp-setup) · [Compatibility](#feature-parity) ·
 [Community](#community)
+
+## Supported platforms
+
+### Editor and Unbound Hub
+
+| Host OS | Architecture | Graphics and display |
+| --- | --- | --- |
+| Linux | `x86_64` | Vulkan or OpenGL Core on Wayland, X11, or headless |
+| macOS | `arm64`, Apple Silicon | Metal |
+| Windows | `x86_64` | Vulkan or DirectX 12, less test coverage |
+
+### Game builds
+
+Unbound exports standalone and mobile PlaybackEngine targets with its native runtime.
+
+| Target | Architecture | Output and runtime |
+| --- | --- | --- |
+| Linux | `x86_64` | Native player, .NET 10 CoreCLR, PhysX, wgpu |
+| macOS | `arm64` | Native player, .NET 10 CoreCLR, PhysX, Metal |
+| Windows | `x86_64` | Native player, .NET 10 CoreCLR, PhysX, Vulkan or DirectX 12 |
+| Android | `arm64-v8a`, `x86_64` | APK or AAB, native engine `libunbound.so`, .NET 10 CoreCLR, PhysX, Vulkan or OpenGL ES |
+| iOS | `arm64` device and simulator | Xcode project or IPA, `libunbound_ios.a`, NativeAOT, PhysX, Metal |
 
 ## Install
 
@@ -73,15 +100,26 @@ unbound
 
 1. Choose **Add** and select the project folder containing `Assets` and `ProjectSettings`.
 2. Click **Add & open**, or click **Add** to review the engine and packages before choosing
-   **Open project**. The default is **Unbound**. If a compatible replacement is missing,
-   review the listed packages before allowing **Hybrid** or **Unity**. Original Unity
-   packages come from Unity and remain subject to their own licenses and applicable terms.
+   **Open project**. The default **Unbound** mode substitutes `com.unity.*` dependencies
+   with clean-room `com.unbound.*` packages from
+   [`ShayperCool/unbound-packages`](https://github.com/ShayperCool/unbound-packages). If a
+   compatible replacement is missing, review the listed packages before allowing **Hybrid**
+   or **Unity**. Original Unity packages come from Unity and remain subject to their own
+   licenses and applicable terms.
 3. In the Scene view, select an object and press **F** to frame it. Use **W**, **E** or **R**
    to move, rotate or scale it. Save with **Ctrl+S** or **Cmd+S**.
 4. Press **Play** to try the change. Stop the game to return to editing.
 
 Opening a project can create missing `.meta` files and a package lock. Save a clean commit
 before trying Unbound on a project you care about so you can review the changes.
+
+### Clean-room packages
+
+[`ShayperCool/unbound-packages`](https://github.com/ShayperCool/unbound-packages) provides
+61 MIT-licensed clean-room `com.unbound.*` replacements for common `com.unity.*` packages,
+including URP, Addressables, Input System, Cinemachine, In-App Purchasing, Localization,
+TextMeshPro, and Timeline. Unbound Hub downloads and SHA-256 verifies them automatically so
+commercial projects can build and ship without Unity packages.
 
 ### Try the example
 
