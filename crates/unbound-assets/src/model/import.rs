@@ -73,7 +73,8 @@ impl Importer for ModelImporter {
     // 79: retain normalized humanDescription for CopyFromOther (avatarSetup == 2) humanoid animation clips.
     // 80: support partial-take humanoid FBX clips via full-take muscle conversion and clip-range slicing.
     // 81: honor meshes.optimizeBones (shared FBX skeleton bone list, identity bind poses for unclustered bones, remapped boneWeights) and match Unity 6000.0.71f1 SkinnedMeshRenderer.rootBone selection.
-    const VERSION: u32 = 81;
+    // 82: treat missing humanDescription.globalScale (serializedVersion < 3) as unset rather than 1.0 when normalizing skeleton positions.
+    const VERSION: u32 = 82;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -686,10 +687,14 @@ fn has_human_bone_mapping(hd: &Value) -> bool {
         .is_some_and(|bones| !bones.is_empty())
 }
 
-/// Rescales `humanDescription.skeleton[*].position` when `humanDescription.globalScale` disagrees
-/// with `meshes.globalScale` on `.meta` load, matching the Unity 6000.0.71f1 `ModelImporter`
-/// consistency check (before import, file scale defaults to 1.0, so a mismatched
-/// `humanDescription.globalScale` is normalized to `meshes.globalScale`).
+/// Rescales `humanDescription.skeleton[*].position` when an explicit non-zero
+/// `humanDescription.globalScale` disagrees with `meshes.globalScale` on `.meta` load, matching
+/// the Unity 6000.0.71f1 `ModelImporter` consistency check (before import, file scale defaults to
+/// 1.0, so a mismatched `humanDescription.globalScale` is normalized to `meshes.globalScale`).
+/// When `humanDescription.globalScale` is `0` or absent (legacy `humanDescription.serializedVersion < 3`
+/// metas, whose skeleton positions are already stored at the model's scale; verified against Unity
+/// 6000.0.71f1 Editor with `meshes.globalScale: 0.01`, `useFileScale: 0`), it adopts
+/// `meshes.globalScale` without rescaling skeleton positions.
 pub(super) fn normalize_human_description_scale(hd: &mut Value, meshes_global_scale: f32) {
     const MIN_SCALE_CLAMP: f32 = -1e10;
     const MAX_SCALE_CLAMP: f32 = 1e10;
@@ -707,11 +712,14 @@ pub(super) fn normalize_human_description_scale(hd: &mut Value, meshes_global_sc
     if target_scale == 0.0 {
         target_scale = ZERO_SCALE_FALLBACK;
     }
-    let current_scale = map
+    let Some(current_scale) = map
         .get("globalScale")
         .and_then(Value::as_f64)
         .map(|v| v as f32)
-        .unwrap_or(1.0);
+    else {
+        map.insert("globalScale", Value::Scalar(target_scale.to_string()));
+        return;
+    };
     if !current_scale.is_finite() {
         return;
     }

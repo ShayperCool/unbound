@@ -3867,6 +3867,169 @@ fn normalize_human_description_scale_rescales_mismatched_skeleton_positions() {
         .unwrap();
     assert!(zmpos.get("y").and_then(Value::as_f64).unwrap().is_finite());
     assert!((zmpos.get("y").and_then(Value::as_f64).unwrap() - 2e-4).abs() < 1e-7);
+
+    // Legacy humanDescription (serializedVersion: 2) omits globalScale; skeleton positions are
+    // already stored at meshes.globalScale and must not be rescaled as if globalScale were 1.0.
+    let mut legacy_v2 = unbound_yaml::parse_value(
+        "serializedVersion: 2\nskeleton:\n- name: Root\n  position: {x: 0, y: 1.0628308, z: 0.035129853}\n",
+    )
+    .expect("parse legacy v2 humanDescription");
+    normalize_human_description_scale(&mut legacy_v2, 0.01);
+    let v2_gs = legacy_v2
+        .get("globalScale")
+        .and_then(Value::as_f64)
+        .unwrap();
+    assert!(
+        (v2_gs - 0.01).abs() < 1e-6,
+        "expected globalScale 0.01, got {v2_gs}"
+    );
+    let v2_pos = legacy_v2.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+        .get("position")
+        .unwrap();
+    assert!((v2_pos.get("y").and_then(Value::as_f64).unwrap() - 1.0628308).abs() < 1e-6);
+    assert!((v2_pos.get("z").and_then(Value::as_f64).unwrap() - 0.035129853).abs() < 1e-6);
+
+    // Omitted globalScale with zero meshes.globalScale still adopts the 1e-4 fallback without scaling.
+    let mut legacy_zero = unbound_yaml::parse_value(
+        "serializedVersion: 2\nskeleton:\n- name: Hips\n  position: {x: 0, y: 1.0, z: 0}\n",
+    )
+    .expect("parse legacy v2 zero-mesh humanDescription");
+    normalize_human_description_scale(&mut legacy_zero, 0.0);
+    let lz_gs = legacy_zero
+        .get("globalScale")
+        .and_then(Value::as_f64)
+        .unwrap();
+    assert!((lz_gs - 1e-4).abs() < 1e-8);
+    let lz_pos = legacy_zero.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+        .get("position")
+        .unwrap();
+    assert!((lz_pos.get("y").and_then(Value::as_f64).unwrap() - 1.0).abs() < 1e-6);
+
+    // Edge case: empty scalar globalScale adopts meshes.globalScale without rescaling.
+    let mut empty_gs = unbound_yaml::parse_value(
+        "skeleton:\n- name: Hips\n  position: {x: 0, y: 1.0, z: 0}\nglobalScale:\n",
+    )
+    .expect("parse empty-globalScale humanDescription");
+    normalize_human_description_scale(&mut empty_gs, 0.01);
+    assert!((empty_gs.get("globalScale").and_then(Value::as_f64).unwrap() - 0.01).abs() < 1e-6);
+    assert!(
+        (empty_gs.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+            .get("position")
+            .unwrap()
+            .get("y")
+            .and_then(Value::as_f64)
+            .unwrap()
+            - 1.0)
+            .abs()
+            < 1e-6
+    );
+
+    // Edge case: non-finite globalScale leaves skeleton positions untouched.
+    let mut nan_gs = unbound_yaml::parse_value(
+        "skeleton:\n- name: Hips\n  position: {x: 0, y: 1.0, z: 0}\nglobalScale: NaN\n",
+    )
+    .expect("parse NaN-globalScale humanDescription");
+    normalize_human_description_scale(&mut nan_gs, 0.01);
+    assert!(
+        (nan_gs.get("skeleton").and_then(Value::as_seq).unwrap()[0]
+            .get("position")
+            .unwrap()
+            .get("y")
+            .and_then(Value::as_f64)
+            .unwrap()
+            - 1.0)
+            .abs()
+            < 1e-6
+    );
+}
+
+#[test]
+fn legacy_v2_human_description_without_global_scale_preserves_skeleton_on_import() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/projects/humanoid/Assets/Resources/HumanB.fbx");
+    let raw_meta = std::fs::read_to_string(source.with_extension("fbx.meta")).unwrap();
+    let bytes = std::fs::read(&source).unwrap();
+
+    let hips_y = |model: &ImportedModel| -> f64 {
+        let hd = model.human_description.as_ref().expect("humanDescription");
+        let skel = hd
+            .get("skeleton")
+            .and_then(Value::as_seq)
+            .expect("skeleton");
+        skel.iter()
+            .find(|b| b.get("name").and_then(Value::as_str) == Some("Hips"))
+            .and_then(|b| b.get("position"))
+            .and_then(|p| p.get("y"))
+            .and_then(Value::as_f64)
+            .expect("Hips position.y")
+    };
+
+    let baseline = ModelImporter::default()
+        .import(&source, &bytes, &meta(&raw_meta))
+        .unwrap();
+    let baseline_hips_y = hips_y(&baseline);
+    assert!(
+        baseline_hips_y > 0.005,
+        "expected non-trivial baseline Hips height, got {baseline_hips_y}"
+    );
+
+    // Simulate a legacy Unity 5/2017/2018 meta: meshes.globalScale = 0.01,
+    // humanDescription.serializedVersion = 2 with no globalScale key.
+    let v2_meta_text = raw_meta
+        .replacen("    globalScale: 1\n", "    globalScale: 0.01\n", 1)
+        .replacen(
+            "  humanDescription:\n    serializedVersion: 3\n",
+            "  humanDescription:\n    serializedVersion: 2\n",
+            1,
+        )
+        .replacen("    globalScale: 1\n", "", 1);
+    let v2_settings = meta(&v2_meta_text);
+    let v2_imp = v2_settings.get("ModelImporter").expect("ModelImporter");
+    let v2_hd = v2_imp.get("humanDescription").expect("humanDescription");
+    assert!(
+        v2_hd.get("globalScale").is_none(),
+        "test fixture must omit humanDescription.globalScale"
+    );
+    assert!(
+        (v2_imp
+            .path("meshes.globalScale")
+            .and_then(Value::as_f64)
+            .unwrap()
+            - 0.01)
+            .abs()
+            < 1e-6,
+        "test fixture must set meshes.globalScale to 0.01"
+    );
+
+    let v2_model = ModelImporter::default()
+        .import(&source, &bytes, &v2_settings)
+        .unwrap();
+    let v2_hips_y = hips_y(&v2_model);
+    assert!(
+        (v2_hips_y - baseline_hips_y).abs() < 1e-6,
+        "legacy v2 humanDescription without globalScale must preserve Hips.y ({baseline_hips_y}), got {v2_hips_y}"
+    );
+    let v2_gs = v2_model
+        .human_description
+        .as_ref()
+        .unwrap()
+        .get("globalScale")
+        .and_then(Value::as_f64)
+        .unwrap();
+    assert!((v2_gs - 0.01).abs() < 1e-6);
+
+    // Control: explicit humanDescription.globalScale = 1 with meshes.globalScale = 0.01 DOES rescale.
+    let explicit_mismatch_text =
+        raw_meta.replacen("    globalScale: 1\n", "    globalScale: 0.01\n", 1);
+    let mismatch_model = ModelImporter::default()
+        .import(&source, &bytes, &meta(&explicit_mismatch_text))
+        .unwrap();
+    let mismatch_hips_y = hips_y(&mismatch_model);
+    assert!(
+        (mismatch_hips_y - baseline_hips_y * 0.01).abs() < 1e-5,
+        "explicit globalScale mismatch must still rescale Hips.y to {}, got {mismatch_hips_y}",
+        baseline_hips_y * 0.01
+    );
 }
 
 #[test]
