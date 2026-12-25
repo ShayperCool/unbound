@@ -9,7 +9,7 @@ namespace Unbound.Tests
 {
     /// <summary>The lighting data reply's floats and renderer entries (the values
     /// tests/projects/lightingdatanan records in the Editor).</summary>
-    [Collection("Frames")]
+    [Collection("RenderSettings state")]
     public class LightingDataReplyTests
     {
         static JsonElement Json(string text) => JsonDocument.Parse(text).RootElement;
@@ -202,7 +202,10 @@ LightmapSettings:
   m_LightProbes: {fileID: 25800002}
 ";
                 var lmDocs = UnityYaml.Parse(lmYaml);
-                BakedLighting.ReadBuiltScene(lmDocs[0].Body, file, scene: 42, setMode: true);
+                // Bind probes to the active scene handle rather than a hardcoded integer that
+                // can collide with an earlier test's registered SceneRegistry handle.
+                int sceneHandle = SceneRegistry.Active?.Handle.Value ?? go.m_Scene.Value;
+                BakedLighting.ReadBuiltScene(lmDocs[0].Body, file, scene: sceneHandle, setMode: true);
 
                 Assert.Equal(2, LightmapSettings.lightmaps.Length);
                 Assert.Same(builtTex, LightmapSettings.lightmaps[1].lightmapColor);
