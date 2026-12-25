@@ -1623,7 +1623,9 @@ public static unsafe partial class EditorGuiNativeBridge
             case SerializedPropertyType.Bounds:
             {
                 var c = val.TryGet("center", out var cVal) ? ParseBinVec3(cVal, path + ".center") : Vector3.zero;
-                var s = val.TryGet("size", out var sVal) ? ParseBinVec3(sVal, path + ".size") : Vector3.zero;
+                var s = val.TryGet("size", out var sVal)
+                    ? ParseBinVec3(sVal, path + ".size")
+                    : (val.TryGet("extents", out var eVal) ? ParseBinVec3(eVal, path + ".extents") * 2f : Vector3.zero);
                 prop.boundsValue = new Bounds(c, s);
                 break;
             }
