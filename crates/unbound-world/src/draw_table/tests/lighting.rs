@@ -1,0 +1,446 @@
+use super::super::lighting::compute_builtin_spherical_sh;
+use super::super::types::{LIGHT_TYPE_DIRECTIONAL, RENDER_MODE_FORCE_PIXEL};
+use super::*;
+use crate::light_indexing::NativePreparedLight;
+use crate::render_world::{RENDERER_FLAG_LIGHTMAPPED, RenderWorld};
+
+#[test]
+fn per_object_data_emits_lights_lightmaps_probes_and_reflections() {
+    let mut rw = RenderWorld::default();
+    rw.draw_string_ids = make_string_ids();
+    let s0 = rw.renderers.add(
+        RENDERER_FLAG_ALIVE | RENDERER_FLAG_LIGHTMAPPED,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [0.0, 0.0, 2.0],
+        [1.0; 3],
+    );
+    let s1 = rw.renderers.add(
+        RENDERER_FLAG_ALIVE,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [0.0, 0.0, 50.0], // outside point light range!
+        [1.0; 3],
+    );
+
+    let point_light = NativePreparedLight {
+        mapped_index: 3,
+        light_type: 2, // Point
+        culling_mask: !0,
+        in_lightmap: 0,
+        position: [0.0, 0.0, 2.0],
+        range_sq: 25.0,
+        falloff_factor: 1.0,
+        brightness: 2.0,
+        ..Default::default()
+    };
+    rw.per_object_lights
+        .set(true, true, false, !0, false, &[point_light], &[], &[], &[]);
+
+    rw.draw_table_mut(3).reset(1);
+    let mut seq = 1i64;
+    let mut e0 = make_entry(10, 0, 20, 1, 1, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+    e0.renderer_slot = s0;
+    let lm_lighting = NativeSlotLighting {
+        flags: SLOT_LIGHT_HAS_LIGHTMAP | SLOT_LIGHT_ZERO_SH | SLOT_LIGHT_HAS_REFLECTION,
+        lightmap_index: 0,
+        keyword_bits: KW_BIT_LIGHTMAP_ON,
+        lightmap_color: 901,
+        lightmap_st: [0.5, 0.5, 0.25, 0.25],
+        lightmap_hdr: [1.0, 1.0, 0.0, 0.0],
+        spec_cube0: 902,
+        spec_cube1: 903,
+        ..Default::default()
+    };
+    rw.draw_table_mut(3).set_slot(
+        s0,
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e0],
+        Some(&lm_lighting),
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+
+    let mut e1 = make_entry(11, 0, 21, 2, 2, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+    e1.renderer_slot = s1;
+    let sh_lighting = NativeSlotLighting {
+        flags: SLOT_LIGHT_HAS_SH | SLOT_LIGHT_HAS_OCCLUSION,
+        lightmap_index: -1,
+        sh: [[0.1, 0.2, 0.3, 0.4]; 7],
+        probes_occlusion: [1.0, 0.5, 1.0, 1.0],
+        ..Default::default()
+    };
+    rw.draw_table_mut(3).set_slot(
+        s1,
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e1],
+        Some(&sh_lighting),
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+
+    let p = NativeVisibleEmitParams {
+        stamp: 1,
+        layer_mask: 1,
+        rendering_layer_mask: 1,
+        range_low: 0,
+        range_high: 5000,
+        sorting_criteria: SORT_CRITERIA_RENDER_QUEUE | SORT_CRITERIA_OPTIMIZE_STATE_CHANGES,
+        per_object_data: PER_OBJECT_LIGHT_DATA
+            | PER_OBJECT_LIGHT_INDICES
+            | PER_OBJECT_LIGHTMAPS
+            | PER_OBJECT_LIGHT_PROBE
+            | PER_OBJECT_OCCLUSION_PROBE
+            | PER_OBJECT_REFLECTION_PROBES,
+        use_queue: 1,
+        optimize_state: 1,
+        can_direct_emit: 1,
+        all_sorting_layers: 1,
+        default_rendering_layer_mask: 1,
+        rendering_layer_str_id: 1,
+        sequence_start: 1,
+        ..Default::default()
+    };
+    let res = unsafe { collect_and_emit_visible(&mut rw, 3, &[s0, s1], &p) };
+    assert_eq!(res.emitted_direct, 1);
+    let dt = rw.draw_table_mut(3);
+    assert_eq!(dt.segments[0].draw_commands, 2);
+    // Must have toggled LIGHTMAP_ON (kw_ids[1] = 28) ON before s0 and OFF before s1!
+    let bytes = &dt.stream_bytes;
+    let kw_on = [GFX_OP_KEYWORD, 28, 0, 0, 0, 1];
+    let kw_off = [GFX_OP_KEYWORD, 28, 0, 0, 0, 0];
+    assert!(bytes.windows(6).any(|w| w == kw_on));
+    assert!(bytes.windows(6).any(|w| w == kw_off));
+}
+
+#[test]
+fn builtin_rp_forward_base_add_and_shadow_caster_passes() {
+    let mut rw = RenderWorld::default();
+    rw.draw_string_ids = make_string_ids();
+    let s0 = rw.renderers.add(
+        RENDERER_FLAG_ALIVE,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        1,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [1.0; 3],
+        [0.0, 0.0, 2.0],
+        [1.0; 3],
+    );
+    let point = NativeBuiltinLight {
+        tex0: 777,
+        tex_b0: 0,
+        prepared: NativePreparedLight {
+            mapped_index: 0,
+            light_type: 2, // Point
+            culling_mask: !0,
+            position: [0.0, 0.0, 2.0],
+            range_sq: 100.0,
+            falloff_factor: 0.25,
+            brightness: 2.0,
+            ..Default::default()
+        },
+        world_to_light: IDENTITY_MATRIX,
+        color: [1.0, 0.5, 0.25, 1.0],
+        occlusion_selector: [1.0, 0.0, 0.0, 0.0],
+        range: 10.0,
+        render_mode: RENDER_MODE_FORCE_PIXEL,
+        kw_kind: 0, // POINT
+        is_main: 0,
+        ..Default::default()
+    };
+    rw.builtin_lights.set(4, true, [[0.0; 4]; 7], &[point]);
+
+    rw.draw_table_mut(4).reset(1);
+    let mut seq = 1i64;
+    let mut e = make_entry(
+        10,
+        0,
+        20,
+        1,
+        1,
+        0,
+        0,
+        ENTRY_FLAG_HAS_MODEL | ENTRY_FLAG_IS_LIT | ENTRY_FLAG_RECEIVES_SHADOWS,
+        1,
+    );
+    e.renderer_slot = s0;
+    e.explicit_pass = 2; // e.g., ShadowCaster pass index 2
+    e.forward_add_pass = 1;
+    rw.draw_table_mut(4).set_slot(
+        s0,
+        1,
+        DRAW_SLOT_NATIVE,
+        ptr::null_mut(),
+        0,
+        0,
+        &[e],
+        None,
+        false,
+        0,
+        5000,
+        true,
+        0x8000_0000,
+        0.0,
+        0,
+        0,
+        &mut seq,
+    );
+
+    // 1. Built-in ForwardBase + ForwardAdd: must emit 2 draws (ForwardBase=-1 + ForwardAdd=1)
+    // with SHADOWS_SCREEN (kw_ids[7]=34) on ForwardBase and POINT (kw_add_light[0]=47) on ForwardAdd!
+    let p_fwd = NativeVisibleEmitParams {
+        stamp: 1,
+        layer_mask: 1,
+        rendering_layer_mask: 1,
+        range_low: 0,
+        range_high: 2500,
+        sorting_criteria: SORT_MODE_BUILTIN_CAMERA,
+        pass_mode: PASS_MODE_BUILTIN_FORWARD,
+        use_queue: 1,
+        can_direct_emit: 1,
+        all_sorting_layers: 1,
+        sequence_start: 1,
+        ..Default::default()
+    };
+    let res = unsafe { collect_and_emit_visible(&mut rw, 4, &[s0], &p_fwd) };
+    assert_eq!(res.emitted_direct, 1);
+    let dt = rw.draw_table_mut(4);
+    assert_eq!(dt.segments[0].draw_commands, 2);
+    assert_eq!(dt.segments[0].draws, 2);
+    let shadows_on = [GFX_OP_KEYWORD, 34, 0, 0, 0, 1];
+    let point_on = [GFX_OP_KEYWORD, 47, 0, 0, 0, 1];
+    let point_off = [GFX_OP_KEYWORD, 47, 0, 0, 0, 0];
+    assert!(dt.stream_bytes.windows(6).any(|w| w == shadows_on));
+    assert!(dt.stream_bytes.windows(6).any(|w| w == point_on));
+    assert!(dt.stream_bytes.windows(6).any(|w| w == point_off));
+
+    // 2. Built-in Explicit pass (ShadowCaster / Deferred / DepthNormals): emits 1 draw with explicit_pass=2!
+    let p_exp = NativeVisibleEmitParams {
+        pass_mode: PASS_MODE_EXPLICIT,
+        ..p_fwd
+    };
+    let res2 = unsafe { collect_and_emit_visible(&mut rw, 4, &[s0], &p_exp) };
+    assert_eq!(res2.emitted_direct, 1);
+    let dt = rw.draw_table_mut(4);
+    assert_eq!(dt.segments[0].draw_commands, 1);
+    assert_eq!(dt.stream_bytes[0], GFX_OP_DRAW);
+    let pass_written = i32::from_le_bytes(dt.stream_bytes[21..25].try_into().unwrap());
+    assert_eq!(pass_written, 2);
+}
+
+#[test]
+fn builtin_spherical_sh_matches_unity_irradiance_and_probe_blending_invalidates_on_move() {
+    // 1. Verify directional spherical harmonic light matches Unity's `SphericalHarmonicsL2`
+    // (16/17 irradiance normalization + L2 zonal `(z^2 - 1/3)` offset).
+    let mut rw = RenderWorld::default();
+    let slot = rw.renderers.add(
+        0,
+        0,
+        1,
+        1,
+        0,
+        -1,
+        0,
+        0,
+        ptr::null_mut(),
+        0,
+        [0.0; 3],
+        [0.5; 3],
+        [0.0; 3],
+        [0.5; 3],
+    );
+    let dir_light = NativeBuiltinLight {
+        tex0: 0,
+        tex_b0: 0,
+        prepared: crate::light_indexing::NativePreparedLight {
+            light_type: LIGHT_TYPE_DIRECTIONAL,
+            culling_mask: -1,
+            ..Default::default()
+        },
+        world_to_light: IDENTITY_MATRIX,
+        color: [1.0, 0.5, 0.25, 1.0],
+        occlusion_selector: [0.0; 4],
+        // Light forward = (0, 0, -1) => direction to light = (0, 0, +1).
+        forward: [0.0, 0.0, -1.0],
+        range: 10.0,
+        render_mode: 0,
+        kw_kind: 2,
+        is_main: 0,
+        _pad0: [0; 2],
+    };
+    let mut store = BuiltinLightStore::default();
+    store.set(0, false, [[0.0; 4]; 7], &[dir_light]);
+    store.spherical_indices.push((0, 1.0));
+    let sh = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+    // For dir = (0, 0, 1), col = (1, 0.5, 0.25), intensity = 0.5 (scale = 1.0):
+    // c0 = 2.956793 * 0.2820948 * 0.28209478 = 0.23529412 (= 4/17)
+    // c2 = 2.956793 * 0.48860252 * 0.32573497 = 0.47058824 (= 8/17)
+    // c6 = 2.956793 * (2/3 * 0.9461747) * 0.07884789 = 0.14705883 (= 5/34)
+    // SHAr = (0, 0, c2, c0 - c6), SHBr = (0, 0, 3*c6, 0), SHC = (0, 0, 0, 0)
+    assert!(
+        (sh[0][2] - (8.0 / 17.0)).abs() < 1e-5,
+        "SHAr.z={}",
+        sh[0][2]
+    );
+    assert!(
+        (sh[0][3] - ((4.0 / 17.0) - (5.0 / 34.0))).abs() < 1e-5,
+        "SHAr.w={}",
+        sh[0][3]
+    );
+    assert!(
+        (sh[3][2] - (15.0 / 34.0)).abs() < 1e-5,
+        "SHBr.z={}",
+        sh[3][2]
+    );
+    // Control at z = 0 (dir = (1, 0, 0)): SHAr.w MUST be positive (~0.30882353), NOT negative!
+    store.lights[0].forward = [-1.0, 0.0, 0.0];
+    let sh_x = compute_builtin_spherical_sh(&store, &rw.renderers, slot as usize);
+    assert!(
+        (sh_x[0][3] - (21.0 / 68.0)).abs() < 1e-5,
+        "SHAr.w(x)={}",
+        sh_x[0][3]
+    );
+    assert!(
+        (sh_x[3][2] - (-15.0 / 68.0)).abs() < 1e-5,
+        "SHBr.z(x)={}",
+        sh_x[3][2]
+    );
+
+    // 2. Verify `SLOT_LIGHT_USES_PROBE_BLENDING` invalidates cached slot on transform move.
+    unsafe {
+        let header = crate::world::create_root(false, 200, 4);
+        let child = crate::hierarchy::append_node(
+            &mut *header,
+            0,
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+            1,
+            1,
+            0,
+            201,
+        ) as u32;
+        crate::hierarchy::ensure_world(&mut *header, child, true);
+        let ver0 = *(*header).versions.add(child as usize);
+
+        let mut dt = DrawTable::default();
+        let entry = make_entry(10, 20, 2000, 1, 0, 0, 0, ENTRY_FLAG_HAS_MODEL, 1);
+        let mut seq = 0i64;
+        let probe_light = NativeSlotLighting {
+            flags: SLOT_LIGHT_USES_PROBE_BLENDING | SLOT_LIGHT_HAS_SH,
+            ..Default::default()
+        };
+        // Slot 0: uses probe blending; Slot 1 (control): static/no probe blending.
+        dt.set_slot(
+            0,
+            1,
+            DRAW_SLOT_NATIVE,
+            header,
+            child,
+            ver0,
+            &[entry],
+            Some(&probe_light),
+            false,
+            0,
+            5000,
+            true,
+            0x8000_0000,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        dt.set_slot(
+            1,
+            1,
+            DRAW_SLOT_NATIVE,
+            header,
+            child,
+            ver0,
+            &[entry],
+            None,
+            false,
+            0,
+            5000,
+            true,
+            0x8000_0000,
+            0.0,
+            0,
+            0,
+            &mut seq,
+        );
+        // Stationary: both stay cached.
+        assert!(dt.refresh_slot_transform(0, true));
+        assert!(dt.refresh_slot_transform(1, true));
+
+        // Move node -> version increments: probe-blended slot invalidates (false), control updates in-place (true).
+        *(*header).local_pos.add(child as usize) = [5.0, 0.0, 0.0];
+        crate::hierarchy::mark_subtree_dirty(&mut *header, child, true);
+        assert!(!dt.refresh_slot_transform(0, true));
+        assert!(dt.refresh_slot_transform(1, true));
+        crate::world::destroy_hierarchy(header);
+    }
+
+    // 3. Verify `SortingGroupTable::sync` clears stale `level_ranges` on shrink.
+    let mut sgt = crate::render_world::SortingGroupTable::default();
+    let g = crate::render_world::NativeSortingGroupDesc {
+        instance_id: 1,
+        sorting_layer_value: 2,
+        sorting_order: 3,
+        parent_group_slot: -1,
+        enabled: 1,
+        ..Default::default()
+    };
+    sgt.sync(&[g, g]);
+    sgt.prepare_for_camera([0.0; 3], [0.0, 0.0, 1.0], 0, true);
+    assert_eq!(sgt.level_range(0), (0, 1));
+    sgt.sync(&[g]);
+    assert_eq!(sgt.level_range(0), (0, 0));
+}
