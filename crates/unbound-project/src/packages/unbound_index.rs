@@ -49,7 +49,9 @@ impl UnboundPackageIndex {
         let mut by_replaces: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
         let mut by_name: HashMap<String, Vec<IndexedUnboundPackage>> = HashMap::new();
         for (dir_idx, dir) in dirs.iter().enumerate() {
-            let mut roots = if exact {
+            let mut roots = if exact
+                || read_package_json(dir).is_some_and(|pkg| pkg.name.starts_with("com.unbound."))
+            {
                 vec![dir.clone()]
             } else if let Ok(entries) = std::fs::read_dir(dir) {
                 entries.flatten().map(|entry| entry.path()).collect()
@@ -386,4 +388,153 @@ pub fn find_unbound_replacement(
     requested_version: &str,
 ) -> std::result::Result<UnboundReplacementPreview, String> {
     UnboundPackageIndex::scan(dirs).find_replacement(unity_name, requested_version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_pkg(root: &Path, name: &str, version: &str, replaces: &str, range: &str) {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("unbound-compat.json"),
+            format!(
+                r#"{{"schemaVersion":1,"replaces":"{replaces}","compatVersion":"{version}","supportedVersions":"{range}"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn scan_roots_non_exact_discovers_direct_package_dirs_and_parent_containers() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-index-scan-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Hub-style content-addressed `<sha256>/package` directory passed directly.
+        let direct_pkg = root
+            .join("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .join("package");
+        write_pkg(
+            &direct_pkg,
+            "com.unbound.inputsystem",
+            "1.14.0",
+            "com.unity.inputsystem",
+            ">=1.0.0 <2.0.0",
+        );
+
+        // Parent container directory holding multiple sibling package directories.
+        let container = root.join("unbound-packages");
+        write_pkg(
+            &container.join("com.unbound.ugui"),
+            "com.unbound.ugui",
+            "2.0.0",
+            "com.unity.ugui",
+            ">=2.0.0 <3.0.0",
+        );
+        write_pkg(
+            &container.join("com.unbound.timeline"),
+            "com.unbound.timeline",
+            "1.8.7",
+            "com.unity.timeline",
+            ">=1.0.0 <2.0.0",
+        );
+
+        // Direct native/helper `com.unbound.*` package without `unbound-compat.json`.
+        let direct_native_pkg = root
+            .join("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+            .join("package");
+        std::fs::create_dir_all(&direct_native_pkg).unwrap();
+        std::fs::write(
+            direct_native_pkg.join("package.json"),
+            r#"{"name":"com.unbound.helper","version":"1.2.0"}"#,
+        )
+        .unwrap();
+
+        // Container directory that happens to hold a stray non-Unbound `package.json`
+        // (even alongside an `unbound-compat.json`) must still scan its child directories.
+        let stray_container = root.join("stray-container");
+        std::fs::create_dir_all(&stray_container).unwrap();
+        std::fs::write(
+            stray_container.join("package.json"),
+            r#"{"name":"workspace-root","version":"0.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            stray_container.join("unbound-compat.json"),
+            r#"{"schemaVersion":1,"replaces":"","compatVersion":"0.0.0","supportedVersions":"*"}"#,
+        )
+        .unwrap();
+        write_pkg(
+            &stray_container.join("com.unbound.mathematics"),
+            "com.unbound.mathematics",
+            "1.3.2",
+            "com.unity.mathematics",
+            ">=1.0.0 <2.0.0",
+        );
+
+        // Direct `<sha256>/package` alone under `exact = false`.
+        let direct_only = UnboundPackageIndex::scan_roots(std::slice::from_ref(&direct_pkg), false);
+        let input = direct_only
+            .find_replacement("com.unity.inputsystem", "1.14.2")
+            .unwrap();
+        assert_eq!(input.name, "com.unbound.inputsystem");
+        assert_eq!(input.root, direct_pkg);
+
+        // Mixed direct packages (with and without `unbound-compat.json`) + parent containers under `exact = false`.
+        let mixed = UnboundPackageIndex::scan_roots(
+            &[
+                direct_pkg.clone(),
+                direct_native_pkg.clone(),
+                container.clone(),
+                stray_container,
+            ],
+            false,
+        );
+        assert_eq!(
+            mixed
+                .find_replacement("com.unity.inputsystem", "1.14.2")
+                .unwrap()
+                .root,
+            direct_pkg
+        );
+        assert_eq!(
+            mixed
+                .select_direct("com.unbound.helper", &["1.0.0"])
+                .unwrap()
+                .root,
+            direct_native_pkg
+        );
+        assert_eq!(
+            mixed
+                .find_replacement("com.unity.ugui", "2.0.0")
+                .unwrap()
+                .root,
+            container.join("com.unbound.ugui")
+        );
+        assert_eq!(
+            mixed
+                .find_replacement("com.unity.timeline", "1.8.7")
+                .unwrap()
+                .root,
+            container.join("com.unbound.timeline")
+        );
+        assert_eq!(
+            mixed
+                .find_replacement("com.unity.mathematics", "1.3.2")
+                .unwrap()
+                .name,
+            "com.unbound.mathematics"
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
