@@ -31,9 +31,12 @@ pub(super) fn set_skinned_local_bounds(
     for (index, node) in model.nodes.iter().enumerate() {
         if let Some(renderer) = &node.renderer
             && renderer.kind == RendererKind::SkinnedMesh
+            && !renderer.bones.is_empty()
             && let Some(mesh) = model.meshes.get(renderer.mesh as usize)
-            && let Some(root) = renderer.root_bone
         {
+            // When the chosen root bone is the renderer's own node, `root_bone` is `None`
+            // and local bounds are expressed in the renderer's own transform space.
+            let root = renderer.root_bone.unwrap_or(index as u32);
             let to_root = world_to_local(&model.nodes, root as usize);
             bounds.push((index, bone_boxes(renderer, mesh, &world, &to_root), false));
         }
@@ -427,9 +430,7 @@ fn sample_clip(
             let Some(mesh) = model.meshes.get(renderer.mesh as usize) else {
                 continue;
             };
-            let Some(root) = renderer.root_bone.map(|r| &world[r as usize]) else {
-                continue;
-            };
+            let root = &world[renderer.root_bone.unwrap_or(index as u32) as usize];
             // A pose the root bone's matrix cannot invert switches the renderer to updating
             // its bounds every frame instead.
             if is_singular(root) {

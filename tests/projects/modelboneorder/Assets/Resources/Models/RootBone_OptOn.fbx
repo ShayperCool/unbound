@@ -1,0 +1,396 @@
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Definitions:  {
+	Version: 100
+	Count: 37
+	ObjectType: "Model" {
+		Count: 12
+	}
+	ObjectType: "Geometry" {
+		Count: 3
+	}
+	ObjectType: "NodeAttribute" {
+		Count: 9
+	}
+	ObjectType: "Deformer" {
+		Count: 13
+	}
+}
+Objects:  {
+	NodeAttribute: 5000, "NodeAttribute::SmallRoot", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5001, "NodeAttribute::BigRoot", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5002, "NodeAttribute::BigChildA", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5003, "NodeAttribute::BigChildB", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5004, "NodeAttribute::TieRoot1", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5005, "NodeAttribute::TieChild1", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5006, "NodeAttribute::TieRoot2", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5007, "NodeAttribute::TieChild2", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5008, "NodeAttribute::SelfChild", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1000, "Model::SmallRoot", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",-2,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1001, "Model::BigRoot", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",2,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1002, "Model::BigChildA", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1003, "Model::BigChildB", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1004, "Model::TieRoot1", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",-1,2,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1005, "Model::TieChild1", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1006, "Model::TieRoot2", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",1,2,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1007, "Model::TieChild2", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1008, "Model::MeshDisconnected", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1009, "Model::MeshTie", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1010, "Model::MeshSelf", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,-2,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1011, "Model::SelfChild", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Geometry: 5009, "Geometry::MeshDisconnected", "Mesh" {
+		Vertices: *24 {
+			a: -0.25,0.25,-0.25,0.25,0.25,-0.25,0.25,0.75,-0.25,-0.25,0.75,-0.25,-0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.75,0.25,-0.25,0.75,0.25
+		}
+		PolygonVertexIndex: *36 {
+			a: 0,2,-2,0,3,-3,4,5,-7,4,6,-8,0,1,-6,0,5,-5,3,7,-7,3,6,-3,0,4,-8,0,7,-4,1,2,-7,1,6,-6
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 5010, "Deformer::MeshDisconnected_Skin", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 5011, "SubDeformer::MeshDisconnected_SmallRoot", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 0,1
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,2,0,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-2,0,0,1
+		}
+	}
+	Deformer: 5012, "SubDeformer::MeshDisconnected_BigChildB", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 2,3
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-2,-2,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,2,2,0,1
+		}
+	}
+	Deformer: 5013, "SubDeformer::MeshDisconnected_BigRoot", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 4,5
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-2,0,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,2,0,0,1
+		}
+	}
+	Deformer: 5014, "SubDeformer::MeshDisconnected_BigChildA", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 6,7
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-2,-1,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,2,1,0,1
+		}
+	}
+	Geometry: 5015, "Geometry::MeshTie", "Mesh" {
+		Vertices: *24 {
+			a: -0.25,0.25,-0.25,0.25,0.25,-0.25,0.25,0.75,-0.25,-0.25,0.75,-0.25,-0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.75,0.25,-0.25,0.75,0.25
+		}
+		PolygonVertexIndex: *36 {
+			a: 0,2,-2,0,3,-3,4,5,-7,4,6,-8,0,1,-6,0,5,-5,3,7,-7,3,6,-3,0,4,-8,0,7,-4,1,2,-7,1,6,-6
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 5016, "Deformer::MeshTie_Skin", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 5017, "SubDeformer::MeshTie_TieRoot1", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 0,1
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,1,-2,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-1,2,0,1
+		}
+	}
+	Deformer: 5018, "SubDeformer::MeshTie_TieChild1", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 2,3
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,1,-3,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-1,3,0,1
+		}
+	}
+	Deformer: 5019, "SubDeformer::MeshTie_TieRoot2", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 4,5
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-1,-2,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,1,2,0,1
+		}
+	}
+	Deformer: 5020, "SubDeformer::MeshTie_TieChild2", "Cluster" {
+		Version: 100
+		Indexes: *2 {
+			a: 6,7
+		}
+		Weights: *2 {
+			a: 1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-1,-3,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,1,3,0,1
+		}
+	}
+	Geometry: 5021, "Geometry::MeshSelf", "Mesh" {
+		Vertices: *24 {
+			a: -0.25,0.25,-0.25,0.25,0.25,-0.25,0.25,0.75,-0.25,-0.25,0.75,-0.25,-0.25,0.25,0.25,0.25,0.25,0.25,0.25,0.75,0.25,-0.25,0.75,0.25
+		}
+		PolygonVertexIndex: *36 {
+			a: 0,2,-2,0,3,-3,4,5,-7,4,6,-8,0,1,-6,0,5,-5,3,7,-7,3,6,-3,0,4,-8,0,7,-4,1,2,-7,1,6,-6
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 5022, "Deformer::MeshSelf_Skin", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 5023, "SubDeformer::MeshSelf_SelfChild", "Cluster" {
+		Version: 100
+		Indexes: *4 {
+			a: 0,1,2,3
+		}
+		Weights: *4 {
+			a: 1,1,1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1
+		}
+	}
+	Deformer: 5024, "SubDeformer::MeshSelf_MeshSelf", "Cluster" {
+		Version: 100
+		Indexes: *4 {
+			a: 4,5,6,7
+		}
+		Weights: *4 {
+			a: 1,1,1,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-2,0,1
+		}
+	}
+}
+Connections:  {
+	C: "OO",1000,0
+	C: "OO",5000,1000
+	C: "OO",1001,0
+	C: "OO",5001,1001
+	C: "OO",1002,1001
+	C: "OO",5002,1002
+	C: "OO",1003,1002
+	C: "OO",5003,1003
+	C: "OO",1004,0
+	C: "OO",5004,1004
+	C: "OO",1005,1004
+	C: "OO",5005,1005
+	C: "OO",1006,0
+	C: "OO",5006,1006
+	C: "OO",1007,1006
+	C: "OO",5007,1007
+	C: "OO",1008,0
+	C: "OO",1009,0
+	C: "OO",1010,0
+	C: "OO",1011,1010
+	C: "OO",5008,1011
+	C: "OO",5009,1008
+	C: "OO",5010,5009
+	C: "OO",5011,5010
+	C: "OO",1000,5011
+	C: "OO",5012,5010
+	C: "OO",1003,5012
+	C: "OO",5013,5010
+	C: "OO",1001,5013
+	C: "OO",5014,5010
+	C: "OO",1002,5014
+	C: "OO",5015,1009
+	C: "OO",5016,5015
+	C: "OO",5017,5016
+	C: "OO",1004,5017
+	C: "OO",5018,5016
+	C: "OO",1005,5018
+	C: "OO",5019,5016
+	C: "OO",1006,5019
+	C: "OO",5020,5016
+	C: "OO",1007,5020
+	C: "OO",5021,1010
+	C: "OO",5022,5021
+	C: "OO",5023,5022
+	C: "OO",1011,5023
+	C: "OO",5024,5022
+	C: "OO",1010,5024
+}

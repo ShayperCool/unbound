@@ -1,0 +1,8 @@
+{
+  "unpacked_posed.png": {
+    "mean": 1.0,
+    "worst": 8,
+    "over8": 0,
+    "reason": "orthographic Unlit/Color skinning readback should match Unity pixel-for-pixel within minor GPU rasterization rounding"
+  }
+}

@@ -116,6 +116,11 @@ pub struct ModelSettings {
     /// and removes them with `Everything`, the default).
     #[serde(default)]
     pub keep_unused_vertices: bool,
+    /// `meshes.optimizeBones`: when true (default), each skinned mesh keeps only its own
+    /// cluster-linked bone nodes in cluster order; when false, every skinned mesh shares all
+    /// skeleton bone nodes in FBX file order, with identity bind poses for unclustered bones.
+    #[serde(default = "default_true")]
+    pub optimize_bones: bool,
     /// `meshes.meshOptimizationFlags` with `PolygonOrder`: each sub-mesh's triangles are reordered
     /// for the vertex cache (`mesh_order`).
     #[serde(default)]
@@ -337,6 +342,7 @@ impl ModelSettings {
                 },
             ),
             weld_vertices: boolean(imp, "meshes.weldVertices").unwrap_or(true),
+            optimize_bones: boolean(imp, "meshes.optimizeBones").unwrap_or(true),
             keep_unused_vertices: mesh_optimization_flags(imp) & MESH_OPTIMIZATION_VERTEX_ORDER
                 == 0,
             optimize_polygon_order: mesh_optimization_flags(imp) & MESH_OPTIMIZATION_POLYGON_ORDER

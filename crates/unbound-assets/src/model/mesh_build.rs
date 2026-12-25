@@ -1,12 +1,17 @@
 use super::{
     BoneWeight, FileId, MESH_UV_CHANNELS, ModelMesh, NormalMode, SecondaryUvSettings, TangentMode,
-    hierarchy::Builder, lightmap_uv, mesh_order, normals, obj_smoothing, pivots, tangent_space,
-    triangulation,
+    hierarchy::Builder, lightmap_uv, mesh_order, normals, obj_smoothing, pivots,
+    renderers::SkinBoneMap, tangent_space, triangulation,
 };
 use crate::meta::FileIdSource;
 use anyhow::Result;
 use std::collections::HashMap;
 use unbound_compat::EditorSort;
+
+/// Column-major 4x4 identity matrix used for unclustered bones when `meshes.optimizeBones` is off.
+const IDENTITY_MATRIX: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
 
 /// The normal of a vertex no face uses (measured: tests/projects/lightmapuvs).
 pub(super) const UNUSED_VERTEX_NORMAL: [f32; 3] = [1.0, 1.0, 1.0];
@@ -17,7 +22,7 @@ impl<'a> Builder<'a> {
         &self,
         mesh: &'a ufbx::Mesh,
         node: &'a ufbx::Node,
-        skin: Option<&ufbx::SkinDeformer>,
+        skin: Option<(&ufbx::SkinDeformer, &SkinBoneMap)>,
         offset: &pivots::GeometryOffset,
     ) -> Result<(ModelMesh, Vec<Option<&'a ufbx::Material>>, Option<String>)> {
         let settings = self.settings;
@@ -75,8 +80,8 @@ impl<'a> Builder<'a> {
                 let p = [-p.x as f32, p.y as f32, p.z as f32];
                 key.clear();
                 key.extend(p.map(|c| (c + 0.0).to_bits()));
-                if let Some(skin) = skin {
-                    let w = bone_weight(skin, v as usize);
+                if let Some((skin, bone_map)) = skin {
+                    let w = bone_weight(skin, v as usize, &bone_map.cluster_to_bone);
                     key.extend(w.weights.map(f32::to_bits));
                     key.extend(w.bones.map(u32::from));
                 }
@@ -410,10 +415,10 @@ impl<'a> Builder<'a> {
         if with_colors {
             out.colors = vec![[0.0; 4]; count];
         }
-        if let Some(skin) = skin {
+        if let Some((skin, bone_map)) = skin {
             out.bone_weights = control_points
                 .iter()
-                .map(|&v| bone_weight(skin, v as usize))
+                .map(|&v| bone_weight(skin, v as usize, &bone_map.cluster_to_bone))
                 .collect();
         }
         let color = |w: &Wedge| {
@@ -541,21 +546,24 @@ impl<'a> Builder<'a> {
                 with_normals,
             );
         }
-        if let Some(skin) = skin {
-            // A bone whose rest pose is singular (a zero scale on it or an ancestor, also from
-            // a clip's first frame) gets an all-zero bind pose (measured: tests/projects/modelaxis
-            // Rigged GenericZeroRoot, LegacyRootVanish).
-            out.bind_poses = skin
-                .clusters
-                .iter()
-                .map(|c| {
-                    let bone = c.bone_node.as_ref();
-                    match bone.and_then(|b| self.node_index.get(&b.element.element_id)) {
-                        Some(&b) if self.singular_rest_pose(b) => [0.0; 16],
-                        _ => self.matrix(&offset.bind(&c.geometry_to_bone)),
-                    }
-                })
-                .collect();
+        if let Some((skin, bone_map)) = skin {
+            // Unclustered bones (when `meshes.optimizeBones` is false) keep the identity matrix;
+            // each clustered bone overwrites its slot, with an all-zero bind pose when its rest
+            // pose is singular (measured: tests/projects/modelaxis Rigged GenericZeroRoot,
+            // LegacyRootVanish).
+            let mut bind_poses = vec![IDENTITY_MATRIX; bone_map.bones.len()];
+            for (cluster, &target) in skin.clusters.iter().zip(&bone_map.cluster_to_bone) {
+                let Some(bone_idx) = target else {
+                    continue;
+                };
+                let node_idx = bone_map.bones[bone_idx];
+                bind_poses[bone_idx] = if self.singular_rest_pose(node_idx) {
+                    [0.0; 16]
+                } else {
+                    self.matrix(&offset.bind(&cluster.geometry_to_bone))
+                };
+            }
+            out.bind_poses = bind_poses;
         }
         // Mesh optimization orders the finished mesh (measured: lightmapuvs, every model with
         // both flags, either and neither).
@@ -809,26 +817,54 @@ pub(super) fn quantize_vertex_color_channel(c: f64) -> f32 {
     f32::from(byte) / 255.0
 }
 
-/// The four heaviest influences on a skin vertex, renormalized.
-fn bone_weight(skin: &ufbx::SkinDeformer, vertex: usize) -> BoneWeight {
+/// The four heaviest finite influences on a skin vertex, mapped to bone indices and renormalized.
+/// Unweighted vertices in a skinned mesh receive weight 1.0 on bone 0 (matches Unity 6000.0.71f1).
+fn bone_weight(
+    skin: &ufbx::SkinDeformer,
+    vertex: usize,
+    cluster_to_bone: &[Option<usize>],
+) -> BoneWeight {
     let mut out = BoneWeight::default();
     let Some(v) = skin.vertices.get(vertex) else {
+        out.weights[0] = 1.0;
         return out;
     };
-    let mut influences: Vec<(u32, f64)> = (v.weight_begin..v.weight_begin + v.num_weights)
-        .map(|i| {
-            let w = &skin.weights[i as usize];
-            (w.cluster_index, w.weight)
-        })
-        .filter(|&(_, w)| w > 0.0)
-        .collect();
-    influences.sort_by(|a, b| b.1.total_cmp(&a.1));
-    influences.truncate(4);
-    let total: f64 = influences.iter().map(|i| i.1).sum();
-    if total <= 0.0 {
+    let mut top = [(0u32, 0.0f64); 4];
+    let mut count = 0usize;
+    for i in v.weight_begin..v.weight_begin + v.num_weights {
+        let w = &skin.weights[i as usize];
+        if !w.weight.is_finite() || w.weight <= 0.0 {
+            continue;
+        }
+        let Some(bone) = cluster_to_bone
+            .get(w.cluster_index as usize)
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        let entry = (bone as u32, w.weight);
+        // Stable descending insertion into the top-4 slots (preserves earlier ties).
+        let mut pos = count;
+        while pos > 0 && entry.1 > top[pos - 1].1 {
+            if pos < 4 {
+                top[pos] = top[pos - 1];
+            }
+            pos -= 1;
+        }
+        if pos < 4 {
+            top[pos] = entry;
+            if count < 4 {
+                count += 1;
+            }
+        }
+    }
+    let total: f64 = top[..count].iter().map(|i| i.1).sum();
+    if !total.is_finite() || total <= 0.0 {
+        out.weights[0] = 1.0;
         return out;
     }
-    for (slot, (bone, weight)) in influences.into_iter().enumerate() {
+    for (slot, &(bone, weight)) in top[..count].iter().enumerate() {
         out.bones[slot] = bone as u16;
         out.weights[slot] = (weight / total) as f32;
     }

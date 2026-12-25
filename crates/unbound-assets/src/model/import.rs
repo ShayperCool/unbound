@@ -72,7 +72,8 @@ impl Importer for ModelImporter {
     // 78: upgrade legacy ModelImporter copyAvatar (serializedVersion <= 26) into avatarSetup, apply Humanoid/None/Legacy avatarSetup consistency, and only add root Animator when avatarSetup == 1 (CreateFromThisModel).
     // 79: retain normalized humanDescription for CopyFromOther (avatarSetup == 2) humanoid animation clips.
     // 80: support partial-take humanoid FBX clips via full-take muscle conversion and clip-range slicing.
-    const VERSION: u32 = 80;
+    // 81: honor meshes.optimizeBones (shared FBX skeleton bone list, identity bind poses for unclustered bones, remapped boneWeights) and match Unity 6000.0.71f1 SkinnedMeshRenderer.rootBone selection.
+    const VERSION: u32 = 81;
 
     fn dependencies(&self, source: &Path) -> Result<Vec<std::path::PathBuf>> {
         if !source
@@ -507,7 +508,7 @@ fn import_with(
         (scene.settings.unit_meters * 100.0) as f32
     };
     builder.add_cameras_and_lights(&mut ids, unit_scale_factor);
-    builder.add_renderers(&mut ids)?;
+    builder.add_renderers(&scene, &mut ids)?;
     if let Some(conversion) = conversion {
         for (node, source) in builder.model.nodes.iter_mut().zip(&builder.sources) {
             if baked {

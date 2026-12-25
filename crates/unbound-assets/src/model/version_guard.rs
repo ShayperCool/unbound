@@ -46,6 +46,7 @@ const PROJECTS: &[&str] = &[
     "modelanimempty",
     "modelaxis",
     "modelbakeaxis",
+    "modelboneorder",
     "modelclips",
     "modeldupsplit",
     "modelfileids",

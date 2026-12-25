@@ -1,0 +1,272 @@
+; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",100
+	}
+}
+Definitions:  {
+	Version: 100
+	Count: 24
+	ObjectType: "Model" {
+		Count: 8
+	}
+	ObjectType: "Geometry" {
+		Count: 3
+	}
+	ObjectType: "NodeAttribute" {
+		Count: 4
+	}
+	ObjectType: "Deformer" {
+		Count: 9
+	}
+}
+Objects:  {
+	NodeAttribute: 5000, "NodeAttribute::LegL", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5001, "NodeAttribute::Head", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5002, "NodeAttribute::Hips", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	NodeAttribute: 5003, "NodeAttribute::Spine", "LimbNode" {
+		TypeFlags: "Skeleton"
+	}
+	Model: 1000, "Model::Hips", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1001, "Model::Spine", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1002, "Model::Head", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1003, "Model::LegL", "LimbNode" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",-0.6,-0.8,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1004, "Model::HelperNull", "Null" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0.7,0.2,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1005, "Model::MeshA", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1006, "Model::MeshB", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Model: 1007, "Model::MeshC", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+		Shading: T
+		Culling: "CullingOff"
+	}
+	Geometry: 5004, "Geometry::MeshA", "Mesh" {
+		Vertices: *24 {
+			a: 0.2,0.1,-0.15,0.9,0.1,-0.15,0.9,1,-0.15,0.2,1,-0.15,0.2,0.1,0.15,0.9,0.1,0.15,0.9,1,0.15,0.2,1,0.15
+		}
+		PolygonVertexIndex: *36 {
+			a: 0,2,-2,0,3,-3,4,5,-7,4,6,-8,0,1,-6,0,5,-5,3,7,-7,3,6,-3,0,4,-8,0,7,-4,1,2,-7,1,6,-6
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 5005, "Deformer::MeshA_Skin", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 5006, "SubDeformer::MeshA_Spine", "Cluster" {
+		Version: 100
+		Indexes: *8 {
+			a: 0,1,2,3,4,5,6,7
+		}
+		Weights: *8 {
+			a: 0.7,0.7,0.9,0.9,0.7,0.7,0.9,0.9
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1
+		}
+	}
+	Deformer: 5007, "SubDeformer::MeshA_Hips", "Cluster" {
+		Version: 100
+		Indexes: *8 {
+			a: 0,1,2,3,4,5,6,7
+		}
+		Weights: *8 {
+			a: 0.3,0.3,0.1,0.1,0.3,0.3,0.1,0.1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+		}
+	}
+	Geometry: 5008, "Geometry::MeshB", "Mesh" {
+		Vertices: *24 {
+			a: -0.9,1.05,-0.15,-0.2,1.05,-0.15,-0.2,1.85,-0.15,-0.9,1.85,-0.15,-0.9,1.05,0.15,-0.2,1.05,0.15,-0.2,1.85,0.15,-0.9,1.85,0.15
+		}
+		PolygonVertexIndex: *36 {
+			a: 0,2,-2,0,3,-3,4,5,-7,4,6,-8,0,1,-6,0,5,-5,3,7,-7,3,6,-3,0,4,-8,0,7,-4,1,2,-7,1,6,-6
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 5009, "Deformer::MeshB_Skin", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 5010, "SubDeformer::MeshB_Head", "Cluster" {
+		Version: 100
+		Indexes: *7 {
+			a: 0,1,2,3,4,5,6
+		}
+		Weights: *7 {
+			a: 0.8,0.8,1,1,0.8,0.8,1
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-2,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,2,0,1
+		}
+	}
+	Deformer: 5011, "SubDeformer::MeshB_LegL", "Cluster" {
+		Version: 100
+		Indexes: *4 {
+			a: 0,1,4,5
+		}
+		Weights: *4 {
+			a: 0.2,0.2,0.2,0.2
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0.6,0.8,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-0.6,-0.8,0,1
+		}
+	}
+	Geometry: 5012, "Geometry::MeshC", "Mesh" {
+		Vertices: *24 {
+			a: -0.25,-0.65,-0.15,0.25,-0.65,-0.15,0.25,-0.15,-0.15,-0.25,-0.15,-0.15,-0.25,-0.65,0.15,0.25,-0.65,0.15,0.25,-0.15,0.15,-0.25,-0.15,0.15
+		}
+		PolygonVertexIndex: *36 {
+			a: 0,2,-2,0,3,-3,4,5,-7,4,6,-8,0,1,-6,0,5,-5,3,7,-7,3,6,-3,0,4,-8,0,7,-4,1,2,-7,1,6,-6
+		}
+		GeometryVersion: 124
+	}
+	Deformer: 5013, "Deformer::MeshC_Skin", "Skin" {
+		Version: 101
+		Link_DeformAcuracy: 50
+	}
+	Deformer: 5014, "SubDeformer::MeshC_HelperNull", "Cluster" {
+		Version: 100
+		Indexes: *8 {
+			a: 0,1,2,3,4,5,6,7
+		}
+		Weights: *8 {
+			a: 0.6,0.6,0.6,0.6,0.6,0.6,0.6,0.6
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,-0.7,-0.2,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0.7,0.2,0,1
+		}
+	}
+	Deformer: 5015, "SubDeformer::MeshC_Spine", "Cluster" {
+		Version: 100
+		Indexes: *8 {
+			a: 0,1,2,3,4,5,6,7
+		}
+		Weights: *8 {
+			a: 0.4,0.4,0.4,0.4,0.4,0.4,0.4,0.4
+		}
+		Transform: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1
+		}
+		TransformLink: *16 {
+			a: 1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1
+		}
+	}
+}
+Connections:  {
+	C: "OO",1000,0
+	C: "OO",5002,1000
+	C: "OO",1001,1000
+	C: "OO",5003,1001
+	C: "OO",1002,1001
+	C: "OO",5001,1002
+	C: "OO",1003,1000
+	C: "OO",5000,1003
+	C: "OO",1004,1000
+	C: "OO",1005,0
+	C: "OO",1006,0
+	C: "OO",1007,0
+	C: "OO",5004,1005
+	C: "OO",5005,5004
+	C: "OO",5006,5005
+	C: "OO",1001,5006
+	C: "OO",5007,5005
+	C: "OO",1000,5007
+	C: "OO",5008,1006
+	C: "OO",5009,5008
+	C: "OO",5010,5009
+	C: "OO",1002,5010
+	C: "OO",5011,5009
+	C: "OO",1003,5011
+	C: "OO",5012,1007
+	C: "OO",5013,5012
+	C: "OO",5014,5013
+	C: "OO",1004,5014
+	C: "OO",5015,5013
+	C: "OO",1001,5015
+}

@@ -4393,3 +4393,979 @@ fn partial_take_humanoid_clips_import_full_take_curves_and_clip_range_without_wa
         mid.length
     );
 }
+
+const IDENTITY_BIND_POSE: [f32; 16] = [
+    1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+];
+
+/// Multi-mesh ASCII FBX 7.4 fixture where the skeleton NodeAttribute file order
+/// `[LegL, Head, Hips, Spine]` is distinct from hierarchy DFS order `[Hips, Spine, Head, LegL]`,
+/// alphabetical order `[Head, Hips, LegL, Spine]`, and `MeshA`'s cluster order `[Head, Hips]`.
+/// `MeshB` also includes a cluster linked to a non-skeleton `Null` node (`HelperNull`).
+fn multi_subset_skinned_fbx(unit_scale: f64) -> Vec<u8> {
+    format!(
+        r#"; FBX 7.4.0 project file
+FBXHeaderExtension: {{
+ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}}
+GlobalSettings: {{
+ Version: 1000
+ Properties70: {{
+  P: "UpAxis", "int", "Integer", "",1
+  P: "UpAxisSign", "int", "Integer", "",1
+  P: "FrontAxis", "int", "Integer", "",2
+  P: "FrontAxisSign", "int", "Integer", "",1
+  P: "CoordAxis", "int", "Integer", "",0
+  P: "CoordAxisSign", "int", "Integer", "",1
+  P: "UnitScaleFactor", "double", "Number", "",{unit_scale}
+  P: "TimeMode", "enum", "", "",6
+ }}
+}}
+Definitions: {{
+ Version: 100
+ Count: 25
+ ObjectType: "Geometry" {{
+  Count: 3
+ }}
+ ObjectType: "Model" {{
+  Count: 9
+ }}
+ ObjectType: "NodeAttribute" {{
+  Count: 5
+ }}
+ ObjectType: "Deformer" {{
+  Count: 8
+ }}
+}}
+Objects: {{
+Geometry: 120, "Geometry::MeshA", "Mesh" {{
+ Vertices: *12 {{
+  a: -0.5,0.0,-0.5,0.5,0.0,-0.5,0.5,1.0,-0.5,-0.5,1.0,-0.5
+ }}
+ PolygonVertexIndex: *6 {{
+  a: 0,1,-3,0,2,-4
+ }}
+ GeometryVersion: 124
+}}
+Geometry: 121, "Geometry::MeshB", "Mesh" {{
+ Vertices: *12 {{
+  a: 1.5,0.0,-0.5,2.5,0.0,-0.5,2.5,1.0,-0.5,1.5,1.0,-0.5
+ }}
+ PolygonVertexIndex: *6 {{
+  a: 0,1,-3,0,2,-4
+ }}
+ GeometryVersion: 124
+}}
+Geometry: 122, "Geometry::MeshC", "Mesh" {{
+ Vertices: *12 {{
+  a: 3.5,0.0,-0.5,4.5,0.0,-0.5,4.5,1.0,-0.5,3.5,1.0,-0.5
+ }}
+ PolygonVertexIndex: *6 {{
+  a: 0,1,-3,0,2,-4
+ }}
+ GeometryVersion: 124
+}}
+Model: 10, "Model::Armature", "Null" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 11, "Model::Hips", "LimbNode" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 12, "Model::Spine", "LimbNode" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 13, "Model::Head", "LimbNode" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 14, "Model::LegL", "LimbNode" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",1,0,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 15, "Model::HelperNull", "Null" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",-1,0,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 20, "Model::MeshA", "Mesh" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 21, "Model::MeshB", "Mesh" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+Model: 22, "Model::MeshC", "Mesh" {{
+ Version: 232
+ Properties70: {{
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+  P: "Lcl Rotation", "Lcl Rotation", "", "A",0,0,0
+  P: "Lcl Scaling", "Lcl Scaling", "", "A",1,1,1
+ }}
+ Shading: T
+ Culling: "CullingOff"
+}}
+NodeAttribute: 214, "NodeAttribute::LegL", "LimbNode" {{
+ TypeFlags: "Skeleton"
+}}
+NodeAttribute: 213, "NodeAttribute::Head", "LimbNode" {{
+ TypeFlags: "Skeleton"
+}}
+NodeAttribute: 211, "NodeAttribute::Hips", "LimbNode" {{
+ TypeFlags: "Skeleton"
+}}
+NodeAttribute: 212, "NodeAttribute::Spine", "LimbNode" {{
+ TypeFlags: "Skeleton"
+}}
+NodeAttribute: 215, "NodeAttribute::HelperNull", "Null" {{
+ TypeFlags: "Null"
+}}
+Deformer: 300, "Deformer::SkinA", "Skin" {{
+ Version: 101
+ Link_DeformAcuracy: 50
+}}
+Deformer: 301, "SubDeformer::Cluster_Head", "Cluster" {{
+ Version: 100
+ Indexes: *2 {{
+  a: 2,3
+ }}
+ Weights: *2 {{
+  a: 1.0,1.0
+ }}
+ Transform: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,-3.0,0.0,1.0
+ }}
+ TransformLink: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,3.0,0.0,1.0
+ }}
+}}
+Deformer: 302, "SubDeformer::Cluster_Hips", "Cluster" {{
+ Version: 100
+ Indexes: *2 {{
+  a: 0,1
+ }}
+ Weights: *2 {{
+  a: 1.0,1.0
+ }}
+ Transform: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,-1.0,0.0,1.0
+ }}
+ TransformLink: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,1.0,0.0,1.0
+ }}
+}}
+Deformer: 310, "Deformer::SkinB", "Skin" {{
+ Version: 101
+ Link_DeformAcuracy: 50
+}}
+Deformer: 311, "SubDeformer::Cluster_LegL", "Cluster" {{
+ Version: 100
+ Indexes: *1 {{
+  a: 0
+ }}
+ Weights: *1 {{
+  a: 1.0
+ }}
+ Transform: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,-1.0,-1.0,0.0,1.0
+ }}
+ TransformLink: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,1.0,1.0,0.0,1.0
+ }}
+}}
+Deformer: 312, "SubDeformer::Cluster_Spine", "Cluster" {{
+ Version: 100
+ Indexes: *2 {{
+  a: 1,2
+ }}
+ Weights: *2 {{
+  a: 1.0,0.5
+ }}
+ Transform: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,-2.0,0.0,1.0
+ }}
+ TransformLink: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,2.0,0.0,1.0
+ }}
+}}
+Deformer: 313, "SubDeformer::Cluster_HelperNull", "Cluster" {{
+ Version: 100
+ Indexes: *2 {{
+  a: 2,3
+ }}
+ Weights: *2 {{
+  a: 0.5,1.0
+ }}
+ Transform: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,1.0,0.0,0.0,1.0
+ }}
+ TransformLink: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,-1.0,0.0,0.0,1.0
+ }}
+}}
+Deformer: 320, "Deformer::SkinC", "Skin" {{
+ Version: 101
+ Link_DeformAcuracy: 50
+}}
+Deformer: 321, "SubDeformer::Cluster_SpineOnly", "Cluster" {{
+ Version: 100
+ Indexes: *4 {{
+  a: 0,1,2,3
+ }}
+ Weights: *4 {{
+  a: 1.0,1.0,1.0,1.0
+ }}
+ Transform: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,-2.0,0.0,1.0
+ }}
+ TransformLink: *16 {{
+  a: 1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,0.0,0.0,1.0,0.0,0.0,2.0,0.0,1.0
+ }}
+}}
+}}
+Connections: {{
+ C: "OO",10,0
+ C: "OO",20,0
+ C: "OO",21,0
+ C: "OO",22,0
+ C: "OO",11,10
+ C: "OO",15,10
+ C: "OO",12,11
+ C: "OO",14,11
+ C: "OO",13,12
+ C: "OO",214,14
+ C: "OO",213,13
+ C: "OO",211,11
+ C: "OO",212,12
+ C: "OO",215,15
+ C: "OO",120,20
+ C: "OO",121,21
+ C: "OO",122,22
+ C: "OO",300,120
+ C: "OO",310,121
+ C: "OO",320,122
+ C: "OO",301,300
+ C: "OO",13,301
+ C: "OO",302,300
+ C: "OO",11,302
+ C: "OO",311,310
+ C: "OO",14,311
+ C: "OO",312,310
+ C: "OO",12,312
+ C: "OO",313,310
+ C: "OO",15,313
+ C: "OO",321,320
+ C: "OO",12,321
+}}
+"#
+    )
+    .into_bytes()
+}
+
+#[test]
+fn optimize_bones_false_shares_skeleton_bone_order_across_submeshes_and_rigs() {
+    let fbx = multi_subset_skinned_fbx(100.0);
+    let expected_shared = ["LegL", "Head", "Hips", "Spine"];
+
+    let bone_names = |model: &ImportedModel, node_name: &str| -> (Vec<String>, Option<String>) {
+        let node = model
+            .nodes
+            .iter()
+            .find(|n| n.name == node_name)
+            .unwrap_or_else(|| panic!("missing node {node_name}"));
+        let r = node.renderer.as_ref().expect("renderer");
+        assert_eq!(r.kind, RendererKind::SkinnedMesh);
+        let names = r
+            .bones
+            .iter()
+            .map(|&b| model.nodes[b as usize].name.clone())
+            .collect();
+        let root = r.root_bone.map(|b| model.nodes[b as usize].name.clone());
+        (names, root)
+    };
+
+    // Measured on Unity 6000.0.71f1: optimizeBones=0 produces identical skeleton-attribute-order
+    // bone arrays across Generic, Humanoid, Legacy, sortHierarchyByName on/off, and non-unit scale.
+    for (label, meta_text, expected_scale) in [
+        (
+            "generic_sorted",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 0\n    sortHierarchyByName: 1\n    meshOptimizationFlags: 0\n",
+            1.0f32,
+        ),
+        (
+            "generic_unsorted",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 0\n    sortHierarchyByName: 0\n    meshOptimizationFlags: 0\n",
+            1.0f32,
+        ),
+        (
+            "humanoid",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 3\n  avatarSetup: 1\n  meshes:\n    optimizeBones: 0\n    meshOptimizationFlags: 0\n",
+            1.0f32,
+        ),
+        (
+            "legacy",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 1\n  meshes:\n    optimizeBones: 0\n    meshOptimizationFlags: 0\n",
+            1.0f32,
+        ),
+        (
+            "scaled",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    globalScale: 2\n    useFileScale: 1\n    optimizeBones: 0\n    meshOptimizationFlags: 0\n",
+            2.0f32,
+        ),
+    ] {
+        let imported = ModelImporter::default()
+            .import(Path::new("MultiSubset.fbx"), &fbx, &meta(meta_text))
+            .unwrap();
+        assert!(!imported.settings.optimize_bones, "{label}");
+
+        for mesh_name in ["MeshA", "MeshB", "MeshC"] {
+            let (bones, root) = bone_names(&imported, mesh_name);
+            assert_eq!(bones, expected_shared, "{label}/{mesh_name}");
+            assert_eq!(root.as_deref(), Some("Hips"), "{label}/{mesh_name}");
+        }
+
+        // MeshA clusters are [Head (slot 1), Hips (slot 2)]; unclustered slots [0, 3] keep identity
+        // even under non-unit globalScale.
+        let mesh_a = imported.meshes.iter().find(|m| m.name == "MeshA").unwrap();
+        assert_eq!(mesh_a.bind_poses.len(), 4, "{label}/MeshA");
+        assert_eq!(mesh_a.bind_poses[0], IDENTITY_BIND_POSE, "{label}/LegL");
+        assert_eq!(mesh_a.bind_poses[3], IDENTITY_BIND_POSE, "{label}/Spine");
+        assert!(
+            (mesh_a.bind_poses[1][13] - (-3.0 * expected_scale)).abs() < 1e-4,
+            "{label}/Head bindpose ty = {}",
+            mesh_a.bind_poses[1][13]
+        );
+        assert!(
+            (mesh_a.bind_poses[2][13] - (-1.0 * expected_scale)).abs() < 1e-4,
+            "{label}/Hips bindpose ty = {}",
+            mesh_a.bind_poses[2][13]
+        );
+        // Vertices 0,1 weighted to Hips (slot 2); vertices 2,3 weighted to Head (slot 1).
+        assert_eq!(mesh_a.bone_weights.len(), 4, "{label}/MeshA weights");
+        assert_eq!(mesh_a.bone_weights[0].bones[0], 2, "{label}/v0");
+        assert_eq!(mesh_a.bone_weights[1].bones[0], 2, "{label}/v1");
+        assert_eq!(mesh_a.bone_weights[2].bones[0], 1, "{label}/v2");
+        assert_eq!(mesh_a.bone_weights[3].bones[0], 1, "{label}/v3");
+
+        // MeshB skips non-skeleton cluster HelperNull: vertex 2 (0.5 Spine + 0.5 HelperNull)
+        // renormalizes to 1.0 on Spine (slot 3); vertex 3 (1.0 HelperNull) falls back to (0, 1.0).
+        let mesh_b = imported.meshes.iter().find(|m| m.name == "MeshB").unwrap();
+        assert_eq!(mesh_b.bind_poses.len(), 4, "{label}/MeshB");
+        assert_eq!(mesh_b.bone_weights[0].bones[0], 0, "{label}/MeshB v0");
+        assert_eq!(mesh_b.bone_weights[1].bones[0], 3, "{label}/MeshB v1");
+        assert_eq!(mesh_b.bone_weights[2].bones[0], 3, "{label}/MeshB v2");
+        assert!((mesh_b.bone_weights[2].weights[0] - 1.0).abs() < 1e-5);
+        assert_eq!(mesh_b.bone_weights[3].bones[0], 0, "{label}/MeshB v3");
+        assert!((mesh_b.bone_weights[3].weights[0] - 1.0).abs() < 1e-5);
+    }
+
+    // Control: optimizeBones=1 (and default when omitted across serializedVersion 26 and 22200)
+    // keeps per-mesh clusters in cluster order, including non-skeleton cluster links.
+    for (label, meta_text) in [
+        (
+            "opt_on",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 1\n    meshOptimizationFlags: 0\n",
+        ),
+        (
+            "omit_v26",
+            "ModelImporter:\n  serializedVersion: 26\n  animationType: 2\n  meshes:\n    meshOptimizationFlags: 0\n",
+        ),
+        (
+            "omit_v22200",
+            "ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    meshOptimizationFlags: 0\n",
+        ),
+    ] {
+        let imported = ModelImporter::default()
+            .import(Path::new("MultiSubset.fbx"), &fbx, &meta(meta_text))
+            .unwrap();
+        assert!(imported.settings.optimize_bones, "{label}");
+
+        let (bones_a, root_a) = bone_names(&imported, "MeshA");
+        assert_eq!(bones_a, ["Head", "Hips"], "{label}/MeshA");
+        assert_eq!(root_a.as_deref(), Some("Hips"), "{label}/MeshA");
+        let mesh_a = imported.meshes.iter().find(|m| m.name == "MeshA").unwrap();
+        assert_eq!(mesh_a.bind_poses.len(), 2, "{label}/MeshA");
+        assert_eq!(mesh_a.bone_weights[0].bones[0], 1, "{label}/MeshA v0");
+        assert_eq!(mesh_a.bone_weights[2].bones[0], 0, "{label}/MeshA v2");
+
+        // MeshB has 3 disconnected count-1 roots [HelperNull(d=2), LegL(d=3), Spine(d=3)]:
+        // tie resolves to last candidate ("Spine").
+        let (bones_b, root_b) = bone_names(&imported, "MeshB");
+        assert_eq!(bones_b, ["LegL", "Spine", "HelperNull"], "{label}/MeshB");
+        assert_eq!(root_b.as_deref(), Some("Spine"), "{label}/MeshB");
+        let mesh_b = imported.meshes.iter().find(|m| m.name == "MeshB").unwrap();
+        assert_eq!(mesh_b.bone_weights[3].bones[0], 2, "{label}/MeshB v3");
+
+        let (bones_c, root_c) = bone_names(&imported, "MeshC");
+        assert_eq!(bones_c, ["Spine"], "{label}/MeshC");
+        assert_eq!(root_c.as_deref(), Some("Spine"), "{label}/MeshC");
+    }
+
+    // Control: animationType=0 (None) imports no skinning even with optimizeBones=0.
+    let none_rig = ModelImporter::default()
+        .import(
+            Path::new("MultiSubset.fbx"),
+            &fbx,
+            &meta("ModelImporter:\n  serializedVersion: 22200\n  animationType: 0\n  meshes:\n    optimizeBones: 0\n"),
+        )
+        .unwrap();
+    for mesh_name in ["MeshA", "MeshB", "MeshC"] {
+        let node = none_rig.nodes.iter().find(|n| n.name == mesh_name).unwrap();
+        assert_eq!(node.renderer.as_ref().unwrap().kind, RendererKind::Mesh);
+    }
+}
+
+#[test]
+fn optimize_bones_false_with_no_skeleton_attributes_imports_unskinned() {
+    let fbx = br#"; FBX 7.4.0 project file
+FBXHeaderExtension: {
+ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}
+GlobalSettings: {
+ Version: 1000
+ Properties70: {
+  P: "UpAxis", "int", "Integer", "",1
+  P: "UpAxisSign", "int", "Integer", "",1
+  P: "FrontAxis", "int", "Integer", "",2
+  P: "FrontAxisSign", "int", "Integer", "",1
+  P: "CoordAxis", "int", "Integer", "",0
+  P: "CoordAxisSign", "int", "Integer", "",1
+  P: "UnitScaleFactor", "double", "Number", "",100.0
+  P: "TimeMode", "enum", "", "",6
+ }
+}
+Definitions: {
+ Version: 100
+ Count: 9
+ ObjectType: "Geometry" {
+  Count: 1
+ }
+ ObjectType: "Model" {
+  Count: 3
+ }
+ ObjectType: "NodeAttribute" {
+  Count: 2
+ }
+ ObjectType: "Deformer" {
+  Count: 3
+ }
+}
+Objects: {
+Geometry: 120, "Geometry::MeshNullRig", "Mesh" {
+ Vertices: *12 {
+  a: -0.5,0.0,-0.5,0.5,0.0,-0.5,0.5,1.0,-0.5,-0.5,1.0,-0.5
+ }
+ PolygonVertexIndex: *6 {
+  a: 0,1,-3,0,2,-4
+ }
+ GeometryVersion: 124
+}
+Model: 10, "Model::NullRoot", "Null" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+Model: 11, "Model::NullChild", "Null" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+Model: 20, "Model::MeshNullRig", "Mesh" {
+ Version: 232
+ Properties70: {
+  P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+ }
+ Shading: T
+ Culling: "CullingOff"
+}
+NodeAttribute: 210, "NodeAttribute::NullRoot", "Null" {
+ TypeFlags: "Null"
+}
+NodeAttribute: 211, "NodeAttribute::NullChild", "Null" {
+ TypeFlags: "Null"
+}
+Deformer: 300, "Deformer::SkinN", "Skin" {
+ Version: 101
+}
+Deformer: 301, "SubDeformer::CN_Child", "Cluster" {
+ Version: 100
+ Indexes: *2 {
+  a: 2,3
+ }
+ Weights: *2 {
+  a: 1.0,1.0
+ }
+ Transform: *16 {
+  a: 1,0,0,0,0,1,0,0,0,0,1,0,0,-1,0,1
+ }
+ TransformLink: *16 {
+  a: 1,0,0,0,0,1,0,0,0,0,1,0,0,1,0,1
+ }
+}
+Deformer: 302, "SubDeformer::CN_Root", "Cluster" {
+ Version: 100
+ Indexes: *2 {
+  a: 0,1
+ }
+ Weights: *2 {
+  a: 1.0,1.0
+ }
+ Transform: *16 {
+  a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+ }
+ TransformLink: *16 {
+  a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1
+ }
+}
+}
+Connections: {
+ C: "OO",10,0
+ C: "OO",20,0
+ C: "OO",11,10
+ C: "OO",210,10
+ C: "OO",211,11
+ C: "OO",120,20
+ C: "OO",300,120
+ C: "OO",301,300
+ C: "OO",11,301
+ C: "OO",302,300
+ C: "OO",10,302
+}
+"#;
+
+    // optimizeBones=0 with zero skeleton attributes emits an unskinned MeshRenderer (Unity 6000.0.71f1).
+    let off = ModelImporter::default()
+        .import(
+            Path::new("NoSkel.fbx"),
+            fbx,
+            &meta("ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 0\n"),
+        )
+        .unwrap();
+    let r_off = off
+        .nodes
+        .iter()
+        .find(|n| n.name == "MeshNullRig")
+        .unwrap()
+        .renderer
+        .as_ref()
+        .unwrap();
+    assert_eq!(r_off.kind, RendererKind::Mesh);
+    assert!(r_off.bones.is_empty());
+    assert!(off.meshes[r_off.mesh as usize].bind_poses.is_empty());
+    assert!(off.meshes[r_off.mesh as usize].bone_weights.is_empty());
+
+    // Control: optimizeBones=1 skins using the Null cluster links.
+    let on = ModelImporter::default()
+        .import(
+            Path::new("NoSkel.fbx"),
+            fbx,
+            &meta("ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 1\n"),
+        )
+        .unwrap();
+    let r_on = on
+        .nodes
+        .iter()
+        .find(|n| n.name == "MeshNullRig")
+        .unwrap()
+        .renderer
+        .as_ref()
+        .unwrap();
+    assert_eq!(r_on.kind, RendererKind::SkinnedMesh);
+    let names: Vec<&str> = r_on
+        .bones
+        .iter()
+        .map(|&b| on.nodes[b as usize].name.as_str())
+        .collect();
+    assert_eq!(names, ["NullChild", "NullRoot"]);
+    assert_eq!(
+        r_on.root_bone.map(|b| on.nodes[b as usize].name.as_str()),
+        Some("NullRoot")
+    );
+}
+
+#[test]
+fn root_bone_selection_matches_unity_depth_count_and_self_rules() {
+    let fbx = br#"; FBX 7.4.0 project file
+FBXHeaderExtension: {
+ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}
+GlobalSettings: {
+ Version: 1000
+ Properties70: {
+  P: "UpAxis", "int", "Integer", "",1
+  P: "UpAxisSign", "int", "Integer", "",1
+  P: "FrontAxis", "int", "Integer", "",2
+  P: "FrontAxisSign", "int", "Integer", "",1
+  P: "CoordAxis", "int", "Integer", "",0
+  P: "CoordAxisSign", "int", "Integer", "",1
+  P: "UnitScaleFactor", "double", "Number", "",100.0
+  P: "TimeMode", "enum", "", "",6
+ }
+}
+Definitions: {
+ Version: 100
+ Count: 39
+ ObjectType: "Geometry" {
+  Count: 3
+ }
+ ObjectType: "Model" {
+  Count: 14
+ }
+ ObjectType: "NodeAttribute" {
+  Count: 9
+ }
+ ObjectType: "Deformer" {
+  Count: 13
+ }
+}
+Objects: {
+Geometry: 120, "Geometry::MeshDisconnected", "Mesh" {
+ Vertices: *12 {
+  a: -0.5,0.0,-0.5,0.5,0.0,-0.5,0.5,1.0,-0.5,-0.5,1.0,-0.5
+ }
+ PolygonVertexIndex: *6 {
+  a: 0,1,-3,0,2,-4
+ }
+ GeometryVersion: 124
+}
+Geometry: 121, "Geometry::MeshTie", "Mesh" {
+ Vertices: *12 {
+  a: -0.5,0.0,-0.5,0.5,0.0,-0.5,0.5,1.0,-0.5,-0.5,1.0,-0.5
+ }
+ PolygonVertexIndex: *6 {
+  a: 0,1,-3,0,2,-4
+ }
+ GeometryVersion: 124
+}
+Geometry: 122, "Geometry::MeshSelf", "Mesh" {
+ Vertices: *12 {
+  a: -0.5,0.0,-0.5,0.5,0.0,-0.5,0.5,1.0,-0.5,-0.5,1.0,-0.5
+ }
+ PolygonVertexIndex: *6 {
+  a: 0,1,-3,0,2,-4
+ }
+ GeometryVersion: 124
+}
+Model: 10, "Model::Root", "Null" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 11, "Model::LoneBone", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0 } Shading: T Culling: "CullingOff" }
+Model: 12, "Model::Container", "Null" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 13, "Model::BigRoot", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",1,0,0 } Shading: T Culling: "CullingOff" }
+Model: 14, "Model::ChildA", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0 } Shading: T Culling: "CullingOff" }
+Model: 15, "Model::ChildB", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",0,2,0 } Shading: T Culling: "CullingOff" }
+Model: 16, "Model::TieRoot1", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",2,0,0 } Shading: T Culling: "CullingOff" }
+Model: 17, "Model::TieChild1", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0 } Shading: T Culling: "CullingOff" }
+Model: 18, "Model::TieRoot2", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",3,0,0 } Shading: T Culling: "CullingOff" }
+Model: 19, "Model::TieChild2", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0 } Shading: T Culling: "CullingOff" }
+Model: 20, "Model::MeshDisconnected", "Mesh" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 21, "Model::MeshTie", "Mesh" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 22, "Model::MeshSelf", "Mesh" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 23, "Model::SelfChild", "LimbNode" { Version: 232 Properties70: { P: "Lcl Translation", "Lcl Translation", "", "A",0,1,0 } Shading: T Culling: "CullingOff" }
+NodeAttribute: 211, "NodeAttribute::LoneBone", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 213, "NodeAttribute::BigRoot", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 214, "NodeAttribute::ChildA", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 215, "NodeAttribute::ChildB", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 216, "NodeAttribute::TieRoot1", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 217, "NodeAttribute::TieChild1", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 218, "NodeAttribute::TieRoot2", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 219, "NodeAttribute::TieChild2", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 223, "NodeAttribute::SelfChild", "LimbNode" { TypeFlags: "Skeleton" }
+Deformer: 300, "Deformer::SkinD", "Skin" { Version: 101 }
+Deformer: 301, "SubDeformer::CD_11", "Cluster" { Version: 100 Indexes: *1 { a: 0 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 302, "SubDeformer::CD_13", "Cluster" { Version: 100 Indexes: *1 { a: 1 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 303, "SubDeformer::CD_14", "Cluster" { Version: 100 Indexes: *1 { a: 2 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 304, "SubDeformer::CD_15", "Cluster" { Version: 100 Indexes: *1 { a: 3 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 310, "Deformer::SkinT", "Skin" { Version: 101 }
+Deformer: 311, "SubDeformer::CT_16", "Cluster" { Version: 100 Indexes: *1 { a: 0 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 312, "SubDeformer::CT_17", "Cluster" { Version: 100 Indexes: *1 { a: 1 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 313, "SubDeformer::CT_18", "Cluster" { Version: 100 Indexes: *1 { a: 2 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 314, "SubDeformer::CT_19", "Cluster" { Version: 100 Indexes: *1 { a: 3 } Weights: *1 { a: 1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 320, "Deformer::SkinS", "Skin" { Version: 101 }
+Deformer: 321, "SubDeformer::CS_Self", "Cluster" { Version: 100 Indexes: *2 { a: 0,1 } Weights: *2 { a: 1.0,1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 322, "SubDeformer::CS_Child", "Cluster" { Version: 100 Indexes: *2 { a: 2,3 } Weights: *2 { a: 1.0,1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+}
+Connections: {
+ C: "OO",10,0
+ C: "OO",20,0
+ C: "OO",21,0
+ C: "OO",22,0
+ C: "OO",11,10
+ C: "OO",12,10
+ C: "OO",13,12
+ C: "OO",16,12
+ C: "OO",18,12
+ C: "OO",14,13
+ C: "OO",15,13
+ C: "OO",17,16
+ C: "OO",19,18
+ C: "OO",23,22
+ C: "OO",211,11
+ C: "OO",213,13
+ C: "OO",214,14
+ C: "OO",215,15
+ C: "OO",216,16
+ C: "OO",217,17
+ C: "OO",218,18
+ C: "OO",219,19
+ C: "OO",223,23
+ C: "OO",120,20
+ C: "OO",121,21
+ C: "OO",122,22
+ C: "OO",300,120
+ C: "OO",310,121
+ C: "OO",320,122
+ C: "OO",301,300
+ C: "OO",11,301
+ C: "OO",302,300
+ C: "OO",13,302
+ C: "OO",303,300
+ C: "OO",14,303
+ C: "OO",304,300
+ C: "OO",15,304
+ C: "OO",311,310
+ C: "OO",16,311
+ C: "OO",312,310
+ C: "OO",17,312
+ C: "OO",313,310
+ C: "OO",18,313
+ C: "OO",314,310
+ C: "OO",19,314
+ C: "OO",321,320
+ C: "OO",22,321
+ C: "OO",322,320
+ C: "OO",23,322
+}
+"#;
+
+    let on = ModelImporter::default()
+        .import(
+            Path::new("RootBoneCases.fbx"),
+            fbx,
+            &meta("ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 1\n    meshOptimizationFlags: 0\n"),
+        )
+        .unwrap();
+    let root_of = |model: &ImportedModel, name: &str| {
+        let r = model
+            .nodes
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap()
+            .renderer
+            .as_ref()
+            .unwrap();
+        (
+            r.root_bone.map(|b| model.nodes[b as usize].name.clone()),
+            r.local_bounds,
+        )
+    };
+    // Larger deeper subtree beats shallower single bone.
+    assert_eq!(
+        root_of(&on, "MeshDisconnected").0.as_deref(),
+        Some("BigRoot")
+    );
+    // Equal-depth equal-size tie picks the last candidate root.
+    assert_eq!(root_of(&on, "MeshTie").0.as_deref(), Some("TieRoot2"));
+    // Renderer's own node as winning root leaves root_bone None while still computing localBounds.
+    let (self_root, self_bounds) = root_of(&on, "MeshSelf");
+    assert_eq!(self_root, None);
+    let (center, extents) = self_bounds.expect("MeshSelf should still have localBounds");
+    assert!((center[1] - 1.0).abs() < 1e-4, "center={center:?}");
+    assert!((extents[1] - 1.0).abs() < 1e-4, "extents={extents:?}");
+
+    // With optimizeBones=0 all three meshes share the 9 skeleton bones, so BigRoot (3 bones) wins
+    // on all three.
+    let off = ModelImporter::default()
+        .import(
+            Path::new("RootBoneCases.fbx"),
+            fbx,
+            &meta("ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 0\n    meshOptimizationFlags: 0\n"),
+        )
+        .unwrap();
+    for name in ["MeshDisconnected", "MeshTie", "MeshSelf"] {
+        assert_eq!(root_of(&off, name).0.as_deref(), Some("BigRoot"), "{name}");
+    }
+}
+
+#[test]
+fn optimize_bones_false_deduplicates_shared_and_duplicate_skeleton_attributes_and_caps_top4_weights()
+ {
+    // BoneA and BoneB share NodeAttribute 200; BoneA also has a duplicate NodeAttribute 201.
+    // Five skeleton bones drive vertex 0 (with a 6th negative weight on BoneE) to test top-4
+    // finite positive selection and renormalization alongside skeleton deduplication.
+    let fbx = br#"; FBX 7.4.0 project file
+FBXHeaderExtension: {
+ FBXHeaderVersion: 1003
+ FBXVersion: 7400
+}
+GlobalSettings: {
+ Version: 1000
+ Properties70: {
+  P: "UpAxis", "int", "Integer", "",1
+  P: "UpAxisSign", "int", "Integer", "",1
+  P: "FrontAxis", "int", "Integer", "",2
+  P: "FrontAxisSign", "int", "Integer", "",1
+  P: "CoordAxis", "int", "Integer", "",0
+  P: "CoordAxisSign", "int", "Integer", "",1
+  P: "UnitScaleFactor", "double", "Number", "",100.0
+  P: "TimeMode", "enum", "", "",6
+ }
+}
+Definitions: {
+ Version: 100
+ Count: 18
+ ObjectType: "Geometry" { Count: 1 }
+ ObjectType: "Model" { Count: 6 }
+ ObjectType: "NodeAttribute" { Count: 5 }
+ ObjectType: "Deformer" { Count: 6 }
+}
+Objects: {
+Geometry: 120, "Geometry::Mesh5", "Mesh" {
+ Vertices: *12 { a: -0.5,0.0,0.0,0.5,0.0,0.0,0.5,1.0,0.0,-0.5,1.0,0.0 }
+ PolygonVertexIndex: *6 { a: 0,1,-3,0,2,-4 }
+ GeometryVersion: 124
+}
+Model: 10, "Model::BoneA", "LimbNode" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 11, "Model::BoneB", "LimbNode" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 12, "Model::BoneC", "LimbNode" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 13, "Model::BoneD", "LimbNode" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 14, "Model::BoneE", "LimbNode" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+Model: 20, "Model::Mesh5", "Mesh" { Version: 232 Properties70: {} Shading: T Culling: "CullingOff" }
+NodeAttribute: 200, "NodeAttribute::SharedAB", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 201, "NodeAttribute::DupA", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 202, "NodeAttribute::BoneC", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 203, "NodeAttribute::BoneD", "LimbNode" { TypeFlags: "Skeleton" }
+NodeAttribute: 204, "NodeAttribute::BoneE", "LimbNode" { TypeFlags: "Skeleton" }
+Deformer: 300, "Deformer::Skin5", "Skin" { Version: 101 }
+Deformer: 301, "SubDeformer::C_A", "Cluster" { Version: 100 Indexes: *4 { a: 0,1,2,3 } Weights: *4 { a: 0.1,1.0,1.0,1.0 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 302, "SubDeformer::C_B", "Cluster" { Version: 100 Indexes: *1 { a: 0 } Weights: *1 { a: 0.5 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 303, "SubDeformer::C_C", "Cluster" { Version: 100 Indexes: *1 { a: 0 } Weights: *1 { a: 0.4 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 304, "SubDeformer::C_D", "Cluster" { Version: 100 Indexes: *1 { a: 0 } Weights: *1 { a: 0.3 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+Deformer: 305, "SubDeformer::C_E", "Cluster" { Version: 100 Indexes: *2 { a: 0,1 } Weights: *2 { a: 0.2,-0.5 } Transform: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } TransformLink: *16 { a: 1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1 } }
+}
+Connections: {
+ C: "OO",10,0
+ C: "OO",11,10
+ C: "OO",12,11
+ C: "OO",13,12
+ C: "OO",14,13
+ C: "OO",20,0
+ C: "OO",200,10
+ C: "OO",200,11
+ C: "OO",201,10
+ C: "OO",202,12
+ C: "OO",203,13
+ C: "OO",204,14
+ C: "OO",120,20
+ C: "OO",300,120
+ C: "OO",301,300
+ C: "OO",10,301
+ C: "OO",302,300
+ C: "OO",11,302
+ C: "OO",303,300
+ C: "OO",12,303
+ C: "OO",304,300
+ C: "OO",13,304
+ C: "OO",305,300
+ C: "OO",14,305
+}
+"#;
+
+    let off = ModelImporter::default()
+        .import(
+            Path::new("SharedSkel.fbx"),
+            fbx,
+            &meta("ModelImporter:\n  serializedVersion: 22200\n  animationType: 2\n  meshes:\n    optimizeBones: 0\n    meshOptimizationFlags: 0\n"),
+        )
+        .unwrap();
+    let r = off
+        .nodes
+        .iter()
+        .find(|n| n.name == "Mesh5")
+        .unwrap()
+        .renderer
+        .as_ref()
+        .unwrap();
+    let names: Vec<&str> = r
+        .bones
+        .iter()
+        .map(|&b| off.nodes[b as usize].name.as_str())
+        .collect();
+    // Both instances of SharedAB appear once; DupA does not create a duplicate slot.
+    assert_eq!(names, ["BoneA", "BoneB", "BoneC", "BoneD", "BoneE"]);
+    let mesh = &off.meshes[r.mesh as usize];
+    assert_eq!(mesh.bind_poses.len(), 5);
+    // Vertex 0 has 5 positive weights [0.1(A), 0.5(B), 0.4(C), 0.3(D), 0.2(E)]: top 4 are B,C,D,E
+    // totaling 1.4, normalized to [5/14, 4/14, 3/14, 2/14].
+    let bw0 = mesh.bone_weights[0];
+    assert_eq!(bw0.bones, [1, 2, 3, 4]);
+    let expected = [0.5 / 1.4, 0.4 / 1.4, 0.3 / 1.4, 0.2 / 1.4];
+    for i in 0..4 {
+        assert!(
+            (bw0.weights[i] - expected[i] as f32).abs() < 1e-5,
+            "slot {i}: {bw0:?}"
+        );
+    }
+    // Vertex 1 has 1.0 on BoneA and -0.5 on BoneE: negative weight is dropped.
+    let bw1 = mesh.bone_weights[1];
+    assert_eq!(bw1.bones[0], 0);
+    assert!((bw1.weights[0] - 1.0).abs() < 1e-5);
+    assert_eq!(bw1.weights[1], 0.0);
+}

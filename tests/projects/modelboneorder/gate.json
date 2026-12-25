@@ -1,0 +1,12 @@
+{
+  "commands": ["python3 tests/projects/modelboneorder/run.py gate"],
+  "summary": "modelboneorder: .*",
+  "engine_paths": [
+    "crates/unbound-assets/src/model/import.rs",
+    "crates/unbound-assets/src/model/mesh_build.rs",
+    "crates/unbound-assets/src/model/renderers.rs",
+    "crates/unbound-assets/src/model/settings.rs",
+    "crates/unbound-assets/src/model/skinned_bounds.rs",
+    "managed/UnityEngine/Graphics/SkinnedMeshRenderer.cs"
+  ]
+}

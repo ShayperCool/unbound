@@ -7,8 +7,16 @@ use super::{
 };
 use crate::meta::{FileIdAllocator, FileIdSource, class};
 use anyhow::Result;
-use std::collections::HashSet;
+use std::collections::{HashMap, hash_map::Entry};
 use unbound_yaml::Value;
+
+/// Mapping between an FBX `SkinDeformer`'s clusters and the imported bone array.
+pub(super) struct SkinBoneMap {
+    /// Imported bone node indices (`model.nodes`) in Unity's `SkinnedMeshRenderer.bones` order.
+    pub(super) bones: Vec<u32>,
+    /// Target bone index in `bones` for each cluster in `skin.clusters` (`None` when skipped).
+    pub(super) cluster_to_bone: Vec<Option<usize>>,
+}
 
 impl<'a> Builder<'a> {
     /// Renderers and meshes, once all nodes exist (bones may come after the mesh node).
@@ -16,14 +24,40 @@ impl<'a> Builder<'a> {
     /// Mesh file IDs and first-use materials are allocated in the file's depth-first node order
     /// (`self.model.file_order`), matching Unity's mesh creation pass before hierarchy name
     /// sorting; meshes and renderer components are stored in final hierarchy order.
-    pub(super) fn add_renderers(&mut self, ids: &mut FileIdAllocator) -> Result<()> {
-        struct BuiltRenderer<'b> {
+    pub(super) fn add_renderers(
+        &mut self,
+        scene: &ufbx::Scene,
+        ids: &mut FileIdAllocator,
+    ) -> Result<()> {
+        struct BuiltRenderer {
             mesh: ModelMesh,
             materials: Vec<Option<u32>>,
-            skin: Option<&'b ufbx::SkinDeformer>,
+            bones: Vec<u32>,
+            has_skin: bool,
             weights: Vec<f32>,
         }
-        let mut built_renderers: Vec<Option<BuiltRenderer<'a>>> =
+        // When `meshes.optimizeBones` is false, Unity 6000.0.71f1 gives every skinned mesh in the
+        // model the scene's full skeleton bone list in FBX skeleton-attribute order, independent
+        // of `sortHierarchyByName` and `animationType` (Legacy/Generic/Humanoid).
+        let (scene_bones, scene_bone_slot) = if !self.settings.optimize_bones {
+            let mut bones = Vec::with_capacity(scene.bones.len());
+            let mut slot = HashMap::with_capacity(scene.bones.len());
+            for bone in scene.bones.iter() {
+                for node in bone.element.instances.iter() {
+                    let Some(&node_idx) = self.node_index.get(&node.element.element_id) else {
+                        continue;
+                    };
+                    if let Entry::Vacant(entry) = slot.entry(node_idx) {
+                        entry.insert(bones.len());
+                        bones.push(node_idx);
+                    }
+                }
+            }
+            (bones, slot)
+        } else {
+            (Vec::new(), HashMap::new())
+        };
+        let mut built_renderers: Vec<Option<BuiltRenderer>> =
             (0..self.sources.len()).map(|_| None).collect();
         let file_order = self.model.file_order.clone();
         for index in file_order {
@@ -37,18 +71,70 @@ impl<'a> Builder<'a> {
             }
             // Rig type None imports no skinning: the mesh keeps its file vertices under a
             // MeshRenderer (measured: tests/projects/modelaxis Rigged NoneSwing).
-            let skin = mesh
+            let raw_skin = mesh
                 .skin_deformers
                 .iter()
                 .find(|s| !s.clusters.is_empty() && self.settings.animation_type != 0)
                 .map(|s| s.as_ref());
+            let skin_binding: Option<(&ufbx::SkinDeformer, SkinBoneMap)> =
+                raw_skin.and_then(|skin| {
+                    let map = if self.settings.optimize_bones {
+                        let mut bones = Vec::with_capacity(skin.clusters.len());
+                        let mut cluster_to_bone = Vec::with_capacity(skin.clusters.len());
+                        for cluster in skin.clusters.iter() {
+                            if let Some(&node_idx) = cluster
+                                .bone_node
+                                .as_ref()
+                                .and_then(|b| self.node_index.get(&b.element.element_id))
+                            {
+                                let slot = bones.len();
+                                bones.push(node_idx);
+                                cluster_to_bone.push(Some(slot));
+                            } else {
+                                cluster_to_bone.push(None);
+                            }
+                        }
+                        SkinBoneMap {
+                            bones,
+                            cluster_to_bone,
+                        }
+                    } else {
+                        let cluster_to_bone = skin
+                            .clusters
+                            .iter()
+                            .map(|cluster| {
+                                let node_idx = cluster
+                                    .bone_node
+                                    .as_ref()
+                                    .and_then(|b| self.node_index.get(&b.element.element_id))?;
+                                scene_bone_slot.get(node_idx).copied()
+                            })
+                            .collect();
+                        SkinBoneMap {
+                            bones: scene_bones.clone(),
+                            cluster_to_bone,
+                        }
+                    };
+                    // When no bones exist (for example, optimizeBones=false on an FBX with no
+                    // skeleton attributes), Unity imports the mesh unskinned (MeshRenderer).
+                    (!map.bones.is_empty()).then_some((skin, map))
+                });
             let pivot = self.pivots[index].offset();
             let offset = self
                 .offsets
                 .entry(mesh.element.element_id)
                 .or_insert_with(|| pivots::GeometryOffset::of(node, pivot))
                 .clone();
-            let (built, slots, warning) = self.build_mesh(mesh, node, skin, &offset)?;
+            let (built, slots, warning) = self.build_mesh(
+                mesh,
+                node,
+                skin_binding.as_ref().map(|(s, m)| (*s, m)),
+                &offset,
+            )?;
+            let (has_skin, bones) = match skin_binding {
+                Some((_, map)) => (true, map.bones),
+                None => (false, Vec::new()),
+            };
             // The node's own name, also where nodes share it (their GameObjects get unique
             // names, their meshes keep the name and hash with increasing indices in file order;
             // measured: tests/projects/modelfileids).
@@ -97,7 +183,8 @@ impl<'a> Builder<'a> {
             built_renderers[index] = Some(BuiltRenderer {
                 mesh: model_mesh,
                 materials,
-                skin,
+                bones,
+                has_skin,
                 weights,
             });
         }
@@ -105,7 +192,8 @@ impl<'a> Builder<'a> {
             let Some(BuiltRenderer {
                 mesh,
                 materials,
-                skin,
+                bones,
+                has_skin,
                 weights,
             }) = built
             else {
@@ -120,30 +208,8 @@ impl<'a> Builder<'a> {
                 self.model.nodes[index].name.clone()
             };
             let path = self.stable_path(index as u32);
-            let renderer = if skin.is_some() || !weights.is_empty() {
-                let bones: Vec<u32> = skin.map_or_else(Vec::new, |skin| {
-                    skin.clusters
-                        .iter()
-                        .map(|c| {
-                            c.bone_node
-                                .as_ref()
-                                .and_then(|b| self.node_index.get(&b.element.element_id).copied())
-                                .unwrap_or(0)
-                        })
-                        .collect()
-                });
-                // The root bone: the first bone none of whose ancestors is a bone.
-                let is_bone: HashSet<u32> = bones.iter().copied().collect();
-                let root_bone = bones.iter().copied().find(|&b| {
-                    let mut parent = self.model.nodes[b as usize].parent;
-                    while let Some(p) = parent {
-                        if is_bone.contains(&p) {
-                            return false;
-                        }
-                        parent = self.model.nodes[p as usize].parent;
-                    }
-                    true
-                });
+            let renderer = if has_skin || !weights.is_empty() {
+                let root_bone = self.select_root_bone(index as u32, &bones);
                 ModelRenderer {
                     kind: RendererKind::SkinnedMesh,
                     mesh: mesh_index,
@@ -191,6 +257,53 @@ impl<'a> Builder<'a> {
             self.model.nodes[index].renderer = Some(renderer);
         }
         Ok(())
+    }
+
+    /// Selects `SkinnedMeshRenderer.rootBone` matching Unity 6000.0.71f1:
+    /// order bones ascending by hierarchy depth (preserving bone-list order on ties), partition
+    /// into root subtrees by attaching each bone to the first candidate root that is equal to or
+    /// an ancestor of it, stable-sort candidates ascending by bone count and pick the last one,
+    /// returning `None` if that root is the renderer's own node.
+    fn select_root_bone(&self, renderer_node: u32, bones: &[u32]) -> Option<u32> {
+        if bones.is_empty() {
+            return None;
+        }
+        let depth = |mut idx: u32| -> usize {
+            let mut d = 0usize;
+            while let Some(p) = self.model.nodes[idx as usize].parent {
+                d += 1;
+                idx = p;
+            }
+            d
+        };
+        let is_same_or_descendant = |mut node: u32, ancestor: u32| -> bool {
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                let Some(p) = self.model.nodes[node as usize].parent else {
+                    return false;
+                };
+                node = p;
+            }
+        };
+        let mut by_depth: Vec<(usize, u32)> = bones.iter().map(|&b| (depth(b), b)).collect();
+        by_depth.sort_by_key(|&(d, _)| d);
+
+        let mut candidates: Vec<(u32, usize)> = Vec::new();
+        for (_, bone) in by_depth {
+            if let Some(entry) = candidates
+                .iter_mut()
+                .find(|(root, _)| is_same_or_descendant(bone, *root))
+            {
+                entry.1 += 1;
+            } else {
+                candidates.push((bone, 1));
+            }
+        }
+        candidates.sort_by_key(|&(_, count)| count);
+        let best = candidates.last().map(|&(root, _)| root)?;
+        (best != renderer_node).then_some(best)
     }
 
     /// The model material for a ufbx material, added on first use.
