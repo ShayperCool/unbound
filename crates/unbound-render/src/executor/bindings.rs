@@ -744,27 +744,87 @@ pub(super) struct TargetFormatKey {
 /// thrashing on shared scene materials).
 pub(super) const SRP_CACHE_MAX_ENTRIES: usize = 256;
 
-/// Static pipeline/material lookup key for per-material SRP cache entries.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct SrpCacheKey {
+/// Compact pipeline-only warm key for O(1) steady-state `precompile_batch` skipping across both
+/// SRP and multi-pass / Built-in RP materials (excludes texture/buffer overrides so one entry
+/// covers all objects sharing a material+pass+target format).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PrecompileWarmKey {
+    pub(super) depth_bias: [u32; 2],
     pub(super) pass: i32,
     pub(super) pass_tags_id: u32,
     pub(super) keyword_set: u32,
-    pub(super) instancing_mode: InstancingMode,
+    pub(super) target_format_id: u32,
+    pub(super) packed_flags: u32,
+}
+
+#[inline]
+pub(super) fn pack_warm_flags(
+    state_flags: u8,
+    color_space: i32,
+    instancing_mode: InstancingMode,
+    topology: resources::Topology,
+    index16: bool,
+    color_unorm8: bool,
+    winding_flip: bool,
+) -> u32 {
+    let mode_bits = match instancing_mode {
+        InstancingMode::None => 0u32,
+        InstancingMode::MeshReplay => 1u32,
+        InstancingMode::GpuBatch => 2u32,
+        InstancingMode::Dots => 3u32,
+    };
+    let topo_bits = match topology {
+        resources::Topology::Triangles => 0u32,
+        resources::Topology::Lines => 1u32,
+        resources::Topology::LineStrip => 2u32,
+        resources::Topology::Points => 3u32,
+    };
+    u32::from(state_flags)
+        | (u32::from(color_space != 0) << 4)
+        | (mode_bits << 5)
+        | (topo_bits << 7)
+        | (u32::from(index16) << 9)
+        | (u32::from(color_unorm8) << 10)
+        | (u32::from(winding_flip) << 11)
+}
+
+/// Static pipeline/material lookup key for per-material SRP cache entries (72 B, down from 152 B).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SrpCacheKey {
     pub(super) dots_data_buffer: u64,
     pub(super) dots_indirect_vis_buffer: u64,
-    pub(super) dots_indirect: bool,
-    pub(super) state_flags: u8,
-    pub(super) depth_bias: [u32; 2],
     pub(super) state_override_hash: u64,
-    pub(super) target_format_key: TargetFormatKey,
-    pub(super) color_space: i32,
     pub(super) main_texture: u64,
     pub(super) texture_override_hash: u64,
-    pub(super) topology: resources::Topology,
-    pub(super) index16: bool,
-    pub(super) color_unorm8: bool,
-    pub(super) winding_flip: bool,
+    pub(super) depth_bias: [u32; 2],
+    pub(super) pass: i32,
+    pub(super) pass_tags_id: u32,
+    pub(super) keyword_set: u32,
+    pub(super) target_format_id: u32,
+    pub(super) packed_flags: u32,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_srp_flags(
+    state_flags: u8,
+    color_space: i32,
+    instancing_mode: InstancingMode,
+    topology: resources::Topology,
+    index16: bool,
+    color_unorm8: bool,
+    winding_flip: bool,
+    dots_indirect: bool,
+) -> u32 {
+    pack_warm_flags(
+        state_flags,
+        color_space,
+        instancing_mode,
+        topology,
+        index16,
+        color_unorm8,
+        winding_flip,
+    ) | (u32::from(dots_indirect) << 12)
 }
 
 /// Per-material O(1) SRP cache with a 4-slot inline MRU array (covers alternating pass modes such
@@ -955,7 +1015,7 @@ pub(super) struct SrpMaterialCache {
     pub(super) buffer_group_epoch: u64,
     pub(super) global_textures_revision: u64,
     pub(super) global_buffers_revision: u64,
-    pub(super) target_format_key: TargetFormatKey,
+    pub(super) target_format_id: u32,
     pub(super) target_generation: u64,
     pub(super) any_render_target: bool,
     pub(super) any_global_texture: bool,
@@ -1010,6 +1070,10 @@ pub(super) struct GpuMaterial {
     pub(super) fast_texture_bgs: rustc_hash::FxHashMap<(u32, u64), FastTextureBindGroup>,
     /// Per-material multi-pass SRP fast-path cache (1-slot MRU + O(1) hash map).
     pub(super) srp_cache: SrpMaterialCacheMap,
+    /// 4-slot inline warm-frame cache for `precompile_batch` (covers shadow, depth, forward,
+    /// and mirrored windings in O(1) without scanning `srp_cache` or hashing `PipelineKey`).
+    pub(super) precompile_warm: [Option<PrecompileWarmKey>; 4],
+    pub(super) precompile_warm_cursor: u8,
     /// Last OR'd `vertex_stream_mask` published to `resources.material_stream_masks` (`None` until
     /// observed or after `UpdateMaterial` invalidation).
     pub(super) published_stream_mask: Option<u8>,
@@ -1055,6 +1119,8 @@ impl GpuMaterial {
             texture_plans: Default::default(),
             fast_texture_bgs: Default::default(),
             srp_cache: Default::default(),
+            precompile_warm: [None; 4],
+            precompile_warm_cursor: 0,
             published_stream_mask: None,
             last_variant: None,
             variants_no_uav: Default::default(),
@@ -1063,8 +1129,20 @@ impl GpuMaterial {
         }
     }
 
+    #[inline]
+    pub(super) fn record_precompile_warm(&mut self, key: PrecompileWarmKey) {
+        if self.precompile_warm.contains(&Some(key)) {
+            return;
+        }
+        let slot = usize::from(self.precompile_warm_cursor) & 3;
+        self.precompile_warm[slot] = Some(key);
+        self.precompile_warm_cursor = self.precompile_warm_cursor.wrapping_add(1);
+    }
+
     pub(super) fn update_same_shader(&mut self, material: owned::Material) {
         self.srp_cache = Default::default();
+        self.precompile_warm = [None; 4];
+        self.precompile_warm_cursor = 0;
         self.tagged_passes = None;
         self.empty_tagged_passes.clear();
         self.published_stream_mask = None;

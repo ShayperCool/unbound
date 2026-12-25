@@ -504,7 +504,7 @@ impl UnityRenderer {
         shape: DrawShape,
         state_flags: u8,
         depth_bias_bits: [u32; 2],
-        target_format_key: TargetFormatKey,
+        target_format_id: u32,
         has_texture_override: bool,
         gpu_batch_fallback: &mut bool,
     ) -> SimpleSrpResult {
@@ -520,8 +520,7 @@ impl UnityRenderer {
         let dots_flip = dots.is_some_and(|(d, _)| {
             d.header[commands::DOTS_HEADER_FLAGS] & commands::DOTS_FLAG_FLIP_WINDING != 0
         });
-        let mirrored =
-            !draw.raw_winding && draw.model != IDENTITY && determinant3(&draw.model) < 0.0;
+        let mirrored = !draw.raw_winding && determinant3(&draw.model) < 0.0;
         let winding_flip = ((mirrored != draw.flip_winding) != top_down) != dots_flip;
         let tex_override_hash = if has_texture_override {
             texture_overrides_hash(overrides, true, draw.main_texture)
@@ -546,6 +545,12 @@ impl UnityRenderer {
 
         let effective_index16 = shape.index16 || mesh.index_format == wgpu::IndexFormat::Uint16;
         let key = SrpCacheKey {
+            dots_data_buffer: dots_data_buf,
+            dots_indirect_vis_buffer: dots_ind_vis_buf,
+            state_override_hash: self.state.state_override_hash,
+            main_texture: draw.main_texture,
+            texture_override_hash: tex_override_hash,
+            depth_bias: depth_bias_bits,
             pass: draw.pass,
             pass_tags_id: if draw.pass == -3 {
                 self.shader_state.pass_tags_id
@@ -553,21 +558,17 @@ impl UnityRenderer {
                 0
             },
             keyword_set: self.shader_state.keyword_set,
-            instancing_mode: draw_instancing_mode,
-            dots_data_buffer: dots_data_buf,
-            dots_indirect_vis_buffer: dots_ind_vis_buf,
-            dots_indirect,
-            state_flags,
-            depth_bias: depth_bias_bits,
-            state_override_hash: state_override_hash(self.state.state_override.as_ref()),
-            target_format_key,
-            color_space: space,
-            main_texture: draw.main_texture,
-            texture_override_hash: tex_override_hash,
-            topology: sub.topology,
-            index16: effective_index16,
-            color_unorm8: mesh.sections.color_unorm8,
-            winding_flip,
+            target_format_id,
+            packed_flags: pack_srp_flags(
+                state_flags,
+                space,
+                draw_instancing_mode,
+                sub.topology,
+                effective_index16,
+                mesh.sections.color_unorm8,
+                winding_flip,
+                dots_indirect,
+            ),
         };
         let Some(mat) = self.resources.materials.get_mut(&draw.material) else {
             return SimpleSrpResult::Miss;
@@ -1105,14 +1106,9 @@ impl UnityRenderer {
         } else {
             0
         };
-        let state_flags = pack_state_flags(
-            self.state.overlay,
-            self.state.invert_culling,
-            self.state.wireframe,
-            self.state.point_mode,
-        );
+        let state_flags = self.state.state_flags;
         let depth_bias_bits = self.state.depth_bias.map(f32::to_bits);
-        let target_format_key = target.format_key();
+        let target_format_id = target.format_id;
         let mut ignored = false;
         match self.try_plan_srp_cache_hit(
             draw,
@@ -1132,7 +1128,7 @@ impl UnityRenderer {
             shape,
             state_flags,
             depth_bias_bits,
-            target_format_key,
+            target_format_id,
             prop_summary.has_texture_override,
             &mut ignored,
         ) {
@@ -1284,14 +1280,9 @@ impl UnityRenderer {
             && !prop_summary.has_mesh_batch_limits
             && !trace_render()
             && trace_uniforms().is_none();
-        let state_flags = pack_state_flags(
-            self.state.overlay,
-            self.state.invert_culling,
-            self.state.wireframe,
-            self.state.point_mode,
-        );
+        let state_flags = self.state.state_flags;
         let depth_bias_bits = self.state.depth_bias.map(f32::to_bits);
-        let target_format_key = target.format_key();
+        let target_format_id = target.format_id;
         if allow_srp_cache && srp_eligible {
             let dots_data_buf = if draw_instancing_mode == InstancingMode::Dots {
                 prop_summary.dots_data_buffer
@@ -1321,7 +1312,7 @@ impl UnityRenderer {
                 shape,
                 state_flags,
                 depth_bias_bits,
-                target_format_key,
+                target_format_id,
                 prop_summary.has_texture_override,
                 gpu_batch_fallback,
             ) {
@@ -2715,7 +2706,7 @@ impl UnityRenderer {
                     buffer_group_epoch: self.shaders.buffer_group_epoch,
                     global_textures_revision: self.shader_state.global_textures_revision,
                     global_buffers_revision: self.shader_state.global_buffers_revision,
-                    target_format_key,
+                    target_format_id,
                     target_generation: self.targets.target_generation,
                     any_render_target,
                     any_global_texture,
@@ -2753,26 +2744,39 @@ impl UnityRenderer {
                     declares_sprite_color: self.shaders.compiled.declares_sprite_color(id),
                     use_explicit_lab: source == 2,
                 });
+                let state_override_hash = self.state.state_override_hash;
                 if let Some(mat) = self.resources.materials.get_mut(&draw.material) {
+                    let packed_warm = pack_warm_flags(
+                        entry.state_flags,
+                        entry.color_space,
+                        entry.instancing_mode,
+                        entry.topology,
+                        entry.index16,
+                        entry.color_unorm8,
+                        entry.winding_flip,
+                    );
+                    if entry.state_override.is_none() && entry.target_format_id != 0 {
+                        mat.record_precompile_warm(PrecompileWarmKey {
+                            depth_bias: entry.depth_bias,
+                            pass: entry.pass,
+                            pass_tags_id: entry.pass_tags_id,
+                            keyword_set: entry.keyword_set,
+                            target_format_id: entry.target_format_id,
+                            packed_flags: packed_warm,
+                        });
+                    }
                     let key = SrpCacheKey {
+                        dots_data_buffer: entry.dots_data_buffer,
+                        dots_indirect_vis_buffer: entry.dots_indirect_vis_buffer,
+                        state_override_hash,
+                        main_texture: entry.main_texture,
+                        texture_override_hash: entry.texture_override_hash,
+                        depth_bias: entry.depth_bias,
                         pass: entry.pass,
                         pass_tags_id: entry.pass_tags_id,
                         keyword_set: entry.keyword_set,
-                        instancing_mode: entry.instancing_mode,
-                        dots_data_buffer: entry.dots_data_buffer,
-                        dots_indirect_vis_buffer: entry.dots_indirect_vis_buffer,
-                        dots_indirect: entry.dots_indirect,
-                        state_flags: entry.state_flags,
-                        depth_bias: entry.depth_bias,
-                        state_override_hash: state_override_hash(entry.state_override.as_ref()),
-                        target_format_key: entry.target_format_key,
-                        color_space: entry.color_space,
-                        main_texture: entry.main_texture,
-                        texture_override_hash: entry.texture_override_hash,
-                        topology: entry.topology,
-                        index16: entry.index16,
-                        color_unorm8: entry.color_unorm8,
-                        winding_flip: entry.winding_flip,
+                        target_format_id: entry.target_format_id,
+                        packed_flags: packed_warm | (u32::from(entry.dots_indirect) << 12),
                     };
                     mat.srp_cache.insert(key, entry);
                 }

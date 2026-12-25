@@ -134,11 +134,22 @@ impl UnityRenderer {
         texture == 0 || texture == self.targets.screen_stand_in
     }
 
+    /// Interns `key` into a compact `u32` ID (`1..`) stored on [`Target::format_id`].
+    #[inline]
+    pub(super) fn intern_target_format(&mut self, key: TargetFormatKey) -> u32 {
+        if let Some(&id) = self.targets.target_format_ids.get(&key) {
+            return id;
+        }
+        let next = (self.targets.target_format_ids.len() + 1) as u32;
+        self.targets.target_format_ids.insert(key, next);
+        next
+    }
+
     /// The screen as a target, its bytes written as `color_space` encodes them.
     pub(super) fn screen_target(&mut self, color_space: i32) -> Arc<Target> {
         let s = self.ensure_screen(self.targets.screen_slot);
         let (color, format) = s.view(color_space);
-        Arc::new(Target {
+        let mut target = Target {
             color: Some(color.clone()),
             depth_slice: None,
             resolve: None,
@@ -162,7 +173,10 @@ impl UnityRenderer {
             cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
             any_alpha_one: false,
             alpha_one_mask: 0,
-        })
+            format_id: 0,
+        };
+        target.format_id = self.intern_target_format(target.format_key());
+        Arc::new(target)
     }
 
     /// The target `SetTarget` names: the screen or a render texture.
@@ -291,6 +305,7 @@ impl UnityRenderer {
                     cached_packed_formats: [wgpu::MetalPackedFormat::None; 8],
                     any_alpha_one: false,
                     alpha_one_mask: 0,
+                    format_id: 0,
                 }
             } else {
                 let target_fmt = t.target_format(space);
@@ -363,6 +378,7 @@ impl UnityRenderer {
                     },
                     any_alpha_one: t.format == texture_format::RGB16_SNORM,
                     alpha_one_mask: u8::from(t.format == texture_format::RGB16_SNORM),
+                    format_id: 0,
                 }
             }
         };
@@ -386,6 +402,7 @@ impl UnityRenderer {
             });
             return None;
         }
+        target.format_id = self.intern_target_format(target.format_key());
         Some(target)
     }
 

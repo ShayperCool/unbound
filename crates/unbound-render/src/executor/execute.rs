@@ -254,6 +254,7 @@ impl UnityRenderer {
                         self.targets.depth_target = None;
                         self.state.depth_bias = [0.0; 2];
                         self.state.state_override = None;
+                        self.state.state_override_hash = 0;
                         self.state.instanced_batch = None;
                         self.state.draw_index_range = None;
                         self.state.draw_index_ranges.clear();
@@ -545,9 +546,14 @@ impl UnityRenderer {
                                     native_packed: t.native_packed,
                                 });
                             }
-                            let target = resolved_target.as_mut().unwrap();
-                            target.extra = further;
-                            target.refresh_cached_formats();
+                            let fmt_key = {
+                                let target = resolved_target.as_mut().unwrap();
+                                target.extra = further;
+                                target.refresh_cached_formats();
+                                target.format_key()
+                            };
+                            resolved_target.as_mut().unwrap().format_id =
+                                self.intern_target_format(fmt_key);
                         }
                         self.state.target = resolved_target.map(Arc::new);
                         self.targets.target_resolved_generation = self.resources.generation;
@@ -676,6 +682,12 @@ impl UnityRenderer {
                         self.state.invert_culling = new_invert_culling;
                         self.state.wireframe = new_wireframe;
                         self.state.point_mode = new_point_mode;
+                        self.state.state_flags = pack_state_flags(
+                            new_overlay,
+                            new_invert_culling,
+                            new_wireframe,
+                            new_point_mode,
+                        );
                         self.state.no_srgb_write = flags & commands::camera::NO_SRGB_WRITE != 0;
                         self.state.gamma_framebuffer_srgb =
                             flags & commands::camera::GAMMA_FRAMEBUFFER_SRGB != 0;
@@ -805,6 +817,7 @@ impl UnityRenderer {
                     }
                     &Command::StateOverride(o) => {
                         self.state.state_override = o;
+                        self.state.state_override_hash = state_override_hash(o.as_ref());
                     }
                     &Command::ColorSpace(space) => self.targets.color_space = space.clamp(0, 1),
                     &Command::DefaultRenderingLayer(bits) => {

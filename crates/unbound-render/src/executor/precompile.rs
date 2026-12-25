@@ -36,6 +36,7 @@ struct ScanTarget {
     extra_formats: [Option<wgpu::TextureFormat>; 7],
     extra_alpha_one: [bool; 7],
     packed_formats: [wgpu::MetalPackedFormat; 8],
+    format_id: Option<u32>,
 }
 
 #[cfg(feature = "runtime-shader-compile")]
@@ -57,6 +58,7 @@ impl ScanTarget {
             extra_formats: t.extra_formats(),
             extra_alpha_one,
             packed_formats: t.packed_formats(),
+            format_id: (t.format_id != 0).then_some(t.format_id),
         }
     }
 
@@ -137,6 +139,7 @@ struct ScanState<'a> {
     wireframe: bool,
     point_mode: bool,
     invert_culling: bool,
+    state_flags: u8,
     state_override: Option<commands::StateOverride>,
     depth_bias: [f32; 2],
     uav_textures: [u64; 8],
@@ -413,6 +416,7 @@ impl UnityRenderer {
             wireframe: self.state.wireframe,
             point_mode: self.state.point_mode,
             invert_culling: self.state.invert_culling,
+            state_flags: self.state.state_flags,
             state_override: self.state.state_override,
             depth_bias: self.state.depth_bias,
             uav_textures: self.shader_state.uav_textures,
@@ -483,6 +487,12 @@ impl UnityRenderer {
                     scan.invert_culling = flags & commands::camera::INVERT_CULLING != 0;
                     scan.wireframe = flags & commands::camera::WIREFRAME != 0;
                     scan.point_mode = flags & commands::camera::POINT_MODE != 0;
+                    scan.state_flags = pack_state_flags(
+                        scan.overlay,
+                        scan.invert_culling,
+                        scan.wireframe,
+                        scan.point_mode,
+                    );
                     scan.no_srgb_write = flags & commands::camera::NO_SRGB_WRITE != 0;
                     scan.gamma_framebuffer_srgb =
                         flags & commands::camera::GAMMA_FRAMEBUFFER_SRGB != 0;
@@ -723,45 +733,47 @@ impl UnityRenderer {
                     let flip = dots_flip.unwrap_or(false);
                     let winding_turned = ((mirrored != draw.flip_winding) != top_down) != flip;
 
-                    // Steady-state warm-frame fast path: a matching per-material SRP cache slot
-                    // guarantees that the single pass's variant and render pipeline are already
-                    // compiled and cached, avoiding pass-index resolution and pipeline-key hashing.
-                    if no_uav
+                    // Steady-state warm-frame fast path: O(1) 4-slot inline check covering both
+                    // SRP and multi-pass / Built-in RP materials without scanning `srp_cache` or
+                    // hashing `PipelineKey`.
+                    let warm_key = if no_uav
+                        && scan.state_override.is_none()
                         && let Some(kw_id) = scan.kw_set_id
+                        && let Some(target_format_id) = target.format_id
                         && (draw.pass != -3 || scan.pass_tags_id.is_some())
                     {
-                        let state_flags = pack_state_flags(
-                            scan.overlay,
-                            scan.invert_culling,
-                            scan.wireframe,
-                            scan.point_mode,
-                        );
-                        let depth_bias_bits = scan.depth_bias.map(f32::to_bits);
-                        let target_format_key = target.format_key();
                         let effective_index16 =
                             shape.index16 || mesh.index_format == wgpu::IndexFormat::Uint16;
-                        let color_unorm8 = mesh.sections.color_unorm8;
-                        let srp_warm = material.srp_cache.values().any(|cached| {
-                            cached.pass == draw.pass
-                                && (draw.pass != -3
-                                    || Some(cached.pass_tags_id) == scan.pass_tags_id)
-                                && cached.keyword_set == kw_id
-                                && cached.instancing_mode == mode
-                                && cached.color_space == scan.color_space
-                                && cached.state_flags == state_flags
-                                && cached.depth_bias == depth_bias_bits
-                                && cached.state_override == scan.state_override
-                                && cached.target_format_key == target_format_key
-                                && cached.topology == topology
-                                && cached.index16 == effective_index16
-                                && cached.color_unorm8 == color_unorm8
-                                && cached.winding_flip == winding_turned
-                        });
-                        if srp_warm {
-                            continue;
-                        }
+                        Some(PrecompileWarmKey {
+                            depth_bias: scan.depth_bias.map(f32::to_bits),
+                            pass: draw.pass,
+                            pass_tags_id: if draw.pass == -3 {
+                                scan.pass_tags_id.unwrap_or(0)
+                            } else {
+                                0
+                            },
+                            keyword_set: kw_id,
+                            target_format_id,
+                            packed_flags: pack_warm_flags(
+                                scan.state_flags,
+                                scan.color_space,
+                                mode,
+                                topology,
+                                effective_index16,
+                                mesh.sections.color_unorm8,
+                                winding_turned,
+                            ),
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(wk) = warm_key
+                        && material.precompile_warm.contains(&Some(wk))
+                    {
+                        continue;
                     }
 
+                    let mut all_passes_warm = warm_key.is_some();
                     let resolved = &material.resolved;
                     let forward = resolved.passes.len();
                     let (explicit_all, explicit_source) = match &resolved.explicit_all {
@@ -869,23 +881,26 @@ impl UnityRenderer {
                                     continue;
                                 }
                                 if let Some(prog_id) = prog_opt {
-                                    if !self.shaders.compiled.has_pipeline(prog_id, &pk)
-                                        && seen_pipelines.insert((prog_id, pk))
-                                        && let Some(inputs) =
-                                            self.shaders.compiled.clone_pso_inputs(prog_id)
-                                    {
-                                        jobs.push(PrecompileJob::Pipeline(Box::new(
-                                            PipelinePrecompileJob {
-                                                program_id: prog_id,
-                                                key: pk,
-                                                inputs,
-                                            },
-                                        )));
+                                    if !self.shaders.compiled.has_pipeline(prog_id, &pk) {
+                                        all_passes_warm = false;
+                                        if seen_pipelines.insert((prog_id, pk))
+                                            && let Some(inputs) =
+                                                self.shaders.compiled.clone_pso_inputs(prog_id)
+                                        {
+                                            jobs.push(PrecompileJob::Pipeline(Box::new(
+                                                PipelinePrecompileJob {
+                                                    program_id: prog_id,
+                                                    key: pk,
+                                                    inputs,
+                                                },
+                                            )));
+                                        }
                                     }
                                     continue;
                                 }
                             }
                         }
+                        all_passes_warm = false;
 
                         // Cold path: construct VariantKey and check CompiledPrograms caches.
                         let active_kws: &[PropName] = if scan.keywords_dirty {
@@ -978,6 +993,12 @@ impl UnityRenderer {
                             }
                         }
                     }
+                    if all_passes_warm
+                        && let Some(wk) = warm_key
+                        && let Some(mat_mut) = self.resources.materials.get_mut(&draw.material)
+                    {
+                        mat_mut.record_precompile_warm(wk);
+                    }
                 }
                 _ => {}
             }
@@ -1032,6 +1053,7 @@ impl UnityRenderer {
                 extra_formats: [None; 7],
                 extra_alpha_one: [false; 7],
                 packed_formats: [wgpu::MetalPackedFormat::None; 8],
+                format_id: None,
             }
         } else {
             let t = self
@@ -1070,6 +1092,7 @@ impl UnityRenderer {
                     extra_formats: [None; 7],
                     extra_alpha_one: [false; 7],
                     packed_formats: [wgpu::MetalPackedFormat::None; 8],
+                    format_id: None,
                 }
             } else {
                 let samples = if t.msaa.is_some() && mip_u == 0 {
@@ -1092,6 +1115,7 @@ impl UnityRenderer {
                     extra_formats: [None; 7],
                     extra_alpha_one: [false; 7],
                     packed_formats,
+                    format_id: None,
                 }
             }
         };
@@ -1167,6 +1191,11 @@ impl UnityRenderer {
                 slot += 1;
             }
         }
+        target.format_id = self
+            .targets
+            .target_format_ids
+            .get(&target.format_key())
+            .copied();
         Some(target)
     }
 
@@ -1916,6 +1945,7 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
             wireframe: false,
             point_mode: false,
             invert_culling: false,
+            state_flags: 0,
             state_override: None,
             depth_bias: [0.0; 2],
             uav_textures: [0; 8],

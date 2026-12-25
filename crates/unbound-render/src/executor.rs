@@ -200,6 +200,8 @@ struct Target {
     cached_packed_formats: [wgpu::MetalPackedFormat; 8],
     any_alpha_one: bool,
     alpha_one_mask: u8,
+    /// Interned ID for `format_key()` in `RenderTargetState::target_format_ids` (0 = uninterned).
+    format_id: u32,
 }
 
 /// A further color of a target.
@@ -455,6 +457,8 @@ struct State {
     wireframe: bool,
     /// Triangles draw as points (`commands::camera::POINT_MODE`).
     point_mode: bool,
+    /// Pre-packed `pack_state_flags(overlay, invert_culling, wireframe, point_mode)`.
+    state_flags: u8,
     /// sRGB targets bound from now on store colors unconverted (`NO_SRGB_WRITE`).
     no_srgb_write: bool,
     /// The OpenGL Core window framebuffer can be sRGB even in a Gamma project.
@@ -464,6 +468,8 @@ struct State {
     gizmo_draw: bool,
     /// A renderer list's render state overrides (`RenderStateBlock`).
     state_override: Option<commands::StateOverride>,
+    /// Precomputed `state_override_hash(state_override.as_ref())`.
+    state_override_hash: u64,
     /// How the next draw runs (`DrawSetup`): instances, arguments buffer, offset, indexed.
     draw_setup: Option<(u32, u64, u32, bool)>,
     instance_multiplier: u32,
@@ -795,6 +801,8 @@ struct RenderTargetState {
     target_extra_handles: Vec<u64>,
     /// Monotonic counter bumped whenever the active render target changes (`drawn_into` check).
     target_generation: u64,
+    /// Interned IDs for [`TargetFormatKey`] so hot draw keys compare/hash a `u32` instead of 52 B.
+    target_format_ids: HashMap<TargetFormatKey, u32>,
     /// Snapshot of state under which `self.state.target` was last resolved so redundant
     /// `SetTarget` commands to the same target skip re-resolution and `camera_revision` churn.
     target_resolved_generation: u64,

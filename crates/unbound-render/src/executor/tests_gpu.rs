@@ -1005,7 +1005,7 @@ SubShader {
         .expect("mat_b should retain its own per-material SRP cache entry");
     assert!(!cache_a.any_render_target);
     assert!(!cache_b.any_render_target);
-    assert_eq!(cache_a.target_format_key, cache_b.target_format_key);
+    assert_eq!(cache_a.target_format_id, cache_b.target_format_id);
     // Control: PassTags interning assigns stable IDs for repeated tag sets.
     let mut tags_batch = CommandBatch::new();
     let shd_tags = tags_batch.push_names([PropName::from("ShadowCaster")]);
