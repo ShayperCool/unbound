@@ -6242,3 +6242,633 @@ SubShader {
         "regular MSAA RT control must invert clip-space uv.y and set _ProjectionParams.x==-1 at bottom, got {ctrl_bottom:?}"
     );
 }
+
+/// Permanent headless GPU pixel-readback regression test for URP `GetNormalizedScreenSpaceUV` /
+/// `TransformNormalizedScreenUV` and `_CameraOpaqueTexture` blit orientation when rendering
+/// directly to the backbuffer (`color = 0`, `_ProjectionParams.x == +1`) vs an offscreen
+/// intermediate RT (`screen_order = false`, `_ProjectionParams.x == -1`) on `UNITY_UV_STARTS_AT_TOP`
+/// backends (Metal / Vulkan).
+///
+/// Before the fix, URP's `GetNormalizedScreenSpaceUV` divided `SV_Position.xy` by `_ScreenParams.xy`
+/// without flipping Y when `_ProjectionParams.x > 0`, sampling `_ScreenSpaceOcclusionTexture` /
+/// `_CameraDepthTexture` / `_CameraNormalsTexture` upside-down on direct-to-backbuffer cameras
+/// (producing inverted SSAO ghosts on walls and floors). Likewise, blitting `CameraTarget` into
+/// `_CameraOpaqueTexture` without `scale=(1,-1), offset=(0,1)` stored the opaque color inverted.
+#[test]
+fn direct_screen_and_offscreen_rt_screen_space_uv_sampling_match_orientation() {
+    let _gpu = crate::gpu_test_lock();
+    let instance = wgpu::Instance::default();
+    let Ok(adapter) =
+        crate::device::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+    else {
+        return;
+    };
+    let Ok((device, queue)) =
+        crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+    else {
+        return;
+    };
+
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "unbound_screen_uv_orient_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let _tmp_guard = TempDirGuard(tmp_dir.clone());
+
+    // Renders top half (clip y > 0) RED, bottom half (clip y < 0) BLUE.
+    std::fs::write(
+        tmp_dir.join("TopRedBottomBlue.shader"),
+        r#"Shader "Tests/TopRedBottomBlue" {
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 glstate_matrix_projection;
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f { float4 pos : SV_POSITION; float clipY : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = mul(glstate_matrix_projection, float4(v.vertex.xyz, 1.0));
+            o.clipY = v.vertex.y;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return i.clipY >= 0.0 ? float4(1.0, 0.0, 0.0, 1.0) : float4(0.0, 0.0, 1.0, 1.0);
+        }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    // Samples `_MaskTex` using URP's fixed `GetNormalizedScreenSpaceUV` (with
+    // `TransformNormalizedScreenUV`: flip Y when `UNITY_UV_STARTS_AT_TOP && _ProjectionParams.x > 0`).
+    std::fs::write(
+        tmp_dir.join("SampleScreenUvFixed.shader"),
+        r#"Shader "Tests/SampleScreenUvFixed" {
+Properties { _MaskTex ("Mask", 2D) = "black" {} }
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        #if defined(SHADER_API_METAL) || defined(SHADER_API_VULKAN) || defined(SHADER_API_D3D11)
+        #define UNITY_UV_STARTS_AT_TOP 1
+        #endif
+        float4x4 glstate_matrix_projection;
+        float4 _ProjectionParams;
+        float4 _ScreenParams;
+        Texture2D _MaskTex;
+        SamplerState sampler_MaskTex;
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f { float4 pos : SV_POSITION; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = mul(glstate_matrix_projection, float4(v.vertex.xyz, 1.0));
+            return o;
+        }
+        float2 GetNormalizedScreenSpaceUVFixed(float2 positionCS) {
+            float2 uv = positionCS.xy / max(_ScreenParams.xy, float2(1.0, 1.0));
+            #if UNITY_UV_STARTS_AT_TOP
+            if (_ProjectionParams.x > 0.0)
+                uv.y = 1.0 - uv.y;
+            #endif
+            return uv;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return _MaskTex.Sample(sampler_MaskTex, GetNormalizedScreenSpaceUVFixed(i.pos.xy));
+        }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    // Negative control: legacy unflipped `GetNormalizedScreenSpaceUV` (reproduces the pre-fix bug).
+    std::fs::write(
+        tmp_dir.join("SampleScreenUvUnflipped.shader"),
+        r#"Shader "Tests/SampleScreenUvUnflipped" {
+Properties { _MaskTex ("Mask", 2D) = "black" {} }
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 glstate_matrix_projection;
+        float4 _ScreenParams;
+        Texture2D _MaskTex;
+        SamplerState sampler_MaskTex;
+        struct appdata { float4 vertex : POSITION; };
+        struct v2f { float4 pos : SV_POSITION; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = mul(glstate_matrix_projection, float4(v.vertex.xyz, 1.0));
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            float2 uv = i.pos.xy / max(_ScreenParams.xy, float2(1.0, 1.0));
+            return _MaskTex.Sample(sampler_MaskTex, uv);
+        }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        tmp_dir.join("BlitCopySt.shader"),
+        r#"Shader "Tests/BlitCopySt" {
+Properties { _MainTex ("Main", 2D) = "white" {} }
+SubShader {
+    Pass {
+        Cull Off
+        ZTest Always
+        ZWrite Off
+        HLSLPROGRAM
+        #pragma vertex vert
+        #pragma fragment frag
+        float4x4 glstate_matrix_projection;
+        Texture2D _MainTex;
+        SamplerState sampler_MainTex;
+        float4 _MainTex_ST;
+        struct appdata { float4 vertex : POSITION; float2 uv : TEXCOORD0; };
+        struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+        v2f vert(appdata v) {
+            v2f o;
+            o.pos = mul(glstate_matrix_projection, float4(v.vertex.xyz, 1.0));
+            o.uv = v.uv * _MainTex_ST.xy + _MainTex_ST.zw;
+            return o;
+        }
+        float4 frag(v2f i) : SV_Target {
+            return _MainTex.Sample(sampler_MainTex, i.uv);
+        }
+        ENDHLSL
+    }
+}
+}"#,
+    )
+    .unwrap();
+
+    #[cfg(target_os = "macos")]
+    let device_kind = unbound_compat::GraphicsDevice::Metal;
+    #[cfg(not(target_os = "macos"))]
+    let device_kind = unbound_compat::GraphicsDevice::Vulkan;
+
+    let shader_settings = unbound_shaders::Settings {
+        unity_version: 6000071,
+        device: device_kind,
+        ..Default::default()
+    };
+    let resolver = Resolver::new(crate::shaderlab::ShaderIndex::scan(&[tmp_dir.clone()]));
+    let compiled = compiled::CompiledPrograms::new(Some(shader_settings));
+    let presented = Arc::new(Mutex::new(None));
+    let conventions = DeviceConventions::of(device_kind);
+    assert!(
+        conventions.flips(false) && !conventions.flips(true) && conventions.top_down(true),
+        "test requires a UNITY_UV_STARTS_AT_TOP device profile"
+    );
+    let mut renderer = UnityRenderer::new(
+        adapter,
+        device,
+        queue,
+        resolver,
+        compiled,
+        presented,
+        conventions,
+        false,
+        None,
+    );
+
+    let rt_mask = 9201u64;
+    let rt_interm = 9202u64;
+    let rt_standin = 9203u64;
+    let rt_opaque = 9204u64;
+    let quad_ndc = 9205u64;
+    let quad_unit = 9206u64;
+    let mat_mask = 9207u64;
+    let mat_sample_fixed = 9208u64;
+    let mat_sample_unflipped = 9209u64;
+    let mat_blit_interm = 9210u64;
+    let mat_blit_opaque_flip = 9211u64;
+    let mat_blit_opaque_plain = 9212u64;
+    let mat_sample_opaque = 9213u64;
+
+    for (h, screen_order) in [
+        (rt_mask, false),
+        (rt_interm, false),
+        (rt_standin, true),
+        (rt_opaque, false),
+    ] {
+        renderer.apply(Upload::UploadTexture(
+            h,
+            owned::Texture {
+                width: 8,
+                height: 8,
+                render_target: true,
+                samples: 1,
+                depth_bits: 0,
+                screen_order,
+                ..Default::default()
+            },
+        ));
+    }
+
+    let v3 = |x: f32, y: f32, z: f32| crate::protocol::Vector3 { x, y, z };
+    let v4 = |x: f32, y: f32| crate::protocol::Vector4 {
+        x,
+        y,
+        z: 0.0,
+        w: 0.0,
+    };
+    let make_quad = |x0: f32, y0: f32, x1: f32, y1: f32| owned::Mesh {
+        positions: vec![
+            v3(x0, y0, 0.0),
+            v3(x1, y0, 0.0),
+            v3(x1, y1, 0.0),
+            v3(x0, y1, 0.0),
+        ],
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        colors: Vec::new(),
+        uv: [
+            vec![v4(0.0, 0.0), v4(1.0, 0.0), v4(1.0, 1.0), v4(0.0, 1.0)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        ],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        submeshes: vec![crate::protocol::SubMeshPacket {
+            index_start: 0,
+            index_count: 6,
+            topology: 0,
+            base_vertex: 0,
+        }],
+    };
+    renderer.apply(Upload::UploadMesh(
+        quad_ndc,
+        make_quad(-1.0, -1.0, 1.0, 1.0),
+    ));
+    renderer.apply(Upload::UploadMesh(quad_unit, make_quad(0.0, 0.0, 1.0, 1.0)));
+
+    let set_mat =
+        |r: &mut UnityRenderer, handle: u64, shader: &str, tex: Option<(&str, u64, [f32; 4])>| {
+            let mut properties = Vec::new();
+            if let Some((prop, th, st)) = tex {
+                properties.push((
+                    PropName::from(prop),
+                    owned::PropertyValue::Texture { handle: th, st },
+                ));
+            }
+            r.apply(Upload::UpdateMaterial(
+                handle,
+                owned::Material {
+                    shader: shader.into(),
+                    properties,
+                    ..Default::default()
+                },
+            ));
+        };
+    set_mat(&mut renderer, mat_mask, "Tests/TopRedBottomBlue", None);
+    set_mat(
+        &mut renderer,
+        mat_sample_fixed,
+        "Tests/SampleScreenUvFixed",
+        Some(("_MaskTex", rt_mask, [1.0, 1.0, 0.0, 0.0])),
+    );
+    set_mat(
+        &mut renderer,
+        mat_sample_unflipped,
+        "Tests/SampleScreenUvUnflipped",
+        Some(("_MaskTex", rt_mask, [1.0, 1.0, 0.0, 0.0])),
+    );
+    set_mat(
+        &mut renderer,
+        mat_blit_interm,
+        "Tests/BlitCopySt",
+        Some(("_MainTex", rt_interm, [1.0, 1.0, 0.0, 0.0])),
+    );
+    set_mat(
+        &mut renderer,
+        mat_blit_opaque_flip,
+        "Tests/BlitCopySt",
+        Some(("_MainTex", rt_standin, [1.0, -1.0, 0.0, 1.0])),
+    );
+    set_mat(
+        &mut renderer,
+        mat_blit_opaque_plain,
+        "Tests/BlitCopySt",
+        Some(("_MainTex", rt_standin, [1.0, 1.0, 0.0, 0.0])),
+    );
+    set_mat(
+        &mut renderer,
+        mat_sample_opaque,
+        "Tests/SampleScreenUvFixed",
+        Some(("_MaskTex", rt_opaque, [1.0, 1.0, 0.0, 0.0])),
+    );
+
+    let ortho_unit: [f32; 16] = [
+        2.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, -1.0, -1.0, 0.0, 1.0,
+    ];
+    let draw_cmd = |mesh: u64, material: u64| {
+        Command::Draw(commands::Draw {
+            mesh,
+            submesh: 0,
+            material,
+            pass: -1,
+            model: IDENTITY,
+            color: [1.0; 4],
+            main_texture: 0,
+            clip: None,
+            properties: commands::ArenaRange::EMPTY,
+            flip_winding: false,
+            raw_winding: false,
+            tint: commands::DrawTint::None,
+        })
+    };
+    let read_top_bottom = |r: &mut UnityRenderer| -> ([u8; 4], [u8; 4]) {
+        let top = r.read_pixels(0, [4, 7, 1, 1], false).unwrap();
+        let bottom = r.read_pixels(0, [4, 0, 1, 1], false).unwrap();
+        (
+            [top[0], top[1], top[2], top[3]],
+            [bottom[0], bottom[1], bottom[2], bottom[3]],
+        )
+    };
+
+    // 1. Direct backbuffer sampling of offscreen RT (`rt_mask`: top=RED, bottom=BLUE):
+    // Fixed `GetNormalizedScreenSpaceUV` must produce top=RED, bottom=BLUE on direct screen.
+    let mut b1 = CommandBatch::new();
+    b1.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b1.push(Command::SetTarget {
+        color: rt_mask,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b1.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b1.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b1.push(draw_cmd(quad_ndc, mat_mask));
+    b1.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b1.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b1.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b1.push(draw_cmd(quad_ndc, mat_sample_fixed));
+    b1.push(Command::EndFrame);
+    renderer.execute(b1);
+    let (direct_top, direct_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        direct_top[0] >= 240 && direct_top[2] <= 15,
+        "fixed GetNormalizedScreenSpaceUV on direct screen must sample RED at top, got {direct_top:?}"
+    );
+    assert!(
+        direct_bottom[2] >= 240 && direct_bottom[0] <= 15,
+        "fixed GetNormalizedScreenSpaceUV on direct screen must sample BLUE at bottom, got {direct_bottom:?}"
+    );
+
+    // 2. Negative control: unflipped `GetNormalizedScreenSpaceUV` on direct screen inverts Y
+    // (top=BLUE, bottom=RED), confirming the test catches the pre-fix regression.
+    let mut b2 = CommandBatch::new();
+    b2.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b2.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b2.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b2.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b2.push(draw_cmd(quad_ndc, mat_sample_unflipped));
+    b2.push(Command::EndFrame);
+    renderer.execute(b2);
+    let (bug_top, bug_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        bug_top[2] >= 240 && bug_bottom[0] >= 240,
+        "unflipped control must invert direct-screen sampling (top=BLUE, bottom=RED), got top={bug_top:?} bottom={bug_bottom:?}"
+    );
+
+    // 3. Intermediate RT control: fixed `GetNormalizedScreenSpaceUV` into `rt_interm`
+    // (`_ProjectionParams.x == -1`) must NOT flip and must blit upright (top=RED, bottom=BLUE).
+    let mut b3 = CommandBatch::new();
+    b3.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b3.push(Command::SetTarget {
+        color: rt_interm,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b3.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b3.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b3.push(draw_cmd(quad_ndc, mat_sample_fixed));
+    b3.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b3.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b3.push(Command::Camera {
+        view: IDENTITY,
+        projection: ortho_unit,
+        clip_planes: None,
+        flags: 0,
+    });
+    b3.push(draw_cmd(quad_unit, mat_blit_interm));
+    b3.push(Command::EndFrame);
+    renderer.execute(b3);
+    let (interm_top, interm_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        interm_top[0] >= 240 && interm_top[2] <= 15,
+        "fixed GetNormalizedScreenSpaceUV into intermediate RT must preserve RED at top, got {interm_top:?}"
+    );
+    assert!(
+        interm_bottom[2] >= 240 && interm_bottom[0] <= 15,
+        "fixed GetNormalizedScreenSpaceUV into intermediate RT must preserve BLUE at bottom, got {interm_bottom:?}"
+    );
+
+    // 4. `_CameraOpaqueTexture` blit from unflipped screen stand-in (`rt_standin`):
+    // Flipping Y via `st=(1,-1,0,1)` stores `rt_opaque` bottom-up so direct-screen sampling via
+    // fixed `GetNormalizedScreenSpaceUV` yields upright top=RED, bottom=BLUE (while plain
+    // `st=(1,1,0,0)` inverts to top=BLUE, bottom=RED).
+    let mut b4 = CommandBatch::new();
+    b4.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b4.push(Command::ScreenStandIn(rt_standin));
+    b4.push(Command::SetTarget {
+        color: rt_standin,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b4.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b4.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b4.push(draw_cmd(quad_ndc, mat_mask));
+    b4.push(Command::ScreenStandIn(0));
+    b4.push(Command::SetTarget {
+        color: rt_opaque,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b4.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b4.push(Command::Camera {
+        view: IDENTITY,
+        projection: ortho_unit,
+        clip_planes: None,
+        flags: 0,
+    });
+    b4.push(draw_cmd(quad_unit, mat_blit_opaque_flip));
+    b4.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b4.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b4.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b4.push(draw_cmd(quad_ndc, mat_sample_opaque));
+    b4.push(Command::EndFrame);
+    renderer.execute(b4);
+    let (opaque_top, opaque_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        opaque_top[0] >= 240 && opaque_top[2] <= 15,
+        "Y-flipped opaque blit from direct screen must sample RED at top, got {opaque_top:?}"
+    );
+    assert!(
+        opaque_bottom[2] >= 240 && opaque_bottom[0] <= 15,
+        "Y-flipped opaque blit from direct screen must sample BLUE at bottom, got {opaque_bottom:?}"
+    );
+
+    // Negative control for `_CameraOpaqueTexture`: unflipped blit (`st=(1,1,0,0)`) inverts Y.
+    let mut b5 = CommandBatch::new();
+    b5.push(Command::BeginFrame {
+        screen_width: 8,
+        screen_height: 8,
+        color_space: 0,
+        fixed_game_view: false,
+    });
+    b5.push(Command::SetTarget {
+        color: rt_opaque,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b5.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b5.push(Command::Camera {
+        view: IDENTITY,
+        projection: ortho_unit,
+        clip_planes: None,
+        flags: 0,
+    });
+    b5.push(draw_cmd(quad_unit, mat_blit_opaque_plain));
+    b5.push(Command::SetTarget {
+        color: 0,
+        depth: 0,
+        mip: 0,
+        slice: 0,
+        extra: commands::ArenaRange::EMPTY,
+    });
+    b5.push(Command::Viewport([0.0, 0.0, 8.0, 8.0]));
+    b5.push(Command::Camera {
+        view: IDENTITY,
+        projection: IDENTITY,
+        clip_planes: Some([0.1, 100.0]),
+        flags: 0,
+    });
+    b5.push(draw_cmd(quad_ndc, mat_sample_opaque));
+    b5.push(Command::EndFrame);
+    renderer.execute(b5);
+    let (opaque_bug_top, opaque_bug_bottom) = read_top_bottom(&mut renderer);
+    assert!(
+        opaque_bug_top[2] >= 240 && opaque_bug_bottom[0] >= 240,
+        "unflipped opaque blit control must invert sampling (top=BLUE, bottom=RED), got top={opaque_bug_top:?} bottom={opaque_bug_bottom:?}"
+    );
+}
