@@ -355,12 +355,16 @@ impl AndroidUnifiedRenderer {
         let gpu_span = unbound_graphics::stage_profile::StageSpan::begin();
         let mut last_err = None;
         let mut created = None;
+        let surface_options = unbound_render::device::MobileSurfaceOptions {
+            use_32_bit_display_buffer: manifest.use_32_bit_display_buffer,
+        };
         for backends in backend_order {
             let win = window.clone();
-            match unbound_render::device::initialize_mobile_surface_renderer(
+            match unbound_render::device::initialize_mobile_surface_renderer_with_options(
                 backends,
                 |instance| instance.create_surface(win).map_err(anyhow::Error::from),
                 cache_dir.as_deref(),
+                surface_options,
             ) {
                 Ok(pair) => {
                     created = Some(pair);

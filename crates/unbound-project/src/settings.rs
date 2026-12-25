@@ -65,6 +65,8 @@ pub struct Settings {
     pub android_min_aspect_ratio: f32,
     /// `PlayerSettings.Android.renderOutsideSafeArea` (`androidRenderOutsideSafeArea`, default `true`).
     pub android_render_outside_safe_area: bool,
+    /// `PlayerSettings.use32BitDisplayBuffer` (`use32BitDisplayBuffer`, default `true`).
+    pub use_32_bit_display_buffer: bool,
     /// Default app icon texture GUID from `m_BuildTargetIcons` (`""`) or `defaultIcon`.
     pub default_icon_guid: Option<String>,
     /// Best Android app icon texture GUID from `m_BuildTargetPlatformIcons` / `m_BuildTargetIcons`.
@@ -557,6 +559,7 @@ impl Settings {
         settings.android_max_aspect_ratio = 2.4;
         settings.android_min_aspect_ratio = 1.0;
         settings.android_render_outside_safe_area = true;
+        settings.use_32_bit_display_buffer = true;
         settings.default_screen = (1024, 768);
         settings.fullscreen_mode = 1;
         settings.resizable_window = false;
@@ -709,6 +712,7 @@ impl Settings {
             settings.android_max_aspect_ratio = float("androidMaxAspectRatio", 2.4);
             settings.android_min_aspect_ratio = float("androidMinAspectRatio", 1.0);
             settings.android_render_outside_safe_area = flag("androidRenderOutsideSafeArea");
+            settings.use_32_bit_display_buffer = flag("use32BitDisplayBuffer");
             parse_app_icon_guids(&body, &mut settings);
             for (key, map) in [
                 (
@@ -1587,6 +1591,7 @@ mod tests {
         assert!((defaults.android_max_aspect_ratio - 2.4).abs() < 1e-5);
         assert!((defaults.android_min_aspect_ratio - 1.0).abs() < 1e-5);
         assert!(defaults.android_render_outside_safe_area);
+        assert!(defaults.use_32_bit_display_buffer);
 
         // Explicit Android display & aspect-ratio values override defaults.
         std::fs::write(
@@ -1594,16 +1599,28 @@ mod tests {
             "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
              productName: Demo\n  androidResizeableActivity: 0\n  \
              androidSupportedAspectRatio: 2\n  androidMaxAspectRatio: 2.1\n  \
-             androidMinAspectRatio: 1.33\n  androidRenderOutsideSafeArea: 0\n",
+             androidMinAspectRatio: 1.33\n  androidRenderOutsideSafeArea: 0\n  \
+             use32BitDisplayBuffer: 0\n",
         )
         .unwrap();
         let custom = Settings::read(&dir).unwrap();
-        std::fs::remove_dir_all(&dir).ok();
 
         assert!(!custom.android_resizeable_activity);
         assert_eq!(custom.android_supported_aspect_ratio, 2);
         assert!((custom.android_max_aspect_ratio - 2.1).abs() < 1e-5);
         assert!((custom.android_min_aspect_ratio - 1.33).abs() < 1e-5);
         assert!(!custom.android_render_outside_safe_area);
+        assert!(!custom.use_32_bit_display_buffer);
+
+        // Control: explicit use32BitDisplayBuffer: 1 enables 32-bit RGBA8888 display buffer.
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n  use32BitDisplayBuffer: 1\n",
+        )
+        .unwrap();
+        let enabled = Settings::read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!(enabled.use_32_bit_display_buffer);
     }
 }

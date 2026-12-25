@@ -99,7 +99,10 @@ mod queue;
 pub use fence::Fence;
 
 #[cfg(not(any(windows, webgl)))]
-pub use self::egl::{AdapterContext, AdapterContextLock, AdapterContextPin, OwnedAdapterContext};
+pub use self::egl::{
+    prefer_32bit_color_buffer, set_prefer_32bit_color_buffer, AdapterContext, AdapterContextLock,
+    AdapterContextPin, OwnedAdapterContext,
+};
 #[cfg(not(any(windows, webgl)))]
 pub use self::egl::{Instance, Surface};
 

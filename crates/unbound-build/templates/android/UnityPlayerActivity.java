@@ -8,6 +8,7 @@ import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.graphics.Insets;
+import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.Network;
@@ -119,6 +120,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         UnityPlayer.currentActivity = this;
         nativeSetActivity(this, getClassLoader());
         super.onCreate(savedInstanceState);
+        applyDisplayBufferFormat();
         applyImmersiveFullscreen();
         installDisplayMetricsListener();
         reportDisplayMetrics(null);
@@ -146,6 +148,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     private static final int DISPLAY_CUTOUT_MODE_ALWAYS = 3;
     private boolean mDisplayMetaLoaded = false;
     private boolean mRenderOutsideSafeArea = false;
+    private boolean mUse32BitDisplayBuffer = true;
     private int mAppTargetSdkVersion = 0;
 
     private void ensureDisplayMetaLoaded() {
@@ -162,11 +165,27 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                 if (appInfo.metaData != null) {
                     mRenderOutsideSafeArea =
                             appInfo.metaData.getBoolean("unity.render-outside-safearea", false);
+                    mUse32BitDisplayBuffer =
+                            appInfo.metaData.getBoolean("unity.use-32-bit-display-buffer", true);
                 }
             }
         } catch (Exception ignored) {
             // Fall through to Unity's default when metadata is absent.
         }
+    }
+
+    /**
+     * Overrides NativeActivity's default PixelFormat.RGB_565 window buffer format to match
+     * Unity's PlayerSettings.use32BitDisplayBuffer (RGBA_8888 by default).
+     */
+    private void applyDisplayBufferFormat() {
+        Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        ensureDisplayMetaLoaded();
+        window.setFormat(
+                mUse32BitDisplayBuffer ? PixelFormat.RGBA_8888 : PixelFormat.RGB_565);
     }
 
     @SuppressWarnings("deprecation")

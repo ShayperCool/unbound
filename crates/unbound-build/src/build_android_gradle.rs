@@ -1397,6 +1397,8 @@ pub struct AndroidDisplayManifestConfig {
     pub min_aspect_ratio: Option<f32>,
     /// `PlayerSettings.Android.renderOutsideSafeArea` (`unity.render-outside-safearea` meta-data).
     pub render_outside_safe_area: bool,
+    /// `PlayerSettings.use32BitDisplayBuffer` (`unity.use-32-bit-display-buffer` meta-data, default `true`).
+    pub use_32_bit_display_buffer: bool,
 }
 
 impl Default for AndroidDisplayManifestConfig {
@@ -1406,6 +1408,7 @@ impl Default for AndroidDisplayManifestConfig {
             max_aspect_ratio: None,
             min_aspect_ratio: None,
             render_outside_safe_area: true,
+            use_32_bit_display_buffer: true,
         }
     }
 }
@@ -1434,6 +1437,7 @@ impl AndroidDisplayManifestConfig {
             max_aspect_ratio,
             min_aspect_ratio,
             render_outside_safe_area: settings.android_render_outside_safe_area,
+            use_32_bit_display_buffer: settings.use_32_bit_display_buffer,
         }
     }
 }
@@ -1688,6 +1692,18 @@ pub fn merge_manifest_strings(
             format!(
                 "<meta-data android:name=\"unity.render-outside-safearea\" android:value=\"{}\" />",
                 if opts.display.render_outside_safe_area {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+        });
+    meta_data
+        .entry("unity.use-32-bit-display-buffer".to_string())
+        .or_insert_with(|| {
+            format!(
+                "<meta-data android:name=\"unity.use-32-bit-display-buffer\" android:value=\"{}\" />",
+                if opts.display.use_32_bit_display_buffer {
                     "true"
                 } else {
                     "false"
@@ -6034,6 +6050,71 @@ android {
         assert!(
             UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.render-outside-safearea"),
             "UnityPlayerActivity.java must read unity.render-outside-safearea metadata for display cutout mode"
+        );
+        assert!(
+            UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.use-32-bit-display-buffer")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("PixelFormat.RGBA_8888")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("PixelFormat.RGB_565"),
+            "UnityPlayerActivity.java must read unity.use-32-bit-display-buffer and configure Window PixelFormat.RGBA_8888 / RGB_565"
+        );
+    }
+
+    #[test]
+    fn manifest_emits_use_32_bit_display_buffer_metadata_with_control() {
+        let mut settings = unbound_project::Settings::default();
+        settings.use_32_bit_display_buffer = true;
+        let display_32 = AndroidDisplayManifestConfig::from_settings(&settings);
+        assert!(display_32.use_32_bit_display_buffer);
+        let merged_32 = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_32,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_32.contains(
+                r#"<meta-data android:name="unity.use-32-bit-display-buffer" android:value="true" />"#
+            ),
+            "{merged_32}"
+        );
+
+        // Control: use32BitDisplayBuffer = 0 emits value="false".
+        settings.use_32_bit_display_buffer = false;
+        let display_16 = AndroidDisplayManifestConfig::from_settings(&settings);
+        assert!(!display_16.use_32_bit_display_buffer);
+        let merged_16 = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "sensorLandscape",
+                is_game: true,
+                display: display_16,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_16.contains(
+                r#"<meta-data android:name="unity.use-32-bit-display-buffer" android:value="false" />"#
+            ),
+            "{merged_16}"
         );
     }
 

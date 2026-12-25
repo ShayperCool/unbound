@@ -279,13 +279,34 @@ pub fn safe_mobile_features(advertised: wgpu::Features) -> wgpu::Features {
     advertised & wanted
 }
 
+/// Display-surface options forwarded to mobile GPU backend initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MobileSurfaceOptions {
+    /// Matches Unity's `PlayerSettings.use32BitDisplayBuffer` (default `true`): requests a 32-bit
+    /// `RGBA8888`/`RGB888` EGL color buffer on OpenGL ES 3 instead of 16-bit `RGB565`.
+    pub use_32_bit_display_buffer: bool,
+}
+
+impl Default for MobileSurfaceOptions {
+    fn default() -> Self {
+        Self {
+            use_32_bit_display_buffer: true,
+        }
+    }
+}
+
+/// Applies the GLES EGL color-buffer depth preference before creating a `wgpu::Instance` on
+/// platforms with the EGL GLES backend (Linux and Android).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn configure_gles_display_buffer_depth(use_32_bit_display_buffer: bool) {
+    wgpu::hal::gles::set_prefer_32bit_color_buffer(use_32_bit_display_buffer);
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+pub fn configure_gles_display_buffer_depth(_use_32_bit_display_buffer: bool) {}
+
 /// Creates a `wgpu::Instance`, platform surface (`make_surface`), and mobile-safe GPU device/queue
-/// for Android (`ANativeWindow`) or iOS (`CAMetalLayer`).
-///
-/// Queries the actual mobile adapter's limits and safe optional features (falling back cleanly to
-/// minimal `wgpu::Features::empty()` if a mobile driver refuses an advertised feature) so absent
-/// desktop features (`POLYGON_MODE_LINE`, `TEXTURE_COMPRESSION_BC`, `FLOAT32_FILTERABLE`, etc.)
-/// never prevent startup.
+/// for Android (`ANativeWindow`) or iOS (`CAMetalLayer`) using default [`MobileSurfaceOptions`].
 pub fn initialize_mobile_surface_renderer<F>(
     backends: wgpu::Backends,
     make_surface: F,
@@ -294,6 +315,33 @@ pub fn initialize_mobile_surface_renderer<F>(
 where
     F: FnOnce(&wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>,
 {
+    initialize_mobile_surface_renderer_with_options(
+        backends,
+        make_surface,
+        pipeline_cache_dir,
+        MobileSurfaceOptions::default(),
+    )
+}
+
+/// Creates a `wgpu::Instance`, platform surface (`make_surface`), and mobile-safe GPU device/queue
+/// for Android (`ANativeWindow`) or iOS (`CAMetalLayer`) with explicit [`MobileSurfaceOptions`].
+///
+/// Queries the actual mobile adapter's limits and safe optional features (falling back cleanly to
+/// minimal `wgpu::Features::empty()` if a mobile driver refuses an advertised feature) so absent
+/// desktop features (`POLYGON_MODE_LINE`, `TEXTURE_COMPRESSION_BC`, `FLOAT32_FILTERABLE`, etc.)
+/// never prevent startup.
+pub fn initialize_mobile_surface_renderer_with_options<F>(
+    backends: wgpu::Backends,
+    make_surface: F,
+    pipeline_cache_dir: Option<&std::path::Path>,
+    options: MobileSurfaceOptions,
+) -> anyhow::Result<(RenderResources, wgpu::Surface<'static>)>
+where
+    F: FnOnce(&wgpu::Instance) -> anyhow::Result<wgpu::Surface<'static>>,
+{
+    if backends.contains(wgpu::Backends::GL) {
+        configure_gles_display_buffer_depth(options.use_32_bit_display_buffer);
+    }
     let mut flags = wgpu::InstanceFlags::empty();
     if cfg!(debug_assertions) {
         flags |= wgpu::InstanceFlags::VALIDATION;
@@ -912,5 +960,244 @@ mod tests {
         let integrated = safe_desktop_features(advertised, wgpu::DeviceType::IntegratedGpu);
         assert!(integrated.contains(wgpu::Features::MAPPABLE_PRIMARY_BUFFERS));
         assert!(!integrated.intersects(wgpu::Features::all_experimental_mask()));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    static GLES_COLOR_DEPTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mobile_surface_options_defaults_to_32_bit_and_updates_gles_preference() {
+        assert!(MobileSurfaceOptions::default().use_32_bit_display_buffer);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let _guard = GLES_COLOR_DEPTH_TEST_LOCK
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            configure_gles_display_buffer_depth(false);
+            assert!(!wgpu::hal::gles::prefer_32bit_color_buffer());
+            configure_gles_display_buffer_depth(true);
+            assert!(wgpu::hal::gles::prefer_32bit_color_buffer());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gles_32bit_display_buffer_preserves_smooth_rgb8_gradient_without_rgb565_quantization() {
+        use std::collections::HashSet;
+        let _guard = GLES_COLOR_DEPTH_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        fn analyze_gradient_row(rgba: &[u8], width: usize) -> (usize, usize, usize, u8) {
+            let mut uniq_r = HashSet::new();
+            let mut uniq_g = HashSet::new();
+            let mut uniq_b = HashSet::new();
+            let mut max_err = 0u8;
+            for x in 0..width {
+                let expected = x as u8;
+                let r = rgba[x * 4];
+                let g = rgba[x * 4 + 1];
+                let b = rgba[x * 4 + 2];
+                uniq_r.insert(r);
+                uniq_g.insert(g);
+                uniq_b.insert(b);
+                max_err = max_err
+                    .max(r.abs_diff(expected))
+                    .max(g.abs_diff(expected))
+                    .max(b.abs_diff(expected));
+            }
+            (uniq_r.len(), uniq_g.len(), uniq_b.len(), max_err)
+        }
+
+        // Control: prove a 16-bit RGB565 quantized gradient fails our 8-bit quality assertions
+        // (unique R/B <= 32, unique G <= 64, max error >= 4).
+        let mut rgb565_quantized = vec![0u8; 256 * 4];
+        for x in 0..256usize {
+            let v = x as u8;
+            let r5 = ((u16::from(v) * 31 + 127) / 255) as u8;
+            let g6 = ((u16::from(v) * 63 + 127) / 255) as u8;
+            let b5 = ((u16::from(v) * 31 + 127) / 255) as u8;
+            rgb565_quantized[x * 4] = ((u16::from(r5) * 255 + 15) / 31) as u8;
+            rgb565_quantized[x * 4 + 1] = ((u16::from(g6) * 255 + 31) / 63) as u8;
+            rgb565_quantized[x * 4 + 2] = ((u16::from(b5) * 255 + 15) / 31) as u8;
+            rgb565_quantized[x * 4 + 3] = 255;
+        }
+        let (q_r, q_g, q_b, q_err) = analyze_gradient_row(&rgb565_quantized, 256);
+        assert!(q_r <= 32 && q_g <= 64 && q_b <= 32 && q_err >= 4);
+
+        configure_gles_display_buffer_depth(true);
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::GL,
+            flags: wgpu::InstanceFlags::empty(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+            backend_options: wgpu::BackendOptions {
+                gl: wgpu::GlBackendOptions {
+                    gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
+                    fence_behavior: wgpu::GlFenceBehavior::Normal,
+                    debug_fns: wgpu::GlDebugFns::Auto,
+                },
+                ..Default::default()
+            },
+        });
+
+        let Some(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .ok() else {
+            eprintln!("skipping headless GLES 8-bit gradient test: no GL/EGL adapter available");
+            return;
+        };
+
+        // Verify the EGL config selected by wgpu-hal has full 8-bit RGB channels (never 5-6-5).
+        if let Some(hal_instance) = unsafe { instance.as_hal::<wgpu::hal::api::Gles>() } {
+            let (r_bits, g_bits, b_bits, a_bits) = hal_instance.egl_color_bits();
+            assert!(
+                r_bits >= 8 && g_bits >= 8 && b_bits >= 8,
+                "expected >= 8-bit RGB EGL config for use32BitDisplayBuffer=true, got RGBA=({r_bits},{g_bits},{b_bits},{a_bits})"
+            );
+        }
+
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("gles 8-bit gradient regression"),
+            required_features: wgpu::Features::empty(),
+            required_limits: adapter.limits(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("create GLES device");
+
+        const WIDTH: u32 = 256;
+        const HEIGHT: u32 = 4;
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("gradient target"),
+            size: wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gradient shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx << 1u) & 2u) * 2.0 - 1.0;
+    let y = f32(idx & 2u) * 2.0 - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let v = clamp((pos.x - 0.5) / 255.0, 0.0, 1.0);
+    return vec4<f32>(v, v, v, 1.0);
+}
+"#
+                .into(),
+            ),
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gradient pipeline"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gradient readback"),
+            size: u64::from(WIDTH * 4 * HEIGHT),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("gradient encoder"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("gradient pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&pipeline);
+            pass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(WIDTH * 4),
+                    rows_per_image: Some(HEIGHT),
+                },
+            },
+            wgpu::Extent3d {
+                width: WIDTH,
+                height: HEIGHT,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().expect("map gradient readback");
+        let mapped = slice.get_mapped_range().expect("get mapped gradient range");
+        let (uniq_r, uniq_g, uniq_b, max_err) = analyze_gradient_row(&mapped, WIDTH as usize);
+        drop(mapped);
+        readback.unmap();
+
+        assert!(
+            uniq_r >= 200 && uniq_g >= 200 && uniq_b >= 200 && max_err <= 1,
+            "GLES 32-bit gradient must retain full 8-bit precision (uniq=({uniq_r},{uniq_g},{uniq_b}), max_err={max_err})"
+        );
     }
 }

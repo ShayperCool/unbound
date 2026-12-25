@@ -18,6 +18,10 @@ pub struct AndroidPackManifest {
     pub unity_version: String,
     /// Preferred graphics APIs (`"Vulkan"`, `"OpenGLES3"`).
     pub graphics_apis: Vec<String>,
+    /// `PlayerSettings.use32BitDisplayBuffer` (default `true`): selects 32-bit `RGBA8888` vs
+    /// 16-bit `RGB565` display buffer on Android OpenGL ES 3.
+    #[serde(default = "default_true")]
+    pub use_32_bit_display_buffer: bool,
     /// Initial camera clear color `[r, g, b, a]` extracted from the startup scene.
     pub clear_color: [f32; 4],
     /// Packed build scenes relative to `assets/unbound/`.
@@ -86,6 +90,9 @@ pub struct AndroidPackManifest {
     pub active_input_handler: i32,
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_fixed_delta_time() -> f32 {
     0.02
 }
@@ -255,6 +262,7 @@ impl Default for AndroidPackManifest {
             version_code: 1,
             unity_version: unbound_compat::DEFAULT_RELEASE.to_string(),
             graphics_apis: vec!["Vulkan".to_string(), "OpenGLES3".to_string()],
+            use_32_bit_display_buffer: true,
             // Unity's default Camera background color (0.192, 0.302, 0.475, 0.0).
             clear_color: [0.19215687, 0.3019608, 0.4745098, 1.0],
             scenes: Vec::new(),
@@ -485,5 +493,27 @@ mod tests {
         let legacy =
             AndroidPackManifest::from_json_bytes(&serde_json::to_vec(&raw).unwrap()).unwrap();
         assert_eq!(legacy.active_input_handler, 0);
+    }
+
+    #[test]
+    fn manifest_use_32_bit_display_buffer_defaults_true_and_honors_false_control() {
+        let mut defaults_json = serde_json::to_value(AndroidPackManifest::default()).unwrap();
+        defaults_json
+            .as_object_mut()
+            .unwrap()
+            .remove("use_32_bit_display_buffer");
+        let from_legacy: AndroidPackManifest = serde_json::from_value(defaults_json).unwrap();
+        assert!(
+            from_legacy.use_32_bit_display_buffer,
+            "missing use_32_bit_display_buffer must default to true (Unity 6000.0 default)"
+        );
+
+        let disabled = AndroidPackManifest {
+            use_32_bit_display_buffer: false,
+            ..AndroidPackManifest::default()
+        };
+        let bytes = serde_json::to_vec(&disabled).unwrap();
+        let parsed = AndroidPackManifest::from_json_bytes(&bytes).unwrap();
+        assert!(!parsed.use_32_bit_display_buffer);
     }
 }

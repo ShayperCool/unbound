@@ -10,9 +10,7 @@ use std::sync::LazyLock;
 
 use glow::HasContext;
 use hashbrown::HashMap;
-use parking_lot::{
-    MappedReentrantMutexGuard, Mutex, ReentrantMutex, ReentrantMutexGuard, RwLock,
-};
+use parking_lot::{MappedReentrantMutexGuard, Mutex, ReentrantMutex, ReentrantMutexGuard, RwLock};
 
 /// The amount of time to wait while trying to obtain a lock to the adapter context
 const CONTEXT_LOCK_TIMEOUT_SECS: u64 = 6;
@@ -88,7 +86,7 @@ unsafe extern "system" fn egl_debug_proc(
     log::log!(log_severity, "EGL '{command}' code 0x{error:x}: {message}",);
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SrgbFrameBufferKind {
     /// No support for SRGB surface
     None,
@@ -98,11 +96,82 @@ enum SrgbFrameBufferKind {
     Khr,
 }
 
+static PREFER_32BIT_COLOR_BUFFER: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+/// Controls whether EGL config selection requests a 32-bit RGB(A)8888 color buffer (`true`,
+/// matching Unity's default `PlayerSettings.use32BitDisplayBuffer = true`) or prefers a 16-bit
+/// RGB565 color buffer (`false`, matching `use32BitDisplayBuffer = false`).
+pub fn set_prefer_32bit_color_buffer(enabled: bool) {
+    PREFER_32BIT_COLOR_BUFFER.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether EGL config selection currently requests a 32-bit RGB(A)8888 color buffer.
+pub fn prefer_32bit_color_buffer() -> bool {
+    PREFER_32BIT_COLOR_BUFFER.load(Ordering::Relaxed)
+}
+
+/// Ordered EGL color-channel attribute tiers to try inside `choose_config`.
+///
+/// Per the EGL specification, unspecified `EGL_RED_SIZE`/`GREEN_SIZE`/`BLUE_SIZE` default to `0`
+/// and `eglChooseConfig` sorts matches by `EGL_BUFFER_SIZE` ascending, which causes Android GLES3
+/// drivers to pick 16-bit `RGB565` ahead of 32-bit `RGBA8888` unless 8-bit channels are explicitly
+/// requested.
+fn color_buffer_attribute_tiers(
+    prefer_32bit: bool,
+    srgb_kind: SrgbFrameBufferKind,
+) -> &'static [&'static [khronos_egl::Int]] {
+    const RGBA8888: &[khronos_egl::Int] = &[
+        khronos_egl::RED_SIZE,
+        8,
+        khronos_egl::GREEN_SIZE,
+        8,
+        khronos_egl::BLUE_SIZE,
+        8,
+        khronos_egl::ALPHA_SIZE,
+        8,
+    ];
+    const RGB888: &[khronos_egl::Int] = &[
+        khronos_egl::RED_SIZE,
+        8,
+        khronos_egl::GREEN_SIZE,
+        8,
+        khronos_egl::BLUE_SIZE,
+        8,
+    ];
+    const ALPHA8_ONLY: &[khronos_egl::Int] = &[khronos_egl::ALPHA_SIZE, 8];
+    const RGB565: &[khronos_egl::Int] = &[
+        khronos_egl::BUFFER_SIZE,
+        16,
+        khronos_egl::RED_SIZE,
+        5,
+        khronos_egl::GREEN_SIZE,
+        6,
+        khronos_egl::BLUE_SIZE,
+        5,
+    ];
+    const ANY: &[khronos_egl::Int] = &[];
+
+    const PREFER_32_NO_SRGB: &[&[khronos_egl::Int]] = &[RGBA8888, RGB888, ANY];
+    const PREFER_32_SRGB: &[&[khronos_egl::Int]] = &[RGBA8888, ALPHA8_ONLY];
+    const PREFER_16: &[&[khronos_egl::Int]] = &[RGB565, ANY];
+
+    if prefer_32bit {
+        match srgb_kind {
+            SrgbFrameBufferKind::None => PREFER_32_NO_SRGB,
+            SrgbFrameBufferKind::Core | SrgbFrameBufferKind::Khr => PREFER_32_SRGB,
+        }
+    } else {
+        PREFER_16
+    }
+}
+
 /// Choose GLES framebuffer configuration.
 fn choose_config(
     egl: &EglInstance,
     display: khronos_egl::Display,
     srgb_kind: SrgbFrameBufferKind,
+    prefer_32bit: bool,
 ) -> Result<(khronos_egl::Config, bool), crate::InstanceError> {
     //TODO: EGL_SLOW_CONFIG
     let tiers = [
@@ -126,51 +195,56 @@ fn choose_config(
         ),
     ];
 
-    let mut attributes = Vec::with_capacity(9);
+    let color_tiers = color_buffer_attribute_tiers(prefer_32bit, srgb_kind);
+    let mut attributes = Vec::with_capacity(18);
     for tier_max in (0..tiers.len()).rev() {
         let name = tiers[tier_max].0;
         log::debug!("\tTrying {name}");
 
-        attributes.clear();
-        for &(_, tier_attr) in tiers[..=tier_max].iter() {
-            attributes.extend_from_slice(tier_attr);
-        }
-        // make sure the Alpha is enough to support sRGB
-        match srgb_kind {
-            SrgbFrameBufferKind::None => {}
-            _ => {
-                attributes.push(khronos_egl::ALPHA_SIZE);
-                attributes.push(8);
+        for &color_attrs in color_tiers {
+            attributes.clear();
+            for &(_, tier_attr) in tiers[..=tier_max].iter() {
+                attributes.extend_from_slice(tier_attr);
             }
-        }
-        attributes.push(khronos_egl::NONE);
+            attributes.extend_from_slice(color_attrs);
+            attributes.push(khronos_egl::NONE);
 
-        match egl.choose_first_config(display, &attributes) {
-            Ok(Some(config)) => {
-                if tier_max == 1 {
-                    //Note: this has been confirmed to malfunction on Intel+NV laptops,
-                    // but also on Angle.
-                    log::info!("EGL says it can present to the window but not natively",);
+            match egl.choose_first_config(display, &attributes) {
+                Ok(Some(config)) => {
+                    if tier_max == 1 {
+                        //Note: this has been confirmed to malfunction on Intel+NV laptops,
+                        // but also on Angle.
+                        log::info!("EGL says it can present to the window but not natively",);
+                    }
+                    log::debug!(
+                        "\tSelected EGL config: R={:?} G={:?} B={:?} A={:?} BUF={:?} VISUAL={:?}",
+                        egl.get_config_attrib(display, config, khronos_egl::RED_SIZE),
+                        egl.get_config_attrib(display, config, khronos_egl::GREEN_SIZE),
+                        egl.get_config_attrib(display, config, khronos_egl::BLUE_SIZE),
+                        egl.get_config_attrib(display, config, khronos_egl::ALPHA_SIZE),
+                        egl.get_config_attrib(display, config, khronos_egl::BUFFER_SIZE),
+                        egl.get_config_attrib(display, config, khronos_egl::NATIVE_VISUAL_ID),
+                    );
+                    // Android emulator can't natively present either.
+                    // Unbound: Linux too (the measured NVIDIA driver has no natively renderable
+                    // configs, yet presents to X11 windows).
+                    let tier_threshold = if cfg!(target_os = "android")
+                        || cfg!(windows)
+                        || cfg!(target_env = "ohos")
+                        || cfg!(target_os = "linux")
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    return Ok((config, tier_max >= tier_threshold));
                 }
-                // Android emulator can't natively present either.
-                // Unbound: Linux too (the measured NVIDIA driver has no natively renderable
-                // configs, yet presents to X11 windows).
-                let tier_threshold = if cfg!(target_os = "android")
-                    || cfg!(windows)
-                    || cfg!(target_env = "ohos")
-                    || cfg!(target_os = "linux")
-                {
-                    1
-                } else {
-                    2
-                };
-                return Ok((config, tier_max >= tier_threshold));
-            }
-            Ok(None) => {
-                log::debug!("No config found!");
-            }
-            Err(e) => {
-                log::error!("error in choose_first_config: {e:?}");
+                Ok(None) => {
+                    log::debug!("No config found for {name} with color attrs {color_attrs:?}!");
+                }
+                Err(e) => {
+                    log::error!("error in choose_first_config: {e:?}");
+                }
             }
         }
     }
@@ -561,7 +635,18 @@ impl Inner {
             }
         }
 
-        let (config, supports_native_window) = choose_config(&egl, display, srgb_kind)?;
+        let prefer_32bit = prefer_32bit_color_buffer();
+        let (config, supports_native_window) =
+            choose_config(&egl, display, srgb_kind, prefer_32bit)?;
+        // 16-bit RGB565 configs cannot pair with EGL_GL_COLORSPACE_SRGB on Android drivers.
+        let red_bits = egl
+            .get_config_attrib(display, config, khronos_egl::RED_SIZE)
+            .unwrap_or(0);
+        let srgb_kind = if red_bits < 8 {
+            SrgbFrameBufferKind::None
+        } else {
+            srgb_kind
+        };
 
         let supports_opengl = if version >= (1, 4) {
             let client_apis = egl
@@ -834,6 +919,27 @@ impl Instance {
             .try_lock()
             .expect("Could not lock instance. This is most-likely a deadlock.")
             .config
+    }
+
+    /// Returns the `(red, green, blue, alpha)` channel bit depths of the selected EGL config.
+    pub fn egl_color_bits(&self) -> (i32, i32, i32, i32) {
+        let inner = self
+            .inner
+            .try_lock()
+            .expect("Could not lock instance. This is most-likely a deadlock.");
+        let egl = &inner.egl.instance;
+        let display = inner.egl.display;
+        let config = inner.config;
+        (
+            egl.get_config_attrib(display, config, khronos_egl::RED_SIZE)
+                .unwrap_or(0),
+            egl.get_config_attrib(display, config, khronos_egl::GREEN_SIZE)
+                .unwrap_or(0),
+            egl.get_config_attrib(display, config, khronos_egl::BLUE_SIZE)
+                .unwrap_or(0),
+            egl.get_config_attrib(display, config, khronos_egl::ALPHA_SIZE)
+                .unwrap_or(0),
+        )
     }
 }
 
@@ -1626,4 +1732,69 @@ impl crate::Surface for Surface {
         })
     }
     unsafe fn discard_texture(&self, _texture: super::Texture) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn color_buffer_attribute_tiers_requests_8bit_rgb_for_32bit_and_565_for_16bit() {
+        let tiers_32_no_srgb = color_buffer_attribute_tiers(true, SrgbFrameBufferKind::None);
+        assert_eq!(
+            tiers_32_no_srgb[0],
+            &[
+                khronos_egl::RED_SIZE,
+                8,
+                khronos_egl::GREEN_SIZE,
+                8,
+                khronos_egl::BLUE_SIZE,
+                8,
+                khronos_egl::ALPHA_SIZE,
+                8,
+            ]
+        );
+        assert_eq!(
+            tiers_32_no_srgb[1],
+            &[
+                khronos_egl::RED_SIZE,
+                8,
+                khronos_egl::GREEN_SIZE,
+                8,
+                khronos_egl::BLUE_SIZE,
+                8,
+            ]
+        );
+
+        let tiers_32_srgb = color_buffer_attribute_tiers(true, SrgbFrameBufferKind::Khr);
+        assert_eq!(
+            tiers_32_srgb[0],
+            &[
+                khronos_egl::RED_SIZE,
+                8,
+                khronos_egl::GREEN_SIZE,
+                8,
+                khronos_egl::BLUE_SIZE,
+                8,
+                khronos_egl::ALPHA_SIZE,
+                8,
+            ]
+        );
+
+        // Control: use32BitDisplayBuffer = false requests 16-bit RGB565 first.
+        let tiers_16 = color_buffer_attribute_tiers(false, SrgbFrameBufferKind::None);
+        assert_eq!(
+            tiers_16[0],
+            &[
+                khronos_egl::BUFFER_SIZE,
+                16,
+                khronos_egl::RED_SIZE,
+                5,
+                khronos_egl::GREEN_SIZE,
+                6,
+                khronos_egl::BLUE_SIZE,
+                5,
+            ]
+        );
+    }
 }
