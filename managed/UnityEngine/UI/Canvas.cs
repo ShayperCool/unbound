@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using Unbound.Runtime;
 using UnityEngine.Rendering;
 
@@ -879,52 +880,129 @@ namespace UnityEngine
         public static void AddUIVertexStream(List<UIVertex> verts, List<Vector3> positions, List<Color32> colors, List<Vector4> uv0S, List<Vector4> uv1S, List<Vector4> uv2S, List<Vector4> uv3S, List<Vector3> normals, List<Vector4> tangents) =>
             SplitUIVertexStreamsCore(verts, positions, colors, uv0S, uv1S, uv2S, uv3S, normals, tangents, null);
 
+        sealed class UiVertexScratch
+        {
+            public readonly List<Vector3> Positions = new List<Vector3>(16);
+            public readonly List<Color32> Colors = new List<Color32>(16);
+            public readonly List<Vector4> Uv0 = new List<Vector4>(16);
+            public readonly List<Vector4> Uv1 = new List<Vector4>(16);
+            public readonly List<Vector4> Uv2 = new List<Vector4>(16);
+            public readonly List<Vector4> Uv3 = new List<Vector4>(16);
+            public readonly List<Vector3> Normals = new List<Vector3>(16);
+            public readonly List<Vector4> Tangents = new List<Vector4>(16);
+            public readonly List<int> Indices = new List<int>(24);
+
+            public void Clear()
+            {
+                Positions.Clear();
+                Colors.Clear();
+                Uv0.Clear();
+                Uv1.Clear();
+                Uv2.Clear();
+                Uv3.Clear();
+                Normals.Clear();
+                Tangents.Clear();
+                Indices.Clear();
+            }
+        }
+
+        [ThreadStatic] static Stack<UiVertexScratch> s_UiVertexScratchPool;
+
+        static UiVertexScratch RentUiVertexScratch()
+        {
+            var pool = s_UiVertexScratchPool;
+            return pool != null && pool.Count > 0 ? pool.Pop() : new UiVertexScratch();
+        }
+
+        static void ReturnUiVertexScratch(UiVertexScratch scratch)
+        {
+            scratch.Clear();
+            var pool = s_UiVertexScratchPool ??= new Stack<UiVertexScratch>(4);
+            if (pool.Count < 4) pool.Push(scratch);
+        }
+
         [Obsolete("UI System now uses meshes.Generate a mesh and use 'SetMesh' instead", false)]
-        public void SetVertices(List<UIVertex> vertices) => SetVertices(vertices.ToArray(), vertices.Count);
+        public void SetVertices(List<UIVertex> vertices)
+        {
+            if (vertices == null) throw new NullReferenceException();
+            int quadVerts = vertices.Count & ~3;
+            SetVerticesCore(CollectionsMarshal.AsSpan(vertices).Slice(0, quadVerts));
+        }
 
         /// <summary>As Unity does: every four vertices are a quad (two triangles), set as the mesh.</summary>
         [Obsolete("UI System now uses meshes.Generate a mesh and use 'SetMesh' instead", false)]
         public void SetVertices(UIVertex[] vertices, int size)
         {
-            var positions = new List<Vector3>();
-            var colors = new List<Color32>();
-            var uv0 = new List<Vector4>();
-            var uv1 = new List<Vector4>();
-            var uv2 = new List<Vector4>();
-            var uv3 = new List<Vector4>();
-            var normals = new List<Vector3>();
-            var tangents = new List<Vector4>();
-            var indices = new List<int>();
-            for (int i = 0; i + 3 < size; i += 4)
+            int quadVerts = size >= 4 ? (size & ~3) : 0;
+            if (quadVerts > 0)
             {
-                for (int k = 0; k < 4; k++)
-                {
-                    var v = vertices[i + k];
-                    positions.Add(v.position);
-                    colors.Add(v.color);
-                    uv0.Add(v.uv0);
-                    uv1.Add(v.uv1);
-                    uv2.Add(v.uv2);
-                    uv3.Add(v.uv3);
-                    normals.Add(v.normal);
-                    tangents.Add(v.tangent);
-                }
-                indices.Add(i); indices.Add(i + 1); indices.Add(i + 2);
-                indices.Add(i + 2); indices.Add(i + 3); indices.Add(i);
+                if (vertices == null) throw new NullReferenceException();
+                if (quadVerts > vertices.Length) throw new IndexOutOfRangeException();
+                SetVerticesCore(vertices.AsSpan(0, quadVerts));
             }
-            var mesh = new Mesh();
-            mesh.SetVertices(positions);
-            mesh.SetColors(colors);
-            mesh.SetNormals(normals);
-            mesh.SetTangents(tangents);
-            mesh.SetUVs(0, uv0);
-            mesh.SetUVs(1, uv1);
-            mesh.SetUVs(2, uv2);
-            mesh.SetUVs(3, uv3);
-            mesh.SetIndices(indices.ToArray(), MeshTopology.Triangles, 0);
-            mesh.UpdateBounds();
-            SetMesh(mesh);
-            Object.DestroyImmediate(mesh);
+            else
+            {
+                SetVerticesCore(ReadOnlySpan<UIVertex>.Empty);
+            }
+        }
+
+        void SetVerticesCore(ReadOnlySpan<UIVertex> vertices)
+        {
+            int quadVerts = vertices.Length & ~3;
+            var scratch = RentUiVertexScratch();
+            try
+            {
+                var positions = scratch.Positions;
+                var colors = scratch.Colors;
+                var uv0 = scratch.Uv0;
+                var uv1 = scratch.Uv1;
+                var uv2 = scratch.Uv2;
+                var uv3 = scratch.Uv3;
+                var normals = scratch.Normals;
+                var tangents = scratch.Tangents;
+                var indices = scratch.Indices;
+                for (int i = 0; i < quadVerts; i += 4)
+                {
+                    for (int k = 0; k < 4; k++)
+                    {
+                        ref readonly var v = ref vertices[i + k];
+                        positions.Add(v.position);
+                        colors.Add(v.color);
+                        uv0.Add(v.uv0);
+                        uv1.Add(v.uv1);
+                        uv2.Add(v.uv2);
+                        uv3.Add(v.uv3);
+                        normals.Add(v.normal);
+                        tangents.Add(v.tangent);
+                    }
+                    indices.Add(i); indices.Add(i + 1); indices.Add(i + 2);
+                    indices.Add(i + 2); indices.Add(i + 3); indices.Add(i);
+                }
+                if (m_Own == null)
+                {
+                    using (ObjectRegistry.AsAssets())
+                        m_Own = new Mesh { name = "CanvasRenderer", hideFlags = HideFlags.HideAndDontSave, m_SpriteBatchable = true };
+                }
+                m_Own.Clear(false);
+                if (m_Own.subMeshCount != 1) m_Own.subMeshCount = 1;
+                m_Own.SetVertices(positions);
+                m_Own.SetColors(colors);
+                m_Own.SetNormals(normals);
+                m_Own.SetTangents(tangents);
+                m_Own.SetUVs(0, uv0);
+                m_Own.SetUVs(1, uv1);
+                m_Own.SetUVs(2, uv2);
+                m_Own.SetUVs(3, uv3);
+                m_Own.SetTriangles(indices, 0, calculateBounds: true);
+                m_Own.UpdateBounds();
+                m_MeshVersion++;
+                m_Mesh = m_Own;
+                CanvasSystem.MarkVisualDirty();
+            }
+            finally
+            {
+                ReturnUiVertexScratch(scratch);
+            }
         }
 
         internal static void RequestRebuild() => onRequestRebuild?.Invoke();

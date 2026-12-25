@@ -804,6 +804,11 @@ namespace UnityEngine
         {
             SyncForWrite();
             if (particles == null) throw new ArgumentNullException(nameof(particles));
+            SetParticlesCore(particles.AsSpan(), size, offset);
+        }
+
+        void SetParticlesCore(ReadOnlySpan<Particle> particles, int size, int offset)
+        {
             if (size < 0 || size > particles.Length) size = particles.Length;
             if (offset < 0) throw new ArgumentOutOfRangeException(nameof(offset));
             int count = offset + size;
@@ -1076,6 +1081,9 @@ namespace UnityEngine
         /// script changed). SetParticles' removal order is measured for a contiguous range
         /// only; here the dead slots go highest first, so no pending slot moves (Unbound's
         /// choice, unmeasured).</summary>
+        [ThreadStatic] static HashSet<int> s_WriteSeenSlots;
+        [ThreadStatic] static List<int> s_WriteDeadSlots;
+
         internal void WriteParticlesAt(int[] slots, Particle[] particles, int count)
         {
             if (count <= 0) return;
@@ -1089,31 +1097,51 @@ namespace UnityEngine
                     m_StorageRotationSpeed = true;
                 WriteParticle(slots[k], particles[k]);
             }
-            var written = new HashSet<int>();
-            var dead = new List<int>();
-            for (int k = 0; k < count; k++)
+            var written = s_WriteSeenSlots;
+            s_WriteSeenSlots = null;
+            written ??= new HashSet<int>();
+            var dead = s_WriteDeadSlots;
+            s_WriteDeadSlots = null;
+            dead ??= new List<int>();
+            try
             {
-                int slot = slots[k];
-                if (!written.Add(slot)) continue;
-                if ((m_Particles[slot].m_Flags & Particle.FlagAgeInitialized) != 0) continue;
-                if (DiesWhenWritten(slot)) dead.Add(slot);
-                else SettleWrittenParticle(slot);
+                for (int k = 0; k < count; k++)
+                {
+                    int slot = slots[k];
+                    if (!written.Add(slot)) continue;
+                    if ((m_Particles[slot].m_Flags & Particle.FlagAgeInitialized) != 0) continue;
+                    if (DiesWhenWritten(slot)) dead.Add(slot);
+                    else SettleWrittenParticle(slot);
+                }
+                dead.Sort();
+                for (int k = dead.Count - 1; k >= 0; k--) RemoveAt(dead[k]);
+                // Their trails go with them, as with SetParticles.
+                if (dead.Count > 0) FreeUnheldTrails();
             }
-            dead.Sort();
-            for (int k = dead.Count - 1; k >= 0; k--) RemoveAt(dead[k]);
-            // Their trails go with them, as with SetParticles.
-            if (dead.Count > 0) FreeUnheldTrails();
+            finally
+            {
+                written.Clear();
+                dead.Clear();
+                s_WriteSeenSlots ??= written;
+                s_WriteDeadSlots ??= dead;
+            }
         }
 
         public void SetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles, int size) => SetParticles(particles, size, 0);
 
         public void SetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles) => SetParticles(particles, -1, 0);
 
-        public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size, int offset) => SetParticles(particles.ToArray(), size, offset);
+        public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size, int offset)
+        {
+            SyncForWrite();
+            SetParticlesCore(particles.AsSpan(), size, offset);
+        }
 
-        public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size) => SetParticles(particles.ToArray(), size, 0);
+        public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles, int size)
+            => SetParticles(particles, size, 0);
 
-        public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles) => SetParticles(particles.ToArray(), -1, 0);
+        public void SetParticles([global::System.Runtime.InteropServices.Out] NativeArray<Particle> particles)
+            => SetParticles(particles, -1, 0);
 
         public int GetParticles([global::System.Runtime.InteropServices.Out] Particle[] particles, int size, int offset)
         {
