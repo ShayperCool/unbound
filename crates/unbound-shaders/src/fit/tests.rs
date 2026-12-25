@@ -8,19 +8,19 @@ fn extract_wgsl_entry_name_handles_renames_stacked_attributes_and_comments() {
 @group(0) @binding(0) var<uniform> globals: vec4<f32>;
 
 fn helper_fn(x: f32) -> f32 {
-// @fragment fn inside_body() {}
-return x;
+    // @fragment fn inside_body() {}
+    return x;
 }
 
 @vertex
 fn array_(/* comment */ @builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
-return vec4<f32>(0.0);
+    return vec4<f32>(0.0);
 }
 
 @early_depth_test(less_equal)
 @fragment
 fn frag_main() -> @location(0) vec4<f32> {
-return vec4<f32>(1.0);
+    return vec4<f32>(1.0);
 }
 
 @compute @workgroup_size(8u, 8u, 1u)
