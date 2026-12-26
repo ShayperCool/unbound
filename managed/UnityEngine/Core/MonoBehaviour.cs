@@ -8,27 +8,36 @@ namespace UnityEngine
 {
     public partial class MonoBehaviour : Behaviour
     {
-        const ushort MbFlagDidAwake = 1 << 0;
-        const ushort MbFlagEnabledState = 1 << 1;
-        const ushort MbFlagDestroyDisableSent = 1 << 2;
-        const ushort MbFlagDidStart = 1 << 3;
-        const ushort MbFlagTrackedWillRender = 1 << 4;
-        const ushort MbFlagUseGUILayout = 1 << 5;
-        const ushort MbFlagRunInEditMode = 1 << 6;
-        const ushort MbFlagHasDestroyToken = 1 << 7;
-        const ushort MbFlagActiveAndEnabled = 1 << 8;
+        const uint MbFlagDidAwake = 1u << 0;
+        const uint MbFlagEnabledState = 1u << 1;
+        const uint MbFlagDestroyDisableSent = 1u << 2;
+        internal const uint MbFlagDidStart = 1u << 3;
+        const uint MbFlagTrackedWillRender = 1u << 4;
+        const uint MbFlagUseGUILayout = 1u << 5;
+        const uint MbFlagRunInEditMode = 1u << 6;
+        const uint MbFlagHasDestroyToken = 1u << 7;
+        const uint MbFlagActiveAndEnabled = 1u << 8;
+        internal const uint MbFlagInUpdate = 1u << 9;
+        internal const uint MbFlagInLateUpdate = 1u << 10;
+        internal const uint MbFlagInFixedUpdate = 1u << 11;
+        internal const uint MbFlagInPendingStart = 1u << 12;
+        internal const uint MbFlagInOnGUI = 1u << 13;
+        internal const uint MbFlagInOnRenderObject = 1u << 14;
+        internal const uint MbFlagAnyUpdateList =
+            MbFlagInUpdate | MbFlagInLateUpdate | MbFlagInFixedUpdate | MbFlagInOnGUI | MbFlagInOnRenderObject;
 
-        ushort m_MbFlags = MbFlagUseGUILayout;
+        internal uint m_MbFlags = MbFlagUseGUILayout;
+        internal long m_LifecycleSeq;
         static ConditionalWeakTable<MonoBehaviour, CancellationTokenSource> s_DestroyTokens;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        bool GetMbFlag(ushort mask) => (m_MbFlags & mask) != 0;
+        bool GetMbFlag(uint mask) => (m_MbFlags & mask) != 0;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        void SetMbFlag(ushort mask, bool value)
+        void SetMbFlag(uint mask, bool value)
         {
             if (value) m_MbFlags |= mask;
-            else m_MbFlags &= (ushort)~mask;
+            else m_MbFlags &= ~mask;
         }
 
         /// <summary>Whether this MonoBehaviour is currently in its active-and-enabled lifecycle

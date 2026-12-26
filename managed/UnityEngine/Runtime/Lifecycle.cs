@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using UnityEngine;
 
@@ -18,22 +19,37 @@ namespace Unbound.Runtime
         /// <summary>An entry of an update list, ordered by execution order then by when it joined.</summary>
         sealed class UpdateList
         {
+            static readonly Comparison<(int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call)> s_CompareItem = Compare;
+
+            readonly uint m_Flag;
             readonly List<(int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call)> m_Items =
                 new List<(int, long, MonoBehaviour, Action<MonoBehaviour>)>();
             readonly HashSet<MonoBehaviour> m_Members = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
             List<(int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call)> m_PendingAdds;
-            HashSet<MonoBehaviour> m_PendingDedup;
             int m_Removed;
             int m_RunningDepth;
+            int m_ItemsVersion;
+
+            internal UpdateList(uint flag) => m_Flag = flag;
 
             internal void Add(MonoBehaviour b, int order, long seq, Action<MonoBehaviour> call)
             {
-                if (m_Members.Contains(b)) return;
+                if ((b.m_MbFlags & m_Flag) != 0 && m_Members.Contains(b)) return;
                 if (m_RunningDepth == 0 && m_Removed > 0)
                 {
-                    CompactRemoved(null);
-                    m_Removed = 0;
+                    if (m_Members.Count == 0)
+                    {
+                        m_Items.Clear();
+                        m_ItemsVersion++;
+                        m_Removed = 0;
+                    }
+                    else if (m_Removed >= 64 && m_Removed * 2 >= m_Items.Count)
+                    {
+                        CompactRemoved();
+                        m_Removed = 0;
+                    }
                 }
+                b.m_MbFlags |= m_Flag;
                 m_Members.Add(b);
                 var item = (order, seq, b, call);
                 if (m_RunningDepth > 0)
@@ -52,24 +68,30 @@ namespace Unbound.Runtime
                     m_Items.Add(item);
                     return;
                 }
+                var span = CollectionsMarshal.AsSpan(m_Items);
                 int lo = 0, hi = count;
                 while (lo < hi)
                 {
                     int mid = lo + ((hi - lo) >> 1);
-                    if (Compare(m_Items[mid], item) <= 0) lo = mid + 1;
+                    if (Compare(span[mid], item) <= 0) lo = mid + 1;
                     else hi = mid;
                 }
                 m_Items.Insert(lo, item);
             }
 
-            static int Compare((int Order, long Seq, MonoBehaviour, Action<MonoBehaviour>) a, (int Order, long Seq, MonoBehaviour, Action<MonoBehaviour>) b)
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            static int Compare((int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call) a, (int Order, long Seq, MonoBehaviour Behaviour, Action<MonoBehaviour> Call) b)
             {
-                int c = a.Order.CompareTo(b.Order);
-                return c != 0 ? c : a.Seq.CompareTo(b.Seq);
+                if (a.Order != b.Order) return a.Order < b.Order ? -1 : 1;
+                if (a.Seq != b.Seq) return a.Seq < b.Seq ? -1 : 1;
+                return 0;
             }
 
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             internal void Remove(MonoBehaviour b)
             {
+                if ((b.m_MbFlags & m_Flag) == 0) return;
+                b.m_MbFlags &= ~m_Flag;
                 if (m_Members.Remove(b)) m_Removed++;
             }
 
@@ -83,44 +105,171 @@ namespace Unbound.Runtime
                 }
                 // Iterate over the entries present when the pass starts; entries removed during the
                 // pass are skipped, entries added join the next pass.
-                bool ranDefaultOrder = false;
+                bool perfOn = Trace.PerfOn;
+                uint flag = m_Flag;
+                uint mustHave = flag | MonoBehaviour.MbFlagDidStart;
                 m_RunningDepth++;
                 try
                 {
-                    for (int i = 0; i < count && i < m_Items.Count; i++)
+                    if (atDefaultOrder == null)
                     {
-                        var item = m_Items[i];
-                        // This hook sits between negative and nonnegative script orders. The forces
-                        // reference measures orders -1000, 0 and 1000; the boundary for intermediate
-                        // values is this implementation's choice, not a separate Native measurement.
-                        if (!ranDefaultOrder && item.Order >= 0)
+                        if (!perfOn)
                         {
-                            atDefaultOrder?.Invoke();
-                            ranDefaultOrder = true;
+                            int i = 0;
+                            MonoBehaviour current = null;
+                            while (i < count)
+                            {
+                                bool inCall = false;
+                                try
+                                {
+                                    int ver = m_ItemsVersion;
+                                    var span = CollectionsMarshal.AsSpan(m_Items);
+                                    for (; i < count; i++)
+                                    {
+                                        if (ver != m_ItemsVersion)
+                                        {
+                                            span = CollectionsMarshal.AsSpan(m_Items);
+                                            ver = m_ItemsVersion;
+                                        }
+                                        if ((uint)i >= (uint)span.Length)
+                                        {
+                                            i = count;
+                                            break;
+                                        }
+                                        ref readonly var item = ref span[i];
+                                        var b = item.Behaviour;
+                                        if ((b.m_MbFlags & mustHave) != mustHave || (m_Removed != 0 && b.m_LifecycleSeq != item.Seq) || b.m_Destroyed)
+                                        {
+                                            long seq = item.Seq;
+                                            if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
+                                            // A behaviour enabled since the last delayed-start point starts on its first
+                                            // visit, then gets the message (measured: tests/projects/lifecycle, enabled
+                                            // from a coroutine: Start, then LateUpdate, in the list's order).
+                                            if (!b.isActiveAndEnabled) continue;
+                                            StartNow(b);
+                                            if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
+                                            if (ver != m_ItemsVersion)
+                                            {
+                                                span = CollectionsMarshal.AsSpan(m_Items);
+                                                ver = m_ItemsVersion;
+                                                if ((uint)i >= (uint)span.Length)
+                                                {
+                                                    i = count;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        current = b;
+                                        inCall = true;
+                                        item.Call(b);
+                                        inCall = false;
+                                    }
+                                }
+                                catch (Exception e) when (inCall)
+                                {
+                                    Debug.LogException(e, current);
+                                    i++;
+                                }
+                            }
                         }
-                        var b = item.Behaviour;
-                        if ((m_Removed > 0 && !m_Members.Contains(b)) || b.m_Destroyed) continue;
-                        // A behaviour enabled since the last delayed-start point starts on its first
-                        // visit, then gets the message (measured: tests/projects/lifecycle, enabled
-                        // from a coroutine: Start, then LateUpdate, in the list's order).
-                        if (!b.m_DidStart)
+                        else
                         {
-                            if (!b.isActiveAndEnabled) continue;
-                            StartNow(b);
-                            if ((m_Removed > 0 && !m_Members.Contains(b)) || b.m_Destroyed) continue;
+                            int ver = m_ItemsVersion;
+                            var span = CollectionsMarshal.AsSpan(m_Items);
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (ver != m_ItemsVersion)
+                                {
+                                    span = CollectionsMarshal.AsSpan(m_Items);
+                                    ver = m_ItemsVersion;
+                                }
+                                if ((uint)i >= (uint)span.Length) break;
+                                ref readonly var item = ref span[i];
+                                var b = item.Behaviour;
+                                long seq = item.Seq;
+                                var call = item.Call;
+                                if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
+                                if (!b.m_DidStart)
+                                {
+                                    if (!b.isActiveAndEnabled) continue;
+                                    StartNow(b);
+                                    if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
+                                }
+                                long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                                try { call(b); }
+                                catch (Exception e) { Debug.LogException(e, b); }
+                                Trace.Perf(message + " " + b.GetType().FullName, start);
+                            }
                         }
-                        long start = Trace.PerfOn ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
-                        try
-                        {
-                            item.Call(b);
-                        }
-                        catch (Exception e)
-                        {
-                            Debug.LogException(e, b);
-                        }
-                        if (Trace.PerfOn) Trace.Perf(message + " " + b.GetType().FullName, start);
                     }
-                    if (!ranDefaultOrder) atDefaultOrder?.Invoke();
+                    else
+                    {
+                        bool ranDefaultOrder = false;
+                        int i = 0;
+                        MonoBehaviour current = null;
+                        while (i < count)
+                        {
+                            bool inCall = false;
+                            try
+                            {
+                                int ver = m_ItemsVersion;
+                                var span = CollectionsMarshal.AsSpan(m_Items);
+                                for (; i < count; i++)
+                                {
+                                    if (ver != m_ItemsVersion)
+                                    {
+                                        span = CollectionsMarshal.AsSpan(m_Items);
+                                        ver = m_ItemsVersion;
+                                    }
+                                    if ((uint)i >= (uint)span.Length)
+                                    {
+                                        i = count;
+                                        break;
+                                    }
+                                    ref readonly var item = ref span[i];
+                                    int order = item.Order;
+                                    var b = item.Behaviour;
+                                    long seq = item.Seq;
+                                    var call = item.Call;
+                                    // This hook sits between negative and nonnegative script orders. The forces
+                                    // reference measures orders -1000, 0 and 1000; the boundary for intermediate
+                                    // values is this implementation's choice, not a separate Native measurement.
+                                    if (!ranDefaultOrder && order >= 0)
+                                    {
+                                        atDefaultOrder();
+                                        ranDefaultOrder = true;
+                                    }
+                                    if ((b.m_MbFlags & mustHave) != mustHave || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed)
+                                    {
+                                        if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
+                                        if (!b.isActiveAndEnabled) continue;
+                                        StartNow(b);
+                                        if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
+                                    }
+                                    if (!perfOn)
+                                    {
+                                        current = b;
+                                        inCall = true;
+                                        call(b);
+                                        inCall = false;
+                                    }
+                                    else
+                                    {
+                                        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+                                        try { call(b); }
+                                        catch (Exception e) { Debug.LogException(e, b); }
+                                        Trace.Perf(message + " " + b.GetType().FullName, start);
+                                    }
+                                }
+                            }
+                            catch (Exception e) when (inCall)
+                            {
+                                Debug.LogException(e, current);
+                                i++;
+                            }
+                        }
+                        if (!ranDefaultOrder) atDefaultOrder();
+                    }
                 }
                 finally
                 {
@@ -132,78 +281,139 @@ namespace Unbound.Runtime
 
             void FlushPendingAndCompact()
             {
-                if (m_PendingAdds != null && m_PendingAdds.Count > 0)
+                if (m_Removed > 0)
                 {
-                    // Keep only the latest pending entry per still-active behaviour, and evict any
-                    // stale entry for those behaviours from m_Items before reinserting them once.
-                    var dedup = m_PendingDedup ??= new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
-                    dedup.Clear();
-                    int kept = 0;
-                    for (int i = m_PendingAdds.Count - 1; i >= 0; i--)
+                    if (m_Members.Count == 0)
                     {
-                        var pending = m_PendingAdds[i];
-                        if (m_Members.Contains(pending.Behaviour) && dedup.Add(pending.Behaviour))
-                            m_PendingAdds[m_PendingAdds.Count - 1 - kept++] = pending;
-                    }
-                    if (m_Removed > 0 || dedup.Count > 0)
-                    {
-                        CompactRemoved(dedup.Count > 0 ? dedup : null);
+                        m_Items.Clear();
+                        m_ItemsVersion++;
                         m_Removed = 0;
                     }
-                    int start = m_PendingAdds.Count - kept;
-                    for (int i = m_PendingAdds.Count - 1; i >= start; i--)
-                        InsertSorted(m_PendingAdds[i]);
-                    m_PendingAdds.Clear();
-                    dedup.Clear();
+                    else if (m_Removed >= 64 && m_Removed * 2 >= m_Items.Count)
+                    {
+                        CompactRemoved();
+                        m_Removed = 0;
+                    }
                 }
-                else if (m_Removed > 0)
+                if (m_PendingAdds == null || m_PendingAdds.Count == 0) return;
+
+                // Keep only still-live entries matching each behaviour's latest lifecycle sequence.
+                // Any older entry for the same behaviour (in m_Items or earlier in m_PendingAdds)
+                // has a stale Seq != b.m_LifecycleSeq and is automatically skipped and compacted.
+                uint flag = m_Flag;
+                var pendingSpan = CollectionsMarshal.AsSpan(m_PendingAdds);
+                int kept = 0;
+                bool sorted = true;
+                for (int i = 0; i < pendingSpan.Length; i++)
                 {
-                    CompactRemoved(null);
-                    m_Removed = 0;
+                    ref readonly var entry = ref pendingSpan[i];
+                    var b = entry.Behaviour;
+                    if ((b.m_MbFlags & flag) == 0 || b.m_LifecycleSeq != entry.Seq || b.m_Destroyed) continue;
+                    if (kept > 0 && sorted && Compare(pendingSpan[kept - 1], entry) > 0) sorted = false;
+                    pendingSpan[kept++] = entry;
                 }
+                if (kept < m_PendingAdds.Count)
+                    m_PendingAdds.RemoveRange(kept, m_PendingAdds.Count - kept);
+
+                if (kept == 1)
+                {
+                    InsertSorted(m_PendingAdds[0]);
+                }
+                else if (kept > 1)
+                {
+                    if (!sorted) m_PendingAdds.Sort(s_CompareItem);
+                    int oldCount = m_Items.Count;
+                    if (oldCount == 0 || Compare(m_Items[oldCount - 1], m_PendingAdds[0]) <= 0)
+                    {
+                        for (int i = 0; i < kept; i++) m_Items.Add(m_PendingAdds[i]);
+                    }
+                    else
+                    {
+                        // O(N + K) in-place reverse merge into m_Items.
+                        CollectionsMarshal.SetCount(m_Items, oldCount + kept);
+                        var dst = CollectionsMarshal.AsSpan(m_Items);
+                        var src = CollectionsMarshal.AsSpan(m_PendingAdds);
+                        int ai = oldCount - 1;
+                        int bi = kept - 1;
+                        int wi = oldCount + kept - 1;
+                        while (bi >= 0)
+                        {
+                            if (ai >= 0 && Compare(dst[ai], src[bi]) > 0)
+                                dst[wi--] = dst[ai--];
+                            else
+                                dst[wi--] = src[bi--];
+                        }
+                    }
+                }
+                m_PendingAdds.Clear();
             }
 
-            void CompactRemoved(HashSet<MonoBehaviour> alsoEvict)
+            void CompactRemoved()
             {
+                uint flag = m_Flag;
+                var span = CollectionsMarshal.AsSpan(m_Items);
                 int write = 0;
-                for (int i = 0; i < m_Items.Count; i++)
+                for (int i = 0; i < span.Length; i++)
                 {
-                    var entry = m_Items[i];
-                    if (m_Members.Contains(entry.Behaviour) && (alsoEvict == null || !alsoEvict.Contains(entry.Behaviour)))
-                        m_Items[write++] = entry;
+                    ref readonly var entry = ref span[i];
+                    var b = entry.Behaviour;
+                    if ((b.m_MbFlags & flag) != 0 && b.m_LifecycleSeq == entry.Seq && !b.m_Destroyed)
+                    {
+                        if (write != i) span[write] = entry;
+                        write++;
+                    }
                 }
                 if (write < m_Items.Count) m_Items.RemoveRange(write, m_Items.Count - write);
+                m_ItemsVersion++;
             }
 
             internal void Clear()
             {
+                uint clearMask = ~m_Flag;
+                foreach (var b in m_Members)
+                    if (b != null) b.m_MbFlags &= clearMask;
                 m_Items.Clear();
+                m_ItemsVersion++;
                 m_Members.Clear();
                 m_PendingAdds?.Clear();
-                m_PendingDedup?.Clear();
                 m_Removed = 0;
             }
 
             internal void RemoveDomain(System.Runtime.Loader.AssemblyLoadContext oldContext)
             {
                 if (oldContext == null) return;
-                m_Members.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
-                CompactRemoved(null);
+                uint clearMask = ~m_Flag;
+                m_Members.RemoveWhere(b =>
+                {
+                    if (b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)))
+                    {
+                        b.m_MbFlags &= clearMask;
+                        return true;
+                    }
+                    return false;
+                });
+                CompactRemoved();
                 m_Removed = 0;
                 if (m_PendingAdds != null)
                 {
+                    uint flag = m_Flag;
                     int write = 0;
                     for (int i = 0; i < m_PendingAdds.Count; i++)
-                        if (m_Members.Contains(m_PendingAdds[i].Behaviour)) m_PendingAdds[write++] = m_PendingAdds[i];
+                    {
+                        var entry = m_PendingAdds[i];
+                        var b = entry.Behaviour;
+                        if ((b.m_MbFlags & flag) != 0 && b.m_LifecycleSeq == entry.Seq && !b.m_Destroyed)
+                            m_PendingAdds[write++] = entry;
+                    }
                     if (write < m_PendingAdds.Count) m_PendingAdds.RemoveRange(write, m_PendingAdds.Count - write);
                 }
                 m_Removed = 0;
             }
         }
 
-        static readonly UpdateList s_Update = new UpdateList();
-        static readonly UpdateList s_LateUpdate = new UpdateList();
-        static readonly UpdateList s_FixedUpdate = new UpdateList();
+        static readonly UpdateList s_Update = new UpdateList(MonoBehaviour.MbFlagInUpdate);
+        static readonly UpdateList s_LateUpdate = new UpdateList(MonoBehaviour.MbFlagInLateUpdate);
+        static readonly UpdateList s_FixedUpdate = new UpdateList(MonoBehaviour.MbFlagInFixedUpdate);
         static readonly List<MonoBehaviour> s_PendingStart = new List<MonoBehaviour>();
         static readonly HashSet<MonoBehaviour> s_PendingStartSet = new HashSet<MonoBehaviour>(ReferenceEqualityComparer.Instance);
         static int s_PendingStartRemoved;
@@ -215,6 +425,8 @@ namespace Unbound.Runtime
 
         static void RemovePendingStart(MonoBehaviour mb)
         {
+            if ((mb.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) == 0) return;
+            mb.m_MbFlags &= ~MonoBehaviour.MbFlagInPendingStart;
             if (!s_PendingStartSet.Remove(mb)) return;
             if (s_PendingStartSet.Count == 0)
             {
@@ -229,7 +441,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_PendingStart.Count; i++)
                 {
                     var item = s_PendingStart[i];
-                    if (s_PendingStartSet.Contains(item)) s_PendingStart[write++] = item;
+                    if ((item.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) != 0) s_PendingStart[write++] = item;
                 }
                 if (write < s_PendingStart.Count) s_PendingStart.RemoveRange(write, s_PendingStart.Count - write);
                 s_PendingStartRemoved = 0;
@@ -336,7 +548,7 @@ namespace Unbound.Runtime
         internal static void OnBehaviourEnabledChanged(Behaviour b, bool enabled)
         {
             var go = b.m_GameObject;
-            if (go == null || go.m_IsPrefabAsset || !go.activeInHierarchy)
+            if (go == null || go.m_IsPrefabAsset || !go.ActiveInHierarchyNoThrow)
             {
                 if (b is MonoBehaviour inactiveMb) inactiveMb.m_ActiveAndEnabled = false;
                 return;
@@ -352,7 +564,7 @@ namespace Unbound.Runtime
                 {
                     mb.m_ActiveAndEnabled = true;
                     if (!mb.m_DidAwake) CallAwake(mb);
-                    if (mb.m_Enabled && !mb.m_Destroyed && !mb.m_EnabledState && mb.m_GameObject.activeInHierarchy)
+                    if (mb.m_Enabled && !mb.m_Destroyed && !mb.m_EnabledState && mb.m_GameObject.ActiveInHierarchyNoThrow)
                     {
                         mb.m_ActiveAndEnabled = true;
                         Enable(mb);
@@ -564,12 +776,28 @@ namespace Unbound.Runtime
         static void Enable(MonoBehaviour mb, ScriptMessages m)
         {
             var seq = ++s_Sequence;
-            if (!mb.m_DidStart && s_PendingStartSet.Add(mb)) s_PendingStart.Add(mb);
+            mb.m_LifecycleSeq = seq;
+            if (!mb.m_DidStart && ((mb.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) == 0 || !s_PendingStartSet.Contains(mb)))
+            {
+                mb.m_MbFlags |= MonoBehaviour.MbFlagInPendingStart;
+                s_PendingStartSet.Add(mb);
+                s_PendingStart.Add(mb);
+            }
             if (m.Update != null) s_Update.Add(mb, m.ExecutionOrder, seq, m.Update);
             if (m.LateUpdate != null) s_LateUpdate.Add(mb, m.ExecutionOrder, seq, m.LateUpdate);
             if (m.FixedUpdate != null) s_FixedUpdate.Add(mb, m.ExecutionOrder, seq, m.FixedUpdate);
-            if (m.OnGUI != null && s_OnGUISet.Add(mb)) s_OnGUI.Add(mb);
-            if (m.OnRenderObject != null && s_OnRenderObjectSet.Add(mb)) s_OnRenderObject.Add(mb);
+            if (m.OnGUI != null && ((mb.m_MbFlags & MonoBehaviour.MbFlagInOnGUI) == 0 || !s_OnGUISet.Contains(mb)))
+            {
+                mb.m_MbFlags |= MonoBehaviour.MbFlagInOnGUI;
+                s_OnGUISet.Add(mb);
+                s_OnGUI.Add(mb);
+            }
+            if (m.OnRenderObject != null && ((mb.m_MbFlags & MonoBehaviour.MbFlagInOnRenderObject) == 0 || !s_OnRenderObjectSet.Contains(mb)))
+            {
+                mb.m_MbFlags |= MonoBehaviour.MbFlagInOnRenderObject;
+                s_OnRenderObjectSet.Add(mb);
+                s_OnRenderObject.Add(mb);
+            }
             mb.m_ActiveAndEnabled = true;
             mb.m_EnabledState = true;
             mb.m_DestroyDisableSent = false;
@@ -601,11 +829,21 @@ namespace Unbound.Runtime
 
         static void RemoveFromLists(MonoBehaviour mb)
         {
-            s_Update.Remove(mb);
-            s_LateUpdate.Remove(mb);
-            s_FixedUpdate.Remove(mb);
-            if (s_OnGUISet.Remove(mb)) IdentityLists.Remove(s_OnGUI, mb);
-            if (s_OnRenderObjectSet.Remove(mb)) IdentityLists.Remove(s_OnRenderObject, mb);
+            uint flags = mb.m_MbFlags;
+            if ((flags & MonoBehaviour.MbFlagAnyUpdateList) == 0) return;
+            if ((flags & MonoBehaviour.MbFlagInUpdate) != 0) s_Update.Remove(mb);
+            if ((flags & MonoBehaviour.MbFlagInLateUpdate) != 0) s_LateUpdate.Remove(mb);
+            if ((flags & MonoBehaviour.MbFlagInFixedUpdate) != 0) s_FixedUpdate.Remove(mb);
+            if ((flags & MonoBehaviour.MbFlagInOnGUI) != 0)
+            {
+                mb.m_MbFlags &= ~MonoBehaviour.MbFlagInOnGUI;
+                if (s_OnGUISet.Remove(mb)) IdentityLists.Remove(s_OnGUI, mb);
+            }
+            if ((flags & MonoBehaviour.MbFlagInOnRenderObject) != 0)
+            {
+                mb.m_MbFlags &= ~MonoBehaviour.MbFlagInOnRenderObject;
+                if (s_OnRenderObjectSet.Remove(mb)) IdentityLists.Remove(s_OnRenderObject, mb);
+            }
         }
 
         // ------------------------------------------------------------------ destruction
@@ -713,6 +951,8 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_PendingStart.Count; i++)
                 {
                     var mb = s_PendingStart[i];
+                    if ((mb.m_MbFlags & MonoBehaviour.MbFlagInPendingStart) != 0)
+                        mb.m_MbFlags &= ~MonoBehaviour.MbFlagInPendingStart;
                     if (s_PendingStartSet.Remove(mb))
                     {
                         var msg = ScriptMessages.For(mb.GetType());
@@ -780,6 +1020,8 @@ namespace Unbound.Runtime
             s_Update.Clear();
             s_LateUpdate.Clear();
             s_FixedUpdate.Clear();
+            foreach (var b in s_OnGUISet) if (b != null) b.m_MbFlags &= ~MonoBehaviour.MbFlagInOnGUI;
+            foreach (var b in s_OnRenderObjectSet) if (b != null) b.m_MbFlags &= ~MonoBehaviour.MbFlagInOnRenderObject;
             s_OnGUI.Clear();
             s_OnGUISet.Clear();
             s_OnRenderObject.Clear();
@@ -791,11 +1033,20 @@ namespace Unbound.Runtime
                     if (!(c is MonoBehaviour mb) || !mb.isActiveAndEnabled || !mb.m_EnabledState || !EditorSession.Runs(mb)) continue;
                     var m = ScriptMessages.For(mb.GetType());
                     var seq = ++s_Sequence;
+                    mb.m_LifecycleSeq = seq;
                     if (m.Update != null) s_Update.Add(mb, m.ExecutionOrder, seq, m.Update);
                     if (m.LateUpdate != null) s_LateUpdate.Add(mb, m.ExecutionOrder, seq, m.LateUpdate);
                     if (m.FixedUpdate != null) s_FixedUpdate.Add(mb, m.ExecutionOrder, seq, m.FixedUpdate);
-                    if (m.OnGUI != null && s_OnGUISet.Add(mb)) s_OnGUI.Add(mb);
-                    if (m.OnRenderObject != null && s_OnRenderObjectSet.Add(mb)) s_OnRenderObject.Add(mb);
+                    if (m.OnGUI != null && s_OnGUISet.Add(mb))
+                    {
+                        mb.m_MbFlags |= MonoBehaviour.MbFlagInOnGUI;
+                        s_OnGUI.Add(mb);
+                    }
+                    if (m.OnRenderObject != null && s_OnRenderObjectSet.Add(mb))
+                    {
+                        mb.m_MbFlags |= MonoBehaviour.MbFlagInOnRenderObject;
+                        s_OnRenderObject.Add(mb);
+                    }
                 }
             }
         }
@@ -807,6 +1058,9 @@ namespace Unbound.Runtime
             s_Update.Clear();
             s_LateUpdate.Clear();
             s_FixedUpdate.Clear();
+            foreach (var b in s_PendingStartSet) if (b != null) b.m_MbFlags &= ~MonoBehaviour.MbFlagInPendingStart;
+            foreach (var b in s_OnGUISet) if (b != null) b.m_MbFlags &= ~MonoBehaviour.MbFlagInOnGUI;
+            foreach (var b in s_OnRenderObjectSet) if (b != null) b.m_MbFlags &= ~MonoBehaviour.MbFlagInOnRenderObject;
             s_PendingStart.Clear();
             s_PendingStartSet.Clear();
             s_PendingStartRemoved = 0;
@@ -824,12 +1078,36 @@ namespace Unbound.Runtime
             s_LateUpdate.RemoveDomain(oldContext);
             s_FixedUpdate.RemoveDomain(oldContext);
             s_PendingStart.RemoveAll(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
-            s_PendingStartSet.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_PendingStartSet.RemoveWhere(b =>
+            {
+                if (b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)))
+                {
+                    b.m_MbFlags &= ~MonoBehaviour.MbFlagInPendingStart;
+                    return true;
+                }
+                return false;
+            });
             s_PendingStartRemoved = Math.Max(0, s_PendingStart.Count - s_PendingStartSet.Count);
             s_OnGUI.RemoveAll(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
-            s_OnGUISet.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_OnGUISet.RemoveWhere(b =>
+            {
+                if (b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)))
+                {
+                    b.m_MbFlags &= ~MonoBehaviour.MbFlagInOnGUI;
+                    return true;
+                }
+                return false;
+            });
             s_OnRenderObject.RemoveAll(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
-            s_OnRenderObjectSet.RemoveWhere(b => b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)));
+            s_OnRenderObjectSet.RemoveWhere(b =>
+            {
+                if (b is not null && (b.m_Destroyed || GameDomain.BelongsTo(b.GetType(), oldContext)))
+                {
+                    b.m_MbFlags &= ~MonoBehaviour.MbFlagInOnRenderObject;
+                    return true;
+                }
+                return false;
+            });
         }
 
         /// <summary>A message to every behaviour of the active objects, disabled ones too, in the
