@@ -200,27 +200,48 @@ namespace UnityEngine.TextCore.Text
         internal List<MarkToBaseAdjustmentRecord> MarkToBaseAdjustmentRecords { get => m_MarkToBaseAdjustmentRecords; set => m_MarkToBaseAdjustmentRecords = value; }
         internal List<MarkToMarkAdjustmentRecord> MarkToMarkAdjustmentRecords { get => m_MarkToMarkAdjustmentRecords; set => m_MarkToMarkAdjustmentRecords = value; }
 
-        public void SortGlyphPairAdjustmentRecords() => m_GlyphPairAdjustmentRecords = StableSort(m_GlyphPairAdjustmentRecords,
-            (a, b) => CompareIDs(a.firstAdjustmentRecord.glyphIndex, a.secondAdjustmentRecord.glyphIndex, b.firstAdjustmentRecord.glyphIndex, b.secondAdjustmentRecord.glyphIndex));
-        public void SortMarkToBaseAdjustmentRecords() => m_MarkToBaseAdjustmentRecords = StableSort(m_MarkToBaseAdjustmentRecords,
-            (a, b) => CompareIDs(a.baseGlyphID, a.markGlyphID, b.baseGlyphID, b.markGlyphID));
-        public void SortMarkToMarkAdjustmentRecords() => m_MarkToMarkAdjustmentRecords = StableSort(m_MarkToMarkAdjustmentRecords,
-            (a, b) => CompareIDs(a.baseMarkGlyphID, a.combiningMarkGlyphID, b.baseMarkGlyphID, b.combiningMarkGlyphID));
+        static readonly Comparison<GlyphPairAdjustmentRecord> s_ComparePairs =
+            static (a, b) => CompareIDs(a.firstAdjustmentRecord.glyphIndex, a.secondAdjustmentRecord.glyphIndex, b.firstAdjustmentRecord.glyphIndex, b.secondAdjustmentRecord.glyphIndex);
+        static readonly Comparison<MarkToBaseAdjustmentRecord> s_CompareMarkToBase =
+            static (a, b) => CompareIDs(a.baseGlyphID, a.markGlyphID, b.baseGlyphID, b.markGlyphID);
+        static readonly Comparison<MarkToMarkAdjustmentRecord> s_CompareMarkToMark =
+            static (a, b) => CompareIDs(a.baseMarkGlyphID, a.combiningMarkGlyphID, b.baseMarkGlyphID, b.combiningMarkGlyphID);
+
+        public void SortGlyphPairAdjustmentRecords() => m_GlyphPairAdjustmentRecords = StableSort(m_GlyphPairAdjustmentRecords, s_ComparePairs);
+        public void SortMarkToBaseAdjustmentRecords() => m_MarkToBaseAdjustmentRecords = StableSort(m_MarkToBaseAdjustmentRecords, s_CompareMarkToBase);
+        public void SortMarkToMarkAdjustmentRecords() => m_MarkToMarkAdjustmentRecords = StableSort(m_MarkToMarkAdjustmentRecords, s_CompareMarkToMark);
 
         static int CompareIDs(uint first, uint second, uint otherFirst, uint otherSecond)
         {
             int order = first.CompareTo(otherFirst);
             return order != 0 ? order : second.CompareTo(otherSecond);
         }
+        readonly struct IndexedComparer<T> : IComparer<(T value, int order)>
+        {
+            readonly Comparison<T> m_Compare;
+            public IndexedComparer(Comparison<T> compare) => m_Compare = compare;
+            public int Compare((T value, int order) a, (T value, int order) b)
+            {
+                int order = m_Compare(a.value, b.value);
+                return order != 0 ? order : a.order.CompareTo(b.order);
+            }
+        }
+
         static List<T> StableSort<T>(List<T> records, Comparison<T> compare)
         {
             if (records == null || records.Count < 2) return records;
+            bool sorted = true;
+            for (int i = 1; i < records.Count; i++)
+            {
+                if (compare(records[i - 1], records[i]) > 0) { sorted = false; break; }
+            }
+            if (sorted) return records;
             var entries = new (T value, int order)[records.Count];
             for (int i = 0; i < entries.Length; i++) entries[i] = (records[i], i);
-            Array.Sort(entries, (a, b) => { int order = compare(a.value, b.value); return order != 0 ? order : a.order.CompareTo(b.order); });
-            var sorted = new List<T>(entries.Length);
-            foreach (var entry in entries) sorted.Add(entry.value);
-            return sorted;
+            Array.Sort(entries, new IndexedComparer<T>(compare));
+            var sortedList = new List<T>(entries.Length);
+            foreach (var entry in entries) sortedList.Add(entry.value);
+            return sortedList;
         }
         internal void AddMarkCandidate(MarkToMarkAdjustmentRecord record)
         {

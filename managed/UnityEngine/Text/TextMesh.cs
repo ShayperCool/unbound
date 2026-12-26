@@ -216,12 +216,31 @@ namespace UnityEngine
             if (m_Mesh == null)
                 using (ObjectRegistry.AsAssets())
                     m_Mesh = new Mesh { name = "", hideFlags = HideFlags.HideAndDontSave };
-            m_Mesh.Clear();
-            m_Mesh.indexFormat = count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
-            m_Mesh.SetVertices(positions);
-            m_Mesh.SetColors(colors);
-            m_Mesh.SetUVs(0, uvs);
-            m_Mesh.SetTriangles(triangles, 0, calculateBounds: false);
+            var desiredFormat = count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
+            bool canReuseSubMesh = m_Mesh.subMeshCount == 1 && m_Mesh.indexFormat == desiredFormat && count > 0;
+            if (!canReuseSubMesh)
+            {
+                m_Mesh.Clear();
+                m_Mesh.indexFormat = desiredFormat;
+                m_Mesh.SetVertices(positions);
+                m_Mesh.SetColors(colors);
+                m_Mesh.SetUVs(0, uvs);
+                m_Mesh.SetTriangles(triangles, 0, calculateBounds: false);
+            }
+            else if (count < m_Mesh.vertexCount)
+            {
+                m_Mesh.SetTriangles(triangles, 0, calculateBounds: false);
+                m_Mesh.SetVertices(positions);
+                m_Mesh.SetColors(colors);
+                m_Mesh.SetUVs(0, uvs);
+            }
+            else
+            {
+                m_Mesh.SetVertices(positions);
+                m_Mesh.SetColors(colors);
+                m_Mesh.SetUVs(0, uvs);
+                m_Mesh.SetTriangles(triangles, 0, calculateBounds: false);
+            }
             // The bounds are the text block, not the quads' extent.
             var center = new Vector3((block.x + block.width * 0.5f) * scale, (block.y + block.height * 0.5f) * scale, m_OffsetZ);
             m_Mesh.bounds = new Bounds(center, new Vector3(Math.Abs(block.width * scale), Math.Abs(block.height * scale), 0f));
