@@ -18,7 +18,11 @@
 //! * Per level: normals from height, flip green, linear to gamma, the DXT5nm layout, the fade,
 //!   then rounding to the nearest byte (halves up).
 use super::{TextureFormat, read_f32};
+use rayon::prelude::*;
 use std::sync::OnceLock;
+
+/// Minimum texel count before mipmap passes fan out across rayon worker threads.
+const PAR_TEXEL_THRESHOLD: usize = 16_384;
 
 /// 1/255 as bytes are multiplied by it (a float, not a division).
 const INV_255: f32 = 1.0 / 255.0;
@@ -124,6 +128,16 @@ impl Level {
         }
     }
 
+    /// Creates a top level from owned 32-bit float RGBA texels without a byte round-trip.
+    pub fn from_floats(width: u32, height: u32, texels: Vec<[f32; 4]>) -> Self {
+        Level {
+            width,
+            height,
+            data: LevelData::Float(texels),
+            scale: 1.0,
+        }
+    }
+
     fn bytes(&self) -> bool {
         self.scale != 1.0
     }
@@ -137,16 +151,6 @@ impl Level {
         match &self.data {
             LevelData::Float(texels) => texels[i],
             LevelData::Rgba8 { data, top } => decode_rgba8_texel(&data[i * 4..i * 4 + 4], *top),
-        }
-    }
-
-    #[inline]
-    fn scaled_texel(&self, i: usize) -> [f32; 4] {
-        let t = self.texel(i);
-        if self.bytes() {
-            t.map(|v| v * self.scale)
-        } else {
-            t
         }
     }
 
@@ -171,13 +175,13 @@ impl Level {
         if self.bytes() {
             return self.into_encode_bytes(encoding);
         }
+        let fade_params = encoding
+            .fade
+            .filter(|_| index > 0)
+            .filter(|&(start, _)| index as i32 >= start)
+            .map(|(start, end)| fade_factors(index as i32, start, end, encoding));
         if encoding.height.is_none() && format == TextureFormat::Rgba8 {
             if let LevelData::Rgba8 { mut data, top } = self.data {
-                let fade_params = encoding
-                    .fade
-                    .filter(|_| index > 0)
-                    .filter(|&(start, _)| index as i32 >= start)
-                    .map(|(start, end)| fade_factors(index as i32, start, end, encoding));
                 if fade_params.is_none()
                     && !encoding.normal_map
                     && encoding.srgb
@@ -193,28 +197,47 @@ impl Level {
                     }
                     return data;
                 }
-                for p in data.as_chunks_mut::<4>().0 {
-                    let mut t = decode_rgba8_texel(p, top);
-                    if encoding.normal_map && encoding.flip_green {
-                        t[1] = 1.0 - t[1];
-                    }
-                    if encoding.srgb {
-                        for c in 0..3 {
-                            t[c] = linear_to_gamma(t[c]);
+                let flip_green = encoding.normal_map && encoding.flip_green;
+                let dxt5nm = encoding.normal_map && encoding.dxt5nm;
+                let srgb = encoding.srgb;
+                let encode_chunk = |chunk: &mut [u8]| {
+                    for p in chunk.as_chunks_mut::<4>().0 {
+                        let mut t = decode_rgba8_texel(p, top);
+                        if flip_green {
+                            t[1] = 1.0 - t[1];
                         }
+                        if srgb && fade_params.is_none() && !dxt5nm {
+                            *p = [
+                                linear_to_srgb_u8(t[0]),
+                                linear_to_srgb_u8(t[1]),
+                                linear_to_srgb_u8(t[2]),
+                                quantize((t[3] * 255.0) as f64),
+                            ];
+                            continue;
+                        }
+                        if srgb {
+                            for c in 0..3 {
+                                t[c] = linear_to_gamma(t[c]);
+                            }
+                        }
+                        if dxt5nm {
+                            t = [1.0, t[1], t[1], t[0]];
+                        }
+                        if let Some((is_dxt5nm, keep, half, blue, alpha)) = fade_params {
+                            apply_fade_texel(&mut t, is_dxt5nm, keep, half, blue, alpha);
+                        }
+                        *p = t.map(|v| quantize((v * 255.0) as f64));
                     }
-                    if encoding.normal_map && encoding.dxt5nm {
-                        t = [1.0, t[1], t[1], t[0]];
-                    }
-                    if let Some((dxt5nm, keep, half, blue, alpha)) = fade_params {
-                        apply_fade_texel(&mut t, dxt5nm, keep, half, blue, alpha);
-                    }
-                    *p = t.map(|v| quantize((v * 255.0) as f64));
+                };
+                if data.len() >= PAR_TEXEL_THRESHOLD * 4 {
+                    data.par_chunks_mut(4096 * 4).for_each(encode_chunk);
+                } else {
+                    encode_chunk(&mut data);
                 }
                 return data;
             }
         }
-        let mut texels = match encoding.height {
+        let texels = match encoding.height {
             Some((scale, sobel)) => normals_from_height(&self, scale, sobel, encoding.dxt5nm),
             None => match self.data {
                 LevelData::Float(texels) => texels,
@@ -226,33 +249,110 @@ impl Level {
                     .collect(),
             },
         };
-        if encoding.normal_map && encoding.flip_green {
-            texels.iter_mut().for_each(|t| t[1] = 1.0 - t[1]);
-        }
-        if encoding.srgb {
-            texels
-                .iter_mut()
-                .for_each(|t| (0..3).for_each(|c| t[c] = linear_to_gamma(t[c])));
-        }
-        if encoding.normal_map && encoding.dxt5nm && encoding.height.is_none() {
-            texels.iter_mut().for_each(|t| *t = [1.0, t[1], t[1], t[0]]);
-        }
-        if let Some((start, end)) = encoding.fade
-            && index > 0
-            && index as i32 >= start
-        {
-            fade(&mut texels, index as i32, start, end, encoding);
-        }
-        let mut out = Vec::with_capacity(texels.len() * format.bytes_per_pixel());
-        for texel in &texels {
-            match format {
-                TextureFormat::Rgba8 => out.extend(texel.map(|v| quantize((v * 255.0) as f64))),
-                TextureFormat::Rgba32F => texel
-                    .iter()
-                    .for_each(|v| out.extend_from_slice(&v.to_le_bytes())),
+        let flip_green = encoding.normal_map && encoding.flip_green;
+        let dxt5nm = encoding.normal_map && encoding.dxt5nm && encoding.height.is_none();
+        let srgb = encoding.srgb;
+        let n = texels.len();
+        match format {
+            TextureFormat::Rgba8 => {
+                let mut out = vec![0u8; n * 4];
+                let simple = !flip_green && !dxt5nm && fade_params.is_none();
+                let encode_chunk = |(src_chunk, dst_chunk): (&[[f32; 4]], &mut [u8])| {
+                    if simple && srgb {
+                        let lut = linear_to_srgb_u8_lut();
+                        for (t, out_px) in src_chunk.iter().zip(dst_chunk.as_chunks_mut::<4>().0) {
+                            *out_px = [
+                                linear_to_srgb_u8_with_lut(t[0], lut),
+                                linear_to_srgb_u8_with_lut(t[1], lut),
+                                linear_to_srgb_u8_with_lut(t[2], lut),
+                                quantize((t[3] * 255.0) as f64),
+                            ];
+                        }
+                    } else if simple {
+                        for (t, out_px) in src_chunk.iter().zip(dst_chunk.as_chunks_mut::<4>().0) {
+                            *out_px = [
+                                quantize((t[0] * 255.0) as f64),
+                                quantize((t[1] * 255.0) as f64),
+                                quantize((t[2] * 255.0) as f64),
+                                quantize((t[3] * 255.0) as f64),
+                            ];
+                        }
+                    } else {
+                        for (&t0, out_px) in src_chunk.iter().zip(dst_chunk.as_chunks_mut::<4>().0)
+                        {
+                            let mut t = t0;
+                            if flip_green {
+                                t[1] = 1.0 - t[1];
+                            }
+                            if srgb && fade_params.is_none() && !dxt5nm {
+                                *out_px = [
+                                    linear_to_srgb_u8(t[0]),
+                                    linear_to_srgb_u8(t[1]),
+                                    linear_to_srgb_u8(t[2]),
+                                    quantize((t[3] * 255.0) as f64),
+                                ];
+                                continue;
+                            }
+                            if srgb {
+                                for c in 0..3 {
+                                    t[c] = linear_to_gamma(t[c]);
+                                }
+                            }
+                            if dxt5nm {
+                                t = [1.0, t[1], t[1], t[0]];
+                            }
+                            if let Some((is_dxt5nm, keep, half, blue, alpha)) = fade_params {
+                                apply_fade_texel(&mut t, is_dxt5nm, keep, half, blue, alpha);
+                            }
+                            *out_px = t.map(|v| quantize((v * 255.0) as f64));
+                        }
+                    }
+                };
+                if n >= PAR_TEXEL_THRESHOLD {
+                    texels
+                        .par_chunks(4096)
+                        .zip(out.par_chunks_mut(4096 * 4))
+                        .for_each(encode_chunk);
+                } else {
+                    encode_chunk((&texels, &mut out));
+                }
+                out
+            }
+            TextureFormat::Rgba32F => {
+                let mut out = vec![0u8; n * 16];
+                let encode_chunk = |(src_chunk, dst_chunk): (&[[f32; 4]], &mut [u8])| {
+                    for (&t0, out_px) in src_chunk.iter().zip(dst_chunk.as_chunks_mut::<16>().0) {
+                        let mut t = t0;
+                        if flip_green {
+                            t[1] = 1.0 - t[1];
+                        }
+                        if srgb {
+                            for c in 0..3 {
+                                t[c] = linear_to_gamma(t[c]);
+                            }
+                        }
+                        if dxt5nm {
+                            t = [1.0, t[1], t[1], t[0]];
+                        }
+                        if let Some((is_dxt5nm, keep, half, blue, alpha)) = fade_params {
+                            apply_fade_texel(&mut t, is_dxt5nm, keep, half, blue, alpha);
+                        }
+                        for c in 0..4 {
+                            out_px[c * 4..c * 4 + 4].copy_from_slice(&t[c].to_le_bytes());
+                        }
+                    }
+                };
+                if n >= PAR_TEXEL_THRESHOLD {
+                    texels
+                        .par_chunks(4096)
+                        .zip(out.par_chunks_mut(4096 * 16))
+                        .for_each(encode_chunk);
+                } else {
+                    encode_chunk((&texels, &mut out));
+                }
+                out
             }
         }
-        out
     }
 
     /// A byte level is stored as it is: flip green is 255 - green and DXT5nm a swizzle.
@@ -370,6 +470,76 @@ pub(super) fn linear_to_gamma(v: f32) -> f32 {
     }
 }
 
+/// Bit-exact quantized `quantize((linear_to_gamma(v) * 255.0) as f64)` lookup table for
+/// `v in (0.003_130_8, 1.0)`. Each bucket covers `2^15` IEEE-754 float bits (~0.39% relative
+/// width), strictly narrower than the minimum ~0.94% gap between adjacent sRGB byte thresholds,
+/// so every bucket contains at most one transition bit pattern `(base, threshold_bits)`.
+const SRGB_LUT_MIN_BITS: u32 = 0.003_130_8_f32.to_bits();
+const SRGB_LUT_ONE_BITS: u32 = 1.0_f32.to_bits();
+const SRGB_LUT_SHIFT: u32 = 15;
+const SRGB_LUT_LEN: usize =
+    ((SRGB_LUT_ONE_BITS - SRGB_LUT_MIN_BITS) >> SRGB_LUT_SHIFT) as usize + 1;
+
+fn linear_to_srgb_u8_lut() -> &'static [(u8, u32); SRGB_LUT_LEN] {
+    static LUT: OnceLock<Box<[(u8, u32); SRGB_LUT_LEN]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let eval = |bits: u32| quantize((linear_to_gamma(f32::from_bits(bits)) * 255.0) as f64);
+        let mut table = Box::new([(0u8, u32::MAX); SRGB_LUT_LEN]);
+        for (i, slot) in table.iter_mut().enumerate() {
+            let raw_lo = SRGB_LUT_MIN_BITS + ((i as u32) << SRGB_LUT_SHIFT);
+            let lo = raw_lo.max(SRGB_LUT_MIN_BITS + 1);
+            let hi = (raw_lo + ((1u32 << SRGB_LUT_SHIFT) - 1)).min(SRGB_LUT_ONE_BITS - 1);
+            if lo > hi {
+                *slot = (255, u32::MAX);
+                continue;
+            }
+            let base = eval(lo);
+            let top = eval(hi);
+            assert!(
+                top <= base.saturating_add(1),
+                "sRGB bucket {i} spans multiple byte thresholds ({base}..={top})"
+            );
+            if top == base {
+                *slot = (base, u32::MAX);
+            } else {
+                let mut a = lo;
+                let mut b = hi;
+                while a < b {
+                    let mid = a + ((b - a) >> 1);
+                    if eval(mid) >= top {
+                        b = mid;
+                    } else {
+                        a = mid + 1;
+                    }
+                }
+                *slot = (base, a);
+            }
+        }
+        table
+    })
+}
+
+#[inline(always)]
+fn linear_to_srgb_u8_with_lut(v: f32, lut: &[(u8, u32); SRGB_LUT_LEN]) -> u8 {
+    if !(v > 0.0) {
+        return 0;
+    }
+    if v <= 0.003_130_8 {
+        return quantize(((v * 12.92) * 255.0) as f64);
+    }
+    if v >= 1.0 {
+        return 255;
+    }
+    let bits = v.to_bits();
+    let (base, thresh) = lut[((bits - SRGB_LUT_MIN_BITS) >> SRGB_LUT_SHIFT) as usize];
+    base + u8::from(bits >= thresh)
+}
+
+#[inline(always)]
+pub(super) fn linear_to_srgb_u8(v: f32) -> u8 {
+    linear_to_srgb_u8_with_lut(v, linear_to_srgb_u8_lut())
+}
+
 fn fade_factors(
     index: i32,
     start: i32,
@@ -404,16 +574,6 @@ fn apply_fade_texel(
     texel[2] = texel[2] * keep + blue;
     if dxt5nm {
         texel[3] = texel[3] * keep + alpha;
-    }
-}
-
-/// The mip fade: level `index` moves `(index - start) / (end - start)` of the way to
-/// mid-gray, or to the flat normal of the target's layout. DXT5nm keeps red (always 1) and fades
-/// alpha (x); other layouts keep alpha.
-fn fade(texels: &mut [[f32; 4]], index: i32, start: i32, end: i32, encoding: &Encoding) {
-    let (dxt5nm, keep, half, blue, alpha) = fade_factors(index, start, end, encoding);
-    for texel in texels {
-        apply_fade_texel(texel, dxt5nm, keep, half, blue, alpha);
     }
 }
 
@@ -457,22 +617,28 @@ fn float_level(width: usize, height: usize, texels: Vec<[f32; 4]>) -> Level {
 fn halve_box(src: &Level) -> Level {
     let (w, (dw, dh)) = (src.width as usize, half_size(src));
     let scale = 0.25 * src.scale;
-    let mut texels = Vec::with_capacity(dw * dh);
+    let mut texels = vec![[0f32; 4]; dw * dh];
+    let parallel = dw * dh >= PAR_TEXEL_THRESHOLD && dh >= 4;
     match &src.data {
         LevelData::Float(buf) => {
-            for y in 0..dh {
-                let r0 = &buf[(2 * y) * w..];
-                let r1 = &buf[(2 * y + 1) * w..];
-                for x in 0..dw {
+            let row_fn = |(y, out_row): (usize, &mut [[f32; 4]])| {
+                let r0 = &buf[(2 * y) * w..(2 * y) * w + 2 * dw];
+                let r1 = &buf[(2 * y + 1) * w..(2 * y + 1) * w + 2 * dw];
+                for (x, dst) in out_row.iter_mut().enumerate() {
                     let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
                     let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
-                    texels.push([
+                    *dst = [
                         (((p00[0] + p10[0]) + p01[0]) + p11[0]) * scale,
                         (((p00[1] + p10[1]) + p01[1]) + p11[1]) * scale,
                         (((p00[2] + p10[2]) + p01[2]) + p11[2]) * scale,
                         (((p00[3] + p10[3]) + p01[3]) + p11[3]) * scale,
-                    ]);
+                    ];
                 }
+            };
+            if parallel {
+                texels.par_chunks_mut(dw).enumerate().for_each(row_fn);
+            } else {
+                texels.chunks_mut(dw).enumerate().for_each(row_fn);
             }
         }
         LevelData::Rgba8 { data, top } => {
@@ -480,13 +646,13 @@ fn halve_box(src: &Level) -> Level {
             match top {
                 Top::Srgb => {
                     let table = srgb_to_linear();
-                    for y in 0..dh {
-                        let r0 = &chunks[(2 * y) * w..];
-                        let r1 = &chunks[(2 * y + 1) * w..];
-                        for x in 0..dw {
+                    let row_fn = |(y, out_row): (usize, &mut [[f32; 4]])| {
+                        let r0 = &chunks[(2 * y) * w..(2 * y) * w + 2 * dw];
+                        let r1 = &chunks[(2 * y + 1) * w..(2 * y + 1) * w + 2 * dw];
+                        for (x, dst) in out_row.iter_mut().enumerate() {
                             let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
                             let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
-                            texels.push([
+                            *dst = [
                                 (((table[p00[0] as usize] + table[p10[0] as usize])
                                     + table[p01[0] as usize])
                                     + table[p11[0] as usize])
@@ -503,38 +669,54 @@ fn halve_box(src: &Level) -> Level {
                                     + p01[3] as f32 * INV_255)
                                     + p11[3] as f32 * INV_255)
                                     * scale,
-                            ]);
+                            ];
                         }
+                    };
+                    if parallel {
+                        texels.par_chunks_mut(dw).enumerate().for_each(row_fn);
+                    } else {
+                        texels.chunks_mut(dw).enumerate().for_each(row_fn);
                     }
                 }
                 Top::Bytes => {
-                    for y in 0..dh {
-                        let r0 = &chunks[(2 * y) * w..];
-                        let r1 = &chunks[(2 * y + 1) * w..];
-                        for x in 0..dw {
+                    // Sums of four u8 values are exact integers in 0..=1020, so integer addition
+                    // before f32 conversion is bit-identical to three f32 additions.
+                    let row_fn = |(y, out_row): (usize, &mut [[f32; 4]])| {
+                        let r0 = &chunks[(2 * y) * w..(2 * y) * w + 2 * dw];
+                        let r1 = &chunks[(2 * y + 1) * w..(2 * y + 1) * w + 2 * dw];
+                        for (x, dst) in out_row.iter_mut().enumerate() {
                             let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
                             let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
-                            texels.push([
-                                (((p00[0] as f32 + p10[0] as f32) + p01[0] as f32) + p11[0] as f32)
+                            *dst = [
+                                (p00[0] as u32 + p10[0] as u32 + p01[0] as u32 + p11[0] as u32)
+                                    as f32
                                     * scale,
-                                (((p00[1] as f32 + p10[1] as f32) + p01[1] as f32) + p11[1] as f32)
+                                (p00[1] as u32 + p10[1] as u32 + p01[1] as u32 + p11[1] as u32)
+                                    as f32
                                     * scale,
-                                (((p00[2] as f32 + p10[2] as f32) + p01[2] as f32) + p11[2] as f32)
+                                (p00[2] as u32 + p10[2] as u32 + p01[2] as u32 + p11[2] as u32)
+                                    as f32
                                     * scale,
-                                (((p00[3] as f32 + p10[3] as f32) + p01[3] as f32) + p11[3] as f32)
+                                (p00[3] as u32 + p10[3] as u32 + p01[3] as u32 + p11[3] as u32)
+                                    as f32
                                     * scale,
-                            ]);
+                            ];
                         }
+                    };
+                    if parallel {
+                        texels.par_chunks_mut(dw).enumerate().for_each(row_fn);
+                    } else {
+                        texels.chunks_mut(dw).enumerate().for_each(row_fn);
                     }
                 }
                 Top::Unorm => {
-                    for y in 0..dh {
-                        let r0 = &chunks[(2 * y) * w..];
-                        let r1 = &chunks[(2 * y + 1) * w..];
-                        for x in 0..dw {
+                    let row_fn = |(y, out_row): (usize, &mut [[f32; 4]])| {
+                        let r0 = &chunks[(2 * y) * w..(2 * y) * w + 2 * dw];
+                        let r1 = &chunks[(2 * y + 1) * w..(2 * y + 1) * w + 2 * dw];
+                        for (x, dst) in out_row.iter_mut().enumerate() {
                             let (p00, p10) = (r0[2 * x], r0[2 * x + 1]);
                             let (p01, p11) = (r1[2 * x], r1[2 * x + 1]);
-                            texels.push([
+                            *dst = [
                                 (((p00[0] as f32 * INV_255 + p10[0] as f32 * INV_255)
                                     + p01[0] as f32 * INV_255)
                                     + p11[0] as f32 * INV_255)
@@ -551,8 +733,13 @@ fn halve_box(src: &Level) -> Level {
                                     + p01[3] as f32 * INV_255)
                                     + p11[3] as f32 * INV_255)
                                     * scale,
-                            ]);
+                            ];
                         }
+                    };
+                    if parallel {
+                        texels.par_chunks_mut(dw).enumerate().for_each(row_fn);
+                    } else {
+                        texels.chunks_mut(dw).enumerate().for_each(row_fn);
                     }
                 }
             }
@@ -561,47 +748,162 @@ fn halve_box(src: &Level) -> Level {
     float_level(dw, dh, texels)
 }
 
+#[inline]
+fn kaiser_horiz_row(src: &Level, j: usize, dst: &mut [[f32; 4]], weights: &[f32; 8]) {
+    let w = src.width as usize;
+    let dw = dst.len();
+    let scale = src.scale;
+    let interior_start = if w >= 8 { 2 } else { dw };
+    let interior_end = if w >= 8 { dw.saturating_sub(2) } else { dw };
+    let taps = |x: usize| -> [usize; 8] {
+        std::array::from_fn(|k| mirror(2 * x as isize - 3 + k as isize, w))
+    };
+    match &src.data {
+        LevelData::Float(buf) => {
+            let row = &buf[j * w..(j + 1) * w];
+            for x in 0..interior_start.min(dw) {
+                let mut acc = [0f32; 4];
+                for (k, i) in taps(x).into_iter().enumerate() {
+                    let v = row[i];
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c] * scale;
+                    }
+                }
+                dst[x] = acc;
+            }
+            for x in interior_start..interior_end {
+                let slice = &row[2 * x - 3..2 * x + 5];
+                let mut acc = [0f32; 4];
+                for k in 0..8 {
+                    let v = slice[k];
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c] * scale;
+                    }
+                }
+                dst[x] = acc;
+            }
+            for x in interior_end.max(interior_start)..dw {
+                let mut acc = [0f32; 4];
+                for (k, i) in taps(x).into_iter().enumerate() {
+                    let v = row[i];
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c] * scale;
+                    }
+                }
+                dst[x] = acc;
+            }
+        }
+        LevelData::Rgba8 { data, top } => {
+            let row = &data.as_chunks::<4>().0[j * w..(j + 1) * w];
+            let srgb_table = (*top == Top::Srgb).then(srgb_to_linear);
+            let decode = |p: [u8; 4]| -> [f32; 4] {
+                match top {
+                    Top::Bytes => [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32],
+                    Top::Srgb => {
+                        let t = srgb_table.unwrap();
+                        [
+                            t[p[0] as usize],
+                            t[p[1] as usize],
+                            t[p[2] as usize],
+                            p[3] as f32 * INV_255,
+                        ]
+                    }
+                    Top::Unorm => [
+                        p[0] as f32 * INV_255,
+                        p[1] as f32 * INV_255,
+                        p[2] as f32 * INV_255,
+                        p[3] as f32 * INV_255,
+                    ],
+                }
+            };
+            for x in 0..interior_start.min(dw) {
+                let mut acc = [0f32; 4];
+                for (k, i) in taps(x).into_iter().enumerate() {
+                    let v = decode(row[i]);
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c] * scale;
+                    }
+                }
+                dst[x] = acc;
+            }
+            for x in interior_start..interior_end {
+                let slice = &row[2 * x - 3..2 * x + 5];
+                let mut acc = [0f32; 4];
+                for k in 0..8 {
+                    let v = decode(slice[k]);
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c] * scale;
+                    }
+                }
+                dst[x] = acc;
+            }
+            for x in interior_end.max(interior_start)..dw {
+                let mut acc = [0f32; 4];
+                for (k, i) in taps(x).into_iter().enumerate() {
+                    let v = decode(row[i]);
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c] * scale;
+                    }
+                }
+                dst[x] = acc;
+            }
+        }
+    }
+}
+
 /// Kaiser halving: the Kaiser kernel over the 8 texels around each pair (edges mirrored),
 /// x then y, each pass accumulating in float.
 fn kaiser(src: &Level) -> Level {
-    let (w, h) = (src.width as usize, src.height as usize);
+    let h = src.height as usize;
     let (dw, dh) = half_size(src);
     let weights = kaiser_weights();
-    let taps = |n: usize, x: usize| -> [usize; 8] {
-        std::array::from_fn(|k| mirror(2 * x as isize - 3 + k as isize, n))
-    };
-    // x: bytes times 1/255 after each product (the 8-bit pass).
-    // Each output row reads 8 consecutive source rows around 2*y (mirrored at the edges),
-    // so a 16-row direct-mapped cache avoids materializing all h horizontally-filtered rows.
     const ROW_CACHE: usize = 16;
-    let mut cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = (0..ROW_CACHE)
-        .map(|_| (None, vec![[0f32; 4]; dw]))
-        .collect();
-    let mut texels = Vec::with_capacity(dw * dh);
-    for y in 0..dh {
-        let y_taps = taps(h, y);
-        for &j in &y_taps {
-            let slot = &mut cache[j % ROW_CACHE];
-            if slot.0 != Some(j) {
-                for x in 0..dw {
-                    let mut acc = [0f32; 4];
-                    for (k, i) in taps(w, x).into_iter().enumerate() {
-                        let v = src.texel(j * w + i);
-                        (0..4).for_each(|c| acc[c] += weights[k] * v[c] * src.scale);
-                    }
-                    slot.1[x] = acc;
+    const BAND_ROWS: usize = 32;
+    let mut texels = vec![[0f32; 4]; dw * dh];
+    let run_band = |(band_idx, band_out): (usize, &mut [[f32; 4]])| {
+        let y_start = band_idx * BAND_ROWS;
+        let band_h = band_out.len() / dw;
+        let mut cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = (0..ROW_CACHE)
+            .map(|_| (None, vec![[0f32; 4]; dw]))
+            .collect();
+        for dy in 0..band_h {
+            let y = y_start + dy;
+            let y_taps: [usize; 8] =
+                std::array::from_fn(|k| mirror(2 * y as isize - 3 + k as isize, h));
+            for &j in &y_taps {
+                let slot = &mut cache[j % ROW_CACHE];
+                if slot.0 != Some(j) {
+                    kaiser_horiz_row(src, j, &mut slot.1, weights);
+                    slot.0 = Some(j);
                 }
-                slot.0 = Some(j);
+            }
+            let out_row = &mut band_out[dy * dw..(dy + 1) * dw];
+            for (x, dst) in out_row.iter_mut().enumerate() {
+                let mut acc = [0f32; 4];
+                for (k, &j) in y_taps.iter().enumerate() {
+                    let v = cache[j % ROW_CACHE].1[x];
+                    let wk = weights[k];
+                    for c in 0..4 {
+                        acc[c] += wk * v[c];
+                    }
+                }
+                *dst = acc;
             }
         }
-        for x in 0..dw {
-            let mut acc = [0f32; 4];
-            for (k, &j) in y_taps.iter().enumerate() {
-                let v = cache[j % ROW_CACHE].1[x];
-                (0..4).for_each(|c| acc[c] += weights[k] * v[c]);
-            }
-            texels.push(acc);
-        }
+    };
+    if dw * dh >= PAR_TEXEL_THRESHOLD && dh > BAND_ROWS {
+        texels
+            .par_chunks_mut(BAND_ROWS * dw)
+            .enumerate()
+            .for_each(run_band);
+    } else {
+        run_band((0, &mut texels));
     }
     float_level(dw, dh, texels)
 }
@@ -677,16 +979,10 @@ fn bilinear(src: &Level) -> Level {
     let (x0, x_step) = fixed_steps(w, dw);
     let (y0, y_step) = fixed_steps(h, dh);
     const FRACTION: f32 = 1.0 / 65536.0;
-    let mut texels = Vec::with_capacity(dw * dh);
-    let mut y_pos = y0;
-    for _ in 0..dh {
-        let row = (y_pos >> 16) as usize;
-        let next_row = if row == h - 1 { row } else { row + 1 };
-        let ty = (y_pos & 0xffff) as f32 * FRACTION;
-        let mut x_pos = x0;
-        for x in 0..dw {
+    let x_taps: Vec<(usize, usize, f32)> = (0..dw)
+        .map(|x| {
+            let x_pos = x0.wrapping_add(x_step.wrapping_mul(x as u32));
             let i = (x_pos >> 16) as usize;
-            // Only the last texel of a row is clamped.
             let j = if w <= 1 {
                 i
             } else if x + 1 < dw || i + 1 < w {
@@ -694,18 +990,87 @@ fn bilinear(src: &Level) -> Level {
             } else {
                 i
             };
-            let tx = (x_pos & 0xffff) as f32 * FRACTION;
-            let lerp = |r: usize| -> [f32; 4] {
-                let (a, b) = (src.scaled_texel(r * w + i), src.scaled_texel(r * w + j));
-                std::array::from_fn(|c| a[c] * (1.0 - tx) + b[c] * tx)
-            };
-            let (top, bottom) = (lerp(row), lerp(next_row));
-            texels.push(std::array::from_fn(|c| {
-                top[c] * (1.0 - ty) + bottom[c] * ty
-            }));
-            x_pos = x_pos.wrapping_add(x_step);
+            (i, j, (x_pos & 0xffff) as f32 * FRACTION)
+        })
+        .collect();
+    let mut texels = vec![[0f32; 4]; dw * dh];
+    let scale = src.scale;
+    let is_bytes = src.bytes();
+    let srgb_table =
+        matches!(src.data, LevelData::Rgba8 { top: Top::Srgb, .. }).then(srgb_to_linear);
+    let run_row = |(y, out_row): (usize, &mut [[f32; 4]])| {
+        let y_pos = y0.wrapping_add(y_step.wrapping_mul(y as u32));
+        let row = (y_pos >> 16) as usize;
+        let next_row = if row == h - 1 { row } else { row + 1 };
+        let ty = (y_pos & 0xffff) as f32 * FRACTION;
+        let one_minus_ty = 1.0 - ty;
+        match &src.data {
+            LevelData::Float(buf) => {
+                let r0 = &buf[row * w..(row + 1) * w];
+                let r1 = &buf[next_row * w..(next_row + 1) * w];
+                for (&(i, j, tx), dst) in x_taps.iter().zip(out_row.iter_mut()) {
+                    let one_minus_tx = 1.0 - tx;
+                    let (mut a0, mut b0) = (r0[i], r0[j]);
+                    let (mut a1, mut b1) = (r1[i], r1[j]);
+                    if is_bytes {
+                        a0 = a0.map(|v| v * scale);
+                        b0 = b0.map(|v| v * scale);
+                        a1 = a1.map(|v| v * scale);
+                        b1 = b1.map(|v| v * scale);
+                    }
+                    *dst = std::array::from_fn(|c| {
+                        let top = a0[c] * one_minus_tx + b0[c] * tx;
+                        let bottom = a1[c] * one_minus_tx + b1[c] * tx;
+                        top * one_minus_ty + bottom * ty
+                    });
+                }
+            }
+            LevelData::Rgba8 { data, top } => {
+                let chunks = data.as_chunks::<4>().0;
+                let r0 = &chunks[row * w..(row + 1) * w];
+                let r1 = &chunks[next_row * w..(next_row + 1) * w];
+                let load = |p: [u8; 4]| -> [f32; 4] {
+                    match top {
+                        Top::Bytes => [
+                            p[0] as f32 * scale,
+                            p[1] as f32 * scale,
+                            p[2] as f32 * scale,
+                            p[3] as f32 * scale,
+                        ],
+                        Top::Srgb => {
+                            let t = srgb_table.unwrap();
+                            [
+                                t[p[0] as usize],
+                                t[p[1] as usize],
+                                t[p[2] as usize],
+                                p[3] as f32 * INV_255,
+                            ]
+                        }
+                        Top::Unorm => [
+                            p[0] as f32 * INV_255,
+                            p[1] as f32 * INV_255,
+                            p[2] as f32 * INV_255,
+                            p[3] as f32 * INV_255,
+                        ],
+                    }
+                };
+                for (&(i, j, tx), dst) in x_taps.iter().zip(out_row.iter_mut()) {
+                    let one_minus_tx = 1.0 - tx;
+                    let (a0, b0) = (load(r0[i]), load(r0[j]));
+                    let (a1, b1) = (load(r1[i]), load(r1[j]));
+                    *dst = std::array::from_fn(|c| {
+                        let t_val = a0[c] * one_minus_tx + b0[c] * tx;
+                        let b_val = a1[c] * one_minus_tx + b1[c] * tx;
+                        t_val * one_minus_ty + b_val * ty
+                    });
+                }
+            }
         }
-        y_pos = y_pos.wrapping_add(y_step);
+    };
+    if dw * dh >= PAR_TEXEL_THRESHOLD && dh >= 4 {
+        texels.par_chunks_mut(dw).enumerate().for_each(run_row);
+    } else {
+        texels.chunks_mut(dw).enumerate().for_each(run_row);
     }
     float_level(dw, dh, texels)
 }
@@ -812,41 +1177,117 @@ fn normals_from_height(
     let (w, h) = (level.width as usize, level.height as usize);
     let k = 10f32.powf(height_scale) * 0.01 + -0.01;
     let k = (w + h) as f32 * k / 3.0;
-    let heights: Vec<f32> = (0..w * h)
-        .map(|i| {
-            let t = level.scaled_texel(i);
-            ((t[0] + t[1]) + t[2]) * k
-        })
-        .collect();
-    let at = |x: isize, y: isize| {
-        heights[y.rem_euclid(h as isize) as usize * w + x.rem_euclid(w as isize) as usize]
-    };
-    let mut out = Vec::with_capacity(w * h);
-    for y in 0..h as isize {
-        for x in 0..w as isize {
-            let (dx, dy) = if sobel {
-                let (a, c) = (at(x - 1, y - 1), at(x - 1, y + 1));
-                let (d, e) = (at(x + 1, y - 1), at(x + 1, y + 1));
-                let left = ((at(x - 1, y) * -2.0 - a) - c) + d;
-                let dx = ((at(x + 1, y) + at(x + 1, y)) + left) + e;
-                let below = ((at(x, y - 1) * -2.0 - a) - d) + c;
-                let dy = ((at(x, y + 1) + at(x, y + 1)) + below) + e;
-                (dx, dy)
+    let n = w * h;
+    let parallel = n >= PAR_TEXEL_THRESHOLD && h >= 4;
+    let scale = level.scale;
+    let is_bytes = level.bytes();
+    let heights: Vec<f32> = match &level.data {
+        LevelData::Float(buf) => {
+            if parallel {
+                buf.par_iter()
+                    .map(|t| {
+                        if is_bytes {
+                            ((t[0] * scale + t[1] * scale) + t[2] * scale) * k
+                        } else {
+                            ((t[0] + t[1]) + t[2]) * k
+                        }
+                    })
+                    .collect()
             } else {
-                (
-                    at(x + 1, y) * 4.0 - at(x - 1, y) * 4.0,
-                    at(x, y + 1) * 4.0 - at(x, y - 1) * 4.0,
-                )
-            };
-            let length = ((dy * dy + dx * dx) + 1.0).sqrt();
-            let (nx, ny) = (-dx / length, -dy / length);
-            let encode = |v: f32| (v + 1.0) * 0.5;
-            out.push(if dxt5nm {
-                [1.0, encode(ny), encode(ny), encode(nx)]
-            } else {
-                [encode(nx), encode(ny), encode(1.0 / length), 1.0]
-            });
+                buf.iter()
+                    .map(|t| {
+                        if is_bytes {
+                            ((t[0] * scale + t[1] * scale) + t[2] * scale) * k
+                        } else {
+                            ((t[0] + t[1]) + t[2]) * k
+                        }
+                    })
+                    .collect()
+            }
         }
+        LevelData::Rgba8 { data, top } => {
+            let chunks = data.as_chunks::<4>().0;
+            let srgb_table = (*top == Top::Srgb).then(srgb_to_linear);
+            let h_of = |p: &[u8; 4]| -> f32 {
+                match top {
+                    Top::Bytes => {
+                        ((p[0] as f32 * scale + p[1] as f32 * scale) + p[2] as f32 * scale) * k
+                    }
+                    Top::Srgb => {
+                        let t = srgb_table.unwrap();
+                        ((t[p[0] as usize] + t[p[1] as usize]) + t[p[2] as usize]) * k
+                    }
+                    Top::Unorm => {
+                        ((p[0] as f32 * INV_255 + p[1] as f32 * INV_255) + p[2] as f32 * INV_255)
+                            * k
+                    }
+                }
+            };
+            if parallel {
+                chunks.par_iter().map(h_of).collect()
+            } else {
+                chunks.iter().map(h_of).collect()
+            }
+        }
+    };
+    let mut out = vec![[0f32; 4]; n];
+    #[inline(always)]
+    fn encode_normal(dx: f32, dy: f32, dxt5nm: bool) -> [f32; 4] {
+        let length = ((dy * dy + dx * dx) + 1.0).sqrt();
+        let (nx, ny) = (-dx / length, -dy / length);
+        let encode = |v: f32| (v + 1.0) * 0.5;
+        if dxt5nm {
+            [1.0, encode(ny), encode(ny), encode(nx)]
+        } else {
+            [encode(nx), encode(ny), encode(1.0 / length), 1.0]
+        }
+    }
+    let run_row = |(y, out_row): (usize, &mut [[f32; 4]])| {
+        let ym1 = if y == 0 { h - 1 } else { y - 1 };
+        let yp1 = if y + 1 == h { 0 } else { y + 1 };
+        let r_m1 = &heights[ym1 * w..(ym1 + 1) * w];
+        let r_0 = &heights[y * w..(y + 1) * w];
+        let r_p1 = &heights[yp1 * w..(yp1 + 1) * w];
+        if sobel {
+            let compute = |xm1: usize, x: usize, xp1: usize| -> [f32; 4] {
+                let (a, c) = (r_m1[xm1], r_p1[xm1]);
+                let (d, e) = (r_m1[xp1], r_p1[xp1]);
+                let left = ((r_0[xm1] * -2.0 - a) - c) + d;
+                let dx = ((r_0[xp1] + r_0[xp1]) + left) + e;
+                let below = ((r_m1[x] * -2.0 - a) - d) + c;
+                let dy = ((r_p1[x] + r_p1[x]) + below) + e;
+                encode_normal(dx, dy, dxt5nm)
+            };
+            if w == 1 {
+                out_row[0] = compute(0, 0, 0);
+            } else {
+                out_row[0] = compute(w - 1, 0, 1);
+                for x in 1..w - 1 {
+                    out_row[x] = compute(x - 1, x, x + 1);
+                }
+                out_row[w - 1] = compute(w - 2, w - 1, 0);
+            }
+        } else {
+            let compute = |xm1: usize, x: usize, xp1: usize| -> [f32; 4] {
+                let dx = r_0[xp1] * 4.0 - r_0[xm1] * 4.0;
+                let dy = r_p1[x] * 4.0 - r_m1[x] * 4.0;
+                encode_normal(dx, dy, dxt5nm)
+            };
+            if w == 1 {
+                out_row[0] = compute(0, 0, 0);
+            } else {
+                out_row[0] = compute(w - 1, 0, 1);
+                for x in 1..w - 1 {
+                    out_row[x] = compute(x - 1, x, x + 1);
+                }
+                out_row[w - 1] = compute(w - 2, w - 1, 0);
+            }
+        }
+    };
+    if parallel {
+        out.par_chunks_mut(w).enumerate().for_each(run_row);
+    } else {
+        out.chunks_mut(w).enumerate().for_each(run_row);
     }
     out
 }
