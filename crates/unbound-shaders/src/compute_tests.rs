@@ -763,3 +763,45 @@ void Accum(uint3 id : SV_DispatchThreadID) {
     assert!(compiled.wgsl.contains("atomic<u32>"));
     assert!(compiled.wgsl.contains("atomic<i32>"));
 }
+
+#[test]
+fn interlocked_add_on_struct_with_non_atomic_sibling_uint4_field_compiles_cleanly() {
+    // Regression test: when a struct has two fields of the SAME integer vector type (`uint4`),
+    // only one of which is accessed via `InterlockedAdd`, the non-atomic sibling field must
+    // retain its original `vec4<u32>` type across direct field accesses AND whole-struct loads
+    // and stores (plus `GetDimensions` / `OpArrayLength` on the rewritten buffer).
+    let program = ComputeProgram {
+        file: PathBuf::from("AtomicSiblingStruct.compute"),
+        source: r#"#pragma kernel UpdateEntries
+struct Entry {
+    uint4 atomicCounts;
+    uint4 plainData;
+};
+RWStructuredBuffer<Entry> _Entries;
+
+[numthreads(8, 1, 1)]
+void UpdateEntries(uint3 id : SV_DispatchThreadID) {
+    uint count, stride;
+    _Entries.GetDimensions(count, stride);
+    if (id.x >= count) return;
+    uint c = id.x & 3u;
+    InterlockedAdd(_Entries[id.x].atomicCounts.x, 1u);
+    InterlockedAdd(_Entries[id.x].atomicCounts[c], 2u);
+    // Direct non-atomic sibling uint4 field load & store:
+    uint4 p = _Entries[id.x].plainData;
+    _Entries[id.x].plainData = p + uint4(1u, 2u, 3u, 4u);
+    // Whole-struct load & store mixing the rewritten atomic field and untouched sibling field:
+    Entry e = _Entries[id.x];
+    e.plainData.w += e.atomicCounts.x;
+    _Entries[id.x] = e;
+}"#
+        .into(),
+    };
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let compiled = compiler
+        .compile_kernel(&program, "UpdateEntries", &[], &[])
+        .expect("struct with atomic uint4 + non-atomic sibling uint4 must compile cleanly");
+    assert!(compiled.wgsl.contains("atomicAdd"));
+    assert!(compiled.wgsl.contains("atomic<u32>"));
+    assert!(compiled.wgsl.contains("vec4<u32>"));
+}

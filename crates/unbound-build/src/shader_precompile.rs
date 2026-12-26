@@ -6237,6 +6237,29 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             opengl_shading_language: false,
         };
 
+        // Verify exact content-addressed deduplication (48 keyword variants -> 4 effective
+        // programs) deterministically on a 1-thread pool so the assertion is core-count invariant.
+        let exact_cache = SharedShaderCache::new();
+        let seq_pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        let exact_variants = seq_pool.install(|| {
+            compile_jobs_parallel(
+                std::slice::from_ref(&job),
+                &settings,
+                &exact_cache,
+                &assets,
+                &tmp,
+            )
+        });
+        assert_eq!(exact_variants.len(), 48);
+        assert_eq!(
+            exact_cache.fit_runs(),
+            4,
+            "expected 48 variants with only 2 referenced keywords to fit exactly 4 effective programs"
+        );
+
         let cache1 = SharedShaderCache::new();
         let variants1 = compile_jobs_parallel(
             std::slice::from_ref(&job),
@@ -6250,13 +6273,19 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             48,
             "all 48 keyword variants must be emitted"
         );
-        // With 4 effective programs out of 48 variants across threads, SharedShaderCache must
-        // eliminate the vast majority of redundant naga fits (far below 48 even under parallel
-        // chunk-boundary races).
-        assert!(
-            cache1.fit_runs() < 24,
-            "expected shared content-addressed cache to cut fit_runs well below 48, got {}",
-            cache1.fit_runs()
+        let fits_before_repeat = cache1.fit_runs();
+        let variants1_cached = compile_jobs_parallel(
+            std::slice::from_ref(&job),
+            &settings,
+            &cache1,
+            &assets,
+            &tmp,
+        );
+        assert_eq!(variants1_cached.len(), 48);
+        assert_eq!(
+            cache1.fit_runs(),
+            fits_before_repeat,
+            "expected warmed SharedShaderCache to execute 0 additional graphics fits"
         );
 
         let bundle1 = PrecompiledShaderBundle {
@@ -6388,21 +6417,45 @@ void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupInd
         };
         let compute_files = vec![(
             "assets/shaders/waveform.compute".to_string(),
-            compute_path,
+            compute_path.clone(),
             compute_src.to_vec(),
         )];
 
-        let cache = SharedShaderCache::new();
-        let kernels = compile_compute_files_parallel(&compute_files, &settings, &cache);
+        // 1. Sequential pass with SharedShaderCache proves exact content-addressed deduplication
+        //    (6 keyword combinations -> exactly 2 effective programs, independent of core count).
+        let seq_cache = SharedShaderCache::new();
+        let mut seq_compiler =
+            ShaderCompiler::with_shared_cache(settings.clone(), seq_cache.clone()).unwrap();
+        let seq_kernels = compile_compute_file_kernels(
+            &mut seq_compiler,
+            "assets/shaders/waveform.compute",
+            &compute_path,
+            compute_src,
+        );
+        assert_eq!(seq_kernels.len(), 6);
+        assert_eq!(
+            seq_cache.fit_runs(),
+            2,
+            "expected 6 compute keyword combinations with only GAMMA_MODE referenced to fit exactly 2 programs"
+        );
+
+        // 2. Parallel pass compiles all 6 variants without Naga panic and matches sequential
+        //    output deterministically; a second parallel pass sharing the cache hits 100% (0 new fits).
+        let par_cache = SharedShaderCache::new();
+        let kernels = compile_compute_files_parallel(&compute_files, &settings, &par_cache);
         assert_eq!(
             kernels.len(),
             6,
             "expected all 6 keyword combinations of KWaveformGather to compile cleanly without panic"
         );
-        assert!(
-            cache.fit_runs() < 6,
-            "expected unused compute keywords to deduplicate fit runs (got {})",
-            cache.fit_runs()
+        assert_eq!(kernels, seq_kernels);
+        let fits_after_first = par_cache.fit_runs();
+        let kernels_cached = compile_compute_files_parallel(&compute_files, &settings, &par_cache);
+        assert_eq!(kernels_cached, kernels);
+        assert_eq!(
+            par_cache.fit_runs(),
+            fits_after_first,
+            "expected warmed SharedShaderCache to execute 0 additional compute fits"
         );
         for k in &kernels {
             assert!(k.compiled.wgsl.contains("atomicAdd"));

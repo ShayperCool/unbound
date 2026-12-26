@@ -473,6 +473,7 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
         arrays: &HashMap<u32, (u32, u32)>,
         runtime_arrays: &HashMap<u32, u32>,
         structs: &HashMap<u32, Vec<u32>>,
+        affected_struct_fields: &HashMap<(bool, u32), BTreeSet<usize>>,
         cloned_types: &HashMap<(u32, bool), u32>,
         all_ptr_by_key: &mut HashMap<(u32, u32), u32>,
         new_ptrs_after_pointee: &mut HashMap<u32, Vec<(u32, u32, u32)>>,
@@ -512,6 +513,7 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                 arrays,
                 runtime_arrays,
                 structs,
+                affected_struct_fields,
                 cloned_types,
                 all_ptr_by_key,
                 new_ptrs_after_pointee,
@@ -526,6 +528,7 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                 arrays,
                 runtime_arrays,
                 structs,
+                affected_struct_fields,
                 cloned_types,
                 all_ptr_by_key,
                 new_ptrs_after_pointee,
@@ -533,20 +536,36 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                 fresh,
             );
         } else if let Some(members) = structs.get(&orig_ty) {
-            for &m in members {
-                reserve_sub_ptrs(
-                    m,
-                    sc,
-                    int_vectors,
-                    arrays,
-                    runtime_arrays,
-                    structs,
-                    cloned_types,
-                    all_ptr_by_key,
-                    new_ptrs_after_pointee,
-                    visited,
-                    fresh,
-                );
+            let affected = affected_struct_fields.get(&(needs_stride, orig_ty));
+            for (idx, &m) in members.iter().enumerate() {
+                let field_rewritten = affected.is_some_and(|s| s.contains(&idx))
+                    && cloned_types.contains_key(&(m, needs_stride));
+                if field_rewritten {
+                    reserve_sub_ptrs(
+                        m,
+                        sc,
+                        int_vectors,
+                        arrays,
+                        runtime_arrays,
+                        structs,
+                        affected_struct_fields,
+                        cloned_types,
+                        all_ptr_by_key,
+                        new_ptrs_after_pointee,
+                        visited,
+                        fresh,
+                    );
+                } else if !all_ptr_by_key.contains_key(&(sc, m)) {
+                    // Unaffected sibling field keeps its original type even if another field
+                    // shares the same integer vector type and was cloned; reserve its pointer
+                    // for whole-struct decomposed loads/stores.
+                    let pid = fresh();
+                    all_ptr_by_key.insert((sc, m), pid);
+                    new_ptrs_after_pointee
+                        .entry(m)
+                        .or_default()
+                        .push((pid, sc, m));
+                }
             }
         }
     }
@@ -571,6 +590,7 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
             &arrays,
             &runtime_arrays,
             &structs,
+            &affected_struct_fields,
             &cloned_types,
             &mut all_ptr_by_key,
             &mut new_ptrs_after_pointee,
@@ -586,6 +606,61 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
             .ok_or_else(|| anyhow!("missing constant {val} during atomic vector lowering"))
     };
 
+    /// Translate optional SPIR-V Memory Operands on a whole-vector/composite `OpLoad`/`OpStore`
+    /// into valid operands for each decomposed scalar/member access, clamping `Aligned` to `<= 4`.
+    fn scalar_memory_operands(raw: &[u32], is_store: bool) -> Result<Vec<u32>> {
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mask = raw[0];
+        const VOLATILE: u32 = 0x01;
+        const ALIGNED: u32 = 0x02;
+        const NONTEMPORAL: u32 = 0x04;
+        const MAKE_POINTER_AVAILABLE: u32 = 0x08;
+        const MAKE_POINTER_VISIBLE: u32 = 0x10;
+        const NON_PRIVATE_POINTER: u32 = 0x20;
+        const SUPPORTED: u32 = VOLATILE
+            | ALIGNED
+            | NONTEMPORAL
+            | MAKE_POINTER_AVAILABLE
+            | MAKE_POINTER_VISIBLE
+            | NON_PRIVATE_POINTER;
+        if mask & !SUPPORTED != 0 {
+            bail!(
+                "unsupported SPIR-V memory operand mask 0x{mask:x} on decomposed {}",
+                if is_store { "OpStore" } else { "OpLoad" }
+            );
+        }
+        let mut out = Vec::with_capacity(raw.len());
+        out.push(mask);
+        let mut idx = 1usize;
+        if mask & ALIGNED != 0 {
+            let Some(&align) = raw.get(idx) else {
+                bail!("malformed SPIR-V Aligned memory operand");
+            };
+            out.push(align.min(4));
+            idx += 1;
+        }
+        if mask & MAKE_POINTER_AVAILABLE != 0 {
+            let Some(&scope) = raw.get(idx) else {
+                bail!("malformed SPIR-V MakePointerAvailable memory operand");
+            };
+            out.push(scope);
+            idx += 1;
+        }
+        if mask & MAKE_POINTER_VISIBLE != 0 {
+            let Some(&scope) = raw.get(idx) else {
+                bail!("malformed SPIR-V MakePointerVisible memory operand");
+            };
+            out.push(scope);
+            idx += 1;
+        }
+        if idx != raw.len() {
+            bail!("unexpected trailing SPIR-V memory operand words");
+        }
+        Ok(out)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn emit_decomposed_load(
         out: &mut Vec<u32>,
@@ -593,9 +668,11 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
         orig_ty: u32,
         sc: u32,
         result_id: u32,
+        mem_ops: &[u32],
         int_vectors: &HashMap<u32, (u32, u32)>,
         arrays: &HashMap<u32, (u32, u32)>,
         structs: &HashMap<u32, Vec<u32>>,
+        affected_struct_fields: &HashMap<(bool, u32), BTreeSet<usize>>,
         int_constants: &HashMap<u32, u32>,
         cloned_types: &HashMap<(u32, bool), u32>,
         all_ptr_by_key: &HashMap<(u32, u32), u32>,
@@ -619,7 +696,13 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     c_k,
                 ]);
                 let v_k = fresh();
-                out.extend([spirv::encode_header(4, spv_op::LOAD), scalar_id, v_k, p_k]);
+                out.extend([
+                    spirv::encode_header(4 + mem_ops.len(), spv_op::LOAD),
+                    scalar_id,
+                    v_k,
+                    p_k,
+                ]);
+                out.extend_from_slice(mem_ops);
                 comps.push(v_k);
             }
             out.extend([
@@ -633,13 +716,17 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
         if let Some(members) = structs.get(&orig_ty)
             && cloned_types.contains_key(&(orig_ty, needs_stride))
         {
+            let affected = affected_struct_fields.get(&(needs_stride, orig_ty));
             let mut vals = Vec::with_capacity(members.len());
             for (idx, &m_ty) in members.iter().enumerate() {
+                let field_rewritten = affected.is_some_and(|s| s.contains(&idx))
+                    && cloned_types.contains_key(&(m_ty, needs_stride));
                 let c_idx = const_id_for(idx as u32)?;
-                let m_pointee = cloned_types
-                    .get(&(m_ty, needs_stride))
-                    .copied()
-                    .unwrap_or(m_ty);
+                let m_pointee = if field_rewritten {
+                    cloned_types[&(m_ty, needs_stride)]
+                } else {
+                    m_ty
+                };
                 let m_ptr_ty = all_ptr_by_key[&(sc, m_pointee)];
                 let p_m = fresh();
                 out.extend([
@@ -650,16 +737,18 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     c_idx,
                 ]);
                 let v_m = fresh();
-                if cloned_types.contains_key(&(m_ty, needs_stride)) {
+                if field_rewritten {
                     emit_decomposed_load(
                         out,
                         p_m,
                         m_ty,
                         sc,
                         v_m,
+                        mem_ops,
                         int_vectors,
                         arrays,
                         structs,
+                        affected_struct_fields,
                         int_constants,
                         cloned_types,
                         all_ptr_by_key,
@@ -667,7 +756,13 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                         fresh,
                     )?;
                 } else {
-                    out.extend([spirv::encode_header(4, spv_op::LOAD), m_ty, v_m, p_m]);
+                    out.extend([
+                        spirv::encode_header(4 + mem_ops.len(), spv_op::LOAD),
+                        m_ty,
+                        v_m,
+                        p_m,
+                    ]);
+                    out.extend_from_slice(mem_ops);
                 }
                 vals.push(v_m);
             }
@@ -713,9 +808,11 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     elem_ty,
                     sc,
                     v_k,
+                    mem_ops,
                     int_vectors,
                     arrays,
                     structs,
+                    affected_struct_fields,
                     int_constants,
                     cloned_types,
                     all_ptr_by_key,
@@ -733,11 +830,12 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
             return Ok(());
         }
         out.extend([
-            spirv::encode_header(4, spv_op::LOAD),
+            spirv::encode_header(4 + mem_ops.len(), spv_op::LOAD),
             orig_ty,
             result_id,
             ptr_id,
         ]);
+        out.extend_from_slice(mem_ops);
         Ok(())
     }
 
@@ -748,9 +846,11 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
         orig_ty: u32,
         sc: u32,
         val_id: u32,
+        mem_ops: &[u32],
         int_vectors: &HashMap<u32, (u32, u32)>,
         arrays: &HashMap<u32, (u32, u32)>,
         structs: &HashMap<u32, Vec<u32>>,
+        affected_struct_fields: &HashMap<(bool, u32), BTreeSet<usize>>,
         int_constants: &HashMap<u32, u32>,
         cloned_types: &HashMap<(u32, bool), u32>,
         all_ptr_by_key: &HashMap<(u32, u32), u32>,
@@ -780,14 +880,22 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     ptr_id,
                     c_k,
                 ]);
-                out.extend([spirv::encode_header(3, spv_op::STORE), p_k, comp]);
+                out.extend([
+                    spirv::encode_header(3 + mem_ops.len(), spv_op::STORE),
+                    p_k,
+                    comp,
+                ]);
+                out.extend_from_slice(mem_ops);
             }
             return Ok(());
         }
         if let Some(members) = structs.get(&orig_ty)
             && cloned_types.contains_key(&(orig_ty, needs_stride))
         {
+            let affected = affected_struct_fields.get(&(needs_stride, orig_ty));
             for (idx, &m_ty) in members.iter().enumerate() {
+                let field_rewritten = affected.is_some_and(|s| s.contains(&idx))
+                    && cloned_types.contains_key(&(m_ty, needs_stride));
                 let m_val = fresh();
                 out.extend([
                     spirv::encode_header(5, spv_op::COMPOSITE_EXTRACT),
@@ -797,10 +905,11 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     idx as u32,
                 ]);
                 let c_idx = const_id_for(idx as u32)?;
-                let m_pointee = cloned_types
-                    .get(&(m_ty, needs_stride))
-                    .copied()
-                    .unwrap_or(m_ty);
+                let m_pointee = if field_rewritten {
+                    cloned_types[&(m_ty, needs_stride)]
+                } else {
+                    m_ty
+                };
                 let m_ptr_ty = all_ptr_by_key[&(sc, m_pointee)];
                 let p_m = fresh();
                 out.extend([
@@ -810,16 +919,18 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     ptr_id,
                     c_idx,
                 ]);
-                if cloned_types.contains_key(&(m_ty, needs_stride)) {
+                if field_rewritten {
                     emit_decomposed_store(
                         out,
                         p_m,
                         m_ty,
                         sc,
                         m_val,
+                        mem_ops,
                         int_vectors,
                         arrays,
                         structs,
+                        affected_struct_fields,
                         int_constants,
                         cloned_types,
                         all_ptr_by_key,
@@ -827,7 +938,12 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                         fresh,
                     )?;
                 } else {
-                    out.extend([spirv::encode_header(3, spv_op::STORE), p_m, m_val]);
+                    out.extend([
+                        spirv::encode_header(3 + mem_ops.len(), spv_op::STORE),
+                        p_m,
+                        m_val,
+                    ]);
+                    out.extend_from_slice(mem_ops);
                 }
             }
             return Ok(());
@@ -874,9 +990,11 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     elem_ty,
                     sc,
                     elem_val,
+                    mem_ops,
                     int_vectors,
                     arrays,
                     structs,
+                    affected_struct_fields,
                     int_constants,
                     cloned_types,
                     all_ptr_by_key,
@@ -886,7 +1004,12 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
             }
             return Ok(());
         }
-        out.extend([spirv::encode_header(3, spv_op::STORE), ptr_id, val_id]);
+        out.extend([
+            spirv::encode_header(3 + mem_ops.len(), spv_op::STORE),
+            ptr_id,
+            val_id,
+        ]);
+        out.extend_from_slice(mem_ops);
         Ok(())
     }
 
@@ -897,6 +1020,7 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
     let mut emitted_names = false;
     let mut emitted_decorations = false;
     let mut emitted_consts = false;
+    let mut in_function = false;
     // Active pointer values pointing into a rewritten type: ptr_val_id -> (orig_pointee_ty, sc)
     let mut active_rewritten_ptrs: HashMap<u32, (u32, u32)> = HashMap::new();
     for (&var_id, &(orig_ty, _, sc)) in &rewritten_vars {
@@ -960,12 +1084,17 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
     for &i in &list {
         let op = spirv::opcode(i[0]);
 
-        // Emit cloned OpName / OpMemberName at the start of the debug-names / annotations boundary.
+        // Emit cloned OpName / OpMemberName at the end of the debug-names subsection
+        // (before OpModuleProcessed, any annotation instruction, or the first type).
         if !emitted_names
             && (matches!(
                 op,
-                spv_op::DECORATE
+                spv_op::MODULE_PROCESSED
+                    | spv_op::DECORATE
                     | spv_op::MEMBER_DECORATE
+                    | spv_op::DECORATION_GROUP
+                    | spv_op::GROUP_DECORATE
+                    | spv_op::GROUP_MEMBER_DECORATE
                     | spv_op::DECORATE_ID
                     | spv_op::DECORATE_STRING
                     | spv_op::MEMBER_DECORATE_STRING
@@ -982,6 +1111,9 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                 op,
                 spv_op::DECORATE
                     | spv_op::MEMBER_DECORATE
+                    | spv_op::DECORATION_GROUP
+                    | spv_op::GROUP_DECORATE
+                    | spv_op::GROUP_MEMBER_DECORATE
                     | spv_op::DECORATE_ID
                     | spv_op::DECORATE_STRING
                     | spv_op::MEMBER_DECORATE_STRING
@@ -1090,6 +1222,14 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                 out.push(new_ptr_ty);
                 out.extend_from_slice(&i[2..]);
             }
+            spv_op::FUNCTION => {
+                in_function = true;
+                out.extend_from_slice(i);
+            }
+            spv_op::FUNCTION_END => {
+                in_function = false;
+                out.extend_from_slice(i);
+            }
             spv_op::ACCESS_CHAIN | spv_op::IN_BOUNDS_ACCESS_CHAIN
                 if i.len() >= 4 && active_rewritten_ptrs.contains_key(&i[3]) =>
             {
@@ -1106,6 +1246,9 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     } else if let Some(members) = structs.get(&cur_orig_ty) {
                         if let Some(&field_idx) = int_constants.get(&idx)
                             && let Some(&m_ty) = members.get(field_idx as usize)
+                            && affected_struct_fields
+                                .get(&(needs_stride, cur_orig_ty))
+                                .is_some_and(|s| s.contains(&(field_idx as usize)))
                         {
                             cur_orig_ty = m_ty;
                         } else {
@@ -1145,15 +1288,18 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
             }
             spv_op::LOAD if i.len() >= 4 && active_rewritten_ptrs.contains_key(&i[3]) => {
                 let (orig_ty, sc) = active_rewritten_ptrs[&i[3]];
+                let mem_ops = scalar_memory_operands(&i[4..], false)?;
                 emit_decomposed_load(
                     &mut out,
                     i[3],
                     orig_ty,
                     sc,
                     i[2],
+                    &mem_ops,
                     &int_vectors,
                     &arrays,
                     &structs,
+                    &affected_struct_fields,
                     &int_constants,
                     &cloned_types,
                     &all_ptr_by_key,
@@ -1163,15 +1309,18 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
             }
             spv_op::STORE if i.len() >= 3 && active_rewritten_ptrs.contains_key(&i[1]) => {
                 let (orig_ty, sc) = active_rewritten_ptrs[&i[1]];
+                let mem_ops = scalar_memory_operands(&i[3..], true)?;
                 emit_decomposed_store(
                     &mut out,
                     i[1],
                     orig_ty,
                     sc,
                     i[2],
+                    &mem_ops,
                     &int_vectors,
                     &arrays,
                     &structs,
+                    &affected_struct_fields,
                     &int_constants,
                     &cloned_types,
                     &all_ptr_by_key,
@@ -1198,10 +1347,68 @@ pub(super) fn lower_atomic_vectors(words: &[u32]) -> Result<Vec<u32>> {
                     "passing an atomically accessed integer vector pointer to a function is unsupported"
                 );
             }
-            _ => out.extend_from_slice(i),
+            _ => {
+                if in_function && consumes_rewritten_ptr(op, i, &active_rewritten_ptrs) {
+                    bail!(
+                        "unsupported SPIR-V opcode {op} consuming an atomically accessed integer vector pointer"
+                    );
+                }
+                out.extend_from_slice(i);
+            }
         }
     }
 
     out[spirv::BOUND_WORD] = bound;
     Ok(out)
+}
+
+/// Returns `true` if a function-body instruction not explicitly rewritten above consumes an
+/// active rewritten pointer in one of its ID operand positions (avoiding literal-word false
+/// positives on instructions such as `OpExtInst` or `OpCompositeExtract`).
+fn consumes_rewritten_ptr(
+    op: u32,
+    i: &[u32],
+    active_rewritten_ptrs: &HashMap<u32, (u32, u32)>,
+) -> bool {
+    const PTR_ACCESS_CHAIN: u32 = 67;
+    const IN_BOUNDS_PTR_ACCESS_CHAIN: u32 = 70;
+    const CONVERT_PTR_TO_U: u32 = 117;
+    const PTR_CAST_TO_GENERIC: u32 = 121;
+    const GENERIC_CAST_TO_PTR: u32 = 122;
+    const GENERIC_CAST_TO_PTR_EXPLICIT: u32 = 123;
+    const PTR_EQUAL: u32 = 401;
+    const PTR_NOT_EQUAL: u32 = 402;
+    const PTR_DIFF: u32 = 403;
+    const ATOMIC_FMIN_EXT: u32 = 5614;
+    const ATOMIC_FMAX_EXT: u32 = 5615;
+    const ATOMIC_FADD_EXT: u32 = 6035;
+
+    let has = |id: &u32| active_rewritten_ptrs.contains_key(id);
+    match op {
+        spv_op::PHI => i.get(3..).is_some_and(|ops| ops.iter().step_by(2).any(has)),
+        spv_op::SELECT => i.get(4..).is_some_and(|ops| ops.iter().any(has)),
+        PTR_ACCESS_CHAIN
+        | IN_BOUNDS_PTR_ACCESS_CHAIN
+        | CONVERT_PTR_TO_U
+        | PTR_CAST_TO_GENERIC
+        | GENERIC_CAST_TO_PTR
+        | GENERIC_CAST_TO_PTR_EXPLICIT
+        | spv_op::BITCAST
+        | spv_op::ATOMIC_LOAD
+        | 229..=spv_op::ATOMIC_XOR
+        | ATOMIC_FMIN_EXT
+        | ATOMIC_FMAX_EXT
+        | ATOMIC_FADD_EXT => i.get(3).is_some_and(has),
+        spv_op::ATOMIC_STORE
+        | spv_op::RETURN_VALUE
+        | spv_op::LIFETIME_START
+        | spv_op::LIFETIME_STOP => i.get(1).is_some_and(has),
+        spv_op::STORE => i.get(2).is_some_and(has),
+        PTR_EQUAL | PTR_NOT_EQUAL | PTR_DIFF | spv_op::COMPOSITE_CONSTRUCT => {
+            i.get(3..).is_some_and(|ops| ops.iter().any(has))
+        }
+        spv_op::COMPOSITE_INSERT => i.get(3).is_some_and(has) || i.get(4).is_some_and(has),
+        spv_op::EXT_INST => i.get(5..).is_some_and(|ops| ops.iter().any(has)),
+        _ => false,
+    }
 }

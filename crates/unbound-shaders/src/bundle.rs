@@ -631,7 +631,7 @@ impl PrecompiledShaderBundle {
     }
 
     #[cfg(test)]
-    fn encode_v4_for_test(&self) -> Result<Vec<u8>> {
+    fn encode_legacy_for_test(&self, compact: bool) -> Result<Vec<u8>> {
         let mut payload_section = Vec::with_capacity(self.estimated_binary_size() / 4);
         let mut chunk_buf = BinWriter::with_capacity(PAYLOAD_CHUNK_TARGET_BYTES + 64 * 1024);
         let mut chunks: Vec<(u64, u32)> = Vec::new();
@@ -642,7 +642,7 @@ impl PrecompiledShaderBundle {
                     &mut chunk_buf,
                     &mut chunks,
                     &mut payload_section,
-                    false,
+                    compact,
                 )?;
             }
             let chunk_index =
@@ -663,7 +663,7 @@ impl PrecompiledShaderBundle {
                     &mut chunk_buf,
                     &mut chunks,
                     &mut payload_section,
-                    false,
+                    compact,
                 )?;
             }
             let chunk_index =
@@ -677,16 +677,21 @@ impl PrecompiledShaderBundle {
                 len: u32::try_from(len).context("compute payload length exceeds u32::MAX")?,
             });
         }
-        Self::flush_payload_chunk(&mut chunk_buf, &mut chunks, &mut payload_section, false)?;
+        Self::flush_payload_chunk(&mut chunk_buf, &mut chunks, &mut payload_section, compact)?;
         let mut toc_writer = BinWriter::with_capacity(4096);
         toc_writer.write_toc(self, &chunks, None, &variant_locs, &compute_locs);
-        let toc_compressed = compress_bundle_block(&toc_writer.buf, false)?;
+        let toc_compressed = compress_bundle_block(&toc_writer.buf, compact)?;
         let toc_len = u32::try_from(toc_compressed.len())
             .context("precompiled shader bundle TOC exceeds u32::MAX")?;
+        let ver = if compact {
+            BUNDLE_FORMAT_VERSION_V5_COMPACT
+        } else {
+            BUNDLE_FORMAT_VERSION_V4
+        };
         let mut out =
             Vec::with_capacity(BUNDLE_HEADER_LEN + toc_compressed.len() + payload_section.len());
         out.extend_from_slice(BUNDLE_MAGIC);
-        out.extend_from_slice(&BUNDLE_FORMAT_VERSION_V4.to_le_bytes());
+        out.extend_from_slice(&ver.to_le_bytes());
         out.extend_from_slice(&crate::FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&toc_len.to_le_bytes());
         out.extend_from_slice(&toc_compressed);
@@ -1442,7 +1447,7 @@ impl PrecompiledShaderIndex {
             "decompressing precompiled shader bundle TOC",
         )?;
         let mut toc_reader = BinReader::new(&toc_raw);
-        let toc = toc_reader
+        let mut toc = toc_reader
             .read_toc(pooled)
             .with_context(|| format!("decoding TOC of {}", path.display()))?;
         if toc_reader.remaining() != 0 {
@@ -1484,8 +1489,9 @@ impl PrecompiledShaderIndex {
             }
         }
         let mut variant_locs = Vec::with_capacity(toc.variants.len());
-        let mut variant_compiled_keywords = Vec::with_capacity(toc.variants.len());
-        for v in &toc.variants {
+        let mut variant_compiled_keywords =
+            Vec::with_capacity(if pooled { toc.variants.len() } else { 0 });
+        for v in &mut toc.variants {
             if (v.location.chunk_index as usize) >= toc.chunks.len() {
                 bail!(
                     "precompiled shader variant `{}` references missing chunk #{}",
@@ -1501,12 +1507,13 @@ impl PrecompiledShaderIndex {
             }
             variant_locs.push(v.location);
             if pooled {
-                variant_compiled_keywords.push(v.compiled_keywords.clone());
+                variant_compiled_keywords.push(std::mem::take(&mut v.compiled_keywords));
             }
         }
         let mut compute_locs = Vec::with_capacity(toc.compute_kernels.len());
-        let mut compute_compiled_keywords = Vec::with_capacity(toc.compute_kernels.len());
-        for k in &toc.compute_kernels {
+        let mut compute_compiled_keywords =
+            Vec::with_capacity(if pooled { toc.compute_kernels.len() } else { 0 });
+        for k in &mut toc.compute_kernels {
             if (k.location.chunk_index as usize) >= toc.chunks.len() {
                 bail!(
                     "precompiled compute kernel `{}:{}` references missing chunk #{}",
@@ -1524,7 +1531,7 @@ impl PrecompiledShaderIndex {
             }
             compute_locs.push(k.location);
             if pooled {
-                compute_compiled_keywords.push(k.compiled_keywords.clone());
+                compute_compiled_keywords.push(std::mem::take(&mut k.compiled_keywords));
             }
         }
 
@@ -1554,13 +1561,12 @@ impl PrecompiledShaderIndex {
         let mut variant_storage = Vec::with_capacity(bundle.variants.len());
         let mut variant_toc = Vec::with_capacity(bundle.variants.len());
         for v in bundle.variants {
-            let compiled_keywords = v.compiled.keywords.clone();
             variant_storage.push(Arc::new(v.compiled));
             variant_toc.push(VariantTocEntry {
                 shader_name: v.shader_name,
                 program_key: v.program_key,
                 keywords: v.keywords,
-                compiled_keywords,
+                compiled_keywords: Vec::new(),
                 linear: v.linear,
                 uav_formats: v.uav_formats,
                 location: ChunkLocation::default(),
@@ -1570,13 +1576,12 @@ impl PrecompiledShaderIndex {
         let mut compute_toc = Vec::with_capacity(bundle.compute_kernels.len());
         for k in bundle.compute_kernels {
             let wg = k.compiled.workgroup_size;
-            let compiled_keywords = k.compiled.keywords.clone();
             compute_storage.push(Arc::new(k.compiled));
             compute_toc.push(ComputeTocEntry {
                 file: k.file,
                 kernel: k.kernel,
                 keywords: k.keywords,
-                compiled_keywords,
+                compiled_keywords: Vec::new(),
                 workgroup_size: wg,
                 location: ChunkLocation::default(),
             });
@@ -4612,7 +4617,8 @@ mod tests {
             compute_kernels,
         };
 
-        let v4_bytes = bundle.encode_v4_for_test().expect("encode v4");
+        let v4_bytes = bundle.encode_legacy_for_test(false).expect("encode v4");
+        let v5_bytes = bundle.encode_legacy_for_test(true).expect("encode v5");
         let v6_bytes = bundle.encode().expect("encode v6");
         let v7_bytes = bundle.encode_compact().expect("encode v7");
 
@@ -4628,19 +4634,21 @@ mod tests {
         // Truncated v6 bundle must be rejected cleanly.
         assert!(PrecompiledShaderBundle::decode(&v6_bytes[..v6_bytes.len() - 4]).is_err());
         eprintln!(
-            "bundle dedup benchmark: v4={} bytes, v6={} bytes ({:.1}% smaller), v7={} bytes",
+            "bundle dedup benchmark: v4={} bytes, v5={} bytes, v6={} bytes ({:.1}% smaller), v7={} bytes",
             v4_bytes.len(),
+            v5_bytes.len(),
             v6_bytes.len(),
             100.0 * (1.0 - v6_bytes.len() as f64 / v4_bytes.len() as f64),
             v7_bytes.len()
         );
 
-        // Lossless exact round-trip across v4 (backward-compat), v6, and v7!
+        // Lossless exact round-trip across v4/v5 (backward-compat), v6, and v7!
         assert_eq!(PrecompiledShaderBundle::decode(&v4_bytes).unwrap(), bundle);
+        assert_eq!(PrecompiledShaderBundle::decode(&v5_bytes).unwrap(), bundle);
         assert_eq!(PrecompiledShaderBundle::decode(&v6_bytes).unwrap(), bundle);
         assert_eq!(PrecompiledShaderBundle::decode(&v7_bytes).unwrap(), bundle);
 
-        // Lazy file-backed open_file works on v4 AND v6, retains 0 resident variants, and
+        // Lazy file-backed open_file works on v4/v5 AND v6/v7, retains 0 resident variants, and
         // preserves both standard and overridden `compiled.keywords` + `fragment_without_depth`.
         let tmp_dir =
             std::env::temp_dir().join(format!("unbound-shader-v6-dedup-{}", std::process::id()));
@@ -4651,7 +4659,12 @@ mod tests {
             file: PathBuf::from("precompiled/PBR.shader"),
             light_mode: None,
         };
-        for (label, data) in [("v4", &v4_bytes), ("v6", &v6_bytes), ("v7", &v7_bytes)] {
+        for (label, data) in [
+            ("v4", &v4_bytes),
+            ("v5", &v5_bytes),
+            ("v6", &v6_bytes),
+            ("v7", &v7_bytes),
+        ] {
             let path = tmp_dir.join(format!("shaders_{label}.ushader"));
             std::fs::write(&path, data).unwrap();
             let (idx, _) = PrecompiledShaderIndex::open_file(&path, None).expect(label);

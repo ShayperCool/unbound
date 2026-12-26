@@ -54,6 +54,9 @@ pub(crate) mod op {
     pub(crate) const IN_BOUNDS_ACCESS_CHAIN: u32 = 66;
     pub(crate) const DECORATE: u32 = 71;
     pub(crate) const MEMBER_DECORATE: u32 = 72;
+    pub(crate) const DECORATION_GROUP: u32 = 73;
+    pub(crate) const GROUP_DECORATE: u32 = 74;
+    pub(crate) const GROUP_MEMBER_DECORATE: u32 = 75;
     pub(crate) const VECTOR_SHUFFLE: u32 = 79;
     pub(crate) const COMPOSITE_CONSTRUCT: u32 = 80;
     pub(crate) const COMPOSITE_EXTRACT: u32 = 81;
@@ -94,6 +97,7 @@ pub(crate) mod op {
     pub(crate) const IMAGE_SPARSE_DREF_GATHER: u32 = 315;
     pub(crate) const NO_LINE: u32 = 317;
     pub(crate) const IMAGE_SPARSE_READ: u32 = 320;
+    pub(crate) const MODULE_PROCESSED: u32 = 330;
     pub(crate) const DECORATE_ID: u32 = 332;
     pub(crate) const DECORATE_STRING: u32 = 5632;
     pub(crate) const MEMBER_DECORATE_STRING: u32 = 5633;
