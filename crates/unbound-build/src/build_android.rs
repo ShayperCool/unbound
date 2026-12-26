@@ -1203,12 +1203,26 @@ pub(crate) fn build_android_with_runtime(
         }
     }
 
+    // Precompute BLAKE3 content hashes for staged .NET runtime DLLs once in parallel and reuse
+    // them in both Cecil IL-rewrite caching and per-DLL ReadyToRun-strip caching.
+    let managed_runtime_dll_hashes: std::collections::HashMap<String, String> = {
+        use rayon::prelude::*;
+        managed_runtime_dll_sources
+            .par_iter()
+            .filter_map(|(name, path)| {
+                android_incremental::hash_file_blake3(path)
+                    .ok()
+                    .map(|h| (name.clone(), h))
+            })
+            .collect()
+    };
+
     // 2. Compile managed game scripts for Android (Player mode, UNITY_ANDROID, !UNITY_EDITOR),
     //    collect UnityEngine module facades, and apply Cecil IL passes + PE normalization via
     //    content-hash cache.
     let (
         game_assemblies,
-        mut facade_dll_sources,
+        facade_dll_sources,
         rewritten_game_dll_paths,
         has_runtime_initializer_manifest,
         runtime_initializers,
@@ -1244,6 +1258,7 @@ pub(crate) fn build_android_with_runtime(
                 managed_runtime_source_dir.as_deref(),
                 &facade_dll_sources,
                 &managed_runtime_dll_sources,
+                &managed_runtime_dll_hashes,
                 &raw_game_dlls,
                 &plugin_dll_names,
                 normalize_for_coreclr,
@@ -1334,86 +1349,6 @@ pub(crate) fn build_android_with_runtime(
         )
     };
 
-    // 2b. Optimize staged .NET BCL & UnityEngine facade assemblies (type-aware assembly pruning
-    //     and ReadyToRun native-image stripping) according to `--managed-trim`, then schedule the
-    //     finalized DLLs into `stage_sync`.
-    let resolved_trim = crate::managed_trim::AndroidManagedTrimMode::parse(&args.managed_trim)?
-        .resolve(args.release);
-    if resolved_trim.prune_assemblies
-        && !args.skip_scripts
-        && !rewritten_game_dll_paths.is_empty()
-        && !managed_runtime_dll_sources.is_empty()
-    {
-        let link_rules = crate::build_ios::scan_unity_link_xml(&project.root, &project.packages)
-            .unwrap_or_default();
-        let sel = crate::managed_trim::compute_reachable_managed_assemblies(
-            &rewritten_game_dll_paths,
-            &managed_runtime_dll_sources,
-            &facade_dll_sources,
-            &link_rules,
-        );
-        if let Some(reason) = sel.fallback_reason {
-            tracing::warn!("Skipping Android managed assembly pruning: {reason}");
-        } else {
-            let pruned_bytes: u64 = sel
-                .pruned_managed
-                .iter()
-                .chain(sel.pruned_facades.iter())
-                .filter_map(|(_, p)| fs::metadata(p).ok().map(|m| m.len()))
-                .sum();
-            println!(
-                "Pruned {} unreachable .NET BCL DLL(s) and {} facade(s) ({:.1} MB raw saved; kept {} BCL + {} facades)",
-                sel.pruned_managed.len(),
-                sel.pruned_facades.len(),
-                pruned_bytes as f64 / (1024.0 * 1024.0),
-                sel.kept_managed.len(),
-                sel.kept_facades.len(),
-            );
-            managed_runtime_dll_sources = sel.kept_managed;
-            facade_dll_sources = sel.kept_facades;
-        }
-    }
-
-    if resolved_trim.strip_r2r
-        && !managed_runtime_dll_sources.is_empty()
-        && let Some(ref src_dir) = managed_runtime_source_dir
-    {
-        let primary_rid = abis
-            .first()
-            .map(|a| a.dotnet_rid())
-            .unwrap_or("android-arm64");
-        match ensure_cached_android_il_dotnet_dlls(src_dir, primary_rid, &mut managed_runtime) {
-            Ok(il_dir) => {
-                for (name, path) in &mut managed_runtime_dll_sources {
-                    let cached = il_dir.join(name.as_str());
-                    if cached.is_file() {
-                        *path = cached;
-                    }
-                }
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "skipping ReadyToRun strip for Android .NET runtime ({}): {err:#}",
-                    src_dir.display()
-                );
-            }
-        }
-    }
-
-    let mut managed_runtime_dlls = Vec::with_capacity(managed_runtime_dll_sources.len());
-    managed_runtime_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path) in &managed_runtime_dll_sources {
-        stage_sync.add_file(&format!("assets/unbound/managed/{name}"), path)?;
-        managed_runtime_dlls.push(format!("managed/{name}"));
-    }
-
-    let mut managed_facades = Vec::with_capacity(facade_dll_sources.len());
-    facade_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
-    for (name, path) in &facade_dll_sources {
-        stage_sync.add_file(&format!("assets/unbound/facades/{name}"), path)?;
-        managed_facades.push(format!("facades/{name}"));
-    }
-
     // 3. Collect Android SDK plugins (.so, .jar, .aar, .androidlib, .java, .kt, manifests,
     //    EDM4U *Dependencies.xml, google-services.json, Gradle templates).
     let aar_extract_root = stage.join("aar-extracted");
@@ -1503,8 +1438,9 @@ pub(crate) fn build_android_with_runtime(
     )?;
 
     // 4a2b. Pre-flatten & binary-encode reachable YAML scenes, prefabs, materials, and `.asset`
-    //       files on the host into cached `UYB2` `.udoc` blobs with exact transitive dep tracking.
-    bake_android_yaml_documents_incremental(
+    //       files on the host into cached `UYB2` `.udoc` blobs with exact transitive dep tracking,
+    //       and collect every serialized Unity class ID for conservative managed module trimming.
+    let serialized_class_ids = bake_android_yaml_documents_incremental(
         &asset_db,
         &cache_dir,
         &mut packed_scenes,
@@ -1548,6 +1484,127 @@ pub(crate) fn build_android_with_runtime(
             ),
             &cached_theme,
         )?;
+    }
+
+    // 4a3c. Optimize staged .NET BCL & UnityEngine facade assemblies AFTER scene/prefab/asset
+    //       discovery so serialized Unity class IDs and packed asset kinds root every required
+    //       optional UnityEngine module, deduplicate facades against `managed/`, and strip R2R
+    //       per-DLL only for kept assemblies.
+    let mut facade_dll_sources = crate::managed_trim::deduplicate_facade_dlls(
+        &managed_runtime_dll_sources,
+        facade_dll_sources,
+    );
+    let resolved_trim = crate::managed_trim::AndroidManagedTrimMode::parse(&args.managed_trim)?
+        .resolve(args.release);
+    if resolved_trim.prune_assemblies
+        && !args.skip_scripts
+        && !rewritten_game_dll_paths.is_empty()
+        && !managed_runtime_dll_sources.is_empty()
+    {
+        let link_rules = crate::build_ios::scan_unity_link_xml(&project.root, &project.packages)
+            .unwrap_or_default();
+        let mut extra_assembly_roots = BTreeSet::new();
+        if has_ui_toolkit_assets {
+            extra_assembly_roots.insert("unityengine.uielementsmodule".to_string());
+        }
+        for entry in &asset_index {
+            match entry.kind.as_str() {
+                "audio" => {
+                    extra_assembly_roots.insert("unityengine.audiomodule".to_string());
+                }
+                "video" => {
+                    extra_assembly_roots.insert("unityengine.videomodule".to_string());
+                }
+                "font" => {
+                    extra_assembly_roots.insert("unityengine.textrenderingmodule".to_string());
+                    extra_assembly_roots.insert("unityengine.textcorefontenginemodule".to_string());
+                    extra_assembly_roots.insert("unityengine.textcoretextenginemodule".to_string());
+                }
+                "model" => {
+                    extra_assembly_roots.insert("unityengine.animationmodule".to_string());
+                }
+                _ => {}
+            }
+            let lower_path = entry.unity_path.to_ascii_lowercase();
+            if lower_path.ends_with(".vfx") {
+                extra_assembly_roots.insert("unityengine.vfxmodule".to_string());
+            } else if lower_path.ends_with(".playable") || lower_path.ends_with(".signal") {
+                extra_assembly_roots.insert("unityengine.directormodule".to_string());
+            } else if lower_path.ends_with(".mp4")
+                || lower_path.ends_with(".webm")
+                || lower_path.ends_with(".mov")
+                || lower_path.ends_with(".avi")
+            {
+                extra_assembly_roots.insert("unityengine.videomodule".to_string());
+            }
+        }
+        let extra_roots = crate::managed_trim::ManagedTrimExtraRoots {
+            serialized_class_ids,
+            extra_assembly_roots,
+        };
+        let sel = crate::managed_trim::compute_reachable_managed_assemblies_with_roots(
+            &rewritten_game_dll_paths,
+            &managed_runtime_dll_sources,
+            &facade_dll_sources,
+            &link_rules,
+            &extra_roots,
+        );
+        if let Some(reason) = sel.fallback_reason {
+            tracing::warn!("Skipping Android managed assembly pruning: {reason}");
+        } else {
+            let pruned_bytes: u64 = sel
+                .pruned_managed
+                .iter()
+                .chain(sel.pruned_facades.iter())
+                .filter_map(|(_, p)| fs::metadata(p).ok().map(|m| m.len()))
+                .sum();
+            println!(
+                "Pruned {} unreachable .NET BCL DLL(s) and {} optional Unity facade(s) ({:.1} MB raw saved; kept {} BCL + {} facades)",
+                sel.pruned_managed.len(),
+                sel.pruned_facades.len(),
+                pruned_bytes as f64 / (1024.0 * 1024.0),
+                sel.kept_managed.len(),
+                sel.kept_facades.len(),
+            );
+            managed_runtime_dll_sources = sel.kept_managed;
+            facade_dll_sources = sel.kept_facades;
+        }
+    }
+
+    if resolved_trim.strip_r2r
+        && !managed_runtime_dll_sources.is_empty()
+        && let Some(ref src_dir) = managed_runtime_source_dir
+    {
+        let primary_rid = abis
+            .first()
+            .map(|a| a.dotnet_rid())
+            .unwrap_or("android-arm64");
+        if let Err(err) = ensure_cached_android_il_dotnet_dlls(
+            src_dir,
+            primary_rid,
+            &mut managed_runtime_dll_sources,
+            &managed_runtime_dll_hashes,
+            &mut managed_runtime,
+        ) {
+            tracing::warn!(
+                "skipping ReadyToRun strip for Android .NET runtime ({}): {err:#}",
+                src_dir.display()
+            );
+        }
+    }
+
+    let mut managed_runtime_dlls = Vec::with_capacity(managed_runtime_dll_sources.len());
+    managed_runtime_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in &managed_runtime_dll_sources {
+        stage_sync.add_file(&format!("assets/unbound/managed/{name}"), path)?;
+        managed_runtime_dlls.push(format!("managed/{name}"));
+    }
+
+    let mut managed_facades = Vec::with_capacity(facade_dll_sources.len());
+    facade_dll_sources.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in &facade_dll_sources {
+        stage_sync.add_file(&format!("assets/unbound/facades/{name}"), path)?;
+        managed_facades.push(format!("facades/{name}"));
     }
 
     // Schedule all finalized scenes & assets (baked `.udoc`/`.umesh`/`.utex` or raw passthrough)
@@ -2006,24 +2063,33 @@ pub(crate) fn build_android_with_runtime(
     let manifest_path = direct_work.join("AndroidManifest.xml");
     android_incremental::atomic_write_bytes(&manifest_path, merged_manifest.as_bytes())?;
 
-    let dex_dir = compile_java_and_dex_cached(
-        &toolchain,
-        &java_stage,
-        &plugins.jars,
-        min_sdk,
-        &cache_dir,
-        &stage_manifest,
-    )?;
-
-    let base_apk = compile_and_link_resources_cached(
-        &toolchain,
-        &manifest_path,
-        &merged_manifest,
-        &res_stage,
-        &plugins.res_dirs,
-        &cache_dir,
-        &stage_manifest,
-    )?;
+    // Run Java/DEX compilation and aapt2 resource compilation/linking concurrently — they read
+    // disjoint staged directories (`java/` vs `res/`) and write to disjoint cache subtrees.
+    let (dex_res, base_apk_res) = rayon::join(
+        || {
+            compile_java_and_dex_cached(
+                &toolchain,
+                &java_stage,
+                &plugins.jars,
+                min_sdk,
+                &cache_dir,
+                &stage_manifest,
+            )
+        },
+        || {
+            compile_and_link_resources_cached(
+                &toolchain,
+                &manifest_path,
+                &merged_manifest,
+                &res_stage,
+                &plugins.res_dirs,
+                &cache_dir,
+                &stage_manifest,
+            )
+        },
+    );
+    let dex_dir = dex_res?;
+    let base_apk = base_apk_res?;
 
     let apk_cache_dir = cache_dir.join("apk");
     fs::create_dir_all(&apk_cache_dir)?;
@@ -2428,7 +2494,7 @@ fn collect_android_managed_runtime_files(
                 has_coreclr = true;
             }
             so_files.push((name.to_string(), path));
-        } else if include_managed_dlls && name.ends_with(".dll") {
+        } else if include_managed_dlls && crate::managed_trim::is_release_managed_dll_name(name) {
             dll_files.push((name.to_string(), path));
         } else if include_managed_dlls && name.ends_with(".jar") {
             jar_files.push((name.to_string(), path));
@@ -2443,6 +2509,8 @@ fn collect_android_managed_runtime_files(
     }
     so_files.sort_by(|a, b| a.0.cmp(&b.0));
     dll_files.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut seen_dlls: BTreeSet<String> = BTreeSet::new();
+    dll_files.retain(|(name, _)| seen_dlls.insert(name.to_ascii_lowercase()));
     jar_files.sort_by(|a, b| a.0.cmp(&b.0));
     Ok((so_files, dll_files, jar_files))
 }
@@ -2510,8 +2578,10 @@ fn stage_android_managed_runtime_from_dir_into_sync(
     Ok((dll_files, runtime_jars))
 }
 
-/// Cache format version for R2R-stripped IL-only Android `.NET` BCL assemblies.
-const ANDROID_DOTNET_IL_CACHE_VERSION: u32 = 1;
+/// Cache format version for per-DLL R2R-stripped IL-only Android `.NET` BCL assemblies.
+/// Bumped from 1 -> 2 when switching from a monolithic directory cache to per-DLL content-addressed
+/// caching (`v2/{rid}/{blake3}.dll` + `.keep`) that only strips kept R2R assemblies.
+const ANDROID_DOTNET_IL_CACHE_VERSION: u32 = 2;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2526,23 +2596,120 @@ struct AndroidStripReadyToRunReport {
     bytes_after: u64,
 }
 
+#[derive(Debug, Default)]
+struct AndroidIlDotnetCachePlan {
+    /// `(index_in_kept_dlls, cached_stripped_path)` for assemblies already cached on disk.
+    hits: Vec<(usize, PathBuf)>,
+    /// Assemblies that are already pure-IL (no R2R native header), excluded, or marked `.keep`.
+    skipped_pure_or_excluded: usize,
+    /// `(index_in_kept_dlls, file_name, blake3_hex, orig_len)` for R2R assemblies needing stripping.
+    misses: Vec<(usize, String, String, u64)>,
+}
+
+fn plan_android_il_dotnet_cache_entries(
+    per_dll_cache_dir: &Path,
+    kept_dlls: &[(String, PathBuf)],
+    precomputed_hashes: &std::collections::HashMap<String, String>,
+    keep_r2r_corelib: bool,
+) -> Result<AndroidIlDotnetCachePlan> {
+    use rayon::prelude::*;
+
+    enum EntryStatus {
+        Hit(usize, PathBuf),
+        Skip,
+        Miss(usize, String, String, u64),
+    }
+
+    let statuses: Vec<Result<EntryStatus>> = kept_dlls
+        .par_iter()
+        .enumerate()
+        .map(|(idx, (name, path))| {
+            if keep_r2r_corelib && name.eq_ignore_ascii_case("System.Private.CoreLib.dll") {
+                return Ok(EntryStatus::Skip);
+            }
+            let hash = match precomputed_hashes.get(name) {
+                Some(h) => h.clone(),
+                None => android_incremental::hash_file_blake3(path)?,
+            };
+            let cached_dll = per_dll_cache_dir.join(format!("{hash}.dll"));
+            if let Ok(meta) = fs::metadata(&cached_dll)
+                && meta.is_file()
+                && meta.len() > 0
+            {
+                return Ok(EntryStatus::Hit(idx, cached_dll));
+            }
+            let keep_marker = per_dll_cache_dir.join(format!("{hash}.keep"));
+            if keep_marker.is_file() {
+                return Ok(EntryStatus::Skip);
+            }
+            let bytes = fs::read(path)
+                .with_context(|| format!("reading {} for ReadyToRun check", path.display()))?;
+            if !crate::managed_trim::pe_has_ready_to_run(&bytes) {
+                return Ok(EntryStatus::Skip);
+            }
+            Ok(EntryStatus::Miss(
+                idx,
+                name.clone(),
+                hash,
+                bytes.len() as u64,
+            ))
+        })
+        .collect();
+
+    let mut plan = AndroidIlDotnetCachePlan::default();
+    for status in statuses {
+        match status? {
+            EntryStatus::Hit(idx, p) => plan.hits.push((idx, p)),
+            EntryStatus::Skip => plan.skipped_pure_or_excluded += 1,
+            EntryStatus::Miss(idx, name, hash, orig_len) => {
+                plan.misses.push((idx, name, hash, orig_len))
+            }
+        }
+    }
+    Ok(plan)
+}
+
 fn ensure_cached_android_il_dotnet_dlls(
     source_dir: &Path,
     rid: &str,
+    kept_dlls: &mut [(String, PathBuf)],
+    precomputed_hashes: &std::collections::HashMap<String, String>,
     managed_runtime: &mut crate::execute_method::RuntimeHandle<'_>,
-) -> Result<PathBuf> {
-    use rayon::prelude::*;
-
+) -> Result<()> {
     let keep_r2r_corelib = std::env::var("UNBOUND_ANDROID_KEEP_R2R_CORELIB")
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-    let exclude_names: Vec<&str> = if keep_r2r_corelib {
-        vec!["System.Private.CoreLib.dll"]
-    } else {
-        Vec::new()
-    };
 
-    let mut dlls: Vec<(String, PathBuf)> = fs::read_dir(source_dir)
+    let per_dll_cache_dir = unbound_project::cache_root()
+        .join("android-dotnet-il-cache")
+        .join(format!("v{ANDROID_DOTNET_IL_CACHE_VERSION}-{rid}"));
+
+    let plan = plan_android_il_dotnet_cache_entries(
+        &per_dll_cache_dir,
+        kept_dlls,
+        precomputed_hashes,
+        keep_r2r_corelib,
+    )?;
+
+    for (idx, cached_path) in plan.hits {
+        kept_dlls[idx].1 = cached_path;
+    }
+
+    if plan.misses.is_empty() {
+        return Ok(());
+    }
+
+    fs::create_dir_all(&per_dll_cache_dir)?;
+
+    // Pass `excludeNames` containing every `.dll` in `source_dir` that is NOT in `plan.misses`
+    // so Cecil only parses/strips the kept R2R cache misses while still having full `source_dir`
+    // assembly resolution available.
+    let miss_names_lower: BTreeSet<String> = plan
+        .misses
+        .iter()
+        .map(|(_, name, _, _)| name.to_ascii_lowercase())
+        .collect();
+    let mut exclude_names: Vec<String> = fs::read_dir(source_dir)
         .with_context(|| format!("reading Android .NET directory {}", source_dir.display()))?
         .filter_map(|e| {
             let p = e.ok()?.path();
@@ -2550,62 +2717,22 @@ fn ensure_cached_android_il_dotnet_dlls(
                 return None;
             }
             let name = p.file_name()?.to_str()?.to_string();
-            name.to_ascii_lowercase()
-                .ends_with(".dll")
-                .then_some((name, p))
+            if !name.to_ascii_lowercase().ends_with(".dll") {
+                return None;
+            }
+            (!miss_names_lower.contains(&name.to_ascii_lowercase())).then_some(name)
         })
         .collect();
-    dlls.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    exclude_names.sort();
 
-    let hashed: Vec<Result<(String, u64, [u8; 32])>> = dlls
-        .into_par_iter()
-        .map(|(name, path)| {
-            let mut f =
-                fs::File::open(&path).with_context(|| format!("hashing {}", path.display()))?;
-            let mut h = blake3::Hasher::new();
-            let len = std::io::copy(&mut f, &mut h)
-                .with_context(|| format!("reading {}", path.display()))?;
-            Ok((name, len, *h.finalize().as_bytes()))
-        })
-        .collect();
-
-    let mut h = blake3::Hasher::new();
-    h.update(&ANDROID_DOTNET_IL_CACHE_VERSION.to_le_bytes());
-    h.update(rid.as_bytes());
-    h.update(b"\0");
-    h.update(&[u8::from(keep_r2r_corelib)]);
-    for item in hashed {
-        let (name, len, digest) = item?;
-        h.update(name.as_bytes());
-        h.update(b"\0");
-        h.update(&len.to_le_bytes());
-        h.update(&digest);
-    }
-    let key = h.finalize().to_hex()[..24].to_string();
-
-    let cache_dir = unbound_project::cache_root()
-        .join("android-dotnet-il-cache")
-        .join(format!("v{ANDROID_DOTNET_IL_CACHE_VERSION}-{rid}-{key}"));
-    let sentinel = cache_dir.join(".ready");
-    if sentinel.is_file() {
-        return Ok(cache_dir);
-    }
-
-    let tmp_dir = cache_dir.with_file_name(format!(
-        "{}.tmp.{}",
-        cache_dir
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("android-dotnet-il"),
-        std::process::id()
-    ));
+    let tmp_dir = per_dll_cache_dir.join(format!(".tmp-r2r-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir)?;
 
     let runtime = managed_runtime
         .get_or_init()
         .context("starting CoreCLR to strip ReadyToRun native code from Android .NET BCL")?;
-    let report: AndroidStripReadyToRunReport = runtime
+    let report_res: Result<AndroidStripReadyToRunReport> = runtime
         .call(
             "strip-r2r-dotnet",
             &json!({
@@ -2614,37 +2741,57 @@ fn ensure_cached_android_il_dotnet_dlls(
                 "excludeNames": exclude_names,
             }),
         )
-        .context("stripping ReadyToRun native images from Android .NET BCL assemblies")?;
+        .context("stripping ReadyToRun native images from Android .NET BCL assemblies");
+    let report = match report_res {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            return Err(err);
+        }
+    };
     if report.failed > 0 {
         tracing::warn!(
             "R2R stripper fell back to verbatim copy for {} Android .NET BCL assembly(ies)",
             report.failed
         );
     }
-    fs::write(tmp_dir.join(".ready"), b"ok")?;
 
-    if let Some(parent) = cache_dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    if fs::rename(&tmp_dir, &cache_dir).is_err() {
-        let _ = fs::remove_dir_all(&tmp_dir);
-        if !sentinel.is_file() {
-            bail!(
-                "failed to populate Android IL-only .NET cache at {}",
-                cache_dir.display()
-            );
+    let mut installed_stripped = 0usize;
+    let mut bytes_before = 0u64;
+    let mut bytes_after = 0u64;
+    for (idx, name, hash, orig_len) in plan.misses {
+        let out_file = tmp_dir.join(&name);
+        let new_len = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
+        if new_len > 0 && new_len < orig_len {
+            let dst = per_dll_cache_dir.join(format!("{hash}.dll"));
+            android_incremental::atomic_copy_file(&out_file, &dst)?;
+            kept_dlls[idx].1 = dst;
+            installed_stripped += 1;
+            bytes_before = bytes_before.saturating_add(orig_len);
+            bytes_after = bytes_after.saturating_add(new_len);
+        } else {
+            let keep_marker = per_dll_cache_dir.join(format!("{hash}.keep"));
+            let _ = android_incremental::atomic_write_bytes(&keep_marker, b"keep");
         }
+    }
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    if installed_stripped > 0 {
+        let saved_mb = bytes_before.saturating_sub(bytes_after) as f64 / (1024.0 * 1024.0);
+        println!(
+            "Slimmed {installed_stripped} Android .NET BCL assembly(ies) to IL-only ({:.1} MB -> {:.1} MB, saved {saved_mb:.1} MB raw)",
+            bytes_before as f64 / (1024.0 * 1024.0),
+            bytes_after as f64 / (1024.0 * 1024.0),
+        );
     } else if report.stripped > 0 {
         let saved_mb =
             report.bytes_before.saturating_sub(report.bytes_after) as f64 / (1024.0 * 1024.0);
         println!(
-            "Slimmed {} Android .NET BCL assembly(ies) to IL-only ({:.1} MB -> {:.1} MB, saved {saved_mb:.1} MB raw)",
-            report.stripped,
-            report.bytes_before as f64 / (1024.0 * 1024.0),
-            report.bytes_after as f64 / (1024.0 * 1024.0),
+            "Slimmed {} Android .NET BCL assembly(ies) to IL-only (saved {saved_mb:.1} MB raw)",
+            report.stripped
         );
     }
-    Ok(cache_dir)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3316,12 +3463,25 @@ fn compute_android_physx_fingerprint(
     // Sort by normalized relative key so checkouts whose absolute paths fall on opposite sides of
     // mbedtls_root lexicographically still hash headers in the exact same order.
     entries.sort_by(|a, b| a.0.cmp(&b.0));
-    for (rel, path) in entries {
-        let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        hasher.update(&(rel.len() as u64).to_le_bytes());
-        hasher.update(rel.as_bytes());
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+    {
+        use rayon::prelude::*;
+        for chunk in entries.chunks(64) {
+            let chunk_bytes: Vec<Result<(&str, Vec<u8>)>> = chunk
+                .par_iter()
+                .map(|(rel, path)| {
+                    let bytes =
+                        fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+                    Ok((rel.as_str(), bytes))
+                })
+                .collect();
+            for item in chunk_bytes {
+                let (rel, bytes) = item?;
+                hasher.update(&(rel.len() as u64).to_le_bytes());
+                hasher.update(rel.as_bytes());
+                hasher.update(&(bytes.len() as u64).to_le_bytes());
+                hasher.update(&bytes);
+            }
+        }
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
@@ -3700,34 +3860,49 @@ impl CachedIlRewriteReport {
 
 /// Computes a BLAKE3 fingerprint of the host managed assemblies (`Unbound.Host.dll`, etc.) so any
 /// engine update to Cecil IL passes or ScriptedImporter baking invalidates cached outputs.
+/// Cached per process via [`std::sync::OnceLock`] since the running host binary's assemblies do
+/// not change mid-build.
 fn host_managed_fingerprint() -> String {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"unbound-host-managed-v1");
-    if let Ok(dir) = unbound_host::managed_dir()
-        && let Ok(rd) = fs::read_dir(&dir)
-    {
-        let mut dlls: Vec<(String, PathBuf)> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-            })
-            .filter_map(|p| Some((p.file_name()?.to_str()?.to_string(), p)))
-            .collect();
-        dlls.sort_by(|a, b| a.0.cmp(&b.0));
-        for (name, path) in dlls {
-            if let Ok(h) = android_incremental::hash_file_blake3(&path) {
-                hasher.update(name.as_bytes());
-                hasher.update(b"\0");
-                hasher.update(h.as_bytes());
-                hasher.update(b"\n");
+    use rayon::prelude::*;
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"unbound-host-managed-v1");
+            if let Ok(dir) = unbound_host::managed_dir()
+                && let Ok(rd) = fs::read_dir(&dir)
+            {
+                let mut dlls: Vec<(String, PathBuf)> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                    })
+                    .filter_map(|p| Some((p.file_name()?.to_str()?.to_string(), p)))
+                    .collect();
+                dlls.sort_by(|a, b| a.0.cmp(&b.0));
+                let hashed: Vec<(String, Option<String>)> = dlls
+                    .into_par_iter()
+                    .map(|(name, path)| {
+                        let h = android_incremental::hash_file_blake3(&path).ok();
+                        (name, h)
+                    })
+                    .collect();
+                for (name, h) in hashed {
+                    if let Some(h) = h {
+                        hasher.update(name.as_bytes());
+                        hasher.update(b"\0");
+                        hasher.update(h.as_bytes());
+                        hasher.update(b"\n");
+                    }
+                }
             }
-        }
-    }
-    hasher.finalize().to_hex().to_string()
+            hasher.finalize().to_hex().to_string()
+        })
+        .clone()
 }
 
 #[allow(clippy::type_complexity)]
@@ -3768,7 +3943,7 @@ fn compile_android_scripts_and_facades_incremental(
             let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.ends_with(".dll")
+            if crate::managed_trim::is_release_managed_dll_name(name)
                 && (name.starts_with("UnityEngine") || name == "netstandard.dll")
                 && name != "UnityEngine.CoreModule.dll"
             {
@@ -3850,57 +4025,70 @@ fn compile_android_scripts_and_facades_incremental(
                     raw_game_dlls_map.insert(file_name.clone(), (dll.clone(), false));
                     let mut scripts = Vec::new();
                     if let Some(graph_asm) = graph.assemblies.iter().find(|a| a.name == asm.name) {
-                        for src in &graph_asm.sources {
-                            let Some(stem) = src.file.file_stem().and_then(|s| s.to_str()) else {
-                                continue;
-                            };
-                            let meta_path = PathBuf::from(format!("{}.meta", src.file.display()));
-                            let meta_text = fs::read_to_string(&meta_path).ok();
-                            let Some(guid) = meta_text.as_deref().and_then(parse_meta_guid) else {
-                                continue;
-                            };
-                            let execution_order = meta_text
-                                .as_deref()
-                                .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
-                                .and_then(|v| {
-                                    v.get("MonoImporter")
-                                        .and_then(|m| m.get("executionOrder"))
-                                        .and_then(|x| x.as_i64())
-                                        .map(|n| n as i32)
-                                })
-                                .unwrap_or(0);
-                            let class = unbound_project::script_class::read_source_text(&src.file)
-                                .and_then(|text| {
-                                    unbound_project::script_class::script_class(&text, stem)
-                                });
-                            let (namespace, class_name) = match class {
-                                Some((ns, name)) => (Some(ns), name),
-                                None => (None, stem.to_string()),
-                            };
-                            let primary_guid = guid.to_string();
-                            if let Some(aliases) = file_aliases
-                                .get(&src.file)
-                                .or_else(|| file_aliases.get(&unbound_project::landing(&src.file)))
-                            {
-                                for alias in aliases {
-                                    if alias != &primary_guid {
-                                        scripts.push(PackedScript {
-                                            file_name: stem.to_string(),
-                                            class_name: Some(class_name.clone()),
-                                            guid: alias.clone(),
-                                            namespace: namespace.clone(),
-                                            execution_order,
+                        use rayon::prelude::*;
+                        let per_source: Vec<Vec<PackedScript>> = graph_asm
+                            .sources
+                            .par_iter()
+                            .map(|src| {
+                                let mut out = Vec::new();
+                                let Some(stem) = src.file.file_stem().and_then(|s| s.to_str())
+                                else {
+                                    return out;
+                                };
+                                let meta_path =
+                                    PathBuf::from(format!("{}.meta", src.file.display()));
+                                let meta_text = fs::read_to_string(&meta_path).ok();
+                                let Some(guid) = meta_text.as_deref().and_then(parse_meta_guid)
+                                else {
+                                    return out;
+                                };
+                                let execution_order = meta_text
+                                    .as_deref()
+                                    .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
+                                    .and_then(|v| {
+                                        v.get("MonoImporter")
+                                            .and_then(|m| m.get("executionOrder"))
+                                            .and_then(|x| x.as_i64())
+                                            .map(|n| n as i32)
+                                    })
+                                    .unwrap_or(0);
+                                let class =
+                                    unbound_project::script_class::read_source_text(&src.file)
+                                        .and_then(|text| {
+                                            unbound_project::script_class::script_class(&text, stem)
                                         });
+                                let (namespace, class_name) = match class {
+                                    Some((ns, name)) => (Some(ns), name),
+                                    None => (None, stem.to_string()),
+                                };
+                                let primary_guid = guid.to_string();
+                                if let Some(aliases) = file_aliases.get(&src.file).or_else(|| {
+                                    file_aliases.get(&unbound_project::landing(&src.file))
+                                }) {
+                                    for alias in aliases {
+                                        if alias != &primary_guid {
+                                            out.push(PackedScript {
+                                                file_name: stem.to_string(),
+                                                class_name: Some(class_name.clone()),
+                                                guid: alias.clone(),
+                                                namespace: namespace.clone(),
+                                                execution_order,
+                                            });
+                                        }
                                     }
                                 }
-                            }
-                            scripts.push(PackedScript {
-                                file_name: stem.to_string(),
-                                class_name: Some(class_name),
-                                guid: primary_guid,
-                                namespace,
-                                execution_order,
-                            });
+                                out.push(PackedScript {
+                                    file_name: stem.to_string(),
+                                    class_name: Some(class_name),
+                                    guid: primary_guid,
+                                    namespace,
+                                    execution_order,
+                                });
+                                out
+                            })
+                            .collect();
+                        for batch in per_source {
+                            scripts.extend(batch);
                         }
                     }
                     packed_assemblies.push(PackedAssembly {
@@ -3996,6 +4184,7 @@ fn rewrite_and_normalize_game_dlls_cached(
     managed_runtime_dir: Option<&Path>,
     facade_dll_sources: &[(String, PathBuf)],
     managed_runtime_dll_sources: &[(String, PathBuf)],
+    precomputed_runtime_hashes: &std::collections::HashMap<String, String>,
     raw_game_dlls: &[(String, PathBuf, bool)],
     plugin_dll_names: &[String],
     normalize_for_coreclr: bool,
@@ -4003,7 +4192,7 @@ fn rewrite_and_normalize_game_dlls_cached(
 ) -> Result<(CachedIlRewriteReport, PathBuf)> {
     use rayon::prelude::*;
 
-    // Hash all input DLL sets in parallel for a sound content-addressed key.
+    // Hash game/facade DLLs in parallel and reuse precomputed runtime DLL hashes when available.
     let game_hashes: Vec<Result<(String, String)>> = raw_game_dlls
         .par_iter()
         .map(|(name, path, _)| Ok((name.clone(), android_incremental::hash_file_blake3(path)?)))
@@ -4014,7 +4203,13 @@ fn rewrite_and_normalize_game_dlls_cached(
         .collect();
     let runtime_hashes: Vec<Result<(String, String)>> = managed_runtime_dll_sources
         .par_iter()
-        .map(|(name, path)| Ok((name.clone(), android_incremental::hash_file_blake3(path)?)))
+        .map(|(name, path)| {
+            let h = match precomputed_runtime_hashes.get(name) {
+                Some(h) => h.clone(),
+                None => android_incremental::hash_file_blake3(path)?,
+            };
+            Ok((name.clone(), h))
+        })
         .collect();
 
     let mut hasher = blake3::Hasher::new();
@@ -4104,10 +4299,11 @@ fn rewrite_and_normalize_game_dlls_cached(
     let tmp_dlls = tmp_dir.join("dlls");
     let build_res = (|| -> Result<CachedIlRewriteReport> {
         fs::create_dir_all(&tmp_dlls)?;
-        for (name, src, _) in raw_game_dlls {
+        raw_game_dlls.par_iter().try_for_each(|(name, src, _)| {
             fs::copy(src, tmp_dlls.join(name))
-                .with_context(|| format!("copying {} into IL rewrite workspace", src.display()))?;
-        }
+                .with_context(|| format!("copying {} into IL rewrite workspace", src.display()))
+                .map(|_| ())
+        })?;
 
         let mut search_dirs = Vec::new();
         if let Some(dir) = managed_runtime_dir {
@@ -4135,18 +4331,30 @@ fn rewrite_and_normalize_game_dlls_cached(
             }
         }
 
+        let out_dll_entries: Vec<(String, PathBuf)> = fs::read_dir(&tmp_dlls)?
+            .flatten()
+            .filter_map(|entry| {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+                {
+                    let name = p.file_name()?.to_str()?.to_string();
+                    Some((name, p))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let hashed_out: Vec<Result<(String, String)>> = out_dll_entries
+            .into_par_iter()
+            .map(|(name, p)| Ok((name, android_incremental::hash_file_blake3(&p)?)))
+            .collect();
         let mut output_dll_hashes = BTreeMap::new();
-        for entry in fs::read_dir(&tmp_dlls)?.flatten() {
-            let p = entry.path();
-            if p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-                && let Some(name) = p.file_name().and_then(|n| n.to_str())
-            {
-                output_dll_hashes
-                    .insert(name.to_string(), android_incremental::hash_file_blake3(&p)?);
-            }
+        for item in hashed_out {
+            let (name, h) = item?;
+            output_dll_hashes.insert(name, h);
         }
         let cached_report = CachedIlRewriteReport::from_report(report, output_dll_hashes);
         android_incremental::atomic_write_bytes(
@@ -4181,25 +4389,37 @@ pub(crate) fn normalize_staged_game_dlls(
     game_dir: &Path,
     target_machine: Option<u16>,
 ) -> Result<usize> {
+    use rayon::prelude::*;
+
     if !game_dir.is_dir() {
         return Ok(0);
     }
+    let dll_paths: Vec<PathBuf> = fs::read_dir(game_dir)?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
+        })
+        .collect();
+    let results: Vec<Result<usize>> = dll_paths
+        .into_par_iter()
+        .map(|path| {
+            let mut bytes = fs::read(&path)?;
+            if normalize_il_only_pe_bytes(&mut bytes, target_machine) {
+                fs::write(&path, &bytes)?;
+                Ok(1)
+            } else {
+                Ok(0)
+            }
+        })
+        .collect();
     let mut normalized = 0usize;
-    for entry in fs::read_dir(game_dir)?.flatten() {
-        let path = entry.path();
-        if !path.is_file()
-            || !path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("dll"))
-        {
-            continue;
-        }
-        let mut bytes = fs::read(&path)?;
-        if normalize_il_only_pe_bytes(&mut bytes, target_machine) {
-            fs::write(&path, &bytes)?;
-            normalized += 1;
-        }
+    for res in results {
+        normalized += res?;
     }
     Ok(normalized)
 }
@@ -4387,6 +4607,13 @@ fn discover_android_scenes_and_assets(
     let mut shader_headers: BTreeMap<String, String> = BTreeMap::new();
 
     let android_lighting = project.settings.lighting_encodings("Android");
+    struct AssetScanItem<'a> {
+        asset_path: &'a PathBuf,
+        unity_path: String,
+        pack_rel: String,
+        guid: Option<Guid>,
+    }
+    let mut scan_items: Vec<AssetScanItem<'_>> = Vec::new();
     for asset_path in &discovered.all_reachable_files {
         if scene_file_set.contains(asset_path) || !asset_path.is_file() {
             continue;
@@ -4405,43 +4632,75 @@ fn discover_android_scenes_and_assets(
             continue;
         }
         let pack_rel = format!("assets/{unity_path}");
-        staged_asset_sources.insert(pack_rel.clone(), asset_path.clone());
-        if let Some(guid) = discovered.path_to_guid.get(asset_path) {
-            let mut kind = packed_asset_kind(asset_path);
-            if kind == "unknown" && is_scripted_importer_meta(asset_path) {
-                kind = "text";
-            }
-            let texture = if kind == "texture" {
-                parse_packed_texture_meta(asset_path, android_lighting)
-            } else {
-                None
-            };
-            let main_file_id = if kind == "yaml" {
-                read_yaml_first_file_id(asset_path)
-            } else {
-                0
-            };
-            let shader_name = if kind == "shader" {
-                extract_packed_shader_metadata(asset_path, &mut shader_headers)
-            } else {
-                if kind == "compute" {
-                    let kernel_stub = extract_compute_kernel_pragmas(asset_path);
-                    if !kernel_stub.is_empty() {
-                        shader_headers.insert(unity_path.clone(), kernel_stub);
+        let guid = discovered.path_to_guid.get(asset_path).copied();
+        scan_items.push(AssetScanItem {
+            asset_path,
+            unity_path,
+            pack_rel,
+            guid,
+        });
+    }
+
+    // Extract per-asset metadata (`.meta` texture import settings, YAML first fileID, shader
+    // headers, compute kernel pragmas) in parallel across CPU cores, then merge deterministically.
+    let scanned: Vec<(
+        String,
+        PathBuf,
+        Option<PackedAssetEntry>,
+        BTreeMap<String, String>,
+    )> = {
+        use rayon::prelude::*;
+        scan_items
+            .into_par_iter()
+            .map(|item| {
+                let mut local_headers: BTreeMap<String, String> = BTreeMap::new();
+                let entry = item.guid.map(|guid| {
+                    let mut kind = packed_asset_kind(item.asset_path);
+                    if kind == "unknown" && is_scripted_importer_meta(item.asset_path) {
+                        kind = "text";
                     }
-                }
-                None
-            };
-            asset_index.push(PackedAssetEntry {
-                guid: guid.to_string(),
-                unity_path,
-                pack_path: pack_rel.clone(),
-                kind: kind.to_string(),
-                main_file_id,
-                main_name: None,
-                shader_name,
-                texture,
-            });
+                    let texture = if kind == "texture" {
+                        parse_packed_texture_meta(item.asset_path, android_lighting)
+                    } else {
+                        None
+                    };
+                    let main_file_id = if kind == "yaml" {
+                        read_yaml_first_file_id(item.asset_path)
+                    } else {
+                        0
+                    };
+                    let shader_name = if kind == "shader" {
+                        extract_packed_shader_metadata(item.asset_path, &mut local_headers)
+                    } else {
+                        if kind == "compute" {
+                            let kernel_stub = extract_compute_kernel_pragmas(item.asset_path);
+                            if !kernel_stub.is_empty() {
+                                local_headers.insert(item.unity_path.clone(), kernel_stub);
+                            }
+                        }
+                        None
+                    };
+                    PackedAssetEntry {
+                        guid: guid.to_string(),
+                        unity_path: item.unity_path,
+                        pack_path: item.pack_rel.clone(),
+                        kind: kind.to_string(),
+                        main_file_id,
+                        main_name: None,
+                        shader_name,
+                        texture,
+                    }
+                });
+                (item.pack_rel, item.asset_path.clone(), entry, local_headers)
+            })
+            .collect()
+    };
+
+    for (pack_rel, asset_path, entry, local_headers) in scanned {
+        staged_asset_sources.insert(pack_rel.clone(), asset_path);
+        shader_headers.extend(local_headers);
+        if let Some(e) = entry {
+            asset_index.push(e);
         }
         packed_assets.push(pack_rel);
     }
@@ -4779,6 +5038,10 @@ fn append_compat_asset_index_aliases(
 /// Pre-flattens and encodes packed Unity YAML scenes (`.unity`), prefabs (`.prefab`), and YAML
 /// assets (`.mat`, `.asset`, `.anim`, `.controller`, etc.) into cached binary `UYB2` `.udoc`
 /// files with exact transitive `PrefabInstance` GUID dependency tracking.
+///
+/// Returns the deduplicated set of serialized Unity `class_id`s across all reachable scenes,
+/// prefabs, and YAML assets (both cached `.udoc` hits and raw/unbaked YAML files) so managed
+/// module trimming always preserves every module required by serialized objects.
 fn bake_android_yaml_documents_incremental(
     asset_db: &unbound_project::AssetDb,
     cache_dir: &Path,
@@ -4786,11 +5049,27 @@ fn bake_android_yaml_documents_incremental(
     packed_assets: &mut Vec<String>,
     asset_index: &mut [PackedAssetEntry],
     staged_asset_sources: &mut BTreeMap<String, PathBuf>,
-) -> Result<()> {
+) -> Result<BTreeSet<i32>> {
     use rayon::prelude::*;
     use std::collections::HashMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn collect_doc_class_ids(docs: &[unbound_yaml::Document]) -> Vec<i32> {
+        let mut set = BTreeSet::new();
+        for d in docs {
+            set.insert(d.class_id);
+        }
+        set.into_iter().collect()
+    }
+
+    fn scan_raw_yaml_file_class_ids(path: &Path) -> Vec<i32> {
+        let mut set = BTreeSet::new();
+        if let Ok(bytes) = fs::read(path) {
+            crate::managed_trim::scan_yaml_class_ids(&bytes, &mut set);
+        }
+        set.into_iter().collect()
+    }
 
     let udoc_cache_dir = cache_dir.join("udoc");
     fs::create_dir_all(&udoc_cache_dir)?;
@@ -4858,10 +5137,20 @@ fn bake_android_yaml_documents_incremental(
         })
         .collect();
 
-    let scene_results: Vec<Option<(usize, String, String, PathBuf)>> = scene_jobs
+    struct BakedSceneResult {
+        baked: Option<(usize, String, String, PathBuf)>,
+        class_ids: Vec<i32>,
+    }
+
+    let scene_results: Vec<BakedSceneResult> = scene_jobs
         .into_par_iter()
         .map(|(idx, unity_path, old_pack, src)| {
-            let source_hash = android_incremental::hash_file_blake3(&src).ok()?;
+            let Ok(source_hash) = android_incremental::hash_file_blake3(&src) else {
+                return BakedSceneResult {
+                    baked: None,
+                    class_ids: scan_raw_yaml_file_class_ids(&src),
+                };
+            };
             let key = android_udoc_cache_key("scene", &unity_path, &source_hash);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
@@ -4870,10 +5159,14 @@ fn bake_android_yaml_documents_incremental(
                 &current_guid_hashes,
             ) {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
-                return hit
+                let baked = hit
                     .meta
                     .produced_udoc
                     .then(|| (idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path));
+                return BakedSceneResult {
+                    baked,
+                    class_ids: hit.meta.class_ids,
+                };
             }
             let DocumentLoadOutcome::Loaded {
                 docs,
@@ -4881,10 +5174,19 @@ fn bake_android_yaml_documents_incremental(
                 deps_tracked: cacheable,
             } = load_documents_with_fallback(&loader, &src)
             else {
-                return None;
+                return BakedSceneResult {
+                    baked: None,
+                    class_ids: scan_raw_yaml_file_class_ids(&src),
+                };
             };
-            let encoded =
-                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
+            let class_ids = collect_doc_class_ids(&docs);
+            let Ok(encoded) = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))
+            else {
+                return BakedSceneResult {
+                    baked: None,
+                    class_ids,
+                };
+            };
             if cacheable {
                 let mut deps: Vec<(String, Option<String>)> = dep_guids
                     .into_iter()
@@ -4901,55 +5203,77 @@ fn bake_android_yaml_documents_incremental(
                     udoc_hash: None,
                     prefab_root_id: 0,
                     prefab_root_name: None,
+                    class_ids: class_ids.clone(),
                 };
-                android_incremental::store_udoc_cache_entry(
+                if android_incremental::store_udoc_cache_entry(
                     &udoc_cache_dir,
                     &key,
                     &meta,
                     Some(&encoded),
                 )
-                .ok()?;
-                Some((idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path))
+                .is_err()
+                {
+                    return BakedSceneResult {
+                        baked: None,
+                        class_ids,
+                    };
+                }
+                BakedSceneResult {
+                    baked: Some((idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path)),
+                    class_ids,
+                }
             } else {
                 let uncached_path = udoc_cache_dir.join(format!("uncached-{key}.udoc"));
-                android_incremental::atomic_write_bytes(&uncached_path, &encoded).ok()?;
-                Some((
-                    idx,
-                    old_pack.clone(),
-                    format!("{old_pack}.udoc"),
-                    uncached_path,
-                ))
+                if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
+                    return BakedSceneResult {
+                        baked: None,
+                        class_ids,
+                    };
+                }
+                BakedSceneResult {
+                    baked: Some((
+                        idx,
+                        old_pack.clone(),
+                        format!("{old_pack}.udoc"),
+                        uncached_path,
+                    )),
+                    class_ids,
+                }
             }
         })
         .collect();
 
-    // 2. Pre-flatten & encode YAML assets and prefabs in parallel.
-    let asset_jobs: Vec<(usize, String, String, String, PathBuf)> = asset_index
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, entry)| {
-            if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
-                return None;
+    // 2. Pre-flatten & encode YAML assets and prefabs in parallel, also scanning any raw
+    //    StreamingAssets YAML files for serialized class IDs without baking them.
+    let mut asset_jobs: Vec<(usize, String, String, String, PathBuf)> = Vec::new();
+    let mut unbaked_yaml_paths: Vec<PathBuf> = Vec::new();
+    for (idx, entry) in asset_index.iter().enumerate() {
+        if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
+            continue;
+        }
+        let Some(src) = staged_asset_sources.get(&entry.pack_path).cloned() else {
+            continue;
+        };
+        if !src.is_file() {
+            continue;
+        }
+        if entry.unity_path.starts_with("Assets/StreamingAssets/")
+            || entry.pack_path.ends_with(".udoc")
+            || entry.pack_path.ends_with(".umesh")
+        {
+            if !entry.pack_path.ends_with(".udoc") && !entry.pack_path.ends_with(".umesh") {
+                unbaked_yaml_paths.push(src);
             }
-            if entry.unity_path.starts_with("Assets/StreamingAssets/")
-                || entry.pack_path.ends_with(".udoc")
-                || entry.pack_path.ends_with(".umesh")
-            {
-                return None;
-            }
-            let src = staged_asset_sources.get(&entry.pack_path)?.clone();
-            if !src.is_file() {
-                return None;
-            }
-            Some((
-                idx,
-                entry.kind.clone(),
-                entry.unity_path.clone(),
-                entry.pack_path.clone(),
-                src,
-            ))
-        })
-        .collect();
+            continue;
+        }
+        asset_jobs.push((
+            idx,
+            entry.kind.clone(),
+            entry.unity_path.clone(),
+            entry.pack_path.clone(),
+            src,
+        ));
+    }
 
     struct BakedAssetResult {
         idx: usize,
@@ -4960,13 +5284,24 @@ fn bake_android_yaml_documents_incremental(
         prefab_root_name: Option<String>,
     }
 
-    let asset_results: Vec<Option<BakedAssetResult>> = asset_jobs
+    struct AssetBakeOutcome {
+        baked: Option<BakedAssetResult>,
+        class_ids: Vec<i32>,
+    }
+
+    let asset_results: Vec<AssetBakeOutcome> = asset_jobs
         .into_par_iter()
         .map(|(idx, kind, unity_path, old_pack, src)| {
-            let source_hash = path_hashes
+            let Some(source_hash) = path_hashes
                 .get(&src)
                 .cloned()
-                .or_else(|| android_incremental::hash_file_blake3(&src).ok())?;
+                .or_else(|| android_incremental::hash_file_blake3(&src).ok())
+            else {
+                return AssetBakeOutcome {
+                    baked: None,
+                    class_ids: scan_raw_yaml_file_class_ids(&src),
+                };
+            };
             let key = android_udoc_cache_key(&kind, &unity_path, &source_hash);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
@@ -4975,10 +5310,7 @@ fn bake_android_yaml_documents_incremental(
                 &current_guid_hashes,
             ) {
                 cached_hits.fetch_add(1, Ordering::Relaxed);
-                if !hit.meta.produced_udoc {
-                    return None;
-                }
-                return Some(BakedAssetResult {
+                let baked = hit.meta.produced_udoc.then(|| BakedAssetResult {
                     idx,
                     old_pack: old_pack.clone(),
                     new_pack: format!("{old_pack}.udoc"),
@@ -4986,6 +5318,10 @@ fn bake_android_yaml_documents_incremental(
                     prefab_root_id: hit.meta.prefab_root_id,
                     prefab_root_name: hit.meta.prefab_root_name,
                 });
+                return AssetBakeOutcome {
+                    baked,
+                    class_ids: hit.meta.class_ids,
+                };
             }
 
             let DocumentLoadOutcome::Loaded {
@@ -4994,8 +5330,12 @@ fn bake_android_yaml_documents_incremental(
                 deps_tracked: cacheable,
             } = load_documents_with_fallback(&loader, &src)
             else {
-                return None;
+                return AssetBakeOutcome {
+                    baked: None,
+                    class_ids: scan_raw_yaml_file_class_ids(&src),
+                };
             };
+            let class_ids = collect_doc_class_ids(&docs);
             let mut deps: Vec<(String, Option<String>)> = dep_guids
                 .into_iter()
                 .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
@@ -5016,6 +5356,7 @@ fn bake_android_yaml_documents_incremental(
                         udoc_hash: None,
                         prefab_root_id: 0,
                         prefab_root_name: None,
+                        class_ids: class_ids.clone(),
                     };
                     let _ = android_incremental::store_udoc_cache_entry(
                         &udoc_cache_dir,
@@ -5024,7 +5365,10 @@ fn bake_android_yaml_documents_incremental(
                         None,
                     );
                 }
-                return None;
+                return AssetBakeOutcome {
+                    baked: None,
+                    class_ids,
+                };
             }
 
             let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
@@ -5032,8 +5376,13 @@ fn bake_android_yaml_documents_incremental(
             } else {
                 (0, None)
             };
-            let encoded =
-                unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs)).ok()?;
+            let Ok(encoded) = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))
+            else {
+                return AssetBakeOutcome {
+                    baked: None,
+                    class_ids,
+                };
+            };
             let out_cache_path = if cacheable {
                 let meta = UdocCacheEntryMeta {
                     format_version: UDOC_CACHE_FORMAT_VERSION,
@@ -5044,52 +5393,81 @@ fn bake_android_yaml_documents_incremental(
                     udoc_hash: None,
                     prefab_root_id,
                     prefab_root_name: prefab_root_name.clone(),
+                    class_ids: class_ids.clone(),
                 };
-                android_incremental::store_udoc_cache_entry(
+                if android_incremental::store_udoc_cache_entry(
                     &udoc_cache_dir,
                     &key,
                     &meta,
                     Some(&encoded),
                 )
-                .ok()?;
+                .is_err()
+                {
+                    return AssetBakeOutcome {
+                        baked: None,
+                        class_ids,
+                    };
+                }
                 udoc_path
             } else {
                 let uncached_path = udoc_cache_dir.join(format!("uncached-{key}.udoc"));
-                android_incremental::atomic_write_bytes(&uncached_path, &encoded).ok()?;
+                if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
+                    return AssetBakeOutcome {
+                        baked: None,
+                        class_ids,
+                    };
+                }
                 uncached_path
             };
-            Some(BakedAssetResult {
-                idx,
-                old_pack: old_pack.clone(),
-                new_pack: format!("{old_pack}.udoc"),
-                cache_path: out_cache_path,
-                prefab_root_id,
-                prefab_root_name,
-            })
+            AssetBakeOutcome {
+                baked: Some(BakedAssetResult {
+                    idx,
+                    old_pack: old_pack.clone(),
+                    new_pack: format!("{old_pack}.udoc"),
+                    cache_path: out_cache_path,
+                    prefab_root_id,
+                    prefab_root_name,
+                }),
+                class_ids,
+            }
         })
         .collect();
 
+    let unbaked_class_ids: Vec<Vec<i32>> = unbaked_yaml_paths
+        .into_par_iter()
+        .map(|p| scan_raw_yaml_file_class_ids(&p))
+        .collect();
+
+    let mut all_class_ids = BTreeSet::new();
     let mut baked_scenes = 0usize;
-    for item in scene_results.into_iter().flatten() {
-        let (idx, old_pack, new_pack, cache_path) = item;
-        staged_asset_sources.remove(&old_pack);
-        staged_asset_sources.insert(new_pack.clone(), cache_path);
-        packed_scenes[idx].pack_path = new_pack;
-        baked_scenes += 1;
+    for outcome in scene_results {
+        all_class_ids.extend(outcome.class_ids);
+        if let Some((idx, old_pack, new_pack, cache_path)) = outcome.baked {
+            staged_asset_sources.remove(&old_pack);
+            staged_asset_sources.insert(new_pack.clone(), cache_path);
+            packed_scenes[idx].pack_path = new_pack;
+            baked_scenes += 1;
+        }
     }
 
     let mut replaced: BTreeMap<String, String> = BTreeMap::new();
     let mut baked_assets = 0usize;
-    for item in asset_results.into_iter().flatten() {
-        staged_asset_sources.remove(&item.old_pack);
-        staged_asset_sources.insert(item.new_pack.clone(), item.cache_path);
-        asset_index[item.idx].pack_path = item.new_pack.clone();
-        if item.prefab_root_id != 0 {
-            asset_index[item.idx].main_file_id = item.prefab_root_id;
-            asset_index[item.idx].main_name = item.prefab_root_name;
+    for outcome in asset_results {
+        all_class_ids.extend(outcome.class_ids);
+        if let Some(item) = outcome.baked {
+            staged_asset_sources.remove(&item.old_pack);
+            staged_asset_sources.insert(item.new_pack.clone(), item.cache_path);
+            asset_index[item.idx].pack_path = item.new_pack.clone();
+            if item.prefab_root_id != 0 {
+                asset_index[item.idx].main_file_id = item.prefab_root_id;
+                asset_index[item.idx].main_name = item.prefab_root_name;
+            }
+            replaced.insert(item.old_pack, item.new_pack);
+            baked_assets += 1;
         }
-        replaced.insert(item.old_pack, item.new_pack);
-        baked_assets += 1;
+    }
+    for ids in unbaked_class_ids {
+        all_class_ids.extend(ids);
     }
     replace_packed_paths(packed_assets, &replaced);
     if baked_scenes > 0 || baked_assets > 0 {
@@ -5098,7 +5476,7 @@ fn bake_android_yaml_documents_incremental(
             cached_hits.load(Ordering::Relaxed)
         );
     }
-    Ok(())
+    Ok(all_class_ids)
 }
 
 #[cfg(test)]
@@ -5127,7 +5505,7 @@ fn bake_android_yaml_documents(
         }
     }
     let cache_dir = project.unbound_dir().join("android-build/cache");
-    bake_android_yaml_documents_incremental(
+    let _ = bake_android_yaml_documents_incremental(
         asset_db,
         &cache_dir,
         packed_scenes,
@@ -5180,22 +5558,70 @@ impl AndroidTextureCompression {
     }
 }
 
-/// Reads `(uncompressed, dilate_alpha, max_size)` from `<asset>.meta` using the shared
-/// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
-fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32>) {
-    let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
-    let Ok(text) = fs::read_to_string(&meta_path) else {
-        return (false, false, None);
+struct ParsedAndroidTextureMeta {
+    uncompressed: bool,
+    dilate: bool,
+    max_size: Option<u32>,
+    requires_host_import: bool,
+    sampler: (u32, u32, u32, u32),
+}
+
+/// Parses `<asset>.meta` bytes once to extract compression flags, layered/lightmap host-import
+/// requirement, and sampler state for Android texture baking.
+fn parse_android_texture_meta_bytes(meta_bytes: &[u8]) -> ParsedAndroidTextureMeta {
+    let default = ParsedAndroidTextureMeta {
+        uncompressed: false,
+        dilate: false,
+        max_size: None,
+        requires_host_import: false,
+        sampler: (0, 0, 0, 1),
     };
-    let Ok(val) = unbound_yaml::parse_meta_value(&text) else {
-        return (false, false, None);
+    if meta_bytes.is_empty() {
+        return default;
+    }
+    let Ok(text) = std::str::from_utf8(meta_bytes) else {
+        return default;
+    };
+    let Ok(val) = unbound_yaml::parse_meta_value(text) else {
+        return default;
     };
     let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
     let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
     // Apply Android `maxTextureSize` downscaling to all 2D textures (including Sprite textures,
     // matching `ANDROID_TEXTURE_META_POLICY.scale_sprites_to_imported_dims = true`).
     let max_size = (settings.max_size >= 16).then_some(settings.max_size);
-    (settings.uncompressed, dilate, max_size)
+    let requires_host_import = val.get("TextureImporter").is_some_and(|imp| {
+        let shape = imp
+            .get("textureShape")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        let tex_type = imp.get("textureType").and_then(|v| v.as_i64()).unwrap_or(0);
+        // 2 = Cube, 4 = Texture2DArray, 8 = Texture3D; textureType 6 = Lightmap (requires host
+        // radiance encoding into DoubleLDR / RGBM / Rgba16F matching the build target's shaders).
+        matches!(shape, 2 | 4 | 8) || tex_type == 6
+    });
+    ParsedAndroidTextureMeta {
+        uncompressed: settings.uncompressed,
+        dilate,
+        max_size,
+        requires_host_import,
+        sampler: (
+            settings.wrap_u as u32,
+            settings.wrap_v as u32,
+            settings.wrap_w as u32,
+            settings.filter as u32,
+        ),
+    }
+}
+
+/// Reads `(uncompressed, dilate_alpha, max_size)` from `<asset>.meta` using the shared
+/// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
+#[cfg(test)]
+fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32>) {
+    let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
+    let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+    let parsed = parse_android_texture_meta_bytes(&meta_bytes);
+    (parsed.uncompressed, parsed.dilate, parsed.max_size)
 }
 
 fn resized_image_pack_path(old_pack_path: &str, target_ext: &str) -> String {
@@ -5314,71 +5740,30 @@ fn compress_android_textures_incremental(
         std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"8BPS"
     }
 
-    fn meta_requires_host_import(source_path: &Path) -> bool {
-        let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
-        let Ok(text) = fs::read_to_string(&meta_path) else {
-            return false;
-        };
-        let Ok(val) = unbound_yaml::parse_meta_value(&text) else {
-            return false;
-        };
-        let Some(imp) = val.get("TextureImporter") else {
-            return false;
-        };
-        let shape = imp
-            .get("textureShape")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
-        let tex_type = imp.get("textureType").and_then(|v| v.as_i64()).unwrap_or(0);
-        // 2 = Cube, 4 = Texture2DArray, 8 = Texture3D; textureType 6 = Lightmap (requires host
-        // radiance encoding into DoubleLDR / RGBM / Rgba16F matching the build target's shaders).
-        matches!(shape, 2 | 4 | 8) || tex_type == 6
-    }
-
-    fn read_meta_sampler(meta_bytes: &[u8]) -> (u32, u32, u32, u32) {
-        if meta_bytes.is_empty() {
-            return (0, 0, 0, 1);
-        }
-        let Ok(text) = std::str::from_utf8(meta_bytes) else {
-            return (0, 0, 0, 1);
-        };
-        let Ok(val) = unbound_yaml::parse_meta_value(text) else {
-            return (0, 0, 0, 1);
-        };
-        let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
-        (
-            settings.wrap_u as u32,
-            settings.wrap_v as u32,
-            settings.wrap_w as u32,
-            settings.filter as u32,
-        )
-    }
-
-    struct TexJob {
+    struct TexCandidate {
         index: usize,
         old_pack_path: String,
         source_path: PathBuf,
+        ext_lower: String,
         srgb: bool,
-        dilate: bool,
-        max_size: Option<u32>,
-        uncompressed: bool,
-        requires_host_decode: bool,
+        is_cubemap: bool,
+        ext_requires_host_decode: bool,
     }
 
-    let mut jobs = Vec::new();
+    let mut candidates = Vec::new();
     for (idx, entry) in asset_index.iter().enumerate() {
         if entry.kind != "texture" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
             continue;
         }
-        let ext = Path::new(&entry.unity_path)
+        let ext_lower = Path::new(&entry.unity_path)
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
-        let requires_host_decode = matches!(ext.as_str(), "psd" | "exr" | "hdr");
-        if !requires_host_decode
+        let ext_requires_host_decode = matches!(ext_lower.as_str(), "psd" | "exr" | "hdr");
+        if !ext_requires_host_decode
             && !matches!(
-                ext.as_str(),
+                ext_lower.as_str(),
                 "png" | "jpg" | "jpeg" | "tga" | "bmp" | "gif" | "tif" | "tiff"
             )
         {
@@ -5388,30 +5773,19 @@ fn compress_android_textures_incremental(
         if !source_path.is_file() {
             continue;
         }
-        let (uncompressed, dilate, max_size) = texture_meta_compression_flags(&source_path);
-        let is_layered_or_lightmap = entry.texture.as_ref().is_some_and(|t| t.is_cubemap)
-            || meta_requires_host_import(&source_path);
-        let requires_host_decode =
-            requires_host_decode || is_layered_or_lightmap || has_psd_magic(&source_path);
-        if !requires_host_decode
-            && max_size.is_none()
-            && (mode == AndroidTextureCompression::None || uncompressed)
-        {
-            continue;
-        }
         let srgb = entry.texture.as_ref().map(|t| t.srgb).unwrap_or(true);
-        jobs.push(TexJob {
+        let is_cubemap = entry.texture.as_ref().is_some_and(|t| t.is_cubemap);
+        candidates.push(TexCandidate {
             index: idx,
             old_pack_path: entry.pack_path.clone(),
             source_path,
+            ext_lower,
             srgb,
-            dilate,
-            max_size,
-            uncompressed,
-            requires_host_decode,
+            is_cubemap,
+            ext_requires_host_decode,
         });
     }
-    if jobs.is_empty() {
+    if candidates.is_empty() {
         return Ok(());
     }
 
@@ -5430,26 +5804,54 @@ fn compress_android_textures_incremental(
         ResizedJpg(Vec<u8>),
     }
 
-    let results: Vec<Option<(usize, String, String, PathBuf, bool)>> = jobs
+    struct TexJob {
+        index: usize,
+        old_pack_path: String,
+        source_path: PathBuf,
+        srgb: bool,
+        dilate: bool,
+        max_size: Option<u32>,
+        uncompressed: bool,
+    }
+
+    let results: Vec<Option<(usize, String, String, PathBuf, bool)>> = candidates
         .into_par_iter()
-        .map(|job| {
+        .map(|cand| {
+            // Read `.meta` once and parse once inside the parallel worker (instead of 3× sequential
+            // reads/parses + 2× `has_psd_magic` opens).
+            let meta_bytes = fs::read(PathBuf::from(format!(
+                "{}.meta",
+                cand.source_path.display()
+            )))
+            .unwrap_or_default();
+            let parsed_meta = parse_android_texture_meta_bytes(&meta_bytes);
+            let use_importer = cand.ext_requires_host_decode
+                || cand.is_cubemap
+                || parsed_meta.requires_host_import
+                || has_psd_magic(&cand.source_path);
+            if !use_importer
+                && parsed_meta.max_size.is_none()
+                && (mode == AndroidTextureCompression::None || parsed_meta.uncompressed)
+            {
+                return None;
+            }
+            let job = TexJob {
+                index: cand.index,
+                old_pack_path: cand.old_pack_path,
+                source_path: cand.source_path,
+                srgb: cand.srgb,
+                dilate: parsed_meta.dilate,
+                max_size: parsed_meta.max_size,
+                uncompressed: parsed_meta.uncompressed,
+            };
             let source_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
-            let use_importer = job.requires_host_decode || has_psd_magic(&job.source_path);
-            let meta_bytes = fs::read(PathBuf::from(format!("{}.meta", job.source_path.display())))
-                .unwrap_or_default();
-            let ext_lower = job
-                .source_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
             let hash_hex = android_tex_cache_key(
                 ANDROID_UTEX_CACHE_VERSION,
                 u32::from(UTEX_FORMAT_VERSION),
                 unbound_assets::TextureImporter::VERSION,
                 unbound_runtime::shader_declarations::ASSET_IMPORTERS_IDENTITY,
                 mode.cache_tag(),
-                &ext_lower,
+                &cand.ext_lower,
                 &[
                     u8::from(job.srgb),
                     u8::from(job.dilate),
@@ -5777,7 +6179,7 @@ fn compress_android_textures_incremental(
                             ),
                             AndroidTextureCompression::None => return None,
                         };
-                        let (wrap_u, wrap_v, wrap_w, filter_mode) = read_meta_sampler(&meta_bytes);
+                        let (wrap_u, wrap_v, wrap_w, filter_mode) = parsed_meta.sampler;
                         let rgba_len = (w as usize) * (h as usize) * 4;
                         let comp_len = blocks.len();
                         encoded_stats = Some((rgba_len as u64, comp_len as u64));
@@ -6459,87 +6861,129 @@ fn bake_scripted_importer_assets_cached(
     let live_gen_shaders_dir = project.unbound_dir().join("GeneratedShaders");
     fs::create_dir_all(&scripted_cache_dir)?;
 
-    let mut misses: Vec<(ScriptedCandidate, String, PathBuf, PathBuf)> = Vec::new();
-    let mut cached_baked = 0usize;
-    let mut cached_unbaked = 0usize;
+    enum ScriptedCheckOutcome {
+        HitBaked {
+            idx: usize,
+            pack_path: String,
+            payload_cache: PathBuf,
+            is_shadergraph: bool,
+            main_file_id: i64,
+        },
+        HitUnbaked,
+        Miss(ScriptedCandidate, String, PathBuf, PathBuf),
+    }
 
-    for cand in candidates {
-        let src_hash = android_incremental::hash_file_blake3(&cand.source_path)?;
-        let meta_path = PathBuf::from(format!("{}.meta", cand.source_path.display()));
-        let meta_hash = if meta_path.is_file() {
-            android_incremental::hash_file_blake3(&meta_path)?
-        } else {
-            String::new()
-        };
-        let mut h = blake3::Hasher::new();
-        h.update(editor_env_hash.as_bytes());
-        h.update(b"\0");
-        h.update(cand.unity_path.as_bytes());
-        h.update(b"\0");
-        h.update(cand.guid.to_ascii_lowercase().as_bytes());
-        h.update(b"\0");
-        h.update(src_hash.as_bytes());
-        h.update(b"\0");
-        h.update(meta_hash.as_bytes());
-        if cand.generates_shaders {
-            h.update(b"\0shader_deps\0");
-            h.update(shader_deps_hash.as_bytes());
-        }
-        let key = h.finalize().to_hex().to_string();
-        let meta_cache = scripted_cache_dir.join(format!("{key}.meta.json"));
-        let payload_cache = scripted_cache_dir.join(format!("{key}.payload"));
-
-        if let Ok(meta_bytes) = fs::read(&meta_cache)
-            && let Ok(meta) = serde_json::from_slice::<ScriptedCacheMeta>(&meta_bytes)
-            && meta.format_version == SCRIPTED_CACHE_FORMAT_VERSION
-        {
-            // Verify and restore any cached `GeneratedShaders/` side-effects before accepting hit.
-            let mut gen_ok = true;
+    let checked: Vec<Result<ScriptedCheckOutcome>> = candidates
+        .into_par_iter()
+        .map(|cand| {
+            let src_hash = android_incremental::hash_file_blake3(&cand.source_path)?;
+            let meta_path = PathBuf::from(format!("{}.meta", cand.source_path.display()));
+            let meta_hash = if meta_path.is_file() {
+                android_incremental::hash_file_blake3(&meta_path)?
+            } else {
+                String::new()
+            };
+            let mut h = blake3::Hasher::new();
+            h.update(editor_env_hash.as_bytes());
+            h.update(b"\0");
+            h.update(cand.unity_path.as_bytes());
+            h.update(b"\0");
+            h.update(cand.guid.to_ascii_lowercase().as_bytes());
+            h.update(b"\0");
+            h.update(src_hash.as_bytes());
+            h.update(b"\0");
+            h.update(meta_hash.as_bytes());
             if cand.generates_shaders {
-                for (fname, expected_hash) in &meta.generated_shaders {
-                    let live_path = live_gen_shaders_dir.join(fname);
-                    let live_valid = live_path.is_file()
-                        && android_incremental::hash_file_blake3(&live_path)
-                            .ok()
-                            .as_deref()
-                            == Some(expected_hash.as_str());
-                    if !live_valid {
-                        let cached_gs = gen_shaders_cache_dir.join(fname);
-                        if cached_gs.is_file()
-                            && android_incremental::hash_file_blake3(&cached_gs)
+                h.update(b"\0shader_deps\0");
+                h.update(shader_deps_hash.as_bytes());
+            }
+            let key = h.finalize().to_hex().to_string();
+            let meta_cache = scripted_cache_dir.join(format!("{key}.meta.json"));
+            let payload_cache = scripted_cache_dir.join(format!("{key}.payload"));
+
+            if let Ok(meta_bytes) = fs::read(&meta_cache)
+                && let Ok(meta) = serde_json::from_slice::<ScriptedCacheMeta>(&meta_bytes)
+                && meta.format_version == SCRIPTED_CACHE_FORMAT_VERSION
+            {
+                let mut gen_ok = true;
+                if cand.generates_shaders {
+                    for (fname, expected_hash) in &meta.generated_shaders {
+                        let live_path = live_gen_shaders_dir.join(fname);
+                        let live_valid = live_path.is_file()
+                            && android_incremental::hash_file_blake3(&live_path)
                                 .ok()
                                 .as_deref()
-                                == Some(expected_hash.as_str())
-                        {
-                            if android_incremental::atomic_copy_file(&cached_gs, &live_path)
-                                .is_err()
+                                == Some(expected_hash.as_str());
+                        if !live_valid {
+                            let cached_gs = gen_shaders_cache_dir.join(fname);
+                            if cached_gs.is_file()
+                                && android_incremental::hash_file_blake3(&cached_gs)
+                                    .ok()
+                                    .as_deref()
+                                    == Some(expected_hash.as_str())
                             {
+                                if android_incremental::atomic_copy_file(&cached_gs, &live_path)
+                                    .is_err()
+                                {
+                                    gen_ok = false;
+                                    break;
+                                }
+                            } else {
                                 gen_ok = false;
                                 break;
                             }
-                        } else {
-                            gen_ok = false;
-                            break;
                         }
                     }
                 }
-            }
-            if gen_ok {
-                if meta.baked && payload_cache.is_file() {
-                    staged_asset_sources.insert(cand.pack_path.clone(), payload_cache);
-                    if !cand.is_shadergraph {
-                        asset_index[cand.idx].kind = "yaml".to_string();
-                        asset_index[cand.idx].main_file_id = meta.main_file_id;
+                if gen_ok {
+                    if meta.baked && payload_cache.is_file() {
+                        return Ok(ScriptedCheckOutcome::HitBaked {
+                            idx: cand.idx,
+                            pack_path: cand.pack_path,
+                            payload_cache,
+                            is_shadergraph: cand.is_shadergraph,
+                            main_file_id: meta.main_file_id,
+                        });
+                    } else if !meta.baked {
+                        return Ok(ScriptedCheckOutcome::HitUnbaked);
                     }
-                    cached_baked += 1;
-                    continue;
-                } else if !meta.baked {
-                    cached_unbaked += 1;
-                    continue;
                 }
             }
+            Ok(ScriptedCheckOutcome::Miss(
+                cand,
+                key,
+                meta_cache,
+                payload_cache,
+            ))
+        })
+        .collect();
+
+    let mut misses: Vec<(ScriptedCandidate, String, PathBuf, PathBuf)> = Vec::new();
+    let mut cached_baked = 0usize;
+    let mut cached_unbaked = 0usize;
+    for outcome in checked {
+        match outcome? {
+            ScriptedCheckOutcome::HitBaked {
+                idx,
+                pack_path,
+                payload_cache,
+                is_shadergraph,
+                main_file_id,
+            } => {
+                staged_asset_sources.insert(pack_path, payload_cache);
+                if !is_shadergraph {
+                    asset_index[idx].kind = "yaml".to_string();
+                    asset_index[idx].main_file_id = main_file_id;
+                }
+                cached_baked += 1;
+            }
+            ScriptedCheckOutcome::HitUnbaked => {
+                cached_unbaked += 1;
+            }
+            ScriptedCheckOutcome::Miss(cand, key, meta_cache, payload_cache) => {
+                misses.push((cand, key, meta_cache, payload_cache));
+            }
         }
-        misses.push((cand, key, meta_cache, payload_cache));
     }
 
     if misses.is_empty() {
@@ -7037,11 +7481,19 @@ fn compile_java_and_dex_cached(
     hasher.update(b"\0jars\0");
     let mut sorted_jars: Vec<&PathBuf> = plugin_jars.iter().collect();
     sorted_jars.sort();
-    for jar in sorted_jars {
-        hasher.update(jar.to_string_lossy().as_bytes());
-        hasher.update(b"=");
-        hasher.update(android_incremental::hash_file_blake3(jar)?.as_bytes());
-        hasher.update(b"\n");
+    {
+        use rayon::prelude::*;
+        let jar_hashes: Vec<Result<(&PathBuf, String)>> = sorted_jars
+            .par_iter()
+            .map(|jar| Ok((*jar, android_incremental::hash_file_blake3(jar)?)))
+            .collect();
+        for item in jar_hashes {
+            let (jar, fh) = item?;
+            hasher.update(jar.to_string_lossy().as_bytes());
+            hasher.update(b"=");
+            hasher.update(fh.as_bytes());
+            hasher.update(b"\n");
+        }
     }
     let key = hasher.finalize().to_hex().to_string();
 
@@ -7119,11 +7571,19 @@ fn compile_and_link_resources_cached(
             files.push((rel, entry.path().to_path_buf()));
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, path) in files {
-            hasher.update(rel.as_bytes());
-            hasher.update(b"=");
-            hasher.update(android_incremental::hash_file_blake3(&path)?.as_bytes());
-            hasher.update(b"\n");
+        {
+            use rayon::prelude::*;
+            let hashed: Vec<Result<(String, String)>> = files
+                .into_par_iter()
+                .map(|(rel, path)| Ok((rel, android_incremental::hash_file_blake3(&path)?)))
+                .collect();
+            for item in hashed {
+                let (rel, fh) = item?;
+                hasher.update(rel.as_bytes());
+                hasher.update(b"=");
+                hasher.update(fh.as_bytes());
+                hasher.update(b"\n");
+            }
         }
     }
     let key = hasher.finalize().to_hex().to_string();
@@ -7287,27 +7747,32 @@ fn compile_and_link_resources(
     compiled_dir: &Path,
     base_apk: &Path,
 ) -> Result<()> {
-    fs::create_dir_all(compiled_dir)?;
-    let mut flat_zips = Vec::new();
+    use rayon::prelude::*;
 
-    for (idx, dir) in std::iter::once(res_dir)
+    fs::create_dir_all(compiled_dir)?;
+    let active_dirs: Vec<(usize, &Path)> = std::iter::once(res_dir)
         .chain(extra_res_dirs.iter().map(PathBuf::as_path))
         .enumerate()
-    {
-        if !dir.is_dir() {
-            continue;
-        }
-        let zip_out = compiled_dir.join(format!("res_{idx}.zip"));
-        run_checked(
-            Command::new(&toolchain.aapt2)
-                .args(["compile", "--dir"])
-                .arg(dir)
-                .arg("-o")
-                .arg(&zip_out),
-            "aapt2 compile",
-        )?;
-        flat_zips.push(zip_out);
-    }
+        .filter(|(_, dir)| dir.is_dir())
+        .collect();
+
+    // Compile independent Android resource directories concurrently with `aapt2 compile --dir`
+    // while keeping deterministic `flat_zips` overlay ordering for `aapt2 link`.
+    let flat_zips: Vec<PathBuf> = active_dirs
+        .par_iter()
+        .map(|&(idx, dir)| {
+            let zip_out = compiled_dir.join(format!("res_{idx}.zip"));
+            run_checked(
+                Command::new(&toolchain.aapt2)
+                    .args(["compile", "--dir"])
+                    .arg(dir)
+                    .arg("-o")
+                    .arg(&zip_out),
+                "aapt2 compile",
+            )?;
+            Ok(zip_out)
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     let mut link = Command::new(&toolchain.aapt2);
     link.arg("link")
@@ -10738,6 +11203,220 @@ mod tests {
         .unwrap();
         sync.commit(&[]).unwrap();
         assert!(!v35_path.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn collect_android_managed_runtime_files_excludes_pdb_xml_and_deduplicates() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-android-rt-collect-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        fs::write(root.join("libcoreclr.so"), b"ELF").unwrap();
+        fs::write(root.join("System.Runtime.dll"), b"MZ").unwrap();
+        fs::write(root.join("System.Runtime.pdb"), b"PDB").unwrap();
+        fs::write(root.join("System.Runtime.xml"), b"<doc/>").unwrap();
+        fs::write(root.join("System.Runtime.dll.mdb"), b"MDB").unwrap();
+        fs::write(root.join("UnityEngine.CoreModule.dll"), b"MZ").unwrap();
+        fs::write(root.join("UnityEngine.CoreModule.pdb"), b"PDB").unwrap();
+        fs::write(root.join("runtime.jar"), b"PK").unwrap();
+
+        let (sos, dlls, jars) =
+            collect_android_managed_runtime_files(&root, "android-arm64", true).unwrap();
+        let dll_names: Vec<&str> = dlls.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(sos.len(), 1);
+        assert_eq!(jars.len(), 1);
+        assert_eq!(
+            dll_names,
+            vec!["System.Runtime.dll", "UnityEngine.CoreModule.dll"]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn bake_android_yaml_documents_incremental_collects_and_caches_serialized_class_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-android-udoc-classids-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Assets/Prefabs")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+
+        // Scene with GameObject (1), Transform (4), Camera (20), Terrain (218).
+        let scene_path = root.join("Assets/Scenes/Main.unity");
+        fs::write(
+            &scene_path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1 &10\nGameObject:\n  m_Name: MainCamera\n\
+--- !u!4 &20\nTransform:\n  m_GameObject: {fileID: 10}\n\
+--- !u!20 &30\nCamera:\n  m_GameObject: {fileID: 10}\n\
+--- !u!218 &40\nTerrain:\n  m_GameObject: {fileID: 10}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Scenes/Main.unity.meta"),
+            "fileFormatVersion: 2\nguid: 11111111111111111111111111111111\n",
+        )
+        .unwrap();
+
+        // Prefab with Rigidbody (54) and NavMeshAgent (195).
+        let prefab_path = root.join("Assets/Prefabs/Bot.prefab");
+        fs::write(
+            &prefab_path,
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n\
+--- !u!1 &100\nGameObject:\n  m_Name: Bot\n\
+--- !u!4 &101\nTransform:\n  m_GameObject: {fileID: 100}\n\
+--- !u!54 &102\nRigidbody:\n  m_GameObject: {fileID: 100}\n\
+--- !u!195 &103\nNavMeshAgent:\n  m_GameObject: {fileID: 100}\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Assets/Prefabs/Bot.prefab.meta"),
+            "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\n",
+        )
+        .unwrap();
+
+        let project = Project::open(&root).unwrap();
+        let asset_db = project.asset_db();
+        let cache_dir = root.join("cache");
+
+        let run_once = || {
+            let mut scenes = vec![PackedScene {
+                build_index: 0,
+                unity_path: "Assets/Scenes/Main.unity".into(),
+                pack_path: "scenes/0.unity".into(),
+            }];
+            let mut packed_assets = vec!["assets/Assets/Prefabs/Bot.prefab".to_string()];
+            let mut asset_index = vec![PackedAssetEntry {
+                guid: "22222222222222222222222222222222".into(),
+                unity_path: "Assets/Prefabs/Bot.prefab".into(),
+                pack_path: "assets/Assets/Prefabs/Bot.prefab".into(),
+                kind: "prefab".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            }];
+            let mut sources = BTreeMap::new();
+            sources.insert("scenes/0.unity".into(), scene_path.clone());
+            sources.insert(
+                "assets/Assets/Prefabs/Bot.prefab".into(),
+                prefab_path.clone(),
+            );
+            bake_android_yaml_documents_incremental(
+                &asset_db,
+                &cache_dir,
+                &mut scenes,
+                &mut packed_assets,
+                &mut asset_index,
+                &mut sources,
+            )
+            .unwrap()
+        };
+
+        // Cold bake extracts Terrain (218), Rigidbody (54), NavMeshAgent (195).
+        let cold_ids = run_once();
+        for expected in [1, 4, 20, 54, 195, 218] {
+            assert!(
+                cold_ids.contains(&expected),
+                "cold bake missing class_id {expected}: {cold_ids:?}"
+            );
+        }
+        // Warm cache hit MUST return the exact same serialized class IDs from UdocCacheEntryMeta.
+        let warm_ids = run_once();
+        assert_eq!(
+            cold_ids, warm_ids,
+            "cached .udoc hit must preserve serialized class_ids"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn plan_android_il_dotnet_cache_skips_pure_il_and_reuses_per_dll_cache_entries() {
+        let root =
+            std::env::temp_dir().join(format!("unbound-android-r2r-plan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let src_dir = root.join("src");
+        let cache_dir = root.join("cache");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // Build minimal PE32 images: one pure-IL (ManagedNativeHeader size=0) and two R2R (size=16).
+        let make_pe = |has_r2r: bool, tag: u8| -> Vec<u8> {
+            let mut img = vec![0u8; 0x300];
+            img[0..2].copy_from_slice(b"MZ");
+            img[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+            let pe = 0x80usize;
+            img[pe..pe + 4].copy_from_slice(b"PE\0\0");
+            img[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes()); // 1 section
+            img[pe + 20..pe + 22].copy_from_slice(&224u16.to_le_bytes()); // PE32 optional header
+            let opt = pe + 24;
+            img[opt..opt + 2].copy_from_slice(&0x10bu16.to_le_bytes()); // PE32 magic
+            img[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes()); // NumRvaAndSizes
+            // CLI header data dir (index 14) -> RVA 0x2000, size 72
+            let dd = opt + 96;
+            img[dd + 14 * 8..dd + 14 * 8 + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+            img[dd + 14 * 8 + 4..dd + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
+            // Section header at opt + 224: VA 0x2000, RawPtr 0x200, RawSize 0x100
+            let sec = opt + 224;
+            img[sec + 8..sec + 12].copy_from_slice(&0x100u32.to_le_bytes());
+            img[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+            img[sec + 16..sec + 20].copy_from_slice(&0x100u32.to_le_bytes());
+            img[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+            // CLI header at file offset 0x200
+            let cli = 0x200usize;
+            img[cli..cli + 4].copy_from_slice(&72u32.to_le_bytes());
+            if has_r2r {
+                // ManagedNativeHeader at CLI + 64: RVA 0x2080, size 16
+                img[cli + 64..cli + 68].copy_from_slice(&0x2080u32.to_le_bytes());
+                img[cli + 68..cli + 72].copy_from_slice(&16u32.to_le_bytes());
+            }
+            img[0x2ff] = tag;
+            img
+        };
+
+        let pure_path = src_dir.join("PureIl.dll");
+        let r2r_cached_path = src_dir.join("CachedR2r.dll");
+        let r2r_miss_path = src_dir.join("MissR2r.dll");
+        let corelib_path = src_dir.join("System.Private.CoreLib.dll");
+        fs::write(&pure_path, make_pe(false, 1)).unwrap();
+        fs::write(&r2r_cached_path, make_pe(true, 2)).unwrap();
+        fs::write(&r2r_miss_path, make_pe(true, 3)).unwrap();
+        fs::write(&corelib_path, make_pe(true, 4)).unwrap();
+
+        let cached_hash = android_incremental::hash_file_blake3(&r2r_cached_path).unwrap();
+        let cached_out = cache_dir.join(format!("{cached_hash}.dll"));
+        fs::write(&cached_out, b"STRIPPED-IL").unwrap();
+
+        let kept = vec![
+            ("PureIl.dll".to_string(), pure_path),
+            ("CachedR2r.dll".to_string(), r2r_cached_path),
+            ("MissR2r.dll".to_string(), r2r_miss_path),
+            ("System.Private.CoreLib.dll".to_string(), corelib_path),
+        ];
+        let mut precomputed = std::collections::HashMap::new();
+        precomputed.insert("CachedR2r.dll".to_string(), cached_hash);
+
+        let plan =
+            plan_android_il_dotnet_cache_entries(&cache_dir, &kept, &precomputed, true).unwrap();
+        assert_eq!(plan.hits, vec![(1, cached_out)]);
+        assert_eq!(plan.skipped_pure_or_excluded, 2); // PureIl.dll + System.Private.CoreLib.dll
+        assert_eq!(plan.misses.len(), 1);
+        assert_eq!(plan.misses[0].0, 2);
+        assert_eq!(plan.misses[0].1, "MissR2r.dll");
 
         let _ = fs::remove_dir_all(&root);
     }
