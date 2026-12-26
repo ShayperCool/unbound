@@ -28,6 +28,7 @@ namespace UnityEngine
 
         static ConditionalWeakTable<GameObject, RareData> s_RareData;
         static Dictionary<GameObject, int> s_ActivationDepth;
+        static int s_ActivationDepthOverflowCount;
 
         internal readonly List<Component> m_Components = new List<Component>(4);
         // The Unity component-list allocation grows independently of the managed list's capacity.
@@ -60,6 +61,12 @@ namespace UnityEngine
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         RareData GetRareData() =>
             (m_GoFlags & GoFlagHasRareData) != 0 ? LookupRareData() : null;
+
+        internal bool HasRareData
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (m_GoFlags & GoFlagHasRareData) != 0;
+        }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         RareData LookupRareData() =>
@@ -155,24 +162,47 @@ namespace UnityEngine
         internal int m_ActivationTransitionDepth
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => (m_GoFlags & GoFlagInActivationTransition) != 0 ? LookupActivationDepth() : 0;
-            set => SetActivationDepth(value);
+            get => (m_GoFlags & GoFlagInActivationTransition) == 0
+                ? 0
+                : (s_ActivationDepthOverflowCount == 0 ? 1 : LookupActivationDepth());
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set
+            {
+                if (value <= 0)
+                {
+                    m_GoFlags &= unchecked((byte)~GoFlagInActivationTransition);
+                    if (s_ActivationDepthOverflowCount != 0)
+                        ClearActivationDepthOverflow();
+                    return;
+                }
+                if (value == 1)
+                {
+                    m_GoFlags |= GoFlagInActivationTransition;
+                    if (s_ActivationDepthOverflowCount != 0)
+                        ClearActivationDepthOverflow();
+                    return;
+                }
+                SetActivationDepthOverflow(value);
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         int LookupActivationDepth() =>
-            s_ActivationDepth != null && s_ActivationDepth.TryGetValue(this, out int depth) ? depth : 0;
+            s_ActivationDepth != null && s_ActivationDepth.TryGetValue(this, out int depth) ? depth : 1;
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        void SetActivationDepth(int value)
+        void ClearActivationDepthOverflow()
         {
-            if (value == 0)
-            {
-                m_GoFlags &= unchecked((byte)~GoFlagInActivationTransition);
-                s_ActivationDepth?.Remove(this);
-                return;
-            }
+            if (s_ActivationDepth != null && s_ActivationDepth.Remove(this))
+                s_ActivationDepthOverflowCount--;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void SetActivationDepthOverflow(int value)
+        {
             var map = s_ActivationDepth ??= new Dictionary<GameObject, int>(ReferenceEqualityComparer.Instance);
+            if (!map.ContainsKey(this))
+                s_ActivationDepthOverflowCount++;
             map[this] = value;
             m_GoFlags |= GoFlagInActivationTransition;
         }
@@ -542,18 +572,20 @@ namespace UnityEngine
             ThrowIfDestroyed();
             EnsurePrefabHydrated();
             if (m_IsActive == value) return;
-            bool wasActive = ActiveInHierarchyNoThrow;
             m_IsActive = value;
             SceneRegistry.BumpHierarchyRevisionFor(this);
-            EditorHooks.Current.MarkObjectDirty(this);
+            if (EditorHooks.IsEditorLoaded) EditorHooks.Current.MarkObjectDirty(this);
             if (Compat.DestroyPhasesMeasured && m_ActivationTransitionDepth != 0)
             {
                 Debug.LogError("GameObject is already being activated or deactivated.", this);
                 return;
             }
-            bool isActive = ActiveInHierarchyNoThrow;
-            if (wasActive != isActive)
-                Lifecycle.OnHierarchyActiveChanged(this, isActive);
+            var t = m_Transform;
+            if (m_IsPrefabAsset || m_AwaitingSceneAwake || t == null) return;
+            for (var p = t.m_Parent; p != null; p = p.m_Parent)
+                if (!p.m_GameObject.m_IsActive || p.m_GameObject.m_AwaitingSceneAwake)
+                    return;
+            Lifecycle.OnHierarchyActiveChanged(this, value);
         }
 
         [Obsolete("gameObject.SetActiveRecursively() is obsolete. Use GameObject.SetActive(), which is now inherited by children.")]
@@ -633,6 +665,7 @@ namespace UnityEngine
             return FindComponent(type);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public T GetComponent<T>()
         {
             MainThreadCheck.Check("GetComponentFastPath");
@@ -641,27 +674,55 @@ namespace UnityEngine
             return FindComponent<T>();
         }
 
+        static class ComponentLookupCache<T>
+        {
+            internal static readonly bool CanMatchTransform =
+                typeof(T).IsInterface || typeof(T).IsAssignableFrom(typeof(RectTransform));
+        }
+
         /// <summary>The engine's own lookup: the first live component of the type, without the
         /// destroyed-object check of GetComponent.</summary>
         internal Component FindComponent(Type type)
         {
             if (type == null) return null;
             EnsurePrefabHydrated();
+            if (type == typeof(Transform))
+            {
+                var tr = m_Transform;
+                return tr != null && !tr.m_Destroyed ? tr : null;
+            }
+            if (type == typeof(RectTransform))
+            {
+                var tr = m_Transform;
+                return tr is RectTransform rt && !rt.m_Destroyed ? rt : null;
+            }
             var comps = CollectionsMarshal.AsSpan(m_Components);
             for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
-                if (!c.m_Destroyed && type.IsInstanceOfType(c))
+                if (!c.m_Destroyed && (c.GetType() == type || type.IsInstanceOfType(c)))
                     return c;
             }
             return null;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal T FindComponent<T>()
         {
             EnsurePrefabHydrated();
+            if (typeof(T) == typeof(Transform))
+            {
+                var tr = m_Transform;
+                return tr != null && !tr.m_Destroyed ? (T)(object)tr : default;
+            }
+            if (typeof(T) == typeof(RectTransform))
+            {
+                var tr = m_Transform;
+                return tr is RectTransform rt && !rt.m_Destroyed ? (T)(object)rt : default;
+            }
             var comps = CollectionsMarshal.AsSpan(m_Components);
-            for (int i = 0; i < comps.Length; i++)
+            int start = !ComponentLookupCache<T>.CanMatchTransform && comps.Length > 0 && ReferenceEquals(comps[0], m_Transform) ? 1 : 0;
+            for (int i = start; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (!c.m_Destroyed && c is T t)
@@ -676,8 +737,8 @@ namespace UnityEngine
         {
             ThrowIfDestroyed();
             EnsurePrefabHydrated();
-            var comps = m_Components;
-            for (int i = 0; i < comps.Count; i++)
+            var comps = CollectionsMarshal.AsSpan(m_Components);
+            for (int i = 0; i < comps.Length; i++)
             {
                 var c = comps[i];
                 if (c.m_Destroyed) continue;
@@ -696,11 +757,12 @@ namespace UnityEngine
             return component != null;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGetComponent<T>(out T component)
         {
             ObjectErrors.CheckComponentQuery<T>();
             component = FindComponent<T>();
-            return component != null && !(component is Object o && o.m_Destroyed);
+            return component != null;
         }
 
         public Component GetComponentInChildren(Type type) => GetComponentInChildren(type, false);
@@ -939,17 +1001,17 @@ namespace UnityEngine
         {
             MainThreadCheck.Check("FindGameObjectsWithTag");
             ObjectErrors.CheckTagLookup(tag);
-            var list = new List<GameObject>();
+            using var lease = UnityEngine.Pool.ListPool<GameObject>.Get(out var list);
             if (Compat.EditorDialogsTagsMeasured)
             {
-                if (!TagManager.TryGetTagIndex(tag, out uint index)) return list.ToArray();
+                if (!TagManager.TryGetTagIndex(tag, out uint index)) return Array.Empty<GameObject>();
                 foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
                     if (go.ResolveTagIndex() == index) list.Add(go);
-                return list.ToArray();
+                return list.Count == 0 ? Array.Empty<GameObject>() : list.ToArray();
             }
             foreach (var go in SceneRegistry.AllGameObjects(includeInactive: false))
                 if (go.m_Tag == tag) list.Add(go);
-            return list.ToArray();
+            return list.Count == 0 ? Array.Empty<GameObject>() : list.ToArray();
         }
 
         public static GameObject CreatePrimitive(PrimitiveType type) => Primitives.Create(type);

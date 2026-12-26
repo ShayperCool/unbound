@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -67,6 +68,7 @@ namespace UnityEngine
 
         public Component GetComponent(Type type) => gameObject.GetComponent(type);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public T GetComponent<T>()
         {
             MainThreadCheck.Check("GetComponentFastPath");
@@ -80,8 +82,10 @@ namespace UnityEngine
 
         public Component GetComponent(string type) => gameObject.GetComponent(type);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGetComponent(Type type, out Component component) => gameObject.TryGetComponent(type, out component);
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryGetComponent<T>(out T component) => gameObject.TryGetComponent(out component);
 
         public Component GetComponentInChildren(Type t, bool includeInactive) => gameObject.GetComponentInChildren(t, includeInactive);
