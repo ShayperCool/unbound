@@ -861,6 +861,8 @@ namespace Unbound.Runtime
             s_HaveWindowMouse = false;
             s_WindowMouse = Vector2.zero;
             s_MousePosition = Vector2.zero;
+            s_MouseButtons = 0;
+            Array.Clear(s_Keys);
             s_MouseFrames = 0;
         }
 
