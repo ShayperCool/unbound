@@ -240,6 +240,23 @@ pub(super) fn prefetch_audio_clip(
     if cancel.is_cancelled() {
         return;
     }
+    // Check the compact UAI2 cache header first so `CompressedInMemory`, `Streaming`, and
+    // `preloadAudioData: false` clips populate `audio_meta` without ever reading or decompressing
+    // full PCM into RAM.
+    if let Ok(entry_key) = s.imports.entry_key(importer, file, meta)
+        && let Some(header) = s
+            .imports
+            .read_header::<unbound_assets::audio::AudioCacheHeader>(
+                <AudioImporter as unbound_assets::Importer>::KIND,
+                &entry_key,
+            )
+    {
+        let info = audio_clip_info_from_header(&header);
+        s.audio_meta.lock_or_recover().insert(entry_key, info);
+        if info.load_type != 0 || info.preload == 0 {
+            return;
+        }
+    }
     let Ok(Some((entry_key, imported))) =
         s.imports
             .get_or_import_if_absent(importer, file, meta, true, |key| {
@@ -255,11 +272,15 @@ pub(super) fn prefetch_audio_clip(
     s.audio_meta
         .lock_or_recover()
         .insert(entry_key.clone(), info);
+    // Only retain prefetched PCM in RAM for `DecompressOnLoad` clips that actually preload.
+    if info.load_type != 0 || info.preload == 0 {
+        return;
+    }
     let samples = match Arc::try_unwrap(imported) {
         Ok(owned) => owned.samples,
         Err(shared) => shared.samples.clone(),
     };
-    let pcm = crate::audio::mixer::prepare_clip_pcm(samples);
+    let pcm = crate::audio::mixer::prepare_clip_pcm_compact(samples);
     s.scene_prefetch
         .lock_or_recover()
         .insert_audio_pcm(generation, entry_key, pcm);

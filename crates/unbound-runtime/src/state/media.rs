@@ -174,11 +174,125 @@ pub fn decode_download(
     };
     let s = state();
     s.release_bundle_audio_source(handle);
-    s.audio.add_clip(
-        handle,
-        crate::audio::Clip::new(decoded.channels as usize, decoded.rate, decoded.samples),
-    );
+    let clip = crate::audio::Clip::unloaded(decoded.channels as usize, decoded.rate, frames);
+    let pcm = crate::audio::mixer::prepare_clip_pcm_compact(decoded.samples);
+    s.audio.add_clip_pcm(handle, clip, pcm);
     Ok(Some(result))
+}
+
+struct SymphoniaCompressedDecoder(unbound_assets::audio::AudioStreamDecoder);
+
+impl crate::audio::mixer::CompressedDecoder for SymphoniaCompressedDecoder {
+    fn seek(&mut self, frame: usize) -> Result<()> {
+        self.0.seek(frame)
+    }
+
+    fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        self.0.read_frames(out)
+    }
+}
+
+struct SymphoniaCompressedSource {
+    backing: unbound_assets::audio::AudioStreamBacking,
+    force_to_mono: bool,
+}
+
+impl crate::audio::mixer::CompressedClipSource for SymphoniaCompressedSource {
+    fn resident_bytes(&self) -> usize {
+        self.backing.resident_bytes()
+    }
+
+    fn open_decoder(&self) -> Result<Box<dyn crate::audio::mixer::CompressedDecoder>> {
+        let dec = unbound_assets::audio::AudioStreamDecoder::open(
+            self.backing.clone(),
+            self.force_to_mono,
+        )?;
+        Ok(Box::new(SymphoniaCompressedDecoder(dec)))
+    }
+}
+
+pub(super) fn audio_clip_info_from_header(
+    header: &unbound_assets::audio::AudioCacheHeader,
+) -> crate::audio::protocol::AudioClipInfo {
+    use unbound_assets::audio::LoadType;
+    let settings = &header.settings;
+    crate::audio::protocol::AudioClipInfo {
+        frames: header.frames as i32,
+        channels: header.channels as i32,
+        frequency: header.sample_rate as i32,
+        load_type: match settings.sample.load_type {
+            LoadType::DecompressOnLoad => 0,
+            LoadType::CompressedInMemory => 1,
+            LoadType::Streaming => 2,
+        },
+        preload: settings.sample.preload_audio_data as i32,
+        load_in_background: settings.load_in_background as i32,
+        ambisonic: settings.ambisonic as i32,
+        compression_format: settings.sample.compression_format,
+        is_tracker: header.is_tracker as i32,
+    }
+}
+
+/// Attempts to open a compressed or disk-streaming decoder source when the clip's import settings
+/// permit direct streaming without altering the imported signal or violating Unity's negative-pitch
+/// / `GetData` contracts.
+fn try_open_compressed_source(
+    file: &Path,
+    settings: &unbound_assets::audio::AudioSettings,
+    expected_frames: usize,
+    expected_channels: usize,
+    expected_rate: u32,
+    is_tracker: bool,
+) -> Option<Arc<dyn crate::audio::mixer::CompressedClipSource>> {
+    use unbound_assets::audio::{
+        AudioStreamBacking, AudioStreamDecoder, LoadType, can_stream_settings,
+    };
+    if is_tracker || settings.sample.compression_format == 0 {
+        return None;
+    }
+    let backing = match settings.sample.load_type {
+        LoadType::DecompressOnLoad => return None,
+        LoadType::Streaming => AudioStreamBacking::File {
+            path: file.to_path_buf(),
+        },
+        LoadType::CompressedInMemory => {
+            let pcm16_bytes = expected_frames
+                .saturating_mul(expected_channels.max(1))
+                .saturating_mul(std::mem::size_of::<i16>());
+            let file_len = std::fs::metadata(file).ok()?.len() as usize;
+            if file_len == 0 || file_len >= pcm16_bytes {
+                return None;
+            }
+            let raw: Arc<[u8]> = std::fs::read(file).ok()?.into();
+            if raw.is_empty() || raw.len() >= pcm16_bytes {
+                return None;
+            }
+            let extension = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_string);
+            AudioStreamBacking::Bytes {
+                data: raw,
+                extension,
+            }
+        }
+    };
+    let dec = AudioStreamDecoder::open(backing.clone(), settings.force_to_mono).ok()?;
+    if !can_stream_settings(
+        settings,
+        dec.source_channels(),
+        dec.sample_rate(),
+        is_tracker,
+    ) {
+        return None;
+    }
+    if dec.channels() != expected_channels.max(1) || dec.sample_rate() != expected_rate.max(1) {
+        return None;
+    }
+    Some(Arc::new(SymphoniaCompressedSource {
+        backing,
+        force_to_mono: settings.force_to_mono,
+    }))
 }
 
 /// The end of a bundle clip's key when the clip is ambisonic (`AudioClip.AmbisonicKeySuffix`).
@@ -241,19 +355,25 @@ pub(super) fn load_bundle_audio_into(s: &RuntimeState, handle: u64) -> Result<bo
         return Ok(false);
     };
     let decoded = unbound_assets::fsb5::decode(&fsb_bytes, subsound)?;
-    let pcm = crate::audio::mixer::prepare_clip_pcm(decoded.samples);
+    let pcm = crate::audio::mixer::prepare_clip_pcm_compact(decoded.samples);
     let (installed, displaced) = s.audio.set_clip_pcm(handle, pcm);
     drop(displaced);
     Ok(installed)
 }
 
 /// Imports an asset audio clip's metadata into a mixer clip handle without eagerly retaining
-/// decoded PCM in RAM. PCM samples are hydrated on demand via [`load_audio_clip_data`] when the
-/// clip is explicitly loaded, played, or accessed through `GetData`/`SetData`, and freed again by
-/// [`unload_audio_clip_data`].
+/// decoded PCM in RAM. PCM samples (or compressed/streaming sources) are hydrated on demand via
+/// [`load_audio_clip_data`] when the clip is explicitly loaded, played, or accessed through
+/// `GetData`/`SetData`, and freed again by [`unload_audio_clip_data`].
 pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::AudioClipInfo> {
-    use unbound_assets::audio::LoadType;
-    let s = state();
+    import_audio_into(state(), handle, guid)
+}
+
+pub(super) fn import_audio_into(
+    s: &RuntimeState,
+    handle: u64,
+    guid: &str,
+) -> Result<crate::audio::protocol::AudioClipInfo> {
     if guid.starts_with("bundle:") {
         return import_bundle_audio_into(s, handle, guid);
     }
@@ -272,24 +392,19 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     let info = match cached {
         Some(info) => info,
         None => {
-            let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
-            let settings = &imported.settings;
-            let info = crate::audio::protocol::AudioClipInfo {
-                frames: imported.frames() as i32,
-                channels: imported.channels as i32,
-                frequency: imported.sample_rate as i32,
-                load_type: match settings.sample.load_type {
-                    LoadType::DecompressOnLoad => 0,
-                    LoadType::CompressedInMemory => 1,
-                    LoadType::Streaming => 2,
-                },
-                preload: settings.sample.preload_audio_data as i32,
-                load_in_background: settings.load_in_background as i32,
-                ambisonic: settings.ambisonic as i32,
-                compression_format: settings.sample.compression_format,
-                is_tracker: imported.is_tracker as i32,
+            let info = if let Some(header) = s
+                .imports
+                .read_header::<unbound_assets::audio::AudioCacheHeader>(
+                    <AudioImporter as unbound_assets::Importer>::KIND,
+                    &entry_key,
+                ) {
+                audio_clip_info_from_header(&header)
+            } else {
+                let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+                let info = audio_clip_info_from_imported(&imported);
+                drop(imported);
+                info
             };
-            drop(imported);
             s.audio_meta.lock_or_recover().insert(entry_key, info);
             info
         }
@@ -306,11 +421,14 @@ pub fn import_audio(handle: u64, guid: &str) -> Result<crate::audio::protocol::A
     Ok(info)
 }
 
-/// Hydrates the decoded PCM samples of a backed clip on demand, doing disk/cache decoding,
-/// lossless 16-bit compaction, and any buffer deallocation outside the mixer lock so the audio
-/// render thread is never stalled.
+/// Hydrates a backed clip's audio data on demand, doing disk/cache decoding, compact PCM16
+/// quantization or compressed/streaming setup, and any buffer deallocation outside the mixer lock
+/// so the audio render thread is never stalled.
 pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
-    let s = state();
+    load_audio_clip_data_into(state(), handle)
+}
+
+pub(super) fn load_audio_clip_data_into(s: &RuntimeState, handle: u64) -> Result<bool> {
     let backing = s.audio.clip_backing_if_unloaded(handle);
     let Some(backing) = backing else {
         return Ok(true);
@@ -327,30 +445,103 @@ pub fn load_audio_clip_data(handle: u64) -> Result<bool> {
     let asset = db.by_guid(parsed_guid).context("no such asset")?;
     let meta = PathBuf::from(format!("{}.meta", asset.file.display()));
     let importer = s.audio_importer.read_or_recover().clone();
-    let pcm = if let Ok(entry_key) = s.imports.entry_key(&importer, &asset.file, &meta)
-        && let Some(prefetched) = s
-            .scene_prefetch
-            .lock_or_recover()
-            .take_audio_pcm(&entry_key)
+    let entry_key = s.imports.entry_key(&importer, &asset.file, &meta).ok();
+
+    // Fast path for `CompressedInMemory` / `Streaming`: install a compressed or disk-streaming
+    // source using the compact cache header (or cached metadata + `.meta`) without ever allocating
+    // or decompressing full PCM.
+    if let Some(key) = &entry_key {
+        let compressed_candidate = if let Some(header) = s
+            .imports
+            .read_header::<unbound_assets::audio::AudioCacheHeader>(
+            <AudioImporter as unbound_assets::Importer>::KIND,
+            key,
+        ) {
+            Some((
+                header.settings,
+                header.frames,
+                header.channels as usize,
+                header.sample_rate,
+                header.is_tracker,
+            ))
+        } else if !importer.guid_only_section
+            && let Some(info) = s.audio_meta.lock_or_recover().get(key)
+            && info.load_type != 0
+            && info.compression_format != 0
+            && info.is_tracker == 0
+        {
+            let meta_val = std::fs::read_to_string(&meta)
+                .ok()
+                .and_then(|text| unbound_yaml::parse_value(&text).ok())
+                .unwrap_or(unbound_yaml::Value::Null);
+            let settings =
+                unbound_assets::audio::AudioSettings::read(&meta_val, &importer.build_target);
+            Some((
+                settings,
+                info.frames.max(0) as usize,
+                info.channels.max(1) as usize,
+                info.frequency.max(1) as u32,
+                false,
+            ))
+        } else {
+            None
+        };
+        if let Some((settings, frames, channels, rate, is_tracker)) = compressed_candidate
+            && let Some(source) = try_open_compressed_source(
+                &asset.file,
+                &settings,
+                frames,
+                channels,
+                rate,
+                is_tracker,
+            )
+        {
+            let (installed, displaced) = s.audio.set_clip_compressed(handle, source);
+            drop(displaced);
+            return Ok(installed);
+        }
+    }
+
+    let pcm = if let Some(key) = &entry_key
+        && let Some(prefetched) = s.scene_prefetch.lock_or_recover().take_audio_pcm(key)
     {
         prefetched
     } else {
         let imported = s.imports.get_or_import(&importer, &asset.file, &meta)?;
+        // Cold-cache fallback for CompressedInMemory / Streaming clips whose header was absent
+        // before the first import: still install a compressed/streaming source and drop full PCM.
+        if let Some(source) = try_open_compressed_source(
+            &asset.file,
+            &imported.settings,
+            imported.frames(),
+            imported.channels as usize,
+            imported.sample_rate,
+            imported.is_tracker,
+        ) {
+            drop(imported);
+            let (installed, displaced) = s.audio.set_clip_compressed(handle, source);
+            drop(displaced);
+            return Ok(installed);
+        }
         let samples = match Arc::try_unwrap(imported) {
             Ok(owned) => owned.samples,
             Err(shared) => shared.samples.clone(),
         };
-        crate::audio::mixer::prepare_clip_pcm(samples)
+        crate::audio::mixer::prepare_clip_pcm_compact(samples)
     };
     let (installed, displaced) = s.audio.set_clip_pcm(handle, pcm);
     drop(displaced);
     Ok(installed)
 }
 
-/// Releases decoded PCM samples of an unused backed clip, dropping the freed buffer outside the
-/// mixer lock.
+/// Releases decoded PCM or compressed data of an unused backed clip, dropping the freed buffer
+/// outside the mixer lock.
 pub fn unload_audio_clip_data(handle: u64) -> bool {
-    let (unloaded, freed) = state().audio.unload_clip_samples(handle);
+    unload_audio_clip_data_into(state(), handle)
+}
+
+pub(super) fn unload_audio_clip_data_into(s: &RuntimeState, handle: u64) -> bool {
+    let (unloaded, freed) = s.audio.unload_clip_samples(handle);
     drop(freed);
     unloaded
 }
@@ -1122,4 +1313,227 @@ pub(super) fn upload_imported(
         usage_mode: texture.usage_mode,
         ignore_mipmap_limit: texture.settings.ignore_mipmap_limit as i32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::audio::{
+        SourceParams,
+        protocol::{AudioFramePacket, AudioSourceCommand, command, frame_flags},
+    };
+
+    fn write_audio_asset(
+        assets: &Path,
+        name: &str,
+        guid: &str,
+        src: &Path,
+        load_type: i32,
+        compression_format: i32,
+        preload: i32,
+    ) {
+        std::fs::copy(src, assets.join(name)).unwrap();
+        let meta = format!(
+            "fileFormatVersion: 2\nguid: {guid}\nAudioImporter:\n  serializedVersion: 8\n  forceToMono: 0\n  normalize: 1\n  loadInBackground: 0\n  ambisonic: 0\n  defaultSettings:\n    loadType: {load_type}\n    sampleRateSetting: 0\n    sampleRateOverride: 44100\n    compressionFormat: {compression_format}\n    quality: 1\n    preloadAudioData: {preload}\n"
+        );
+        std::fs::write(assets.join(format!("{name}.meta")), meta).unwrap();
+    }
+
+    #[test]
+    fn runtime_audio_load_types_slash_ram_and_skip_non_decompress_prefetch() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/networkcaching/Content/audio/stereo.ogg");
+        let raw_len = std::fs::metadata(&fixture).unwrap().len() as usize;
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound-runtime-audio-ram-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = tmp.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let guid_decomp = "11111111111111111111111111111111";
+        let guid_comp = "22222222222222222222222222222222";
+        let guid_stream = "33333333333333333333333333333333";
+        let guid_stream_pcm = "44444444444444444444444444444444";
+
+        write_audio_asset(&assets, "decomp.ogg", guid_decomp, &fixture, 0, 1, 1);
+        write_audio_asset(&assets, "comp.ogg", guid_comp, &fixture, 1, 1, 1);
+        write_audio_asset(&assets, "stream.ogg", guid_stream, &fixture, 2, 1, 1);
+        write_audio_asset(
+            &assets,
+            "stream_pcm.ogg",
+            guid_stream_pcm,
+            &fixture,
+            2,
+            0,
+            1,
+        );
+
+        let mut s = super::super::test_runtime_state(&tmp, false);
+        // Use a deterministic headless audio engine (no hardware audio device in unit tests).
+        s.audio = crate::audio::Engine::new(crate::audio::ProjectAudioSettings::default(), false);
+        s.audio.mixer().discard_output = false;
+        let frame_pkt = AudioFramePacket {
+            listener_volume: 1.0,
+            flags: frame_flags::HAS_LISTENER,
+            ..Default::default()
+        };
+        let _ = s.audio.frame(&frame_pkt);
+        let importer = s.audio_importer.read_or_recover().clone();
+
+        // 1. DecompressOnLoad stores compact PCM16 (2x smaller than f32) and frees to 0 on unload.
+        let info_decomp = import_audio_into(&s, 1, guid_decomp).unwrap();
+        assert_eq!(
+            s.audio.clip_memory(),
+            (1, 0),
+            "import_audio retains 0 PCM bytes"
+        );
+        assert!(load_audio_clip_data_into(&s, 1).unwrap());
+        let expected_f32_bytes = info_decomp.frames as usize
+            * info_decomp.channels as usize
+            * std::mem::size_of::<f32>();
+        let expected_i16_bytes = expected_f32_bytes / 2;
+        assert_eq!(
+            s.audio.clip_memory(),
+            (1, expected_i16_bytes),
+            "DecompressOnLoad must use compact PCM16 (50% of f32)"
+        );
+        let mut ref_data = vec![0.0f32; 2048 * info_decomp.channels as usize];
+        assert!(s.audio.clip_data(1, 0, &mut ref_data, false));
+        assert!(ref_data.iter().any(|v| v.abs() > 0.05));
+        assert!(unload_audio_clip_data_into(&s, 1));
+        assert_eq!(s.audio.clip_memory(), (1, 0), "unload must release PCM16");
+
+        // 2. CompressedInMemory retains only raw Ogg bytes (>= 10x smaller than f32) and renders
+        //    audio matching the decoded reference.
+        let info_comp = import_audio_into(&s, 2, guid_comp).unwrap();
+        assert_eq!(info_comp.load_type, 1);
+        assert!(load_audio_clip_data_into(&s, 2).unwrap());
+        let (_, comp_bytes) = s.audio.clip_memory();
+        assert_eq!(comp_bytes, raw_len);
+        assert!(
+            comp_bytes * 10 <= expected_f32_bytes,
+            "CompressedInMemory ({comp_bytes}) must be >=10x smaller than f32 ({expected_f32_bytes})"
+        );
+        let mut comp_data = vec![0.0f32; ref_data.len()];
+        assert!(s.audio.clip_data(2, 0, &mut comp_data, false));
+        let max_diff = comp_data
+            .iter()
+            .zip(&ref_data)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 2e-4,
+            "CompressedInMemory GetData differed from PCM16 reference by {max_diff}"
+        );
+        // Play through the virtual mixer and verify audible output matches.
+        let mut params = SourceParams::default();
+        params.clip = 2;
+        params.volume = 1.0;
+        params.pitch = 1.0;
+        s.audio.update_source(100, params);
+        s.audio.source_command(
+            100,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        let _ = s.audio.frame(&frame_pkt);
+        let mut rendered = vec![0.0f32; 1024 * 2];
+        s.audio.mixer().render(&mut rendered, 2);
+        let peak = rendered.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            peak > 0.05,
+            "CompressedInMemory playback should be audible (peak={peak})"
+        );
+        s.audio.source_command(
+            100,
+            AudioSourceCommand {
+                kind: command::STOP,
+                ..Default::default()
+            },
+        );
+        let mut drain = vec![0.0f32; 64 * 2];
+        s.audio.mixer().render(&mut drain, 2);
+        assert!(unload_audio_clip_data_into(&s, 2));
+        assert_eq!(
+            s.audio.clip_memory(),
+            (2, 0),
+            "unload must release compressed bytes"
+        );
+
+        // 3. Streaming retains 0 resident bytes even while loaded and plays audibly from disk.
+        let info_stream = import_audio_into(&s, 3, guid_stream).unwrap();
+        assert_eq!(info_stream.load_type, 2);
+        assert!(load_audio_clip_data_into(&s, 3).unwrap());
+        assert_eq!(
+            s.audio.clip_memory(),
+            (3, 0),
+            "Streaming clip must keep 0 resident bytes even when loaded"
+        );
+        let mut stream_params = SourceParams::default();
+        stream_params.clip = 3;
+        stream_params.volume = 1.0;
+        stream_params.pitch = 1.0;
+        s.audio.update_source(101, stream_params);
+        s.audio.source_command(
+            101,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        );
+        let _ = s.audio.frame(&frame_pkt);
+        let mut stream_rendered = vec![0.0f32; 1024 * 2];
+        s.audio.mixer().render(&mut stream_rendered, 2);
+        let stream_peak = stream_rendered.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            stream_peak > 0.05,
+            "Streaming playback should be audible (peak={stream_peak})"
+        );
+        let max_render_diff = stream_rendered
+            .iter()
+            .zip(&rendered)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_render_diff < 1e-5,
+            "Streaming and CompressedInMemory should render identically (diff={max_render_diff})"
+        );
+
+        // 4. Streaming + PCM (compressionFormat=0) stays PCM16 to preserve Unity negative-pitch
+        //    and GetData/SetData guarantees.
+        let _ = import_audio_into(&s, 4, guid_stream_pcm).unwrap();
+        assert!(load_audio_clip_data_into(&s, 4).unwrap());
+        assert_eq!(s.audio.clip_memory(), (4, expected_i16_bytes));
+
+        // 5. Scene prefetch must NOT buffer PCM for CompressedInMemory or Streaming clips, while
+        //    DecompressOnLoad + preloadAudioData prefetches compact PCM16.
+        let (generation, cancel) = s
+            .scene_prefetch
+            .lock_or_recover()
+            .begin_generation_with_token();
+        for (name, expect_prefetched) in [
+            ("decomp.ogg", true),
+            ("comp.ogg", false),
+            ("stream.ogg", false),
+        ] {
+            let file = assets.join(name);
+            let meta = assets.join(format!("{name}.meta"));
+            super::super::prefetch_audio_clip(&s, generation, &cancel, &importer, &file, &meta);
+            let key = s.imports.entry_key(&importer, &file, &meta).unwrap();
+            let has_pcm = s.scene_prefetch.lock_or_recover().contains_audio_pcm(&key);
+            assert_eq!(
+                has_pcm, expect_prefetched,
+                "prefetch_audio_clip({name}) unexpected PCM cache state"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
