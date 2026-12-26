@@ -374,11 +374,11 @@ impl Read for ArcSliceCursor {
 
 impl Seek for ArcSliceCursor {
     fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        let len = self.data.len() as i64;
-        let next = match pos {
-            SeekFrom::Start(offset) => offset as i64,
-            SeekFrom::End(offset) => len.saturating_add(offset),
-            SeekFrom::Current(offset) => (self.pos as i64).saturating_add(offset),
+        let len = self.data.len() as i128;
+        let next: i128 = match pos {
+            SeekFrom::Start(offset) => i128::from(offset),
+            SeekFrom::End(offset) => len + i128::from(offset),
+            SeekFrom::Current(offset) => (self.pos as i128) + i128::from(offset),
         };
         if next < 0 {
             return Err(std::io::Error::new(
@@ -386,7 +386,7 @@ impl Seek for ArcSliceCursor {
                 "seek before start of audio slice",
             ));
         }
-        self.pos = (next as usize).min(self.data.len());
+        self.pos = next.min(len) as usize;
         Ok(self.pos as u64)
     }
 }
@@ -567,19 +567,25 @@ impl AudioStreamDecoder {
         } else {
             0
         };
-        // Symphonia 0.6.1's RIFF/WAV demuxer computes `seek_pos = data_start + actual_ts * block_size`,
-        // which treats ADPCM block byte size as bytes-per-frame and seeks past EOF.
-        let broken_container_seek = matches!(
-            params.codec,
-            CODEC_ID_ADPCM_IMA_WAV
-                | CODEC_ID_ADPCM_MS
-                | CODEC_ID_ADPCM_G722
-                | CODEC_ID_ADPCM_G726
-                | CODEC_ID_ADPCM_G726LE
-                | CODEC_ID_ADPCM_IMA_QT
-        );
         let channels = params.channels.as_ref().map(|c| c.count());
         let sample_rate = params.sample_rate;
+        let non_sample_time_base = match (track.time_base, sample_rate) {
+            (Some(tb), Some(sr)) => tb.numer.get() != 1 || tb.denom.get() != sr,
+            _ => false,
+        };
+        // Symphonia 0.6.1's RIFF/WAV demuxer computes `seek_pos = data_start + actual_ts * block_size`,
+        // which treats ADPCM block byte size as bytes-per-frame and seeks past EOF. Also fall back
+        // to reopen+skip if a container uses a non-sample-rate time base.
+        let broken_container_seek = non_sample_time_base
+            || matches!(
+                params.codec,
+                CODEC_ID_ADPCM_IMA_WAV
+                    | CODEC_ID_ADPCM_MS
+                    | CODEC_ID_ADPCM_G722
+                    | CODEC_ID_ADPCM_G726
+                    | CODEC_ID_ADPCM_G726LE
+                    | CODEC_ID_ADPCM_IMA_QT
+            );
         let decoder = symphonia::default::get_codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .map_err(|e| anyhow!("unsupported audio codec: {e}"))?;
@@ -653,10 +659,12 @@ impl AudioStreamDecoder {
             self.skip_frames = frame;
             return Ok(());
         }
-        let target_ts = self.start_ts.saturating_add(frame as i64);
-        let seek_ts = self
+        let target_ts = self
             .start_ts
-            .saturating_add(frame.saturating_sub(self.seek_preroll_frames) as i64);
+            .saturating_add(i64::try_from(frame).unwrap_or(i64::MAX));
+        let seek_ts = self.start_ts.saturating_add(
+            i64::try_from(frame.saturating_sub(self.seek_preroll_frames)).unwrap_or(i64::MAX),
+        );
         match self.format.seek(
             SeekMode::Accurate,
             SeekTo::Timestamp {
@@ -746,14 +754,17 @@ impl AudioStreamDecoder {
                 Ok(buffer) => {
                     let spec = buffer.spec();
                     let src_ch = spec.channels().count();
+                    if src_ch == 0 {
+                        continue;
+                    }
                     if self.source_channels == 0 {
                         self.source_channels = src_ch;
+                    } else if src_ch != self.source_channels {
+                        self.skip_frames = self.skip_frames.saturating_sub(buffer.frames());
+                        continue;
                     }
                     if self.sample_rate == 0 {
                         self.sample_rate = spec.rate();
-                    }
-                    if src_ch == 0 {
-                        continue;
                     }
                     buffer.copy_to_vec_interleaved(&mut self.packet_scratch);
                     let decoded_frames = self.packet_scratch.len() / src_ch;
@@ -782,7 +793,8 @@ impl AudioStreamDecoder {
                     }
                 }
                 Err(SymphoniaError::DecodeError(_)) => {
-                    self.skip_frames = self.skip_frames.saturating_sub(packet.dur.get() as usize);
+                    let dur = usize::try_from(packet.dur.get()).unwrap_or(usize::MAX);
+                    self.skip_frames = self.skip_frames.saturating_sub(dur);
                     continue;
                 }
                 Err(_) => {
@@ -1553,5 +1565,34 @@ AudioImporter:
         assert!(!header.settings.sample.preload_audio_data);
         assert!(header.settings.ambisonic);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arc_slice_cursor_seek_clamps_and_handles_large_offsets_without_truncation() {
+        let mut cursor = ArcSliceCursor {
+            data: Arc::from([1u8, 2, 3, 4, 5, 6, 7, 8]),
+            pos: 0,
+        };
+        assert_eq!(cursor.seek(SeekFrom::Start(u64::MAX)).unwrap(), 8);
+        assert_eq!(cursor.seek(SeekFrom::Start(3)).unwrap(), 3);
+        assert_eq!(cursor.seek(SeekFrom::Current(i64::MAX)).unwrap(), 8);
+        assert_eq!(cursor.seek(SeekFrom::End(-2)).unwrap(), 6);
+        assert!(cursor.seek(SeekFrom::End(i64::MIN)).is_err());
+        assert!(cursor.seek(SeekFrom::Current(-100)).is_err());
+    }
+
+    #[test]
+    fn audio_stream_decoder_rejects_empty_and_corrupt_inputs() {
+        let empty = AudioStreamBacking::Bytes {
+            data: Arc::from([] as [u8; 0]),
+            extension: Some("wav".into()),
+        };
+        assert!(AudioStreamDecoder::open(empty, false).is_err());
+
+        let corrupt = AudioStreamBacking::Bytes {
+            data: Arc::from(b"not-a-valid-audio-file".as_slice()),
+            extension: Some("ogg".into()),
+        };
+        assert!(AudioStreamDecoder::open(corrupt, false).is_err());
     }
 }

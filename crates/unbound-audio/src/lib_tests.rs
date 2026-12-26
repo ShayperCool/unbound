@@ -2790,3 +2790,163 @@ fn compressed_clip_data_releases_clip_store_lock_before_decoding() {
         assert!((buf[f * 2 + 1] - samples[(64 + f) * 2 + 1]).abs() < 1e-6);
     }
 }
+
+#[test]
+fn compressed_stream_non_rt_async_catches_up_past_full_ring_without_circular_wait() {
+    let frames = 65_536usize;
+    let channels = 2usize;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let v = ((i as f32 * 0.001).sin()) * 0.5;
+        samples.push(v);
+        samples.push(-v * 0.5);
+    }
+    let source = RtTestCompressedSource {
+        samples: samples.clone().into(),
+        channels,
+        resident_bytes: 4096,
+    };
+    let worker = mixer::DecodeWorker::spawn().unwrap();
+    let mut stream =
+        mixer::CompressedStream::new_async(&source, channels, frames, 0, false, &worker).unwrap();
+
+    // Jump > 2 full SPSC rings ahead of `read_pos == 0` in non-RT mode (simulating offline
+    // `AudioRenderer` capture or virtual fallback after an RT underrun). Must advance `read_pos`
+    // cleanly instead of hitting the 2 s worker wait deadline.
+    let target = (mixer::COMPRESSED_RING_FRAMES as u64) * 2 + 123;
+    let start = std::time::Instant::now();
+    stream.ensure(target + 1, false, false);
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "non-RT catch-up stalled for {elapsed:?} (circular wait on full SPSC ring)"
+    );
+    let (l0, r0) = stream.frame(target);
+    let (l1, r1) = stream.frame(target + 1);
+    let idx0 = (target as usize) * channels;
+    let idx1 = ((target + 1) as usize) * channels;
+    assert!(
+        (l0 - samples[idx0]).abs() < 1e-6,
+        "l0={l0} vs {}",
+        samples[idx0]
+    );
+    assert!(
+        (r0 - samples[idx0 + 1]).abs() < 1e-6,
+        "r0={r0} vs {}",
+        samples[idx0 + 1]
+    );
+    assert!(
+        (l1 - samples[idx1]).abs() < 1e-6,
+        "l1={l1} vs {}",
+        samples[idx1]
+    );
+    assert!(
+        (r1 - samples[idx1 + 1]).abs() < 1e-6,
+        "r1={r1} vs {}",
+        samples[idx1 + 1]
+    );
+}
+
+#[test]
+fn short_looping_compressed_clip_prefills_wraps_with_zero_first_block_underrun() {
+    let frames = 256usize;
+    let channels = 2usize;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let phase = (i as f32 / frames as f32) * std::f32::consts::TAU;
+        let v = 0.25 + 0.5 * phase.sin();
+        samples.push(v);
+        samples.push(-v);
+    }
+    let source = RtTestCompressedSource {
+        samples: samples.clone().into(),
+        channels,
+        resident_bytes: 256,
+    };
+
+    // 1. Verify `prepare_for_worker(..., looping = true)` synchronously prefills wrapped loops
+    //    (4096 frames = 16 full loops of a 256-frame clip) before any background worker runs.
+    let (ring, _state) =
+        mixer::CompressedStream::prepare_for_worker(&source, channels, frames, 0, true).unwrap();
+    let _ = ring;
+
+    // 2. Verify an RT 1024-frame first block (4 wraps) matches an uncompressed PCM reference
+    //    engine sample-for-sample with audible output across every wrap.
+    let settings = ProjectAudioSettings {
+        sample_rate: 48_000,
+        dsp_buffer_size: 1024,
+        ..Default::default()
+    };
+    let engine_comp = Engine::new(settings.clone(), false);
+    let engine_ref = Engine::new(settings, false);
+    for eng in [&engine_comp, &engine_ref] {
+        eng.mixer().discard_output = false;
+        eng.has_device_flag.store(true, Ordering::Release);
+    }
+    engine_comp.add_clip_compressed(
+        1,
+        Clip::unloaded(channels, 48_000, frames),
+        Arc::new(source),
+    );
+    engine_ref.add_clip(1, Clip::new(channels, 48_000, samples));
+
+    let mut render_comp = engine_comp.build_render_fn();
+    let mut render_ref = engine_ref.build_render_fn();
+    let frame_pkt = AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    };
+    let mut warmup = vec![0.0f32; 1024 * 2];
+    for (eng, render) in [
+        (&engine_comp, &mut render_comp),
+        (&engine_ref, &mut render_ref),
+    ] {
+        let _ = eng.frame(&frame_pkt);
+        render(&mut warmup, 2);
+        eng.update_source(
+            9,
+            SourceParams {
+                clip: 1,
+                volume: 1.0,
+                pitch: 1.0,
+                flags: source_flags::LOOP,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            eng.source_command(
+                9,
+                AudioSourceCommand {
+                    kind: command::PLAY,
+                    ..Default::default()
+                },
+            ),
+            1
+        );
+        let _ = eng.frame(&frame_pkt);
+    }
+
+    let mut out_comp = vec![0.0f32; 1024 * 2];
+    let mut out_ref = vec![0.0f32; 1024 * 2];
+    render_comp(&mut out_comp, 2);
+    render_ref(&mut out_ref, 2);
+
+    let max_diff = out_comp
+        .iter()
+        .zip(&out_ref)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        max_diff < 1e-5,
+        "first-block short-loop RT output diverged from PCM reference (max_diff={max_diff})"
+    );
+    for wrap in 0..4 {
+        let slice = &out_comp[wrap * frames * 2..(wrap + 1) * frames * 2];
+        let peak = slice.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+        assert!(
+            peak > 0.5,
+            "wrap {wrap} in first RT block underran (peak={peak})"
+        );
+    }
+}

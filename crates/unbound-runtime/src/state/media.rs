@@ -217,9 +217,9 @@ pub(super) fn audio_clip_info_from_header(
     use unbound_assets::audio::LoadType;
     let settings = &header.settings;
     crate::audio::protocol::AudioClipInfo {
-        frames: header.frames as i32,
-        channels: header.channels as i32,
-        frequency: header.sample_rate as i32,
+        frames: header.frames.min(i32::MAX as usize) as i32,
+        channels: i32::from(header.channels),
+        frequency: header.sample_rate.min(i32::MAX as u32) as i32,
         load_type: match settings.sample.load_type {
             LoadType::DecompressOnLoad => 0,
             LoadType::CompressedInMemory => 1,
@@ -256,15 +256,15 @@ fn try_open_compressed_source(
             path: file.to_path_buf(),
         },
         LoadType::CompressedInMemory => {
-            let pcm16_bytes = expected_frames
-                .saturating_mul(expected_channels.max(1))
-                .saturating_mul(std::mem::size_of::<i16>());
-            let file_len = std::fs::metadata(file).ok()?.len() as usize;
+            let pcm16_bytes = (expected_frames as u64)
+                .saturating_mul(expected_channels.max(1) as u64)
+                .saturating_mul(std::mem::size_of::<i16>() as u64);
+            let file_len = std::fs::metadata(file).ok()?.len();
             if file_len == 0 || file_len >= pcm16_bytes {
                 return None;
             }
             let raw: Arc<[u8]> = std::fs::read(file).ok()?.into();
-            if raw.is_empty() || raw.len() >= pcm16_bytes {
+            if raw.is_empty() || (raw.len() as u64) >= pcm16_bytes {
                 return None;
             }
             let extension = file
@@ -465,6 +465,7 @@ pub(super) fn load_audio_clip_data_into(s: &RuntimeState, handle: u64) -> Result
                 header.is_tracker,
             ))
         } else if !importer.guid_only_section
+            && !s.imports.has_settings_override(&meta)
             && let Some(info) = s.audio_meta.lock_or_recover().get(key)
             && info.load_type != 0
             && info.compression_format != 0

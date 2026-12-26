@@ -396,6 +396,7 @@ impl Mixer {
                             clip_channels.max(1),
                             clip_frames,
                             origin,
+                            source.params.flags & source_flags::LOOP != 0,
                         ) {
                             Ok(cs) => {
                                 voice.stream =
@@ -572,6 +573,7 @@ impl Mixer {
                             clip_channels.max(1),
                             clip_frames,
                             0,
+                            false,
                         ) {
                             Ok(cs) => {
                                 voice.stream = Some(Box::new(StreamState::from_compressed(0, cs)));

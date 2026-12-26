@@ -105,7 +105,7 @@ unsafe impl Send for CompressedRing {}
 unsafe impl Sync for CompressedRing {}
 
 impl CompressedRing {
-    fn new(channels: usize, clip_frames: usize, origin: usize) -> Self {
+    fn new(channels: usize, clip_frames: usize, origin: usize, looping: bool) -> Self {
         let channels = channels.max(1);
         let len = COMPRESSED_RING_FRAMES * channels;
         let mut buf = Vec::with_capacity(len);
@@ -121,7 +121,7 @@ impl CompressedRing {
             seek_target: AtomicUsize::new(origin.min(clip_frames)),
             seek_gen: AtomicU64::new(0),
             ack_gen: AtomicU64::new(0),
-            looping: AtomicBool::new(false),
+            looping: AtomicBool::new(looping),
             at_eof: AtomicBool::new(false),
             closed: AtomicBool::new(false),
         }
@@ -384,8 +384,15 @@ impl DecodeWorker {
                         }
                         !entry.ring.closed.load(Ordering::Acquire)
                     });
-                    if !any_work && !w_wake.needs_work.load(Ordering::SeqCst) {
-                        std::thread::park_timeout(Duration::from_millis(2));
+                    if !any_work
+                        && !w_shutdown.load(Ordering::Acquire)
+                        && !w_wake.needs_work.load(Ordering::SeqCst)
+                    {
+                        if active.is_empty() {
+                            std::thread::park();
+                        } else {
+                            std::thread::park_timeout(Duration::from_millis(50));
+                        }
                     }
                 }
             })?;
@@ -454,9 +461,10 @@ impl CompressedStream {
         channels: usize,
         clip_frames: usize,
         origin: usize,
+        looping: bool,
     ) -> Result<Self> {
         let decoder = source.open_decoder()?;
-        let ring = Arc::new(CompressedRing::new(channels, clip_frames, origin));
+        let ring = Arc::new(CompressedRing::new(channels, clip_frames, origin, looping));
         let mut state = Box::new(CompressedDecoderState::new(
             decoder,
             channels,
@@ -476,30 +484,63 @@ impl CompressedStream {
         })
     }
 
-    /// Creates a compressed stream pre-filled on the calling thread and registered with `worker`
-    /// so the real-time audio thread performs zero allocations, zero locks, and zero decoding.
-    pub(crate) fn new_async(
+    /// Opens a decoder and pre-fills [`PREFILL_FRAMES`] on the calling thread *before* acquiring
+    /// the [`DecodeWorker`] lock so blocking disk I/O never stalls other audio control calls.
+    pub(crate) fn prepare_for_worker(
         source: &dyn CompressedClipSource,
         channels: usize,
         clip_frames: usize,
         origin: usize,
-        worker: &DecodeWorker,
-    ) -> Result<Self> {
+        looping: bool,
+    ) -> Result<(Arc<CompressedRing>, CompressedDecoderState)> {
         let decoder = source.open_decoder()?;
-        let ring = Arc::new(CompressedRing::new(channels, clip_frames, origin));
+        let ring = Arc::new(CompressedRing::new(channels, clip_frames, origin, looping));
         let mut state = CompressedDecoderState::new(decoder, channels, clip_frames, origin);
         state.pump(&ring, PREFILL_FRAMES);
+        Ok((ring, state))
+    }
+
+    /// Registers a pre-filled ring and decoder state with `worker` so the real-time audio thread
+    /// performs zero allocations, zero locks, and zero decoding.
+    pub(crate) fn from_prepared_worker(
+        ring: Arc<CompressedRing>,
+        state: CompressedDecoderState,
+        origin: usize,
+        worker: &DecodeWorker,
+    ) -> Self {
         let cached_write = ring.write_pos.load(Ordering::Acquire);
+        let initial_origin = origin.min(ring.clip_frames);
         let wake = worker.register(ring.clone(), state);
-        Ok(Self {
+        Self {
             ring,
             inline_decoder: None,
             wake: Some(wake),
             local_gen: 0,
             cached_write,
-            initial_origin: origin.min(clip_frames),
+            initial_origin,
             fresh_prefilled: true,
-        })
+        }
+    }
+
+    /// Creates a compressed stream pre-filled on the calling thread and registered with `worker`
+    /// so the real-time audio thread performs zero allocations, zero locks, and zero decoding.
+    #[cfg(test)]
+    pub(crate) fn new_async(
+        source: &dyn CompressedClipSource,
+        channels: usize,
+        clip_frames: usize,
+        origin: usize,
+        looping: bool,
+        worker: &DecodeWorker,
+    ) -> Result<Self> {
+        let (ring, state) =
+            Self::prepare_for_worker(source, channels, clip_frames, origin, looping)?;
+        Ok(Self::from_prepared_worker(ring, state, origin, worker))
+    }
+
+    #[inline]
+    pub(crate) fn is_inline(&self) -> bool {
+        self.inline_decoder.is_some()
     }
 
     /// Transfers an inline decoder to `worker` (e.g. when a hardware device opens after playback
@@ -511,10 +552,14 @@ impl CompressedStream {
         }
     }
 
-    /// Marks the stream closed so any background worker stops decoding immediately. Safe on RT.
+    /// Marks the stream closed so any background worker stops decoding and reaps the entry
+    /// promptly. Wait-free and zero-allocation (safe on RT).
     #[inline]
     pub(crate) fn mark_closed(&self) {
         self.ring.closed.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            wake.wake();
+        }
     }
 
     /// Requests a wait-free, zero-allocation seek to `origin`.
@@ -539,9 +584,12 @@ impl CompressedStream {
     /// Waits deterministically (off the RT thread) for `DecodeWorker` to satisfy `ready`, using a
     /// brief yield spin followed by short sleeps so slow disk reads or ADPCM/VBR seeks complete
     /// reliably during offline `AudioRenderer` capture or virtual-clock fallback.
-    fn wait_for_worker_non_rt(&self, mut ready: impl FnMut(&CompressedRing) -> bool) {
+    fn wait_for_worker_non_rt(
+        &self,
+        deadline: std::time::Instant,
+        mut ready: impl FnMut(&CompressedRing) -> bool,
+    ) {
         const SPIN_ITERS: usize = 256;
-        const DEADLINE: Duration = Duration::from_secs(2);
         for _ in 0..SPIN_ITERS {
             if ready(&self.ring) {
                 return;
@@ -551,8 +599,7 @@ impl CompressedStream {
             }
             std::thread::yield_now();
         }
-        let start = std::time::Instant::now();
-        while !ready(&self.ring) && start.elapsed() < DEADLINE {
+        while !ready(&self.ring) && std::time::Instant::now() < deadline {
             if let Some(wake) = &self.wake {
                 wake.wake();
             }
@@ -584,7 +631,17 @@ impl CompressedStream {
                     }
                 }
                 self.cached_write = self.ring.write_pos.load(Ordering::Acquire);
+                let min_read = upto.saturating_sub((COMPRESSED_RING_FRAMES - 1) as u64);
                 while self.cached_write <= upto {
+                    let read = self.ring.read_pos.load(Ordering::Relaxed);
+                    if upto >= read.saturating_add(COMPRESSED_RING_FRAMES as u64)
+                        && self.cached_write > read
+                    {
+                        let target_read = self.cached_write.min(min_read);
+                        if target_read > read {
+                            self.ring.read_pos.store(target_read, Ordering::Release);
+                        }
+                    }
                     let before = self.cached_write;
                     if !decoder.pump(&self.ring, DECODE_CHUNK_FRAMES) {
                         break;
@@ -607,7 +664,8 @@ impl CompressedStream {
                 return;
             }
             let local_gen = self.local_gen;
-            self.wait_for_worker_non_rt(|ring| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            self.wait_for_worker_non_rt(deadline, |ring| {
                 ring.ack_gen.load(Ordering::Acquire) == local_gen
                     || ring.closed.load(Ordering::Acquire)
             });
@@ -616,15 +674,49 @@ impl CompressedStream {
                 return;
             }
         }
-        let write = self.ring.write_pos.load(Ordering::Acquire);
+        let mut write = self.ring.write_pos.load(Ordering::Acquire);
         self.cached_write = write;
         if !rt_nonblocking && write <= upto {
-            self.wait_for_worker_non_rt(|ring| {
-                ring.write_pos.load(Ordering::Acquire) > upto
-                    || (!looping && ring.at_eof.load(Ordering::Acquire))
-                    || ring.closed.load(Ordering::Acquire)
-            });
-            self.cached_write = self.ring.write_pos.load(Ordering::Acquire);
+            // Advance `read_pos` whenever `upto` is at or beyond `read_pos + COMPRESSED_RING_FRAMES`
+            // (e.g. after an RT underrun before offline capture or virtual fallback) so the worker
+            // is never blocked on a full SPSC ring while this consumer waits for `write_pos > upto`.
+            let min_read = upto.saturating_sub((COMPRESSED_RING_FRAMES - 1) as u64);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while write <= upto {
+                if (!looping && self.ring.at_eof.load(Ordering::Acquire))
+                    || self.ring.closed.load(Ordering::Acquire)
+                    || std::time::Instant::now() >= deadline
+                {
+                    break;
+                }
+                let mut read = self.ring.read_pos.load(Ordering::Relaxed);
+                if upto >= read.saturating_add(COMPRESSED_RING_FRAMES as u64) && write > read {
+                    let target_read = write.min(min_read);
+                    if target_read > read {
+                        self.ring.read_pos.store(target_read, Ordering::Release);
+                        read = target_read;
+                        if let Some(wake) = &self.wake {
+                            wake.wake();
+                        }
+                    }
+                }
+                let ring_full_limit = read.saturating_add(COMPRESSED_RING_FRAMES as u64);
+                let prev_write = write;
+                self.wait_for_worker_non_rt(deadline, |ring| {
+                    let w = ring.write_pos.load(Ordering::Acquire);
+                    w > upto
+                        || (w > prev_write && w >= ring_full_limit)
+                        || (!looping && ring.at_eof.load(Ordering::Acquire))
+                        || ring.closed.load(Ordering::Acquire)
+                });
+                write = self.ring.write_pos.load(Ordering::Acquire);
+                if write == prev_write
+                    && (upto < read.saturating_add(COMPRESSED_RING_FRAMES as u64) || write <= read)
+                {
+                    break;
+                }
+            }
+            self.cached_write = write;
             return;
         }
         let read = self.ring.read_pos.load(Ordering::Relaxed);
@@ -690,6 +782,6 @@ impl CompressedStream {
 
 impl Drop for CompressedStream {
     fn drop(&mut self) {
-        self.ring.closed.store(true, Ordering::Release);
+        self.mark_closed();
     }
 }

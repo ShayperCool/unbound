@@ -1328,6 +1328,21 @@ impl Engine {
         Ok(())
     }
 
+    fn attach_inline_compressed_voices(&self, mixer: &mut Mixer) {
+        if !mixer.has_inline_compressed_voices() {
+            return;
+        }
+        let mut guard = self.decode_worker.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none()
+            && let Ok(worker) = DecodeWorker::spawn()
+        {
+            *guard = Some(worker);
+        }
+        if let Some(worker) = guard.as_ref() {
+            mixer.attach_decode_worker(worker);
+        }
+    }
+
     /// Opens the hardware output device via the registered [`DeviceOpener`] if one is not already
     /// open, preserving active voices unless the hardware sample rate or channel layout changed.
     pub fn open_device_if_needed(&self) -> bool {
@@ -1344,28 +1359,12 @@ impl Engine {
         let requested = *self.configuration.lock().unwrap_or_else(|e| e.into_inner());
         let buffer = self.output_rules.buffer_size(requested.dsp_buffer_size);
         let wanted = (requested.sample_rate > 0).then_some(requested.sample_rate);
-        let has_compressed = !self
-            .clip_store
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clip_compressed
-            .is_empty();
         {
             // Clear discard_output before opening so the first RT callback does not drop output,
             // and move any playing inline compressed decoders to the async decode worker.
             let mut mixer = self.mixer();
             mixer.discard_output = false;
-            if has_compressed {
-                let mut guard = self.decode_worker.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_none()
-                    && let Ok(worker) = DecodeWorker::spawn()
-                {
-                    *guard = Some(worker);
-                }
-                if let Some(worker) = guard.as_ref() {
-                    mixer.attach_decode_worker(worker);
-                }
-            }
+            self.attach_inline_compressed_voices(&mut mixer);
         }
         let render = self.build_render_fn();
         match opener.open(wanted, buffer, render) {
@@ -1375,6 +1374,7 @@ impl Engine {
                 tracing::info!("audio output: {} at {rate} Hz", opened.name());
                 {
                     let mut mixer = self.mixer();
+                    self.attach_inline_compressed_voices(&mut mixer);
                     let next_cfg = self.mixer_config(requested, rate, Some(channels));
                     if mixer.config.sample_rate != next_cfg.sample_rate
                         || mixer.config.speaker_mode != next_cfg.speaker_mode
@@ -2269,23 +2269,28 @@ impl Engine {
                     } else {
                         0
                     };
-                    let mut worker_guard =
-                        self.decode_worker.lock().unwrap_or_else(|e| e.into_inner());
-                    if worker_guard.is_none()
-                        && let Ok(worker) = DecodeWorker::spawn()
-                    {
-                        *worker_guard = Some(worker);
-                    }
-                    if let Some(worker) = worker_guard.as_ref()
-                        && let Ok(cs) = CompressedStream::new_async(
-                            src.as_ref(),
-                            clip_channels.max(1),
-                            clip_frames,
-                            origin,
-                            worker,
-                        )
-                    {
-                        prepared_stream = Some(Box::new(StreamState::from_compressed(origin, cs)));
+                    let initial_looping = cmd.kind == command::PLAY
+                        && (admission_params.flags & source_flags::LOOP != 0);
+                    if let Ok((ring, state)) = CompressedStream::prepare_for_worker(
+                        src.as_ref(),
+                        clip_channels.max(1),
+                        clip_frames,
+                        origin,
+                        initial_looping,
+                    ) {
+                        let mut worker_guard =
+                            self.decode_worker.lock().unwrap_or_else(|e| e.into_inner());
+                        if worker_guard.is_none()
+                            && let Ok(worker) = DecodeWorker::spawn()
+                        {
+                            *worker_guard = Some(worker);
+                        }
+                        if let Some(worker) = worker_guard.as_ref() {
+                            let cs =
+                                CompressedStream::from_prepared_worker(ring, state, origin, worker);
+                            prepared_stream =
+                                Some(Box::new(StreamState::from_compressed(origin, cs)));
+                        }
                     }
                 }
                 if cmd.kind == command::PLAY {

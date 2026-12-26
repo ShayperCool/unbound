@@ -221,6 +221,13 @@ impl StreamState {
     }
 
     #[inline]
+    pub(crate) fn has_inline_compressed(&self) -> bool {
+        self.compressed
+            .as_ref()
+            .is_some_and(CompressedStream::is_inline)
+    }
+
+    #[inline]
     pub(crate) fn mark_closed(&self) {
         if let Some(compressed) = &self.compressed {
             compressed.mark_closed();
@@ -1000,6 +1007,18 @@ impl Mixer {
             .write()
             .unwrap_or_else(|e| e.into_inner())
             .unload_clip_samples_unchecked(handle)
+    }
+
+    /// Returns whether any active voice currently holds an inline compressed decoder.
+    pub(crate) fn has_inline_compressed_voices(&self) -> bool {
+        self.sources.values().any(|source| {
+            source.main.iter().chain(&source.one_shots).any(|voice| {
+                voice
+                    .stream
+                    .as_deref()
+                    .is_some_and(StreamState::has_inline_compressed)
+            })
+        })
     }
 
     /// Moves any currently playing inline compressed voice decoders to `worker` (used before

@@ -42,6 +42,8 @@ pub use clip::{
     prepare_clip_pcm, prepare_clip_pcm_compact,
 };
 pub(crate) use clip::{StreamState, decode_compressed_clip_data};
+#[cfg(test)]
+pub(crate) use compressed::COMPRESSED_RING_FRAMES;
 pub use compressed::{CompressedClipSource, CompressedDecoder};
 pub(crate) use compressed::{CompressedStream, DecodeWorker};
 pub use routing::Group;
