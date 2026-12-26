@@ -436,22 +436,29 @@ impl SurgicalSync {
             fs::create_dir_all(&parent)?;
         }
 
-        // 2c. Write changed files in parallel when no planned file path is also an ancestor
-        //     directory of another planned file (checking all ancestor prefixes handles
-        //     non-adjacent ASCII ordering such as `["a", "a.txt", "a/b"]` where `'.' < '/'`).
-        let mut ancestor_dirs: BTreeSet<&str> = BTreeSet::new();
+        // 2c. Write changed files in parallel when no planned file path collides (case-insensitively,
+        //     for APFS/NTFS safety) with another planned file or with an ancestor directory of
+        //     another planned file (checking all ancestor prefixes handles non-adjacent ASCII
+        //     ordering such as `["a", "a.txt", "a/b"]` where `'.' < '/'`).
+        let mut lower_targets: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(to_write.len());
+        let mut has_case_duplicate = false;
+        let mut ancestor_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
         for (rel, _, _, _) in &to_write {
-            let mut cur = rel.as_str();
+            let lower = rel.to_ascii_lowercase();
+            if !lower_targets.insert(lower.clone()) {
+                has_case_duplicate = true;
+            }
+            let mut cur = lower.as_str();
             while let Some((parent, _)) = cur.rsplit_once('/') {
-                if !ancestor_dirs.insert(parent) {
+                if !ancestor_dirs.insert(parent.to_string()) {
                     break;
                 }
                 cur = parent;
             }
         }
-        let has_prefix_collision = to_write
-            .iter()
-            .any(|(rel, _, _, _)| ancestor_dirs.contains(rel.as_str()));
+        let has_parallel_hazard =
+            has_case_duplicate || lower_targets.iter().any(|l| ancestor_dirs.contains(l));
         let write_one = |(rel, src, hash, len): (String, PlannedSource, String, u64)| {
             let dest = root_ref.join(&rel);
             match src {
@@ -474,7 +481,7 @@ impl SurgicalSync {
             ))
         };
         let written_records: Vec<Result<(String, FileRecord)>> =
-            if !has_prefix_collision && to_write.len() >= 2 {
+            if !has_parallel_hazard && to_write.len() >= 2 {
                 to_write.into_par_iter().map(write_one).collect()
             } else {
                 to_write.into_iter().map(write_one).collect()

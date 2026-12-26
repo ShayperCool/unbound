@@ -310,7 +310,7 @@ const PRUNEABLE_OPTIONAL_UNITY_MODULES: &[&str] = &[
 ];
 
 /// Returns `true` if `name` is an eligible managed `.dll` for release Android payloads,
-/// rejecting debug symbols (`.pdb`, `.mdb`, `.dbg`), XML documentation (`.xml`), and other
+/// rejecting debug info (`.pdb`, `.mdb`, `.dbg`), XML documentation (`.xml`), and other
 /// non-assembly sidecars.
 pub fn is_release_managed_dll_name(name: &str) -> bool {
     std::path::Path::new(name)
@@ -484,34 +484,16 @@ pub fn pe_has_ready_to_run(data: &[u8]) -> bool {
 /// into memory. Reads only the DOS/PE/section headers and the 72-byte CLI header.
 pub fn file_has_ready_to_run(path: &std::path::Path) -> std::io::Result<bool> {
     use std::io::{Read, Seek, SeekFrom};
+    const MAX_PE_HEADER_SCAN: usize = 256 * 1024;
     let mut f = fs::File::open(path)?;
-    let mut hdr = vec![0u8; 4096];
-    let mut n = 0usize;
-    while n < hdr.len() {
-        match f.read(&mut hdr[n..]) {
-            Ok(0) => break,
-            Ok(k) => n += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+    let mut hdr = Vec::with_capacity(4096);
+    let extend_to = |f: &mut fs::File, hdr: &mut Vec<u8>, target: usize| -> std::io::Result<()> {
+        if target <= hdr.len() || target > MAX_PE_HEADER_SCAN {
+            return Ok(());
         }
-    }
-    hdr.truncate(n);
-    // If headers extend beyond 4 KiB (unusual large stub/section table), fall back to reading up
-    // to the end of the section table.
-    let pe_end_needed = le_u32(&hdr, 60)
-        .map(|v| v as usize)
-        .and_then(|pe| {
-            let n_sec = le_u16(&hdr, pe.checked_add(6)?)? as usize;
-            let opt_sz = le_u16(&hdr, pe.checked_add(20)?)? as usize;
-            pe.checked_add(24)?
-                .checked_add(opt_sz)?
-                .checked_add(n_sec.checked_mul(40)?)
-        })
-        .unwrap_or(0);
-    if pe_end_needed > hdr.len() && pe_end_needed <= 256 * 1024 {
-        hdr.resize(pe_end_needed, 0);
-        f.seek(SeekFrom::Start(n as u64))?;
-        while n < hdr.len() {
+        let mut n = hdr.len();
+        hdr.resize(target, 0);
+        while n < target {
             match f.read(&mut hdr[n..]) {
                 Ok(0) => break,
                 Ok(k) => n += k,
@@ -520,6 +502,23 @@ pub fn file_has_ready_to_run(path: &std::path::Path) -> std::io::Result<bool> {
             }
         }
         hdr.truncate(n);
+        Ok(())
+    };
+    extend_to(&mut f, &mut hdr, 4096)?;
+    // If an unusually large DOS stub places `e_lfanew` past 4 KiB, extend through the 24-byte
+    // PE/COFF header first so `n_sec` and `opt_sz` can be read before sizing the section table.
+    if let Some(pe) = le_u32(&hdr, 60).map(|v| v as usize) {
+        if let Some(coff_end) = pe.checked_add(24) {
+            extend_to(&mut f, &mut hdr, coff_end)?;
+        }
+        if let Some(pe_end_needed) = le_u16(&hdr, pe.saturating_add(6)).and_then(|n_sec| {
+            let opt_sz = le_u16(&hdr, pe.checked_add(20)?)? as usize;
+            pe.checked_add(24)?
+                .checked_add(opt_sz)?
+                .checked_add((n_sec as usize).checked_mul(40)?)
+        }) {
+            extend_to(&mut f, &mut hdr, pe_end_needed)?;
+        }
     }
     let Some((cli_off, cli_sz, _)) = parse_pe_cli_header_location_from_headers(&hdr) else {
         return Ok(false);
@@ -1030,8 +1029,18 @@ fn extract_custom_attr_type_refs(
         }
         return;
     }
-    // Fallback for blobs with primitive fixed arguments (e.g. `(int, Type)` or `(bool, string)`).
-    extract_type_refs_from_slice(bytes, asm_out, type_out);
+    // Fallback for blobs with primitive fixed arguments (e.g. `(int, Type)` or `(bool, string)`),
+    // enum named arguments, boxed `object`s, or `SZARRAY` payloads: locate every valid ECMA-335
+    // `SerString` inside `bytes` so length-prefix bytes (e.g. `0x2E == '.'` for a 46-byte string
+    // or `0x66 == 'f'` for a 102-byte string) are stripped before type extraction.
+    for pos in 0..bytes.len() {
+        if let Some((s, _)) = read_ser_string(bytes, pos)
+            && s.len() >= 3
+            && s.as_bytes().contains(&b',')
+        {
+            extract_type_refs_from_slice(s.as_bytes(), asm_out, type_out);
+        }
+    }
 }
 
 fn try_parse_ser_strings_exact(bytes: &[u8]) -> Option<Vec<&str>> {
@@ -1219,6 +1228,12 @@ fn is_pruneable_optional_unity_module(stem: &str) -> bool {
     PRUNEABLE_OPTIONAL_UNITY_MODULES.contains(&stem)
 }
 
+fn is_protected_unity_facade(stem: &str) -> bool {
+    is_unbound_host_assembly(stem)
+        || is_core_unity_module(stem)
+        || (stem.starts_with("unityengine.") && !is_pruneable_optional_unity_module(stem))
+}
+
 fn stem_lower(name: &str) -> String {
     let trimmed = name
         .strip_suffix(".dll")
@@ -1378,13 +1393,18 @@ pub fn compute_reachable_managed_assemblies_with_roots(
     for stem in &game_stems {
         needed_assemblies.insert(stem.clone());
     }
-    // 2. All Unbound host / core engine assemblies in BOTH `managed_dlls` and `facade_dlls` are
-    //    unconditional roots (including `UnityEngine.dll`, `UnityEngine.CoreModule.dll`,
-    //    `UnityEngine.SharedInternalsModule.dll`, `UnityEngine.AndroidJNIModule.dll`, and
-    //    `Unbound.*`).
-    for (name, _) in managed_dlls.iter().chain(facade_dlls.iter()) {
+    // 2. All Unbound host / core engine assemblies in `managed_dlls` and all protected Unity
+    //    facades (including non-allow-listed `UnityEngine.*` modules) in `facade_dlls` are
+    //    unconditional roots so their own dependencies are also traversed in the fixpoint loop.
+    for (name, _) in managed_dlls {
         let stem = stem_lower(name);
         if is_unbound_host_assembly(&stem) || is_core_unity_module(&stem) {
+            needed_assemblies.insert(stem);
+        }
+    }
+    for (name, _) in facade_dlls {
+        let stem = stem_lower(name);
+        if is_protected_unity_facade(&stem) {
             needed_assemblies.insert(stem);
         }
     }
@@ -1589,10 +1609,7 @@ pub fn compute_reachable_managed_assemblies_with_roots(
     let mut pruned_facades = Vec::new();
     for (name, path) in facade_dlls {
         let stem = stem_lower(name);
-        let protected_unity_module = is_unbound_host_assembly(&stem)
-            || is_core_unity_module(&stem)
-            || (stem.starts_with("unityengine.") && !is_pruneable_optional_unity_module(&stem));
-        if protected_unity_module
+        if is_protected_unity_facade(&stem)
             || needed_assemblies.contains(&stem)
             || !by_stem.contains_key(&stem)
         {
@@ -2965,6 +2982,158 @@ mod tests {
         short_opt[pe + 20..pe + 22].copy_from_slice(&(dirs_rel as u16 + 14 * 8).to_le_bytes());
         assert!(!pe_has_ready_to_run(&short_opt));
         assert!(parse_assembly_metadata(&short_opt).is_none());
+
+        // Large DOS stub placing `e_lfanew` at 4096 (>= 4076): `file_has_ready_to_run` must extend
+        // past the initial 4 KiB header read and still match `pe_has_ready_to_run`.
+        let make_large_stub_pe = |has_r2r: bool| -> Vec<u8> {
+            let pe_off = 4096usize;
+            let opt_off = pe_off + 24;
+            let sec_off = opt_off + 224;
+            let cli_off = 0x2000usize;
+            let mut img = vec![0u8; cli_off + 0x100];
+            img[0..2].copy_from_slice(b"MZ");
+            img[60..64].copy_from_slice(&(pe_off as u32).to_le_bytes());
+            img[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+            img[pe_off + 6..pe_off + 8].copy_from_slice(&1u16.to_le_bytes());
+            img[pe_off + 20..pe_off + 22].copy_from_slice(&224u16.to_le_bytes());
+            img[opt_off..opt_off + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+            img[opt_off + 92..opt_off + 96].copy_from_slice(&16u32.to_le_bytes());
+            let dd = opt_off + 96;
+            img[dd + 14 * 8..dd + 14 * 8 + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+            img[dd + 14 * 8 + 4..dd + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
+            img[sec_off + 8..sec_off + 12].copy_from_slice(&0x100u32.to_le_bytes());
+            img[sec_off + 12..sec_off + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+            img[sec_off + 16..sec_off + 20].copy_from_slice(&0x100u32.to_le_bytes());
+            img[sec_off + 20..sec_off + 24].copy_from_slice(&(cli_off as u32).to_le_bytes());
+            img[cli_off..cli_off + 4].copy_from_slice(&72u32.to_le_bytes());
+            if has_r2r {
+                img[cli_off + 64..cli_off + 68].copy_from_slice(&0x2080u32.to_le_bytes());
+                img[cli_off + 68..cli_off + 72].copy_from_slice(&16u32.to_le_bytes());
+            }
+            img
+        };
+        let big_r2r = make_large_stub_pe(true);
+        let big_il = make_large_stub_pe(false);
+        let p_big_r2r = dir.join("big_stub_r2r.dll");
+        let p_big_il = dir.join("big_stub_il.dll");
+        fs::write(&p_big_r2r, &big_r2r).unwrap();
+        fs::write(&p_big_il, &big_il).unwrap();
+        assert!(pe_has_ready_to_run(&big_r2r));
+        assert!(file_has_ready_to_run(&p_big_r2r).unwrap());
+        assert!(!pe_has_ready_to_run(&big_il));
+        assert!(!file_has_ready_to_run(&p_big_il).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_attribute_fallback_frames_serstrings_without_length_prefix_bleed() {
+        // 1. Mixed `(int, Type)` blob with a 46-byte (`0x2E == '.'`) SerString:
+        //    previously raw scanning saw `".UnityEngine.Terrain"` and dropped the reference!
+        let terrain_ref = "UnityEngine.Terrain, UnityEngine.TerrainModule";
+        assert_eq!(terrain_ref.len(), 46);
+        assert_eq!(terrain_ref.len() as u8, b'.');
+        let mut blob_46 = vec![0x01, 0x00, 0x00, 0x00]; // i32 fixed arg = 1
+        blob_46.push(terrain_ref.len() as u8);
+        blob_46.extend_from_slice(terrain_ref.as_bytes());
+        blob_46.extend_from_slice(&[0x00, 0x00]); // NumNamed = 0
+
+        let mut asms = BTreeSet::new();
+        let mut types = BTreeMap::new();
+        extract_custom_attr_type_refs(&blob_46, &mut asms, &mut types);
+        assert!(
+            asms.contains("unityengine.terrainmodule"),
+            "46-byte (0x2E) SerString in mixed (int, Type) blob must not be dropped: {asms:?}"
+        );
+        assert!(
+            types
+                .get("unityengine.terrainmodule")
+                .is_some_and(|s| s.contains(&("UnityEngine".into(), "Terrain".into()))),
+            "46-byte SerString type must not be corrupted: {types:?}"
+        );
+
+        // 2. Mixed `(int, Type)` blob with a 102-byte (`0x66 == 'f'`) full assembly-qualified name:
+        //    previously raw scanning prefixed `'f'` onto `"System.Xml"` -> `"fSystem.Xml"`,
+        //    causing pure-facade (`netstandard.dll`) forwarding to miss!
+        let xml_ref = "System.Xml.XmlDocument, netstandard, Version=2.1.0.0, Culture=neutral, PublicKeyToken=cc7b13ffcd2ddd51";
+        assert_eq!(xml_ref.len(), 102);
+        assert_eq!(xml_ref.len() as u8, b'f');
+        let mut blob_102 = vec![0x2A, 0x00, 0x00, 0x00]; // i32 fixed arg = 42
+        blob_102.push(xml_ref.len() as u8);
+        blob_102.extend_from_slice(xml_ref.as_bytes());
+        blob_102.extend_from_slice(&[0x00, 0x00]); // NumNamed = 0
+
+        let mut asms2 = BTreeSet::new();
+        let mut types2 = BTreeMap::new();
+        extract_custom_attr_type_refs(&blob_102, &mut asms2, &mut types2);
+        assert!(asms2.contains("netstandard"));
+        assert!(
+            types2
+                .get("netstandard")
+                .is_some_and(|s| s.contains(&("System.Xml".into(), "XmlDocument".into()))),
+            "102-byte (0x66) SerString in mixed (int, Type) blob must preserve exact namespace: {types2:?}"
+        );
+
+        // 3. Control: 44-byte (`0x2C == ','`) InternalsVisibleTo string in a mixed blob still
+        //    must NOT falsely match as an assembly ref.
+        let ivt_name = "UnityEngine.UnityWebRequestAssetBundleModule";
+        assert_eq!(ivt_name.len(), 44);
+        let mut blob_ivt = vec![0x01, 0x00, 0x00, 0x00];
+        blob_ivt.push(ivt_name.len() as u8);
+        blob_ivt.extend_from_slice(ivt_name.as_bytes());
+        blob_ivt.extend_from_slice(&[0x00, 0x00]);
+        let mut asms3 = BTreeSet::new();
+        let mut types3 = BTreeMap::new();
+        extract_custom_attr_type_refs(&blob_ivt, &mut asms3, &mut types3);
+        assert!(
+            !asms3.contains("unityengine.unitywebrequestassetbundlemodule"),
+            "44-byte InternalsVisibleTo string in mixed blob must remain ignored: {asms3:?}"
+        );
+    }
+
+    #[test]
+    fn non_allowlisted_unity_facade_roots_its_dependencies_in_fixpoint() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_protected_facade_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let game = dir.join("Game.dll");
+        fs::write(&game, build_synthetic_dll(2, &[], &[], &[], false)).unwrap();
+
+        let protected_facade = dir.join("UnityEngine.CustomFutureModule.dll");
+        fs::write(
+            &protected_facade,
+            build_synthetic_dll(2, &["CustomFutureHelper"], &[], &[], false),
+        )
+        .unwrap();
+        let helper = dir.join("CustomFutureHelper.dll");
+        fs::write(&helper, build_synthetic_dll(2, &[], &[], &[], false)).unwrap();
+        let unused = dir.join("UnusedHelper.dll");
+        fs::write(&unused, build_synthetic_dll(2, &[], &[], &[], false)).unwrap();
+
+        let sel = compute_reachable_managed_assemblies_with_roots(
+            &[game],
+            &[
+                ("CustomFutureHelper.dll".into(), helper),
+                ("UnusedHelper.dll".into(), unused),
+            ],
+            &[(
+                "UnityEngine.CustomFutureModule.dll".into(),
+                protected_facade,
+            )],
+            &UnityLinkRules::default(),
+            &ManagedTrimExtraRoots::default(),
+        );
+        let kept_m: BTreeSet<&str> = sel.kept_managed.iter().map(|(n, _)| n.as_str()).collect();
+        let kept_f: BTreeSet<&str> = sel.kept_facades.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(kept_f.contains("UnityEngine.CustomFutureModule.dll"));
+        assert!(
+            kept_m.contains("CustomFutureHelper.dll"),
+            "non-allow-listed protected UnityEngine.* facade must traverse its AssemblyRefs"
+        );
+        assert!(!kept_m.contains("UnusedHelper.dll"));
 
         let _ = fs::remove_dir_all(&dir);
     }

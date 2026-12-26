@@ -2580,8 +2580,15 @@ fn stage_android_managed_runtime_from_dir_into_sync(
 
 /// Cache format version for per-DLL R2R-stripped IL-only Android `.NET` BCL assemblies.
 /// Bumped from 1 -> 2 when switching from a monolithic directory cache to per-DLL content-addressed
-/// caching (`v2-{rid}/{blake3}.dll` + `.keep`) that only strips kept R2R assemblies.
+/// caching (`v2-{rid}-{host_fp}/{blake3}.dll` + `.keep`) that only strips kept R2R assemblies.
 const ANDROID_DOTNET_IL_CACHE_VERSION: u32 = 2;
+
+fn android_il_dotnet_per_dll_cache_dir(cache_root: &Path, rid: &str, host_fp: &str) -> PathBuf {
+    let fp_short = &host_fp[..host_fp.len().min(16)];
+    cache_root.join("android-dotnet-il-cache").join(format!(
+        "v{ANDROID_DOTNET_IL_CACHE_VERSION}-{rid}-{fp_short}"
+    ))
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2682,7 +2689,7 @@ fn install_stripped_android_il_dotnet_outputs(
         let new_len = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
         if new_len > 0 && new_len < orig_len {
             let dst = per_dll_cache_dir.join(format!("{hash}.dll"));
-            android_incremental::atomic_copy_file(&out_file, &dst)?;
+            crate::incremental::publish_cache_file_atomic(&out_file, &dst)?;
             kept_dlls[idx].1 = dst;
             installed_stripped += 1;
             bytes_before = bytes_before.saturating_add(orig_len);
@@ -2692,7 +2699,7 @@ fn install_stripped_android_il_dotnet_outputs(
             // confirmed the assembly did not shrink — never poison the global cache on transient
             // failures or missing outputs.
             let keep_marker = per_dll_cache_dir.join(format!("{hash}.keep"));
-            let _ = android_incremental::atomic_write_bytes(&keep_marker, b"keep");
+            let _ = crate::incremental::write_cache_bytes_atomic(&keep_marker, b"keep");
         }
     }
     Ok((installed_stripped, bytes_before, bytes_after))
@@ -2716,9 +2723,9 @@ fn ensure_cached_android_il_dotnet_dlls(
         .ok()
         .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
 
-    let per_dll_cache_dir = unbound_project::cache_root()
-        .join("android-dotnet-il-cache")
-        .join(format!("v{ANDROID_DOTNET_IL_CACHE_VERSION}-{rid}"));
+    let host_fp = host_managed_fingerprint();
+    let per_dll_cache_dir =
+        android_il_dotnet_per_dll_cache_dir(&unbound_project::cache_root(), rid, &host_fp);
 
     let plan = plan_android_il_dotnet_cache_entries(
         &per_dll_cache_dir,
@@ -2778,6 +2785,7 @@ fn ensure_cached_android_il_dotnet_dlls(
                 "sourceDir": source_dir.to_string_lossy(),
                 "outputDir": tmp_dir.to_string_lossy(),
                 "excludeNames": exclude_names,
+                "skipExcludedCopies": true,
             }),
         )
         .context("stripping ReadyToRun native images from Android .NET BCL assemblies")?;
@@ -11492,6 +11500,27 @@ mod tests {
         .unwrap();
         assert_eq!((installed, before, after), (1, 1000, 400));
         assert_eq!(kept_fail[2].1, cache_dir.join("hash_shrunk.dll"));
+
+        // Verify distinct host managed fingerprints isolate per-DLL R2R cache directories.
+        let dir_a = android_il_dotnet_per_dll_cache_dir(
+            &root,
+            "linux-bionic-arm64",
+            "0123456789abcdef0000000000000000",
+        );
+        let dir_b = android_il_dotnet_per_dll_cache_dir(
+            &root,
+            "linux-bionic-arm64",
+            "fedcba98765432100000000000000000",
+        );
+        assert_ne!(dir_a, dir_b);
+        assert!(
+            dir_a
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("0123456789abcdef")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

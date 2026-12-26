@@ -13,6 +13,8 @@ internal sealed class StripReadyToRunRequest
     public string OutputDir { get; set; } = string.Empty;
     /// <summary>Optional case-insensitive DLL file names to copy verbatim (keeping their R2R image).</summary>
     public System.Collections.Generic.List<string>? ExcludeNames { get; set; }
+    /// <summary>When true, excluded DLLs are skipped instead of copied into <see cref="OutputDir"/>.</summary>
+    public bool SkipExcludedCopies { get; set; }
 }
 
 internal sealed class StripReadyToRunReport
@@ -67,7 +69,16 @@ internal static class ReadyToRunStripper
             long sz = new FileInfo(file).Length;
             Interlocked.Add(ref bytesBefore, sz);
 
-            if ((excluded != null && excluded.Contains(name)) || !HasReadyToRunNativeHeader(file))
+            if (excluded != null && excluded.Contains(name))
+            {
+                if (!inPlace && !request.SkipExcludedCopies)
+                    File.Copy(file, dst, overwrite: true);
+                Interlocked.Add(ref bytesAfter, sz);
+                Interlocked.Increment(ref copied);
+                return;
+            }
+
+            if (!HasReadyToRunNativeHeader(file))
             {
                 if (!inPlace)
                     File.Copy(file, dst, overwrite: true);
