@@ -342,45 +342,38 @@ impl AndroidUnifiedRenderer {
         let h = size.height.max(1);
         let cache_dir = android_app.internal_data_path();
 
-        let mut backend_order = select_backend_order(&manifest.graphics_apis);
-        // Prefer Vulkan before OpenGL ES when both are listed in the project's graphics APIs:
-        // Android's precompiled shader bundle and renderer conventions are native Vulkan
-        // (reversed-Z, native MSAA, direct SPIR-V without GLES translation overhead).
-        if backend_order.contains(&wgpu::Backends::VULKAN)
-            && backend_order.first() != Some(&wgpu::Backends::VULKAN)
-        {
-            backend_order.retain(|b| *b != wgpu::Backends::VULKAN);
-            backend_order.insert(0, wgpu::Backends::VULKAN);
-        }
+        let backend_order = effective_backend_order(&manifest.graphics_apis);
+        let allow_software_vulkan = unbound_render::device::software_gpu();
         let gpu_span = unbound_graphics::stage_profile::StageSpan::begin();
-        let mut last_err = None;
-        let mut created = None;
         let surface_options = unbound_render::device::MobileSurfaceOptions {
             use_32_bit_display_buffer: manifest.use_32_bit_display_buffer,
         };
-        for backends in backend_order {
-            let win = window.clone();
-            match unbound_render::device::initialize_mobile_surface_renderer_with_options(
-                backends,
-                |instance| instance.create_surface(win).map_err(anyhow::Error::from),
-                cache_dir.as_deref(),
-                surface_options,
-            ) {
-                Ok(pair) => {
-                    created = Some(pair);
-                    break;
+        let (resources, surface) = select_mobile_backend(
+            &backend_order,
+            allow_software_vulkan,
+            |backend| {
+                let win = window.clone();
+                let (resources, surface) =
+                    unbound_render::device::initialize_mobile_surface_renderer_with_options(
+                        backend.to_wgpu(),
+                        |instance| instance.create_surface(win).map_err(anyhow::Error::from),
+                        cache_dir.as_deref(),
+                        surface_options,
+                    )?;
+                let meta = SelectedAdapterMeta {
+                    device_type: AdapterDeviceKind::from(resources.adapter_info.device_type),
+                    name: resources.adapter_info.name.clone(),
+                };
+                Ok(((resources, surface), meta))
+            },
+            |is_warn, msg| {
+                if is_warn {
+                    crate::android_log_warn(msg);
+                } else {
+                    crate::android_log_info(msg);
                 }
-                Err(err) => {
-                    crate::android_log_warn(&format!(
-                        "Unbound: mobile backend {backends:?} unavailable: {err:#}"
-                    ));
-                    last_err = Some(err);
-                }
-            }
-        }
-        let (resources, surface) = created.ok_or_else(|| {
-            last_err.unwrap_or_else(|| anyhow::anyhow!("no compatible Android GPU backend"))
-        })?;
+            },
+        )?;
 
         let (renderer_id, device_type_name) = match resources.adapter_info.backend {
             wgpu::Backend::Vulkan => (unbound_plugin_api::RENDERER_VULKAN, "Vulkan"),
@@ -529,13 +522,53 @@ impl Drop for AndroidUnifiedRenderer {
     }
 }
 
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MobileBackend {
+    Vulkan,
+    Gl,
+}
+
 #[cfg(target_os = "android")]
-fn select_backend_order(apis: &[String]) -> Vec<wgpu::Backends> {
+impl MobileBackend {
+    fn to_wgpu(self) -> wgpu::Backends {
+        match self {
+            Self::Vulkan => wgpu::Backends::VULKAN,
+            Self::Gl => wgpu::Backends::GL,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AdapterDeviceKind {
+    Cpu,
+    IntegratedGpu,
+    DiscreteGpu,
+    VirtualGpu,
+    Other,
+}
+
+#[cfg(target_os = "android")]
+impl From<wgpu::DeviceType> for AdapterDeviceKind {
+    fn from(dt: wgpu::DeviceType) -> Self {
+        match dt {
+            wgpu::DeviceType::Cpu => Self::Cpu,
+            wgpu::DeviceType::IntegratedGpu => Self::IntegratedGpu,
+            wgpu::DeviceType::DiscreteGpu => Self::DiscreteGpu,
+            wgpu::DeviceType::VirtualGpu => Self::VirtualGpu,
+            wgpu::DeviceType::Other => Self::Other,
+        }
+    }
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn select_backend_order(apis: &[String]) -> Vec<MobileBackend> {
     let mut order = Vec::new();
     for api in apis {
         let b = match api.to_ascii_lowercase().as_str() {
-            "vulkan" => Some(wgpu::Backends::VULKAN),
-            "opengles3" | "gles3" | "gles" | "opengl" => Some(wgpu::Backends::GL),
+            "vulkan" => Some(MobileBackend::Vulkan),
+            "opengles3" | "gles3" | "gles" | "opengl" => Some(MobileBackend::Gl),
             _ => None,
         };
         if let Some(b) = b
@@ -545,10 +578,161 @@ fn select_backend_order(apis: &[String]) -> Vec<wgpu::Backends> {
         }
     }
     if order.is_empty() {
-        vec![wgpu::Backends::VULKAN, wgpu::Backends::GL]
+        vec![MobileBackend::Vulkan, MobileBackend::Gl]
     } else {
         order
     }
+}
+
+/// Computes the Android backend attempt order from the manifest's `graphics_apis`:
+/// promotes Vulkan ahead of OpenGL ES when both are enabled (for native reversed-Z, MSAA,
+/// and direct SPIR-V without GLES translation overhead), while preserving single-API configs.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn effective_backend_order(apis: &[String]) -> Vec<MobileBackend> {
+    let mut backend_order = select_backend_order(apis);
+    if backend_order.contains(&MobileBackend::Vulkan)
+        && backend_order.first() != Some(&MobileBackend::Vulkan)
+    {
+        backend_order.retain(|b| *b != MobileBackend::Vulkan);
+        backend_order.insert(0, MobileBackend::Vulkan);
+    }
+    backend_order
+}
+
+/// Returns `true` when `device_type` or `adapter_name` identifies a CPU software rasterizer
+/// (such as SwiftShader or Mesa llvmpipe).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn is_software_adapter(device_type: AdapterDeviceKind, adapter_name: &str) -> bool {
+    if device_type == AdapterDeviceKind::Cpu {
+        return true;
+    }
+    let lower = adapter_name.to_ascii_lowercase();
+    lower.contains("swiftshader") || lower.contains("llvmpipe")
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Debug, Clone)]
+struct SelectedAdapterMeta {
+    device_type: AdapterDeviceKind,
+    name: String,
+}
+
+/// Attempts mobile GPU backends in `backend_order`, skipping a CPU software Vulkan adapter
+/// when `Gl` (GLES3) is also available in `backend_order` and software Vulkan was not explicitly
+/// requested.
+///
+/// Any rejected software device/surface is dropped before attempting the next backend so
+/// Android's `ANativeWindow` is never bound to Vulkan and EGL simultaneously. Falls back to
+/// the CPU software Vulkan adapter only if `Gl` also fails or is itself software-only.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn select_mobile_backend<T, F, L>(
+    backend_order: &[MobileBackend],
+    allow_software_vulkan: bool,
+    mut try_create: F,
+    mut log: L,
+) -> Result<T>
+where
+    F: FnMut(MobileBackend) -> Result<(T, SelectedAdapterMeta)>,
+    L: FnMut(bool, &str),
+{
+    let can_skip_software_vulkan = !allow_software_vulkan
+        && backend_order.contains(&MobileBackend::Vulkan)
+        && backend_order.contains(&MobileBackend::Gl);
+    let mut deferred_software_vulkan = false;
+    let mut last_err: Option<anyhow::Error> = None;
+
+    for &backend in backend_order {
+        match try_create(backend) {
+            Ok((candidate, meta)) => {
+                let is_sw = is_software_adapter(meta.device_type, &meta.name);
+                if backend == MobileBackend::Vulkan && is_sw && can_skip_software_vulkan {
+                    log(
+                        true,
+                        &format!(
+                            "Unbound: skipping CPU software Vulkan adapter '{}' ({:?}); trying hardware OpenGLES3 first",
+                            meta.name, meta.device_type
+                        ),
+                    );
+                    // Drop Vulkan surface/device before trying EGL on the same ANativeWindow.
+                    drop(candidate);
+                    deferred_software_vulkan = true;
+                    continue;
+                }
+                if backend == MobileBackend::Gl && is_sw && deferred_software_vulkan {
+                    log(
+                        true,
+                        &format!(
+                            "Unbound: OpenGLES3 adapter '{}' ({:?}) is also software-only; falling back to Vulkan",
+                            meta.name, meta.device_type
+                        ),
+                    );
+                    drop(candidate);
+                    match try_create(MobileBackend::Vulkan) {
+                        Ok((vk_fallback, vk_meta)) => {
+                            log(
+                                true,
+                                &format!(
+                                    "Unbound: using last-resort software Vulkan adapter '{}' ({:?})",
+                                    vk_meta.name, vk_meta.device_type
+                                ),
+                            );
+                            return Ok(vk_fallback);
+                        }
+                        Err(vk_err) => {
+                            log(
+                                true,
+                                &format!(
+                                    "Unbound: software Vulkan fallback failed ({vk_err:#}); retrying software OpenGLES3"
+                                ),
+                            );
+                            return try_create(MobileBackend::Gl).map(|(gl, _)| gl);
+                        }
+                    }
+                }
+                if backend == MobileBackend::Gl && deferred_software_vulkan {
+                    log(
+                        false,
+                        &format!(
+                            "Unbound: selected hardware OpenGLES3 adapter '{}' ({:?}) over CPU software Vulkan",
+                            meta.name, meta.device_type
+                        ),
+                    );
+                }
+                return Ok(candidate);
+            }
+            Err(err) => {
+                log(
+                    true,
+                    &format!("Unbound: mobile backend {backend:?} unavailable: {err:#}"),
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if deferred_software_vulkan {
+        log(
+            true,
+            "Unbound: OpenGLES3 unavailable after skipping CPU software Vulkan; falling back to Vulkan",
+        );
+        match try_create(MobileBackend::Vulkan) {
+            Ok((vk_fallback, vk_meta)) => {
+                log(
+                    true,
+                    &format!(
+                        "Unbound: using last-resort software Vulkan adapter '{}' ({:?})",
+                        vk_meta.name, vk_meta.device_type
+                    ),
+                );
+                return Ok(vk_fallback);
+            }
+            Err(vk_err) => {
+                last_err = Some(vk_err);
+            }
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no compatible Android GPU backend")))
 }
 
 #[cfg(target_os = "android")]
@@ -1073,8 +1257,38 @@ pub extern "C" fn unbound_android_sprite_batch_end_frame(release_all: i32) {
 
 #[cfg(test)]
 mod selection_rules_tests {
-    use super::selection_rules_for_unity_version;
+    use super::{
+        AdapterDeviceKind, MobileBackend, SelectedAdapterMeta, effective_backend_order,
+        is_software_adapter, select_mobile_backend, selection_rules_for_unity_version,
+    };
+    use std::cell::Cell;
+    use std::rc::Rc;
     use unbound_shaders::shaderlab::SelectionRules;
+
+    /// Tracks active surface handles to assert at most one surface is live on ANativeWindow
+    /// during backend probing and fallback.
+    struct TrackedSurface {
+        backend: MobileBackend,
+        active: Rc<Cell<usize>>,
+    }
+
+    impl TrackedSurface {
+        fn new(backend: MobileBackend, active: Rc<Cell<usize>>) -> Self {
+            let live = active.get() + 1;
+            assert_eq!(
+                live, 1,
+                "attempted to connect a second surface while previous surface was still alive"
+            );
+            active.set(live);
+            Self { backend, active }
+        }
+    }
+
+    impl Drop for TrackedSurface {
+        fn drop(&mut self) {
+            self.active.set(self.active.get().saturating_sub(1));
+        }
+    }
 
     #[test]
     fn selection_rules_follow_measured_family() {
@@ -1088,5 +1302,230 @@ mod selection_rules_tests {
         );
         assert_eq!(selection_rules_for_unity_version("6000.3.0f1"), None);
         assert_eq!(selection_rules_for_unity_version(""), None);
+    }
+
+    #[test]
+    fn hardware_vulkan_chosen_over_gl() {
+        let order = effective_backend_order(&["OpenGLES3".into(), "Vulkan".into()]);
+        assert_eq!(order, vec![MobileBackend::Vulkan, MobileBackend::Gl]);
+
+        let active = Rc::new(Cell::new(0));
+        let mut tried = Vec::new();
+        let chosen = select_mobile_backend(
+            &order,
+            false,
+            |backend| {
+                tried.push(backend);
+                match backend {
+                    MobileBackend::Vulkan => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::IntegratedGpu,
+                            name: "Adreno (TM) 740".into(),
+                        },
+                    )),
+                    _ => panic!("GL must not be probed when hardware Vulkan succeeds"),
+                }
+            },
+            |_, _| {},
+        )
+        .expect("hardware Vulkan must succeed");
+        assert_eq!(chosen.backend, MobileBackend::Vulkan);
+        assert_eq!(tried, vec![MobileBackend::Vulkan]);
+    }
+
+    #[test]
+    fn cpu_swiftshader_vulkan_skipped_for_hardware_gles3() {
+        let order = effective_backend_order(&["OpenGLES3".into(), "Vulkan".into()]);
+        let active = Rc::new(Cell::new(0));
+        let mut tried = Vec::new();
+        let mut logs = Vec::new();
+        let chosen = select_mobile_backend(
+            &order,
+            false,
+            |backend| {
+                tried.push(backend);
+                match backend {
+                    MobileBackend::Vulkan => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::Cpu,
+                            name: "SwiftShader Device (LLVM 10.0.0)".into(),
+                        },
+                    )),
+                    MobileBackend::Gl => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::Other,
+                            name: "Android Emulator OpenGL ES Translator (Apple M2 Pro)".into(),
+                        },
+                    )),
+                }
+            },
+            |_, msg| logs.push(msg.to_string()),
+        )
+        .expect("hardware GLES3 must be chosen");
+        assert_eq!(chosen.backend, MobileBackend::Gl);
+        assert_eq!(tried, vec![MobileBackend::Vulkan, MobileBackend::Gl]);
+        assert!(
+            logs.iter()
+                .any(|m| m.contains("skipping CPU software Vulkan adapter")),
+            "expected clear skip log, got: {logs:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|m| m.contains("selected hardware OpenGLES3 adapter")),
+            "expected hardware GLES3 selection log, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn swiftshader_or_llvmpipe_name_detected_even_when_device_type_is_other() {
+        assert!(is_software_adapter(
+            AdapterDeviceKind::Cpu,
+            "Generic Rasterizer"
+        ));
+        assert!(is_software_adapter(
+            AdapterDeviceKind::Other,
+            "SwiftShader Device (LLVM 10.0.0)"
+        ));
+        assert!(is_software_adapter(
+            AdapterDeviceKind::IntegratedGpu,
+            "llvmpipe (LLVM 17.0.6, 256 bits)"
+        ));
+        assert!(!is_software_adapter(
+            AdapterDeviceKind::Other,
+            "Android Emulator OpenGL ES Translator"
+        ));
+        assert!(!is_software_adapter(
+            AdapterDeviceKind::IntegratedGpu,
+            "Mali-G715"
+        ));
+    }
+
+    #[test]
+    fn cpu_vulkan_used_as_last_resort_when_gles3_fails_or_is_software() {
+        let order = effective_backend_order(&[]);
+        assert_eq!(order, vec![MobileBackend::Vulkan, MobileBackend::Gl]);
+
+        // Case 1: GLES3 fails to initialize -> falls back to CPU Vulkan.
+        let active = Rc::new(Cell::new(0));
+        let mut tried = Vec::new();
+        let chosen = select_mobile_backend(
+            &order,
+            false,
+            |backend| {
+                tried.push(backend);
+                match backend {
+                    MobileBackend::Vulkan => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::Cpu,
+                            name: "SwiftShader Device (LLVM 10.0.0)".into(),
+                        },
+                    )),
+                    MobileBackend::Gl => Err(anyhow::anyhow!("EGL unavailable")),
+                }
+            },
+            |_, _| {},
+        )
+        .expect("CPU Vulkan fallback must succeed when GLES3 fails");
+        assert_eq!(chosen.backend, MobileBackend::Vulkan);
+        assert_eq!(
+            tried,
+            vec![
+                MobileBackend::Vulkan,
+                MobileBackend::Gl,
+                MobileBackend::Vulkan,
+            ]
+        );
+        drop(chosen);
+
+        // Case 2: GLES3 is also software-only -> falls back to CPU Vulkan.
+        let mut tried_sw = Vec::new();
+        let chosen_sw = select_mobile_backend(
+            &order,
+            false,
+            |backend| {
+                tried_sw.push(backend);
+                match backend {
+                    MobileBackend::Vulkan => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::Cpu,
+                            name: "SwiftShader Device (LLVM 10.0.0)".into(),
+                        },
+                    )),
+                    MobileBackend::Gl => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::Cpu,
+                            name: "llvmpipe (LLVM 17.0.6)".into(),
+                        },
+                    )),
+                }
+            },
+            |_, _| {},
+        )
+        .expect("CPU Vulkan fallback must succeed when GLES3 is also software-only");
+        assert_eq!(chosen_sw.backend, MobileBackend::Vulkan);
+        assert_eq!(
+            tried_sw,
+            vec![
+                MobileBackend::Vulkan,
+                MobileBackend::Gl,
+                MobileBackend::Vulkan,
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_vulkan_only_or_software_gpu_honors_vulkan() {
+        let vk_only = effective_backend_order(&["Vulkan".into()]);
+        assert_eq!(vk_only, vec![MobileBackend::Vulkan]);
+
+        let active = Rc::new(Cell::new(0));
+        let mut tried = Vec::new();
+        let chosen = select_mobile_backend(
+            &vk_only,
+            false,
+            |backend| {
+                tried.push(backend);
+                Ok((
+                    TrackedSurface::new(backend, active.clone()),
+                    SelectedAdapterMeta {
+                        device_type: AdapterDeviceKind::Cpu,
+                        name: "SwiftShader Device (LLVM 10.0.0)".into(),
+                    },
+                ))
+            },
+            |_, _| {},
+        )
+        .expect("explicit Vulkan-only config must honor CPU Vulkan");
+        assert_eq!(chosen.backend, MobileBackend::Vulkan);
+        assert_eq!(tried, vec![MobileBackend::Vulkan]);
+        drop(chosen);
+
+        // Explicit allow_software_vulkan (`UNBOUND_SOFTWARE_GPU=1`) keeps CPU Vulkan even when GL is listed.
+        let both = effective_backend_order(&["Vulkan".into(), "OpenGLES3".into()]);
+        let mut tried_explicit = Vec::new();
+        let chosen_explicit = select_mobile_backend(
+            &both,
+            true,
+            |backend| {
+                tried_explicit.push(backend);
+                Ok((
+                    TrackedSurface::new(backend, active.clone()),
+                    SelectedAdapterMeta {
+                        device_type: AdapterDeviceKind::Cpu,
+                        name: "SwiftShader Device (LLVM 10.0.0)".into(),
+                    },
+                ))
+            },
+            |_, _| {},
+        )
+        .expect("explicit software GPU must honor CPU Vulkan");
+        assert_eq!(chosen_explicit.backend, MobileBackend::Vulkan);
+        assert_eq!(tried_explicit, vec![MobileBackend::Vulkan]);
     }
 }
