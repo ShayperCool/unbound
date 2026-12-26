@@ -200,17 +200,19 @@ impl Level {
                 let flip_green = encoding.normal_map && encoding.flip_green;
                 let dxt5nm = encoding.normal_map && encoding.dxt5nm;
                 let srgb = encoding.srgb;
+                let use_srgb_lut = srgb && fade_params.is_none() && !dxt5nm;
+                let srgb_lut = use_srgb_lut.then(linear_to_srgb_u8_lut);
                 let encode_chunk = |chunk: &mut [u8]| {
                     for p in chunk.as_chunks_mut::<4>().0 {
                         let mut t = decode_rgba8_texel(p, top);
                         if flip_green {
                             t[1] = 1.0 - t[1];
                         }
-                        if srgb && fade_params.is_none() && !dxt5nm {
+                        if let Some(lut) = srgb_lut {
                             *p = [
-                                linear_to_srgb_u8(t[0]),
-                                linear_to_srgb_u8(t[1]),
-                                linear_to_srgb_u8(t[2]),
+                                linear_to_srgb_u8_with_lut(t[0], lut),
+                                linear_to_srgb_u8_with_lut(t[1], lut),
+                                linear_to_srgb_u8_with_lut(t[2], lut),
                                 quantize((t[3] * 255.0) as f64),
                             ];
                             continue;
@@ -278,17 +280,19 @@ impl Level {
                             ];
                         }
                     } else {
+                        let srgb_lut =
+                            (srgb && fade_params.is_none() && !dxt5nm).then(linear_to_srgb_u8_lut);
                         for (&t0, out_px) in src_chunk.iter().zip(dst_chunk.as_chunks_mut::<4>().0)
                         {
                             let mut t = t0;
                             if flip_green {
                                 t[1] = 1.0 - t[1];
                             }
-                            if srgb && fade_params.is_none() && !dxt5nm {
+                            if let Some(lut) = srgb_lut {
                                 *out_px = [
-                                    linear_to_srgb_u8(t[0]),
-                                    linear_to_srgb_u8(t[1]),
-                                    linear_to_srgb_u8(t[2]),
+                                    linear_to_srgb_u8_with_lut(t[0], lut),
+                                    linear_to_srgb_u8_with_lut(t[1], lut),
+                                    linear_to_srgb_u8_with_lut(t[2], lut),
                                     quantize((t[3] * 255.0) as f64),
                                 ];
                                 continue;

@@ -4806,12 +4806,84 @@ fn resize_bilinear_mitchell_bottom_up_and_encode_memory_paths_match_reference() 
         width: 140,
         height: 140,
         format: TextureFormat::Rgba32F,
-        data: (0..140 * 140 * 4)
-            .flat_map(|i| ((i % 251) as f32 * 0.01).to_le_bytes())
+        data: (0..140 * 140)
+            .flat_map(|i| {
+                let v = match i % 17 {
+                    0 => [-0.25f32, 2.5, 0.0, 1.0],
+                    1 => [f32::NAN, 1.25, -1.5, 0.5],
+                    _ => [(i % 140) as f32 * 0.01, (i / 140) as f32 * 0.01, 0.75, 1.0],
+                };
+                v.into_iter().flat_map(f32::to_le_bytes)
+            })
             .collect(),
     };
     let f32_res = f32_img.resample_bilinear(130, 130);
     assert_eq!(f32_res.data.len(), 130 * 130 * 16);
+    // Bit-exact Rgba32F bilinear check on a compact HDR sample (including negative & NaN values).
+    let small_f32 = Image {
+        width: 7,
+        height: 9,
+        format: TextureFormat::Rgba32F,
+        data: (0..7 * 9)
+            .flat_map(|i| {
+                let v = if i == 3 {
+                    [f32::NAN, -0.5, 3.25, 0.25]
+                } else {
+                    [(i % 7) as f32 * 0.3 - 0.4, (i / 7) as f32 * 0.25, 1.5, 0.75]
+                };
+                v.into_iter().flat_map(f32::to_le_bytes)
+            })
+            .collect(),
+    };
+    let small_f32_got = small_f32.resample_bilinear(5, 6);
+    let taps_f32 = |n: u32, dn: u32| -> Vec<(usize, usize, f32)> {
+        (0..dn)
+            .map(|x| {
+                let u = (x as f64 + 0.5) * n as f64 / dn as f64 - 0.5;
+                let i = u.floor();
+                let clamp = |v: f64| v.clamp(0.0, n as f64 - 1.0) as usize;
+                (clamp(i), clamp(i + 1.0), (u - i) as f32)
+            })
+            .collect()
+    };
+    let xt = taps_f32(7, 5);
+    let yt = taps_f32(9, 6);
+    let read_px = |x: usize, y: usize| -> [f32; 4] {
+        let base = (y * 7 + x) * 16;
+        std::array::from_fn(|c| {
+            f32::from_le_bytes(
+                small_f32.data[base + c * 4..base + c * 4 + 4]
+                    .try_into()
+                    .unwrap(),
+            )
+        })
+    };
+    let mut expected_f32 = Vec::with_capacity(5 * 6 * 4);
+    for &(ya, yb, ty) in &yt {
+        for &(xa, xb, tx) in &xt {
+            let (a0, b0) = (read_px(xa, ya), read_px(xb, ya));
+            let (a1, b1) = (read_px(xa, yb), read_px(xb, yb));
+            for c in 0..4 {
+                let r0 = a0[c] * (1.0 - tx) + b0[c] * tx;
+                let r1 = a1[c] * (1.0 - tx) + b1[c] * tx;
+                expected_f32.push(r0 * (1.0 - ty) + r1 * ty);
+            }
+        }
+    }
+    for (got_b, exp) in small_f32_got
+        .data
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(&expected_f32)
+    {
+        let got = f32::from_le_bytes(*got_b);
+        if exp.is_nan() {
+            assert!(got.is_nan());
+        } else {
+            assert_eq!(got.to_bits(), exp.to_bits());
+        }
+    }
 
     // 3. `encode::compress_blocks` draining path (`decode_mips=false`) and in-place cubemap flip
     //    must produce byte-identical compressed blocks to `decode_mips=true`.
@@ -4880,24 +4952,64 @@ fn resize_bilinear_mitchell_bottom_up_and_encode_memory_paths_match_reference() 
     assert_eq!(cube_decoded.mips.len(), 6);
     assert!(cube_decoded.blocks_top_down);
 
-    // 4. `compress_bc7` direct-into-buffer path handles both aligned and sub-4 mips cleanly.
-    let mut tex = import_pixels(
-        "bc7_test",
-        64,
-        64,
-        (0..64 * 64)
-            .flat_map(|i| [((i * 5) & 255) as u8, ((i * 11) & 255) as u8, 128, 255])
-            .collect(),
-        TextureSettings {
-            mipmaps: true,
-            srgb: false,
-            ..TextureSettings::default()
-        },
-    );
-    let bc7 = compress_bc7(&tex).expect("64x64 RGBA8 2D texture compresses to BC7");
-    assert_eq!(bc7.len(), tex.mips.len());
-    assert_eq!(bc7[0].len(), 16 * 16 * 16);
-    assert_eq!(bc7.last().unwrap().len(), 16);
+    // 4. `compress_bc7` direct-into-buffer path handles aligned, sub-4, and multi-strip partial-
+    //    tail heights (`ph > 64 && ph % 64 != 0`) cleanly with high decoded fidelity.
+    for (bw_w, bw_h) in [(64u32, 64u32), (68u32, 100u32)] {
+        let tex = import_pixels(
+            "bc7_test",
+            bw_w,
+            bw_h,
+            (0..(bw_w * bw_h) as usize)
+                .flat_map(|i| {
+                    let x = i % bw_w as usize;
+                    let y = i / bw_w as usize;
+                    [
+                        ((x * 3 + y * 2) & 255) as u8,
+                        ((x * 5 ^ y * 7) & 255) as u8,
+                        ((y * 2 + 40) & 255) as u8,
+                        255,
+                    ]
+                })
+                .collect(),
+            TextureSettings {
+                mipmaps: true,
+                srgb: false,
+                ..TextureSettings::default()
+            },
+        );
+        let bc7 = compress_bc7(&tex).expect("multiple-of-4 RGBA8 2D texture compresses to BC7");
+        assert_eq!(bc7.len(), tex.mips.len());
+        for (mip, blocks) in tex.mips.iter().zip(&bc7) {
+            let expected_len = BlockFormat::Bc7.level_size(mip.width, mip.height);
+            assert_eq!(
+                blocks.len(),
+                expected_len,
+                "BC7 block length mismatch for {}x{}",
+                mip.width,
+                mip.height
+            );
+        }
+        let decoded0 = bcn::decode_level(BlockFormat::Bc7, &bc7[0], bw_w, bw_h);
+        let mse: f64 = tex.mips[0]
+            .data
+            .chunks_exact(4)
+            .zip(decoded0.chunks_exact(4))
+            .map(|(a, b)| {
+                (0..3)
+                    .map(|c| {
+                        let d = f64::from(a[c]) - f64::from(b[c]);
+                        d * d
+                    })
+                    .sum::<f64>()
+            })
+            .sum::<f64>()
+            / ((bw_w * bw_h * 3) as f64);
+        let psnr_bc7 = 10.0 * (255.0 * 255.0 / mse.max(1e-12)).log10();
+        assert!(
+            psnr_bc7 > 35.0,
+            "BC7 {bw_w}x{bw_h} PSNR {psnr_bc7:.2} dB too low"
+        );
+    }
     // Verify `import_generated` with LinearColor (`Level::from_floats`) produces valid mips.
     let lin_colors: Vec<[f32; 4]> = (0..32 * 32)
         .map(|i| [(i % 32) as f32 / 31.0, (i / 32) as f32 / 31.0, 0.4, 1.0])
@@ -4916,5 +5028,4 @@ fn resize_bilinear_mitchell_bottom_up_and_encode_memory_paths_match_reference() 
     )
     .unwrap();
     assert_eq!(generated.mips.len(), 6);
-    tex.mips.clear();
 }

@@ -81,7 +81,7 @@ pub(super) fn eac_modifiers(table: usize) -> [i32; 8] {
 /// Exact squared error of fitting an 8-entry byte palette `(base + mods_mul).clamp(0, 255)` to
 /// 16 alpha texels. Uses ARM64 NEON directly in SIMD registers (zero GPR->SIMD lane transfers)
 /// on aarch64 and auto-vectorizable byte arithmetic elsewhere.
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn eac_palette_error_neon(
     a: core::arch::aarch64::uint8x16_t,
@@ -109,7 +109,7 @@ unsafe fn eac_palette_error_neon(
     }
 }
 
-#[cfg(not(target_arch = "aarch64"))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
 #[inline]
 fn eac_palette_error_scalar(alpha: &[u8; 16], base: i32, mods_mul: &[i16; 8]) -> i64 {
     let pal = mods_mul.map(|mm| (base + i32::from(mm)).clamp(0, 255) as u8);
@@ -131,10 +131,9 @@ fn eac_palette_error_scalar(alpha: &[u8; 16], base: i32, mods_mul: &[i16; 8]) ->
 }
 
 fn encode_alpha_search(alpha: &[u8; 16], lo: i32, hi: i32) -> [u8; 8] {
-    let distinct = lo != hi;
     let mut best = (i64::MAX, 0usize, 1i32, lo);
-    #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on aarch64 and `alpha` is 16 bytes.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    // SAFETY: `target_feature = "neon"` is enabled and `alpha` is 16 bytes.
     let alpha_vec = unsafe { core::arch::aarch64::vld1q_u8(alpha.as_ptr()) };
 
     'search: for (table, mods) in EAC_MODS.iter().enumerate() {
@@ -144,8 +143,8 @@ fn encode_alpha_search(alpha: &[u8; 16], lo: i32, hi: i32) -> [u8; 8] {
         for mul in (fit - 1).max(1)..=(fit + 1).min(15) {
             let centre = ((lo - low * mul) + (hi - high * mul)) / 2;
             let mods_mul = &EAC_MODS_MUL[table][mul as usize];
-            #[cfg(target_arch = "aarch64")]
-            // SAFETY: NEON is mandatory on aarch64 and `mods_mul` is 8 `i16`s.
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            // SAFETY: `target_feature = "neon"` is enabled and `mods_mul` is 8 `i16`s.
             let mods_mul_vec = unsafe { core::arch::aarch64::vld1q_s16(mods_mul.as_ptr()) };
             let mut prev_base = -1;
             for raw_base in centre - 1..=centre + 1 {
@@ -158,18 +157,17 @@ fn encode_alpha_search(alpha: &[u8; 16], lo: i32, hi: i32) -> [u8; 8] {
                 let pal_max = (base + high * mul).clamp(0, 255);
                 let d_lo = (pal_min - lo).max(0);
                 let d_hi = (hi - pal_max).max(0);
-                let lb = if distinct {
-                    i64::from(d_lo * d_lo + d_hi * d_hi)
-                } else {
-                    i64::from(d_lo * d_lo.max(d_hi * d_hi))
-                };
+                // Because `pal_min <= pal_max`, at most one of `d_lo`, `d_hi` is non-zero when
+                // `lo == hi`, so `d_lo^2 + d_hi^2` is a valid lower bound for both `lo == hi` and
+                // `lo < hi`.
+                let lb = i64::from(d_lo * d_lo + d_hi * d_hi);
                 if lb >= best.0 {
                     continue;
                 }
-                #[cfg(target_arch = "aarch64")]
-                // SAFETY: NEON is mandatory on aarch64.
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                // SAFETY: `target_feature = "neon"` is enabled.
                 let e = unsafe { eac_palette_error_neon(alpha_vec, base as i16, mods_mul_vec) };
-                #[cfg(not(target_arch = "aarch64"))]
+                #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
                 let e = eac_palette_error_scalar(alpha, base, mods_mul);
                 if e < best.0 {
                     best = (e, table, mul, base);
@@ -188,10 +186,10 @@ fn encode_alpha_search(alpha: &[u8; 16], lo: i32, hi: i32) -> [u8; 8] {
     for x in 0..4 {
         for y in 0..4 {
             let a = alpha[y * 4 + x];
-            let mut best_err = u8::MAX;
+            let mut best_err = u16::MAX;
             let mut index = 0u64;
             for (i, &p) in pal.iter().enumerate() {
-                let d = a.abs_diff(p);
+                let d = u16::from(a.abs_diff(p));
                 if d < best_err {
                     best_err = d;
                     index = i as u64;
