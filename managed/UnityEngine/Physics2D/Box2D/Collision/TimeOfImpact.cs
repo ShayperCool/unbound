@@ -72,37 +72,230 @@ namespace Unbound.Box2D.Collision
             coreDistance <= a.Radius + b.Radius
             && coreDistance < TargetSeparation(a, b, linearSlop) + 0.25f * linearSlop;
 
-        /// Sweep B linearly against fixed A, using the shared time-of-impact solver.
+        /// Sweep B linearly against fixed A, using the specialized translation-only TOI solver.
         public static bool LinearCast(out ShapeCastOutput output, in ShapeCastInput input, float linearSlop)
         {
-            var a = input.TransformA;
-            var b = input.TransformB;
-            float angleA = a.Rotation.Angle, angleB = b.Rotation.Angle;
-            var toi = new ToiInput
+            var distInput = new DistanceInput
             {
                 ProxyA = input.ProxyA,
                 ProxyB = input.ProxyB,
-                SweepA = new Sweep { C0 = a.Position, C = a.Position, A0 = angleA, A = angleA },
-                SweepB = new Sweep { C0 = b.Position, C = b.Position + input.TranslationB, A0 = angleB, A = angleB },
-                Tmax = 1f,
-            };
-            output = default;
-            ComputeTimeOfImpact(out var hit, toi, linearSlop);
-            if (hit.State != ToiOutput.ToiState.Touching) return false;
-
-            // The minimum TOI target can exceed the combined radii of tiny shapes.
-            // A linear query requires actual surface contact at the resulting pose.
-            var distance = new DistanceInput
-            {
-                ProxyA = input.ProxyA, ProxyB = input.ProxyB, TransformA = a,
-                TransformB = new Transform(b.Position + hit.Time * input.TranslationB, b.Rotation),
-                UseRadii = true,
+                TransformA = input.TransformA,
+                TransformB = input.TransformB,
+                UseRadii = false
             };
             var cache = new SimplexCache();
-            DistanceAlgorithm.Distance(out var contact, ref cache, distance);
-            if (contact.Distance > 0f) return false;
-            output.Lambda = hit.Time;
-            return true;
+            DistanceAlgorithm.Distance(out var initialCore, ref cache, in distInput);
+            return LinearCastFromInitial(out output, out _, out _, in input, in initialCore, ref cache, linearSlop);
+        }
+
+        /// Fast specialized linear sweep of B (pure translation, constant rotations) against fixed A,
+        /// reusing the caller's precomputed t=0 GJK core distance and returning the hit-pose GJK state.
+        public static bool LinearCastFromInitial(
+            out ShapeCastOutput output,
+            out DistanceOutput hitCore,
+            out SimplexCache hitCache,
+            in ShapeCastInput input,
+            in DistanceOutput initialCore,
+            ref SimplexCache initialCache,
+            float linearSlop)
+        {
+            output = default;
+            hitCore = default;
+            hitCache = default;
+
+            ref readonly var proxyA = ref input.ProxyA;
+            ref readonly var proxyB = ref input.ProxyB;
+            var xfA = input.TransformA;
+            var xfB0 = input.TransformB;
+            var translation = input.TranslationB;
+
+            float target = TargetSeparation(proxyA, proxyB, linearSlop);
+            float tolerance = 0.25f * linearSlop;
+            float radiiSum = proxyA.Radius + proxyB.Radius;
+
+            float t1 = 0.0f;
+            const float tMax = 1.0f;
+            const int maxIterations = 20;
+
+            var cache = initialCache;
+            var distanceInput = new DistanceInput
+            {
+                ProxyA = proxyA,
+                ProxyB = proxyB,
+                TransformA = xfA,
+                UseRadii = false
+            };
+
+            for (int iter = 0; iter < maxIterations; ++iter)
+            {
+                DistanceOutput distanceOutput;
+                if (iter == 0)
+                {
+                    distanceOutput = initialCore;
+                }
+                else
+                {
+                    distanceInput.TransformB = new Transform(xfB0.Position + t1 * translation, xfB0.Rotation);
+                    DistanceAlgorithm.Distance(out distanceOutput, ref cache, in distanceInput);
+                }
+
+                if (distanceOutput.Distance <= 0.0f)
+                {
+                    return false;
+                }
+
+                if (distanceOutput.Distance < target + tolerance)
+                {
+                    if (distanceOutput.Distance > Settings.Epsilon && distanceOutput.Distance > radiiSum)
+                    {
+                        return false;
+                    }
+
+                    output.Lambda = t1;
+                    hitCore = distanceOutput;
+                    hitCache = cache;
+                    return true;
+                }
+
+                // Pure-translation separating axis: rotations are constant, so support indices
+                // do not depend on t and separation s(t) = s0 + t * ds is exact linear in t.
+                int count = cache.Count;
+                Debug.Assert(0 < count && count < 3);
+                var av0 = cache.IndexA.Value0;
+                var av1 = cache.IndexA.Value1;
+                var bv0 = cache.IndexB.Value0;
+                var bv1 = cache.IndexB.Value1;
+
+                var xfB1 = new Transform(xfB0.Position + t1 * translation, xfB0.Rotation);
+                float s0, ds;
+
+                if (count == 1)
+                {
+                    var pointA = MathUtils.Mul(xfA, proxyA.GetVertex(av0));
+                    var pointB = MathUtils.Mul(xfB1, proxyB.GetVertex(bv0));
+                    var axis = pointB - pointA;
+                    axis.Normalize();
+
+                    int indexA = proxyA.GetSupport(MathUtils.MulT(xfA.Rotation, axis));
+                    int indexB = proxyB.GetSupport(MathUtils.MulT(xfB0.Rotation, -axis));
+                    var pA = MathUtils.Mul(xfA, proxyA.GetVertex(indexA));
+                    var pB0 = MathUtils.Mul(xfB0, proxyB.GetVertex(indexB));
+
+                    s0 = Vector2.Dot(pB0 - pA, axis);
+                    ds = Vector2.Dot(translation, axis);
+                }
+                else if (av0 == av1)
+                {
+                    var localPointB1 = proxyB.GetVertex(bv0);
+                    var localPointB2 = proxyB.GetVertex(bv1);
+                    var localAxis = MathUtils.Cross(localPointB2 - localPointB1, 1.0f);
+                    localAxis.Normalize();
+                    var normal = MathUtils.Mul(xfB0.Rotation, localAxis);
+
+                    var localPointB = 0.5f * (localPointB1 + localPointB2);
+                    var pointB1 = MathUtils.Mul(xfB1, localPointB);
+                    var pointA1 = MathUtils.Mul(xfA, proxyA.GetVertex(av0));
+                    if (Vector2.Dot(pointA1 - pointB1, normal) < 0.0f)
+                    {
+                        normal = -normal;
+                    }
+
+                    int indexA = proxyA.GetSupport(MathUtils.MulT(xfA.Rotation, -normal));
+                    var pA = MathUtils.Mul(xfA, proxyA.GetVertex(indexA));
+                    var pB0 = MathUtils.Mul(xfB0, localPointB);
+
+                    s0 = Vector2.Dot(pA - pB0, normal);
+                    ds = -Vector2.Dot(translation, normal);
+                }
+                else
+                {
+                    var localPointA1 = proxyA.GetVertex(av0);
+                    var localPointA2 = proxyA.GetVertex(av1);
+                    var localAxis = MathUtils.Cross(localPointA2 - localPointA1, 1.0f);
+                    localAxis.Normalize();
+                    var normal = MathUtils.Mul(xfA.Rotation, localAxis);
+
+                    var localPointA = 0.5f * (localPointA1 + localPointA2);
+                    var pA = MathUtils.Mul(xfA, localPointA);
+                    var pointB1 = MathUtils.Mul(xfB1, proxyB.GetVertex(bv0));
+                    if (Vector2.Dot(pointB1 - pA, normal) < 0.0f)
+                    {
+                        normal = -normal;
+                    }
+
+                    int indexB = proxyB.GetSupport(MathUtils.MulT(xfB0.Rotation, -normal));
+                    var pB0 = MathUtils.Mul(xfB0, proxyB.GetVertex(indexB));
+
+                    s0 = Vector2.Dot(pB0 - pA, normal);
+                    ds = Vector2.Dot(translation, normal);
+                }
+
+                float s2 = s0 + tMax * ds;
+                if (s2 > target + tolerance)
+                {
+                    return false;
+                }
+
+                if (s2 > target - tolerance)
+                {
+                    t1 = tMax;
+                    continue;
+                }
+
+                float s1 = s0 + t1 * ds;
+                if (s1 < target - tolerance)
+                {
+                    return false;
+                }
+
+                if (s1 <= target + tolerance)
+                {
+                    distanceInput.TransformB = new Transform(xfB0.Position + t1 * translation, xfB0.Rotation);
+                    var contactCache = new SimplexCache();
+                    DistanceAlgorithm.Distance(out var contactCore, ref contactCache, in distanceInput);
+                    if (contactCore.Distance > Settings.Epsilon && contactCore.Distance > radiiSum)
+                    {
+                        return false;
+                    }
+
+                    output.Lambda = t1;
+                    hitCore = contactCore;
+                    hitCache = contactCache;
+                    return true;
+                }
+
+                // Match Box2D's alternating bisection/secant root finder on linear s(t) = s0 + t * ds.
+                // Iteration 0 (bisection) preserves Unity's exact acceptance when midpoint is within
+                // tolerance; iteration 1 (secant) is exact for linear s(t), so this finishes in <= 2 steps.
+                float a1 = t1, a2 = tMax;
+                float sa1 = s1, sa2 = s2;
+                float tRoot = tMax;
+                for (int rootIter = 0; rootIter < 50; ++rootIter)
+                {
+                    float t = (rootIter & 1) != 0
+                        ? a1 + (target - sa1) * (a2 - a1) / (sa2 - sa1)
+                        : 0.5f * (a1 + a2);
+                    float s = s0 + t * ds;
+                    if (MathF.Abs(s - target) < tolerance)
+                    {
+                        tRoot = t;
+                        break;
+                    }
+                    if (s > target)
+                    {
+                        a1 = t;
+                        sa1 = s;
+                    }
+                    else
+                    {
+                        a2 = t;
+                        sa2 = s;
+                    }
+                }
+                t1 = tRoot;
+            }
+
+            return false;
         }
 
         /// Compute the upper bound on time before two shapes penetrate. Time is represented as

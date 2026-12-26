@@ -73,11 +73,25 @@ namespace Unbound.Box2D.Collision
         [Pure]
         public int GetSupport(in Vector2 d)
         {
-            var bestIndex = 0;
-            var bestValue = Vector2.Dot(Vertices[0], d);
-            for (var i = 1; i < Count; ++i)
+            int count = Count;
+            if (count <= 1)
             {
-                var value = Vector2.Dot(Vertices[i], d);
+                return 0;
+            }
+
+            var verts = Vertices.Array;
+            if (verts == null)
+            {
+                float d0 = Vertices.First.X * d.X + Vertices.First.Y * d.Y;
+                float d1 = Vertices.Second.X * d.X + Vertices.Second.Y * d.Y;
+                return d1 > d0 ? 1 : 0;
+            }
+
+            var bestIndex = 0;
+            var bestValue = verts[0].X * d.X + verts[0].Y * d.Y;
+            for (var i = 1; i < count; ++i)
+            {
+                var value = verts[i].X * d.X + verts[i].Y * d.Y;
                 if (value > bestValue)
                 {
                     bestIndex = i;
@@ -91,19 +105,7 @@ namespace Unbound.Box2D.Collision
         /// Get the supporting vertex in the given direction.
         public Vector2 GetSupportVertex(in Vector2 d)
         {
-            var bestIndex = 0;
-            var bestValue = Vector2.Dot(Vertices[0], d);
-            for (var i = 1; i < Count; ++i)
-            {
-                var value = Vector2.Dot(Vertices[i], d);
-                if (value > bestValue)
-                {
-                    bestIndex = i;
-                    bestValue = value;
-                }
-            }
-
-            return Vertices[bestIndex];
+            return Vertices[GetSupport(in d)];
         }
 
         /// Get the vertex count.
@@ -125,11 +127,15 @@ namespace Unbound.Box2D.Collision
         // borrowed for the lifetime of the query, avoiding per-cast circle and edge arrays.
         internal readonly struct VertexStorage
         {
-            readonly Vector2[] array;
-            readonly Vector2 first, second;
-            internal VertexStorage(Vector2[] array) { this.array = array; first = second = default; }
-            internal VertexStorage(Vector2 first, Vector2 second) { array = null; this.first = first; this.second = second; }
-            public Vector2 this[int index] => array != null ? array[index] : index == 0 ? first : second;
+            internal readonly Vector2[] Array;
+            internal readonly Vector2 First, Second;
+            internal VertexStorage(Vector2[] array) { Array = array; First = Second = default; }
+            internal VertexStorage(Vector2 first, Vector2 second) { Array = null; First = first; Second = second; }
+            public Vector2 this[int index]
+            {
+                [MethodImpl(MethodImplOptions.AggressiveInlining)]
+                get => Array != null ? Array[index] : index == 0 ? First : Second;
+            }
         }
 
         public VertexStorage Vertices;

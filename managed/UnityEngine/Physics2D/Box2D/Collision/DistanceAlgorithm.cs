@@ -187,6 +187,18 @@ namespace Unbound.Box2D.Collision
             var input = new DistanceInput { ProxyA = a, ProxyB = b, TransformA = xfA, TransformB = xfB, UseRadii = false };
             var cache = new SimplexCache();
             DistanceAlgorithm.Distance(out var core, ref cache, input);
+            return SurfaceContactFromCore(in a, in xfA, in b, in xfB, in core, in cache, point, normal, minimumRadius, faceSeparationTolerance);
+        }
+
+        /// <summary>
+        /// Computes the cast surface contact from an already-evaluated core GJK distance/simplex result,
+        /// avoiding redundant GJK solves at the hit pose.
+        /// </summary>
+        public static (Vector2 Point, Vector2 Normal) SurfaceContactFromCore(
+            in DistanceProxy a, in Transform xfA, in DistanceProxy b, in Transform xfB,
+            in DistanceOutput core, in SimplexCache cache,
+            Vector2 point, Vector2 normal, float minimumRadius, float faceSeparationTolerance = Settings.Epsilon)
+        {
             var n = core.PointB - core.PointA;
             if (core.Distance <= 1e-6f || n.LengthSquared() <= 0f) return (point, normal);
             n = Vector2.Normalize(n);
@@ -201,34 +213,37 @@ namespace Unbound.Box2D.Collision
             var t = new Vector2(-n.Y, n.X);
             float along = 0.5f * (Vector2.Dot(core.PointA, t) + Vector2.Dot(core.PointB, t));
             // The features facing each other: A's vertices furthest along n, B's least.
-            const float flat = 1e-3f;
-            float maxA = float.MinValue, minB = float.MaxValue;
-            for (int i = 0; i < a.Count; i++) maxA = Math.Max(maxA, Vector2.Dot(MathUtils.Mul(xfA, a.Vertices[i]), n));
-            for (int i = 0; i < b.Count; i++) minB = Math.Min(minB, Vector2.Dot(MathUtils.Mul(xfB, b.Vertices[i]), n));
-            float loA = float.MaxValue, hiA = float.MinValue, loB = float.MaxValue, hiB = float.MinValue;
-            int countA = 0, countB = 0;
-            for (int i = 0; i < a.Count; i++)
+            if (a.Count >= 2 && b.Count >= 2)
             {
-                var v = MathUtils.Mul(xfA, a.Vertices[i]);
-                if (Vector2.Dot(v, n) < maxA - flat) continue;
-                float s = Vector2.Dot(v, t);
-                loA = Math.Min(loA, s);
-                hiA = Math.Max(hiA, s);
-                countA++;
-            }
-            for (int i = 0; i < b.Count; i++)
-            {
-                var v = MathUtils.Mul(xfB, b.Vertices[i]);
-                if (Vector2.Dot(v, n) > minB + flat) continue;
-                float s = Vector2.Dot(v, t);
-                loB = Math.Min(loB, s);
-                hiB = Math.Max(hiB, s);
-                countB++;
-            }
-            if (countA >= 2 && countB >= 2)
-            {
-                float lo = Math.Max(loA, loB), hi = Math.Min(hiA, hiB);
-                if (hi > lo) along = 0.5f * (lo + hi);
+                const float flat = 1e-3f;
+                float maxA = float.MinValue, minB = float.MaxValue;
+                for (int i = 0; i < a.Count; i++) maxA = Math.Max(maxA, Vector2.Dot(MathUtils.Mul(xfA, a.Vertices[i]), n));
+                for (int i = 0; i < b.Count; i++) minB = Math.Min(minB, Vector2.Dot(MathUtils.Mul(xfB, b.Vertices[i]), n));
+                float loA = float.MaxValue, hiA = float.MinValue, loB = float.MaxValue, hiB = float.MinValue;
+                int countA = 0, countB = 0;
+                for (int i = 0; i < a.Count; i++)
+                {
+                    var v = MathUtils.Mul(xfA, a.Vertices[i]);
+                    if (Vector2.Dot(v, n) < maxA - flat) continue;
+                    float s = Vector2.Dot(v, t);
+                    loA = Math.Min(loA, s);
+                    hiA = Math.Max(hiA, s);
+                    countA++;
+                }
+                for (int i = 0; i < b.Count; i++)
+                {
+                    var v = MathUtils.Mul(xfB, b.Vertices[i]);
+                    if (Vector2.Dot(v, n) > minB + flat) continue;
+                    float s = Vector2.Dot(v, t);
+                    loB = Math.Min(loB, s);
+                    hiB = Math.Max(hiB, s);
+                    countB++;
+                }
+                if (countA >= 2 && countB >= 2)
+                {
+                    float lo = Math.Max(loA, loB), hi = Math.Min(hiA, hiB);
+                    if (hi > lo) along = 0.5f * (lo + hi);
+                }
             }
             return (across * n + along * t, n);
         }
