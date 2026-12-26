@@ -423,18 +423,18 @@ fn name_prefab_root(docs: &mut [Document], file: &std::path::Path) {
     if stem.is_empty() {
         return;
     }
-    let transform_ids: std::collections::HashSet<i64> = docs
+    let transform_ids: rustc_hash::FxHashSet<i64> = docs
         .iter()
         .filter(|d| !d.stripped && (d.class_id == 4 || d.class_id == 224))
         .map(|d| d.file_id)
         .collect();
-    let game_object_ids: std::collections::HashSet<i64> = docs
+    let game_object_ids: rustc_hash::FxHashSet<i64> = docs
         .iter()
         .filter(|d| !d.stripped && d.class_id == 1)
         .map(|d| d.file_id)
         .collect();
     let mut best_root: Option<(i64, usize, i64)> = None;
-    let mut non_root_gos = std::collections::HashSet::new();
+    let mut non_root_gos = rustc_hash::FxHashSet::default();
     for (idx, doc) in docs.iter().enumerate() {
         if doc.stripped || (doc.class_id != 4 && doc.class_id != 224) {
             continue;

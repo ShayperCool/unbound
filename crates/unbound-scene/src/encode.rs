@@ -18,7 +18,7 @@
 //! (tag 5) so managed readers decode them directly into `byte[]` without intermediate UTF-16 hex
 //! strings on the LOH.
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use unbound_yaml::{Document, Map, Value};
 
@@ -32,7 +32,7 @@ const INTERN_MAX_BYTES: usize = 64;
 const COMPACT_HEX_MIN_LEN: usize = 64;
 
 struct StringTable<'a> {
-    index: HashMap<&'a str, u32>,
+    index: FxHashMap<&'a str, u32>,
     strings: Vec<&'a str>,
     total_bytes: usize,
 }
@@ -40,7 +40,7 @@ struct StringTable<'a> {
 impl<'a> StringTable<'a> {
     fn new() -> Self {
         Self {
-            index: HashMap::with_capacity(256),
+            index: FxHashMap::with_capacity_and_hasher(256, Default::default()),
             strings: Vec::with_capacity(256),
             total_bytes: 0,
         }
@@ -403,7 +403,7 @@ pub fn parse_subdoc_key(key: &str) -> Option<(i64, &str)> {
 /// returning `(file_id, m_Name)`. Prefers the `GameObject` whose `Transform`/`RectTransform` has
 /// `m_Father.fileID == 0`, falling back to the first non-stripped `GameObject`.
 pub fn prefab_root_game_object(docs: &[Document]) -> Option<(i64, &str)> {
-    let mut game_objects: HashMap<i64, &str> = HashMap::new();
+    let mut game_objects: FxHashMap<i64, &str> = FxHashMap::default();
     let mut first_go: Option<(i64, &str)> = None;
     for d in docs {
         if d.stripped || d.class_id != 1 {
@@ -467,7 +467,7 @@ struct Uyb2DocSpan {
 pub struct Uyb2DocIndex {
     bytes: Vec<u8>,
     strings: Vec<(u32, u32)>,
-    docs: HashMap<i64, Uyb2DocSpan>,
+    docs: FxHashMap<i64, Uyb2DocSpan>,
 }
 
 impl Uyb2DocIndex {
@@ -503,7 +503,7 @@ impl Uyb2DocIndex {
         if doc_count > remaining / 17 {
             bail!("UYB2 document count {doc_count} exceeds remaining bytes");
         }
-        let mut docs = HashMap::with_capacity(doc_count);
+        let mut docs = FxHashMap::with_capacity_and_hasher(doc_count, Default::default());
         for _ in 0..doc_count {
             let class_id = read_i32_at(&bytes, &mut pos)?;
             let file_id = read_i64_at(&bytes, &mut pos)?;
@@ -557,7 +557,8 @@ impl Uyb2DocIndex {
             return Ok(None);
         }
 
-        let mut remap: HashMap<u32, u32> = HashMap::with_capacity(32);
+        let mut remap: FxHashMap<u32, u32> =
+            FxHashMap::with_capacity_and_hasher(32, Default::default());
         let mut used_strings: Vec<(u32, u32)> = Vec::with_capacity(32);
         let mut used_string_bytes = 0usize;
         let mut intern = |old_idx: u32| -> Result<u32> {
@@ -1169,5 +1170,74 @@ mod tests {
             },
         ];
         assert_eq!(prefab_root_game_object(&docs), Some((20, "Root")));
+    }
+
+    #[test]
+    fn large_scene_uyb2_roundtrip_and_index_extraction() {
+        let mut docs = Vec::with_capacity(1000);
+        for i in 0..500i64 {
+            let go_id = 10_000 + i * 10;
+            let tr_id = go_id + 1;
+            docs.push(Document {
+                class_id: 1,
+                file_id: go_id,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar(format!("Node_{i}"))),
+                    ("m_IsActive".into(), Value::Scalar("1".into())),
+                    (
+                        "m_Component".into(),
+                        Value::Seq(vec![Value::Map(Map::from(vec![(
+                            "component".into(),
+                            Value::Map(Map::from(vec![(
+                                "fileID".into(),
+                                Value::Scalar(tr_id.to_string()),
+                            )])),
+                        )]))]),
+                    ),
+                ])),
+            });
+            docs.push(Document {
+                class_id: 4,
+                file_id: tr_id,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![
+                    (
+                        "m_GameObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar(go_id.to_string()),
+                        )])),
+                    ),
+                    (
+                        "m_Father".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar(if i == 0 { "0".into() } else { "10001".into() }),
+                        )])),
+                    ),
+                ])),
+            });
+        }
+
+        let encoded = encode_documents(&docs);
+        let decoded = decode_documents(&encoded).unwrap();
+        assert_eq!(decoded.len(), docs.len());
+        assert_eq!(prefab_root_game_object(&decoded), Some((10_000, "Node_0")));
+
+        let index = Uyb2DocIndex::build(encoded).unwrap();
+        let extracted = index
+            .extract_single_document(10_000 + 250 * 10, Some(&[1]))
+            .unwrap()
+            .expect("target document should be indexed");
+        let single = decode_documents(&extracted).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].file_id, 10_000 + 250 * 10);
+        assert_eq!(
+            single[0].body.get("m_Name").and_then(Value::as_str),
+            Some("Node_250")
+        );
     }
 }

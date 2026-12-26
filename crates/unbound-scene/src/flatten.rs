@@ -7,10 +7,8 @@
 //! the outermost instance stands for them).
 use crate::path;
 use anyhow::{Result, bail};
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::{collections::HashSet, hash::BuildHasher, sync::Arc};
 use unbound_yaml::{Document, Guid, Map, Value};
 
 const PREFAB_INSTANCE: i32 = 1001;
@@ -103,7 +101,11 @@ fn object_ref(file_id: i64) -> Value {
 /// Picks the flattened file ID for `source_id` inside `instance_id`: `(instance_id ^ source_id) &
 /// ID_MASK` when nonzero and unused, otherwise a deterministic SplitMix64 fallback so expanded
 /// prefab objects never collide with scene-owned documents, stripped stand-ins, or other instances.
-pub(crate) fn alloc_instance_id(instance_id: i64, source_id: i64, used: &mut HashSet<i64>) -> i64 {
+pub(crate) fn alloc_instance_id<S: BuildHasher>(
+    instance_id: i64,
+    source_id: i64,
+    used: &mut HashSet<i64, S>,
+) -> i64 {
     let preferred = (instance_id ^ source_id) & ID_MASK;
     if preferred != 0 && used.insert(preferred) {
         return preferred;
@@ -144,8 +146,8 @@ fn remap_refs(
     value: &mut Value,
     source: Guid,
     source_guid_str: &str,
-    id_map: &HashMap<i64, i64>,
-    subasset_ids: &HashSet<i64>,
+    id_map: &FxHashMap<i64, i64>,
+    subasset_ids: &FxHashSet<i64>,
 ) {
     match value {
         Value::Map(m) => {
@@ -208,8 +210,8 @@ pub fn flatten_owned(
 
     // Ids the file gave instance objects it references (legacy files keep explicit ones),
     // grouped by PrefabInstance id so instances without stripped entries avoid hashing per ref.
-    let mut stripped: HashMap<i64, HashMap<i64, i64>> = HashMap::new();
-    let mut stripped_go_instance: HashMap<i64, i64> = HashMap::new();
+    let mut stripped: FxHashMap<i64, FxHashMap<i64, i64>> = FxHashMap::default();
+    let mut stripped_go_instance: FxHashMap<i64, i64> = FxHashMap::default();
     let mut has_prefab_instance = false;
     for d in docs {
         if d.stripped {
@@ -244,7 +246,8 @@ pub fn flatten_owned(
     // `GameObject` of the instance. Index them once per `PrefabInstance` and stripped `GameObject`
     // so only affected instances pay lookup work in `apply_instance` (matches the Unity 6000.0.71f1
     // Editor).
-    let mut legacy_added_by_instance: HashMap<i64, HashMap<i64, Vec<i64>>> = HashMap::new();
+    let mut legacy_added_by_instance: FxHashMap<i64, FxHashMap<i64, Vec<i64>>> =
+        FxHashMap::default();
     if !stripped_go_instance.is_empty() {
         for d in &out[..initial_len] {
             if d.class_id == 1 || d.class_id == PREFAB_INSTANCE || is_transform(d.class_id) {
@@ -261,7 +264,8 @@ pub fn flatten_owned(
             }
         }
     }
-    let mut used_ids: HashSet<i64> = HashSet::with_capacity(out.len() + stripped_docs.len());
+    let mut used_ids: FxHashSet<i64> =
+        FxHashSet::with_capacity_and_hasher(out.len() + stripped_docs.len(), Default::default());
     for d in &out {
         used_ids.insert(d.file_id);
     }
@@ -270,8 +274,8 @@ pub fn flatten_owned(
     }
     // Built at the first instance whose source does not load.
     let mut index: Option<PlaceholderIndex<'_>> = None;
-    let mut id_map: HashMap<i64, i64> = HashMap::new();
-    let mut subasset_ids: HashSet<i64> = HashSet::new();
+    let mut id_map: FxHashMap<i64, i64> = FxHashMap::default();
+    let mut subasset_ids: FxHashSet<i64> = FxHashSet::default();
     for idx in 0..initial_len {
         if out[idx].class_id != PREFAB_INSTANCE {
             continue;
@@ -474,22 +478,22 @@ fn source_file_id(doc: &Document) -> i64 {
 /// A file's documents as the placeholders of its instances look them up.
 struct PlaceholderIndex<'a> {
     /// Stripped documents by their PrefabInstance, in class id then file id order.
-    stripped: HashMap<i64, Vec<&'a Document>>,
+    stripped: FxHashMap<i64, Vec<&'a Document>>,
     /// Transforms of the file's own objects by their parent, in file order.
-    children: HashMap<i64, Vec<i64>>,
+    children: FxHashMap<i64, Vec<i64>>,
     /// The GameObject of each of the file's own components.
-    owners: HashMap<i64, i64>,
+    owners: FxHashMap<i64, i64>,
     /// The position of each PrefabInstance document among the file's own documents.
-    instances: HashMap<i64, usize>,
+    instances: FxHashMap<i64, usize>,
 }
 
 impl<'a> PlaceholderIndex<'a> {
     fn new(live_docs: &[Document], stripped_docs: &'a [Document]) -> Self {
         let mut index = Self {
-            stripped: HashMap::new(),
-            children: HashMap::new(),
-            owners: HashMap::new(),
-            instances: HashMap::new(),
+            stripped: FxHashMap::default(),
+            children: FxHashMap::default(),
+            owners: FxHashMap::default(),
+            instances: FxHashMap::default(),
         };
         for d in stripped_docs {
             let instance = file_id(d.body.get("m_PrefabInstance"));
@@ -531,7 +535,7 @@ fn missing_prefab_placeholder(
     index: &PlaceholderIndex,
     source: Guid,
     name: &str,
-    used: &mut HashSet<i64>,
+    used: &mut FxHashSet<i64>,
 ) -> Vec<Document> {
     let p = instance.file_id;
     let body = &instance.body;
@@ -675,13 +679,13 @@ fn missing_prefab_placeholder(
         .and_then(Value::as_seq)
         .unwrap_or_default();
     if !added_components.is_empty() {
-        let mut go_index: HashMap<i64, usize> = HashMap::new();
+        let mut go_index: FxHashMap<i64, usize> = FxHashMap::default();
         for (i, o) in out.iter().enumerate() {
             if o.class_id == 1 {
                 go_index.entry(o.file_id).or_insert(i);
             }
         }
-        let mut added_by_go: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
+        let mut added_by_go: FxHashMap<usize, Vec<(i64, i64)>> = FxHashMap::default();
         for added in added_components {
             let id = file_id(added.get("addedObject"));
             let Some(&owner) = index.owners.get(&id) else {
@@ -790,8 +794,8 @@ fn advance_modification_layer(body: &mut Value) -> u64 {
     next
 }
 
-fn build_file_id_index(objects: &[Document]) -> HashMap<i64, usize> {
-    let mut index = HashMap::with_capacity(objects.len());
+fn build_file_id_index(objects: &[Document]) -> FxHashMap<i64, usize> {
+    let mut index = FxHashMap::with_capacity_and_hasher(objects.len(), Default::default());
     for (i, d) in objects.iter().enumerate() {
         index.insert(d.file_id, i);
     }
@@ -801,15 +805,16 @@ fn build_file_id_index(objects: &[Document]) -> HashMap<i64, usize> {
 /// Indexed view of an instance's objects for O(N) subtree collection across `m_RemovedGameObjects`.
 struct SubtreeIndex {
     /// Indices into `objects` grouped by `m_GameObject.fileID`.
-    by_owner: HashMap<i64, Vec<usize>>,
+    by_owner: FxHashMap<i64, Vec<usize>>,
     /// First document's `m_GameObject.fileID` for each document `file_id`.
-    owner_by_id: HashMap<i64, i64>,
+    owner_by_id: FxHashMap<i64, i64>,
 }
 
 impl SubtreeIndex {
     fn new(objects: &[Document]) -> Self {
-        let mut by_owner: HashMap<i64, Vec<usize>> = HashMap::new();
-        let mut owner_by_id: HashMap<i64, i64> = HashMap::with_capacity(objects.len());
+        let mut by_owner: FxHashMap<i64, Vec<usize>> = FxHashMap::default();
+        let mut owner_by_id: FxHashMap<i64, i64> =
+            FxHashMap::with_capacity_and_hasher(objects.len(), Default::default());
         for (i, d) in objects.iter().enumerate() {
             let owner = file_id(d.body.get("m_GameObject"));
             if owner != 0 {
@@ -828,8 +833,8 @@ impl SubtreeIndex {
         &self,
         objects: &[Document],
         root_go: i64,
-        visited_gos: &mut HashSet<i64>,
-        into: &mut HashSet<i64>,
+        visited_gos: &mut FxHashSet<i64>,
+        into: &mut FxHashSet<i64>,
     ) {
         let mut stack = vec![root_go];
         while let Some(go) = stack.pop() {
@@ -862,7 +867,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
     objects: &mut Vec<Document>,
     modification: &Value,
     map_id: &F,
-    legacy_added_by_go: Option<&HashMap<i64, Vec<i64>>>,
+    legacy_added_by_go: Option<&FxHashMap<i64, Vec<i64>>>,
 ) {
     // Property modifications: deduplicate by (target, propertyPath) keeping the last entry, then
     // apply Array.size modifications outermost-first before element/property values, matching
@@ -871,9 +876,10 @@ fn apply_instance<F: Fn(i64) -> i64>(
         .get("m_Modifications")
         .and_then(Value::as_seq)
         .unwrap_or_default();
-    let mut index: Option<HashMap<i64, usize>> = None;
+    let mut index: Option<FxHashMap<i64, usize>> = None;
     if !mods.is_empty() {
-        let mut last_by_key: HashMap<(i64, &str), usize> = HashMap::with_capacity(mods.len());
+        let mut last_by_key: FxHashMap<(i64, &str), usize> =
+            FxHashMap::with_capacity_and_hasher(mods.len(), Default::default());
         let mut resolved: Vec<(i64, &str, &Value)> = Vec::with_capacity(mods.len());
         for m in mods {
             let target = map_id(file_id(m.get("target")));
@@ -915,7 +921,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
                     }
                 }
             }
-            let mut object_layers: HashMap<usize, u64> = HashMap::new();
+            let mut object_layers: FxHashMap<usize, u64> = FxHashMap::default();
             for (pos, target, property, m) in others {
                 if let Some(&i) = idx_map.get(&target) {
                     let applied = apply_modification(&mut objects[i].body, m);
@@ -931,7 +937,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
     }
 
     // Removed components and GameObjects.
-    let mut removed: HashSet<i64> = HashSet::new();
+    let mut removed: FxHashSet<i64> = FxHashSet::default();
     for r in modification
         .get("m_RemovedComponents")
         .and_then(Value::as_seq)
@@ -956,7 +962,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
             }
         } else {
             let subtree_index = SubtreeIndex::new(objects);
-            let mut visited_gos: HashSet<i64> = HashSet::new();
+            let mut visited_gos: FxHashSet<i64> = FxHashSet::default();
             for r in removed_gos {
                 let go = map_id(file_id(Some(r)));
                 if go != 0 {
@@ -969,7 +975,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
         let any_added_layers = objects
             .iter()
             .any(|d| !removed.contains(&d.file_id) && d.body.get(ADDED_COMPONENT_LAYERS).is_some());
-        let removed_meta: HashMap<i64, (i32, String, Option<Value>)> = if any_added_layers {
+        let removed_meta: FxHashMap<i64, (i32, String, Option<Value>)> = if any_added_layers {
             objects
                 .iter()
                 .filter(|d| removed.contains(&d.file_id))
@@ -985,7 +991,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
                 })
                 .collect()
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
         let before_len = objects.len();
         objects.retain(|d| !removed.contains(&d.file_id));
@@ -1044,7 +1050,7 @@ fn apply_instance<F: Fn(i64) -> i64>(
     {
         let idx_map = index.get_or_insert_with(|| build_file_id_index(objects));
         if !added_children.is_empty() {
-            let mut children_by_target: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
+            let mut children_by_target: FxHashMap<usize, Vec<(i64, i64)>> = FxHashMap::default();
             for (target, added, at) in added_children {
                 if let Some(&i) = idx_map.get(&target) {
                     children_by_target.entry(i).or_default().push((added, at));
@@ -1060,9 +1066,9 @@ fn apply_instance<F: Fn(i64) -> i64>(
             }
         }
         if !added_components.is_empty() || has_legacy_added {
-            let mut comps_by_target: HashMap<usize, Vec<(i64, i64)>> = HashMap::new();
-            let mut added_by_target: HashMap<usize, (Vec<(i64, i64)>, HashSet<i64>)> =
-                HashMap::new();
+            let mut comps_by_target: FxHashMap<usize, Vec<(i64, i64)>> = FxHashMap::default();
+            let mut added_by_target: FxHashMap<usize, (Vec<(i64, i64)>, FxHashSet<i64>)> =
+                FxHashMap::default();
             for (target, added, at) in added_components {
                 if let Some(&i) = idx_map.get(&target) {
                     comps_by_target.entry(i).or_default().push((added, at));
@@ -1109,13 +1115,13 @@ fn apply_instance<F: Fn(i64) -> i64>(
     }
 }
 
-fn prune_refs(body: &mut Value, list: &str, key: &str, removed: &HashSet<i64>) {
+fn prune_refs(body: &mut Value, list: &str, key: &str, removed: &FxHashSet<i64>) {
     if let Some(Value::Seq(items)) = body.as_map_mut().and_then(|m| m.get_mut(list)) {
         items.retain(|item| !removed.contains(&file_id(item.get(key))));
     }
 }
 
-fn prune_list(body: &mut Value, list: &str, removed: &HashSet<i64>) {
+fn prune_list(body: &mut Value, list: &str, removed: &FxHashSet<i64>) {
     if let Some(Value::Seq(items)) = body.as_map_mut().and_then(|m| m.get_mut(list)) {
         items.retain(|item| !removed.contains(&file_id(Some(item))));
     }
@@ -1146,8 +1152,8 @@ fn append_added_component_layer(body: &mut Value, layer: &[(i64, i64)]) {
 
 fn prune_added_component_layers(
     body: &mut Value,
-    removed: &HashSet<i64>,
-    removed_meta: &HashMap<i64, (i32, String, Option<Value>)>,
+    removed: &FxHashSet<i64>,
+    removed_meta: &FxHashMap<i64, (i32, String, Option<Value>)>,
 ) {
     let Some(map) = body.as_map_mut() else { return };
     let empty = if let Some(Value::Seq(layers)) = map.get_mut(ADDED_COMPONENT_LAYERS) {
@@ -1237,7 +1243,8 @@ where
         }
         return;
     }
-    let mut existing: HashSet<i64> = HashSet::with_capacity(items.len() + entry_count);
+    let mut existing: FxHashSet<i64> =
+        FxHashSet::with_capacity_and_hasher(items.len() + entry_count, Default::default());
     for item in items.iter() {
         existing.insert(ref_item_id(item, key));
     }
@@ -1256,12 +1263,13 @@ where
 
 /// Every transform with a parent is listed in that parent's `m_Children`, once.
 fn link_children(docs: &mut [Document]) {
-    let mut index: HashMap<i64, usize> = HashMap::with_capacity(docs.len());
+    let mut index: FxHashMap<i64, usize> =
+        FxHashMap::with_capacity_and_hasher(docs.len(), Default::default());
     for (i, d) in docs.iter().enumerate() {
         index.insert(d.file_id, i);
     }
-    let mut pending: HashMap<usize, Vec<i64>> = HashMap::new();
-    let mut fathers: HashMap<i64, i64> = HashMap::new();
+    let mut pending: FxHashMap<usize, Vec<i64>> = FxHashMap::default();
+    let mut fathers: FxHashMap<i64, i64> = FxHashMap::default();
     for d in docs.iter() {
         if !is_transform(d.class_id) {
             continue;

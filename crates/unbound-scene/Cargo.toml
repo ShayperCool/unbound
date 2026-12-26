@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+rustc-hash.workspace = true
 tracing.workspace = true
 unbound-bundle.workspace = true
 unbound-yaml.workspace = true

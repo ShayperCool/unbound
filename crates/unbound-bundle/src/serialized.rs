@@ -2,8 +2,9 @@
 //! the objects a file holds and, where the file carries type trees, each object's fields read
 //! into the same value tree a YAML asset parses to.
 use anyhow::{Context, Result, bail};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use unbound_yaml::{Map, Value};
 
 /// A node of a type tree: a field (or array element) with its type, nesting level and flags.
@@ -526,13 +527,12 @@ fn read_referenced(
     refs: &[RefType],
     ref_children: &[Vec<Vec<usize>>],
 ) -> Result<Value> {
+    let ty_map = entry.get("type");
     let name = |key: &str| {
-        entry
-            .get("type")
+        ty_map
             .and_then(|t| t.get(key))
             .and_then(Value::as_str)
             .unwrap_or("")
-            .to_string()
     };
     let (class, namespace, assembly) = (name("class"), name("ns"), name("asm"));
     let value = if class.is_empty() {
@@ -552,6 +552,7 @@ fn read_referenced(
         // data does not repeat.
         let kids_table = &ref_children[ref_idx];
         let mut map = Map::default();
+        map.0.reserve(kids_table[0].len());
         for &k in &kids_table[0] {
             if ty.nodes[k].type_name == REGISTRY {
                 continue;
@@ -713,7 +714,7 @@ pub struct SerializedFileIndex {
     ref_types: Vec<RefType>,
     ref_children: Vec<Vec<Vec<usize>>>,
     pub objects: Vec<ObjectInfo>,
-    id_to_index: HashMap<i64, usize>,
+    id_to_index: FxHashMap<i64, usize>,
     pub externals: Vec<External>,
 }
 
@@ -760,7 +761,8 @@ impl SerializedFileIndex {
             .iter()
             .map(|r| children_table(&r.nodes))
             .collect();
-        let mut id_to_index = HashMap::with_capacity(parsed.objects.len());
+        let mut id_to_index =
+            FxHashMap::with_capacity_and_hasher(parsed.objects.len(), Default::default());
         for (idx, obj) in parsed.objects.iter().enumerate() {
             id_to_index.insert(obj.path_id, idx);
         }
@@ -849,7 +851,8 @@ impl SerializedFileIndex {
         seeds: &[i64],
         skip: &HashSet<i64>,
     ) -> Result<Vec<unbound_yaml::Document>> {
-        let mut visited = HashSet::with_capacity(seeds.len().saturating_mul(2));
+        let mut visited =
+            FxHashSet::with_capacity_and_hasher(seeds.len().saturating_mul(2), Default::default());
         let mut queue = VecDeque::with_capacity(seeds.len());
         for &seed in seeds {
             if seed != 0 && !skip.contains(&seed) && visited.insert(seed) {
