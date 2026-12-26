@@ -164,15 +164,20 @@ namespace UnityEngine
         bool m_CachedRootEnabled;
         bool m_CachedRootMeasured;
 
+        bool CanCacheHierarchy =>
+            m_GameObject != null && !m_GameObject.m_IsPrefabAsset && !SceneRegistry.IsDetached(m_GameObject.m_Scene);
+
         /// <summary>The canvas this one belongs to (itself for a root canvas).</summary>
         public Canvas rootCanvas
         {
             get
             {
+                bool canCache = CanCacheHierarchy;
                 long hRev = SceneRegistry.HierarchyRevision;
                 int sVer = CanvasSystem.s_StructureVersion;
                 bool measured = Compat.CanvasRenderOrderMeasured;
-                if (m_CachedRootCanvas != null
+                if (canCache
+                    && m_CachedRootCanvas != null
                     && !m_CachedRootCanvas.m_Destroyed
                     && m_CachedRootHierarchyRev == hRev
                     && m_CachedRootStructureVer == sVer
@@ -182,11 +187,14 @@ namespace UnityEngine
 
                 var c = this;
                 for (var p = ParentCanvas(); p != null; p = p.ParentCanvas()) c = p;
-                m_CachedRootCanvas = c;
-                m_CachedRootHierarchyRev = hRev;
-                m_CachedRootStructureVer = sVer;
-                m_CachedRootEnabled = m_Enabled;
-                m_CachedRootMeasured = measured;
+                if (canCache)
+                {
+                    m_CachedRootCanvas = c;
+                    m_CachedRootHierarchyRev = hRev;
+                    m_CachedRootStructureVer = sVer;
+                    m_CachedRootEnabled = m_Enabled;
+                    m_CachedRootMeasured = measured;
+                }
                 return c;
             }
         }
@@ -198,9 +206,11 @@ namespace UnityEngine
             // children inherit from this disabled canvas rather than climbing past it.
             bool measured = Compat.CanvasRenderOrderMeasured;
             if (measured && !m_Enabled) return null;
+            bool canCache = CanCacheHierarchy;
             long hRev = SceneRegistry.HierarchyRevision;
             int sVer = CanvasSystem.s_StructureVersion;
-            if (m_CachedParentHierarchyRev == hRev
+            if (canCache
+                && m_CachedParentHierarchyRev == hRev
                 && m_CachedParentStructureVer == sVer
                 && m_CachedParentEnabled == m_Enabled
                 && m_CachedParentMeasured == measured
@@ -219,11 +229,14 @@ namespace UnityEngine
                 }
                 if (found != null) break;
             }
-            m_CachedParentCanvas = found;
-            m_CachedParentHierarchyRev = hRev;
-            m_CachedParentStructureVer = sVer;
-            m_CachedParentEnabled = m_Enabled;
-            m_CachedParentMeasured = measured;
+            if (canCache)
+            {
+                m_CachedParentCanvas = found;
+                m_CachedParentHierarchyRev = hRev;
+                m_CachedParentStructureVer = sVer;
+                m_CachedParentEnabled = m_Enabled;
+                m_CachedParentMeasured = measured;
+            }
             return found;
         }
 

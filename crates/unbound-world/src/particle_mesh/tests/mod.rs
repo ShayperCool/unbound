@@ -1463,15 +1463,17 @@ fn native_staging_monotonic_index_cache_and_mesh_precomputed_parity() {
     })
     .unwrap();
 
-    // 2. Switch same buffer to Mesh mode (single source mesh) with non-uniform scale vs uniform scale:
-    //    verifies pattern tag switches cleanly and uniform-scale normal fast path matches cofactor math.
+    // 2. Switch same buffer to Mesh mode (single source mesh) with an oblique normal so
+    //    non-uniform scaling actually rotates the normal, verifying uniform-scale fast path,
+    //    negative uniform scale, and non-uniform cofactor fallback.
     let src_verts = [
         [-0.5_f32, -0.5, 0.0],
         [0.5, -0.5, 0.0],
         [0.5, 0.5, 0.0],
         [-0.5, 0.5, 0.0],
     ];
-    let src_norms = [[0.0_f32, 0.0, -1.0]; 4];
+    let oblique = [0.3_f32, 0.6_f32, -(1.0_f32 - 0.09 - 0.36).sqrt()];
+    let src_norms = [oblique; 4];
     let src_indices = [0i32, 1, 2, 0, 2, 3];
     let src_mesh = NativeSourceMesh {
         vertices: src_verts.as_ptr(),
@@ -1488,111 +1490,167 @@ fn native_staging_monotonic_index_cache_and_mesh_precomputed_parity() {
         index_count: 6,
         bounds_size: [1.0, 1.0, 0.0],
     };
-    let mesh_cfg_uniform = NativeParticleBuildConfig {
-        flags: BUILD_FLAG_MEASURED
-            | BUILD_FLAG_STREAM_NORMALS
-            | BUILD_FLAG_STREAM_COLORS
-            | BUILD_FLAG_FAST_DEFAULT_UV,
-        render_mode: RENDER_MODE_MESH,
-        alignment: ALIGN_VIEW,
-        to_world: identity_mat(),
-        local_frame: identity_mat(),
-        emitter_scale: [2.0, 2.0, 2.0],
-        system_rotation: [0.0, 0.0, 0.0, 1.0],
-        output_rotation: [0.0, 0.0, 0.0, 1.0],
-        view: default_view(),
-        ..Default::default()
-    };
-    assert_eq!(
-        ffi_build_meshes_native(
-            buf_id,
-            32,
-            48,
-            1,
-            particles.as_ptr(),
-            8,
-            &mesh_cfg_uniform,
-            curves.as_ptr(),
-            curves.len() as u32,
-            std::ptr::null(),
-            0,
-            gradients.as_ptr(),
-            gradients.len() as u32,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            &src_mesh,
-            1,
-            &mut res,
-        ),
-        1
-    );
-    assert_eq!(res.vertex_count, 32);
-    assert_eq!(res.index_count, 48);
-    let mut uniform_normals = Vec::new();
-    with_native_mesh(buf_id, |snap| {
-        uniform_normals.extend_from_slice(snap.normals);
-    })
-    .unwrap();
+    let mut uniform_particles = particles.clone();
+    for p in &mut uniform_particles {
+        p.start_size = [0.75, 0.75, 0.75];
+    }
 
-    // Control: force cofactor path via BUILD_FLAG_STORAGE_3D_SIZE (with uniform start_size) -> identical normals!
-    let mut mesh_cfg_cofactor = mesh_cfg_uniform;
-    mesh_cfg_cofactor.flags |= BUILD_FLAG_STORAGE_3D_SIZE;
-    assert_eq!(
-        ffi_build_meshes_native(
-            buf_id,
-            32,
-            48,
-            1,
-            particles.as_ptr(),
-            8,
-            &mesh_cfg_cofactor,
-            curves.as_ptr(),
-            curves.len() as u32,
-            std::ptr::null(),
-            0,
-            gradients.as_ptr(),
-            gradients.len() as u32,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-            std::ptr::null(),
-            0,
-            &src_mesh,
-            1,
-            &mut res,
-        ),
-        1
-    );
-    with_native_mesh(buf_id, |snap| {
-        let cofactor_normals = snap.normals;
-        assert_eq!(uniform_normals.len(), cofactor_normals.len());
-        for i in 0..uniform_normals.len() {
-            for k in 0..3 {
-                assert!(
-                    (uniform_normals[i][k] - cofactor_normals[i][k]).abs() < 1e-5,
-                    "uniform fast normal differed from cofactor at v={i} k={k}: {} vs {}",
-                    uniform_normals[i][k],
-                    cofactor_normals[i][k]
-                );
+    for &emitter_scale in &[[2.0_f32, 2.0, 2.0], [-2.0, -2.0, -2.0]] {
+        let mesh_cfg_uniform = NativeParticleBuildConfig {
+            flags: BUILD_FLAG_MEASURED
+                | BUILD_FLAG_STREAM_NORMALS
+                | BUILD_FLAG_STREAM_COLORS
+                | BUILD_FLAG_FAST_DEFAULT_UV,
+            render_mode: RENDER_MODE_MESH,
+            alignment: ALIGN_VIEW,
+            to_world: identity_mat(),
+            local_frame: identity_mat(),
+            emitter_scale,
+            system_rotation: [0.0, 0.0, 0.0, 1.0],
+            output_rotation: [0.0, 0.0, 0.0, 1.0],
+            view: default_view(),
+            ..Default::default()
+        };
+        assert_eq!(
+            ffi_build_meshes_native(
+                buf_id,
+                32,
+                48,
+                1,
+                uniform_particles.as_ptr(),
+                8,
+                &mesh_cfg_uniform,
+                curves.as_ptr(),
+                curves.len() as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                gradients.len() as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &src_mesh,
+                1,
+                &mut res,
+            ),
+            1
+        );
+        assert_eq!(res.vertex_count, 32);
+        assert_eq!(res.index_count, 48);
+        let mut uniform_normals = Vec::new();
+        with_native_mesh(buf_id, |snap| {
+            uniform_normals.extend_from_slice(snap.normals);
+        })
+        .unwrap();
+
+        // Control: force cofactor path via BUILD_FLAG_STORAGE_3D_SIZE (with same uniform start_size) -> identical normals!
+        let mut mesh_cfg_cofactor = mesh_cfg_uniform;
+        mesh_cfg_cofactor.flags |= BUILD_FLAG_STORAGE_3D_SIZE;
+        assert_eq!(
+            ffi_build_meshes_native(
+                buf_id,
+                32,
+                48,
+                1,
+                uniform_particles.as_ptr(),
+                8,
+                &mesh_cfg_cofactor,
+                curves.as_ptr(),
+                curves.len() as u32,
+                std::ptr::null(),
+                0,
+                gradients.as_ptr(),
+                gradients.len() as u32,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                &src_mesh,
+                1,
+                &mut res,
+            ),
+            1
+        );
+        with_native_mesh(buf_id, |snap| {
+            let cofactor_normals = snap.normals;
+            assert_eq!(uniform_normals.len(), cofactor_normals.len());
+            for i in 0..uniform_normals.len() {
+                for k in 0..3 {
+                    assert!(
+                        (uniform_normals[i][k] - cofactor_normals[i][k]).abs() < 1e-5,
+                        "uniform fast normal differed from cofactor (scale={emitter_scale:?}) at v={i} k={k}: {} vs {}",
+                        uniform_normals[i][k],
+                        cofactor_normals[i][k]
+                    );
+                }
             }
+        })
+        .unwrap();
+
+        // Non-uniform control: ensure oblique normal ACTUALLY changes under non-uniform scale
+        // (proving the oblique normal test has discriminating power).
+        if emitter_scale[0] > 0.0 {
+            let mut mesh_cfg_nonuniform = mesh_cfg_uniform;
+            mesh_cfg_nonuniform.emitter_scale = [1.0, 4.0, 0.5];
+            assert_eq!(
+                ffi_build_meshes_native(
+                    buf_id,
+                    32,
+                    48,
+                    1,
+                    uniform_particles.as_ptr(),
+                    8,
+                    &mesh_cfg_nonuniform,
+                    curves.as_ptr(),
+                    curves.len() as u32,
+                    std::ptr::null(),
+                    0,
+                    gradients.as_ptr(),
+                    gradients.len() as u32,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    &src_mesh,
+                    1,
+                    &mut res,
+                ),
+                1
+            );
+            with_native_mesh(buf_id, |snap| {
+                let diff: f32 = (0..3)
+                    .map(|k| (snap.normals[0][k] - uniform_normals[0][k]).abs())
+                    .sum();
+                assert!(
+                    diff > 0.05,
+                    "oblique normal must tilt under non-uniform scale, diff={diff}"
+                );
+            })
+            .unwrap();
         }
-    })
-    .unwrap();
+    }
 
     ffi_buffer_destroy(buf_id);
 }

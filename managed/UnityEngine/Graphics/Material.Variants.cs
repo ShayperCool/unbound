@@ -85,6 +85,7 @@ namespace UnityEngine
                     ClearProfilerPropertyStorage();
                 }
                 m_InheritedVersion = -1;
+                CanvasSystem.MarkVisualDirty();
                 MarkDirty();
             }
         }

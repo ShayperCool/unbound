@@ -7,7 +7,7 @@ namespace UnityEngine
     public sealed partial class CanvasRenderer
     {
         internal static readonly float[] s_ByteToFloat = BuildByteToFloatLut();
-        static readonly float[] s_ByteToLinear = BuildByteToLinearLut();
+        internal static readonly float[] s_ByteToLinear = BuildByteToLinearLut();
 
         static float[] BuildByteToFloatLut()
         {

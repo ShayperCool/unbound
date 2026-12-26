@@ -2833,8 +2833,23 @@ fn math_affine_mul_and_trs_rot_delta_match_scalar_reference() {
             let b3 = b[col * 4 + 3];
             for row in 0..4 {
                 out[col * 4 + row] =
-                    a[row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3;
+                    ((a[row] * b0 + a[4 + row] * b1) + a[8 + row] * b2) + a[12 + row] * b3;
             }
+        }
+        out
+    }
+
+    fn scalar_multiply_affine(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for col in 0..4 {
+            let b0 = b[col * 4];
+            let b1 = b[col * 4 + 1];
+            let b2 = b[col * 4 + 2];
+            for row in 0..3 {
+                let s = (a[4 + row] * b1 + a[8 + row] * b2) + a[row] * b0;
+                out[col * 4 + row] = if col == 3 { s + a[12 + row] } else { s };
+            }
+            out[col * 4 + 3] = if col == 3 { 1.0 } else { 0.0 };
         }
         out
     }
@@ -2843,6 +2858,7 @@ fn math_affine_mul_and_trs_rot_delta_match_scalar_reference() {
         [1.0f32, 1.0, 1.0],
         [2.5, -1.25, 0.5],
         [0.0, 1.0, 2.0],
+        [-0.0, -1.0, 0.0],
         [-0.001, 0.001, -3.0],
     ];
     let quats = [
@@ -2862,21 +2878,28 @@ fn math_affine_mul_and_trs_rot_delta_match_scalar_reference() {
                 true,
             );
 
-            let ref_ab = scalar_mat4_mul(&a, &b);
+            let ref_mul = scalar_mat4_mul(&a, &b);
+            let ref_aff = scalar_multiply_affine(&a, &b);
             let got_mul = crate::skinning::mat4_mul(&a, &b);
             let got_aff = math::multiply_affine(&a, &b);
             for k in 0..16 {
-                assert!(
-                    (got_mul[k] - ref_ab[k]).abs() <= 1e-5,
-                    "mat4_mul mismatch at [{k}]: {} vs {}",
+                assert_eq!(
+                    got_mul[k].to_bits(),
+                    ref_mul[k].to_bits(),
+                    "mat4_mul bit mismatch at [{k}]: {} ({:#x}) vs {} ({:#x})",
                     got_mul[k],
-                    ref_ab[k]
+                    got_mul[k].to_bits(),
+                    ref_mul[k],
+                    ref_mul[k].to_bits()
                 );
-                assert!(
-                    (got_aff[k] - ref_ab[k]).abs() <= 1e-5,
-                    "multiply_affine mismatch at [{k}]: {} vs {}",
+                assert_eq!(
+                    got_aff[k].to_bits(),
+                    ref_aff[k].to_bits(),
+                    "multiply_affine bit mismatch at [{k}]: {} ({:#x}) vs {} ({:#x})",
                     got_aff[k],
-                    ref_ab[k]
+                    got_aff[k].to_bits(),
+                    ref_aff[k],
+                    ref_aff[k].to_bits()
                 );
             }
 
@@ -2891,6 +2914,16 @@ fn math_affine_mul_and_trs_rot_delta_match_scalar_reference() {
             }
         }
     }
+
+    // NaN propagation control: NaN entries stay NaN in both NEON and scalar paths.
+    let mut nan_a = math::trs([f32::NAN, 1.0, -2.0], quats[1], [1.0, 2.0, 3.0], true);
+    let nan_b = math::trs([0.5, -0.5, 1.0], quats[2], [1.0, 1.0, 1.0], true);
+    let mul_nan = crate::skinning::mat4_mul(&nan_a, &nan_b);
+    let aff_nan = math::multiply_affine(&nan_a, &nan_b);
+    assert!(mul_nan[12].is_nan() && aff_nan[12].is_nan());
+    assert!(mul_nan[13].is_finite() && aff_nan[13].is_finite());
+    nan_a[0] = f32::NAN;
+    assert!(math::multiply_affine(&nan_a, &nan_b)[0].is_nan());
 }
 
 #[test]

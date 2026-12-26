@@ -657,6 +657,37 @@ fn step_precomputed_invariants_and_two_key_unit_curve_match_reference() {
             "2-key fast path differed at t={t}"
         );
     }
+    // Edge controls on the 2-key [0, 1] curve: out-of-range clamping, NaN, Loop, PingPong, stepped tangent.
+    assert_eq!(
+        evaluate_animation_curve(&two_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, -0.25),
+        two_key[0].value
+    );
+    assert_eq!(
+        evaluate_animation_curve(&two_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, 1.35),
+        two_key[1].value
+    );
+    assert!(
+        evaluate_animation_curve(&two_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, f32::NAN)
+            .is_nan()
+    );
+    assert_eq!(
+        evaluate_animation_curve(&two_key, WRAP_LOOP, WRAP_LOOP, 1.25).to_bits(),
+        evaluate_animation_curve(&two_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, 0.25).to_bits()
+    );
+    assert_eq!(
+        evaluate_animation_curve(&two_key, WRAP_PING_PONG, WRAP_PING_PONG, 1.25).to_bits(),
+        evaluate_animation_curve(&two_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, 0.75).to_bits()
+    );
+    let mut stepped_two = two_key;
+    stepped_two[0].out_tangent = f32::INFINITY;
+    assert_eq!(
+        evaluate_animation_curve(&stepped_two, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, 0.5),
+        stepped_two[0].value
+    );
+    assert_eq!(
+        evaluate_animation_curve(&stepped_two, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, 1.0),
+        stepped_two[1].value
+    );
 
     // 2. Radial-only velocity with a RANDOM orbital offset must still consume orbit_random
     //    (verifies StepPrecomputed.vel_orb_random includes CURVE_VEL_ORB_OFF_* when radial is active).

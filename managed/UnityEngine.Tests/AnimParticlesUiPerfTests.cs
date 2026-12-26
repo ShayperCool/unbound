@@ -889,26 +889,27 @@ namespace UnityEngine.Tests
             var prepared = cr.PrepareCanvasMesh(tint, convertToLinear: true, childRt, rootGo.transform, in rootFromWorld, rootGo.transform.m_Version, SceneRegistry.HierarchyRevision, rootIsIdentity: false);
             Assert.True(prepared.m_Dirty);
 
-            // Verify LUT-based linear color conversion matches Mathf.GammaToLinearSpace bit-for-bit across all 256 byte values.
+            // Verify LUT-based linear & float tables match scalar reference bit-for-bit across all 256 byte values.
             for (int b = 0; b < 256; b++)
             {
-                float expected = Mathf.GammaToLinearSpace(b / 255f);
-                float expectedF = b / 255f;
-                Assert.Equal(expectedF, CanvasRenderer.s_ByteToFloat[b]);
-                byte got = (byte)Mathf.RoundToInt(Mathf.Clamp01(Mathf.LinearToGammaSpace(expected * Mathf.GammaToLinearSpace(tint.r))) * 255f);
-                _ = got;
+                Assert.Equal(
+                    BitConverter.SingleToInt32Bits(b / 255f),
+                    BitConverter.SingleToInt32Bits(CanvasRenderer.s_ByteToFloat[b]));
+                Assert.Equal(
+                    BitConverter.SingleToInt32Bits(Mathf.GammaToLinearSpace(b / 255f)),
+                    BitConverter.SingleToInt32Bits(CanvasRenderer.s_ByteToLinear[b]));
             }
-            // Verify prepared mesh vertex colors match scalar reference for both Linear and Gamma paths.
+            // Verify prepared mesh vertex colors match scalar VertexColors.Byte reference for Linear path.
             for (int i = 0; i < mesh.m_Colors.Length; i++)
             {
                 var sc = mesh.m_Colors[i];
                 float lr = Mathf.GammaToLinearSpace(sc.r / 255f) * Mathf.GammaToLinearSpace(tint.r);
                 float lg = Mathf.GammaToLinearSpace(sc.g / 255f) * Mathf.GammaToLinearSpace(tint.g);
                 float lb = Mathf.GammaToLinearSpace(sc.b / 255f) * Mathf.GammaToLinearSpace(tint.b);
-                byte er = (byte)Mathf.RoundToInt(Mathf.Clamp01(lr) * 255f);
-                byte eg = (byte)Mathf.RoundToInt(Mathf.Clamp01(lg) * 255f);
-                byte eb = (byte)Mathf.RoundToInt(Mathf.Clamp01(lb) * 255f);
-                byte ea = (byte)Mathf.RoundToInt(Mathf.Clamp01((sc.a / 255f) * tint.a) * 255f);
+                byte er = VertexColors.Byte(lr);
+                byte eg = VertexColors.Byte(lg);
+                byte eb = VertexColors.Byte(lb);
+                byte ea = VertexColors.Byte((sc.a / 255f) * tint.a);
                 Assert.Equal(new Color32(er, eg, eb, ea), prepared.m_Colors[i]);
             }
 
@@ -947,10 +948,10 @@ namespace UnityEngine.Tests
             for (int i = 0; i < mesh.m_Colors.Length; i++)
             {
                 var sc = mesh.m_Colors[i];
-                byte er = (byte)Mathf.RoundToInt(Mathf.Clamp01((sc.r / 255f) * newTint.r) * 255f);
-                byte eg = (byte)Mathf.RoundToInt(Mathf.Clamp01((sc.g / 255f) * newTint.g) * 255f);
-                byte eb = (byte)Mathf.RoundToInt(Mathf.Clamp01((sc.b / 255f) * newTint.b) * 255f);
-                byte ea = (byte)Mathf.RoundToInt(Mathf.Clamp01((sc.a / 255f) * newTint.a) * 255f);
+                byte er = VertexColors.Byte((sc.r / 255f) * newTint.r);
+                byte eg = VertexColors.Byte((sc.g / 255f) * newTint.g);
+                byte eb = VertexColors.Byte((sc.b / 255f) * newTint.b);
+                byte ea = VertexColors.Byte((sc.a / 255f) * newTint.a);
                 Assert.Equal(new Color32(er, eg, eb, ea), prepared.m_Colors[i]);
             }
 
@@ -994,12 +995,36 @@ namespace UnityEngine.Tests
             subGo.transform.SetParent(rootB.transform, false);
             Assert.Same(canvasB, subCanvas.rootCanvas);
 
+            // Disabling parent canvas / toggling ancestor active state must invalidate cache
+            canvasB.enabled = false;
+            Assert.Same(canvasB, subCanvas.rootCanvas);
+            rootB.SetActive(false);
+            Assert.Same(subCanvas, subCanvas.rootCanvas);
+            rootB.SetActive(true);
+            canvasB.enabled = true;
+            Assert.Same(canvasB, subCanvas.rootCanvas);
+
             // Detach to top-level -> subCanvas is now its own root
             subGo.transform.SetParent(null, false);
             Track(subGo);
             Assert.Same(subCanvas, subCanvas.rootCanvas);
 
-            // 2. CanvasRenderer clipping material cache invalidates on clip toggle, material mutation, and parent material swap.
+            // Detached (HideAndDontSave) hierarchy does not bump SceneRegistry.HierarchyRevision on reparenting,
+            // so Canvas.rootCanvas must bypass caching and never return a stale root across reparenting.
+            var detachedRootA = Track(new GameObject("DetachedCanvasA", typeof(RectTransform), typeof(Canvas)) { hideFlags = HideFlags.HideAndDontSave });
+            var detachedRootB = Track(new GameObject("DetachedCanvasB", typeof(RectTransform), typeof(Canvas)) { hideFlags = HideFlags.HideAndDontSave });
+            var detachedSub = new GameObject("DetachedSub", typeof(RectTransform), typeof(Canvas)) { hideFlags = HideFlags.HideAndDontSave };
+            Assert.True(SceneRegistry.IsDetached(detachedRootA.m_Scene));
+            detachedSub.transform.SetParent(detachedRootA.transform, false);
+            var detachedSubCanvas = detachedSub.GetComponent<Canvas>();
+            Assert.Same(detachedRootA.GetComponent<Canvas>(), detachedSubCanvas.rootCanvas);
+            long revBeforeReparent = SceneRegistry.HierarchyRevision;
+            detachedSub.transform.SetParent(detachedRootB.transform, false);
+            Assert.Equal(revBeforeReparent, SceneRegistry.HierarchyRevision);
+            Assert.Same(detachedRootB.GetComponent<Canvas>(), detachedSubCanvas.rootCanvas);
+
+            // 2. CanvasRenderer clipping material cache invalidates on clip toggle, material mutation,
+            //    destroyed cached variant, and parent material variant reparenting.
             var uiShader = Shader.Create("Tests/AnimParticlesUiPerf/ClipUI", 3000);
             var baseMat = Track(new Material(uiShader) { name = "ClipBase", m_Handle = 9910 });
             var childMat = Track(new Material(uiShader) { name = "ClipChild", m_Handle = 9911, parent = baseMat });
@@ -1017,6 +1042,14 @@ namespace UnityEngine.Tests
             // Repeated lookup returns cached variant
             Assert.Same(matClipped, cr.CanvasMaterial(baseMat));
 
+            // Destroying the cached clip variant must invalidate and regenerate a live variant
+            Object.DestroyImmediate(matClipped);
+            var matClippedRebuilt = cr.CanvasMaterial(baseMat);
+            Assert.NotNull(matClippedRebuilt);
+            Assert.False(matClippedRebuilt.m_Destroyed);
+            Assert.NotSame(matClipped, matClippedRebuilt);
+            Assert.True(matClippedRebuilt.IsKeywordEnabled("UNITY_UI_CLIP_RECT"));
+
             // Disabling clipping restores base material
             cr.DisableRectClipping();
             Assert.Same(baseMat, cr.CanvasMaterial(baseMat));
@@ -1028,6 +1061,13 @@ namespace UnityEngine.Tests
             var matChild2 = cr.CanvasMaterial(childMat);
             Assert.NotSame(childMat, matChild2);
             Assert.False(matChild2.IsKeywordEnabled("UNITY_UI_CLIP_RECT"));
+
+            // Material.parent reparenting to a different renderQueue must bump CanvasSystem.s_VisualVersion
+            var lowQueueParent = Track(new Material(uiShader) { name = "LowQ", renderQueue = 2000 });
+            int visualVerBefore = CanvasSystem.s_VisualVersion;
+            childMat.parent = lowQueueParent;
+            Assert.NotEqual(visualVerBefore, CanvasSystem.s_VisualVersion);
+            Assert.Equal(2000, childMat.RenderQueueInternal());
 
             // 3. RectTransform fast-path dirty propagation notifies stretched child of dimension changes.
             var parentRtGo = Track(new GameObject("ParentRt", typeof(RectTransform)));
@@ -1052,6 +1092,96 @@ namespace UnityEngine.Tests
             Assert.True(rec.Count >= 1);
             Assert.Equal(320f, childRt.rect.width, 3);
             Assert.Equal(180f, childRt.rect.height, 3);
+        }
+
+        [Fact]
+        public void SkinnedMeshRenderer_StaticRigCache_SkipsSteadyAndInvalidatesOnBonesOrRootReassign()
+        {
+            const int BoneCount = 6;
+            const int VertCount = 64;
+
+            var rootA = Track(new GameObject("SkinStaticRootA"));
+            var rootB = Track(new GameObject("SkinStaticRootB"));
+            rootB.transform.position = new Vector3(10f, 0f, 0f);
+            var peerGo = Track(new GameObject("SkinStaticPeer"));
+
+            Transform[] BuildRig(Transform parent, Vector3 rootOffset, out Matrix4x4[] bindposes)
+            {
+                var bones = new Transform[BoneCount];
+                bindposes = new Matrix4x4[BoneCount];
+                for (int b = 0; b < BoneCount; b++)
+                {
+                    var go = new GameObject($"RigBone_{b}");
+                    go.transform.SetParent(b == 0 ? parent : bones[b - 1], false);
+                    go.transform.localPosition = b == 0 ? rootOffset : new Vector3(0f, 0.25f, 0f);
+                    bones[b] = go.transform;
+                    bindposes[b] = bones[b].worldToLocalMatrix * parent.localToWorldMatrix;
+                }
+                return bones;
+            }
+
+            var rigA = BuildRig(rootA.transform, Vector3.zero, out var bindposesA);
+            var rigB = BuildRig(rootB.transform, new Vector3(5f, 2f, -3f), out _);
+            var rigPeer = BuildRig(peerGo.transform, Vector3.zero, out _);
+            var sharedMesh = Track(BuildSkinnedCharacterMesh(VertCount, BoneCount, bindposesA));
+
+            // Pre-create a second rootBone transform BEFORE frame 1 so assigning it does NOT bump TopologyVersion!
+            var altRootGo = Track(new GameObject("AltRootBone"));
+            altRootGo.transform.position = new Vector3(0f, 4f, 0f);
+
+            var smr = rootA.AddComponent<SkinnedMeshRenderer>();
+            smr.sharedMesh = sharedMesh;
+            smr.bones = rigA;
+            smr.rootBone = rigA[0];
+
+            var peer = peerGo.AddComponent<SkinnedMeshRenderer>();
+            peer.sharedMesh = sharedMesh;
+            peer.bones = rigPeer;
+            peer.rootBone = rigPeer[0];
+
+            var batch = new[] { smr, peer };
+            var skinnedField = typeof(SkinnedMeshRenderer).GetField("m_Skinned", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(skinnedField);
+
+            // Frame 1: initial batched skin populates m_Skinned and records bone versions.
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinBatch(batch);
+            var skinnedMesh = (Mesh)skinnedField!.GetValue(smr)!;
+            Assert.NotNull(skinnedMesh);
+            int posVerFrame1 = skinnedMesh.m_PositionsVersion;
+
+            // Frame 2: steady static rig MUST hit CheckStaticBoneVersions and skip re-skinning!
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinBatch(batch);
+            Assert.Equal(posVerFrame1, skinnedMesh.m_PositionsVersion);
+
+            var bakedBefore = Track(new Mesh());
+            smr.BakeMesh(bakedBefore);
+            var v0Before = bakedBefore.m_Vertices[0];
+
+            // Frame 3: reassign bones to pre-existing rigB (TopologyVersion unchanged, identical slot versions!)
+            // MUST invalidate static cache, re-skin, and move vertices.
+            smr.bones = rigB;
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinBatch(batch);
+            int posVerFrame3 = skinnedMesh.m_PositionsVersion;
+            Assert.True(posVerFrame3 > posVerFrame1, "reassigning bones must invalidate static skin cache");
+
+            var bakedAfterBones = Track(new Mesh());
+            smr.BakeMesh(bakedAfterBones);
+            Assert.True((bakedAfterBones.m_Vertices[0] - v0Before).sqrMagnitude > 1f);
+
+            // Frame 4: steady again on rigB -> hits static skip path.
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinBatch(batch);
+            Assert.Equal(posVerFrame3, skinnedMesh.m_PositionsVersion);
+
+            // Frame 5: reassign rootBone to pre-existing altRootGo (TopologyVersion unchanged!)
+            // MUST invalidate static cache and re-skin into the new root space.
+            smr.rootBone = altRootGo.transform;
+            Time.s_FrameCount++;
+            SkinnedMeshRenderer.SkinBatch(batch);
+            Assert.True(skinnedMesh.m_PositionsVersion > posVerFrame3, "reassigning rootBone must invalidate static skin cache");
         }
     }
 }

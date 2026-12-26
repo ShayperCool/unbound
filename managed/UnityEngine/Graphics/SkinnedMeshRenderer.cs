@@ -163,8 +163,10 @@ namespace UnityEngine
         static unsafe bool CheckStaticBoneVersions(SkinnedMeshRenderer r, int boneCount, bool rooted, long topo)
         {
             ref var cache = ref r.m_SkinCache;
-            if (!cache.Valid || cache.MatricesStale || cache.BoneCount != boneCount
-                || cache.BoneVersionTopology != topo)
+            if (!cache.Valid || cache.BoneCount != boneCount
+                || cache.BoneVersionTopology != topo
+                || !ReferenceEquals(cache.BoneSource, r.m_Bones)
+                || !ReferenceEquals(cache.RootBone, r.m_RootBone))
                 return false;
             var cachedVers = cache.BoneTransformVersions;
             if (cachedVers == null || cachedVers.Length < boneCount)
@@ -195,6 +197,8 @@ namespace UnityEngine
                 var h = refs[b].Header;
                 dst[b] = h != null && refs[b].Slot < h->Count ? h->Versions[refs[b].Slot] : -1;
             }
+            cache.BoneSource = r.m_Bones;
+            cache.RootBone = r.m_RootBone;
             cache.RendererTransformVersion = r.transform.SyncedVersion;
             cache.RootTransformVersion = rooted ? r.SkinRoot.SyncedVersion : 0;
             cache.BoneVersionTopology = topo;
@@ -406,6 +410,7 @@ namespace UnityEngine
                             var rt = r.transform;
                             var rh = rt.m_Header;
                             bool resolveRenderer = rh != null
+                                && rt.m_Slot >= 0
                                 && (rh->Flags & (TransformHierarchyHeader.HierarchyFlagManagedFallback | TransformHierarchyHeader.HierarchyFlagHasRect)) == 0;
                             boneItems[boneAssemblyCount++] = new PendingBoneAssemblyItem
                             {
@@ -772,6 +777,8 @@ namespace UnityEngine
             internal float[] BlendWeights;
             internal int BlendWeightCount;
             internal bool MatricesStale;
+            internal Transform[] BoneSource;
+            internal Transform RootBone;
             internal long BoneVersionTopology;
             internal int RendererTransformVersion;
             internal int RootTransformVersion;
@@ -872,6 +879,8 @@ namespace UnityEngine
             set
             {
                 m_Bones = value != null ? (Transform[])value.Clone() : Array.Empty<Transform>();
+                m_SkinCache.Valid = false;
+                m_NowSkinCache.Valid = false;
                 RenderWorldNative.InvalidateDynamicSync();
             }
         }
@@ -882,6 +891,8 @@ namespace UnityEngine
             set
             {
                 m_RootBone = value;
+                m_SkinCache.Valid = false;
+                m_NowSkinCache.Valid = false;
                 RenderWorldNative.InvalidateDynamicSync();
             }
         }

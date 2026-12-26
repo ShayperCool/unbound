@@ -25,7 +25,7 @@ namespace Unbound.Runtime
         static readonly Comparison<Canvas> s_MeasuredOrder = CompareMeasuredOrder;
         static bool s_RenderOrderDirty = true;
         internal static int s_StructureVersion = 1;
-        static int s_VisualVersion = 1;
+        internal static int s_VisualVersion = 1;
         static long s_RenderOrderHierarchyRev = -1;
         static bool s_HasScreenSpaceCameraCanvas;
         static long s_NestedDriverHierarchyRev = -1;
