@@ -1678,9 +1678,11 @@ fn is_incompatible_extra_keyword(kw: &str) -> bool {
     )
 }
 
-/// Default `multi_compile_fwdbase` branch keywords that `ShaderCompiler` enables automatically
-/// when no mutually exclusive branch (such as `LIGHTMAP_ON`) is requested.
-fn is_default_forward_keyword(kw: &str) -> bool {
+/// Additive ForwardBase lighting / spherical-harmonic keywords that must not be silently
+/// injected over variants that omit them, while still remaining preferable to incompatible
+/// lightmap sampling (`LIGHTMAP_ON`) when every variant of a `multi_compile_fwdbase` pass
+/// requires one of those branches.
+fn is_additive_lighting_extra_keyword(kw: &str) -> bool {
     matches!(kw, "DIRECTIONAL" | "LIGHTPROBE_SH")
 }
 
@@ -1697,11 +1699,14 @@ fn is_instancing_mode_keyword(kw: &str) -> bool {
     )
 }
 
-fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32, i32, i32) {
+fn keyword_match_score(
+    candidate: &[String],
+    requested: &[String],
+) -> (i32, i32, i32, i32, i32, i32) {
     let mut matched = 0i32;
     let mut extra = 0i32;
     let mut incompatible_extra = 0i32;
-    let mut default_extra = 0i32;
+    let mut additive_lighting_extra = 0i32;
     let mut instancing_mismatch = false;
     for k in candidate {
         if requested.binary_search(k).is_ok() {
@@ -1713,8 +1718,8 @@ fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32,
             }
             if is_incompatible_extra_keyword(k) {
                 incompatible_extra += 1;
-            } else if is_default_forward_keyword(k) {
-                default_extra += 1;
+            } else if is_additive_lighting_extra_keyword(k) {
+                additive_lighting_extra += 1;
             }
         }
     }
@@ -1727,21 +1732,25 @@ fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32,
         }
     }
     let is_subset = i32::from(extra == 0);
-    let non_default_extra = extra - default_extra;
+    let non_lighting_extra = extra - incompatible_extra - additive_lighting_extra;
     // Prefer:
     // 1. Exact instancing-mode match (never fall back an instanced terrain/GPU-batch draw to a
     //    non-instanced variant when an instanced variant exists, or vice versa).
     // 2. Exact subset of requested keywords (no unrequested extras at all).
-    // 3. Fewest semantically incompatible unrequested extras (never select LIGHTMAP_ON / SHADOWS
-    //    / FOG when not requested).
-    // 4. Most matched requested keywords, penalizing default ForwardBase keywords less than
-    //    unrelated material features.
-    // 5. Shortest candidate keyword list.
+    // 3. Fewest semantically incompatible unrequested extras (never select LIGHTMAP_ON /
+    //    DIRLIGHTMAP_COMBINED / VERTEXLIGHT_ON / SHADOWS / FOG when not requested).
+    // 4. Fewest unrequested additive lighting keywords (`LIGHTPROBE_SH`, `DIRECTIONAL`): never
+    //    inject extra spherical-harmonic ambient or directional lighting when a variant without
+    //    those extras exists, while still letting `LIGHTPROBE_SH` beat `LIGHTMAP_ON` when all
+    //    variants of a `multi_compile_fwdbase` pass require one of them.
+    // 5. Most matched requested keywords minus unrelated material feature extras.
+    // 6. Shortest candidate keyword list.
     (
         i32::from(!instancing_mismatch),
         is_subset,
         -incompatible_extra,
-        matched * 4 - non_default_extra * 8 - default_extra,
+        -additive_lighting_extra,
+        matched * 4 - non_lighting_extra * 8,
         -(candidate.len() as i32),
     )
 }
@@ -3740,5 +3749,150 @@ mod tests {
             normalize_compute_file_key("/proj/Packages/com.vendor.pkg/Assets/Sim.compute"),
             "packages/com.vendor.pkg/assets/sim.compute"
         );
+    }
+
+    #[test]
+    fn fallback_penalizes_unrequested_additive_lighting_keywords_over_non_lighting_variants() {
+        let src = r#"Shader "Test/StylizedForward" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    CGPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDCG
+                }
+            }
+        }"#;
+        let stripped = strip_shaderlab_for_bundle(src);
+        let parsed =
+            shaderlab::ShaderLab::parse_file(src, std::path::Path::new("StylizedForward.shader"))
+                .expect("parse");
+        let key = qualify_program_key(
+            &program_key(
+                parsed.passes[0].program.as_ref().unwrap().cg,
+                &parsed.passes[0].program.as_ref().unwrap().code,
+            ),
+            Some("ForwardBase"),
+        );
+
+        let bundle = PrecompiledShaderBundle {
+            device: "Vulkan".to_string(),
+            unity_version: "6000.0.71f1".to_string(),
+            shaders: vec![PackedShaderEntry {
+                name: "Test/StylizedForward".to_string(),
+                guid: None,
+                virtual_path: "precompiled/StylizedForward.shader".to_string(),
+                stripped_shaderlab: stripped,
+            }],
+            variants: vec![
+                PrecompiledVariant {
+                    shader_name: "Test/StylizedForward".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec![
+                        "DIRECTIONAL".into(),
+                        "LIGHTPROBE_SH".into(),
+                        "SHADOWS_SCREEN".into(),
+                    ],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled(
+                        "dir_sh_shadows",
+                        &["DIRECTIONAL", "LIGHTPROBE_SH", "SHADOWS_SCREEN"],
+                    ),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/StylizedForward".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec!["SHADOWS_SCREEN".into(), "_MAT_TINT".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled("tint_shadows", &["SHADOWS_SCREEN", "_MAT_TINT"]),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/StylizedForward".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec!["SHADOWS_SCREEN".into(), "VERTEXLIGHT_ON".into()],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled(
+                        "vlight_shadows",
+                        &["SHADOWS_SCREEN", "VERTEXLIGHT_ON"],
+                    ),
+                },
+                PrecompiledVariant {
+                    shader_name: "Test/StylizedForward".to_string(),
+                    program_key: key.clone(),
+                    keywords: vec![
+                        "DIRLIGHTMAP_COMBINED".into(),
+                        "LIGHTMAP_ON".into(),
+                        "SHADOWS_SCREEN".into(),
+                    ],
+                    linear: false,
+                    uav_formats: vec![],
+                    compiled: dummy_compiled(
+                        "dirlm_shadows",
+                        &["DIRLIGHTMAP_COMBINED", "LIGHTMAP_ON", "SHADOWS_SCREEN"],
+                    ),
+                },
+            ],
+            compute_kernels: vec![],
+        };
+
+        let mut shader_idx =
+            bundle.build_shader_index(Some(shaderlab::SelectionRules::Unity6000_0));
+        let loaded = shader_idx.get("Test/StylizedForward").expect("loaded");
+        let prog = Program {
+            file: PathBuf::from("precompiled/StylizedForward.shader"),
+            source: loaded.passes[0].program.as_ref().unwrap().code.clone(),
+            cg: loaded.passes[0].program.as_ref().unwrap().cg,
+            light_mode: Some("ForwardBase".to_string()),
+        };
+        let index = PrecompiledShaderIndex::from_bundle(bundle);
+
+        // Requesting `[SHADOWS_SCREEN]` (missing exact variant) must NOT pick
+        // `DIRECTIONAL + LIGHTPROBE_SH`, `VERTEXLIGHT_ON`, or `LIGHTMAP_ON + DIRLIGHTMAP_COMBINED`
+        // when a non-lighting variant (`SHADOWS_SCREEN + _MAT_TINT`) exists.
+        let got = index
+            .lookup_graphics(
+                "Test/StylizedForward",
+                &prog,
+                &["SHADOWS_SCREEN".into()],
+                false,
+                &[],
+            )
+            .expect("fallback variant");
+        assert_eq!(got.vertex, "// vs tint_shadows");
+
+        // Direct scorer checks: fewer unrequested additive lighting keywords always win.
+        let req = vec!["SHADOWS_SCREEN".to_string()];
+        let score_non_lighting =
+            keyword_match_score(&["SHADOWS_SCREEN".into(), "_MAT_TINT".into()], &req);
+        let score_dir_only =
+            keyword_match_score(&["DIRECTIONAL".into(), "SHADOWS_SCREEN".into()], &req);
+        let score_dir_sh = keyword_match_score(
+            &[
+                "DIRECTIONAL".into(),
+                "LIGHTPROBE_SH".into(),
+                "SHADOWS_SCREEN".into(),
+            ],
+            &req,
+        );
+        let score_vertexlight =
+            keyword_match_score(&["SHADOWS_SCREEN".into(), "VERTEXLIGHT_ON".into()], &req);
+        let score_lightmap = keyword_match_score(
+            &[
+                "DIRLIGHTMAP_COMBINED".into(),
+                "LIGHTMAP_ON".into(),
+                "SHADOWS_SCREEN".into(),
+            ],
+            &req,
+        );
+        assert!(score_non_lighting > score_dir_only);
+        assert!(score_dir_only > score_dir_sh);
+        assert!(score_dir_sh > score_vertexlight);
+        assert!(score_dir_sh > score_lightmap);
     }
 }

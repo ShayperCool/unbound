@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 32;
+const PRECOMPILE_CACHE_VERSION: u32 = 33;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -1358,8 +1358,18 @@ fn build_candidate_keyword_sets_with_profile(
         dynamic_extras.push(&["FOG_LINEAR", "OUTLINE_ON", "UNDERLAY_ON"]);
     }
     if mode_lower == "forwardbase" || mode_lower.is_empty() {
+        dynamic_extras.push(&["SHADOWS_SCREEN"]);
         dynamic_extras.push(&["FOG_LINEAR"]);
         dynamic_extras.push(&["FOG_LINEAR", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["FOG_EXP"]);
+        dynamic_extras.push(&["FOG_EXP", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["FOG_EXP2"]);
+        dynamic_extras.push(&["FOG_EXP2", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["LIGHTMAP_ON"]);
+        dynamic_extras.push(&["LIGHTMAP_ON", "DIRLIGHTMAP_COMBINED"]);
+        dynamic_extras.push(&["LIGHTMAP_ON", "SHADOWS_SCREEN"]);
+        dynamic_extras.push(&["LIGHTMAP_ON", "FOG_LINEAR"]);
+        dynamic_extras.push(&["LIGHTMAP_ON", "SHADOWS_SCREEN", "FOG_LINEAR"]);
         if mode_lower.is_empty() {
             dynamic_extras.push(&["PIXELSNAP_ON"]);
         }
@@ -2278,6 +2288,7 @@ fn build_candidate_keyword_sets_with_profile(
     {
         let mut inst_extras: Vec<Vec<&str>> = vec![Vec::new()];
         if mode_lower == "forwardbase" || mode_lower.is_empty() {
+            inst_extras.push(vec!["SHADOWS_SCREEN"]);
             inst_extras.push(vec!["DIRECTIONAL"]);
             inst_extras.push(vec!["DIRECTIONAL", "SHADOWS_SCREEN"]);
         } else if mode_lower == "shadowcaster" {
@@ -5819,5 +5830,114 @@ void CSMain(uint3 id : SV_DispatchThreadID)
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn forward_base_precompiles_non_directional_shadows_and_fog_variants() {
+        let mat_sets = vec![vec!["_STYLIZED_RIM".to_string()]];
+        let cands = build_candidate_keyword_sets_with_profile(
+            "Custom/StylizedLit",
+            Some("ForwardBase"),
+            &mat_sets,
+            false,
+            UrpPrecompileProfile::default(),
+            true,
+        );
+
+        assert!(
+            cands.contains(&Vec::new()),
+            "base empty variant must be precompiled"
+        );
+        assert!(
+            cands.contains(&vec!["SHADOWS_SCREEN".to_string()]),
+            "SHADOWS_SCREEN without DIRECTIONAL or FOG_LINEAR must be precompiled"
+        );
+        assert!(
+            cands.contains(&vec![
+                "SHADOWS_SCREEN".to_string(),
+                "_STYLIZED_RIM".to_string(),
+            ]),
+            "material keywords + SHADOWS_SCREEN without DIRECTIONAL must be precompiled"
+        );
+        assert!(
+            cands.contains(&vec!["FOG_EXP2".to_string(), "SHADOWS_SCREEN".to_string()]),
+            "FOG_EXP2 + SHADOWS_SCREEN without DIRECTIONAL must be precompiled"
+        );
+        assert!(
+            cands.contains(&vec!["LIGHTMAP_ON".to_string()]),
+            "LIGHTMAP_ON without DIRECTIONAL must be precompiled"
+        );
+        assert!(
+            cands.contains(&vec![
+                "INSTANCING_ON".to_string(),
+                "SHADOWS_SCREEN".to_string(),
+                unbound_shaders::GPU_INSTANCING_BATCH.to_string(),
+            ]),
+            "instanced SHADOWS_SCREEN without DIRECTIONAL must be precompiled"
+        );
+
+        // End-to-end pragma selection check: a ForwardBase pass with optional DIRECTIONAL,
+        // optional LIGHTPROBE_SH, optional SHADOWS_SCREEN, and multi_compile_fog must yield
+        // exact `[]` and `["SHADOWS_SCREEN"]` variants rather than only `DIRECTIONAL` / `FOG_LINEAR`.
+        let shader_src = r#"Shader "Custom/OptionalForward" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ DIRECTIONAL
+                    #pragma multi_compile _ LIGHTPROBE_SH
+                    #pragma multi_compile _ SHADOWS_SCREEN
+                    #pragma multi_compile_fog
+                    float4 vert(float4 p : POSITION) : SV_POSITION { return p; }
+                    float4 frag() : SV_Target { return 1; }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        let sources = vec![(
+            "Custom/OptionalForward".to_string(),
+            PathBuf::from("Assets/Shaders/OptionalForward.shader"),
+            None,
+            shader_src.to_string(),
+        )];
+        let (_entries, jobs) = build_compile_jobs(
+            &sources,
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            "",
+            GraphicsDevice::Vulkan,
+            false,
+            false,
+            UrpPrecompileProfile::default(),
+            Some(SelectionRules::Unity6000_0),
+        );
+        let job = jobs.first().expect("ForwardBase compile job");
+        let mut compiler = ShaderCompiler::new(Settings {
+            includes: unbound_shaders::Includes::default(),
+            unity_version: 6000071,
+            cache_dir: None,
+            platform_defines: Vec::new(),
+            device: GraphicsDevice::Vulkan,
+            opengl_shading_language: false,
+        })
+        .expect("shader compiler");
+        let pragmas = compiler
+            .pragmas(&job.program, false)
+            .expect("parse pragmas");
+        let selected: HashSet<Vec<String>> = job
+            .candidate_keyword_sets
+            .iter()
+            .map(|c| pragmas.select(c))
+            .collect();
+        assert!(
+            selected.contains(&Vec::new()),
+            "base `[]` variant must be selected without DIRECTIONAL or LIGHTPROBE_SH"
+        );
+        assert!(
+            selected.contains(&vec!["SHADOWS_SCREEN".to_string()]),
+            "exact `[\"SHADOWS_SCREEN\"]` variant must be selected without injecting DIRECTIONAL/LIGHTPROBE_SH/FOG_LINEAR"
+        );
     }
 }
