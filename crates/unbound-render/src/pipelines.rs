@@ -768,6 +768,7 @@ fn create_pipeline_inner(
         cache: pipeline_cache.map(VulkanPipelineCache::wgpu_cache_for_create),
     };
     let _pso_scope = crate::stage_profile::scope_pso();
+    let oom_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
     let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
     let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let pipeline = if let Some(native) = native {
@@ -787,7 +788,8 @@ fn create_pipeline_inner(
     };
     let validation_err = super::device::block_on(validation_scope.pop());
     let internal_err = super::device::block_on(internal_scope.pop());
-    if let Some(err) = validation_err.or(internal_err) {
+    let oom_err = super::device::block_on(oom_scope.pop());
+    if let Some(err) = validation_err.or(internal_err).or(oom_err) {
         return Err(format!("wgpu render pipeline creation failed: {err}"));
     }
     Ok(pipeline)
