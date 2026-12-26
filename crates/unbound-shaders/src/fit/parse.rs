@@ -1,3 +1,4 @@
+use super::spirv_atomics::lower_atomic_vectors;
 use super::spirv_storage::pack_storage_vectors;
 use crate::spirv::{self, dim, op as spv_op, storage_class};
 use anyhow::{Context, Result, anyhow};
@@ -610,7 +611,8 @@ pub(crate) fn parse(words: &[u32], clip: ClipSpace) -> Result<Module> {
     let switched = strip_redundant_switch_default_cases(words)?;
     let smoothed = lower_hlsl_smoothstep(&switched)?;
     let widened = widen_image_writes(&smoothed)?;
-    let fitted = image_coordinate_vectors(&pack_storage_vectors(&widened)?)?;
+    let atomic_lowered = lower_atomic_vectors(&widened)?;
+    let fitted = image_coordinate_vectors(&pack_storage_vectors(&atomic_lowered)?)?;
     let words = runtime_nans(&fitted)?;
     let made_nans = words.len() != fitted.len();
     let bytes = spirv::words_to_le_bytes(&words);

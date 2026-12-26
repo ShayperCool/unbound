@@ -73,7 +73,9 @@ pub(crate) mod op {
     pub(crate) const F_MUL: u32 = 133;
     pub(crate) const F_DIV: u32 = 136;
     pub(crate) const SELECT: u32 = 169;
+    pub(crate) const ATOMIC_LOAD: u32 = 227;
     pub(crate) const ATOMIC_STORE: u32 = 228;
+    pub(crate) const ATOMIC_XOR: u32 = 242;
     pub(crate) const PHI: u32 = 245;
     pub(crate) const LOOP_MERGE: u32 = 246;
     pub(crate) const SELECTION_MERGE: u32 = 247;
@@ -118,6 +120,7 @@ pub(crate) mod storage_class {
     pub(crate) const INPUT: u32 = 1;
     pub(crate) const UNIFORM: u32 = 2;
     pub(crate) const OUTPUT: u32 = 3;
+    pub(crate) const WORKGROUP: u32 = 4;
     pub(crate) const FUNCTION: u32 = 7;
     pub(crate) const STORAGE_BUFFER: u32 = 12;
 }

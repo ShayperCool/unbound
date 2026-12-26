@@ -7,6 +7,7 @@
 mod bindings;
 mod const_locals;
 mod parse;
+mod spirv_atomics;
 mod spirv_preprocess;
 mod spirv_storage;
 mod stages;

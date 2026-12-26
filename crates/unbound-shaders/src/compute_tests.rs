@@ -692,3 +692,99 @@ _Out[loc] = float4(1, 2, 3, 4);
         .unwrap();
     assert!(compiled.wgsl.contains("textureStore"));
 }
+
+#[test]
+fn interlocked_add_on_uint4_buffer_and_groupshared_compiles_without_naga_panic() {
+    // Mirrors PostProcessing's `Waveform.compute::KWaveformGather` where `InterlockedAdd`
+    // targets constant (`.x`/`.y`/`.z`) and dynamic (`[c]`) components of `uint4` elements in
+    // both `RWStructuredBuffer<uint4>` and `groupshared uint4[]`, alongside whole-vector
+    // zeroing/reads and a non-atomic `StructuredBuffer<uint4>` sharing the same vector type.
+    let program = ComputeProgram {
+        file: PathBuf::from("WaveformLike.compute"),
+        source: r#"#pragma kernel KWaveformGather
+StructuredBuffer<uint4> _InputBins;
+RWStructuredBuffer<uint4> _WaveformBuffer;
+groupshared uint4 gs_waveform[64];
+
+[numthreads(8, 8, 1)]
+void KWaveformGather(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    gs_waveform[gi] = uint4(0u, 0u, 0u, 0u);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint4 sampleBin = _InputBins[id.x];
+    uint channel = id.y & 3u;
+    InterlockedAdd(gs_waveform[sampleBin.x & 63u].x, 1u);
+    InterlockedAdd(gs_waveform[sampleBin.y & 63u].y, 1u);
+    InterlockedAdd(gs_waveform[sampleBin.z & 63u][channel], 1u);
+    GroupMemoryBarrierWithGroupSync();
+
+    uint4 acc = gs_waveform[gi];
+    InterlockedAdd(_WaveformBuffer[gi].x, acc.x);
+    InterlockedAdd(_WaveformBuffer[gi].y, acc.y);
+    InterlockedAdd(_WaveformBuffer[gi][channel], acc.z);
+}"#
+        .into(),
+    };
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let compiled = compiler
+        .compile_kernel(&program, "KWaveformGather", &[], &[])
+        .expect("InterlockedAdd on uint4 buffer/groupshared must compile without naga panic");
+    assert!(
+        compiled.wgsl.contains("atomicAdd"),
+        "expected atomicAdd in WGSL:\n{}",
+        compiled.wgsl
+    );
+    assert!(
+        compiled.wgsl.contains("atomic<u32>"),
+        "expected atomic<u32> in WGSL:\n{}",
+        compiled.wgsl
+    );
+    // Non-atomic `_InputBins` keeps its read-only buffer resource and ordinary vec4 type.
+    assert!(compiled.resources.iter().any(|r| {
+        r.name == "_InputBins" && matches!(r.kind, ResourceKind::Buffer { read_only: true })
+    }));
+    assert!(compiled.resources.iter().any(|r| {
+        r.name == "_WaveformBuffer" && matches!(r.kind, ResourceKind::Buffer { read_only: false })
+    }));
+}
+
+#[test]
+fn interlocked_add_on_struct_uint3_and_signed_int4_compiles_cleanly() {
+    // Exercises struct-embedded uint3 (12-byte tight stride) + signed int4 dynamic & constant
+    // atomic accesses plus whole-struct read/write decomposition.
+    let program = ComputeProgram {
+        file: PathBuf::from("AtomicStructVec.compute"),
+        source: r#"#pragma kernel Accum
+struct Entry {
+    uint3 counts;
+    float weight;
+};
+RWStructuredBuffer<Entry> _Entries;
+RWStructuredBuffer<int4> _SignedBins;
+
+[numthreads(16, 1, 1)]
+void Accum(uint3 id : SV_DispatchThreadID) {
+    uint idx = id.x;
+    uint c = idx % 3u;
+    InterlockedAdd(_Entries[idx].counts[c], 1u);
+    InterlockedAdd(_Entries[idx].counts.x, 2u);
+    Entry e = _Entries[idx];
+    e.weight = e.weight + 1.0;
+    _Entries[idx] = e;
+
+    InterlockedMax(_SignedBins[idx].y, int(idx));
+    InterlockedAdd(_SignedBins[idx][idx & 3u], -1);
+    int4 s = _SignedBins[idx];
+    _SignedBins[idx] = s;
+}"#
+        .into(),
+    };
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let compiled = compiler
+        .compile_kernel(&program, "Accum", &[], &[])
+        .expect("struct uint3 and signed int4 atomics must compile cleanly");
+    assert!(compiled.wgsl.contains("atomicAdd"));
+    assert!(compiled.wgsl.contains("atomicMax"));
+    assert!(compiled.wgsl.contains("atomic<u32>"));
+    assert!(compiled.wgsl.contains("atomic<i32>"));
+}
