@@ -403,7 +403,9 @@ impl Importer for TextureImporter {
     //     and reflection cubemap encoding.
     // 75: downscaled sprite texture_rect scales in float32 while clamping to imported bounds,
     //     matching Unity 6000.0.71f1 precision (tests/projects/spritemeta).
-    const VERSION: u32 = 75;
+    // 76: preserve DirectionalLightmap alpha under AlphaSource::None and treat legacy ASTC_RGBA_*
+    //     explicit formats (54..=59) as alpha-bearing so alpha preservation and dilation apply.
+    const VERSION: u32 = 76;
 
     fn cache_header(&self, output: &ImportedTexture) -> Option<Vec<u8>> {
         postcard::to_allocvec(&TextureSourceHeader::from_texture(output)).ok()

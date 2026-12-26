@@ -4227,3 +4227,50 @@ fn git_lfs_pointer_detection_classifies_headers_and_returns_typed_error() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn directional_lightmap_alpha_none_and_legacy_astc_rgba_preserve_alpha_and_dilate() {
+    let dir_meta = unbound_yaml::parse_meta_value(
+        "fileFormatVersion: 2\nguid: 00000000000000000000000000000011\nTextureImporter:\n  serializedVersion: 12\n  textureType: 12\n  alphaUsage: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureCompression: 0\n",
+    )
+    .unwrap();
+    let dir_png = png(4, 4, |_, _| [128, 128, 255, 110]);
+    let dir_settings = TextureSettings::read(&dir_meta, "Android");
+    let imported_dir =
+        import_texture(Path::new("Dir.png"), &dir_png, &dir_meta, dir_settings).unwrap();
+    assert_eq!(
+        imported_dir.mips[0].data[3], 110,
+        "DirectionalLightmap alpha channel must be preserved even when alphaUsage is None"
+    );
+
+    // Legacy ASTC_RGBA_4x4 (textureFormat: 54) is an alpha-bearing format: format_alpha must be
+    // Some(true), alpha must survive alphaUsage: 0, and alphaIsTransparency must dilate RGB into
+    // transparent neighbors instead of leaving (0, 0, 0).
+    let astc_meta = unbound_yaml::parse_meta_value(
+        "fileFormatVersion: 2\nguid: 00000000000000000000000000000012\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  alphaUsage: 0\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 54\n    textureCompression: 1\n",
+    )
+    .unwrap();
+    let mut astc_settings = TextureSettings::read(&astc_meta, "Android");
+    assert_eq!(astc_settings.format_alpha, Some(true));
+    astc_settings.uncompressed = true;
+    let half_transparent = png(4, 4, |x, _| {
+        if x < 2 {
+            [220, 40, 20, 255]
+        } else {
+            [0, 0, 0, 0]
+        }
+    });
+    let imported_astc = import_texture(
+        Path::new("LegacyAstc.png"),
+        &half_transparent,
+        &astc_meta,
+        astc_settings,
+    )
+    .unwrap();
+    let transparent_px = &imported_astc.mips[0].data[2 * 4..3 * 4];
+    assert_eq!(transparent_px[3], 0, "transparent alpha must remain 0");
+    assert!(
+        transparent_px[0] > 180,
+        "expected alphaIsTransparency dilation on legacy ASTC_RGBA_4x4 (54), got {transparent_px:?}"
+    );
+}

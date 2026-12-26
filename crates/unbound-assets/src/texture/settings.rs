@@ -702,10 +702,11 @@ pub fn platform_format(imp: &Value, build_target: &str) -> Option<i64> {
 /// Whether a TextureImporterFormat has an alpha channel.
 fn format_has_alpha(format: i64) -> bool {
     // Alpha8, ARGB16, RGBA32, ARGB32, DXT5, RGBA16, RGBAHalf, RGBAFloat, BC7, DXT5 crunched,
-    // PVRTC RGBA, ETC2 with alpha, ASTC (LDR and HDR), ETC2 RGBA crunched, RGBA64.
+    // PVRTC RGBA, ETC2 with alpha, ASTC (LDR 48..=53, legacy ASTC_RGBA 54..=59, HDR 66..=71),
+    // ETC2 RGBA crunched, RGBA64.
     matches!(
         format,
-        1 | 2 | 4 | 5 | 12 | 13 | 17 | 20 | 25 | 29 | 31 | 33 | 46 | 47 | 48..=53 | 65..=71 | 74
+        1 | 2 | 4 | 5 | 12 | 13 | 17 | 20 | 25 | 29 | 31 | 33 | 46 | 47 | 48..=59 | 65..=71 | 74
     )
 }
 

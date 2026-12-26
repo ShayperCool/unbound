@@ -5600,9 +5600,9 @@ fn bake_android_yaml_documents(
 /// - `.compute` entries whose `#pragma kernel` header is already recorded in `shader_headers`
 ///   likewise omit their raw HLSL file while keeping their `asset_index` record (with `pack_path`
 ///   cleared so runtime extraction skips the omitted payload).
-/// - Raw `.shader`/`.shadergraph` payloads are only pruned when every non-`StreamingAssets`
-///   `kind == "shader"` entry has a populated `shader_name`; otherwise the runtime falls back to
-///   scanning raw shader text on disk for `Shader.Find`.
+/// - Raw `.shader`/`.shadergraph` payloads are only pruned when every `kind == "shader"` entry has
+///   a populated `shader_name`; otherwise the runtime falls back to scanning raw shader text on
+///   disk for `Shader.Find`.
 /// - Compile-time includes (`.cginc`, `.hlsl`, `.glslinc`, `.hlslinc`, `.shadersubgraph`) outside
 ///   `StreamingAssets/` (when not baked into a `scripted` or `yaml` artifact) are dropped completely.
 fn prune_android_redundant_staged_assets(
@@ -5823,7 +5823,7 @@ impl AndroidTextureMeta {
     /// target formats like `ETC2_RGB`/`RGB24`).
     ///
     /// Preserves alpha for `Lightmap` (RGBM multiplier), `Shadowmask` (4th occlusion channel),
-    /// `DirectionalLightmap`, and legacy `ASTC_RGBA_*` (`54..=59`) explicit formats.
+    /// `DirectionalLightmap`, and explicit alpha-bearing formats (including legacy `ASTC_RGBA_*`).
     fn force_opaque(&self) -> bool {
         use unbound_assets::texture::{AlphaSource, TextureType};
         match self.settings.texture_type {
@@ -5832,9 +5832,6 @@ impl AndroidTextureMeta {
                 return false;
             }
             _ => {}
-        }
-        if matches!(self.settings.explicit_format, Some(54..=59)) {
-            return false;
         }
         self.settings.format_alpha == Some(false)
             || (self.settings.alpha_source == AlphaSource::None
@@ -6124,8 +6121,8 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 21;
-    const SKIP_MARKER: &[u8] = b"v21-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 22;
+    const SKIP_MARKER: &[u8] = b"v22-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     const OVERSIZED_PNG_BUDGET_BYTES: usize = 1024 * 1024;
@@ -12059,6 +12056,21 @@ mod tests {
         )
         .unwrap();
 
+        // 9) DirectionalLightmap (`textureType: 12`, `alphaUsage: 0`) with directionality = 110:
+        //    must preserve directionality alpha channel in Etc2Rgba8 (never strip to Etc2Rgb8!).
+        let dir_lightmap_png = root.join("Assets/Scene_DirLightmap.png");
+        write_png(
+            &dir_lightmap_png,
+            64,
+            64,
+            Box::new(|_, _| [128, 128, 255, 110]),
+        );
+        fs::write(
+            root.join("Assets/Scene_DirLightmap.png.meta"),
+            "fileFormatVersion: 2\nguid: 1010101010101010101010101010100a\nTextureImporter:\n  serializedVersion: 12\n  textureType: 12\n  alphaUsage: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
         let project = Project::open_with_options(
             &root,
             &unbound_project::OpenOptions {
@@ -12114,6 +12126,11 @@ mod tests {
                 "10101010101010101010101010101009",
                 "Assets/Scene_Shadowmask.png",
                 &shadowmask_png,
+            ),
+            (
+                "1010101010101010101010101010100a",
+                "Assets/Scene_DirLightmap.png",
+                &dir_lightmap_png,
             ),
         ];
 
@@ -12265,6 +12282,23 @@ mod tests {
             (rgba8[3] as i32 - 100).abs() <= 8,
             "Shadowmask 4th channel alpha must be preserved (~100), got {}",
             rgba8[3]
+        );
+
+        // 9) DirectionalLightmap with alphaUsage: 0 -> Etc2Rgba8 preserving directionality alpha (~110).
+        assert_eq!(
+            asset_index[9].pack_path,
+            "assets/Assets/Scene_DirLightmap.png.utex"
+        );
+        let b9 = fs::read(&sources["assets/Assets/Scene_DirLightmap.png.utex"]).unwrap();
+        let d9 = unbound_bundle::utex::decode(&b9).unwrap();
+        assert_eq!(d9.format, unbound_bundle::utex::UtexFormat::Etc2Rgba8);
+        let rgba9 =
+            unbound_bundle::utex::decode_to_rgba8(d9.format, d9.width, d9.height, d9.blocks())
+                .unwrap();
+        assert!(
+            (rgba9[3] as i32 - 110).abs() <= 8,
+            "DirectionalLightmap directionality alpha must be preserved (~110), got {}",
+            rgba9[3]
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -12559,15 +12593,23 @@ mod tests {
 
         let legacy_astc_path = root.join("Assets/LegacyAstcRgba.png");
         let mut legacy_img = image::RgbaImage::new(64, 64);
-        for p in legacy_img.pixels_mut() {
-            *p = image::Rgba([180, 90, 45, 90]);
+        for (x, _y, p) in legacy_img.enumerate_pixels_mut() {
+            *p = if x < 32 {
+                image::Rgba([220, 60, 30, 90])
+            } else {
+                image::Rgba([0, 0, 0, 0])
+            };
         }
         legacy_img.save(&legacy_astc_path).unwrap();
         fs::write(
             root.join("Assets/LegacyAstcRgba.png.meta"),
-            "fileFormatVersion: 2\nguid: 20202020202020202020202020202002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 54\n    textureCompression: 1\n",
+            "fileFormatVersion: 2\nguid: 20202020202020202020202020202002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  alphaUsage: 0\n  alphaIsTransparency: 1\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 54\n    textureCompression: 1\n",
         )
         .unwrap();
+        assert!(
+            AndroidTextureMeta::read(&legacy_astc_path).dilate,
+            "legacy ASTC_RGBA_4x4 (54) with alphaIsTransparency: 1 must enable dilation"
+        );
 
         let project = Project::open_with_options(
             &root,
@@ -12649,6 +12691,12 @@ mod tests {
             (legacy_rgba[3] as i32 - 90).abs() <= 12,
             "legacy ASTC_RGBA_4x4 (54) alpha must not be clobbered to 255, got {}",
             legacy_rgba[3]
+        );
+        // Transparent neighbor pixel just across x == 32 boundary must receive dilated red RGB.
+        let dilated_px = &legacy_rgba[(16 * 64 + 32) * 4..][..4];
+        assert!(
+            dilated_px[3] <= 12 && dilated_px[0] > 160,
+            "legacy ASTC_RGBA_4x4 (54) transparent neighbor must dilate red RGB while staying alpha ~0, got {dilated_px:?}"
         );
 
         let _ = fs::remove_dir_all(&root);

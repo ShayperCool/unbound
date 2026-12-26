@@ -194,14 +194,17 @@ fn import_image(
 
     match settings.alpha_source {
         // Only an automatic format leaves the alpha out; an explicit one with alpha keeps it.
-        // Baked lightmaps and shadowmasks keep theirs under "None" (the Editor's lightmap alpha
-        // is 0 in unused texels, a shadowmask's unused fourth channel 0: Unity 6000.0.71f1,
+        // Baked lightmaps, directional lightmaps, and shadowmasks keep theirs under "None" (the
+        // Editor's lightmap alpha is 0 in unused texels, directional lightmaps store directionality
+        // in alpha, and a shadowmask's unused fourth channel is 0: Unity 6000.0.71f1,
         // tests/projects/urp texture-formats.jsonl).
         AlphaSource::None
             if settings.format_alpha != Some(true)
                 && !matches!(
                     settings.texture_type,
-                    TextureType::Lightmap | TextureType::Shadowmask
+                    TextureType::Lightmap
+                        | TextureType::Shadowmask
+                        | TextureType::DirectionalLightmap
                 ) =>
         {
             image.set_opaque()
