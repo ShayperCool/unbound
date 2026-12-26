@@ -580,6 +580,7 @@ impl UnityRenderer {
         {
             return SimpleSrpResult::Skip;
         }
+        let mut needs_depth_copy = false;
         let cached = mat.srp_cache.get_mut(&key).filter(|cached| {
             if !(cached.state_override == self.state.state_override
                 && cached.texture_group_epoch == self.shaders.texture_group_epoch
@@ -631,11 +632,12 @@ impl UnityRenderer {
                 if !cached.can_cross_batch {
                     return false;
                 }
+                let mut dirty_copy = false;
                 let ok = cached.bound_texture_handles.iter().all(|&h| {
                     let Some(t) = textures.get(&h) else {
                         return false;
                     };
-                    if (t.depth_copy.is_some() && t.depth_copy_dirty) || t.native_depth.is_some() {
+                    if t.native_depth.is_some() {
                         return false;
                     }
                     if t.depth_only && target_handles.0 == h {
@@ -648,14 +650,22 @@ impl UnityRenderer {
                     {
                         return false;
                     }
-                    !target
+                    if target
                         .extra
                         .iter()
                         .any(|e| e.texture.as_ref().is_some_and(|(x, ..)| *x == t.texture))
+                    {
+                        return false;
+                    }
+                    if t.depth_copy.is_some() && t.depth_copy_dirty {
+                        dirty_copy = true;
+                    }
+                    true
                 });
                 if !ok {
                     return false;
                 }
+                needs_depth_copy = dirty_copy;
             }
             true
         });
@@ -665,12 +675,6 @@ impl UnityRenderer {
             }
             return SimpleSrpResult::Miss;
         };
-        if crate::stage_profile::is_enabled() {
-            self.frame.perf.srp_hits += 1;
-        }
-        cached.global_textures_revision = global_textures_revision;
-        cached.global_buffers_revision = global_buffers_revision;
-        cached.target_generation = target_generation;
         let id = cached.id;
         if let Some((inst, _)) = instanced_batch
             && !self
@@ -680,6 +684,22 @@ impl UnityRenderer {
         {
             *gpu_batch_fallback = true;
             return SimpleSrpResult::Miss;
+        }
+        if crate::stage_profile::is_enabled() {
+            self.frame.perf.srp_hits += 1;
+        }
+        cached.global_textures_revision = global_textures_revision;
+        cached.global_buffers_revision = global_buffers_revision;
+        cached.target_generation = target_generation;
+        if needs_depth_copy {
+            for &h in &cached.bound_texture_handles {
+                if let Some(t) = self.resources.textures.get(&h)
+                    && t.depth_copy.is_some()
+                    && t.depth_copy_dirty
+                {
+                    self.batch.depth_reads.insert(h, true);
+                }
+            }
         }
         let mesh_buffers = Arc::clone(&mesh.buffers);
         let stream_mask = cached.vertex_stream_mask;
@@ -1070,6 +1090,12 @@ impl UnityRenderer {
     ) -> SimpleSrpResult {
         if crate::frame_debugger::is_enabled() {
             return SimpleSrpResult::Miss;
+        }
+        if let Some((dots_val, visible)) = dots
+            && dots_val.indirect == 0
+            && visible.is_empty()
+        {
+            return SimpleSrpResult::Skip;
         }
         let (tw, th) = (target.width, target.height);
         let (viewport, viewport_scissor) = self.clamped_viewport_and_scissor(tw, th);
@@ -2472,6 +2498,13 @@ impl UnityRenderer {
             let program_ref = self.shaders.compiled.program(id);
             let writes_buffers = program_ref.buffers.iter().any(|b| !b.read_only);
             let srp_cacheable_program = program_ref.storage_textures.is_empty() && !writes_buffers;
+            let depth_reads_cacheable = self.batch.depth_reads.is_empty()
+                || self.batch.depth_reads.keys().all(|h| {
+                    self.resources
+                        .textures
+                        .get(h)
+                        .is_some_and(|t| t.native_depth.is_none() && t.depth_copy.is_some())
+                });
             if srp_eligible
                 && srp_cacheable_program
                 && pass_indices.len() == 1
@@ -2479,7 +2512,7 @@ impl UnityRenderer {
                 && !is_async_placeholder
                 && reads == 0
                 && !had_pre_work
-                && self.batch.depth_reads.is_empty()
+                && depth_reads_cacheable
                 && let Some(cached_block) = self
                     .resources
                     .materials
@@ -2679,8 +2712,15 @@ impl UnityRenderer {
                 } else {
                     Some(Vec::new())
                 };
+                let main_rt_uncacheable = main_plain != 0
+                    && self.resources.textures.get(&main_plain).is_some_and(|t| {
+                        (t.render_target || t.depth_only)
+                            && (self.drawn_into_entry(main_plain, t)
+                                || t.native_depth.is_some()
+                                || (t.depth_only && t.depth_copy.is_none()))
+                    });
                 let can_cross_batch =
-                    fast_tex_info.is_some() && fast_buf_handles.is_some() && !main_is_rt;
+                    fast_tex_info.is_some() && fast_buf_handles.is_some() && !main_rt_uncacheable;
                 let bound_texture_handles: Box<[u64]> = match fast_tex_info {
                     Some((_, mut handles)) => {
                         if main_plain != 0 && !handles.contains(&main_plain) {

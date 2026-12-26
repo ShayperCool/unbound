@@ -885,14 +885,6 @@ impl SrpMaterialCacheMap {
         self.entries.clear();
     }
 
-    #[inline]
-    pub(super) fn values(&self) -> impl Iterator<Item = &SrpMaterialCache> {
-        self.hot
-            .iter()
-            .filter_map(|slot| slot.as_ref().map(|(_, v)| v.as_ref()))
-            .chain(self.entries.values().map(Box::as_ref))
-    }
-
     pub(super) fn retain(&mut self, mut keep: impl FnMut(&SrpMaterialCache) -> bool) {
         let mut write = 0usize;
         for read in 0..self.hot.len() {
@@ -2067,7 +2059,14 @@ impl UnityRenderer {
             && fast.main_override == main_override
             && fast.global_textures_revision == self.shader_state.global_textures_revision
             && fast.texture_group_epoch == self.shaders.texture_group_epoch
-            && (!fast.any_render_target || fast.target_generation == self.targets.target_generation)
+            && (!fast.any_render_target
+                || (fast.target_generation == self.targets.target_generation
+                    && fast.bound_handles.iter().all(|h| {
+                        self.resources
+                            .textures
+                            .get(h)
+                            .is_none_or(|t| !(t.depth_copy.is_some() && t.depth_copy_dirty))
+                    })))
             && texture_overrides_match(overrides, has_texture_override, &fast.override_textures)
         {
             fast.last_frame = self.frame.frame_number;
@@ -2153,11 +2152,11 @@ impl UnityRenderer {
                 entry.is_2d && !slot.comparison && !slot.depth() && !slot.multisampled;
 
             // Fast path: single `self.resources.textures` lookup for ordinary color textures and
-            // depth-only textures whose float-sampled depth copy already exists and is clean
-            // (`!t.depth_copy_dirty`). When a depth-only texture is later written to,
-            // `t.depth_copy_dirty` becomes `true` and `try_plan_srp_cache_hit` misses once so the
-            // first reader triggers `fill_depth_copy` and clears the dirty flag for all subsequent
-            // readers in the pass.
+            // depth-only / depth-element textures whose float-sampled depth copy already exists.
+            // When `t.depth_copy_dirty` is true, the bind group view itself is unchanged; schedule
+            // the depth-copy refresh via `depth_reads` while preserving `all_pure_fast` so the
+            // first post-shadow material still populates `fast_texture_bgs` and cross-batch
+            // `srp_cache`.
             let fast_depth_element = element == handle::Element::Depth
                 && !slot.multisampled
                 && slot.sample == SampleKind::Float
@@ -2166,15 +2165,17 @@ impl UnityRenderer {
                 && let Some(t) = self.resources.textures.get(&base)
                 && t.native_depth.is_none()
                 && (!(fast_depth_element || (needs_depth_copy_check && t.format == 5))
-                    || (!t.depth_copy_dirty
-                        && t.depth_copy.as_ref().is_some_and(|copy| {
-                            fast_depth_element
-                                || !resources::depth_copy_fills_color()
-                                || resources::filled_depth_copy(copy.texture().format())
-                        })))
+                    || t.depth_copy.as_ref().is_some_and(|copy| {
+                        fast_depth_element
+                            || !resources::depth_copy_fills_color()
+                            || resources::filled_depth_copy(copy.texture().format())
+                    }))
                 && (fast_depth_element
                     || !(!slot.integer() && resources::is_integer(t.texture.format())))
             {
+                let needs_copy_refresh = (fast_depth_element
+                    || (needs_depth_copy_check && t.format == 5))
+                    && t.depth_copy_dirty;
                 if self.drawn_into_entry(base, t) {
                     cached = false;
                     all_pure_fast = false;
@@ -2184,6 +2185,9 @@ impl UnityRenderer {
                     generation: t.generation,
                     default_tag: entry.default_tag,
                 });
+                if needs_copy_refresh {
+                    self.batch.depth_reads.insert(base, true);
+                }
                 continue;
             }
             all_pure_fast = false;

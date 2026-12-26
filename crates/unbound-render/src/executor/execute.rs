@@ -1320,10 +1320,32 @@ impl UnityRenderer {
                                             }
                                         }
                                         let window_copy = d.take_window();
-                                        let need_new_pass = pass.writes_buffers
-                                            && (window_copy.is_some() || has_indirect);
+                                        let has_depth_reads = !self.batch.depth_reads.is_empty();
+                                        let need_new_pass = has_depth_reads
+                                            || (pass.writes_buffers
+                                                && (window_copy.is_some() || has_indirect));
                                         if need_new_pass {
                                             let target = pass.target.clone();
+                                            if has_depth_reads {
+                                                let mut reads =
+                                                    std::mem::take(&mut self.batch.depth_reads);
+                                                for (texture, now) in reads.drain() {
+                                                    if now
+                                                        && let Some(copy) =
+                                                            self.depth_copy_op(texture)
+                                                    {
+                                                        passes.push(Op::DepthCopy(copy));
+                                                        if let Some(t) = self
+                                                            .resources
+                                                            .textures
+                                                            .get_mut(&texture)
+                                                        {
+                                                            t.depth_copy_dirty = false;
+                                                        }
+                                                    }
+                                                }
+                                                self.batch.depth_reads = reads;
+                                            }
                                             let mut next_pass = self.new_pass(target);
                                             if let Some(copy) = window_copy {
                                                 next_pass.windows.push(copy);
@@ -1430,6 +1452,23 @@ impl UnityRenderer {
                                             }
                                         }
                                         self.sync_msaa_targets(Some(&target), &mut passes);
+                                        if !self.batch.depth_reads.is_empty() {
+                                            let mut reads =
+                                                std::mem::take(&mut self.batch.depth_reads);
+                                            for (texture, now) in reads.drain() {
+                                                if now
+                                                    && let Some(copy) = self.depth_copy_op(texture)
+                                                {
+                                                    passes.push(Op::DepthCopy(copy));
+                                                    if let Some(t) =
+                                                        self.resources.textures.get_mut(&texture)
+                                                    {
+                                                        t.depth_copy_dirty = false;
+                                                    }
+                                                }
+                                            }
+                                            self.batch.depth_reads = reads;
+                                        }
                                         let mut pass = self.new_pass(target);
                                         if let Some(copy) = d.take_window() {
                                             pass.windows.push(copy);
