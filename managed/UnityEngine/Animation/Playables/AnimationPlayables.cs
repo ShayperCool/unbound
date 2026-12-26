@@ -413,22 +413,16 @@ namespace Unbound.Runtime.Playables
         {
             readonly GameObject m_Go;
             readonly AnimationClip m_Clip;
-            readonly AnimatorClipInfo m_ClipInfo;
+            readonly AnimationEvents.EventContext m_Context;
 
             internal ClipEventSink(GameObject go, AnimationClip clip, AnimatorClipInfo clipInfo)
             {
                 m_Go = go;
                 m_Clip = clip;
-                m_ClipInfo = clipInfo;
+                m_Context = new AnimationEvents.EventContext(AnimationEventSource.Animator, clipInfo);
             }
 
-            public void Fire(AnimationEvent ev)
-            {
-                var fired = ev.Copy();
-                fired.m_Source = AnimationEventSource.Animator;
-                fired.m_AnimatorClipInfo = m_ClipInfo;
-                AnimationEvents.Dispatch(m_Go, fired, m_Clip);
-            }
+            public void Fire(AnimationEvent ev) => AnimationEvents.Dispatch(m_Go, ev, m_Clip, in m_Context);
         }
 
         internal void FireInterval(Animator animator, double from, double to, float weight, bool includeStart)

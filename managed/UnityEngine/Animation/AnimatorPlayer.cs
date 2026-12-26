@@ -25,12 +25,24 @@ namespace Unbound.Runtime
         internal bool EventsStarted;
         /// <summary>OnStateEnter was queued this update (OnStateUpdate waits for the next one).</summary>
         internal bool EnteredThisUpdate;
+        /// <summary>Tracked in <see cref="AnimatorPlayer.m_RetiredRuns"/> for zero-alloc recycling once unreferenced.</summary>
+        internal bool Retired;
 
         internal StateRun(StateDef def, double normalized)
+        {
+            Reset(def, normalized);
+        }
+
+        internal void Reset(StateDef def, double normalized)
         {
             Def = def;
             Normalized = normalized;
             Previous = normalized;
+            MotionPrevious = null;
+            Fresh = true;
+            EventsStarted = false;
+            EnteredThisUpdate = false;
+            Retired = false;
         }
     }
 
@@ -65,6 +77,7 @@ namespace Unbound.Runtime
         internal StateRun Current;
         internal StateRun Next;
         internal TransitionRun Transition;
+        internal bool HasPending;
         internal PendingPlay Pending;
         /// <summary>The layer's last values (an additive layer's: differences): what its states
         /// without a motion and without write defaults keep. Held marks the channels it has.</summary>
@@ -95,7 +108,7 @@ namespace Unbound.Runtime
     }
 
     /// <summary>Play / CrossFade requests: they take effect at the layer's next update, as in Unity.</summary>
-    internal sealed class PendingPlay
+    internal struct PendingPlay
     {
         internal StateDef State;
         internal float Time;
@@ -156,6 +169,71 @@ namespace Unbound.Runtime
         List<(LayerRun Layer, int LayerIndex, StateRun Run, AnimationClip Clip, float Weight, int HumanSample)> m_ContributionsSpare =
             new List<(LayerRun, int, StateRun, AnimationClip, float, int)>();
 
+        // Small per-player object pools for StateRun and TransitionRun so state transitions and
+        // Play/CrossFade do not allocate on the heap in steady state.
+        readonly Stack<StateRun> m_StateRunPool = new Stack<StateRun>(4);
+        readonly List<StateRun> m_RetiredRuns = new List<StateRun>(4);
+        readonly Stack<TransitionRun> m_TransitionPool = new Stack<TransitionRun>(2);
+
+        StateRun RentStateRun(StateDef def, double normalized)
+        {
+            if (m_StateRunPool.Count > 0)
+            {
+                var run = m_StateRunPool.Pop();
+                run.Reset(def, normalized);
+                return run;
+            }
+            return new StateRun(def, normalized);
+        }
+
+        void RetireStateRun(StateRun run)
+        {
+            if (run == null || run.Retired) return;
+            run.Retired = true;
+            m_RetiredRuns.Add(run);
+        }
+
+        void RecycleRetiredRuns()
+        {
+            if (m_RetiredRuns.Count == 0 || m_PendingWrite || m_Callbacks.Count > 0 || m_Left.Count > 0) return;
+            for (int i = m_RetiredRuns.Count - 1; i >= 0; i--)
+            {
+                var run = m_RetiredRuns[i];
+                if (IsRunReferenced(run)) continue;
+                int last = m_RetiredRuns.Count - 1;
+                m_RetiredRuns[i] = m_RetiredRuns[last];
+                m_RetiredRuns.RemoveAt(last);
+                run.Def = null;
+                run.Retired = false;
+                if (m_StateRunPool.Count < 8) m_StateRunPool.Push(run);
+            }
+        }
+
+        bool IsRunReferenced(StateRun run)
+        {
+            for (int i = 0; i < Layers.Length; i++)
+            {
+                var l = Layers[i];
+                if (ReferenceEquals(l.Current, run) || ReferenceEquals(l.Next, run) || ReferenceEquals(l.Completed, run)
+                    || ReferenceEquals(l.PreviousCurrent, run) || ReferenceEquals(l.PreviousNext, run))
+                    return true;
+            }
+            for (int i = 0; i < m_Contributions.Count; i++)
+                if (ReferenceEquals(m_Contributions[i].Run, run)) return true;
+            return false;
+        }
+
+        TransitionRun RentTransitionRun() => m_TransitionPool.Count > 0 ? m_TransitionPool.Pop() : new TransitionRun();
+
+        void ClearTransition(LayerRun layer)
+        {
+            var t = layer.Transition;
+            if (t == null) return;
+            layer.Transition = null;
+            t.Def = null;
+            if (m_TransitionPool.Count < 4) m_TransitionPool.Push(t);
+        }
+
         /// <summary>Whether this is the Animator's own player (its speed applies, Animator API
         /// calls reach it) rather than an AnimatorControllerPlayable's.</summary>
         internal readonly bool Attached = true;
@@ -189,7 +267,11 @@ namespace Unbound.Runtime
             for (int i = 0; i < Layers.Length; i++)
             {
                 Layers[i].Weight = detached.Layers[i].Weight;
-                if (detached.Layers[i].Pending is { } pending) Layers[i].Pending = pending;
+                if (detached.Layers[i].HasPending)
+                {
+                    Layers[i].Pending = detached.Layers[i].Pending;
+                    Layers[i].HasPending = true;
+                }
             }
         }
 
@@ -443,13 +525,23 @@ namespace Unbound.Runtime
             }
         }
 
+        void RefreshOverrides()
+        {
+            m_OverrideVersion = Controller.OverrideVersion;
+            m_MotionMasks.Clear();
+            m_LastMotionMask = default;
+            m_NullMotionMask = default;
+            m_MissingLayerCache.Clear();
+            m_LastMissingLayer = default;
+            Array.Clear(m_LayerChannels);
+            Array.Clear(m_LayerMasks);
+            BindClips();
+            m_MayHold = AnyHoldingState();
+        }
+
         void TickCore(float deltaTime)
         {
-            if (Controller.OverrideVersion != m_OverrideVersion)
-            {
-                m_OverrideVersion = Controller.OverrideVersion;
-                BindClips();
-            }
+            if (Controller.OverrideVersion != m_OverrideVersion) RefreshOverrides();
             if (Restarted && !Ticked) deltaTime = 0f;
             m_RootDeltaTime = deltaTime;
             m_CallbacksStarted |= deltaTime != 0f;
@@ -461,11 +553,8 @@ namespace Unbound.Runtime
         /// <summary>Advances the state machines (a controller playable's prepare).</summary>
         internal void StepLayers(float dt)
         {
-            if (Controller.OverrideVersion != m_OverrideVersion)
-            {
-                m_OverrideVersion = Controller.OverrideVersion;
-                BindClips();
-            }
+            if (Controller.OverrideVersion != m_OverrideVersion) RefreshOverrides();
+            RecycleRetiredRuns();
             for (int i = 0; i < Layers.Length; i++)
             {
                 var layer = Layers[i];
@@ -597,18 +686,19 @@ namespace Unbound.Runtime
         {
             layer.Completed = null;
             StateRun requested = null;
-            if (layer.Pending != null)
+            if (layer.HasPending)
             {
                 var pending = layer.Pending;
-                layer.Pending = null;
-                requested = ApplyPending(layer, index, pending);
+                layer.Pending = default;
+                layer.HasPending = false;
+                requested = ApplyPending(layer, index, in pending);
             }
             if (layer.Current == null)
             {
                 if (layer.Def.Root == null) return;
                 var state = StartState(layer);
                 if (state == null) return;
-                var run = new StateRun(state, 0.0);
+                var run = RentStateRun(state, 0.0);
                 SetCurrent(layer, run);
                 QueueEnter(layer, run);
             }
@@ -669,7 +759,7 @@ namespace Unbound.Runtime
 
         /// <summary>Applies a Play or CrossFade request; returns the state it enters (null when the
         /// requested state already plays and continues).</summary>
-        StateRun ApplyPending(LayerRun layer, int index, PendingPlay p)
+        StateRun ApplyPending(LayerRun layer, int index, in PendingPlay p)
         {
             var state = p.State;
             if (!p.CrossFade)
@@ -679,9 +769,11 @@ namespace Unbound.Runtime
                 double n = float.IsNegativeInfinity(p.Time) ? 0.0 : p.FixedTime ? p.Time / MotionLength(layer, MotionOf(layer.Def, state)) : p.Time;
                 ExitRun(layer, layer.Next);
                 ExitRun(layer, layer.Current);
+                RetireStateRun(layer.Next);
+                RetireStateRun(layer.Current);
                 layer.Next = null;
-                layer.Transition = null;
-                var run = new StateRun(state, n);
+                ClearTransition(layer);
+                var run = RentStateRun(state, n);
                 SetCurrent(layer, run);
                 QueueEnter(layer, run);
                 return run;
@@ -691,26 +783,28 @@ namespace Unbound.Runtime
             double offset = float.IsNegativeInfinity(p.Time) ? (from != null && from.Def == state ? from.Normalized : 0.0)
                 : p.FixedTime ? p.Time / MotionLength(layer, MotionOf(layer.Def, state)) : p.Time;
             float duration = p.FixedDuration ? p.Duration : p.Duration * (from != null ? StateDuration(layer, from) : 0f);
-            var next = new StateRun(state, offset);
+            var next = RentStateRun(state, offset);
             if (from == null || duration <= 0f)
             {
                 ExitRun(layer, from);
+                RetireStateRun(from);
                 SetCurrent(layer, next);
                 QueueEnter(layer, next);
                 return next;
             }
             layer.Next = next;
-            layer.Transition = new TransitionRun
-            {
-                Duration = duration,
-                NominalDuration = p.Duration,
-                FixedDuration = p.FixedDuration,
-                Elapsed = p.TransitionTime * duration,
-                Progress = p.TransitionTime,
-                FullPathHash = 0,
-                NameHash = 0,
-                UserNameHash = 0,
-            };
+            var tr = RentTransitionRun();
+            tr.Def = null;
+            tr.Duration = duration;
+            tr.NominalDuration = p.Duration;
+            tr.FixedDuration = p.FixedDuration;
+            tr.Elapsed = p.TransitionTime * duration;
+            tr.Progress = p.TransitionTime;
+            tr.AnyState = false;
+            tr.FullPathHash = 0;
+            tr.NameHash = 0;
+            tr.UserNameHash = 0;
+            layer.Transition = tr;
             QueueEnter(layer, next);
             return next;
         }
@@ -722,14 +816,16 @@ namespace Unbound.Runtime
             if (layer.Transition.Progress >= 0.5f)
             {
                 ExitRun(layer, layer.Current);
+                RetireStateRun(layer.Current);
                 layer.Current = layer.Next;
             }
             else
             {
                 ExitRun(layer, layer.Next);
+                RetireStateRun(layer.Next);
             }
             layer.Next = null;
-            layer.Transition = null;
+            ClearTransition(layer);
         }
 
         void SetCurrent(LayerRun layer, StateRun run)
@@ -741,9 +837,10 @@ namespace Unbound.Runtime
         {
             layer.Completed = layer.Current;
             ExitRun(layer, layer.Current);
+            RetireStateRun(layer.Current);
             layer.Current = layer.Next;
             layer.Next = null;
-            layer.Transition = null;
+            ClearTransition(layer);
         }
 
         void EvaluateTransitions(LayerRun layer, float dt)
@@ -791,14 +888,16 @@ namespace Unbound.Runtime
             if (from == next)
             {
                 ExitRun(layer, current);
+                RetireStateRun(current);
                 layer.Current = next;
             }
             else
             {
                 ExitRun(layer, next);
+                RetireStateRun(next);
             }
             layer.Next = null;
-            layer.Transition = null;
+            ClearTransition(layer);
             StartTransition(layer, interrupt, layer.Current, dt);
         }
 
@@ -871,13 +970,53 @@ namespace Unbound.Runtime
             return from < crossing && crossing <= to ? crossing : double.NaN;
         }
 
+        static void ResolveTransitionHashes(LayerDef layerDef, TransitionDef t, StateDef from, StateDef dest, out int fullPathHash, out int nameHash)
+        {
+            if (t.DstState == dest && (t.IsAnyState || t.Source == from) && (t.FullPathHash != 0 || t.NameHash != 0))
+            {
+                fullPathHash = t.FullPathHash;
+                nameHash = t.NameHash;
+                return;
+            }
+            var cacheFrom = t.IsAnyState ? null : from;
+            if (ReferenceEquals(t.CachedLayer, layerDef) && ReferenceEquals(t.CachedFrom, cacheFrom) && ReferenceEquals(t.CachedDest, dest))
+            {
+                fullPathHash = t.CachedFullPathHash;
+                nameHash = t.CachedNameHash;
+                return;
+            }
+            var key = (layerDef, cacheFrom, dest);
+            if (t.DynamicHashCache != null && t.DynamicHashCache.TryGetValue(key, out var cached))
+            {
+                fullPathHash = cached.FullPathHash;
+                nameHash = cached.NameHash;
+                return;
+            }
+            var src = t.IsAnyState ? "AnyState" : layerDef.Name + "." + from.Name;
+            fullPathHash = Animator.StringToHash(src + " -> " + layerDef.Name + "." + dest.Name);
+            nameHash = Animator.StringToHash((t.IsAnyState ? "AnyState" : from.Name) + " -> " + dest.Name);
+            if (t.CachedLayer == null)
+            {
+                t.CachedLayer = layerDef;
+                t.CachedFrom = cacheFrom;
+                t.CachedDest = dest;
+                t.CachedFullPathHash = fullPathHash;
+                t.CachedNameHash = nameHash;
+            }
+            else
+            {
+                t.DynamicHashCache ??= new Dictionary<(LayerDef, StateDef, StateDef), (int, int)>(4);
+                t.DynamicHashCache[key] = (fullPathHash, nameHash);
+            }
+        }
+
         void StartTransition(LayerRun layer, TransitionDef t, StateRun from, float dt, double overshoot = 0.0)
         {
             ConsumeTriggers(t);
             var dest = Destination(layer, t, from.Def, 0);
             if (dest == null) return;
             float duration = t.HasFixedDuration ? t.Duration : t.Duration * StateDuration(layer, from);
-            var next = new StateRun(dest, t.Offset);
+            var next = RentStateRun(dest, t.Offset);
             if (overshoot > 0.0)
             {
                 // The destination plays the rest of the update already.
@@ -894,25 +1033,25 @@ namespace Unbound.Runtime
                 double end = from.Normalized - (fromLength > 0f && from.Def.TimeParameter < 0 ? overshoot * SpeedOf(from.Def) / fromLength : 0.0);
                 m_Left.Add((layer, from, end));
                 ExitRun(layer, from);
+                RetireStateRun(from);
                 SetCurrent(layer, next);
                 QueueEnter(layer, next);
                 return;
             }
             layer.Next = next;
-            var src = t.IsAnyState ? "AnyState" : layer.Def.Name + "." + from.Def.Name;
-            layer.Transition = new TransitionRun
-            {
-                Def = t,
-                Duration = duration,
-                NominalDuration = t.Duration,
-                FixedDuration = t.HasFixedDuration,
-                AnyState = t.IsAnyState,
-                FullPathHash = Animator.StringToHash(src + " -> " + layer.Def.Name + "." + dest.Name),
-                NameHash = Animator.StringToHash((t.IsAnyState ? "AnyState" : from.Def.Name) + " -> " + dest.Name),
-                UserNameHash = t.UserNameHash,
-                Elapsed = overshoot,
-                Progress = (float)Math.Min(1.0, overshoot / duration),
-            };
+            ResolveTransitionHashes(layer.Def, t, from.Def, dest, out int fullPathHash, out int nameHash);
+            var tr = RentTransitionRun();
+            tr.Def = t;
+            tr.Duration = duration;
+            tr.NominalDuration = t.Duration;
+            tr.FixedDuration = t.HasFixedDuration;
+            tr.AnyState = t.IsAnyState;
+            tr.FullPathHash = fullPathHash;
+            tr.NameHash = nameHash;
+            tr.UserNameHash = t.UserNameHash;
+            tr.Elapsed = overshoot;
+            tr.Progress = (float)Math.Min(1.0, overshoot / duration);
+            layer.Transition = tr;
             QueueEnter(layer, next);
         }
 
@@ -1123,6 +1262,33 @@ namespace Unbound.Runtime
                 return clip != null && clip.isLooping;
             }
             return motion != null && motion.isLooping;
+        }
+
+        /// <summary>The number of clip entries <see cref="ClipWeights"/> would add (zero-alloc).</summary>
+        internal int ClipWeightCount(Motion motion)
+        {
+            if (motion is AnimationClip original)
+                return Controller.MapClip(original) != null ? 1 : 0;
+            if (AnimatorModelAdapters.ExtractBlendTree(motion) is BlendTreeData tree)
+            {
+                int n = tree.Children.Count;
+                if (n == 0) return 0;
+                int count = 0;
+                float[] rented = null;
+                Span<float> weights = n <= 64 ? stackalloc float[n] : (rented = System.Buffers.ArrayPool<float>.Shared.Rent(n)).AsSpan(0, n);
+                try
+                {
+                    ComputeBlendWeights(tree, weights);
+                    for (int i = 0; i < n; i++)
+                        if (weights[i] > 0f) count += ClipWeightCount(tree.Children[i].motion);
+                }
+                finally
+                {
+                    if (rented != null) System.Buffers.ArrayPool<float>.Shared.Return(rented);
+                }
+                return count;
+            }
+            return 0;
         }
 
         /// <summary>The clips of a motion and their weights (for clip infos).</summary>
@@ -2141,25 +2307,16 @@ namespace Unbound.Runtime
         {
             readonly GameObject m_Go;
             readonly AnimationClip m_Clip;
-            readonly AnimatorStateInfo m_StateInfo;
-            readonly AnimatorClipInfo m_ClipInfo;
+            readonly AnimationEvents.EventContext m_Context;
 
             internal AnimatorEventSink(GameObject go, AnimationClip clip, AnimatorStateInfo stateInfo, AnimatorClipInfo clipInfo)
             {
                 m_Go = go;
                 m_Clip = clip;
-                m_StateInfo = stateInfo;
-                m_ClipInfo = clipInfo;
+                m_Context = new AnimationEvents.EventContext(AnimationEventSource.Animator, stateInfo, clipInfo);
             }
 
-            public void Fire(AnimationEvent e)
-            {
-                var fired = e.Copy();
-                fired.m_Source = AnimationEventSource.Animator;
-                fired.m_AnimatorStateInfo = m_StateInfo;
-                fired.m_AnimatorClipInfo = m_ClipInfo;
-                AnimationEvents.Dispatch(m_Go, fired, m_Clip);
-            }
+            public void Fire(AnimationEvent e) => AnimationEvents.Dispatch(m_Go, e, m_Clip, in m_Context);
         }
 
         /// <summary>A clip's events crossed by a state step, sent with the state's information.</summary>
@@ -2340,49 +2497,49 @@ namespace Unbound.Runtime
             // A detached player (made without an Animator) has no behaviours: their instances and
             // callbacks belong to the player an output makes. A destroyed Animator's player is not
             // detached.
-            if (ReferenceEquals(m_Animator, null)) return;
-            foreach (var target in LayersPlaying(layer))
-            {
-                foreach (var b in BehavioursOf(target.Layer, run.Def))
-                {
-                    if (b == null) continue;
-                    m_Callbacks.Add(new StateCallback(StateCallbackKind.Enter, b, StateInfo(target.Layer, run), target.Index, run, target.Index));
-                }
-            }
+            if (!m_HasBehaviours || ReferenceEquals(m_Animator, null)) return;
+            QueueStateCallback(layer, run, StateCallbackKind.Enter);
         }
 
         void ExitRun(LayerRun layer, StateRun run)
         {
-            if (run == null) return;
-            foreach (var target in LayersPlaying(layer))
+            if (run == null || !m_HasBehaviours || ReferenceEquals(m_Animator, null)) return;
+            QueueStateCallback(layer, run, StateCallbackKind.Exit);
+        }
+
+        void QueueStateCallback(LayerRun layer, StateRun run, StateCallbackKind kind)
+        {
+            int index = layer.Def.Index;
+            if ((uint)index >= (uint)Layers.Length || !ReferenceEquals(Layers[index], layer))
+                index = Array.IndexOf(Layers, layer);
+            QueueStateCallbackOnLayer(layer, index, run, kind);
+            for (int i = 0; i < Layers.Length; i++)
+                if (Layers[i].Def.SyncedLayerIndex == index && i != index)
+                    QueueStateCallbackOnLayer(Layers[i], i, run, kind);
+        }
+
+        void QueueStateCallbackOnLayer(LayerRun target, int targetIndex, StateRun run, StateCallbackKind kind)
+        {
+            foreach (var b in BehavioursOf(target, run.Def))
             {
-                foreach (var b in BehavioursOf(target.Layer, run.Def))
-                {
-                    if (b == null) continue;
-                    m_Callbacks.Add(new StateCallback(StateCallbackKind.Exit, b, StateInfo(target.Layer, run), target.Index, run, target.Index));
-                }
+                if (b == null) continue;
+                m_Callbacks.Add(new StateCallback(kind, b, StateInfo(target, run), targetIndex, run, targetIndex));
             }
         }
 
         void QueueMachine(LayerRun layer, MachineDef machine, bool enter)
         {
-            if (ReferenceEquals(m_Animator, null)) return;
+            if (!m_HasBehaviours || ReferenceEquals(m_Animator, null) || machine.Behaviours.Length == 0) return;
+            int index = layer.Def.Index;
+            if ((uint)index >= (uint)Layers.Length || !ReferenceEquals(Layers[index], layer))
+                index = Array.IndexOf(Layers, layer);
             foreach (var asset in machine.Behaviours)
             {
                 var b = Instance(asset);
                 if (b == null) continue;
                 m_Callbacks.Add(new StateCallback(enter ? StateCallbackKind.MachineEnter : StateCallbackKind.MachineExit,
-                    b, default, machine.FullPathHash, null, Array.IndexOf(Layers, layer)));
+                    b, default, machine.FullPathHash, null, index));
             }
-        }
-
-        /// <summary>A layer and the layers synced to it (they play its states with their behaviours).</summary>
-        IEnumerable<(LayerRun Layer, int Index)> LayersPlaying(LayerRun layer)
-        {
-            int index = Array.IndexOf(Layers, layer);
-            yield return (layer, index);
-            for (int i = 0; i < Layers.Length; i++)
-                if (Layers[i].Def.SyncedLayerIndex == index && i != index) yield return (Layers[i], i);
         }
 
         /// <summary>Orders an update's state callbacks layer by layer. Within a layer, the states
@@ -2545,12 +2702,16 @@ namespace Unbound.Runtime
 
         internal void RequestPlay(int layerIndex, StateDef state, float time, bool fixedTime)
         {
-            Layers[layerIndex].Pending = new PendingPlay { State = state, Time = time, FixedTime = fixedTime };
+            var layer = Layers[layerIndex];
+            layer.HasPending = true;
+            layer.Pending = new PendingPlay { State = state, Time = time, FixedTime = fixedTime };
         }
 
         internal void RequestCrossFade(int layerIndex, StateDef state, float duration, bool fixedDuration, float offset, bool fixedTime, float transitionTime)
         {
-            Layers[layerIndex].Pending = new PendingPlay
+            var layer = Layers[layerIndex];
+            layer.HasPending = true;
+            layer.Pending = new PendingPlay
             {
                 State = state,
                 Time = offset,

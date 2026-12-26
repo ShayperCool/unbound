@@ -990,27 +990,41 @@ namespace UnityEngine
             return synced >= 0 && synced < player.Layers.Length ? player.Layers[synced] : layer;
         }
 
-        List<AnimatorClipInfo> ClipInfos(int layerIndex, bool next)
+        void FillClipInfos(int layerIndex, bool next, List<AnimatorClipInfo> into)
         {
-            var result = new List<AnimatorClipInfo>();
-            if (!Layer(layerIndex, out var player)) return result;
+            if (!Layer(layerIndex, out var player)) return;
             var layer = player.Layers[layerIndex];
             var source = Source(player, layer);
             var run = next ? (source.Transition != null ? source.Next : null) : source.Current;
-            if (run == null) return result;
+            if (run == null) return;
             // The clips' blending weights: a transition weighs the states by its progress, unless
             // the other state is an empty one the clips play beside alone (measured,
             // tests/projects/humanoid detail records).
             float weight = 1f;
             if (source.Transition != null && source.Next != null && !player.WholeBesideEmpty(layer, run, next ? source.Current : source.Next))
                 weight = next ? source.Transition.Progress : 1f - source.Transition.Progress;
-            player.ClipWeights(player.MotionOf(layer.Def, run.Def), weight, result);
+            player.ClipWeights(player.MotionOf(layer.Def, run.Def), weight, into);
+        }
+
+        int CountClipInfos(int layerIndex, bool next)
+        {
+            if (!Layer(layerIndex, out var player)) return 0;
+            var layer = player.Layers[layerIndex];
+            var source = Source(player, layer);
+            var run = next ? (source.Transition != null ? source.Next : null) : source.Current;
+            return run != null ? player.ClipWeightCount(player.MotionOf(layer.Def, run.Def)) : 0;
+        }
+
+        List<AnimatorClipInfo> ClipInfos(int layerIndex, bool next)
+        {
+            var result = new List<AnimatorClipInfo>();
+            FillClipInfos(layerIndex, next, result);
             return result;
         }
 
-        public int GetCurrentAnimatorClipInfoCount(int layerIndex) => ClipInfos(layerIndex, false).Count;
+        public int GetCurrentAnimatorClipInfoCount(int layerIndex) => CountClipInfos(layerIndex, false);
 
-        public int GetNextAnimatorClipInfoCount(int layerIndex) => ClipInfos(layerIndex, true).Count;
+        public int GetNextAnimatorClipInfoCount(int layerIndex) => CountClipInfos(layerIndex, true);
 
         public AnimatorClipInfo[] GetCurrentAnimatorClipInfo(int layerIndex) => ClipInfos(layerIndex, false).ToArray();
 
@@ -1020,14 +1034,14 @@ namespace UnityEngine
         {
             if (clips == null) throw new ArgumentNullException(nameof(clips));
             clips.Clear();
-            clips.AddRange(ClipInfos(layerIndex, false));
+            FillClipInfos(layerIndex, false, clips);
         }
 
         public void GetNextAnimatorClipInfo(int layerIndex, List<AnimatorClipInfo> clips)
         {
             if (clips == null) throw new ArgumentNullException(nameof(clips));
             clips.Clear();
-            clips.AddRange(ClipInfos(layerIndex, true));
+            FillClipInfos(layerIndex, true, clips);
         }
 
         public bool HasState(int layerIndex, int stateID)

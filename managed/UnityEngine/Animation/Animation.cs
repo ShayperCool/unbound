@@ -559,7 +559,8 @@ namespace UnityEngine
         /// states are made again from them; the default clip stays.</summary>
         internal void ReplaceClips(AnimationClip[] clips)
         {
-            foreach (var s in States.ToArray()) RemoveState(s);
+            var states = States;
+            for (int i = states.Count - 1; i >= 0; i--) RemoveState(states[i]);
             m_Animations = new List<AnimationClip>(clips);
             m_StatesBuilt = false;
         }
@@ -567,8 +568,9 @@ namespace UnityEngine
         public void RemoveClip(AnimationClip clip)
         {
             if (clip == null) throw new NullReferenceException("clip");
-            foreach (var s in States.ToArray())
-                if (s.m_Clip == clip) RemoveState(s);
+            var states = States;
+            for (int i = states.Count - 1; i >= 0; i--)
+                if (states[i].m_Clip == clip) RemoveState(states[i]);
             m_Animations.Remove(clip);
         }
 
@@ -641,8 +643,10 @@ namespace UnityEngine
         /// (matches the Unity 6000.0.71f1 Editor, tests/projects/animpartial legacy.play).</summary>
         void StopOthers(AnimationState keep, PlayMode mode)
         {
-            foreach (var s in States.ToArray())
+            var states = States;
+            for (int i = states.Count - 1; i >= 0; i--)
             {
+                var s = states[i];
                 if (s == keep || s.m_WaitingInQueue) continue;
                 if (mode != PlayMode.StopAll && s.m_Layer != keep.m_Layer) continue;
                 s.StopInternal();
@@ -673,8 +677,10 @@ namespace UnityEngine
                 Play(state.m_Name, mode);
                 return;
             }
-            foreach (var s in States.ToArray())
+            var states = States;
+            for (int i = 0; i < states.Count; i++)
             {
+                var s = states[i];
                 if (s == state || s.m_WaitingInQueue || !s.m_Enabled) continue;
                 if (mode == PlayMode.StopAll || s.m_Layer == state.m_Layer) s.FadeTo(0f, fadeLength, stopWhenFaded: true);
             }
@@ -795,8 +801,10 @@ namespace UnityEngine
 
         public void Stop()
         {
-            foreach (var s in States.ToArray())
+            var states = States;
+            for (int i = states.Count - 1; i >= 0; i--)
             {
+                var s = states[i];
                 if (s.m_IsClone) RemoveState(s);
                 else s.StopInternal();
             }
@@ -804,8 +812,10 @@ namespace UnityEngine
 
         public void Stop(string name)
         {
-            foreach (var s in States.ToArray())
+            var states = States;
+            for (int i = states.Count - 1; i >= 0; i--)
             {
+                var s = states[i];
                 if (s.m_Name == name) s.StopInternal();
                 else if (s.m_IsClone && s.m_QueuedFrom == name) RemoveState(s);
             }
@@ -925,8 +935,9 @@ namespace UnityEngine
                 return;
             }
             m_DisabledPlaying = false;
-            foreach (var s in m_States.ToArray())
+            for (int i = m_States.Count - 1; i >= 0; i--)
             {
+                var s = m_States[i];
                 if (s.m_IsClone) RemoveState(s);
                 else s.StopInternal();
             }
@@ -1160,10 +1171,8 @@ namespace UnityEngine
 
         void FireEvent(AnimationEvent e)
         {
-            var fired = e.Copy();
-            fired.m_Source = AnimationEventSource.Legacy;
-            fired.m_StateSender = m_EventState;
-            AnimationEvents.Dispatch(m_GameObject, fired, m_EventState.m_Clip);
+            var context = new AnimationEvents.EventContext(AnimationEventSource.Legacy, m_EventState);
+            AnimationEvents.Dispatch(m_GameObject, e, m_EventState.m_Clip, in context);
         }
 
         /// <summary>Makes room for a layer's pose at <paramref name="index"/> of the
@@ -1425,7 +1434,8 @@ namespace UnityEngine
         {
             RequireState();
             if (m_Mixing == null) return;
-            m_Mixing.RemoveAll(m => m.Transform == mix);
+            for (int i = m_Mixing.Count - 1; i >= 0; i--)
+                if (m_Mixing[i].Transform == mix) m_Mixing.RemoveAt(i);
             if (m_Mixing.Count == 0) m_Mixing = null;
             m_MixingMaskCount = -1;
         }

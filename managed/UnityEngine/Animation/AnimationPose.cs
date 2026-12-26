@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -1860,7 +1861,49 @@ namespace Unbound.Runtime
 
         [ThreadStatic] static Stack<List<AnimationEvent>> t_EventBatches;
         [ThreadStatic] static Stack<List<Component>> t_ComponentSnapshots;
-        [ThreadStatic] static Stack<object[]> t_SingleArgPool;
+
+        /// <summary>Event metadata attached lazily only if a receiver method takes an <see cref="AnimationEvent"/> parameter.</summary>
+        internal readonly struct EventContext
+        {
+            internal readonly AnimationEventSource Source;
+            internal readonly AnimatorStateInfo AnimatorStateInfo;
+            internal readonly AnimatorClipInfo AnimatorClipInfo;
+            internal readonly AnimationState StateSender;
+
+            internal EventContext(AnimationEventSource source, AnimatorStateInfo stateInfo, AnimatorClipInfo clipInfo)
+            {
+                Source = source;
+                AnimatorStateInfo = stateInfo;
+                AnimatorClipInfo = clipInfo;
+                StateSender = null;
+            }
+
+            internal EventContext(AnimationEventSource source, AnimatorClipInfo clipInfo)
+            {
+                Source = source;
+                AnimatorStateInfo = default;
+                AnimatorClipInfo = clipInfo;
+                StateSender = null;
+            }
+
+            internal EventContext(AnimationEventSource source, AnimationState stateSender)
+            {
+                Source = source;
+                AnimatorStateInfo = default;
+                AnimatorClipInfo = default;
+                StateSender = stateSender;
+            }
+
+            internal AnimationEvent Materialize(AnimationEvent template)
+            {
+                var fired = template.Copy();
+                fired.m_Source = Source;
+                fired.m_AnimatorStateInfo = AnimatorStateInfo;
+                fired.m_AnimatorClipInfo = AnimatorClipInfo;
+                fired.m_StateSender = StateSender;
+                return fired;
+            }
+        }
 
         static List<AnimationEvent> RentEventBatch()
         {
@@ -1969,15 +2012,20 @@ namespace Unbound.Runtime
         static double Normalized(AnimationEvent e, float start, float length) =>
             length > 0f ? (e.m_Time - start) / length : 0.0;
 
+        internal delegate object EventInvoker(MonoBehaviour target, float f, int i, string s, Object o, AnimationEvent ev);
+
+        static readonly Type[] s_InvokerParamTypes =
+            { typeof(MonoBehaviour), typeof(float), typeof(int), typeof(string), typeof(Object), typeof(AnimationEvent) };
+
         readonly struct CachedEventMethod
         {
-            internal readonly MethodInfo Method;
-            internal readonly Type ParamType;
+            internal readonly EventInvoker Invoker;
+            internal readonly bool NeedsEventCopy;
 
-            internal CachedEventMethod(MethodInfo method, Type paramType)
+            internal CachedEventMethod(EventInvoker invoker, bool needsEventCopy)
             {
-                Method = method;
-                ParamType = paramType;
+                Invoker = invoker;
+                NeedsEventCopy = needsEventCopy;
             }
         }
 
@@ -1992,14 +2040,24 @@ namespace Unbound.Runtime
         internal static void Dispatch(GameObject go, AnimationEvent e, AnimationClip clip)
         {
             Destruction.ImmediateForbiddenDepth++;
-            try { DispatchCore(go, e, clip); }
+            try { DispatchCore(go, e, clip, default, copyForReceiver: false); }
             finally { Destruction.ImmediateForbiddenDepth--; }
         }
 
-        static void DispatchCore(GameObject go, AnimationEvent e, AnimationClip clip)
+        /// <summary>Dispatches <paramref name="e"/> using <paramref name="context"/>, allocating an
+        /// <see cref="AnimationEvent"/> copy only if a receiver takes <see cref="AnimationEvent"/>.</summary>
+        internal static void Dispatch(GameObject go, AnimationEvent e, AnimationClip clip, in EventContext context)
+        {
+            Destruction.ImmediateForbiddenDepth++;
+            try { DispatchCore(go, e, clip, in context, copyForReceiver: true); }
+            finally { Destruction.ImmediateForbiddenDepth--; }
+        }
+
+        static void DispatchCore(GameObject go, AnimationEvent e, AnimationClip clip, in EventContext context, bool copyForReceiver)
         {
             if (go == null || string.IsNullOrEmpty(e.m_FunctionName)) return;
             bool received = false;
+            AnimationEvent firedCopy = null;
             t_ComponentSnapshots ??= new Stack<List<Component>>();
             var snapshot = t_ComponentSnapshots.Count > 0 ? t_ComponentSnapshots.Pop() : new List<Component>(8);
             snapshot.AddRange(go.m_Components);
@@ -2009,39 +2067,19 @@ namespace Unbound.Runtime
                 {
                     if (!(snapshot[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
                     var cached = s_Methods.GetOrAdd((mb.GetType(), e.m_FunctionName), static key => FindMethod(key.Item1, key.Item2));
-                    if (cached.Method == null) continue;
+                    if (cached.Invoker == null) continue;
                     received = true;
-                    object[] args = null;
-                    if (cached.ParamType != null)
-                    {
-                        var p = cached.ParamType;
-                        object arg;
-                        if (p == typeof(float)) arg = e.m_FloatParameter;
-                        else if (p == typeof(int)) arg = e.m_IntParameter;
-                        else if (p == typeof(string)) arg = e.m_StringParameter;
-                        else if (p == typeof(AnimationEvent)) arg = e;
-                        else if (p.IsEnum) arg = Enum.ToObject(p, e.m_IntParameter);
-                        else arg = e.m_ObjectReferenceParameter != null && p.IsInstanceOfType(e.m_ObjectReferenceParameter) ? e.m_ObjectReferenceParameter : null;
-                        t_SingleArgPool ??= new Stack<object[]>();
-                        args = t_SingleArgPool.Count > 0 ? t_SingleArgPool.Pop() : new object[1];
-                        args[0] = arg;
-                    }
+                    AnimationEvent evArg = null;
+                    if (cached.NeedsEventCopy)
+                        evArg = copyForReceiver ? (firedCopy ??= context.Materialize(e)) : e;
                     object result = null;
                     try
                     {
-                        result = cached.Method.Invoke(mb, args);
+                        result = cached.Invoker(mb, e.m_FloatParameter, e.m_IntParameter, e.m_StringParameter, e.m_ObjectReferenceParameter, evArg);
                     }
-                    catch (TargetInvocationException ex)
+                    catch (Exception ex)
                     {
-                        Debug.LogException(ex.InnerException ?? ex, mb);
-                    }
-                    finally
-                    {
-                        if (args != null)
-                        {
-                            args[0] = null;
-                            t_SingleArgPool.Push(args);
-                        }
+                        Debug.LogException(ex, mb);
                     }
                     if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow)
                         Coroutines.Start(mb, routine, e.m_FunctionName);
@@ -2072,12 +2110,85 @@ namespace Unbound.Runtime
                         var p = parameters[0].ParameterType;
                         if (!Supported(p)) continue;
                         // A method with a parameter wins over a parameterless overload; first derived match wins ties.
-                        return new CachedEventMethod(m, p);
+                        return CompileInvoker(m, p);
                     }
                     best ??= m;
                 }
             }
-            return new CachedEventMethod(best, null);
+            return best != null ? CompileInvoker(best, null) : default;
+        }
+
+        static CachedEventMethod CompileInvoker(MethodInfo method, Type paramType)
+        {
+            var dm = new DynamicMethod(
+                "AnimEvent_" + method.Name,
+                typeof(object),
+                s_InvokerParamTypes,
+                method.DeclaringType.Module,
+                skipVisibility: true);
+            var il = dm.GetILGenerator();
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Castclass, method.DeclaringType);
+
+            bool needsEventCopy = false;
+            if (paramType != null)
+            {
+                if (paramType == typeof(float))
+                {
+                    il.Emit(OpCodes.Ldarg_1);
+                }
+                else if (paramType == typeof(int))
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                }
+                else if (paramType == typeof(string))
+                {
+                    il.Emit(OpCodes.Ldarg_3);
+                }
+                else if (paramType == typeof(AnimationEvent))
+                {
+                    needsEventCopy = true;
+                    il.Emit(OpCodes.Ldarg_S, (byte)5);
+                }
+                else if (paramType.IsEnum)
+                {
+                    il.Emit(OpCodes.Ldarg_2);
+                    var underlying = Enum.GetUnderlyingType(paramType);
+                    if (underlying == typeof(sbyte)) il.Emit(OpCodes.Conv_I1);
+                    else if (underlying == typeof(byte)) il.Emit(OpCodes.Conv_U1);
+                    else if (underlying == typeof(short)) il.Emit(OpCodes.Conv_I2);
+                    else if (underlying == typeof(ushort)) il.Emit(OpCodes.Conv_U2);
+                    else if (underlying == typeof(long) || underlying == typeof(ulong)) il.Emit(OpCodes.Conv_I8);
+                }
+                else if (paramType == typeof(object))
+                {
+                    il.Emit(OpCodes.Ldarg_S, (byte)4);
+                }
+                else
+                {
+                    il.Emit(OpCodes.Ldarg_S, (byte)4);
+                    il.Emit(OpCodes.Isinst, paramType);
+                }
+            }
+
+            il.Emit(method.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, method);
+            var retType = method.ReturnType;
+            if (retType == typeof(void))
+            {
+                il.Emit(OpCodes.Ldnull);
+            }
+            else if (typeof(IEnumerator).IsAssignableFrom(retType))
+            {
+                if (retType.IsValueType) il.Emit(OpCodes.Box, retType);
+            }
+            else
+            {
+                il.Emit(OpCodes.Pop);
+                il.Emit(OpCodes.Ldnull);
+            }
+            il.Emit(OpCodes.Ret);
+
+            return new CachedEventMethod((EventInvoker)dm.CreateDelegate(typeof(EventInvoker)), needsEventCopy);
         }
 
         static bool Supported(Type p) =>

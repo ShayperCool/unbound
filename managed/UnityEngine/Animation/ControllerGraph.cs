@@ -321,6 +321,13 @@ namespace Unbound.Runtime
         internal int NameHash;
         internal int FullPathHash;
         internal int UserNameHash;
+        // Cached resolved hashes for dynamic transitions (sub-machine Entry/Exit or compiled transitions without precomputed hashes).
+        internal LayerDef CachedLayer;
+        internal StateDef CachedFrom;
+        internal StateDef CachedDest;
+        internal int CachedFullPathHash;
+        internal int CachedNameHash;
+        internal Dictionary<(LayerDef, StateDef, StateDef), (int FullPathHash, int NameHash)> DynamicHashCache;
     }
 
     internal struct ConditionDef
