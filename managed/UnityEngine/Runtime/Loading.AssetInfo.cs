@@ -267,7 +267,9 @@ namespace Unbound.Runtime
                 error = $"native `asset-info` failed: no asset {key}";
                 return false;
             }
-            var req = "{\"guid\":\"" + JsonEncodedText.Encode(key) + "\"}";
+            var req = IsPlainHexGuid(key)
+                ? "{\"guid\":\"" + key + "\"}"
+                : "{\"guid\":\"" + JsonEncodedText.Encode(key) + "\"}";
             bool connected = Native.IsReady || Native.CallOverride != null;
             try
             {
@@ -358,6 +360,45 @@ namespace Unbound.Runtime
             return info;
         }
 
+        static bool IsPlainHexGuid(string s)
+        {
+            if (s == null || s.Length != 32) return false;
+            for (int i = 0; i < 32; i++)
+            {
+                char c = s[i];
+                if (!((uint)(c - '0') <= 9 || (uint)((c | 0x20) - 'a') <= 5)) return false;
+            }
+            return true;
+        }
+
+        static string InternKind(string kind) => kind switch
+        {
+            null => null,
+            "yaml" => "yaml",
+            "prefab" => "prefab",
+            "model" => "model",
+            "texture" => "texture",
+            "text" => "text",
+            "shader" => "shader",
+            "script" => "script",
+            "folder" => "folder",
+            "scene" => "scene",
+            "unknown" => "unknown",
+            "plugin" => "plugin",
+            "audio" => "audio",
+            "font" => "font",
+            "video" => "video",
+            "uxml" => "uxml",
+            "uss" => "uss",
+            "tss" => "tss",
+            "compute" => "compute",
+            "raytrace" => "raytrace",
+            "scripted" => "scripted",
+            "sico" => "sico",
+            "vfx" => "vfx",
+            _ => kind,
+        };
+
         static AssetInfo ParseAssetInfo(string text)
         {
             if (string.IsNullOrEmpty(text)) return null;
@@ -369,13 +410,13 @@ namespace Unbound.Runtime
                 Guid = root.TryGetProperty("guid", out var g) && g.ValueKind == JsonValueKind.String ? g.GetString() : null,
                 Path = root.TryGetProperty("path", out var p) && p.ValueKind == JsonValueKind.String ? p.GetString() : null,
                 File = root.TryGetProperty("file", out var f) && f.ValueKind == JsonValueKind.String ? f.GetString() : null,
-                Kind = root.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? k.GetString() : null,
+                Kind = root.TryGetProperty("kind", out var k) && k.ValueKind == JsonValueKind.String ? InternKind(k.GetString()) : null,
                 MainFileId = root.TryGetProperty("mainFileId", out var m) && m.TryGetInt64(out var mv) ? mv : 0,
                 MainName = root.TryGetProperty("mainName", out var mn) && mn.ValueKind == JsonValueKind.String ? mn.GetString() : null,
                 Importer = root.TryGetProperty("importer", out var imp) && imp.ValueKind == JsonValueKind.String ? imp.GetString() : null,
                 ImporterFileId = root.TryGetProperty("importerFileId", out var ifid) && ifid.TryGetInt64(out var ifv) ? ifv : 0,
                 Managed = root.TryGetProperty("managed", out var mg) && mg.ValueKind == JsonValueKind.True,
-                ListedKind = root.TryGetProperty("listedKind", out var lk) && lk.ValueKind == JsonValueKind.String ? lk.GetString() : null,
+                ListedKind = root.TryGetProperty("listedKind", out var lk) && lk.ValueKind == JsonValueKind.String ? InternKind(lk.GetString()) : null,
                 ImporterOverride = root.TryGetProperty("importerOverride", out var io) && io.ValueKind == JsonValueKind.True,
             };
         }

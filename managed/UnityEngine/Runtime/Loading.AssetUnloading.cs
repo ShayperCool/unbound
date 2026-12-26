@@ -555,7 +555,7 @@ namespace Unbound.Runtime
             return unloaded;
         }
 
-        sealed class DetachedUnusedEntry
+        struct DetachedUnusedEntry
         {
             internal string Guid;
             internal long FileId;
@@ -585,19 +585,63 @@ namespace Unbound.Runtime
             if (candidates == null) return null;
 
             var reached = Reachability.Walk();
+            List<DetachedUnusedEntry> detached = null;
             Dictionary<string, List<(long FileId, Object Asset)>> byGuid = null;
             for (int i = 0; i < candidates.Count; i++)
             {
                 var c = candidates[i];
                 if (c.Asset.m_Destroyed || reached.Contains(c.Asset)) continue;
+
+                // Fast path for single-object files (the vast majority of assets): avoid allocating
+                // per-GUID grouping lists and dictionaries.
+                if (c.Asset is TextAsset singleText && UnloadsLazily(singleText))
+                {
+                    if (!s_Files.TryGetValue(c.Guid, out var textFile) || textFile == null || textFile.Objects.Count <= 1)
+                    {
+                        try
+                        {
+                            if (singleText.UnloadUnused()) lazyUnloaded++;
+                        }
+                        catch (Exception e)
+                        {
+                            Debug.LogWarning($"Unbound: Resources.UnloadUnusedAssets could not unload '{singleText.m_Name}' ({singleText.GetType().Name}): {e.Message}");
+                        }
+                        continue;
+                    }
+                }
+                else if (s_Files.TryGetValue(c.Guid, out var singleFile) && singleFile != null && singleFile.Objects.Count == 1)
+                {
+                    bool wasMain = ReferenceEquals(singleFile.MainObject, c.Asset);
+                    bool wasInSource = singleFile.SourceObjects != null && singleFile.SourceObjects.Remove(c.Asset);
+                    if (wasMain)
+                    {
+                        singleFile.MainFileId = c.FileId;
+                        singleFile.MainObject = null;
+                    }
+                    singleFile.Objects.Remove(c.FileId);
+                    RemoveCachedObject((c.Guid, c.FileId));
+                    (detached ??= new List<DetachedUnusedEntry>(16)).Add(new DetachedUnusedEntry
+                    {
+                        Guid = c.Guid,
+                        FileId = c.FileId,
+                        File = singleFile,
+                        Type = c.Asset.GetType(),
+                        Name = c.Asset.m_Name ?? "",
+                        WasMain = wasMain,
+                        WasInSourceObjects = wasInSource,
+                        Weak = new WeakReference<Object>(c.Asset),
+                        ReleaseNative = c.Asset.CreateDetachedNativeReleaser(),
+                    });
+                    continue;
+                }
+
                 byGuid ??= new Dictionary<string, List<(long, Object)>>(StringComparer.OrdinalIgnoreCase);
                 if (!byGuid.TryGetValue(c.Guid, out var list))
                     byGuid[c.Guid] = list = new List<(long, Object)>();
                 list.Add((c.FileId, c.Asset));
             }
-            if (byGuid == null) return null;
+            if (byGuid == null) return detached;
 
-            List<DetachedUnusedEntry> detached = null;
             foreach (var (guid, list) in byGuid)
             {
                 if (list.Count == 1 && list[0].Asset is TextAsset singleText && UnloadsLazily(singleText))

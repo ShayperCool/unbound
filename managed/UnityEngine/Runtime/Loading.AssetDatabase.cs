@@ -26,6 +26,7 @@ namespace Unbound.Runtime
         /// Unity 6000.0.71f1, tests/projects/assetloaded).</summary>
         static readonly Dictionary<(string, long), int> s_AssetIds = new Dictionary<(string, long), int>();
         static readonly Dictionary<int, (string Guid, long FileId)> s_IdLocations = new Dictionary<int, (string, long)>();
+        static readonly Dictionary<int, List<(string Guid, long FileId)>> s_AssetIdAliases = new Dictionary<int, List<(string, long)>>();
         static readonly HashSet<int> s_MainAssetIds = new HashSet<int>();
         static readonly HashSet<int> s_NonSubAssetIds = new HashSet<int>();
         static readonly HashSet<string> s_Loading = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -408,6 +409,71 @@ namespace Unbound.Runtime
             return true;
         }
 
+        static void LinkAssetId((string Guid, long FileId) key, int id)
+        {
+            s_AssetIds[key] = id;
+            if (s_IdLocations.TryGetValue(id, out var existing)
+                && (existing.FileId != key.FileId || !string.Equals(existing.Guid, key.Guid, StringComparison.Ordinal)))
+            {
+                if (!s_AssetIdAliases.TryGetValue(id, out var aliases))
+                    s_AssetIdAliases[id] = aliases = new List<(string, long)>(2);
+                bool seen = false;
+                for (int i = 0; i < aliases.Count; i++)
+                {
+                    if (aliases[i].FileId == existing.FileId && string.Equals(aliases[i].Guid, existing.Guid, StringComparison.Ordinal))
+                    {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) aliases.Add(existing);
+                for (int i = 0; i < aliases.Count; i++)
+                {
+                    if (aliases[i].FileId == key.FileId && string.Equals(aliases[i].Guid, key.Guid, StringComparison.Ordinal))
+                    {
+                        aliases.RemoveAt(i);
+                        break;
+                    }
+                }
+                if (aliases.Count == 0) s_AssetIdAliases.Remove(id);
+            }
+            s_IdLocations[id] = key;
+        }
+
+        static void UnlinkAssetIdKey((string Guid, long FileId) key, int id)
+        {
+            if (s_IdLocations.TryGetValue(id, out var existing)
+                && existing.FileId == key.FileId
+                && string.Equals(existing.Guid, key.Guid, StringComparison.Ordinal))
+            {
+                if (s_AssetIdAliases.TryGetValue(id, out var aliases) && aliases.Count > 0)
+                {
+                    s_IdLocations[id] = aliases[0];
+                    aliases.RemoveAt(0);
+                    if (aliases.Count == 0) s_AssetIdAliases.Remove(id);
+                }
+                else
+                {
+                    s_IdLocations.Remove(id);
+                    s_MainAssetIds.Remove(id);
+                    s_NonSubAssetIds.Remove(id);
+                }
+                return;
+            }
+            if (s_AssetIdAliases.TryGetValue(id, out var list))
+            {
+                for (int i = 0; i < list.Count; i++)
+                {
+                    if (list[i].FileId == key.FileId && string.Equals(list[i].Guid, key.Guid, StringComparison.Ordinal))
+                    {
+                        list.RemoveAt(i);
+                        if (list.Count == 0) s_AssetIdAliases.Remove(id);
+                        return;
+                    }
+                }
+            }
+        }
+
         static void RegisterObject(string guid, long fileId, Object obj)
         {
             var key = (guid, fileId);
@@ -420,28 +486,20 @@ namespace Unbound.Runtime
                     if (ObjectRegistry.FindById(stableId) == null)
                     {
                         ObjectRegistry.ReassignId(obj, stableId);
-                        s_IdLocations[stableId] = key;
+                        LinkAssetId(key, stableId);
                     }
                     else
                     {
-                        s_IdLocations.Remove(stableId);
-                        s_MainAssetIds.Remove(stableId);
-                        s_NonSubAssetIds.Remove(stableId);
-                        s_AssetIds[key] = obj.m_InstanceID;
-                        s_IdLocations[obj.m_InstanceID] = key;
+                        UnlinkAssetIdKey(key, stableId);
+                        LinkAssetId(key, obj.m_InstanceID);
                     }
                 }
             }
             else
             {
                 if (s_AssetIds.TryGetValue(key, out int previousId) && previousId != obj.m_InstanceID)
-                {
-                    s_IdLocations.Remove(previousId);
-                    s_MainAssetIds.Remove(previousId);
-                    s_NonSubAssetIds.Remove(previousId);
-                }
-                s_AssetIds[key] = obj.m_InstanceID;
-                s_IdLocations[obj.m_InstanceID] = key;
+                    UnlinkAssetIdKey(key, previousId);
+                LinkAssetId(key, obj.m_InstanceID);
             }
         }
 
@@ -451,23 +509,20 @@ namespace Unbound.Runtime
             int id = obj.m_InstanceID;
             s_MainAssetIds.Remove(id);
             s_NonSubAssetIds.Remove(id);
-            if (!s_IdLocations.Remove(id, out var loc)) return;
-            if (s_AssetIds.TryGetValue(loc, out int mapped) && mapped == id)
-                s_AssetIds.Remove(loc);
-            // Also clear any secondary fileId alias pointing at the same instance ID (e.g. SpriteAtlas v2).
-            List<(string Guid, long FileId)> aliases = null;
-            foreach (var kv in s_AssetIds)
+            if (s_IdLocations.Remove(id, out var loc))
             {
-                if (kv.Value == id)
-                {
-                    aliases ??= new List<(string, long)>();
-                    aliases.Add(kv.Key);
-                }
+                if (s_AssetIds.TryGetValue(loc, out int mapped) && mapped == id)
+                    s_AssetIds.Remove(loc);
             }
-            if (aliases != null)
+            // Clear any secondary fileId aliases pointing at the same instance ID (e.g. SpriteAtlas v2) in O(1).
+            if (s_AssetIdAliases.Remove(id, out var aliases))
             {
-                foreach (var alias in aliases)
-                    s_AssetIds.Remove(alias);
+                for (int i = 0; i < aliases.Count; i++)
+                {
+                    var alias = aliases[i];
+                    if (s_AssetIds.TryGetValue(alias, out int mapped) && mapped == id)
+                        s_AssetIds.Remove(alias);
+                }
             }
         }
 
@@ -563,8 +618,7 @@ namespace Unbound.Runtime
                 if (!s_AssetIds.TryGetValue(key, out int id))
                 {
                     id = ObjectRegistry.ReserveAssetId();
-                    s_AssetIds[key] = id;
-                    s_IdLocations[id] = key;
+                    LinkAssetId(key, id);
                 }
                 s_MainAssetIds.Add(id);
                 s_NonSubAssetIds.Remove(id);
@@ -631,17 +685,16 @@ namespace Unbound.Runtime
 
         internal static void ForgetPersistentIds(string guid)
         {
-            var keys = new List<(string, long)>();
+            List<(string, long)> keys = null;
             foreach (var key in s_AssetIds.Keys)
-                if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
-            foreach (var key in keys)
+                if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase))
+                    (keys ??= new List<(string, long)>()).Add(key);
+            if (keys == null) return;
+            for (int i = 0; i < keys.Count; i++)
             {
+                var key = keys[i];
                 if (s_AssetIds.Remove(key, out int id))
-                {
-                    s_IdLocations.Remove(id);
-                    s_MainAssetIds.Remove(id);
-                    s_NonSubAssetIds.Remove(id);
-                }
+                    UnlinkAssetIdKey(key, id);
             }
         }
 
@@ -660,6 +713,7 @@ namespace Unbound.Runtime
             ClearCachedObjects();
             s_AssetIds.Clear();
             s_IdLocations.Clear();
+            s_AssetIdAliases.Clear();
             s_MainAssetIds.Clear();
             s_NonSubAssetIds.Clear();
         }
@@ -715,11 +769,7 @@ namespace Unbound.Runtime
                     var key = (file.Guid, id);
                     RemoveCachedObject(key);
                     if (!IsReadingAgain(file.Guid) && s_AssetIds.Remove(key, out int instanceId))
-                    {
-                        s_IdLocations.Remove(instanceId);
-                        s_MainAssetIds.Remove(instanceId);
-                        s_NonSubAssetIds.Remove(instanceId);
-                    }
+                        UnlinkAssetIdKey(key, instanceId);
                 }
             foreach (var pair in file.Objects) RegisterObject(file.Guid, pair.Key, pair.Value);
             RecordFileRoles(file);
@@ -754,11 +804,7 @@ namespace Unbound.Runtime
             var key = (file.Guid, fileId);
             RemoveCachedObject(key);
             if (s_AssetIds.Remove(key, out int id))
-            {
-                s_IdLocations.Remove(id);
-                s_MainAssetIds.Remove(id);
-                s_NonSubAssetIds.Remove(id);
-            }
+                UnlinkAssetIdKey(key, id);
             if (ReferenceEquals(file.MainObject, o)) file.MainObject = null;
             o.IsPersistentAsset = false;
         }
@@ -842,9 +888,12 @@ namespace Unbound.Runtime
             UnityEngine.U2D.SpriteAtlasPacking.ClearSpriteReferences(guid);
             if (s_Files.Remove(guid))
             {
-                var keys = new List<(string, long)>();
-                foreach (var key in s_Objects.Keys) if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
-                foreach (var key in keys) RemoveCachedObject(key);
+                List<(string, long)> keys = null;
+                foreach (var key in s_Objects.Keys)
+                    if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase))
+                        (keys ??= new List<(string, long)>()).Add(key);
+                if (keys != null)
+                    for (int i = 0; i < keys.Count; i++) RemoveCachedObject(keys[i]);
             }
         }
 
@@ -939,9 +988,12 @@ namespace Unbound.Runtime
                     foreach (var obj in file.Objects.Values)
                         if (obj is Shader shader) Shader.Unregister(shader);
                 }
-                var keys = new List<(string, long)>();
-                foreach (var key in s_Objects.Keys) if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase)) keys.Add(key);
-                foreach (var key in keys) RemoveCachedObject(key);
+                List<(string, long)> keys = null;
+                foreach (var key in s_Objects.Keys)
+                    if (string.Equals(key.Item1, guid, StringComparison.OrdinalIgnoreCase))
+                        (keys ??= new List<(string, long)>()).Add(key);
+                if (keys != null)
+                    for (int i = 0; i < keys.Count; i++) RemoveCachedObject(keys[i]);
             }
         }
     }

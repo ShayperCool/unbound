@@ -250,6 +250,8 @@ namespace Unbound.Runtime
                     deferScriptableCallbacks: true,
                     targetFile: file,
                     existingObjects: existing);
+                // Release the parsed YDocument/YNode tree before running OnValidate / Awake callbacks.
+                documents = null;
                 foreach (var pair in file.Objects)
                 {
                     if (!existing.ContainsKey(pair.Key))
@@ -475,6 +477,8 @@ namespace Unbound.Runtime
                         deferScriptableCallbacks: false,
                         targetFile: file,
                         existingObjects: existing);
+                    // Release the parsed YDocument/YNode tree before running material / postprocess hooks.
+                    documents = null;
                     EditorHooks.Current.UsePipelineDefaultModelMaterial(file);
                     EditorHooks.Current.EndAssetPostprocessSession(file.Path);
                 }
@@ -603,6 +607,8 @@ namespace Unbound.Runtime
                         if (model) LogModelImportErrors(guid);
                         using (postprocessed && model ? EditorHooks.Current.DeferModelMaterialImport(info.Path) : null)
                             file = ObjectGraphBuilder.Build(documents, info.Path, guid, ObjectGraphBuilder.Kind.PrefabAsset, null, Publish, deferScriptableCallbacks: !model);
+                        // Release the parsed YDocument/YNode tree before postprocessors and callbacks allocate.
+                        documents = null;
                         if (model) EditorHooks.Current.UsePipelineDefaultModelMaterial(file);
                         // A prefab's postprocessors are its import's too (a model's whole load is).
                         using (model ? null : ImportMessages(guid))
@@ -645,6 +651,7 @@ namespace Unbound.Runtime
                             {
                                 Debug.LogWarning($"Unbound: loading baked scripted artifact '{info.Path}': {sicoErr}");
                             }
+                            sicoBytes = null;
                         }
                         catch (Exception e)
                         {
@@ -728,7 +735,7 @@ namespace Unbound.Runtime
             // before each ScriptableObject's Awake/OnEnable (matches the Unity 6000.0.71f1 Editor,
             // tests/projects/scriptableloadorder); what they mark dirty in the file is no change
             // (tests/projects/urprendererwrites, also a prefab's behaviour).
-            if (file != null && (kind == "prefab" || kind == "yaml"))
+            if (file != null && file.Objects.Count > 0 && (kind == "prefab" || kind == "yaml"))
             {
                 var objects = new List<Object>(file.Objects.Values);
                 EditorHooks.Current.RunAssetLoadCallbacks(objects, () =>
