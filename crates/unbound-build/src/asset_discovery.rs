@@ -4,10 +4,14 @@
 //! and transitive GUID reachability walk over enabled build scenes, `Resources/`, `StreamingAssets/`,
 //! `ProjectSettings/`, and `PlayerSettings.preloadedAssets`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[cfg(not(target_os = "macos"))]
+use rayon::prelude::*;
 use unbound_project::{AssetDb, Project};
 use unbound_yaml::Guid;
 use walkdir::WalkDir;
@@ -59,17 +63,24 @@ pub struct DiscoveredAssets {
 /// `Editor` at any folder depth, or `Editor Default Resources` / `Gizmos` directly at the `Assets/`
 /// root (case-insensitive).
 pub fn has_editor_segment(unity_path: &str) -> bool {
-    let segs: Vec<&str> = unity_path
-        .split(['/', '\\'])
-        .filter(|s| !s.is_empty())
-        .collect();
-    if segs.iter().any(|seg| seg.eq_ignore_ascii_case("Editor")) {
-        return true;
+    let mut first: Option<&str> = None;
+    let mut second: Option<&str> = None;
+    let mut count = 0usize;
+    for seg in unity_path.split(['/', '\\']).filter(|s| !s.is_empty()) {
+        if seg.eq_ignore_ascii_case("Editor") {
+            return true;
+        }
+        match count {
+            0 => first = Some(seg),
+            1 => second = Some(seg),
+            _ => {}
+        }
+        count += 1;
     }
-    let root_dir = match segs.first().copied() {
-        Some(first) if first.eq_ignore_ascii_case("Assets") => (segs.len() >= 3).then(|| segs[1]),
-        Some(first) if first.eq_ignore_ascii_case("Packages") => None,
-        Some(first) => (segs.len() >= 2).then_some(first),
+    let root_dir = match first {
+        Some(f) if f.eq_ignore_ascii_case("Assets") => (count >= 3).then_some(second).flatten(),
+        Some(f) if f.eq_ignore_ascii_case("Packages") => None,
+        Some(f) => (count >= 2).then_some(f),
         None => None,
     };
     root_dir.is_some_and(|seg| {
@@ -96,6 +107,26 @@ pub fn has_test_segment(unity_path: &str, exclude_samples: bool) -> bool {
     false
 }
 
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    let Some(start) = s.len().checked_sub(suffix.len()) else {
+        return false;
+    };
+    s.is_char_boundary(start) && s[start..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn lower_ascii_ext<'a>(path: &Path, buf: &'a mut [u8; 24]) -> Option<&'a str> {
+    let bytes = path.extension()?.to_str()?.as_bytes();
+    if bytes.len() > buf.len() {
+        return None;
+    }
+    for (dst, &src) in buf.iter_mut().zip(bytes) {
+        *dst = src.to_ascii_lowercase();
+    }
+    std::str::from_utf8(&buf[..bytes.len()]).ok()
+}
+
 /// Returns true if any directory (non-final) path segment is a native Apple/macOS bundle
 /// directory (`.dSYM`, `.bundle`, `.framework`, `.xcframework`, `.app`) whose internal
 /// `Contents/Resources/` layout must not be confused with a Unity `Resources/` folder or packed as
@@ -107,12 +138,11 @@ pub fn has_native_bundle_segment(unity_path: &str) -> bool {
         if segments.peek().is_none() {
             break;
         }
-        let lower = seg.to_ascii_lowercase();
-        if lower.ends_with(".dsym")
-            || lower.ends_with(".bundle")
-            || lower.ends_with(".framework")
-            || lower.ends_with(".xcframework")
-            || lower.ends_with(".app")
+        if ends_with_ignore_ascii_case(seg, ".dsym")
+            || ends_with_ignore_ascii_case(seg, ".bundle")
+            || ends_with_ignore_ascii_case(seg, ".framework")
+            || ends_with_ignore_ascii_case(seg, ".xcframework")
+            || ends_with_ignore_ascii_case(seg, ".app")
         {
             return true;
         }
@@ -147,19 +177,10 @@ pub fn is_os_junk_file(path: &Path) -> bool {
         })
 }
 
-/// Returns true for compile-time, editor-archive, or native/managed plugin files that are not
-/// packed as runtime Unity assets (managed plugins are packaged separately in `game/*.dll`;
-/// native plugins are merged via platform plugin staging). Callers should skip this check for
-/// `StreamingAssets/` files, where only `.meta` and OS junk files are excluded.
-pub fn is_excluded_runtime_asset(path: &Path) -> bool {
-    if is_os_junk_file(path) {
-        return true;
-    }
+#[inline]
+fn is_excluded_runtime_ext(ext_lower: Option<&str>) -> bool {
     matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
+        ext_lower,
         Some(
             "cs" | "asmdef"
                 | "asmref"
@@ -190,39 +211,99 @@ pub fn is_excluded_runtime_asset(path: &Path) -> bool {
     )
 }
 
+/// Returns true for compile-time, editor-archive, or native/managed plugin files that are not
+/// packed as runtime Unity assets (managed plugins are packaged separately in `game/*.dll`;
+/// native plugins are merged via platform plugin staging). Callers should skip this check for
+/// `StreamingAssets/` files, where only `.meta` and OS junk files are excluded.
+pub fn is_excluded_runtime_asset(path: &Path) -> bool {
+    if is_os_junk_file(path) {
+        return true;
+    }
+    let mut buf = [0u8; 24];
+    is_excluded_runtime_ext(lower_ascii_ext(path, &mut buf))
+}
+
+const HEX_NIBBLE_LUT: [u8; 256] = {
+    let mut table = [0xFFu8; 256];
+    let mut d = 0u8;
+    while d < 10 {
+        table[(b'0' + d) as usize] = d;
+        d += 1;
+    }
+    let mut h = 0u8;
+    while h < 6 {
+        table[(b'a' + h) as usize] = 10 + h;
+        table[(b'A' + h) as usize] = 10 + h;
+        h += 1;
+    }
+    table
+};
+
 /// Scans `bytes` for Unity YAML (`guid: <32-hex>`) and UI Toolkit URL (`guid=<32-hex>`)
 /// references and appends parsed GUIDs.
 pub fn scan_guid_references(bytes: &[u8], out: &mut Vec<Guid>) {
-    let mut i = 0;
-    while i + 5 < bytes.len() {
-        if &bytes[i..i + 4] == b"guid" && matches!(bytes[i + 4], b':' | b'=') {
-            let mut j = i + 5;
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 5 < len {
+        // 4-byte Boyer-Moore-Horspool step on `"guid"` (all 4 bytes are distinct).
+        match bytes[i + 3] {
+            b'd' => {
+                if bytes[i] == b'g'
+                    && bytes[i + 1] == b'u'
+                    && bytes[i + 2] == b'i'
+                    && matches!(bytes[i + 4], b':' | b'=')
+                {
+                    let mut j = i + 5;
+                    while j < len && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if j + 32 <= len {
+                        let mut val = 0u128;
+                        let mut k = 0usize;
+                        let mut ok = true;
+                        while k < 32 {
+                            let nib = HEX_NIBBLE_LUT[bytes[j + k] as usize];
+                            if nib == 0xFF {
+                                ok = false;
+                                break;
+                            }
+                            val = (val << 4) | (nib as u128);
+                            k += 1;
+                        }
+                        if ok {
+                            if j + 32 == len || HEX_NIBBLE_LUT[bytes[j + 32] as usize] == 0xFF {
+                                out.push(Guid(val));
+                                i = j + 32;
+                            } else {
+                                // Reject 33+ hex runs just like exact 32-hex scanning.
+                                let mut end = j + 33;
+                                while end < len && HEX_NIBBLE_LUT[bytes[end] as usize] != 0xFF {
+                                    end += 1;
+                                }
+                                i = end;
+                            }
+                        } else {
+                            i = j + k;
+                        }
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 4;
+                }
             }
-            let start = j;
-            while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
-                j += 1;
-            }
-            if j - start == 32
-                && let Ok(s) = std::str::from_utf8(&bytes[start..j])
-                && let Some(guid) = Guid::parse(s)
-            {
-                out.push(guid);
-            }
-            i = j;
-        } else {
-            i += 1;
+            b'i' => i += 1,
+            b'u' => i += 2,
+            b'g' => i += 3,
+            _ => i += 4,
         }
     }
 }
 
 fn should_scan_body_for_guids(path: &Path) -> bool {
+    let mut buf = [0u8; 24];
     matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .as_deref(),
+        lower_ascii_ext(path, &mut buf),
         Some(
             "unity"
                 | "prefab"
@@ -260,6 +341,75 @@ fn should_scan_body_for_guids(path: &Path) -> bool {
                 | "json"
         )
     )
+}
+
+fn read_file_into(path: &Path, buf: &mut Vec<u8>) -> bool {
+    use std::io::Read;
+    buf.clear();
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    if let Ok(meta) = file.metadata() {
+        let len = meta.len() as usize;
+        if buf.capacity() < len {
+            buf.reserve(len - buf.len());
+        }
+    }
+    file.read_to_end(buf).is_ok()
+}
+
+/// Returns `true` when an asset's `.meta` file may contain external asset GUID references
+/// (such as `ModelImporter.externalObjects`, `TextureImporter.secondarySpriteTextures`,
+/// `ScriptedImporter.m_Script`, `ShaderImporter.defaultTextures`, or `TrueTypeFontImporter`
+/// fallbacks). Importers whose `.meta` schema never references external asset GUIDs
+/// (`NativeFormatImporter`, `PrefabImporter`, `AudioImporter` without overrides) skip redundant
+/// `.meta` reads during BFS because all their dependencies live in the asset body itself.
+#[inline]
+fn meta_may_have_external_guids(asset: &unbound_project::assetdb::Asset) -> bool {
+    if asset.info.has_importer_override || asset.info.scripted_importer.is_some() {
+        return true;
+    }
+    !matches!(
+        asset.importer.as_deref(),
+        Some("NativeFormatImporter" | "PrefabImporter" | "AudioImporter")
+    )
+}
+
+fn scan_asset_file_guids(
+    path: &Path,
+    needs_meta_scan: bool,
+    meta_buf: &mut OsString,
+    read_buf: &mut Vec<u8>,
+    found_guids: &mut Vec<Guid>,
+) {
+    if needs_meta_scan {
+        // Scan companion `.meta` for external object remaps (`ModelImporter.externalObjects`,
+        // `ScriptedImporter.m_Script`, `TextureImporter.secondarySpriteTextures`, etc.).
+        meta_buf.clear();
+        meta_buf.push(path.as_os_str());
+        meta_buf.push(".meta");
+        if read_file_into(Path::new(meta_buf.as_os_str()), read_buf) {
+            scan_guid_references(read_buf, found_guids);
+        }
+    }
+    if should_scan_body_for_guids(path) && read_file_into(path, read_buf) {
+        scan_guid_references(read_buf, found_guids);
+        // Binary Unity SerializedFile assets (e.g. `LightingData.asset`) store external asset
+        // GUIDs in their binary externals table rather than YAML `guid:` text; walk them so
+        // baked lightmaps, reflection probe cubemaps, and external LightProbes are discovered
+        // and packed for standalone/mobile builds.
+        if unbound_bundle::serialized::looks_like_binary_header(read_buf, read_buf.len() as u64)
+            && let Ok(sf) = unbound_bundle::serialized::SerializedFile::parse(read_buf)
+        {
+            for ext in &sf.externals {
+                if let Some(guid) = Guid::parse(&ext.guid_hex())
+                    && !guid.is_zero()
+                {
+                    found_guids.push(guid);
+                }
+            }
+        }
+    }
 }
 
 /// Normalizes caller-supplied scene override paths into `(unity_path, absolute_path)` pairs.
@@ -302,41 +452,61 @@ pub fn discover_mobile_assets_with_scenes(
 ) -> DiscoveredAssets {
     let mut out = DiscoveredAssets::default();
 
-    let builtin_pkg_prefixes: BTreeSet<String> = if opts.exclude_builtin_packages {
+    let builtin_pkg_names: HashSet<&str> = if opts.exclude_builtin_packages {
         project
             .packages
             .iter()
             .filter(|p| p.source == unbound_project::packages::PackageSource::BuiltIn)
-            .map(|p| format!("Packages/{}/", p.name))
+            .map(|p| p.name.as_str())
             .collect()
     } else {
-        BTreeSet::new()
+        HashSet::new()
+    };
+    let is_excluded_builtin_pkg = |unity_path: &str| -> bool {
+        !builtin_pkg_names.is_empty()
+            && unity_path
+                .strip_prefix("Packages/")
+                .and_then(|rest| rest.split('/').next())
+                .is_some_and(|pkg| builtin_pkg_names.contains(pkg))
     };
 
     let mut fallback_scenes: Vec<(String, PathBuf)> = Vec::new();
     let mut seeds: Vec<PathBuf> = Vec::new();
     let mut all_assets_files: Vec<PathBuf> = Vec::new();
     let mut shader_set: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut ext_buf = [0u8; 24];
+
+    // Pass 1: zero-allocation path/extension pre-filter before issuing any filesystem `stat()`
+    // syscalls, then verify file existence in parallel for medium/large projects.
+    struct Candidate<T> {
+        asset: T,
+        is_editor: bool,
+        is_shader: bool,
+        is_unity: bool,
+        in_streaming_assets: bool,
+        excluded_asset: bool,
+    }
+    let mut candidates = Vec::new();
 
     for asset in asset_db.iter() {
-        if asset.is_folder || !asset.file.is_file() {
+        if asset.is_folder {
             continue;
         }
-        let unity_path = asset.path.replace('\\', "/");
+        let unity_path: Cow<'_, str> = if asset.path.contains('\\') {
+            Cow::Owned(asset.path.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(asset.path.as_str())
+        };
         if has_test_segment(&unity_path, opts.exclude_samples)
             || has_native_bundle_segment(&unity_path)
         {
             continue;
         }
 
-        let ext = asset
-            .file
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_default();
+        let ext = lower_ascii_ext(&asset.file, &mut ext_buf);
+        let is_editor = has_editor_segment(&unity_path);
 
-        if has_editor_segment(&unity_path) {
+        if is_editor {
             // Editor-only shaders/compute/raytracing assets (e.g. baking shaders referenced by
             // render-pipeline global settings) and scripts stay out of player builds, and
             // unreferenced `Editor/` / `Editor/Resources/` files are never auto-seeded. Non-shader
@@ -344,64 +514,128 @@ pub fn discover_mobile_assets_with_scenes(
             // `Packages/com.unity.2d.sprite/Editor/ObjectMenuCreation/DefaultAssets/`) are still
             // indexed by GUID so explicit scene/prefab references include them in the build.
             if matches!(
-                ext.as_str(),
-                "shader" | "shadergraph" | "shadersubgraph" | "compute" | "urtshader" | "raytrace"
-            ) || is_excluded_runtime_asset(&asset.file)
-                || (opts.exclude_builtin_packages
-                    && builtin_pkg_prefixes
-                        .iter()
-                        .any(|prefix| unity_path.starts_with(prefix)))
+                ext,
+                Some(
+                    "shader"
+                        | "shadergraph"
+                        | "shadersubgraph"
+                        | "compute"
+                        | "urtshader"
+                        | "raytrace"
+                )
+            ) || is_os_junk_file(&asset.file)
+                || is_excluded_runtime_ext(ext)
+                || is_excluded_builtin_pkg(&unity_path)
             {
                 continue;
             }
+            candidates.push(Candidate {
+                asset,
+                is_editor: true,
+                is_shader: false,
+                is_unity: false,
+                in_streaming_assets: false,
+                excluded_asset: false,
+            });
+            continue;
+        }
+
+        let is_shader = matches!(ext, Some("shader" | "shadergraph"));
+        let excluded_builtin = is_excluded_builtin_pkg(&unity_path);
+        let in_streaming_assets = !excluded_builtin && is_streaming_assets_unity_path(&unity_path);
+        let excluded_asset = excluded_builtin
+            || if in_streaming_assets {
+                ext == Some("meta") || is_os_junk_file(&asset.file)
+            } else {
+                // Scripts are tracked by GUID in `reachable_guids` without being packed as runtime assets.
+                is_os_junk_file(&asset.file) || is_excluded_runtime_ext(ext)
+            };
+        if excluded_asset && !is_shader {
+            continue;
+        }
+
+        candidates.push(Candidate {
+            asset,
+            is_editor: false,
+            is_shader,
+            is_unity: ext == Some("unity"),
+            in_streaming_assets,
+            excluded_asset,
+        });
+    }
+
+    // On macOS APFS, fanning many threads onto `stat()`/`open()` inside the same directory
+    // contends on the VFS vnode lock and slows small-file scans; keep `stat()` sequential on
+    // macOS and parallelize on other platforms (e.g. Linux ext4/tmpfs) where VFS scales linearly.
+    #[cfg(target_os = "macos")]
+    let exists_mask: Vec<bool> = candidates.iter().map(|c| c.asset.file.is_file()).collect();
+    #[cfg(not(target_os = "macos"))]
+    let exists_mask: Vec<bool> = if candidates.len() <= 64 {
+        candidates.iter().map(|c| c.asset.file.is_file()).collect()
+    } else {
+        candidates
+            .par_iter()
+            .map(|c| c.asset.file.is_file())
+            .collect()
+    };
+
+    let mut path_meta_info: HashMap<PathBuf, (Guid, bool)> =
+        HashMap::with_capacity(candidates.len());
+
+    for (cand, exists) in candidates.into_iter().zip(exists_mask) {
+        if !exists {
+            continue;
+        }
+        let asset = cand.asset;
+        if cand.is_editor {
+            let unity_owned = if asset.path.contains('\\') {
+                asset.path.replace('\\', "/")
+            } else {
+                asset.path.clone()
+            };
+            path_meta_info.insert(
+                asset.file.clone(),
+                (asset.guid, meta_may_have_external_guids(asset)),
+            );
             out.guid_to_path.insert(asset.guid, asset.file.clone());
             out.path_to_guid.insert(asset.file.clone(), asset.guid);
-            out.path_to_unity
-                .insert(asset.file.clone(), unity_path.clone());
+            out.path_to_unity.insert(asset.file.clone(), unity_owned);
             continue;
         }
 
-        if ext == "shader" || ext == "shadergraph" {
+        if cand.is_shader {
             shader_set.insert(asset.file.clone());
         }
-
-        if opts.exclude_builtin_packages
-            && builtin_pkg_prefixes
-                .iter()
-                .any(|prefix| unity_path.starts_with(prefix))
-        {
+        if cand.excluded_asset {
             continue;
         }
 
-        let in_streaming_assets = is_streaming_assets_unity_path(&unity_path);
-        if in_streaming_assets {
-            if ext == "meta" || is_os_junk_file(&asset.file) {
-                continue;
+        let unity_owned = if asset.path.contains('\\') {
+            asset.path.replace('\\', "/")
+        } else {
+            asset.path.clone()
+        };
+        if unity_owned.starts_with("Assets/") {
+            all_assets_files.push(asset.file.clone());
+            if cand.is_unity {
+                fallback_scenes.push((unity_owned.clone(), asset.file.clone()));
             }
-        } else if is_excluded_runtime_asset(&asset.file) {
-            // Scripts are tracked by GUID in `reachable_guids` without being packed as runtime assets.
-            continue;
         }
 
+        if has_resources_segment(&unity_owned)
+            || (opts.seed_streaming_assets && cand.in_streaming_assets)
+            || (opts.seed_shaders && cand.is_shader)
+        {
+            seeds.push(asset.file.clone());
+        }
+
+        path_meta_info.insert(
+            asset.file.clone(),
+            (asset.guid, meta_may_have_external_guids(asset)),
+        );
         out.guid_to_path.insert(asset.guid, asset.file.clone());
         out.path_to_guid.insert(asset.file.clone(), asset.guid);
-        out.path_to_unity
-            .insert(asset.file.clone(), unity_path.clone());
-
-        if unity_path.starts_with("Assets/") {
-            all_assets_files.push(asset.file.clone());
-            if ext == "unity" {
-                fallback_scenes.push((unity_path.clone(), asset.file.clone()));
-            }
-        }
-
-        if has_resources_segment(&unity_path) {
-            seeds.push(asset.file.clone());
-        } else if opts.seed_streaming_assets && is_streaming_assets_unity_path(&unity_path) {
-            seeds.push(asset.file.clone());
-        } else if opts.seed_shaders && (ext == "shader" || ext == "shadergraph") {
-            seeds.push(asset.file.clone());
-        }
+        out.path_to_unity.insert(asset.file.clone(), unity_owned);
     }
 
     // Include `unbound-compat.json` GUID aliases for every discovered runtime asset so reachability
@@ -440,15 +674,17 @@ pub fn discover_mobile_assets_with_scenes(
                 {
                     continue;
                 }
+                if out.path_to_unity.contains_key(p) {
+                    continue;
+                }
                 if let Ok(rel) = p.strip_prefix(&project.root) {
                     let unity_path = rel.to_string_lossy().replace('\\', "/");
                     if has_native_bundle_segment(&unity_path) {
                         continue;
                     }
-                    out.path_to_unity
-                        .entry(p.to_path_buf())
-                        .or_insert(unity_path);
-                    seeds.push(p.to_path_buf());
+                    let owned = p.to_path_buf();
+                    out.path_to_unity.insert(owned.clone(), unity_path);
+                    seeds.push(owned);
                 }
             }
         }
@@ -535,69 +771,108 @@ pub fn discover_mobile_assets_with_scenes(
         }
     }
 
-    let mut queue = seeds;
+    // Build fast HashMap mirrors for O(1) BFS lookups, deduplicating GUIDs as `u128` (`Guid`)
+    // instead of allocating two heap `String`s on every GUID occurrence.
+    let guid_lookup: HashMap<Guid, &PathBuf> =
+        out.guid_to_path.iter().map(|(&g, p)| (g, p)).collect();
+    let mut reachable_guid_set: HashSet<Guid> = HashSet::with_capacity(seeds.len() * 2);
+    let mut frontier: Vec<PathBuf> = Vec::with_capacity(seeds.len());
+    let mut visited: HashSet<PathBuf> = HashSet::with_capacity(seeds.len() * 2);
+
+    for p in seeds {
+        if visited.insert(p.clone()) {
+            frontier.push(p);
+        }
+    }
     for (guid, _) in &project.settings.preloaded_assets {
-        out.reachable_guids
-            .insert(guid.to_string().to_ascii_lowercase());
-        if let Some(target) = out.guid_to_path.get(guid) {
-            queue.push(target.clone());
+        reachable_guid_set.insert(*guid);
+        if let Some(&target) = guid_lookup.get(guid)
+            && visited.insert(target.clone())
+        {
+            frontier.push(target.clone());
         }
     }
 
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut found_guids: Vec<Guid> = Vec::new();
-    while let Some(path) = queue.pop() {
-        if !visited.insert(path.clone()) {
-            continue;
+    // Wave-based BFS over file I/O + GUID scanning with reusable buffers. Sequential on macOS
+    // (avoids APFS directory/vnode lock contention on small files) and parallel via `rayon` on
+    // non-macOS hosts for waves > 8. Output is materialized into `BTreeSet`s for exact determinism.
+    let mut next_frontier: Vec<PathBuf> = Vec::new();
+    let mut seq_guids: Vec<Guid> = Vec::new();
+    let mut seq_meta_buf = OsString::with_capacity(256);
+    let mut seq_read_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    while !frontier.is_empty() {
+        for p in &frontier {
+            if let Some(&(guid, _)) = path_meta_info.get(p) {
+                reachable_guid_set.insert(guid);
+            }
         }
-        if let Some(guid) = out.path_to_guid.get(&path) {
-            out.reachable_guids
-                .insert(guid.to_string().to_ascii_lowercase());
-        }
-        found_guids.clear();
-        // Scan companion `.meta` for external object remaps (`ModelImporter.externalObjects`,
-        // `ScriptedImporter.m_Script`, etc.).
-        let meta_path = PathBuf::from(format!("{}.meta", path.display()));
-        if let Ok(meta_bytes) = fs::read(&meta_path) {
-            scan_guid_references(&meta_bytes, &mut found_guids);
-        }
-        if should_scan_body_for_guids(&path)
-            && let Ok(bytes) = fs::read(&path)
-        {
-            scan_guid_references(&bytes, &mut found_guids);
-            // Binary Unity SerializedFile assets (e.g. `LightingData.asset`) store external asset
-            // GUIDs in their binary externals table rather than YAML `guid:` text; walk them so
-            // baked lightmaps, reflection probe cubemaps, and external LightProbes are discovered
-            // and packed for standalone/mobile builds.
-            if unbound_bundle::serialized::looks_like_binary_header(&bytes, bytes.len() as u64)
-                && let Ok(sf) = unbound_bundle::serialized::SerializedFile::parse(&bytes)
-            {
-                for ext in &sf.externals {
-                    if let Some(guid) = Guid::parse(&ext.guid_hex())
-                        && !guid.is_zero()
+
+        #[cfg(not(target_os = "macos"))]
+        if frontier.len() > 8 {
+            let meta_lookup = &path_meta_info;
+            let wave_guids: Vec<Vec<Guid>> = frontier
+                .par_iter()
+                .map_init(
+                    || (OsString::with_capacity(256), Vec::with_capacity(64 * 1024)),
+                    |(meta_buf, read_buf), p| {
+                        let mut local = Vec::new();
+                        let needs_meta_scan = meta_lookup.get(p).is_some_and(|&(_, m)| m);
+                        scan_asset_file_guids(p, needs_meta_scan, meta_buf, read_buf, &mut local);
+                        local
+                    },
+                )
+                .collect();
+            for list in wave_guids {
+                for g in list {
+                    if reachable_guid_set.insert(g)
+                        && let Some(&target) = guid_lookup.get(&g)
+                        && visited.insert(target.clone())
                     {
-                        found_guids.push(guid);
+                        next_frontier.push(target.clone());
                     }
                 }
             }
+            frontier.clear();
+            std::mem::swap(&mut frontier, &mut next_frontier);
+            continue;
         }
-        for g in &found_guids {
-            out.reachable_guids
-                .insert(g.to_string().to_ascii_lowercase());
-            if let Some(target) = out.guid_to_path.get(g)
-                && !visited.contains(target)
-            {
-                queue.push(target.clone());
+
+        for p in &frontier {
+            seq_guids.clear();
+            let needs_meta_scan = path_meta_info.get(p).is_some_and(|&(_, m)| m);
+            scan_asset_file_guids(
+                p,
+                needs_meta_scan,
+                &mut seq_meta_buf,
+                &mut seq_read_buf,
+                &mut seq_guids,
+            );
+            for &g in &seq_guids {
+                if reachable_guid_set.insert(g)
+                    && let Some(&target) = guid_lookup.get(&g)
+                    && visited.insert(target.clone())
+                {
+                    next_frontier.push(target.clone());
+                }
             }
         }
+
+        frontier.clear();
+        std::mem::swap(&mut frontier, &mut next_frontier);
     }
 
+    out.reachable_guids = reachable_guid_set
+        .into_iter()
+        .map(|g| g.to_string())
+        .collect();
+
+    let visited_btree: BTreeSet<PathBuf> = visited.into_iter().collect();
     out.shader_files = shader_set.into_iter().collect();
     if out.has_enabled_scenes {
-        out.all_reachable_files = visited.iter().cloned().collect();
-        out.reachable_files = Some(visited);
+        out.all_reachable_files = visited_btree.iter().cloned().collect();
+        out.reachable_files = Some(visited_btree);
     } else {
-        all_assets_files.extend(visited);
+        all_assets_files.extend(visited_btree);
         all_assets_files.sort();
         all_assets_files.dedup();
         out.all_reachable_files = all_assets_files;
@@ -1450,6 +1725,216 @@ mod tests {
             files.contains(&assets_canon.join("StreamingAssets/raw.dll")),
             "control: raw payload inside StreamingAssets must be preserved"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_guid_references_edge_cases_and_33_hex_rejection() {
+        let input = b"\
+            too_short: {guid: 0123456789abcdef0123456789abcde}\n\
+            too_long: {guid: 0123456789abcdef0123456789abcdef0}\n\
+            nested: guid: guid: 11111111111111111111111111111111\n\
+            tabs_nl: guid:\t\n  AABBCCDDEEFF00112233445566778899\n\
+            uxml: url(\"x?guid=22222222222222222222222222222222&type=3\")\n\
+            eof_exact: guid: 33333333333333333333333333333333";
+        let mut out = Vec::new();
+        scan_guid_references(input, &mut out);
+        let hexes: Vec<String> = out.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            hexes,
+            vec![
+                "11111111111111111111111111111111",
+                "aabbccddeeff00112233445566778899",
+                "22222222222222222222222222222222",
+                "33333333333333333333333333333333",
+            ]
+        );
+
+        // Short tail after `guid:` must not panic or match.
+        let mut short_out = Vec::new();
+        scan_guid_references(b"guid: abcdef", &mut short_out);
+        assert!(short_out.is_empty());
+    }
+
+    #[test]
+    fn discovery_handles_cycles_importer_meta_remaps_and_determinism() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_cycles_meta_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        for sub in [
+            "Scenes",
+            "Prefabs",
+            "Models",
+            "Materials",
+            "Textures",
+            "Audio",
+            "StreamingAssets",
+            "Samples~/Demo",
+            "Documentation~/Images",
+            "Editor/Tools",
+        ] {
+            fs::create_dir_all(assets.join(sub)).unwrap();
+        }
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let g_scene = "11000000000000000000000000000001";
+        let g_prefab_a = "11000000000000000000000000000002";
+        let g_prefab_b = "11000000000000000000000000000003";
+        let g_model = "11000000000000000000000000000004";
+        let g_remap_mat = "11000000000000000000000000000005";
+        let g_sprite_tex = "11000000000000000000000000000006";
+        let g_secondary_tex = "11000000000000000000000000000007";
+        let g_audio = "11000000000000000000000000000008";
+        let g_unused_tex = "11000000000000000000000000000009";
+        let g_sample_tex = "1100000000000000000000000000000a";
+        let g_doc_tex = "1100000000000000000000000000000b";
+
+        let write_with_meta = |rel: &str, body: &[u8], meta: &str| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(PathBuf::from(format!("{}.meta", p.display())), meta).unwrap();
+        };
+
+        // Scene -> PrefabA <-> PrefabB (cycle) -> Model (ModelImporter .meta remaps Material ->
+        // Texture with TextureImporter secondarySpriteTextures -> SecondaryTex) + AudioClip.
+        write_with_meta(
+            "Scenes/Main.unity",
+            format!("m_Prefab: {{guid: {g_prefab_a}}}\nm_Audio: {{guid: {g_audio}}}\n").as_bytes(),
+            &format!("fileFormatVersion: 2\nguid: {g_scene}\nDefaultImporter:\n"),
+        );
+        write_with_meta(
+            "Prefabs/A.prefab",
+            format!("m_Other: {{guid: {g_prefab_b}}}\nm_Model: {{guid: {g_model}}}\n").as_bytes(),
+            &format!("fileFormatVersion: 2\nguid: {g_prefab_a}\nPrefabImporter:\n"),
+        );
+        write_with_meta(
+            "Prefabs/B.prefab",
+            format!("m_Back: {{guid: {g_prefab_a}}}\n").as_bytes(),
+            &format!("fileFormatVersion: 2\nguid: {g_prefab_b}\nPrefabImporter:\n"),
+        );
+        write_with_meta(
+            "Models/Hero.obj",
+            b"v 0 0 0\n",
+            &format!(
+                "fileFormatVersion: 2\nguid: {g_model}\nModelImporter:\n  externalObjects:\n  - first: {{type: Material}}\n    second: {{fileID: 2100000, guid: {g_remap_mat}, type: 2}}\n"
+            ),
+        );
+        write_with_meta(
+            "Materials/Remapped.mat",
+            format!("m_Texture: {{fileID: 2800000, guid: {g_sprite_tex}, type: 3}}\n").as_bytes(),
+            &format!("fileFormatVersion: 2\nguid: {g_remap_mat}\nNativeFormatImporter:\n"),
+        );
+        write_with_meta(
+            "Textures/Sprite.png",
+            b"png",
+            &format!(
+                "fileFormatVersion: 2\nguid: {g_sprite_tex}\nTextureImporter:\n  secondarySpriteTextures:\n  - texture: {{fileID: 2800000, guid: {g_secondary_tex}, type: 3}}\n"
+            ),
+        );
+        write_with_meta(
+            "Textures/SpriteNormal.png",
+            b"png",
+            &format!("fileFormatVersion: 2\nguid: {g_secondary_tex}\nTextureImporter:\n"),
+        );
+        write_with_meta(
+            "Audio/Click.wav",
+            b"wav",
+            &format!("fileFormatVersion: 2\nguid: {g_audio}\nAudioImporter:\n"),
+        );
+        write_with_meta(
+            "Textures/Unused.png",
+            b"png",
+            &format!("fileFormatVersion: 2\nguid: {g_unused_tex}\nTextureImporter:\n"),
+        );
+        write_with_meta(
+            "Samples~/Demo/Sample.png",
+            b"png",
+            &format!("fileFormatVersion: 2\nguid: {g_sample_tex}\nTextureImporter:\n"),
+        );
+        write_with_meta(
+            "Documentation~/Images/Doc.png",
+            b"png",
+            &format!("fileFormatVersion: 2\nguid: {g_doc_tex}\nTextureImporter:\n"),
+        );
+        // .meta-less StreamingAssets payload must still be discovered cleanly.
+        fs::write(assets.join("StreamingAssets/manifest.bin"), b"raw").unwrap();
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {g_scene}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+        let opts = AssetDiscoveryOptions {
+            exclude_builtin_packages: true,
+            exclude_samples: true,
+            seed_shaders: true,
+            seed_streaming_assets: true,
+            seed_project_settings: true,
+        };
+
+        let first = discover_mobile_assets(&project, &db, opts);
+        let assets_canon = project.root.join("Assets");
+        for must_have in [
+            "Scenes/Main.unity",
+            "Prefabs/A.prefab",
+            "Prefabs/B.prefab",
+            "Models/Hero.obj",
+            "Materials/Remapped.mat",
+            "Textures/Sprite.png",
+            "Textures/SpriteNormal.png",
+            "Audio/Click.wav",
+            "StreamingAssets/manifest.bin",
+        ] {
+            assert!(
+                first
+                    .all_reachable_files
+                    .contains(&assets_canon.join(must_have)),
+                "expected {must_have} to be reachable"
+            );
+        }
+        for must_exclude in [
+            "Textures/Unused.png",
+            "Samples~/Demo/Sample.png",
+            "Documentation~/Images/Doc.png",
+        ] {
+            assert!(
+                !first
+                    .all_reachable_files
+                    .contains(&assets_canon.join(must_exclude)),
+                "expected {must_exclude} to remain unreachable/excluded"
+            );
+        }
+
+        // Determinism check across repeated runs.
+        for _ in 0..3 {
+            let next = discover_mobile_assets(&project, &db, opts);
+            assert_eq!(first.all_reachable_files, next.all_reachable_files);
+            assert_eq!(first.reachable_guids, next.reachable_guids);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }
