@@ -1,45 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::hash::{BuildHasher, Hasher};
+use crate::fast_hash::{FastU64Map, FastU64Set};
 use std::sync::{Mutex, OnceLock};
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct FastU64Hasher(u64);
-
-impl Hasher for FastU64Hasher {
-    #[inline(always)]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
-        }
-        self.0 = h;
-    }
-
-    #[inline(always)]
-    fn write_u64(&mut self, i: u64) {
-        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-
-    #[inline(always)]
-    fn finish(&self) -> u64 {
-        let h = self.0;
-        h ^ (h >> 32)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-pub(super) struct FastU64BuildHasher;
-
-impl BuildHasher for FastU64BuildHasher {
-    type Hasher = FastU64Hasher;
-    #[inline(always)]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastU64Hasher(0)
-    }
-}
-
-type FastU64Map<V> = HashMap<u64, V, FastU64BuildHasher>;
-type FastU64Set = HashSet<u64, FastU64BuildHasher>;
 
 use super::dispatch::{skin_batch, skin_mesh};
 use super::types::{

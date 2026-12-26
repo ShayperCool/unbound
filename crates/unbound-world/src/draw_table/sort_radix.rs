@@ -668,7 +668,6 @@ pub(super) fn build_and_radix_sort_key64_direct_bits<F: FnMut(usize) -> u64>(
 /// Fills `scratch.key64_a` directly from `0..n`, builds fused histograms in one pass, and
 /// radix-sorts. Returns `true` if sorted output resides in `scratch.key64_b`, else `key64_a`.
 #[inline]
-#[allow(dead_code)]
 pub(super) fn build_and_radix_sort_key64_direct<F: FnMut(usize) -> u64>(
     n: usize,
     scratch: &mut SortScratch,

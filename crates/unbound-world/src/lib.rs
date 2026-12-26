@@ -7,6 +7,7 @@
 pub mod bvh;
 pub mod culling;
 pub mod draw_table;
+pub(crate) mod fast_hash;
 pub mod ffi;
 pub mod hierarchy;
 pub mod light_indexing;

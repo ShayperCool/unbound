@@ -82,12 +82,14 @@ pub unsafe fn reset_all() {
     let headers = {
         let mut w = world();
         w.dirty_scratch.clear();
+        w.dirty_scratch.shrink_to_fit();
         std::mem::take(&mut w.headers)
     };
     render_world::scrub_all_transform_headers();
     for HeaderPtr(ptr) in headers {
         unsafe { hierarchy::destroy_header(ptr) };
     }
+    hierarchy::shrink_thread_scratch();
 }
 
 /// Number of live root hierarchies registered in `TransformWorld`.

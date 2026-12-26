@@ -23,6 +23,7 @@ const RADIX_THRESHOLD: usize = 64;
 
 #[inline]
 fn radix_pass_11(src: &[u64], dst: &mut [u64], shift: u32, hist: &mut [u32; 2048]) {
+    assert_eq!(src.len(), dst.len());
     hist.fill(0);
     for &packed in src {
         let bucket = ((packed >> shift) & 0x7FF) as usize;
@@ -48,6 +49,7 @@ fn radix_pass_11(src: &[u64], dst: &mut [u64], shift: u32, hist: &mut [u32; 2048
 
 #[inline]
 fn radix_pass_10(src: &[u64], dst: &mut [u64], shift: u32, hist: &mut [u32; 1024]) {
+    assert_eq!(src.len(), dst.len());
     hist.fill(0);
     for &packed in src {
         let bucket = ((packed >> shift) & 0x3FF) as usize;

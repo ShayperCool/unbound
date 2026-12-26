@@ -6,50 +6,9 @@
 //! and 32-bit index buffers (`Position`, `Uv0`, `NormalTangent`, `Color`, `Uv1`, `Uv2`, `Uv3`)
 //! matching `unbound-render`'s mesh layout byte-for-byte.
 
-use std::collections::HashMap;
-use std::hash::{BuildHasher, Hasher};
+use crate::fast_hash::FastU64Map;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-
-/// Fast zero-dependency `u64` hasher for `HashMap<u64, _>` handle/content-hash lookups.
-#[derive(Clone, Copy, Default)]
-struct FastU64BuildHasher;
-
-#[derive(Default)]
-struct FastU64Hasher(u64);
-
-impl Hasher for FastU64Hasher {
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h = (h ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
-        }
-        self.0 = h;
-    }
-
-    #[inline]
-    fn write_u64(&mut self, i: u64) {
-        let x = i.wrapping_mul(0x517c_c1b7_2722_0a95);
-        self.0 = x ^ (x >> 32);
-    }
-}
-
-impl BuildHasher for FastU64BuildHasher {
-    type Hasher = FastU64Hasher;
-
-    #[inline]
-    fn build_hasher(&self) -> Self::Hasher {
-        FastU64Hasher(0)
-    }
-}
-
-type FastU64Map<V> = HashMap<u64, V, FastU64BuildHasher>;
 
 /// Maximum vertex count of an individual mesh retained in the CPU sprite geometry cache.
 /// Covers tight sprites, 9-slice meshes, tiled meshes, and tilemap cells while skipping
@@ -1158,8 +1117,9 @@ fn pack_sprite_chunk_soa_resolved(
 
     let any_uv123 = meshes.iter().any(|m| !m.uv123.is_empty());
 
+    let actual_indices: usize = meshes.iter().map(|m| m.indices.len()).sum();
     indices_out.clear();
-    indices_out.reserve(total_indices as usize);
+    indices_out.reserve(actual_indices.max(total_indices as usize));
     let mut idx_written = 0usize;
     let idx_ptr = indices_out.as_mut_ptr();
 

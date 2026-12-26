@@ -279,27 +279,6 @@ impl DrawTable {
         }
     }
 
-    #[inline]
-    pub(super) fn slot_lighting_index_for_entry(&self, entry: &NativeDrawEntry) -> i32 {
-        self.slots
-            .get(entry.renderer_slot as usize)
-            .map_or(-1, |meta| meta.lighting_index)
-    }
-
-    #[inline]
-    #[allow(dead_code)]
-    pub(super) fn slot_lighting_for_entry(
-        &self,
-        entry: &NativeDrawEntry,
-    ) -> Option<&NativeSlotLighting> {
-        let idx = self.slot_lighting_index_for_entry(entry);
-        if idx < 0 {
-            None
-        } else {
-            self.slot_lighting.get(idx as usize)
-        }
-    }
-
     /// Refreshes a slot's cached world matrix directly from `TransformWorld` when its transform
     /// version has changed. Returns `false` if the hierarchy/node was released or destroyed.
     #[inline]

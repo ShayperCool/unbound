@@ -641,7 +641,7 @@ impl TopKStack {
 
 #[inline(always)]
 fn inside_spot_planes(sp: &SpotPlanes, c: [f32; 3], e: [f32; 3]) -> bool {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         use std::arch::aarch64::*;
         // Non-FMA 4-plane + 2-plane NEON evaluation preserving exact scalar evaluation order:
@@ -675,7 +675,7 @@ fn inside_spot_planes(sp: &SpotPlanes, c: [f32; 3], e: [f32; 3]) -> bool {
             }
         }
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         for k in 0..4 {
             if !inside_prepared(
@@ -751,7 +751,7 @@ fn filter_bounded_soa<const IS_SPOT: bool, const USE_TOPK: bool>(
         return;
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         use std::arch::aarch64::*;
         let groups = soa.group_min_key.len();
@@ -831,7 +831,7 @@ fn filter_bounded_soa<const IS_SPOT: bool, const USE_TOPK: bool>(
         return;
     }
 
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(all(target_arch = "aarch64", target_endian = "little")))]
     {
         for idx in 0..soa.count {
             let meta = soa.meta[idx];
@@ -1003,18 +1003,40 @@ impl BoundedLightXzGrid {
 
         for (k, l) in hot.iter().enumerate() {
             let bit = 1u64 << k;
-            if l.px.is_finite() && l.pz.is_finite() && l.range_sq.is_finite() && l.range_sq >= 0.0 {
+            if l.px.is_finite()
+                && l.py.is_finite()
+                && l.pz.is_finite()
+                && l.range_sq.is_finite()
+                && l.range_sq >= 0.0
+            {
                 let r = (l.range_sq as f64).sqrt();
-                let pad = 1e-4 * r.max(1.0);
-                let rp = r + pad;
-                let rp_sq = rp * rp;
                 let px = l.px as f64;
                 let pz = l.pz as f64;
+                // Pad generously enough to cover both `f32` subtraction rounding in
+                // `c[0] - h.px` / `c[2] - h.pz` and `f64` cell-boundary quantization at
+                // arbitrarily large finite coordinates.
+                let coord_scale = grid
+                    .min_x
+                    .abs()
+                    .max(grid.max_x.abs())
+                    .max(grid.min_z.abs())
+                    .max(grid.max_z.abs())
+                    .max(px.abs())
+                    .max(pz.abs());
+                let pad = (1e-4 * r.max(1.0)).max(1e-5 * coord_scale);
+                let rp = r + pad;
+                let rp_sq = rp * rp;
                 let x0 = px - rp;
                 let x1 = px + rp;
                 let z0 = pz - rp;
                 let z1 = pz + rp;
-                if x0.is_finite() && x1.is_finite() && z0.is_finite() && z1.is_finite() {
+                if rp.is_finite()
+                    && rp_sq.is_finite()
+                    && x0.is_finite()
+                    && x1.is_finite()
+                    && z0.is_finite()
+                    && z1.is_finite()
+                {
                     if x1 < grid.min_x || x0 > grid.max_x || z1 < grid.min_z || z0 > grid.max_z {
                         // Light cannot reach any finite object inside the grid.
                         continue;
@@ -1073,8 +1095,10 @@ impl BoundedLightXzGrid {
     fn query(&self, c: [f32; 3], e: [f32; 3], layer_bit: u32) -> (u64, bool) {
         let mut mask = if !self.active
             || !(c[0].is_finite()
+                && c[1].is_finite()
                 && c[2].is_finite()
                 && e[0].is_finite()
+                && e[1].is_finite()
                 && e[2].is_finite()
                 && e[0] >= 0.0
                 && e[2] >= 0.0)

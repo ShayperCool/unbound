@@ -738,6 +738,21 @@ fn sprite_batch_uniform_vs_per_vertex_mirrored_zero_scale_and_clear_shrink() {
         "got mirrored_v0_x={mirrored_v0_x}"
     );
 
+    // Safe API soundness control: passing undersized `total_indices = 0` to public
+    // `pack_sprite_chunk_soa` must still reserve exact index capacity without overflow.
+    let mut vb_safe = vec![0u8; SoaSections::of(total_verts as u32).total_bytes as usize];
+    let mut ib_safe = Vec::new();
+    sprite_batch::pack_sprite_chunk_soa(
+        &cache_uniform,
+        &items,
+        total_verts as u32,
+        0, // intentionally undersized
+        &mut vb_safe,
+        &mut ib_safe,
+    );
+    assert_eq!(ib_safe, ib_u);
+    assert_eq!(vb_safe, vb_u);
+
     // Retained memory shrink control
     let mut retired = Vec::new();
     assert!(pool_u.pool_retained_bytes() > 0);
@@ -876,7 +891,9 @@ fn hierarchy_lazy_epoch_propagation_matches_eager_reference_bit_exact() {
         }
 
         hierarchy::destroy_header(h_lazy);
+        assert!(hierarchy::thread_scratch_allocated_bytes() > 0);
         hierarchy::shrink_thread_scratch();
+        assert_eq!(hierarchy::thread_scratch_allocated_bytes(), 0);
     }
 }
 
@@ -1159,6 +1176,141 @@ fn light_indexing_grid_and_soa_match_brute_force_across_all_edge_cases() {
                 &got_lm[..out_total as usize],
                 exp_lm.as_slice(),
                 "{label} max_k={max_k} lightmap mismatch"
+            );
+        }
+    }
+
+    // Targeted P1 edge-case controls for `BoundedLightXzGrid`:
+    // (a) Non-finite Y bounds (`e[1] = NaN`, `c[1] = Inf, e[1] = Inf`) and non-finite `l.py`
+    //     with distant lights (scalar `d2 = NaN`, so `d2 > range_sq` is false -> HIT).
+    // (b) Large-coordinate `f32` subtraction rounding (`c=[1e10, 0, 0], e=[1e10, 1, 1]` with
+    //     light at `px = -100, range_sq = 1.0`, where `1e10_f32 - (-100_f32) == 1e10_f32`).
+    // (c) Zero-span XZ objects (all objects at identical XZ).
+    {
+        let edge_lights = vec![
+            NativePreparedLight {
+                mapped_index: 0,
+                light_type: 2,
+                culling_mask: -1,
+                in_lightmap: 0,
+                position: [-100.0, 0.0, 0.0],
+                range_sq: 1.0,
+                falloff_factor: 25.0,
+                brightness: 2.0,
+                directional_importance: 0.0,
+                render_mode_bias: 0.0,
+                plane_n: [[0.0; 3]; 6],
+                plane_abs_n: [[0.0; 3]; 6],
+                plane_d: [0.0; 6],
+            },
+            NativePreparedLight {
+                mapped_index: 1,
+                light_type: 2,
+                culling_mask: -1,
+                in_lightmap: 0,
+                position: [5000.0, 0.0, 5000.0],
+                range_sq: 4.0,
+                falloff_factor: 25.0 / 4.0,
+                brightness: 1.5,
+                directional_importance: 0.0,
+                render_mode_bias: 0.0,
+                plane_n: [[0.0; 3]; 6],
+                plane_abs_n: [[0.0; 3]; 6],
+                plane_d: [0.0; 6],
+            },
+            NativePreparedLight {
+                mapped_index: 2,
+                light_type: 2,
+                culling_mask: -1,
+                in_lightmap: 0,
+                position: [-5000.0, f32::NAN, -5000.0],
+                range_sq: 4.0,
+                falloff_factor: 25.0 / 4.0,
+                brightness: 1.2,
+                directional_importance: 0.0,
+                render_mode_bias: 0.0,
+                plane_n: [[0.0; 3]; 6],
+                plane_abs_n: [[0.0; 3]; 6],
+                plane_d: [0.0; 6],
+            },
+        ];
+        // Add normal finite objects (>= 16 so XZ grid activates) plus the targeted edge objects.
+        let mut edge_objs: Vec<NativeLightObject> = (0..24)
+            .map(|i| NativeLightObject {
+                bounds_center: [(i as f32) * 2.0, 0.0, (i as f32) * 2.0],
+                bounds_extents: [1.0, 1.0, 1.0],
+                layer_bit: 1,
+                flags: 0,
+            })
+            .collect();
+        // (a1) Finite XZ, NaN Y extent
+        edge_objs.push(NativeLightObject {
+            bounds_center: [10.0, 0.0, 10.0],
+            bounds_extents: [1.0, f32::NAN, 1.0],
+            layer_bit: 1,
+            flags: 0,
+        });
+        // (a2) Finite XZ, Inf Y center & extent
+        edge_objs.push(NativeLightObject {
+            bounds_center: [10.0, f32::INFINITY, 10.0],
+            bounds_extents: [1.0, f32::INFINITY, 1.0],
+            layer_bit: 1,
+            flags: 0,
+        });
+        // (b) Large-coordinate 1e10 object where f32 subtraction absorbs -100.0
+        edge_objs.push(NativeLightObject {
+            bounds_center: [1e10, 0.0, 0.0],
+            bounds_extents: [1e10, 1.0, 1.0],
+            layer_bit: 1,
+            flags: 0,
+        });
+
+        // Zero-span XZ batch
+        let zero_span_objs: Vec<NativeLightObject> = (0..24)
+            .map(|i| NativeLightObject {
+                bounds_center: [0.0, i as f32, 0.0],
+                bounds_extents: [0.0, 1.0, 0.0],
+                layer_bit: 1,
+                flags: 0,
+            })
+            .collect();
+
+        for (tag, objs) in [
+            ("nonfinite_y_and_large_coord", &edge_objs),
+            ("zero_span_xz", &zero_span_objs),
+        ] {
+            let (exp_r, exp_i, exp_l) = brute_force_assign_lights(&edge_lights, objs, 8);
+            let mut got_r = vec![NativeObjectIndexRange::default(); objs.len()];
+            let mut got_i = vec![0i32; exp_i.len().max(1)];
+            let mut got_l = vec![0u8; exp_l.len().max(1)];
+            let mut tot = 0u32;
+            let ok = light_indexing::rw_assign_object_lights(
+                edge_lights.as_ptr(),
+                edge_lights.len() as u32,
+                objs.as_ptr(),
+                objs.len() as u32,
+                8,
+                1,
+                got_r.as_mut_ptr(),
+                got_i.as_mut_ptr(),
+                got_l.as_mut_ptr(),
+                got_i.len() as u32,
+                &mut tot,
+            );
+            assert_eq!(ok, 1, "{tag} failed");
+            assert_eq!(tot as usize, exp_i.len(), "{tag} total mismatch");
+            let gp: Vec<(u32, u32)> = got_r.iter().map(|r| (r.offset, r.count)).collect();
+            let ep: Vec<(u32, u32)> = exp_r.iter().map(|r| (r.offset, r.count)).collect();
+            assert_eq!(gp, ep, "{tag} ranges mismatch");
+            assert_eq!(
+                &got_i[..tot as usize],
+                exp_i.as_slice(),
+                "{tag} indices mismatch"
+            );
+            assert_eq!(
+                &got_l[..tot as usize],
+                exp_l.as_slice(),
+                "{tag} lightmap mismatch"
             );
         }
     }

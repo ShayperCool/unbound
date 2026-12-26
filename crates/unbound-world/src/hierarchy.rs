@@ -604,7 +604,6 @@ thread_local! {
 }
 
 /// Shrinks thread-local hierarchy scratch buffers on world reset.
-#[allow(dead_code)]
 pub(crate) fn shrink_thread_scratch() {
     SUBTREE_MARK.with(|c| {
         let mut v = c.borrow_mut();
@@ -628,6 +627,20 @@ pub(crate) fn shrink_thread_scratch() {
         s.scale_sign.clear();
         s.scale_sign.shrink_to_fit();
     });
+}
+
+#[cfg(test)]
+pub(crate) fn thread_scratch_allocated_bytes() -> usize {
+    let a = SUBTREE_MARK.with(|c| c.borrow().capacity());
+    let b = COMPACT_MAP_SCRATCH.with(|c| c.borrow().capacity() * std::mem::size_of::<i32>());
+    let c = LOCAL_TRS_SCRATCH.with(|cell| {
+        let s = cell.borrow();
+        s.stamp.capacity() * std::mem::size_of::<u32>()
+            + s.local_trs.capacity() * std::mem::size_of::<[f32; 16]>()
+            + s.rot_delta.capacity() * std::mem::size_of::<[f32; 9]>()
+            + s.scale_sign.capacity() * std::mem::size_of::<[f32; 3]>()
+    });
+    a + b + c
 }
 
 /// Marks `slot` and every descendant in `header` dirty (`NODE_FLAG_WORLD_DIRTY | NODE_FLAG_HAS_CHANGED`),
