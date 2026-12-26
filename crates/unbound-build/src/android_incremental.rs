@@ -26,11 +26,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use unbound_yaml::Guid;
 use walkdir::WalkDir;
-use zip::write::SimpleFileOptions;
+use zip::write::{PreparedZipFile, SimpleFileOptions, ZipFileBuilder};
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Bump whenever the `<project-data>/android-build/` directory layout changes.
@@ -38,7 +38,7 @@ pub const ANDROID_STAGE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever [`StageManifest`] serialization or semantics change.
 pub const STAGE_MANIFEST_VERSION: u32 = 1;
 /// Bump whenever `.udoc` cache entry layout or baking logic changes.
-pub const UDOC_CACHE_FORMAT_VERSION: u32 = 2;
+pub const UDOC_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever ScriptedImporter cache layout changes.
 pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever Cecil IL rewrite + PE normalization cache layout changes.
@@ -354,51 +354,74 @@ impl SurgicalSync {
             }
         }
 
-        // 2. Write only changed files (preserving mtime on unchanged files).
+        // 2a. Partition unchanged vs changed files in parallel (fallback hashing of existing
+        //     destination files runs concurrently across cores, preserving mtimes on unchanged files).
+        let prev_files = &self.prev.files;
+        let root_ref = &self.root;
+        enum SyncEntryAction {
+            Unchanged(String, FileRecord),
+            Write(String, PlannedSource, String, u64),
+        }
+        let mut resolved_ok = Vec::with_capacity(resolved.len());
         for item in resolved {
-            let (rel, src, hash, len) = item?;
-            let dest = self.root.join(&rel);
-            let mut unchanged = false;
-
-            if let Ok(dest_meta) = fs::metadata(&dest)
-                && dest_meta.is_file()
-                && dest_meta.len() == len
-            {
-                let cur_mtime = mtime_nanos(&dest_meta);
-                if let Some(prev_rec) = self.prev.files.get(&rel)
-                    && prev_rec.hash == hash
-                    && prev_rec.len == len
-                    && prev_rec.mtime_nanos == cur_mtime
+            resolved_ok.push(item?);
+        }
+        let actions: Vec<SyncEntryAction> = resolved_ok
+            .into_par_iter()
+            .map(|(rel, src, hash, len)| {
+                let dest = root_ref.join(&rel);
+                if let Ok(dest_meta) = fs::metadata(&dest)
+                    && dest_meta.is_file()
+                    && dest_meta.len() == len
                 {
-                    unchanged = true;
-                } else if let Ok(dest_hash) = hash_file_blake3(&dest)
-                    && dest_hash == hash
-                {
-                    unchanged = true;
+                    let cur_mtime = mtime_nanos(&dest_meta);
+                    let matched = prev_files.get(&rel).is_some_and(|prev_rec| {
+                        prev_rec.hash == hash
+                            && prev_rec.len == len
+                            && prev_rec.mtime_nanos == cur_mtime
+                    }) || hash_file_blake3(&dest)
+                        .ok()
+                        .is_some_and(|dest_hash| dest_hash == hash);
+                    if matched {
+                        return SyncEntryAction::Unchanged(
+                            rel,
+                            FileRecord {
+                                hash,
+                                len,
+                                mtime_nanos: cur_mtime,
+                            },
+                        );
+                    }
                 }
-                if unchanged {
-                    new_files.insert(
-                        rel,
-                        FileRecord {
-                            hash,
-                            len,
-                            mtime_nanos: cur_mtime,
-                        },
-                    );
+                SyncEntryAction::Write(rel, src, hash, len)
+            })
+            .collect();
+
+        let mut to_write: Vec<(String, PlannedSource, String, u64)> = Vec::new();
+        for action in actions {
+            match action {
+                SyncEntryAction::Unchanged(rel, rec) => {
+                    new_files.insert(rel, rec);
                     stats.unchanged += 1;
-                    continue;
+                }
+                SyncEntryAction::Write(rel, src, hash, len) => {
+                    to_write.push((rel, src, hash, len));
                 }
             }
+        }
 
-            // Clear any blocking file ancestor (`file -> dir/file`) or existing directory at
-            // `dest` (`dir/file -> file`) outside preserved directories.
+        // 2b. Prepare destination directories and clear any blocking file ancestors or blocking
+        //     directories sequentially so parallel writers never race on ancestor creation/removal.
+        let mut parent_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        for (rel, _, _, _) in &to_write {
+            let dest = self.root.join(rel);
             if let Some(parent) = dest.parent() {
                 clear_blocking_file_ancestors(&self.root, parent, &preserve_norm, &mut removed)?;
-                fs::create_dir_all(parent)?;
+                parent_dirs.insert(parent.to_path_buf());
             }
             if let Ok(meta) = fs::symlink_metadata(&dest)
                 && meta.is_dir()
-                && !is_under_preserved(&rel, &preserve_norm)
+                && !is_under_preserved(rel, &preserve_norm)
             {
                 removed += count_files_under(&dest);
                 fs::remove_dir_all(&dest).with_context(|| {
@@ -408,24 +431,73 @@ impl SurgicalSync {
                     )
                 })?;
             }
-            match src {
-                PlannedSource::Bytes { data, .. } => {
-                    atomic_write_bytes(&dest, &data)?;
-                }
-                PlannedSource::File { path, .. } => {
-                    atomic_copy_file(&path, &dest)?;
-                }
-            }
-            let written_meta = fs::metadata(&dest)
-                .with_context(|| format!("stat synced file {}", dest.display()))?;
-            new_files.insert(
-                rel,
-                FileRecord {
-                    hash,
-                    len,
-                    mtime_nanos: mtime_nanos(&written_meta),
-                },
-            );
+        }
+        for parent in parent_dirs {
+            fs::create_dir_all(&parent)?;
+        }
+
+        // 2c. Write changed files in parallel when no two planned paths share a file/dir prefix
+        //     (keys came from a BTreeMap, so sorted adjacent check catches any prefix collision).
+        let has_prefix_collision = to_write.windows(2).any(|w| {
+            let a = &w[0].0;
+            let b = &w[1].0;
+            b.len() > a.len() && b.starts_with(a.as_str()) && b.as_bytes()[a.len()] == b'/'
+        });
+        let written_records: Vec<Result<(String, FileRecord)>> =
+            if !has_prefix_collision && to_write.len() >= 2 {
+                to_write
+                    .into_par_iter()
+                    .map(|(rel, src, hash, len)| {
+                        let dest = root_ref.join(&rel);
+                        match src {
+                            PlannedSource::Bytes { data, .. } => {
+                                atomic_write_bytes(&dest, &data)?;
+                            }
+                            PlannedSource::File { path, .. } => {
+                                atomic_copy_file(&path, &dest)?;
+                            }
+                        }
+                        let written_meta = fs::metadata(&dest)
+                            .with_context(|| format!("stat synced file {}", dest.display()))?;
+                        Ok((
+                            rel,
+                            FileRecord {
+                                hash,
+                                len,
+                                mtime_nanos: mtime_nanos(&written_meta),
+                            },
+                        ))
+                    })
+                    .collect()
+            } else {
+                to_write
+                    .into_iter()
+                    .map(|(rel, src, hash, len)| {
+                        let dest = root_ref.join(&rel);
+                        match src {
+                            PlannedSource::Bytes { data, .. } => {
+                                atomic_write_bytes(&dest, &data)?;
+                            }
+                            PlannedSource::File { path, .. } => {
+                                atomic_copy_file(&path, &dest)?;
+                            }
+                        }
+                        let written_meta = fs::metadata(&dest)
+                            .with_context(|| format!("stat synced file {}", dest.display()))?;
+                        Ok((
+                            rel,
+                            FileRecord {
+                                hash,
+                                len,
+                                mtime_nanos: mtime_nanos(&written_meta),
+                            },
+                        ))
+                    })
+                    .collect()
+            };
+        for item in written_records {
+            let (rel, rec) = item?;
+            new_files.insert(rel, rec);
             stats.written += 1;
         }
 
@@ -520,6 +592,10 @@ pub struct UdocCacheEntryMeta {
     pub udoc_hash: Option<String>,
     pub prefab_root_id: i64,
     pub prefab_root_name: Option<String>,
+    /// Sorted, deduplicated Unity class IDs present in this YAML document (used by managed
+    /// module trimming so scene/prefab-serialized components always root their owning module).
+    #[serde(default)]
+    pub class_ids: Vec<i32>,
 }
 
 pub struct UdocCacheHit {
@@ -639,11 +715,61 @@ impl std::fmt::Display for RawCopyError {
 
 impl std::error::Error for RawCopyError {}
 
+/// Maximum cumulative uncompressed bytes queued per parallel DEFLATE batch during APK packaging.
+/// Keeps peak compression RAM bounded (~64 MiB uncompressed + compressed output) while giving
+/// Rayon plenty of files to saturate CPU cores.
+const APK_PARALLEL_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Copies `src` to `dst` atomically via a temporary file in `dst`'s parent directory while
+/// streaming the bytes through a BLAKE3 hasher in a single pass (avoiding a second full-file read).
+fn atomic_copy_file_and_hash(src: &Path, dst: &Path) -> Result<String> {
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = dst.with_file_name(format!(
+        ".{}.{}.tmp",
+        dst.file_name().and_then(|n| n.to_str()).unwrap_or("copy"),
+        unique_tmp_suffix()
+    ));
+    let mut reader =
+        File::open(src).with_context(|| format!("opening {} for copy+hash", src.display()))?;
+    let mut writer = BufWriter::with_capacity(
+        256 * 1024,
+        File::create(&tmp).with_context(|| format!("creating temp copy {}", tmp.display()))?,
+    );
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let copy_res: Result<()> = (|| {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            writer.write_all(&buf[..n])?;
+        }
+        writer.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    drop(writer);
+    fs::rename(&tmp, dst).with_context(|| {
+        let _ = fs::remove_file(&tmp);
+        format!("renaming {} -> {}", tmp.display(), dst.display())
+    })?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 /// Packages `unaligned_apk` incrementally by raw-copying already-deflated entries from
 /// `prev_unaligned_apk` whenever an entry's content hash and compression mode match
-/// `prev_manifest_path`. Unchanged entries incur zero zlib re-compression while producing exact,
-/// deterministic APK entries matching a clean build. If `prev_unaligned_apk` is corrupted
-/// mid-stream, aborts the temporary zip cleanly and retries from scratch without `prev_zip`.
+/// `prev_manifest_path`, and compressing changed/new entries in parallel batches using
+/// [`ZipFileBuilder`] + [`ZipWriter::add_prepared_file`]. Unchanged entries incur zero zlib
+/// re-compression while producing exact, deterministic APK entries matching a clean sequential
+/// build byte-for-byte. If `prev_unaligned_apk` is corrupted mid-stream, aborts the temporary
+/// zip cleanly and retries from scratch without `prev_zip`.
 pub fn package_apk_incremental(
     base_apk: &Path,
     dex_dir: &Path,
@@ -665,6 +791,89 @@ pub fn package_apk_incremental(
     }
     let tmp_out = out_apk.with_file_name(format!(".unaligned.{}.tmp", unique_tmp_suffix()));
 
+    // Collect all files to pack in deterministic sorted order once (reused on RawCopyError retry).
+    struct PlannedApkFile {
+        zip_path: String,
+        src_path: PathBuf,
+        is_stored: bool,
+        desired: CachedZipEntry,
+        raw_len: u64,
+    }
+
+    let mut raw_entries: Vec<(String, PathBuf, bool, Option<String>)> = Vec::new();
+
+    // 2. classes*.dex
+    let mut dex_files: Vec<PathBuf> = fs::read_dir(dex_dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dex"))
+        .collect();
+    dex_files.sort();
+    for dex in dex_files {
+        if let Some(name) = dex.file_name().and_then(|n| n.to_str()) {
+            raw_entries.push((name.to_string(), dex, false, None));
+        }
+    }
+
+    // 3. lib/<abi>/*.so
+    let mut lib_files: Vec<(String, PathBuf, Option<String>)> = Vec::new();
+    for entry in WalkDir::new(lib_stage).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_file() {
+            let rel = entry.path().strip_prefix(lib_stage)?;
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            let zip_path = format!("lib/{rel_slash}");
+            let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
+            lib_files.push((zip_path, entry.path().to_path_buf(), known));
+        }
+    }
+    lib_files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (zp, p, h) in lib_files {
+        raw_entries.push((zp, p, false, h));
+    }
+
+    // 4. assets/** (DEFLATE-compressed; Android reads `shaders.ushader` sequentially via
+    // `AAssetManager::open` + `asset.buffer()` rather than mmap, so APK DEFLATE trims ~35%
+    // off the v4 LZ4 shader bundle while keeping prebuilt PlaybackEngine compatibility).
+    let mut asset_files: Vec<(String, PathBuf, bool, Option<String>)> = Vec::new();
+    for entry in WalkDir::new(assets_stage)
+        .into_iter()
+        .filter_map(|e| e.ok())
+    {
+        if entry.file_type().is_file() {
+            let rel = entry.path().strip_prefix(assets_stage)?;
+            let rel_slash = rel.to_string_lossy().replace('\\', "/");
+            let zip_path = format!("assets/{rel_slash}");
+            let is_stored = false;
+            let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
+            asset_files.push((zip_path, entry.path().to_path_buf(), is_stored, known));
+        }
+    }
+    asset_files.sort_by(|a, b| a.0.cmp(&b.0));
+    raw_entries.extend(asset_files);
+
+    // Resolve missing content hashes and raw file lengths in parallel.
+    let planned_files: Vec<PlannedApkFile> = raw_entries
+        .into_par_iter()
+        .map(|(zip_path, src_path, is_stored, known_hash)| {
+            let raw_len = fs::metadata(&src_path)
+                .with_context(|| format!("stat apk input {}", src_path.display()))?
+                .len();
+            let hash = match known_hash {
+                Some(h) => h,
+                None => hash_file_blake3(&src_path)?,
+            };
+            Ok(PlannedApkFile {
+                zip_path,
+                src_path,
+                is_stored,
+                desired: CachedZipEntry {
+                    hash,
+                    stored: is_stored,
+                },
+                raw_len,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
     let try_pack = |use_prev: bool| -> Result<(ApkPackStats, BTreeMap<String, CachedZipEntry>)> {
         let mut prev_zip = if use_prev
             && !prev_manifest.entries.is_empty()
@@ -684,7 +893,7 @@ pub fn package_apk_incremental(
 
         let base_file = File::open(base_apk)?;
         let mut base_zip = ZipArchive::new(base_file)?;
-        let out_file = File::create(&tmp_out)?;
+        let out_file = BufWriter::with_capacity(256 * 1024, File::create(&tmp_out)?);
         let mut writer = ZipWriter::new(out_file);
 
         // 1. Copy compiled resources.arsc and binary AndroidManifest.xml from aapt2 link output.
@@ -711,93 +920,112 @@ pub fn package_apk_incremental(
         let stored_opts =
             SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
 
-        // Collect all files to pack in deterministic sorted order.
-        let mut file_entries: Vec<(String, PathBuf, bool, Option<String>)> = Vec::new();
-
-        // 2. classes*.dex
-        let mut dex_files: Vec<PathBuf> = fs::read_dir(dex_dir)?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("dex"))
+        let can_raw_copy: Vec<bool> = planned_files
+            .iter()
+            .map(|entry| {
+                prev_zip.is_some()
+                    && prev_manifest.entries.get(&entry.zip_path) == Some(&entry.desired)
+            })
             .collect();
-        dex_files.sort();
-        for dex in dex_files {
-            if let Some(name) = dex.file_name().and_then(|n| n.to_str()) {
-                file_entries.push((name.to_string(), dex, false, None));
-            }
-        }
 
-        // 3. lib/<abi>/*.so
-        let mut lib_files: Vec<(String, PathBuf, Option<String>)> = Vec::new();
-        for entry in WalkDir::new(lib_stage).into_iter().filter_map(|e| e.ok()) {
-            if entry.file_type().is_file() {
-                let rel = entry.path().strip_prefix(lib_stage)?;
-                let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                let zip_path = format!("lib/{rel_slash}");
-                let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
-                lib_files.push((zip_path, entry.path().to_path_buf(), known));
+        // Process planned files in bounded-memory windows so entries needing compression run
+        // DEFLATE in parallel across CPU cores (LPT-ordered within each batch) while writing
+        // into the output archive in exact deterministic sorted order.
+        let mut cursor = 0usize;
+        while cursor < planned_files.len() {
+            let mut end = cursor;
+            let mut batch_compress_indices: Vec<usize> = Vec::new();
+            let mut batch_raw_bytes = 0u64;
+            while end < planned_files.len() {
+                if !can_raw_copy[end] {
+                    let file_len = planned_files[end].raw_len;
+                    if !batch_compress_indices.is_empty()
+                        && batch_raw_bytes.saturating_add(file_len) > APK_PARALLEL_BATCH_BYTES
+                    {
+                        break;
+                    }
+                    batch_compress_indices.push(end);
+                    batch_raw_bytes = batch_raw_bytes.saturating_add(file_len);
+                }
+                end += 1;
             }
-        }
-        lib_files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (zp, p, h) in lib_files {
-            file_entries.push((zp, p, false, h));
-        }
 
-        // 4. assets/** (DEFLATE-compressed; Android reads `shaders.ushader` sequentially via
-        // `AAssetManager::open` + `asset.buffer()` rather than mmap, so APK DEFLATE trims ~35%
-        // off the v4 LZ4 shader bundle while keeping prebuilt PlaybackEngine compatibility).
-        let mut asset_files: Vec<(String, PathBuf, bool, Option<String>)> = Vec::new();
-        for entry in WalkDir::new(assets_stage)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            if entry.file_type().is_file() {
-                let rel = entry.path().strip_prefix(assets_stage)?;
-                let rel_slash = rel.to_string_lossy().replace('\\', "/");
-                let zip_path = format!("assets/{rel_slash}");
-                let is_stored = false;
-                let known = known_stage_hashes.get(&zip_path).map(|r| r.hash.clone());
-                asset_files.push((zip_path, entry.path().to_path_buf(), is_stored, known));
-            }
-        }
-        asset_files.sort_by(|a, b| a.0.cmp(&b.0));
-        file_entries.extend(asset_files);
-
-        for (zip_path, src_path, is_stored, known_hash) in file_entries {
-            let hash = match known_hash {
-                Some(h) => h,
-                None => hash_file_blake3(&src_path)?,
-            };
-            let desired = CachedZipEntry {
-                hash,
-                stored: is_stored,
-            };
-            let mut copied_raw = false;
-            if prev_manifest.entries.get(&zip_path) == Some(&desired)
-                && let Some(ref mut pz) = prev_zip
-            {
-                let prev_entry = pz
-                    .by_name(&zip_path)
-                    .map_err(|_| anyhow::Error::new(RawCopyError(zip_path.clone())))?;
-                let prev_stored = prev_entry.compression() == CompressionMethod::Stored;
-                if prev_stored == is_stored {
-                    writer
-                        .raw_copy_file(prev_entry)
-                        .map_err(|_| anyhow::Error::new(RawCopyError(zip_path.clone())))?;
-                    copied_raw = true;
-                    stats.raw_copied += 1;
+            // Compress multi-file batches in parallel using ZipFileBuilder (LPT: largest first).
+            // Single files stream directly into ZipWriter without buffering the compressed blob.
+            let mut prepared_map: HashMap<usize, PreparedZipFile> = HashMap::new();
+            if batch_compress_indices.len() >= 2 {
+                batch_compress_indices.sort_by(|&a, &b| {
+                    planned_files[b]
+                        .raw_len
+                        .cmp(&planned_files[a].raw_len)
+                        .then_with(|| a.cmp(&b))
+                });
+                let prepared: Vec<Result<(usize, PreparedZipFile)>> = batch_compress_indices
+                    .into_par_iter()
+                    .map(|idx| {
+                        let entry = &planned_files[idx];
+                        let opts = if entry.is_stored {
+                            stored_opts
+                        } else {
+                            deflated
+                        };
+                        let mut builder = ZipFileBuilder::new(&entry.zip_path, opts)?;
+                        let bytes = fs::read(&entry.src_path).with_context(|| {
+                            format!("reading {} for apk zip", entry.src_path.display())
+                        })?;
+                        builder.write_all(&bytes)?;
+                        Ok((idx, builder.finish()?))
+                    })
+                    .collect();
+                prepared_map.reserve(prepared.len());
+                for item in prepared {
+                    let (idx, pf) = item?;
+                    prepared_map.insert(idx, pf);
                 }
             }
-            if !copied_raw {
-                let opts = if is_stored { stored_opts } else { deflated };
-                writer.start_file(&zip_path, opts)?;
-                let bytes = fs::read(&src_path)?;
-                writer.write_all(&bytes)?;
-                stats.recompressed += 1;
+
+            for idx in cursor..end {
+                let entry = &planned_files[idx];
+                if let Some(pf) = prepared_map.remove(&idx) {
+                    writer.add_prepared_file(pf)?;
+                    stats.recompressed += 1;
+                } else {
+                    let mut copied_raw = false;
+                    if can_raw_copy[idx]
+                        && let Some(ref mut pz) = prev_zip
+                    {
+                        let prev_entry = pz.by_name(&entry.zip_path).map_err(|_| {
+                            anyhow::Error::new(RawCopyError(entry.zip_path.clone()))
+                        })?;
+                        let prev_stored = prev_entry.compression() == CompressionMethod::Stored;
+                        if prev_stored == entry.is_stored {
+                            writer.raw_copy_file(prev_entry).map_err(|_| {
+                                anyhow::Error::new(RawCopyError(entry.zip_path.clone()))
+                            })?;
+                            copied_raw = true;
+                            stats.raw_copied += 1;
+                        }
+                    }
+                    if !copied_raw {
+                        let opts = if entry.is_stored {
+                            stored_opts
+                        } else {
+                            deflated
+                        };
+                        writer.start_file(&entry.zip_path, opts)?;
+                        let bytes = fs::read(&entry.src_path)?;
+                        writer.write_all(&bytes)?;
+                        stats.recompressed += 1;
+                    }
+                }
+                new_entries.insert(entry.zip_path.clone(), entry.desired.clone());
             }
-            new_entries.insert(zip_path, desired);
+
+            cursor = end;
         }
 
-        writer.finish()?;
+        let mut out_writer = writer.finish()?;
+        out_writer.flush()?;
         Ok((stats, new_entries))
     };
 
@@ -824,11 +1052,12 @@ pub fn package_apk_incremental(
         format!("renaming {} -> {}", tmp_out.display(), out_apk.display())
     })?;
 
-    // Persist unaligned APK & manifest for the next incremental build.
-    if out_apk != prev_unaligned_apk {
-        atomic_copy_file(out_apk, prev_unaligned_apk)?;
-    }
-    let archive_hash = hash_file_blake3(prev_unaligned_apk)?;
+    // Persist unaligned APK & manifest for the next incremental build (single-pass copy + hash).
+    let archive_hash = if out_apk != prev_unaligned_apk {
+        atomic_copy_file_and_hash(out_apk, prev_unaligned_apk)?
+    } else {
+        hash_file_blake3(prev_unaligned_apk)?
+    };
     let manifest = CachedZipManifest {
         format_version: APK_PACK_CACHE_FORMAT_VERSION,
         archive_hash,
@@ -1435,6 +1664,272 @@ mod tests {
             fp1, fp2,
             "editing embedded data/profiles/* must invalidate managed runtime fingerprint"
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn package_apk_incremental_parallel_matches_sequential_zip_byte_for_byte() {
+        let root = temp_test_dir("apk_parallel_det");
+        let base_apk = root.join("base.apk");
+        {
+            let f = File::create(&base_apk).unwrap();
+            let mut z = ZipWriter::new(f);
+            z.start_file(
+                "resources.arsc",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Stored),
+            )
+            .unwrap();
+            z.write_all(b"ARSC-TABLE-DATA").unwrap();
+            z.start_file(
+                "AndroidManifest.xml",
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            )
+            .unwrap();
+            z.write_all(b"BINARY-MANIFEST-DATA").unwrap();
+            z.finish().unwrap();
+        }
+        let dex_dir = root.join("dex");
+        let lib_stage = root.join("lib/arm64-v8a");
+        let assets_stage = root.join("assets/unbound");
+        fs::create_dir_all(&dex_dir).unwrap();
+        fs::create_dir_all(&lib_stage).unwrap();
+        fs::create_dir_all(&assets_stage).unwrap();
+        fs::write(dex_dir.join("classes.dex"), b"DEX035".repeat(2048)).unwrap();
+        fs::write(lib_stage.join("libunbound.so"), vec![0x42u8; 32 * 1024]).unwrap();
+        for i in 0..24usize {
+            let mut payload = Vec::with_capacity((i + 1) * 4096);
+            for j in 0..((i + 1) * 1024) {
+                payload.extend_from_slice(
+                    &((i as u32).wrapping_mul(31).wrapping_add(j as u32)).to_le_bytes(),
+                );
+            }
+            fs::write(assets_stage.join(format!("blob_{i:02}.bin")), &payload).unwrap();
+        }
+
+        // Run parallel packager twice independently; output must be byte-for-byte identical.
+        let out_a = root.join("out_a.apk");
+        let prev_a = root.join("cache_a/prev.apk");
+        let man_a = root.join("cache_a/prev.json");
+        let stats_a = package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &root.join("lib"),
+            &root.join("assets"),
+            &out_a,
+            &prev_a,
+            &man_a,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(stats_a.raw_copied, 0);
+        assert_eq!(stats_a.recompressed, 2 + 1 + 1 + 24);
+
+        let out_b = root.join("out_b.apk");
+        let prev_b = root.join("cache_b/prev.apk");
+        let man_b = root.join("cache_b/prev.json");
+        package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &root.join("lib"),
+            &root.join("assets"),
+            &out_b,
+            &prev_b,
+            &man_b,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+
+        let bytes_a = fs::read(&out_a).unwrap();
+        let bytes_b = fs::read(&out_b).unwrap();
+        assert_eq!(
+            bytes_a, bytes_b,
+            "parallel APK packaging must be byte-for-byte deterministic across runs"
+        );
+        // Verify single-pass copy+hash persisted an exact copy in `prev_a`.
+        assert_eq!(fs::read(&prev_a).unwrap(), bytes_a);
+
+        // Compare against a clean sequential ZipWriter reference.
+        let seq_apk = root.join("seq.apk");
+        {
+            let mut base_zip = ZipArchive::new(File::open(&base_apk).unwrap()).unwrap();
+            let mut z = ZipWriter::new(File::create(&seq_apk).unwrap());
+            for i in 0..base_zip.len() {
+                let mut e = base_zip.by_index(i).unwrap();
+                let name = e.name().unwrap().into_owned();
+                let method = if name == "resources.arsc" {
+                    CompressionMethod::Stored
+                } else {
+                    e.compression()
+                };
+                let mut data = Vec::new();
+                e.read_to_end(&mut data).unwrap();
+                z.start_file(
+                    &name,
+                    SimpleFileOptions::default().compression_method(method),
+                )
+                .unwrap();
+                z.write_all(&data).unwrap();
+            }
+            let deflated =
+                SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            z.start_file("classes.dex", deflated).unwrap();
+            z.write_all(&fs::read(dex_dir.join("classes.dex")).unwrap())
+                .unwrap();
+            z.start_file("lib/arm64-v8a/libunbound.so", deflated)
+                .unwrap();
+            z.write_all(&fs::read(lib_stage.join("libunbound.so")).unwrap())
+                .unwrap();
+            for i in 0..24usize {
+                let name = format!("assets/unbound/blob_{i:02}.bin");
+                z.start_file(&name, deflated).unwrap();
+                z.write_all(&fs::read(assets_stage.join(format!("blob_{i:02}.bin"))).unwrap())
+                    .unwrap();
+            }
+            z.finish().unwrap();
+        }
+        assert_eq!(
+            bytes_a,
+            fs::read(&seq_apk).unwrap(),
+            "parallel ZipFileBuilder APK must match sequential ZipWriter byte-for-byte"
+        );
+
+        // Mutate 4 scattered files and verify incremental build raw-copies the 22 unchanged
+        // entries and parallel-compresses the 4 modified entries to the exact same bytes as clean.
+        for i in [1usize, 7, 13, 21] {
+            fs::write(
+                assets_stage.join(format!("blob_{i:02}.bin")),
+                format!("modified-{i}").repeat(1024),
+            )
+            .unwrap();
+        }
+        let out_inc = root.join("out_inc.apk");
+        let stats_inc = package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &root.join("lib"),
+            &root.join("assets"),
+            &out_inc,
+            &prev_a,
+            &man_a,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(stats_inc.raw_copied, 1 + 1 + 20);
+        assert_eq!(stats_inc.recompressed, 2 + 4);
+
+        let out_clean = root.join("out_clean.apk");
+        package_apk_incremental(
+            &base_apk,
+            &dex_dir,
+            &root.join("lib"),
+            &root.join("assets"),
+            &out_clean,
+            &root.join("cache_c/prev.apk"),
+            &root.join("cache_c/prev.json"),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read(&out_inc).unwrap(),
+            fs::read(&out_clean).unwrap(),
+            "incremental mixed raw-copy + parallel DEFLATE must match clean build byte-for-byte"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn surgical_sync_parallel_commit_handles_many_files_deterministically() {
+        let root = temp_test_dir("surgical_parallel");
+        let mut sync1 = SurgicalSync::open(&root, ".manifest.json").unwrap();
+        for i in 0..64usize {
+            sync1
+                .add_bytes(
+                    &format!("dir_{}/file_{i:02}.dat", i % 8),
+                    format!("payload-v1-{i}").into_bytes(),
+                )
+                .unwrap();
+        }
+        let (s1, m1) = sync1.commit(&[]).unwrap();
+        assert_eq!(s1.written, 64);
+        assert_eq!(s1.unchanged, 0);
+        assert_eq!(m1.files.len(), 64);
+
+        let untouched_mtime = mtime_nanos(&fs::metadata(root.join("dir_0/file_00.dat")).unwrap());
+
+        // Mutate 12 scattered files, remove 8, add 6 new ones.
+        let mut sync2 = SurgicalSync::open(&root, ".manifest.json").unwrap();
+        for i in 0..56usize {
+            let payload = if i % 5 == 1 {
+                format!("payload-v2-{i}").into_bytes()
+            } else {
+                format!("payload-v1-{i}").into_bytes()
+            };
+            sync2
+                .add_bytes(&format!("dir_{}/file_{i:02}.dat", i % 8), payload)
+                .unwrap();
+        }
+        for i in 64..70usize {
+            sync2
+                .add_bytes(
+                    &format!("dir_new/file_{i:02}.dat"),
+                    format!("new-{i}").into_bytes(),
+                )
+                .unwrap();
+        }
+        let (s2, m2) = sync2.commit(&[]).unwrap();
+        let mutated_count = (0..56usize).filter(|i| i % 5 == 1).count();
+        assert_eq!(s2.written, mutated_count + 6);
+        assert_eq!(s2.unchanged, 56 - mutated_count);
+        assert_eq!(s2.removed, 8);
+        assert_eq!(m2.files.len(), 62);
+        assert_eq!(
+            mtime_nanos(&fs::metadata(root.join("dir_0/file_00.dat")).unwrap()),
+            untouched_mtime
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("dir_1/file_01.dat")).unwrap(),
+            "payload-v2-1"
+        );
+        assert!(!root.join("dir_0/file_64.dat").exists());
+        assert!(root.join("dir_new/file_69.dat").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn udoc_cache_entry_preserves_serialized_class_ids_and_invalidates_on_version_mismatch() {
+        let root = temp_test_dir("udoc_class_ids");
+        let key = udoc_cache_key("scene", "Assets/Main.unity", "src-hash-1");
+        let meta = UdocCacheEntryMeta {
+            format_version: UDOC_CACHE_FORMAT_VERSION,
+            udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+            binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+            deps: Vec::new(),
+            produced_udoc: false,
+            udoc_hash: None,
+            prefab_root_id: 0,
+            prefab_root_name: None,
+            class_ids: vec![1, 4, 20, 54, 154, 218],
+        };
+        store_udoc_cache_entry(&root, &key, &meta, None).unwrap();
+
+        let hit = load_udoc_cache_hit(&root, &key, &HashMap::new())
+            .expect("expected cache hit for matching UDOC_CACHE_FORMAT_VERSION");
+        assert_eq!(hit.meta.class_ids, vec![1, 4, 20, 54, 154, 218]);
+
+        // Control: stale format_version must miss cache.
+        let stale_meta = UdocCacheEntryMeta {
+            format_version: UDOC_CACHE_FORMAT_VERSION - 1,
+            ..meta
+        };
+        atomic_write_bytes(
+            &root.join(format!("{key}.meta.json")),
+            &serde_json::to_vec(&stale_meta).unwrap(),
+        )
+        .unwrap();
+        assert!(load_udoc_cache_hit(&root, &key, &HashMap::new()).is_none());
 
         let _ = fs::remove_dir_all(&root);
     }
