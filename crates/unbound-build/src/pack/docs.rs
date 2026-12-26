@@ -282,15 +282,22 @@ mod tests {
         .unwrap();
         assert_eq!(read_yaml_first_file_id(&custom), -42);
 
-        // Control: binary serialized files return 0 without scanning as YAML.
+        // Control: binary serialized files return 0 without scanning as YAML, even when the payload
+        // after `data_offset` contains a decoy YAML document header.
         let binary = dir.join("Binary.asset");
-        let mut bin_bytes = vec![0u8; 64];
-        // SerializedFile v22 big-endian header: version=22 at bytes 8..12, file_size=64 at 4..8,
-        // metadata_size=16 at 0..4, data_offset=48 at 12..16.
-        bin_bytes[0..4].copy_from_slice(&16u32.to_be_bytes());
-        bin_bytes[4..8].copy_from_slice(&64u32.to_be_bytes());
+        let decoy = b"\n--- !u!21 &2100000\nMaterial:\n";
+        let total_len = 48 + decoy.len();
+        let mut bin_bytes = vec![0u8; total_len];
+        // SerializedFile v22 big-endian header: version=22 at bytes 8..12,
+        // 64-bit file_size at 24..32, 64-bit data_offset=48 at 32..40.
         bin_bytes[8..12].copy_from_slice(&22u32.to_be_bytes());
-        bin_bytes[12..16].copy_from_slice(&48u32.to_be_bytes());
+        bin_bytes[24..32].copy_from_slice(&(total_len as u64).to_be_bytes());
+        bin_bytes[32..40].copy_from_slice(&48u64.to_be_bytes());
+        bin_bytes[48..].copy_from_slice(decoy);
+        assert!(unbound_bundle::serialized::looks_like_binary_header(
+            &bin_bytes[..64.min(bin_bytes.len())],
+            bin_bytes.len() as u64,
+        ));
         fs::write(&binary, &bin_bytes).unwrap();
         assert_eq!(read_yaml_first_file_id(&binary), 0);
 
