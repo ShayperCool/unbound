@@ -3556,6 +3556,41 @@ fn build_coreclr_host_properties(
     (props, invalid_heap_override, invalid_conserve_override)
 }
 
+/// Default `DOTNET_*` process environment variables applied on Android before CoreCLR starts.
+///
+/// - `DOTNET_EnableDiagnostics=0`: disables the diagnostic IPC pipe / thread on mobile.
+/// - `DOTNET_TC_QuickJitForLoops=0`: compiles hot loop methods directly to Tier-1 optimized code
+///   on first invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
+/// - `DOTNET_TieredPGO=0`: disables dynamic Tiered PGO instrumentation/profile tables on mobile
+///   unless the user overrides `DOTNET_TieredPGO` explicitly, cutting JIT code-page & profile RAM.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const DEFAULT_ANDROID_DOTNET_ENV_VARS: &[(&std::ffi::CStr, &std::ffi::CStr)] = &[
+    (c"DOTNET_EnableDiagnostics", c"0"),
+    (c"DOTNET_TC_QuickJitForLoops", c"0"),
+    (c"DOTNET_TieredPGO", c"0"),
+];
+
+/// Resolves effective Android `DOTNET_*` process environment values with no-overwrite semantics
+/// (matching `libc::setenv(key, value, 0)`): unset keys receive their mobile default from
+/// [`DEFAULT_ANDROID_DOTNET_ENV_VARS`], while any explicit user override already present in the
+/// environment is preserved verbatim.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn resolve_android_dotnet_process_env<'a, F>(existing_env: F) -> Vec<(&'static str, String)>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    DEFAULT_ANDROID_DOTNET_ENV_VARS
+        .iter()
+        .map(|(k, default_v)| {
+            let key = k.to_str().expect("ASCII DOTNET env key");
+            let val = existing_env(key)
+                .unwrap_or_else(|| default_v.to_str().expect("ASCII DOTNET env default"))
+                .to_string();
+            (key, val)
+        })
+        .collect()
+}
+
 #[cfg(target_os = "android")]
 mod android_coreclr {
     use super::*;
@@ -4020,13 +4055,9 @@ mod android_coreclr {
     pub fn configure_android_process_env(app: &AndroidApp) {
         configure_android_tls_certs();
         unsafe {
-            libc::setenv(c"DOTNET_EnableDiagnostics".as_ptr(), c"0".as_ptr(), 0);
-            // Compile hot methods containing loops directly to Tier-1 optimized code on first
-            // invocation so physics/simulation update loops do not stall in Tier-0 QuickJIT.
-            libc::setenv(c"DOTNET_TC_QuickJitForLoops".as_ptr(), c"0".as_ptr(), 0);
-            // Disable dynamic Tiered PGO instrumentation/profile tables on mobile unless the
-            // user overrides `DOTNET_TieredPGO` explicitly, cutting JIT code-page and profile RAM.
-            libc::setenv(c"DOTNET_TieredPGO".as_ptr(), c"0".as_ptr(), 0);
+            for (key, value) in DEFAULT_ANDROID_DOTNET_ENV_VARS {
+                libc::setenv(key.as_ptr(), value.as_ptr(), 0);
+            }
         }
         let native_dir = detect_native_lib_dir()
             .map(|p| {
@@ -6585,6 +6616,123 @@ InputManager:
                 "invalid value `{bad}` must fall back to default 25%"
             );
         }
+    }
+
+    #[test]
+    fn android_dotnet_tiered_pgo_and_gc_ram_defaults_respect_explicit_user_overrides() {
+        let find = |entries: &[(&str, String)], key: &str| -> Option<String> {
+            entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+
+        // 1. Defaults (no explicit overrides): DOTNET_TieredPGO=0, DOTNET_TC_QuickJitForLoops=0,
+        //    DOTNET_EnableDiagnostics=0, System.GC.ConserveMemory=9, System.GC.HeapHardLimitPercent=25.
+        let default_env = resolve_android_dotnet_process_env(|_| None);
+        assert_eq!(
+            find(&default_env, "DOTNET_TieredPGO").as_deref(),
+            Some("0"),
+            "Android must disable dynamic Tiered PGO by default to bound JIT RAM"
+        );
+        assert_eq!(
+            find(&default_env, "DOTNET_TC_QuickJitForLoops").as_deref(),
+            Some("0"),
+            "Android must disable Tier-0 QuickJIT for loops by default"
+        );
+        assert_eq!(
+            find(&default_env, "DOTNET_EnableDiagnostics").as_deref(),
+            Some("0"),
+            "Android must disable diagnostics IPC by default"
+        );
+
+        let (default_props, invalid_heap, invalid_conserve) =
+            build_coreclr_host_properties("tpa".into(), "/managed", "/native".into(), None, None);
+        assert!(!invalid_heap && !invalid_conserve);
+        assert_eq!(
+            find(&default_props, "System.GC.ConserveMemory").as_deref(),
+            Some("9"),
+            "Android must default System.GC.ConserveMemory to 9"
+        );
+        assert_eq!(
+            find(&default_props, "System.GC.HeapHardLimitPercent").as_deref(),
+            Some("25"),
+            "Android must default System.GC.HeapHardLimitPercent to 25"
+        );
+
+        // 2. Explicit user overrides must be preserved verbatim (matching setenv overwrite=0
+        //    and explicit UNBOUND_GC_* overrides).
+        let overridden_env = resolve_android_dotnet_process_env(|key| match key {
+            "DOTNET_TieredPGO" => Some("1"),
+            "DOTNET_TC_QuickJitForLoops" => Some("1"),
+            "DOTNET_EnableDiagnostics" => Some("1"),
+            _ => None,
+        });
+        assert_eq!(
+            find(&overridden_env, "DOTNET_TieredPGO").as_deref(),
+            Some("1"),
+            "explicit user DOTNET_TieredPGO=1 override must not be clobbered"
+        );
+        assert_eq!(
+            find(&overridden_env, "DOTNET_TC_QuickJitForLoops").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            find(&overridden_env, "DOTNET_EnableDiagnostics").as_deref(),
+            Some("1")
+        );
+
+        // Partial override: overriding only DOTNET_TieredPGO leaves sibling defaults intact.
+        let partial_env = resolve_android_dotnet_process_env(|key| match key {
+            "DOTNET_TieredPGO" => Some("1"),
+            _ => None,
+        });
+        assert_eq!(find(&partial_env, "DOTNET_TieredPGO").as_deref(), Some("1"));
+        assert_eq!(
+            find(&partial_env, "DOTNET_TC_QuickJitForLoops").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            find(&partial_env, "DOTNET_EnableDiagnostics").as_deref(),
+            Some("0")
+        );
+
+        let (overridden_props, invalid_heap, invalid_conserve) = build_coreclr_host_properties(
+            "tpa".into(),
+            "/managed",
+            "/native".into(),
+            Some("50"),
+            Some("3"),
+        );
+        assert!(!invalid_heap && !invalid_conserve);
+        assert_eq!(
+            find(&overridden_props, "System.GC.ConserveMemory").as_deref(),
+            Some("3"),
+            "explicit user ConserveMemory override must apply"
+        );
+        assert_eq!(
+            find(&overridden_props, "System.GC.HeapHardLimitPercent").as_deref(),
+            Some("50"),
+            "explicit user HeapHardLimitPercent override must apply"
+        );
+
+        let (disabled_heap_props, invalid_heap, invalid_conserve) = build_coreclr_host_properties(
+            "tpa".into(),
+            "/managed",
+            "/native".into(),
+            Some("off"),
+            Some("0"),
+        );
+        assert!(!invalid_heap && !invalid_conserve);
+        assert_eq!(
+            find(&disabled_heap_props, "System.GC.ConserveMemory").as_deref(),
+            Some("0")
+        );
+        assert_eq!(
+            find(&disabled_heap_props, "System.GC.HeapHardLimitPercent"),
+            None,
+            "explicit HeapHardLimitPercent=off opt-out must omit the property"
+        );
     }
 
     #[test]
