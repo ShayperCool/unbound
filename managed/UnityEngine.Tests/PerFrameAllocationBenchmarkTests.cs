@@ -504,6 +504,15 @@ namespace UnityEngine.Tests
                 var keys = new byte[64];
                 fixed (byte* pKeys = keys)
                 {
+                    // Finish pending Gen2 collections and finalizers before warmup so unloaded
+                    // collectible AssemblyLoadContexts and Gen2 ArrayPool trims flush before
+                    // warmup rather than right before frame 0 of the steady-state measurement.
+                    for (int g = 0; g < 2; g++)
+                    {
+                        GC.Collect();
+                        GC.WaitForPendingFinalizers();
+                    }
+
                     for (int i = 0; i < 40; i++)
                     {
                         var input = new FrameInput
@@ -521,11 +530,6 @@ namespace UnityEngine.Tests
                         PlayerLoopDriver.Tick(&input);
                     }
 
-                    for (int g = 0; g < 2; g++)
-                    {
-                        GC.Collect();
-                        GC.WaitForPendingFinalizers();
-                    }
                     EmptyAllocationContext();
 
                     const int SteadyFrames = 200;
