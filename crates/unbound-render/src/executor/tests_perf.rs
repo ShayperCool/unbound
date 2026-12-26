@@ -949,6 +949,8 @@ fn bench_renderer_hotpath_1000_draws_breakdown() {
         } else {
             None
         };
+        #[cfg(not(target_os = "macos"))]
+        let _ = disable_metal_wait;
 
         let staging_allocs_before = renderer.batch.staging_ring.allocations();
         let mut total_upload_ns = 0u128;
@@ -2204,7 +2206,8 @@ fn hotpath_zero_alloc_struct_sizes_and_cleanup_regression() {
     };
     let scene = setup_stress_scene(&mut renderer, "zeroalloc");
 
-    // Warm up 6 frames.
+    // Warm up 6 frames. Wait for GPU completion per frame to model swapchain-paced rendering
+    // deterministically on asynchronous backends (Vulkan) without unbounded in-flight growth.
     for f in 0..6u32 {
         for (idx, &mh) in scene.skinned_meshes.iter().enumerate() {
             renderer.apply(Upload::UploadMeshDeformed {
@@ -2216,6 +2219,10 @@ fn hotpath_zero_alloc_struct_sizes_and_cleanup_regression() {
         }
         let batch = build_urp_frame(&scene, f, 200, 100, 50, 32, 40, true);
         renderer.execute(batch);
+        let _ = renderer
+            .gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely());
     }
 
     // Steady-state check: 0 new staging allocations, 0 new program texture bind groups,
@@ -2237,6 +2244,10 @@ fn hotpath_zero_alloc_struct_sizes_and_cleanup_regression() {
         }
         let batch = build_urp_frame(&scene, 100 + f, 200, 100, 50, 32, 40, true);
         renderer.execute(batch);
+        let _ = renderer
+            .gpu
+            .device
+            .poll(wgpu::PollType::wait_indefinitely());
     }
 
     assert_eq!(
