@@ -4,7 +4,7 @@ use super::*;
 
 /// Depth/stencil attachment store/read-only policy chosen per `Op::Pass`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DepthPolicy {
+pub(super) enum DepthPolicy {
     /// Preserve depth/stencil in DRAM for later passes or future frames.
     Store,
     /// Depth/stencil is provably overwritten before any reader or its RT is released mid-frame:
@@ -17,15 +17,15 @@ enum DepthPolicy {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PassAttachmentPolicy {
-    depth: DepthPolicy,
+pub(super) struct PassAttachmentPolicy {
+    pub(super) depth: DepthPolicy,
     /// Bitmask of color slots (`0` = primary, `1..8` = extra `0..7`) whose MSAA attachment uses
     /// `StoreOp::Discard` alongside `resolve_target: Some(...)`.
-    msaa_discard_mask: u8,
+    pub(super) msaa_discard_mask: u8,
     /// Bitmask of color slots (`0..8`) whose MSAA discard happens at `EndFrame` on a persistent
     /// target (not released or overwritten in-batch), so `discarded_msaa` must record it for
     /// cross-frame `LoadOp::Load` seeding safety.
-    msaa_mark_discarded_mask: u8,
+    pub(super) msaa_mark_discarded_mask: u8,
 }
 
 impl Default for PassAttachmentPolicy {
@@ -697,18 +697,29 @@ impl UnityRenderer {
     }
 
     /// Computes depth/stencil (`Store` / `Discard` / `ReadOnly`) and MSAA color `StoreOp::Discard`
-    /// policies for every op in `passes` without heap allocations for typical frame sizes (`<= 64`
-    /// ops).
-    fn analyze_attachment_policies(
+    /// policies for every op in `passes` in a single reverse linear pass (`O(P * A)`), reusing
+    /// caller-owned scratch maps so steady-state frames perform zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn analyze_attachment_policies(
         passes: &[Op],
         closing_frame: bool,
         depth_sampled: &HashSet<wgpu::Texture>,
         released_depth: &HashSet<wgpu::Texture>,
         released_msaa: &HashSet<wgpu::Texture>,
+        depth_next: &mut rustc_hash::FxHashMap<wgpu::Texture, DepthNextUse>,
+        msaa_next: &mut rustc_hash::FxHashMap<wgpu::Texture, MsaaNextUse>,
         out: &mut [PassAttachmentPolicy],
     ) {
         debug_assert_eq!(passes.len(), out.len());
-        let analyze_msaa = |idx: usize,
+        depth_next.clear();
+        msaa_next.clear();
+
+        let mut next_async_readback: Option<usize> = None;
+        let mut next_shader_reader: Option<usize> = None;
+
+        #[allow(clippy::too_many_arguments)]
+        let analyze_msaa = |msaa_next: &rustc_hash::FxHashMap<wgpu::Texture, MsaaNextUse>,
+                            next_async_readback: Option<usize>,
                             msaa_view: &wgpu::TextureView,
                             resolve_view: Option<&wgpu::TextureView>,
                             format: wgpu::TextureFormat,
@@ -724,69 +735,26 @@ impl UnityRenderer {
                 return (false, false);
             }
             let msaa_tex = msaa_view.texture();
-            let mut read_before_overwrite = false;
-            let mut overwritten_in_batch = false;
-            for later in &passes[idx + 1..] {
-                match later {
-                    Op::Copy(c) if c.source == *msaa_tex => {
-                        read_before_overwrite = true;
-                        break;
-                    }
-                    Op::AsyncReadback(Some(_)) => {
-                        read_before_overwrite = true;
-                        break;
-                    }
-                    Op::SelectionOutline(o) if o.dst_view.texture() == msaa_tex => {
-                        read_before_overwrite = true;
-                        break;
-                    }
-                    Op::Pass(next) => {
-                        let mut matched_clear = false;
-                        let mut matched_load = false;
-                        if let Some(cv) = next.target.color.as_ref()
-                            && cv.texture() == msaa_tex
-                        {
-                            if cv == msaa_view
-                                && next.target.depth_slice == depth_slice
-                                && matches!(next.color_load, wgpu::LoadOp::Clear(_))
-                            {
-                                matched_clear = true;
-                            } else {
-                                matched_load = true;
-                            }
-                        }
-                        if !matched_load {
-                            for (k, e) in next.target.extra.iter().enumerate() {
-                                if e.color.texture() == msaa_tex {
-                                    let load = next
-                                        .extra_color_loads
-                                        .get(k)
-                                        .copied()
-                                        .unwrap_or(next.color_load);
-                                    if &e.color == msaa_view
-                                        && e.depth_slice == depth_slice
-                                        && matches!(load, wgpu::LoadOp::Clear(_))
-                                    {
-                                        matched_clear = true;
-                                    } else {
-                                        matched_load = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if matched_load {
-                            read_before_overwrite = true;
-                            break;
-                        }
-                        if matched_clear {
-                            overwritten_in_batch = true;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
+            if msaa_tex.sample_count() <= 1 {
+                return (false, false);
             }
+            let (read_before_overwrite, overwritten_in_batch) = match msaa_next.get(msaa_tex) {
+                Some(MsaaNextUse::Clear {
+                    op_idx,
+                    view,
+                    depth_slice: clear_ds,
+                }) => {
+                    if next_async_readback.is_some_and(|ja| ja < *op_idx) {
+                        (true, false)
+                    } else if view == msaa_view && *clear_ds == depth_slice {
+                        (false, true)
+                    } else {
+                        (true, false)
+                    }
+                }
+                Some(MsaaNextUse::Read(_)) => (true, false),
+                None => (next_async_readback.is_some(), false),
+            };
             if read_before_overwrite {
                 return (false, false);
             }
@@ -809,7 +777,57 @@ impl UnityRenderer {
             (false, false)
         };
 
-        for (idx, op) in passes.iter().enumerate() {
+        let record_msaa_slot =
+            |msaa_next: &mut rustc_hash::FxHashMap<wgpu::Texture, MsaaNextUse>,
+             idx: usize,
+             cv: &wgpu::TextureView,
+             depth_slice: Option<u32>,
+             load: wgpu::LoadOp<wgpu::Color>| {
+                let tex = cv.texture();
+                if tex.sample_count() <= 1 {
+                    return;
+                }
+                let is_clear = matches!(load, wgpu::LoadOp::Clear(_));
+                if let Some(existing) = msaa_next.get_mut(tex) {
+                    match existing {
+                        MsaaNextUse::Read(prev_idx) if *prev_idx == idx => return,
+                        MsaaNextUse::Clear {
+                            op_idx,
+                            view,
+                            depth_slice: prev_ds,
+                        } if *op_idx == idx => {
+                            if !is_clear || view != cv || *prev_ds != depth_slice {
+                                *existing = MsaaNextUse::Read(idx);
+                            }
+                            return;
+                        }
+                        _ => {
+                            *existing = if is_clear {
+                                MsaaNextUse::Clear {
+                                    op_idx: idx,
+                                    view: cv.clone(),
+                                    depth_slice,
+                                }
+                            } else {
+                                MsaaNextUse::Read(idx)
+                            };
+                            return;
+                        }
+                    }
+                }
+                let entry = if is_clear {
+                    MsaaNextUse::Clear {
+                        op_idx: idx,
+                        view: cv.clone(),
+                        depth_slice,
+                    }
+                } else {
+                    MsaaNextUse::Read(idx)
+                };
+                msaa_next.insert(tex.clone(), entry);
+            };
+
+        for (idx, op) in passes.iter().enumerate().rev() {
             let mut policy = PassAttachmentPolicy::default();
             match op {
                 Op::Pass(p) => {
@@ -824,69 +842,28 @@ impl UnityRenderer {
                             let depth_tex = depth_view.texture();
                             let sampled_by_shader =
                                 !p.target.screen && depth_sampled.contains(depth_tex);
-                            let mut read_before_overwrite = false;
-                            let mut overwritten_in_batch = false;
-                            for later in &passes[idx + 1..] {
-                                match later {
-                                    Op::DepthCopy(c) if c.depth.texture() == depth_tex => {
-                                        read_before_overwrite = true;
-                                        break;
-                                    }
-                                    Op::DepthBlit(b) if b.source.texture() == depth_tex => {
-                                        read_before_overwrite = true;
-                                        break;
-                                    }
-                                    Op::DepthBlit(b) if b.destination.texture() == depth_tex => {
-                                        if &b.destination == depth_view
-                                            && !b.format.has_stencil_aspect()
+                            let j_async = next_async_readback;
+                            let j_shader = if sampled_by_shader {
+                                next_shader_reader
+                            } else {
+                                None
+                            };
+                            let (read_before_overwrite, overwritten_in_batch) =
+                                match depth_next.get(depth_tex) {
+                                    Some(DepthNextUse::Overwrite { op_idx, view }) => {
+                                        if j_async.is_some_and(|ja| ja < *op_idx)
+                                            || j_shader.is_some_and(|js| js < *op_idx)
                                         {
-                                            overwritten_in_batch = true;
+                                            (true, false)
+                                        } else if view == depth_view {
+                                            (false, true)
                                         } else {
-                                            read_before_overwrite = true;
-                                        }
-                                        break;
-                                    }
-                                    Op::Copy(c) if c.source == *depth_tex => {
-                                        read_before_overwrite = true;
-                                        break;
-                                    }
-                                    Op::Mips(t, ..) if t == depth_tex => {
-                                        read_before_overwrite = true;
-                                        break;
-                                    }
-                                    Op::AsyncReadback(Some(_)) => {
-                                        read_before_overwrite = true;
-                                        break;
-                                    }
-                                    Op::Dispatch(_) if sampled_by_shader => {
-                                        read_before_overwrite = true;
-                                        break;
-                                    }
-                                    Op::Pass(next) => {
-                                        if next.target.depth.as_ref() == Some(depth_view)
-                                            && next.depth_clear.is_some()
-                                        {
-                                            overwritten_in_batch = true;
-                                            break;
-                                        }
-                                        if next
-                                            .target
-                                            .depth
-                                            .as_ref()
-                                            .is_some_and(|v| v.texture() == depth_tex)
-                                        {
-                                            read_before_overwrite = true;
-                                            break;
-                                        }
-                                        if sampled_by_shader && Self::pass_has_drawable_items(next)
-                                        {
-                                            read_before_overwrite = true;
-                                            break;
+                                            (true, false)
                                         }
                                     }
-                                    _ => {}
-                                }
-                            }
+                                    Some(DepthNextUse::Read) => (true, false),
+                                    None => (j_async.is_some() || j_shader.is_some(), false),
+                                };
                             if !read_before_overwrite
                                 && (overwritten_in_batch
                                     || (!p.target.screen && released_depth.contains(depth_tex)))
@@ -908,7 +885,8 @@ impl UnityRenderer {
                     // 2. MSAA color attachment `StoreOp::Discard` policy (slots 0..8).
                     if let (Some(view), Some(format)) = (p.target.color.as_ref(), p.target.format) {
                         let (discard, mark) = analyze_msaa(
-                            idx,
+                            msaa_next,
+                            next_async_readback,
                             view,
                             p.target.resolve.as_ref(),
                             format,
@@ -929,7 +907,8 @@ impl UnityRenderer {
                             break;
                         }
                         let (discard, mark) = analyze_msaa(
-                            idx,
+                            msaa_next,
+                            next_async_readback,
                             &e.color,
                             e.resolve.as_ref(),
                             e.format,
@@ -945,10 +924,34 @@ impl UnityRenderer {
                             policy.msaa_mark_discarded_mask |= 1u8 << (k + 1);
                         }
                     }
+
+                    // Update reverse-pass lookahead state for earlier ops in `passes[..idx]`.
+                    if let Some(dv) = p.target.depth.as_ref() {
+                        let entry = if p.depth_clear.is_some() {
+                            DepthNextUse::Overwrite {
+                                op_idx: idx,
+                                view: dv.clone(),
+                            }
+                        } else {
+                            DepthNextUse::Read
+                        };
+                        depth_next.insert(dv.texture().clone(), entry);
+                    }
+                    if Self::pass_has_drawable_items(p) {
+                        next_shader_reader = Some(idx);
+                    }
+                    if let Some(cv) = p.target.color.as_ref() {
+                        record_msaa_slot(msaa_next, idx, cv, p.target.depth_slice, p.color_load);
+                    }
+                    for (k, e) in p.target.extra.iter().enumerate() {
+                        let load = p.extra_color_loads.get(k).copied().unwrap_or(p.color_load);
+                        record_msaa_slot(msaa_next, idx, &e.color, e.depth_slice, load);
+                    }
                 }
                 Op::SelectionOutline(o) => {
                     let (discard, mark) = analyze_msaa(
-                        idx,
+                        msaa_next,
+                        next_async_readback,
                         &o.dst_view,
                         o.resolve_view.as_ref(),
                         o.format,
@@ -963,11 +966,76 @@ impl UnityRenderer {
                     if mark {
                         policy.msaa_mark_discarded_mask |= 1u8 << 0;
                     }
+                    let tex = o.dst_view.texture();
+                    if tex.sample_count() > 1 {
+                        msaa_next.insert(tex.clone(), MsaaNextUse::Read(idx));
+                    }
+                }
+                Op::DepthCopy(c) => {
+                    depth_next.insert(c.depth.texture().clone(), DepthNextUse::Read);
+                }
+                Op::DepthBlit(b) => {
+                    let dst_entry = if !b.format.has_stencil_aspect() {
+                        DepthNextUse::Overwrite {
+                            op_idx: idx,
+                            view: b.destination.clone(),
+                        }
+                    } else {
+                        DepthNextUse::Read
+                    };
+                    depth_next.insert(b.destination.texture().clone(), dst_entry);
+                    // Source read precedes destination overwrite (self-copy reads source).
+                    depth_next.insert(b.source.texture().clone(), DepthNextUse::Read);
+                }
+                Op::Copy(c) => {
+                    depth_next.insert(c.source.clone(), DepthNextUse::Read);
+                    if c.source.sample_count() > 1 {
+                        msaa_next.insert(c.source.clone(), MsaaNextUse::Read(idx));
+                    }
+                }
+                Op::Mips(t, ..) => {
+                    depth_next.insert(t.clone(), DepthNextUse::Read);
+                }
+                Op::AsyncReadback(Some(_)) => {
+                    next_async_readback = Some(idx);
+                }
+                Op::Dispatch(_) => {
+                    next_shader_reader = Some(idx);
                 }
                 _ => {}
             }
             out[idx] = policy;
         }
+
+        // Release refcounted GPU texture/view clones while keeping map capacity warm.
+        depth_next.clear();
+        msaa_next.clear();
+    }
+
+    /// Returns any unused mapped staging chunks and recycles `passes` when an encode batch turns
+    /// out to have no GPU work to submit.
+    fn discard_empty_batch(&mut self, passes: Vec<Op>) {
+        for dc in self.batch.pre_stage_direct_chunks.drain(..) {
+            self.batch.staging_ring.return_mapped_unused(dc.chunk);
+        }
+        self.batch.pre_stage_direct_targets.clear();
+        self.batch.pre_stage_direct_bytes = 0;
+        let mut upload = self.shaders.compiled.take_mapped_upload();
+        for (buf, sz, frame) in upload.unused_mapped.drain(..) {
+            self.batch
+                .staging_ring
+                .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, frame));
+        }
+        for chunk in upload.chunks {
+            self.batch
+                .staging_ring
+                .recycle(staging::AcquiredChunk::from_parts(
+                    chunk.buffer,
+                    chunk.size,
+                    chunk.last_used_frame,
+                ));
+        }
+        self.recycle_passes_scratch(passes);
     }
 
     /// Uploads the planned uniforms and staged writes through [`StagingRing`], encodes the passes
@@ -986,27 +1054,7 @@ impl UnityRenderer {
             && self.batch.pre_stage_direct_copies.is_empty()
             && self.batch.pre_stage_mesh_copies.is_empty()
         {
-            for dc in self.batch.pre_stage_direct_chunks.drain(..) {
-                self.batch.staging_ring.return_mapped_unused(dc.chunk);
-            }
-            self.batch.pre_stage_direct_targets.clear();
-            self.batch.pre_stage_direct_bytes = 0;
-            let mut upload = self.shaders.compiled.take_mapped_upload();
-            for (buf, sz, frame) in upload.unused_mapped.drain(..) {
-                self.batch
-                    .staging_ring
-                    .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, frame));
-            }
-            for chunk in upload.chunks {
-                self.batch
-                    .staging_ring
-                    .recycle(staging::AcquiredChunk::from_parts(
-                        chunk.buffer,
-                        chunk.size,
-                        chunk.last_used_frame,
-                    ));
-            }
-            self.recycle_passes_scratch(passes);
+            self.discard_empty_batch(passes);
             return false;
         }
         if !self.frame.frame_debug_active {
@@ -1103,27 +1151,7 @@ impl UnityRenderer {
             && self.batch.pre_stage_mesh_copies.is_empty()
             && !closing_frame
         {
-            for dc in self.batch.pre_stage_direct_chunks.drain(..) {
-                self.batch.staging_ring.return_mapped_unused(dc.chunk);
-            }
-            self.batch.pre_stage_direct_targets.clear();
-            self.batch.pre_stage_direct_bytes = 0;
-            let mut upload = self.shaders.compiled.take_mapped_upload();
-            for (buf, sz, frame) in upload.unused_mapped.drain(..) {
-                self.batch
-                    .staging_ring
-                    .return_mapped_unused(staging::AcquiredChunk::from_parts(buf, sz, frame));
-            }
-            for chunk in upload.chunks {
-                self.batch
-                    .staging_ring
-                    .recycle(staging::AcquiredChunk::from_parts(
-                        chunk.buffer,
-                        chunk.size,
-                        chunk.last_used_frame,
-                    ));
-            }
-            self.recycle_passes_scratch(passes);
+            self.discard_empty_batch(passes);
             return false;
         }
         let mut policy_stack = [PassAttachmentPolicy::default(); 64];
@@ -1140,6 +1168,8 @@ impl UnityRenderer {
             &self.shaders.depth_textures_sampled,
             &self.batch.released_depth_textures,
             &self.batch.released_msaa_textures,
+            &mut self.batch.policy_depth_next,
+            &mut self.batch.policy_msaa_next,
             policies,
         );
         let device = self.gpu.device.clone();

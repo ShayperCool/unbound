@@ -516,6 +516,8 @@ impl UnityRenderer {
                 pending_texture_storage: Default::default(),
                 released_depth_textures: Default::default(),
                 released_msaa_textures: Default::default(),
+                policy_depth_next: Default::default(),
+                policy_msaa_next: Default::default(),
                 pending_buffer_handles: Default::default(),
                 last_pending_buffer: 0,
                 last_indirect_args: None,

@@ -1431,17 +1431,19 @@ fn in_pass_partial_depth_clear_preserves_color_and_restores_scissor_state() {
     let mat_blue_stencil7 = 285;
 
     renderer.apply(Upload::UploadTexture(rt, make_rt(16, 16, 24, 1, false)));
-    // Near quad covers the full RT at z = 0.2.
+    let z_near = clip_z(&renderer, 0.2);
+    let z_far = clip_z(&renderer, 0.8);
+    // Near quad covers the full RT at logical depth 0.2.
     renderer.apply(Upload::UploadMesh(
         mesh_near,
-        quad_mesh(-1.0, 1.0, -1.0, 1.0, 0.2),
+        quad_mesh(-1.0, 1.0, -1.0, 1.0, z_near),
     ));
-    // Far quad covers only the right half at z = 0.8 (passes ZTest LEqual AND Stencil Eq 7 ONLY
-    // if the in-pass clear reset both depth and stencil across the full viewport outside the
-    // earlier left-half scissor rect).
+    // Far quad covers only the right half at logical depth 0.8 (passes ZTest LEqual AND
+    // Stencil Eq 7 ONLY if the in-pass clear reset both depth and stencil across the full
+    // viewport outside the earlier left-half scissor rect).
     renderer.apply(Upload::UploadMesh(
         mesh_far_right,
-        quad_mesh(0.0, 1.0, -1.0, 1.0, 0.8),
+        quad_mesh(0.0, 1.0, -1.0, 1.0, z_far),
     ));
     renderer.apply(Upload::UpdateMaterial(
         mat_red,
@@ -1494,4 +1496,152 @@ fn in_pass_partial_depth_clear_preserves_color_and_restores_scissor_state() {
     // (proving both depth and stencil=7 were cleared across the full viewport).
     assert_eq!(read_rt_pixel(&mut renderer, rt, 4, 8), [0, 255, 0, 255]);
     assert_eq!(read_rt_pixel(&mut renderer, rt, 12, 8), [0, 0, 255, 255]);
+}
+
+#[test]
+fn reverse_policy_analysis_handles_depth_blit_mrt_msaa_and_clears_scratch() {
+    use super::encode::{DepthPolicy, PassAttachmentPolicy};
+
+    let Some((mut renderer, _dir, _gpu)) = tile_opt_renderer("reverse-policy") else {
+        return;
+    };
+    let rt_d16_a = 290;
+    let rt_d16_b = 291;
+    let rt_msaa = 292;
+    let mut d16 = make_rt(16, 16, 16, 1, false);
+    d16.depth_bits = 16;
+    renderer.apply(Upload::UploadTexture(rt_d16_a, d16.clone()));
+    renderer.apply(Upload::UploadTexture(rt_d16_b, d16));
+    renderer.apply(Upload::UploadTexture(
+        rt_msaa,
+        make_rt(16, 16, 24, 4, false),
+    ));
+
+    let t_a = Arc::new(renderer.resolve_target(rt_d16_a, rt_d16_a, 0, 0).unwrap());
+    let t_b = Arc::new(renderer.resolve_target(rt_d16_b, rt_d16_b, 0, 0).unwrap());
+    let t_msaa = Arc::new(renderer.resolve_target(rt_msaa, rt_msaa, 0, 0).unwrap());
+    let depth_a = t_a.depth.clone().unwrap();
+    let depth_b = t_b.depth.clone().unwrap();
+    let depth_fmt = t_a.depth_format.unwrap();
+
+    // Case 1: DepthBlit self-copy (`source == destination`) must prevent Discard on pass 0,
+    // while a non-stencil DepthBlit from a different source (`depth_b -> depth_a`) allows Discard.
+    let mut p0 = renderer.new_pass(t_a.clone());
+    p0.writes_depth = true;
+    let self_blit = Op::DepthBlit(DepthBlit {
+        #[cfg(target_os = "linux")]
+        native: None,
+        #[cfg(target_os = "linux")]
+        native_after: None,
+        resolve_sample: 0,
+        group: None,
+        source: depth_a.clone(),
+        source_samples: 1,
+        destination: depth_a.clone(),
+        format: depth_fmt,
+        samples: 1,
+        flip: false,
+    });
+    let mut p2 = renderer.new_pass(t_a.clone());
+    p2.writes_depth = true;
+    let overwrite_blit = Op::DepthBlit(DepthBlit {
+        #[cfg(target_os = "linux")]
+        native: None,
+        #[cfg(target_os = "linux")]
+        native_after: None,
+        resolve_sample: 0,
+        group: None,
+        source: depth_b,
+        source_samples: 1,
+        destination: depth_a,
+        format: depth_fmt,
+        samples: 1,
+        flip: false,
+    });
+    let ops = vec![Op::Pass(p0), self_blit, Op::Pass(p2), overwrite_blit];
+    let mut policies = vec![PassAttachmentPolicy::default(); ops.len()];
+    let empty = HashSet::default();
+    UnityRenderer::analyze_attachment_policies(
+        &ops,
+        false,
+        &empty,
+        &empty,
+        &empty,
+        &mut renderer.batch.policy_depth_next,
+        &mut renderer.batch.policy_msaa_next,
+        &mut policies,
+    );
+    assert_eq!(
+        policies[0].depth,
+        DepthPolicy::Store,
+        "self DepthBlit reads source before overwriting destination"
+    );
+    if !depth_fmt.has_stencil_aspect() {
+        assert_eq!(
+            policies[2].depth,
+            DepthPolicy::Discard,
+            "non-stencil DepthBlit from another source overwrites destination depth"
+        );
+    }
+    assert!(
+        renderer.batch.policy_depth_next.is_empty(),
+        "depth scratch map must release GPU handles on return"
+    );
+    assert!(
+        renderer.batch.policy_msaa_next.is_empty(),
+        "MSAA scratch map must release GPU handles on return"
+    );
+
+    // Case 2: MRT pass referencing the same MSAA texture in slot 0 (Clear) and extra slot 0 (Load)
+    // must treat that texture as read (blocking MSAA Discard on the preceding pass).
+    let mut mrt_target = (*t_msaa).clone();
+    mrt_target.extra.push(ExtraColor {
+        color: t_msaa.color.clone().unwrap(),
+        depth_slice: t_msaa.depth_slice,
+        resolve: t_msaa.resolve.clone(),
+        format: t_msaa.format.unwrap(),
+        alpha_one: false,
+        texture: t_msaa.texture.clone(),
+        auto_mips: false,
+        defer_mips: None,
+        packed: 0,
+        native_packed: wgpu::MetalPackedFormat::None,
+        color_bind_ms: false,
+        color_plugin_shared: false,
+    });
+    let mut msaa_p0 = renderer.new_pass(t_msaa.clone());
+    msaa_p0.color_load = wgpu::LoadOp::Clear(wgpu::Color::RED);
+    let mut msaa_p1_mixed = renderer.new_pass(Arc::new(mrt_target));
+    msaa_p1_mixed.color_load = wgpu::LoadOp::Clear(wgpu::Color::GREEN);
+    msaa_p1_mixed.extra_color_loads = ExtraColorLoads::fill(wgpu::LoadOp::Load, 1);
+    let mut msaa_p2_clear = renderer.new_pass(t_msaa);
+    msaa_p2_clear.color_load = wgpu::LoadOp::Clear(wgpu::Color::BLUE);
+
+    let ops_msaa = vec![
+        Op::Pass(msaa_p0),
+        Op::Pass(msaa_p1_mixed),
+        Op::Pass(msaa_p2_clear),
+    ];
+    let mut policies_msaa = vec![PassAttachmentPolicy::default(); ops_msaa.len()];
+    UnityRenderer::analyze_attachment_policies(
+        &ops_msaa,
+        false,
+        &empty,
+        &empty,
+        &empty,
+        &mut renderer.batch.policy_depth_next,
+        &mut renderer.batch.policy_msaa_next,
+        &mut policies_msaa,
+    );
+    assert_eq!(
+        policies_msaa[0].msaa_discard_mask & 1,
+        0,
+        "mixed Clear+Load on same MSAA texture in later MRT pass must prevent Discard"
+    );
+    assert_ne!(
+        policies_msaa[1].msaa_discard_mask & 1,
+        0,
+        "subsequent clean Clear on same MSAA view allows Discard"
+    );
+    assert!(renderer.batch.policy_msaa_next.is_empty());
 }

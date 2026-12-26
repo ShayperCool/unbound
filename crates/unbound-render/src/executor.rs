@@ -968,6 +968,27 @@ struct RenderTargetState {
     default_rendering_layer: u32,
 }
 
+/// Nearest subsequent use of a depth texture in the current submission batch during reverse
+/// attachment-policy analysis.
+enum DepthNextUse {
+    Read,
+    Overwrite {
+        op_idx: usize,
+        view: wgpu::TextureView,
+    },
+}
+
+/// Nearest subsequent use of a multisampled color texture in the current submission batch during
+/// reverse attachment-policy analysis.
+enum MsaaNextUse {
+    Read(usize),
+    Clear {
+        op_idx: usize,
+        view: wgpu::TextureView,
+        depth_slice: Option<u32>,
+    },
+}
+
 struct DrawBatchAndStagingState {
     /// Unsubmitted GPU operations accumulated across mid-frame `execute` and resource `apply`
     /// calls until `Command::EndFrame` or a genuine synchronization/hazard boundary. Also keeps
@@ -1033,6 +1054,10 @@ struct DrawBatchAndStagingState {
     /// MSAA sample textures whose owning render target was released mid-batch (can use
     /// `StoreOp::Discard` if no later op in this batch reads/loads them).
     released_msaa_textures: rustc_hash::FxHashSet<wgpu::Texture>,
+    /// Reusable scratch maps for O(P * A) reverse-pass attachment-policy analysis (cleared before
+    /// and after every call so no `wgpu::Texture` / `TextureView` handles are retained).
+    policy_depth_next: rustc_hash::FxHashMap<wgpu::Texture, DepthNextUse>,
+    policy_msaa_next: rustc_hash::FxHashMap<wgpu::Texture, MsaaNextUse>,
     /// Buffer handles referenced by unsubmitted ops in `deferred_passes`.
     pending_buffer_handles: rustc_hash::FxHashSet<u64>,
     last_pending_buffer: u64,
