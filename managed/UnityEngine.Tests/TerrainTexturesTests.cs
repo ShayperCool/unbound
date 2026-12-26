@@ -714,12 +714,22 @@ namespace UnityEngine.Tests
                 },
             };
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static (HashSet<int> Baseline, WeakReference PreexistingRef) SnapshotBaselineWithPreexistingTexture()
+        {
+            var preexisting = new Texture2D(4, 4);
+            var id = preexisting.GetInstanceID();
+            var baseline = SnapshotLiveTexture2DIds();
+            Assert.Contains(id, baseline);
+            var weakRef = new WeakReference(preexisting);
+            GC.KeepAlive(preexisting);
+            return (baseline, weakRef);
+        }
+
         [Fact]
         public void NewLiveTexture2DTrackingIgnoresUnrelatedGcAndDetectsLeakedTextures()
         {
-            static WeakReference CreateUnreferencedPreexistingTexture() => new WeakReference(new Texture2D(4, 4));
-            var preexistingRef = CreateUnreferencedPreexistingTexture();
-            var baseline = SnapshotLiveTexture2DIds();
+            var (baseline, preexistingRef) = SnapshotBaselineWithPreexistingTexture();
 
             // Collecting an unrelated pre-existing WeakReference entry in ObjectRegistry must not skew new-texture tracking.
             GC.Collect();
