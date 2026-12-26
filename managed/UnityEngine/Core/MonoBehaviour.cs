@@ -23,6 +23,8 @@ namespace UnityEngine
         internal const uint MbFlagInPendingStart = 1u << 12;
         internal const uint MbFlagInOnGUI = 1u << 13;
         internal const uint MbFlagInOnRenderObject = 1u << 14;
+        internal const uint MbFlagAudioFilterChecked = 1u << 15;
+        internal const uint MbFlagHasAudioFilterRead = 1u << 16;
         internal const uint MbFlagAnyUpdateList =
             MbFlagInUpdate | MbFlagInLateUpdate | MbFlagInFixedUpdate | MbFlagInOnGUI | MbFlagInOnRenderObject;
 

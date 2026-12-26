@@ -106,6 +106,12 @@ namespace UnityEngine
         int m_LastReverbMixBits;
         float m_CachedReverbSend;
         bool m_HasCachedReverbSend;
+        float m_SpatialBlendConst;
+        float m_SpreadConst;
+        float m_ReverbZoneMixConst = 1f;
+        bool m_SpatialBlendMultiKey;
+        bool m_SpreadMultiKey;
+        bool m_ReverbZoneMixMultiKey;
 
         /// <summary>Samples per distance curve sent to the mixer.</summary>
         const int CurveSamples = 64;
@@ -536,8 +542,9 @@ namespace UnityEngine
         float ReverbZoneSend(Vector3 audioPosition)
         {
             if (m_BypassReverbZones) return 0f;
-            float mix = m_ReverbZoneMixCurve.length <= 1 || !(m_MaxDistance > 0f) || m_GameObject == null
-                ? ConstantOf(m_ReverbZoneMixCurve)
+            if (m_CurvesDirty) RefreshCurveScalars();
+            float mix = !m_ReverbZoneMixMultiKey || !(m_MaxDistance > 0f) || m_GameObject == null
+                ? m_ReverbZoneMixConst
                 : m_ReverbZoneMixCurve.Evaluate(CurveTimeAtListener(audioPosition));
             int mixBits = BitConverter.SingleToInt32Bits(mix);
             if (m_HasCachedReverbSend && mixBits == m_LastReverbMixBits) return m_CachedReverbSend;
@@ -753,13 +760,14 @@ namespace UnityEngine
                 SampleListenerMotion();
                 // Play establishes a fresh transform sample. A source's own body retains
                 // the velocity from its selected loop, or supplies the first sample directly.
-                if (m_GameObject.GetComponent<Rigidbody>() == null)
+                RefreshBodyCache();
+                if (m_CachedOwnBody == null)
                 {
                     m_Velocity = Vector3.zero;
                     UpdateMotion(0.0);
                 }
                 else if (!m_HasLastPosition) UpdateMotion(0.0);
-                else m_LastPosition = transform.position;
+                else m_LastPosition = m_GameObject.m_Transform.position;
             }
         }
 
@@ -774,7 +782,7 @@ namespace UnityEngine
             }
             AudioSystem.CheckMainThread("PlayOneShot");
             ThrowIfDestroyed();
-            if (!isActiveAndEnabled)
+            if (!IsActiveAndEnabledNoThrow)
             {
                 Debug.LogWarning("Can not play a disabled audio source", this);
                 return;
@@ -1047,13 +1055,25 @@ namespace UnityEngine
         internal void SendPacket(ulong handle, AudioClip clip, float volume, bool loop, float pitch) =>
             SendPacket(handle, clip, volume, loop, pitch, useGlobalListener: false, sampledPositionValid: false);
 
+        void RefreshCurveScalars()
+        {
+            m_SpatialBlendConst = ConstantOf(m_SpatialBlendCurve);
+            m_SpatialBlendMultiKey = m_SpatialBlendCurve.length > 1;
+            m_SpreadConst = ConstantOf(m_SpreadCurve);
+            m_SpreadMultiKey = m_SpreadCurve.length > 1;
+            m_ReverbZoneMixConst = ConstantOf(m_ReverbZoneMixCurve);
+            m_ReverbZoneMixMultiKey = m_ReverbZoneMixCurve.length > 1;
+        }
+
         void SendPacket(ulong handle, AudioClip clip, float volume, bool loop, float pitch, bool useGlobalListener, bool sampledPositionValid)
         {
+            bool spatialMeasured = Compat.AudioSpatialStereoMeasured;
             bool curvesRebuilt = m_CurvesDirty;
             if (curvesRebuilt)
             {
                 m_CurvesDirty = false;
-                if (Compat.AudioSpatialStereoMeasured)
+                RefreshCurveScalars();
+                if (spatialMeasured)
                 {
                     // Evaluate the actual curves once per source update, before the audio thread.
                     // A one-value rolloff table uses the existing packet layout and storage.
@@ -1066,30 +1086,28 @@ namespace UnityEngine
                 else
                 {
                     m_RolloffTable = m_RolloffMode == AudioRolloffMode.Custom ? Sample(m_RolloffCurve) : null;
-                    m_SpatialBlendTable = m_SpatialBlendCurve.length > 1 ? Sample(m_SpatialBlendCurve) : null;
-                    m_SpreadTable = m_SpreadCurve.length > 1 ? Sample(m_SpreadCurve) : null;
+                    m_SpatialBlendTable = m_SpatialBlendMultiKey ? Sample(m_SpatialBlendCurve) : null;
+                    m_SpreadTable = m_SpreadMultiKey ? Sample(m_SpreadCurve) : null;
                 }
             }
             Vector3 audioPosition = m_GameObject != null
-                ? (sampledPositionValid || (Compat.AudioSpatialStereoMeasured && m_MotionInFixedStep && m_HasLastPosition)
-                    ? m_LastPosition : transform.position)
+                ? (sampledPositionValid || (spatialMeasured && m_MotionInFixedStep && m_HasLastPosition)
+                    ? m_LastPosition : m_GameObject.m_Transform.position)
                 : Vector3.zero;
-            float blendValue = ConstantOf(m_SpatialBlendCurve);
-            float spreadValue = ConstantOf(m_SpreadCurve);
-            if (Compat.AudioSpatialStereoMeasured)
+            float blendValue = m_SpatialBlendConst;
+            float spreadValue = m_SpreadConst;
+            if (spatialMeasured)
             {
                 bool evalRolloff = m_RolloffTable != null;
-                bool evalBlend = m_SpatialBlendCurve.length > 1;
-                bool evalSpread = m_SpreadCurve.length > 1;
-                if (evalRolloff || evalBlend || evalSpread)
+                if (evalRolloff || m_SpatialBlendMultiKey || m_SpreadMultiKey)
                 {
                     float time = CurveTimeAtListener(audioPosition);
                     if (evalRolloff) m_RolloffTable[0] = m_RolloffCurve.Evaluate(time);
-                    if (evalBlend) blendValue = m_SpatialBlendCurve.Evaluate(time);
-                    if (evalSpread) spreadValue = m_SpreadCurve.Evaluate(time);
+                    if (m_SpatialBlendMultiKey) blendValue = m_SpatialBlendCurve.Evaluate(time);
+                    if (m_SpreadMultiKey) spreadValue = m_SpreadCurve.Evaluate(time);
                 }
             }
-            bool useSnapshot = Compat.AudioSpatialStereoMeasured && !useGlobalListener;
+            bool useSnapshot = spatialMeasured && !useGlobalListener;
             uint flags = 0;
             if (loop) flags |= AudioSourceFlags.Loop;
             if (m_Mute) flags |= AudioSourceFlags.Mute;
@@ -1107,10 +1125,10 @@ namespace UnityEngine
             if (Compat.DecodedAudioResamplingMeasured) flags |= AudioSourceFlags.DecodedResampling;
             if (Compat.AudioComponentTailMeasured) flags |= AudioSourceFlags.ComponentFilterTail;
             if (Compat.AudioComponentActivationMeasured) flags |= AudioSourceFlags.ComponentHistory;
-            if (Compat.AudioSpatialStereoMeasured) flags |= AudioSourceFlags.SpatialStereo;
+            if (spatialMeasured) flags |= AudioSourceFlags.SpatialStereo;
             if (useSnapshot) flags |= AudioSourceFlags.ListenerSnapshot;
             if (Compat.AudioZoneVoiceSendMeasured) flags |= AudioSourceFlags.ZoneVoiceSend;
-            if (m_HasFilter && isActiveAndEnabled) flags |= AudioSourceFlags.Filter;
+            if (m_HasFilter && IsActiveAndEnabledNoThrow) flags |= AudioSourceFlags.Filter;
             // Component parameter changes share the measured mixer effect transitions.
             if (Compat.MixerEffectTransitionsMeasured) flags |= AudioSourceFlags.EffectTransitions;
             if (Compat.AudioSurroundEffectsMeasured) flags |= AudioSourceFlags.SurroundEffects;
@@ -1137,8 +1155,8 @@ namespace UnityEngine
                 RolloffMode = (int)m_RolloffMode,
                 Priority = m_Priority,
                 Flags = flags,
-                CurveLength = Compat.AudioSpatialStereoMeasured ? 1 : CurveSamples,
-                SourceMatrix = needsSourceMatrix && m_GameObject != null ? transform.localToWorldMatrix : Matrix4x4.identity,
+                CurveLength = spatialMeasured ? 1 : CurveSamples,
+                SourceMatrix = needsSourceMatrix && m_GameObject != null ? m_GameObject.m_Transform.localToWorldMatrix : Matrix4x4.identity,
             };
             // A clipless source with OnAudioFilterRead plays its first script as the clip.
             bool generator = packet.Clip == 0 && (flags & AudioSourceFlags.Filter) != 0;
@@ -1261,17 +1279,17 @@ namespace UnityEngine
         internal void UpdateMotion(double deltaTime, AudioListenerPose? previousListenerPose = null)
         {
             RefreshBodyCache();
+            var t = m_GameObject.m_Transform;
             var body = Compat.AudioSpatialStereoMeasured ? m_CachedOwnBody : null;
             if (body != null && !body.m_Destroyed)
             {
                 m_Velocity = body.linearVelocity;
-                m_LastPosition = transform.position;
+                m_LastPosition = t.position;
                 m_HasLastPosition = true;
                 m_LastMotionTransformVersion = -1;
             }
             else
             {
-                var t = transform;
                 int tVer = t.SyncedVersion;
                 if (m_HasLastPosition && m_LastMotionTransformVersion == tVer
                     && m_Velocity.x == 0f && m_Velocity.y == 0f && m_Velocity.z == 0f)

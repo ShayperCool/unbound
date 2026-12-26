@@ -4,6 +4,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Threading;
 using UnityEngine;
 using UnityEngine.Audio;
 using B2BodyType = Unbound.Box2D.Dynamics.BodyType;
@@ -775,7 +776,7 @@ namespace Unbound.Runtime
             {
                 // The most recently enabled listener hears.
                 var listener = s_Listeners[listeners - 1];
-                var t = listener.transform;
+                var t = listener.m_GameObject.m_Transform;
                 if (!fixedStep && !Compat.AudioSpatialStereoMeasured) listener.SampleMotion(fixedStep: false, motionDelta);
                 var pose = Compat.AudioSpatialStereoMeasured ? s_HearingPose : AudioListenerPose.Of(listener);
                 frame.ListenerPosition = pose.Position;
@@ -954,6 +955,25 @@ namespace Unbound.Runtime
         }
 
         static readonly Dictionary<Type, MethodInfo> s_Methods = new Dictionary<Type, MethodInfo>();
+        static int s_FilterEntryCount;
+
+        static bool RemoveFilterEntry(ulong key)
+        {
+            if (s_Filters.TryRemove(key, out _))
+            {
+                Interlocked.Decrement(ref s_FilterEntryCount);
+                return true;
+            }
+            return false;
+        }
+
+        static void SetFilterEntry(ulong key, Action<float[], int>[] callbacks)
+        {
+            if (s_Filters.TryAdd(key, callbacks))
+                Interlocked.Increment(ref s_FilterEntryCount);
+            else
+                s_Filters[key] = callbacks;
+        }
 
         internal static void ClearDomainState(System.Runtime.Loader.AssemblyLoadContext oldContext)
         {
@@ -966,7 +986,7 @@ namespace Unbound.Runtime
                 {
                     if (GameDomain.BelongsTo(cb, oldContext))
                     {
-                        s_Filters.TryRemove(pair.Key, out _);
+                        RemoveFilterEntry(pair.Key);
                         break;
                     }
                 }
@@ -1024,19 +1044,29 @@ namespace Unbound.Runtime
 
         /// <summary>Whether <see cref="Update"/> collects this component's OnAudioFilterRead.</summary>
         internal static bool IsFilterScript(Component c) =>
-            HasFilterScript(c) && ((MonoBehaviour)c).isActiveAndEnabled;
+            HasFilterScript(c) && ((MonoBehaviour)c).IsActiveAndEnabledNoThrow;
 
-        internal static bool HasFilterScript(Component c) =>
-            c is MonoBehaviour mb && !mb.m_Destroyed && MethodOf(mb.GetType()) != null;
+        internal static bool HasFilterScript(Component c)
+        {
+            if (!(c is MonoBehaviour mb) || mb.m_Destroyed) return false;
+            uint flags = mb.m_MbFlags;
+            if ((flags & MonoBehaviour.MbFlagAudioFilterChecked) != 0)
+                return (flags & MonoBehaviour.MbFlagHasAudioFilterRead) != 0;
+            bool has = MethodOf(mb.GetType()) != null;
+            mb.m_MbFlags = flags | MonoBehaviour.MbFlagAudioFilterChecked | (has ? MonoBehaviour.MbFlagHasAudioFilterRead : 0u);
+            return has;
+        }
 
         /// <summary>Rebuilds the filters of one key from its GameObject; true when there are some.</summary>
         static void AppendScripts(GameObject go, ref List<Action<float[], int>> list)
         {
             if (go != null)
             {
-                foreach (var c in go.m_Components)
+                var components = go.m_Components;
+                for (int i = 0; i < components.Count; i++)
                 {
-                    if (!(c is MonoBehaviour mb) || mb.m_Destroyed || !mb.isActiveAndEnabled) continue;
+                    if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed || !mb.IsActiveAndEnabledNoThrow) continue;
+                    if (!HasFilterScript(mb)) continue;
                     var method = MethodOf(mb.GetType());
                     if (method == null) continue;
                     (list ??= new List<Action<float[], int>>()).Add((Action<float[], int>)Delegate.CreateDelegate(typeof(Action<float[], int>), mb, method));
@@ -1047,8 +1077,9 @@ namespace Unbound.Runtime
         internal static int ScriptCount(GameObject go)
         {
             int count = 0;
-            foreach (var component in go.m_Components)
-                if (IsFilterScript(component)) count++;
+            var components = go.m_Components;
+            for (int i = 0; i < components.Count; i++)
+                if (IsFilterScript(components[i])) count++;
             return count;
         }
 
@@ -1058,7 +1089,7 @@ namespace Unbound.Runtime
             var components = go.m_Components;
             for (int i = 0; i < components.Count; i++)
             {
-                if (components[i] is MonoBehaviour mb && !mb.m_Destroyed && mb.isActiveAndEnabled && MethodOf(mb.GetType()) != null)
+                if (components[i] is MonoBehaviour mb && !mb.m_Destroyed && mb.IsActiveAndEnabledNoThrow && HasFilterScript(mb))
                     return true;
             }
             return false;
@@ -1066,13 +1097,17 @@ namespace Unbound.Runtime
 
         internal static bool Update(ulong key, GameObject go)
         {
-            // IsEmpty takes every dictionary lock on an empty table. The mixer only
-            // needs the scripts for this voice, even when other voices have filters.
-            if (s_Filters.TryGetValue(key, out var current))
+            // Fast path when no voice in the scene has registered OnAudioFilterRead scripts:
+            // avoid touching the ConcurrentDictionary at all.
+            if (Volatile.Read(ref s_FilterEntryCount) == 0)
+            {
+                if (!HasAnyActiveFilterScript(go)) return false;
+            }
+            else if (s_Filters.TryGetValue(key, out var current))
             {
                 if (go == null)
                 {
-                    s_Filters.TryRemove(key, out _);
+                    RemoveFilterEntry(key);
                     return false;
                 }
                 int index = 0;
@@ -1180,7 +1215,7 @@ namespace Unbound.Runtime
 
         internal static void ResetListenerPlansForTests()
         {
-            s_Filters.TryRemove(ListenerKey, out _);
+            RemoveFilterEntry(ListenerKey);
             s_ListenerPlans.Clear();
             Array.Clear(s_RetiringListenerPlans, 0, s_RetiringListenerPlans.Length);
             s_RetiringPlanSlot = 0;
@@ -1189,18 +1224,18 @@ namespace Unbound.Runtime
         }
 
         /// <summary>Drops the scripts of a voice that is gone (a VideoPlayer track's).</summary>
-        internal static void Forget(ulong key) => s_Filters.TryRemove(key, out _);
+        internal static void Forget(ulong key) => RemoveFilterEntry(key);
 
         static bool Publish(ulong key, List<Action<float[], int>> list)
         {
             if (list == null)
             {
-                s_Filters.TryRemove(key, out _);
+                RemoveFilterEntry(key);
                 return false;
             }
             // Keep the same delegates when nothing changed (no allocation for the audio thread).
             if (s_Filters.TryGetValue(key, out var current) && Same(current, list)) return true;
-            s_Filters[key] = list.ToArray();
+            SetFilterEntry(key, list.ToArray());
             return true;
         }
 

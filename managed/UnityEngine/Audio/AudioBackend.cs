@@ -852,6 +852,7 @@ namespace Unbound.Runtime
                 return false;
             }
             info = asset.Info;
+            if (info.Channels > 2) m_HasMultichannelClips = true;
             m_Clips[handle] = new Clip
             {
                 Channels = info.Channels,
@@ -916,12 +917,18 @@ namespace Unbound.Runtime
             if (Downloads?.Invoke(data.ToArray(), audioType, headerOnly) is not { } decoded) return false;
             info = decoded.Info;
             if (!headerOnly)
+            {
+                if (info.Channels > 2) m_HasMultichannelClips = true;
                 m_Clips[handle] = new Clip { Channels = info.Channels, Frequency = info.Frequency, Frames = info.Frames, Samples = decoded.Samples };
+            }
             return true;
         }
 
-        internal override void CreateClip(ulong handle, int frames, int channels, int frequency, bool stream) =>
+        internal override void CreateClip(ulong handle, int frames, int channels, int frequency, bool stream)
+        {
+            if (channels > 2) m_HasMultichannelClips = true;
             m_Clips[handle] = new Clip { Channels = channels, Frequency = frequency, Frames = frames, Samples = stream ? Array.Empty<float>() : new float[frames * channels], Stream = stream };
+        }
 
         internal override bool ClipData(ulong handle, int offsetFrames, Span<float> data, bool write)
         {
@@ -965,9 +972,42 @@ namespace Unbound.Runtime
             return true;
         }
 
+        bool m_HasMultichannelClips;
+        readonly Stack<Voice> m_VoicePool = new Stack<Voice>(64);
+        const int MaxVoicePoolSize = 512;
+
+        Voice RentVoice(ulong clip, double position, long startAt, int streamToken)
+        {
+            if (m_VoicePool.Count > 0)
+            {
+                var v = m_VoicePool.Pop();
+                v.Clip = clip;
+                v.Position = position;
+                v.StartAt = startAt;
+                v.EndAt = long.MaxValue;
+                v.Paused = false;
+                v.StreamToken = streamToken;
+                return v;
+            }
+            return new Voice { Clip = clip, Position = position, StartAt = startAt, StreamToken = streamToken };
+        }
+
+        void ReturnVoice(Voice v)
+        {
+            if (v != null && m_VoicePool.Count < MaxVoicePoolSize) m_VoicePool.Push(v);
+        }
+
+        void ReturnVoices(List<Voice> voices)
+        {
+            for (int i = 0; i < voices.Count; i++)
+                ReturnVoice(voices[i]);
+            voices.Clear();
+        }
+
         bool RejectsMultichannel(Source source, ulong handle)
         {
-            return Compat.AudioMultichannelVoicesMeasured
+            return m_HasMultichannelClips
+                && Compat.AudioMultichannelVoicesMeasured
                 && m_Clips.TryGetValue(handle, out var clip) && clip.Channels > 2
                 && (clip.Channels > MaxMeasuredInputChannels
                     || (!source.TwoDInput && ActiveSpeakerMode == AudioSpeakerMode.Prologic));
@@ -997,10 +1037,12 @@ namespace Unbound.Runtime
             }
             source.Params = copy;
             source.TwoDInput = TwoDInput(packet);
+            if (!m_HasMultichannelClips) return;
             bool rejected = false;
             if (source.Main != null && RejectsMultichannel(source, source.Main.Clip))
             {
                 int token = source.Main.StreamToken;
+                ReturnVoice(source.Main);
                 source.Main = null;
                 source.CompletedMain = null;
                 source.Pending = 0;
@@ -1015,11 +1057,13 @@ namespace Unbound.Runtime
                 if (RejectsMultichannel(source, voice.Clip))
                 {
                     if (voice.StreamToken != 0) AudioClip.ReleaseStreamBufferForToken(voice.StreamToken);
+                    ReturnVoice(voice);
                     rejected = true;
                 }
                 else source.OneShots[retained++] = voice;
             }
-            source.OneShots.RemoveRange(retained, source.OneShots.Count - retained);
+            if (retained < source.OneShots.Count)
+                source.OneShots.RemoveRange(retained, source.OneShots.Count - retained);
             if (rejected) Debug.LogError(MultichannelUnsupportedMessage);
         }
 
@@ -1091,6 +1135,7 @@ namespace Unbound.Runtime
                     }
                     if (!m_Clips.TryGetValue(source.Params.Clip, out var clip))
                     {
+                        ReturnVoice(source.Main);
                         source.Main = null;
                         return false;
                     }
@@ -1101,18 +1146,21 @@ namespace Unbound.Runtime
                     source.Pending = 0;
                     float effPitch = Compat.StreamingClipBufferLifetimeMeasured && clip.DisallowsNegativePitch && source.Params.Pitch < 0f ? 0f : source.Params.Pitch;
                     if (position == 0 && effPitch < 0 && !clip.Stream) position = clip.Frames;
-                    source.Main = new Voice { Clip = source.Params.Clip, Position = position, StartAt = Start(command.Time), StreamToken = command.StreamToken };
+                    ReturnVoice(source.Main);
+                    source.Main = RentVoice(source.Params.Clip, position, Start(command.Time), command.StreamToken);
                     break;
                 }
                 case AudioCommandKind.Stop:
+                    ReturnVoice(source.Main);
                     source.Main = null;
                     source.CompletedMain = null;
-                    source.OneShots.Clear();
+                    ReturnVoices(source.OneShots);
                     source.CompletedShots.Clear();
                     source.Pending = 0;
                     source.SavedSeek = 0;
                     break;
                 case AudioCommandKind.StopMain:
+                    ReturnVoice(source.Main);
                     source.Main = null;
                     source.CompletedMain = null;
                     source.Pending = 0;
@@ -1129,7 +1177,7 @@ namespace Unbound.Runtime
                 case AudioCommandKind.PlayOneShot:
                     if (!m_Clips.TryGetValue(command.Clip, out var shot)) return false;
                     float shotPitch = Compat.StreamingClipBufferLifetimeMeasured && shot.DisallowsNegativePitch && source.Params.Pitch < 0f ? 0f : source.Params.Pitch;
-                    source.OneShots.Add(new Voice { Clip = command.Clip, Position = shotPitch < 0 && !shot.Stream ? shot.Frames : 0, StartAt = now, StreamToken = command.StreamToken });
+                    source.OneShots.Add(RentVoice(command.Clip, shotPitch < 0 && !shot.Stream ? shot.Frames : 0, now, command.StreamToken));
                     source.CompletedShots.EnsureCapacity(source.CompletedShots.Count + source.OneShots.Count);
                     break;
                 case AudioCommandKind.Seek:
@@ -1173,7 +1221,15 @@ namespace Unbound.Runtime
             return state;
         }
 
-        internal override void ReleaseSource(ulong handle) => m_Sources.Remove(handle);
+        internal override void ReleaseSource(ulong handle)
+        {
+            if (m_Sources.Remove(handle, out var source))
+            {
+                ReturnVoice(source.Main);
+                source.Main = null;
+                ReturnVoices(source.OneShots);
+            }
+        }
 
         internal override void UpdateGroup(ulong handle, float gain, float pitch) => m_Groups[handle] = (gain, pitch);
 
@@ -1265,7 +1321,8 @@ namespace Unbound.Runtime
             foreach (var source in m_Sources.Values)
             {
                 if (m_ListenerPaused && (source.Params.Flags & AudioSourceFlags.IgnoreListenerPause) == 0) continue;
-                float groupPitch = m_Groups.TryGetValue(source.Params.Group, out var g) ? g.Pitch : 1f;
+                ulong groupHandle = source.Params.Group;
+                float groupPitch = groupHandle != 0 && m_Groups.TryGetValue(groupHandle, out var g) ? g.Pitch : 1f;
                 bool loop = (source.Params.Flags & AudioSourceFlags.Loop) != 0;
                 if (source.Main != null && AdvanceVoice(source.Main, t0, t1, source.Params.Pitch, groupPitch, loop, measured))
                 {
@@ -1281,24 +1338,31 @@ namespace Unbound.Runtime
                         source.Pending = 0;
                         if (finished.StreamToken != 0) AudioClip.ReleaseStreamBufferForToken(finished.StreamToken);
                     }
+                    ReturnVoice(finished);
                 }
-                int keep = 0;
-                for (int i = 0; i < source.OneShots.Count; i++)
+                int shotCount = source.OneShots.Count;
+                if (shotCount > 0)
                 {
-                    var shot = source.OneShots[i];
-                    if (AdvanceVoice(shot, t0, t1, source.Params.Pitch, groupPitch, false, measured))
+                    int keep = 0;
+                    for (int i = 0; i < shotCount; i++)
                     {
-                        if (measured)
-                            source.CompletedShots.Add(new CompletedVoice { End = t1, StreamToken = shot.StreamToken });
-                        else if (shot.StreamToken != 0)
-                            AudioClip.ReleaseStreamBufferForToken(shot.StreamToken);
+                        var shot = source.OneShots[i];
+                        if (AdvanceVoice(shot, t0, t1, source.Params.Pitch, groupPitch, false, measured))
+                        {
+                            if (measured)
+                                source.CompletedShots.Add(new CompletedVoice { End = t1, StreamToken = shot.StreamToken });
+                            else if (shot.StreamToken != 0)
+                                AudioClip.ReleaseStreamBufferForToken(shot.StreamToken);
+                            ReturnVoice(shot);
+                        }
+                        else
+                        {
+                            source.OneShots[keep++] = shot;
+                        }
                     }
-                    else
-                    {
-                        source.OneShots[keep++] = shot;
-                    }
+                    if (keep < shotCount)
+                        source.OneShots.RemoveRange(keep, shotCount - keep);
                 }
-                source.OneShots.RemoveRange(keep, source.OneShots.Count - keep);
             }
             m_Frames = t1;
         }
@@ -1356,15 +1420,17 @@ namespace Unbound.Runtime
             m_Frames = FrameOf(seconds);
             foreach (var source in m_Sources.Values)
             {
+                ReturnVoice(source.Main);
                 source.Main = null;
                 source.CompletedMain = null;
-                source.OneShots.Clear();
+                ReturnVoices(source.OneShots);
                 source.CompletedShots.Clear();
                 source.Pending = 0;
                 source.SavedSeek = 0;
                 source.SpatializerDsp = null;
                 source.SpatializerValues = null;
             }
+            m_VoicePool.Clear();
             m_MicRecordings.Clear();
             return true;
         }
