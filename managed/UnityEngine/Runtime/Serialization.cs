@@ -82,6 +82,8 @@ namespace Unbound.Runtime
         internal Delegate FastSetter;
         internal bool FastSetterInitialized;
         internal bool FastSetterIsInt32Enum;
+        internal Func<object, object> FastObjectGetter;
+        internal bool FastObjectGetterInitialized;
     }
 
     /// <summary>
@@ -99,6 +101,7 @@ namespace Unbound.Runtime
         {
             s_Members.Clear();
             s_Factories.Clear();
+            YamlReader.ClearCache();
             LazyReferences.ClearCache();
             SerializedCopier.ClearCache();
             ObjectConstruction.ClearCache();
@@ -812,6 +815,56 @@ namespace Unbound.Runtime
             _ => false,
         };
 
+        static Func<object, object> GetFastObjectGetter(SerializedMember member)
+        {
+            if (System.Threading.Volatile.Read(ref member.FastObjectGetterInitialized)) return member.FastObjectGetter;
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+            {
+                System.Threading.Volatile.Write(ref member.FastObjectGetterInitialized, true);
+                return null;
+            }
+            var field = member.Field;
+            var declaring = field.DeclaringType;
+            if (declaring == null || declaring.IsValueType || field.FieldType.IsValueType)
+            {
+                System.Threading.Volatile.Write(ref member.FastObjectGetterInitialized, true);
+                return null;
+            }
+            try
+            {
+                var dm = new DynamicMethod(
+                    "UnboundGet_" + declaring.Name + "_" + field.Name,
+                    typeof(object),
+                    new[] { typeof(object) },
+                    restrictedSkipVisibility: true);
+                var il = dm.GetILGenerator();
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Castclass, declaring);
+                il.Emit(OpCodes.Ldfld, field);
+                il.Emit(OpCodes.Ret);
+                var del = (Func<object, object>)dm.CreateDelegate(typeof(Func<object, object>));
+                member.FastObjectGetter = del;
+                System.Threading.Volatile.Write(ref member.FastObjectGetterInitialized, true);
+                return del;
+            }
+            catch
+            {
+                System.Threading.Volatile.Write(ref member.FastObjectGetterInitialized, true);
+                return null;
+            }
+        }
+
+        static void SetFastOrReflectObject(object target, SerializedMember member, object value)
+        {
+            var setter = GetFastSetter(member);
+            if (setter is Action<object, object> objSetter)
+                objSetter(target, value);
+            else if (setter is Action<object, string> strSetter)
+                strSetter(target, (string)value);
+            else
+                member.Field.SetValue(target, value);
+        }
+
         static Delegate GetFastSetter(SerializedMember member)
         {
             if (System.Threading.Volatile.Read(ref member.FastSetterInitialized)) return member.FastSetter;
@@ -935,19 +988,19 @@ namespace Unbound.Runtime
                     return true;
                 }
                 case Shape.Vector2:
-                    ((Action<object, Vector2>)del)(target, new Vector2(node.Float("x"), node.Float("y")));
+                    ((Action<object, Vector2>)del)(target, node.AsVector2());
                     return true;
                 case Shape.Vector3:
-                    ((Action<object, Vector3>)del)(target, new Vector3(node.Float("x"), node.Float("y"), node.Float("z")));
+                    ((Action<object, Vector3>)del)(target, node.AsVector3());
                     return true;
                 case Shape.Vector4:
-                    ((Action<object, Vector4>)del)(target, new Vector4(node.Float("x"), node.Float("y"), node.Float("z"), node.Float("w")));
+                    ((Action<object, Vector4>)del)(target, node.AsVector4());
                     return true;
                 case Shape.Quaternion:
-                    ((Action<object, Quaternion>)del)(target, new Quaternion(node.Float("x"), node.Float("y"), node.Float("z"), node.Float("w", 1f)));
+                    ((Action<object, Quaternion>)del)(target, node.AsQuaternion());
                     return true;
                 case Shape.Color:
-                    ((Action<object, Color>)del)(target, new Color(node.Float("r"), node.Float("g"), node.Float("b"), node.Float("a")));
+                    ((Action<object, Color>)del)(target, node.AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f));
                     return true;
                 case Shape.Color32:
                 {
@@ -965,19 +1018,36 @@ namespace Unbound.Runtime
 
         void ReadMembers(object target, Type type, YNode map, int depth, bool guiStatePayload, YNode modLayers)
         {
-            foreach (var member in SerializationRules.Members(type, guiStatePayload))
+            var members = SerializationRules.Members(type, guiStatePayload);
+            bool fastMemberLookup = modLayers == null && !m_MetaNames;
+            for (int mIdx = 0; mIdx < members.Length; mIdx++)
             {
+                var member = members[mIdx];
                 if (depth == 0) m_Field = member.Name;
-                var node = MemberNode(map, member, modLayers, out var memberLayers);
+                YNode node;
+                YNode memberLayers;
+                if (fastMemberLookup && member.FormerNames.Length == 0 && member.OverridingFormerNames.Length == 0)
+                {
+                    node = map.Get(member.Name);
+                    memberLayers = null;
+                }
+                else
+                {
+                    node = MemberNode(map, member, modLayers, out memberLayers);
+                }
                 if (node == null)
                 {
                     // A reference the data does not name is unassigned all the same
                     // (tests/projects/objecterrors `unassigned.keyless`).
                     if (member.Shape == Shape.UnityObject)
                     {
-                        if (Unassigned(member.Field.FieldType) is { } placeholder
-                            && ReferenceEquals(member.Field.GetValue(target), null))
-                            member.Field.SetValue(target, placeholder);
+                        if (Unassigned(member.Field.FieldType) is { } placeholder)
+                        {
+                            var getter = GetFastObjectGetter(member);
+                            var cur = getter != null ? getter(target) : member.Field.GetValue(target);
+                            if (ReferenceEquals(cur, null))
+                                SetFastOrReflectObject(target, member, placeholder);
+                        }
                     }
                     else if (NeedsFillMissing(member.Shape))
                     {
@@ -989,7 +1059,12 @@ namespace Unbound.Runtime
                 {
                     if (TryReadAndSetFast(target, member, node))
                         continue;
-                    var existing = NeedsExistingValue(member.Shape) ? member.Field.GetValue(target) : null;
+                    object existing = null;
+                    if (NeedsExistingValue(member.Shape))
+                    {
+                        var getter = GetFastObjectGetter(member);
+                        existing = getter != null ? getter(target) : member.Field.GetValue(target);
+                    }
                     bool pushPath = m_MissingOwner != null && (SerializationRules.IsComposite(member.Shape)
                         || ((member.Shape == Shape.Array || member.Shape == Shape.List)
                             && (member.ElementShape == Shape.UnityObject || SerializationRules.IsComposite(member.ElementShape))));
@@ -1030,9 +1105,11 @@ namespace Unbound.Runtime
             if (!NeedsFillMissing(member.Shape)) return;
             try
             {
-                var value = member.Field.GetValue(target);
+                var getter = GetFastObjectGetter(member);
+                var value = getter != null ? getter(target) : member.Field.GetValue(target);
                 var filled = Filled(value, member.Field.FieldType, member.Shape, member.ElementType, depth);
-                if (!ReferenceEquals(filled, value) || member.Field.FieldType.IsValueType) member.Field.SetValue(target, filled);
+                if (!ReferenceEquals(filled, value) || member.Field.FieldType.IsValueType)
+                    SetFastOrReflectObject(target, member, filled);
             }
             catch (Exception e)
             {
@@ -1045,9 +1122,9 @@ namespace Unbound.Runtime
             switch (shape)
             {
                 case Shape.Array:
-                    return value ?? Array.CreateInstance(elementType, 0);
+                    return value ?? CreateEmptyArray(elementType);
                 case Shape.List:
-                    return value ?? Activator.CreateInstance(type);
+                    return value ?? CreateListInstance(type, 0);
                 case Shape.String:
                     return value ?? "";
                 case Shape.AnimationCurve:
@@ -1058,8 +1135,9 @@ namespace Unbound.Runtime
                 case Shape.Composite:
                     if (depth >= 10) return value;
                     value ??= SerializationRules.Create(type);
-                    foreach (var nested in SerializationRules.Members(type, shape == Shape.GuiStyleState))
-                        FillMissing(value, nested, depth + 1);
+                    var nestedMembers = SerializationRules.Members(type, shape == Shape.GuiStyleState);
+                    for (int i = 0; i < nestedMembers.Length; i++)
+                        FillMissing(value, nestedMembers[i], depth + 1);
                     return value;
                 default:
                     return value;
@@ -1101,13 +1179,13 @@ namespace Unbound.Runtime
                     var obj = reference.IsNull ? null : m_Resolver.Resolve(reference, typeof(Object));
                     return LazyReferences.Make(type, LazyReferences.IdOf(reference, obj));
                 }
-                case Shape.Vector2: return new Vector2(node.Float("x"), node.Float("y"));
-                case Shape.Vector3: return new Vector3(node.Float("x"), node.Float("y"), node.Float("z"));
-                case Shape.Vector4: return new Vector4(node.Float("x"), node.Float("y"), node.Float("z"), node.Float("w"));
+                case Shape.Vector2: return node.AsVector2();
+                case Shape.Vector3: return node.AsVector3();
+                case Shape.Vector4: return node.AsVector4();
                 case Shape.Vector2Int: return new Vector2Int(node.Int("x"), node.Int("y"));
                 case Shape.Vector3Int: return new Vector3Int(node.Int("x"), node.Int("y"), node.Int("z"));
-                case Shape.Quaternion: return new Quaternion(node.Float("x"), node.Float("y"), node.Float("z"), node.Float("w", 1f));
-                case Shape.Color: return new Color(node.Float("r"), node.Float("g"), node.Float("b"), node.Float("a"));
+                case Shape.Quaternion: return node.AsQuaternion();
+                case Shape.Color: return node.AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f);
                 case Shape.Color32:
                 {
                     uint rgba = (uint)node.Long("rgba");
@@ -1191,10 +1269,217 @@ namespace Unbound.Runtime
             }
         }
 
+        static readonly ConditionalWeakTable<Type, Func<int, IList>> s_ListFactories = new ConditionalWeakTable<Type, Func<int, IList>>();
+        static readonly ConditionalWeakTable<Type, Func<Array>> s_EmptyArrayFactories = new ConditionalWeakTable<Type, Func<Array>>();
+
+        internal static void ClearCache()
+        {
+            s_ListFactories.Clear();
+            s_EmptyArrayFactories.Clear();
+        }
+
+        static Array CreateEmptyArray(Type elementType)
+        {
+            if (s_EmptyArrayFactories.TryGetValue(elementType, out var factory))
+                return factory();
+            factory = BuildEmptyArrayFactory(elementType);
+            s_EmptyArrayFactories.AddOrUpdate(elementType, factory);
+            return factory();
+        }
+
+        static Func<Array> BuildEmptyArrayFactory(Type elementType)
+        {
+            if (RuntimeFeature.IsDynamicCodeSupported)
+            {
+                try
+                {
+                    var dm = new DynamicMethod(
+                        "UnboundEmptyArr_" + elementType.Name,
+                        typeof(Array),
+                        Type.EmptyTypes,
+                        restrictedSkipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Newarr, elementType);
+                    il.Emit(OpCodes.Ret);
+                    return (Func<Array>)dm.CreateDelegate(typeof(Func<Array>));
+                }
+                catch (PlatformNotSupportedException) { }
+            }
+            return () => Array.CreateInstance(elementType, 0);
+        }
+
         internal static IList CreateListInstance(Type listType, int capacity)
         {
-            try { return (IList)Activator.CreateInstance(listType, capacity); }
-            catch (MissingMethodException) { return (IList)Activator.CreateInstance(listType); }
+            if (s_ListFactories.TryGetValue(listType, out var factory))
+                return factory(capacity);
+            factory = BuildListFactory(listType);
+            s_ListFactories.AddOrUpdate(listType, factory);
+            return factory(capacity);
+        }
+
+        static Func<int, IList> BuildListFactory(Type listType)
+        {
+            var capCtor = listType.GetConstructor(new[] { typeof(int) });
+            var defaultCtor = capCtor == null ? listType.GetConstructor(Type.EmptyTypes) : null;
+            if (RuntimeFeature.IsDynamicCodeSupported && (capCtor != null || defaultCtor != null))
+            {
+                try
+                {
+                    var dm = new DynamicMethod(
+                        "UnboundNewList_" + listType.Name,
+                        typeof(IList),
+                        new[] { typeof(int) },
+                        restrictedSkipVisibility: true);
+                    var il = dm.GetILGenerator();
+                    if (capCtor != null)
+                    {
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Newobj, capCtor);
+                    }
+                    else
+                    {
+                        il.Emit(OpCodes.Newobj, defaultCtor);
+                    }
+                    il.Emit(OpCodes.Ret);
+                    return (Func<int, IList>)dm.CreateDelegate(typeof(Func<int, IList>));
+                }
+                catch (PlatformNotSupportedException) { }
+            }
+            if (capCtor != null) return cap => (IList)Activator.CreateInstance(listType, cap);
+            return _ => (IList)Activator.CreateInstance(listType);
+        }
+
+        static object TryReadTypedSeqCollection(YNode[] seqItems, Type collectionType)
+        {
+            int count = seqItems.Length;
+            if (collectionType.IsArray)
+            {
+                if (collectionType == typeof(int[]))
+                {
+                    var arr = count == 0 ? Array.Empty<int>() : new int[count];
+                    for (int i = 0; i < count; i++) arr[i] = (int)seqItems[i].AsLong();
+                    return arr;
+                }
+                if (collectionType == typeof(float[]))
+                {
+                    var arr = count == 0 ? Array.Empty<float>() : new float[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsFloat();
+                    return arr;
+                }
+                if (collectionType == typeof(string[]))
+                {
+                    var arr = count == 0 ? Array.Empty<string>() : new string[count];
+                    for (int i = 0; i < count; i++)
+                    {
+                        var item = seqItems[i];
+                        arr[i] = item.Kind == YKind.Scalar ? item.Scalar : "";
+                    }
+                    return arr;
+                }
+                if (collectionType == typeof(bool[]))
+                {
+                    var arr = count == 0 ? Array.Empty<bool>() : new bool[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsBool();
+                    return arr;
+                }
+                if (collectionType == typeof(byte[]))
+                {
+                    var arr = count == 0 ? Array.Empty<byte>() : new byte[count];
+                    for (int i = 0; i < count; i++) arr[i] = (byte)seqItems[i].AsLong();
+                    return arr;
+                }
+                if (collectionType == typeof(long[]))
+                {
+                    var arr = count == 0 ? Array.Empty<long>() : new long[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsLong();
+                    return arr;
+                }
+                if (collectionType == typeof(double[]))
+                {
+                    var arr = count == 0 ? Array.Empty<double>() : new double[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsDouble();
+                    return arr;
+                }
+                if (collectionType == typeof(Vector2[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Vector2>() : new Vector2[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsVector2();
+                    return arr;
+                }
+                if (collectionType == typeof(Vector3[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Vector3>() : new Vector3[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsVector3();
+                    return arr;
+                }
+                if (collectionType == typeof(Vector4[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Vector4>() : new Vector4[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsVector4();
+                    return arr;
+                }
+                if (collectionType == typeof(Quaternion[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Quaternion>() : new Quaternion[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsQuaternion();
+                    return arr;
+                }
+                if (collectionType == typeof(Color[]))
+                {
+                    var arr = count == 0 ? Array.Empty<Color>() : new Color[count];
+                    for (int i = 0; i < count; i++) arr[i] = seqItems[i].AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f);
+                    return arr;
+                }
+                return null;
+            }
+            if (collectionType == typeof(List<int>))
+            {
+                var list = new List<int>(count);
+                for (int i = 0; i < count; i++) list.Add((int)seqItems[i].AsLong());
+                return list;
+            }
+            if (collectionType == typeof(List<float>))
+            {
+                var list = new List<float>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsFloat());
+                return list;
+            }
+            if (collectionType == typeof(List<string>))
+            {
+                var list = new List<string>(count);
+                for (int i = 0; i < count; i++)
+                {
+                    var item = seqItems[i];
+                    list.Add(item.Kind == YKind.Scalar ? item.Scalar : "");
+                }
+                return list;
+            }
+            if (collectionType == typeof(List<bool>))
+            {
+                var list = new List<bool>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsBool());
+                return list;
+            }
+            if (collectionType == typeof(List<Vector2>))
+            {
+                var list = new List<Vector2>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsVector2());
+                return list;
+            }
+            if (collectionType == typeof(List<Vector3>))
+            {
+                var list = new List<Vector3>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsVector3());
+                return list;
+            }
+            if (collectionType == typeof(List<Color>))
+            {
+                var list = new List<Color>(count);
+                for (int i = 0; i < count; i++) list.Add(seqItems[i].AsColor(new Color(0f, 0f, 0f, 0f), defaultAlpha: 0f));
+                return list;
+            }
+            return null;
         }
 
         object ReadCollection(YNode node, Type collectionType, Type elementType, Shape elementShape, int depth, YNode modLayers = null)
@@ -1225,7 +1510,10 @@ namespace Unbound.Runtime
             }
             else
             {
-                count = node.Kind == YKind.Seq ? node.Items.Length : 0;
+                var seqItems = node.Kind == YKind.Seq ? node.Items : Array.Empty<YNode>();
+                if (TryReadTypedSeqCollection(seqItems, collectionType) is { } fast)
+                    return fast;
+                count = seqItems.Length;
                 items = null;
             }
             IList result;

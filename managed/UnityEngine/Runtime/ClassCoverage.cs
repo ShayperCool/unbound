@@ -120,7 +120,29 @@ namespace Unbound.Runtime
         }
 
         static readonly System.Collections.Concurrent.ConcurrentDictionary<Type, bool> s_Reads = new System.Collections.Concurrent.ConcurrentDictionary<Type, bool>();
-        internal static void ClearCache() => s_Reads.Clear();
+        static readonly System.Collections.Concurrent.ConcurrentDictionary<int, bool> s_AlwaysHandled = new System.Collections.Concurrent.ConcurrentDictionary<int, bool>();
+        internal static void ClearCache()
+        {
+            s_Reads.Clear();
+            s_AlwaysHandled.Clear();
+        }
+
+        static bool IsAlwaysHandledUncached(int classId)
+        {
+            // Release-dependent or document-data-dependent classes must be classified per document.
+            if (classId == 92 || classId == 181963792 || classId == 1307931743 || classId == 1233149941)
+                return false;
+            if (s_IgnoredWithoutData.ContainsKey(classId))
+                return false;
+            if (s_Loader.ContainsKey(classId) || s_Ignored.ContainsKey(classId))
+                return true;
+            var type = EngineTypes.ForClassId(classId, null, warn: false);
+            if (type == null) return false;
+            return AudioMixerEffectAdapters.IsEffectType(type)
+                || type == typeof(FlareLayer)
+                || type.IsDefined(typeof(EnabledOnlySerializedStateAttribute), inherit: false)
+                || Reads(type);
+        }
 
         /// <summary>Whether a registered class reads its documents' data.</summary>
         static bool Reads(Type type) => s_Reads.GetOrAdd(type, ReadsUncached);
@@ -149,6 +171,7 @@ namespace Unbound.Runtime
         internal static void Note(YDocument doc, string path)
         {
             if (doc.Stripped) return;
+            if (s_AlwaysHandled.GetOrAdd(doc.ClassId, IsAlwaysHandledUncached)) return;
             var (reading, detail) = Classify(doc.ClassId, DataOf(doc.Body));
             if (reading != ClassReading.Unread && reading != ClassReading.Unknown && reading != ClassReading.Unsupported) return;
             lock (s_Warned)

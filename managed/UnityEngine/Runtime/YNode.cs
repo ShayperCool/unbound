@@ -51,10 +51,11 @@ namespace Unbound.Runtime
             var keys = Keys;
             if (!CoverageOn && !Trace.UnreadOn)
             {
+                int keyLen = key.Length;
                 for (int i = 0; i < keys.Length; i++)
                 {
                     var k = keys[i];
-                    if (ReferenceEquals(k, key) || string.Equals(k, key, StringComparison.Ordinal))
+                    if (ReferenceEquals(k, key) || (k.Length == keyLen && string.Equals(k, key, StringComparison.Ordinal)))
                         return Values[i];
                 }
                 return null;
@@ -150,7 +151,33 @@ namespace Unbound.Runtime
             return double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : fallback;
         }
 
-        internal float AsFloat(float fallback = 0f) => (float)AsDouble(fallback);
+        internal float AsFloat(float fallback = 0f)
+        {
+            if (CoverageOn) CoverageRead = true;
+            if (Kind != YKind.Scalar) return fallback;
+            var s = Scalar;
+            if (s != null)
+            {
+                if (s.Length == 1)
+                {
+                    int digit = s[0] - '0';
+                    if ((uint)digit <= 9u) return digit;
+                }
+                switch (s)
+                {
+                    case "-1": return -1f;
+                    case "0.0": return 0f;
+                    case "1.0": return 1f;
+                    case "-0": case "-0.0": return -0f;
+                    case "0.5": return 0.5f;
+                    case "-0.5": return -0.5f;
+                    case "Infinity": case "inf": return float.PositiveInfinity;
+                    case "-Infinity": case "-inf": return float.NegativeInfinity;
+                    case "NaN": case "nan": return float.NaN;
+                }
+            }
+            return float.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : fallback;
+        }
 
         internal bool AsBool(bool fallback = false)
         {
@@ -189,20 +216,35 @@ namespace Unbound.Runtime
             return Convert.FromHexString(Scalar.Length % 2 == 0 ? Scalar : Scalar.Substring(0, Scalar.Length - 1));
         }
 
+        internal UnityEngine.Vector2 AsVector2() =>
+            Kind == YKind.Map ? new UnityEngine.Vector2(Float("x"), Float("y")) : default;
+
+        internal UnityEngine.Vector3 AsVector3(UnityEngine.Vector3 fallback = default) =>
+            Kind == YKind.Map ? new UnityEngine.Vector3(Float("x"), Float("y"), Float("z")) : fallback;
+
+        internal UnityEngine.Vector4 AsVector4() =>
+            Kind == YKind.Map ? new UnityEngine.Vector4(Float("x"), Float("y"), Float("z"), Float("w")) : default;
+
+        internal UnityEngine.Quaternion AsQuaternion() =>
+            Kind == YKind.Map ? new UnityEngine.Quaternion(Float("x"), Float("y"), Float("z"), Float("w", 1f)) : UnityEngine.Quaternion.identity;
+
+        internal UnityEngine.Color AsColor(UnityEngine.Color fallback, float defaultAlpha = 1f) =>
+            Kind == YKind.Map ? new UnityEngine.Color(Float("r"), Float("g"), Float("b"), Float("a", defaultAlpha)) : fallback;
+
         internal UnityEngine.Vector2 Vector2(string key) =>
-            Get(key) is YNode n ? new UnityEngine.Vector2(n.Float("x"), n.Float("y")) : default;
+            Get(key) is YNode n ? n.AsVector2() : default;
 
         internal UnityEngine.Vector3 Vector3(string key, UnityEngine.Vector3 fallback = default) =>
-            Get(key) is YNode n && n.Kind == YKind.Map ? new UnityEngine.Vector3(n.Float("x"), n.Float("y"), n.Float("z")) : fallback;
+            Get(key) is YNode n ? n.AsVector3(fallback) : fallback;
 
         internal UnityEngine.Vector4 Vector4(string key) =>
-            Get(key) is YNode n ? new UnityEngine.Vector4(n.Float("x"), n.Float("y"), n.Float("z"), n.Float("w")) : default;
+            Get(key) is YNode n ? n.AsVector4() : default;
 
         internal UnityEngine.Quaternion Quaternion(string key) =>
-            Get(key) is YNode n && n.Kind == YKind.Map ? new UnityEngine.Quaternion(n.Float("x"), n.Float("y"), n.Float("z"), n.Float("w", 1f)) : UnityEngine.Quaternion.identity;
+            Get(key) is YNode n ? n.AsQuaternion() : UnityEngine.Quaternion.identity;
 
         internal UnityEngine.Color Color(string key, UnityEngine.Color fallback) =>
-            Get(key) is YNode n && n.Kind == YKind.Map ? new UnityEngine.Color(n.Float("r"), n.Float("g"), n.Float("b"), n.Float("a", 1f)) : fallback;
+            Get(key) is YNode n ? n.AsColor(fallback) : fallback;
 
         internal UnityEngine.Rect Rect(string key) =>
             Get(key) is YNode n ? new UnityEngine.Rect(n.Float("x"), n.Float("y"), n.Float("width"), n.Float("height")) : default;
@@ -213,6 +255,8 @@ namespace Unbound.Runtime
         internal ObjectRef AsRef()
         {
             if (Kind != YKind.Map) return default;
+            if (!CoverageOn && !Trace.UnreadOn && Keys.Length == 1)
+                return new ObjectRef(Long("fileID"), null, 0);
             return new ObjectRef(Long("fileID"), Str("guid"), Int("type"));
         }
 
@@ -420,6 +464,14 @@ namespace Unbound.Runtime
             }
         }
 
+        struct KeyCacheSlot
+        {
+            internal uint Hash;
+            internal string[] Keys;
+        }
+
+        const int KeyCacheMask = 511;
+
         internal static List<YDocument> DecodeDocuments(byte* data, long length)
         {
             var reader = new Reader(data, length);
@@ -439,6 +491,8 @@ namespace Unbound.Runtime
                         (hexBlobKeys ??= new bool[stringCount])[i] = true;
                 }
                 var scalarNodes = stringCount == 0 ? Array.Empty<YNode>() : new YNode[stringCount];
+                var singleKeyArrays = stringCount == 0 ? Array.Empty<string[]>() : new string[stringCount][];
+                var keyCache = new KeyCacheSlot[KeyCacheMask + 1];
                 uint count = reader.ReadU32();
                 var docs = new List<YDocument>((int)count);
                 for (uint i = 0; i < count; i++)
@@ -450,7 +504,7 @@ namespace Unbound.Runtime
                         Stripped = reader.ReadU8() != 0,
                         TypeName = reader.ReadTableString(strings),
                     };
-                    doc.Body = reader.ReadIndexedNode(strings, scalarNodes, hexBlobKeys);
+                    doc.Body = reader.ReadIndexedNode(strings, scalarNodes, hexBlobKeys, singleKeyArrays, keyCache);
                     docs.Add(doc);
                 }
                 return docs;
@@ -593,7 +647,7 @@ namespace Unbound.Runtime
                 return new YNode { Kind = YKind.Scalar, Scalar = Encoding.UTF8.GetString(src, (int)length) };
             }
 
-            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes, bool[] hexBlobKeys, bool preferHexBytes = false)
+            internal YNode ReadIndexedNode(string[] table, YNode[] scalarNodes, bool[] hexBlobKeys, string[][] singleKeyArrays, KeyCacheSlot[] keyCache, bool preferHexBytes = false)
             {
                 var kind = ReadU8();
                 switch (kind)
@@ -622,26 +676,92 @@ namespace Unbound.Runtime
                     {
                         uint n = ReadU32();
                         var items = n == 0 ? Array.Empty<YNode>() : new YNode[n];
-                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys);
+                        for (uint i = 0; i < n; i++) items[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys, singleKeyArrays, keyCache);
                         return new YNode { Kind = YKind.Seq, Items = items };
                     }
                     case (byte)YKind.Map:
-                    {
-                        uint n = ReadU32();
-                        var keys = n == 0 ? Array.Empty<string>() : new string[n];
-                        var values = n == 0 ? Array.Empty<YNode>() : new YNode[n];
-                        for (uint i = 0; i < n; i++)
-                        {
-                            uint keyIdx = ReadU32();
-                            if (keyIdx >= (uint)table.Length) throw new FormatException("bad string table index");
-                            keys[i] = table[keyIdx];
-                            values[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys, hexBlobKeys != null && hexBlobKeys[keyIdx]);
-                        }
-                        return new YNode { Kind = YKind.Map, Keys = keys, Values = values };
-                    }
+                        return ReadIndexedMap(table, scalarNodes, hexBlobKeys, singleKeyArrays, keyCache);
                     default:
                         throw new FormatException($"bad node tag {kind}");
                 }
+            }
+
+            YNode ReadIndexedMap(string[] table, YNode[] scalarNodes, bool[] hexBlobKeys, string[][] singleKeyArrays, KeyCacheSlot[] keyCache)
+            {
+                uint n = ReadU32();
+                if (n == 0)
+                    return new YNode { Kind = YKind.Map, Keys = Array.Empty<string>(), Values = Array.Empty<YNode>() };
+                if (n == 1)
+                {
+                    uint keyIdx = ReadU32();
+                    if (keyIdx >= (uint)table.Length) throw new FormatException("bad string table index");
+                    var keys1 = singleKeyArrays[keyIdx] ??= new[] { table[keyIdx] };
+                    var val = ReadIndexedNode(table, scalarNodes, hexBlobKeys, singleKeyArrays, keyCache, hexBlobKeys != null && hexBlobKeys[keyIdx]);
+                    return new YNode { Kind = YKind.Map, Keys = keys1, Values = new[] { val } };
+                }
+                if (n <= 32)
+                {
+                    uint* keyIndices = stackalloc uint[(int)n];
+                    var values = new YNode[n];
+                    uint hash = 2166136261u ^ n;
+                    for (int i = 0; i < (int)n; i++)
+                    {
+                        uint keyIdx = ReadU32();
+                        if (keyIdx >= (uint)table.Length) throw new FormatException("bad string table index");
+                        keyIndices[i] = keyIdx;
+                        hash = (hash ^ keyIdx) * 16777619u;
+                        values[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys, singleKeyArrays, keyCache, hexBlobKeys != null && hexBlobKeys[keyIdx]);
+                    }
+                    var cachedKeys = LookupOrInsertKeyArray(table, keyCache, hash, keyIndices, (int)n);
+                    return new YNode { Kind = YKind.Map, Keys = cachedKeys, Values = values };
+                }
+                var keys = new string[n];
+                var largeValues = new YNode[n];
+                for (uint i = 0; i < n; i++)
+                {
+                    uint keyIdx = ReadU32();
+                    if (keyIdx >= (uint)table.Length) throw new FormatException("bad string table index");
+                    keys[i] = table[keyIdx];
+                    largeValues[i] = ReadIndexedNode(table, scalarNodes, hexBlobKeys, singleKeyArrays, keyCache, hexBlobKeys != null && hexBlobKeys[keyIdx]);
+                }
+                return new YNode { Kind = YKind.Map, Keys = keys, Values = largeValues };
+            }
+
+            static string[] LookupOrInsertKeyArray(string[] table, KeyCacheSlot[] keyCache, uint hash, uint* keyIndices, int count)
+            {
+                int slotIdx = (int)(hash & KeyCacheMask);
+                for (int probe = 0; probe < 4; probe++)
+                {
+                    ref var slot = ref keyCache[(slotIdx + probe) & KeyCacheMask];
+                    var existing = slot.Keys;
+                    if (existing == null)
+                    {
+                        var created = new string[count];
+                        for (int i = 0; i < count; i++) created[i] = table[keyIndices[i]];
+                        slot.Hash = hash;
+                        slot.Keys = created;
+                        return created;
+                    }
+                    if (slot.Hash == hash && existing.Length == count)
+                    {
+                        bool match = true;
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (!ReferenceEquals(existing[i], table[keyIndices[i]]))
+                            {
+                                match = false;
+                                break;
+                            }
+                        }
+                        if (match) return existing;
+                    }
+                }
+                var fresh = new string[count];
+                for (int i = 0; i < count; i++) fresh[i] = table[keyIndices[i]];
+                ref var evict = ref keyCache[slotIdx];
+                evict.Hash = hash;
+                evict.Keys = fresh;
+                return fresh;
             }
 
             internal YNode ReadNode(bool preferHexBytes = false)

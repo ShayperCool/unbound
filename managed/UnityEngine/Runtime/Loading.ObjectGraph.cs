@@ -40,6 +40,9 @@ namespace Unbound.Runtime
             var components = new List<(Component Component, YDocument Doc)>(docCount > 16 ? docCount / 2 : 0);
             var assets = new List<(Object Asset, YDocument Doc)>();
             bool isAsset = kind != Kind.Scene;
+            bool hasFlareLayer = false;
+            bool hasAnimator = false;
+            bool hasRigidbody = false;
             YDocument sceneRoots = null;
             var deleted = new Dictionary<long, Type>();
             Dictionary<long, List<long>> orderedComponents = null;
@@ -146,6 +149,9 @@ namespace Unbound.Runtime
                         c.IsPersistentAsset = isAsset;
                         if (header.Link != null) PrefabLinks.Set(c, header.Link);
                         if (c is Transform t) entry.Go.m_Transform = t;
+                        else if (c is FlareLayer) hasFlareLayer = true;
+                        else if (c is Animator) hasAnimator = true;
+                        else if (c is Rigidbody) hasRigidbody = true;
                         file.Objects[doc.FileId] = c;
                         if (kind == Kind.Scene)
                         {
@@ -186,43 +192,34 @@ namespace Unbound.Runtime
             }
 
             // Component order as each GameObject lists it, the Transform first.
-            var componentsByOwner = new Dictionary<GameObject, List<Component>>(
-                gameObjects.Count, ReferenceEqualityComparer.Instance);
-            foreach (var (c, _) in components)
-            {
-                var ownerGo = c.m_GameObject;
-                if (ownerGo == null) continue;
-                if (!componentsByOwner.TryGetValue(ownerGo, out var owned))
-                    componentsByOwner[ownerGo] = owned = new List<Component>(4);
-                owned.Add(c);
-            }
             foreach (var (ownerId, (go, doc)) in gameObjects)
             {
                 if (orderedComponents != null && orderedComponents.TryGetValue(ownerId, out var resolvedOrder))
                 {
-                    foreach (var cid in resolvedOrder)
-                        if (file.Objects.TryGetValue(cid, out var o) && o is Component c && c.m_GameObject == go)
+                    for (int i = 0; i < resolvedOrder.Count; i++)
+                        if (file.Objects.TryGetValue(resolvedOrder[i], out var o) && o is Component c && ReferenceEquals(c.m_GameObject, go))
                             go.m_Components.Add(c);
                 }
-                else
+                else if (doc.Body.Get("m_Component") is { Kind: YKind.Seq, Items: var compItems })
                 {
-                    foreach (var reference in ComponentReferences(doc.Body))
+                    for (int i = 0; i < compItems.Length; i++)
                     {
-                        if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Component c && c.m_GameObject == go)
+                        var compRef = compItems[i].Ref("component");
+                        if (!compRef.IsNull && file.Objects.TryGetValue(compRef.FileId, out var o) && o is Component c && ReferenceEquals(c.m_GameObject, go))
                             go.m_Components.Add(c);
                     }
                 }
-                // Components the list does not name (added by prefab overrides) keep document order.
-                if (componentsByOwner.TryGetValue(go, out var owned)
-                    && !(owned.Count == 1 && go.m_Components.Count == 1 && ReferenceEquals(go.m_Components[0], owned[0])))
-                {
-                    for (int i = 0; i < owned.Count; i++)
-                    {
-                        var c = owned[i];
-                        if (!IdentityLists.Contains(go.m_Components, c))
-                            go.m_Components.Add(c);
-                    }
-                }
+            }
+            // Components the list does not name (added by prefab overrides) keep document order.
+            for (int i = 0; i < components.Count; i++)
+            {
+                var c = components[i].Component;
+                var ownerGo = c.m_GameObject;
+                if (ownerGo != null && !IdentityLists.Contains(ownerGo.m_Components, c))
+                    ownerGo.m_Components.Add(c);
+            }
+            foreach (var (_, (go, _)) in gameObjects)
+            {
                 if (go.m_Transform == null)
                 {
                     go.AddTransform(typeof(Transform));
@@ -234,7 +231,8 @@ namespace Unbound.Runtime
                 }
             }
 
-            foreach (var (go, _) in gameObjects.Values) FlareLayer.RepairCamera(go, path, isAsset);
+            if (hasFlareLayer)
+                foreach (var (go, _) in gameObjects.Values) FlareLayer.RepairCamera(go, path, isAsset);
 
             BuildHierarchy(file, components, gameObjects, sceneRoots);
             if (created != null)
@@ -246,9 +244,14 @@ namespace Unbound.Runtime
             // Data.
             YamlReader reader = null;
             foreach (var (go, doc) in gameObjects.Values)
-                go.m_Icon = file.Resolve(doc.Body.Ref("m_Icon"), typeof(Texture2D)) as Texture2D;
-            foreach (var (c, doc) in components)
             {
+                var iconRef = doc.Body.Ref("m_Icon");
+                if (!iconRef.IsNull)
+                    go.m_Icon = file.Resolve(iconRef, typeof(Texture2D)) as Texture2D;
+            }
+            for (int i = 0; i < components.Count; i++)
+            {
+                var (c, doc) = components[i];
                 try
                 {
                     if (c is MonoBehaviour) reader ??= new YamlReader(file);
@@ -259,38 +262,50 @@ namespace Unbound.Runtime
                     Debug.LogWarning($"Unbound: reading {doc.TypeName} of '{c.m_GameObject?.m_Name}' in {path}: {e}");
                 }
             }
-            foreach (var (asset, doc) in AssetsInReadOrder(assets))
+            if (assets.Count > 0)
             {
-                try
+                for (int pass = 0; pass < 2; pass++)
                 {
-                    if (asset is ScriptableObject) reader ??= new YamlReader(file);
-                    ReadAsset(asset, doc, file, reader);
-                }
-                catch (Exception e)
-                {
-                    if (asset is Sprite)
+                    for (int i = 0; i < assets.Count; i++)
                     {
-                        Debug.LogError($"Unbound: cannot load Sprite '{asset.m_Name}' (class 213, fileID {doc.FileId}) in {path}: {e.Message}");
-                        file.Objects.Remove(doc.FileId);
-                        Object.DestroyImmediate(asset, true);
+                        var (asset, doc) = assets[i];
+                        bool isSprite = asset is Sprite;
+                        if ((pass == 0) == isSprite) continue;
+                        try
+                        {
+                            if (asset is ScriptableObject) reader ??= new YamlReader(file);
+                            ReadAsset(asset, doc, file, reader);
+                        }
+                        catch (Exception e)
+                        {
+                            if (isSprite)
+                            {
+                                Debug.LogError($"Unbound: cannot load Sprite '{asset.m_Name}' (class 213, fileID {doc.FileId}) in {path}: {e.Message}");
+                                file.Objects.Remove(doc.FileId);
+                                Object.DestroyImmediate(asset, true);
+                            }
+                            else Debug.LogWarning($"Unbound: reading {doc.TypeName} {doc.FileId} in {path}: {e}");
+                        }
                     }
-                    else Debug.LogWarning($"Unbound: reading {doc.TypeName} {doc.FileId} in {path}: {e}");
                 }
+                assets.RemoveAll(entry => entry.Asset is Sprite && entry.Asset == null);
             }
-            assets.RemoveAll(entry => entry.Asset is Sprite && entry.Asset == null);
             // A model imported with Optimize Game Objects: its hierarchy as the importer leaves it
             // (the objects it removes are not part of the file).
             bool optimized = false;
             using (PrefabRecordTiming.QuietScope.Begin())
             {
-                foreach (var (c, _) in components)
-                    if (c is Animator animator && animator.m_OptimizeOnLoad != null)
-                    {
-                        var exposed = animator.m_OptimizeOnLoad;
-                        animator.m_OptimizeOnLoad = null;
-                        HierarchyOptimizer.Optimize(animator.m_GameObject, exposed, imported: true);
-                        optimized = true;
-                    }
+                if (hasAnimator)
+                {
+                    for (int i = 0; i < components.Count; i++)
+                        if (components[i].Component is Animator animator && animator.m_OptimizeOnLoad != null)
+                        {
+                            var exposed = animator.m_OptimizeOnLoad;
+                            animator.m_OptimizeOnLoad = null;
+                            HierarchyOptimizer.Optimize(animator.m_GameObject, exposed, imported: true);
+                            optimized = true;
+                        }
+                }
                 if (optimized)
                 {
                     var removed = new List<long>();
@@ -310,8 +325,9 @@ namespace Unbound.Runtime
             // Attachment precedes serialized fields and may precede the Transform itself.
             // Snapshot only after every local pose and parent is final, including the
             // flattened prefab overrides. An inactive body must not capture later caller edits.
-            foreach (var (c, _) in components)
-                if (c is Rigidbody rb) rb.CaptureInactivePose();
+            if (hasRigidbody)
+                for (int i = 0; i < components.Count; i++)
+                    if (components[i].Component is Rigidbody rb) rb.CaptureInactivePose();
 
             SetMainObject(file, kind, assets);
             if (!deferScriptableCallbacks)
@@ -330,7 +346,7 @@ namespace Unbound.Runtime
 
         internal static GameObject ReadGameObject(YNode body, Kind kind, SceneData scene, Dictionary<long, PrefabInstanceData> instances)
         {
-            var go = new GameObject(body.Str("m_Name"), bare: true);
+            var go = new GameObject("", bare: true);
             return HydrateExistingGameObject(go, body, kind, scene, instances);
         }
 
@@ -830,7 +846,7 @@ namespace Unbound.Runtime
             else
             {
                 c.ReadSerialized(body, file);
-                Trace.NoteUnread(c.GetType().Name, body);
+                if (Trace.UnreadOn) Trace.NoteUnread(c.GetType().Name, body);
             }
         }
 
@@ -840,7 +856,7 @@ namespace Unbound.Runtime
                 (reader ?? new YamlReader(file)).ReadScriptObject(asset, doc.Body);
             else if (AssetAdapters.TryRead(asset, doc.Body, file))
             {
-                Trace.NoteUnread(asset.GetType().Name, doc.Body);
+                if (Trace.UnreadOn) Trace.NoteUnread(asset.GetType().Name, doc.Body);
             }
             // Otherwise a class Unbound knows but cannot read: it loads with default settings
             // (ClassCoverage.Note warned).
@@ -851,52 +867,72 @@ namespace Unbound.Runtime
         {
             int goCount = gameObjects.Count;
             var transforms = new List<(Transform T, YNode Body)>(goCount);
-            foreach (var (c, doc) in components)
-                if (c is Transform t) transforms.Add((t, doc.Body));
-            foreach (var (t, body) in transforms)
+            for (int i = 0; i < components.Count; i++)
+                if (components[i].Component is Transform t) transforms.Add((t, components[i].Doc.Body));
+            for (int i = 0; i < transforms.Count; i++)
             {
+                var (t, body) = transforms[i];
                 var father = ParentOf(body);
                 t.m_Parent = !father.IsNull && file.Objects.TryGetValue(father.FileId, out var p) ? p as Transform : null;
             }
             var attachedChildren = new HashSet<Transform>(transforms.Count, ReferenceEqualityComparer.Instance);
-            foreach (var (t, body) in transforms)
+            for (int i = 0; i < transforms.Count; i++)
             {
-                foreach (var r in ChildReferences(body))
+                var (t, body) = transforms[i];
+                if (body.Get("m_Children") is { Kind: YKind.Seq, Items: var childItems })
                 {
-                    if (file.Objects.TryGetValue(r.FileId, out var o) && o is Transform child && child.m_Parent == t && attachedChildren.Add(child))
-                        t.m_Children.Add(child);
+                    for (int k = 0; k < childItems.Length; k++)
+                    {
+                        var r = childItems[k].AsRef();
+                        if (!r.IsNull && file.Objects.TryGetValue(r.FileId, out var o) && o is Transform child && ReferenceEquals(child.m_Parent, t) && attachedChildren.Add(child))
+                            t.m_Children.Add(child);
+                    }
                 }
             }
             // Children whose parent does not list them.
-            foreach (var (t, _) in transforms)
+            for (int i = 0; i < transforms.Count; i++)
+            {
+                var t = transforms[i].T;
                 if (t.m_Parent != null && attachedChildren.Add(t))
                     t.m_Parent.m_Children.Add(t);
+            }
 
             int rootCap = Math.Min(goCount, 64);
             var roots = new List<Transform>(rootCap);
             var rootSet = new HashSet<Transform>(rootCap, ReferenceEqualityComparer.Instance);
-            if (sceneRoots != null)
+            if (sceneRoots != null && sceneRoots.Body.Get("m_Roots") is { Kind: YKind.Seq, Items: var rootItems })
             {
-                foreach (var reference in RootReferences(sceneRoots.Body))
-                    if (file.Objects.TryGetValue(reference.FileId, out var o) && o is Transform root && root.m_Parent == null && rootSet.Add(root))
+                for (int i = 0; i < rootItems.Length; i++)
+                {
+                    var reference = rootItems[i].AsRef();
+                    if (!reference.IsNull && file.Objects.TryGetValue(reference.FileId, out var o) && o is Transform root && root.m_Parent == null && rootSet.Add(root))
                         roots.Add(root);
+                }
             }
-            var unlisted = new List<(Transform T, int Order)>();
-            foreach (var (t, body) in transforms)
-                if (t.m_Parent == null && !rootSet.Contains(t))
-                    unlisted.Add((t, RootOrder(body)));
-            unlisted.Sort((a, b) => a.Order.CompareTo(b.Order));
-            foreach (var (t, _) in unlisted)
+            List<(Transform T, int Order)> unlisted = null;
+            for (int i = 0; i < transforms.Count; i++)
             {
-                roots.Add(t);
-                rootSet.Add(t);
+                var (t, body) = transforms[i];
+                if (t.m_Parent == null && !rootSet.Contains(t))
+                    (unlisted ??= new List<(Transform T, int Order)>()).Add((t, RootOrder(body)));
+            }
+            if (unlisted != null)
+            {
+                if (unlisted.Count > 1) unlisted.Sort((a, b) => a.Order.CompareTo(b.Order));
+                for (int i = 0; i < unlisted.Count; i++)
+                {
+                    var t = unlisted[i].T;
+                    roots.Add(t);
+                    rootSet.Add(t);
+                }
             }
             // GameObjects without a Transform document got one; they are roots.
             foreach (var (go, _) in gameObjects.Values)
                 if (go.m_Transform != null && go.m_Transform.m_Parent == null && rootSet.Add(go.m_Transform))
                     roots.Add(go.m_Transform);
-            foreach (var root in roots)
+            for (int i = 0; i < roots.Count; i++)
             {
+                var root = roots[i];
                 root.InitializeHierarchyStorage(allocated: true);
                 file.Roots.Add(root.m_GameObject);
             }
