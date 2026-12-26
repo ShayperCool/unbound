@@ -610,3 +610,121 @@ fn parallel_step_is_bit_exact_with_single_threaded_step() {
         );
     }
 }
+
+#[test]
+fn step_precomputed_invariants_and_two_key_unit_curve_match_reference() {
+    // 1. Two-key [0, 1] Hermite fast path matches equivalent 3-key curve at every interior sample.
+    let two_key = [
+        NativeKeyframe {
+            time: 0.0,
+            value: 0.4,
+            in_tangent: 0.0,
+            out_tangent: 1.5,
+            in_weight: 1.0 / 3.0,
+            out_weight: 1.0 / 3.0,
+            weighted_mode: 0,
+        },
+        NativeKeyframe {
+            time: 1.0,
+            value: 1.3,
+            in_tangent: -0.6,
+            out_tangent: 0.0,
+            in_weight: 1.0 / 3.0,
+            out_weight: 1.0 / 3.0,
+            weighted_mode: 0,
+        },
+    ];
+    let three_key = [
+        two_key[0],
+        two_key[1],
+        NativeKeyframe {
+            time: 2.0,
+            value: 1.3,
+            in_tangent: 0.0,
+            out_tangent: 0.0,
+            in_weight: 1.0 / 3.0,
+            out_weight: 1.0 / 3.0,
+            weighted_mode: 0,
+        },
+    ];
+    for step in 0..=20 {
+        let t = step as f32 * 0.05;
+        let a = evaluate_animation_curve(&two_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, t);
+        let b = evaluate_animation_curve(&three_key, WRAP_CLAMP_FOREVER, WRAP_CLAMP_FOREVER, t);
+        assert_eq!(
+            a.to_bits(),
+            b.to_bits(),
+            "2-key fast path differed at t={t}"
+        );
+    }
+
+    // 2. Radial-only velocity with a RANDOM orbital offset must still consume orbit_random
+    //    (verifies StepPrecomputed.vel_orb_random includes CURVE_VEL_ORB_OFF_* when radial is active).
+    let mut p_a = NativeParticle {
+        position: [1.0, 2.0, 0.5],
+        velocity: [0.0, 0.0, 0.0],
+        start_size: [1.0; 3],
+        start_color: [255; 4],
+        random_seed: 0x1234_5678,
+        lifetime: 1.5,
+        start_lifetime: 2.0,
+        ..Default::default()
+    };
+    initialize_age(&mut p_a);
+    let mut p_b = p_a;
+    p_b.random_seed = 0x8765_4321;
+
+    let mut curves = [NativeCurve::default(); CURVE_SLOTS_PER_SYSTEM];
+    curves[CURVE_VEL_SPEED_MOD] = NativeCurve {
+        mode: CURVE_MODE_CONSTANT,
+        scalar: 1.0,
+        ..Default::default()
+    };
+    curves[CURVE_VEL_RADIAL] = NativeCurve {
+        mode: CURVE_MODE_CONSTANT,
+        scalar: 2.0,
+        ..Default::default()
+    };
+    // Orbital = 0, but orbital offset X is TwoConstants [-5, 5] -> different seeds produce different offsets!
+    curves[CURVE_VEL_ORB_OFF_X] = NativeCurve {
+        mode: CURVE_MODE_TWO_CONSTANTS,
+        min_scalar: -5.0,
+        scalar: 5.0,
+        ..Default::default()
+    };
+    let cfg = NativeStepConfig {
+        flags: CFG_VELOCITY_ENABLED | CFG_VEL_ORB_VALID | CFG_HAS_GRAVITY,
+        dt: 0.05,
+        nt: 0.3,
+        gravity: [0.0, -9.81, 0.0],
+        ..Default::default()
+    };
+    curves[CURVE_GRAVITY] = NativeCurve {
+        mode: CURVE_MODE_CONSTANT,
+        scalar: 0.5,
+        ..Default::default()
+    };
+
+    let mut batch = [p_a, p_b];
+    let mut marks = [0u8; 2];
+    step_particles_slice(
+        &mut batch,
+        &cfg,
+        &curves,
+        &[],
+        None,
+        &mut marks,
+        None,
+        None,
+        None,
+        false,
+    );
+    assert_ne!(
+        batch[0].position, batch[1].position,
+        "radial velocity with random orbital offset must vary by particle seed"
+    );
+    // Constant gravity dv = -9.81 * 0.5 * 0.05 applied identically to both particles.
+    let expected_vy = -9.81_f32 * (0.5_f32 * 0.05_f32);
+    assert_eq!(batch[0].velocity[1].to_bits(), expected_vy.to_bits());
+    assert_eq!(batch[1].velocity[1].to_bits(), expected_vy.to_bits());
+}

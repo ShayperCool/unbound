@@ -1327,3 +1327,272 @@ fn write_particle_streams_fast_paths_match_expected_layout() {
         );
     }
 }
+
+#[test]
+fn native_staging_monotonic_index_cache_and_mesh_precomputed_parity() {
+    // 1. Native staging buffer preserves quad index prefix across steady/shrink/grow and resets on mode change.
+    let buf_id = ffi_buffer_create();
+    assert_ne!(buf_id, 0);
+    let particles: Vec<NativeParticle> = (0..16).map(sample_particle).collect();
+    let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
+    let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
+    let quad_cfg = NativeParticleBuildConfig {
+        flags: BUILD_FLAG_MEASURED
+            | BUILD_FLAG_STREAM_NORMALS
+            | BUILD_FLAG_STREAM_COLORS
+            | BUILD_FLAG_FAST_DEFAULT_UV,
+        render_mode: RENDER_MODE_BILLBOARD,
+        alignment: ALIGN_VIEW,
+        normal_direction: 1.0,
+        to_world: identity_mat(),
+        local_frame: identity_mat(),
+        emitter_scale: [1.0; 3],
+        system_rotation: [0.0, 0.0, 0.0, 1.0],
+        output_rotation: [0.0, 0.0, 0.0, 1.0],
+        view: default_view(),
+        ..Default::default()
+    };
+    let mut res = NativeParticleMeshResult::default();
+    // Build 8 quads -> 48 indices.
+    assert_eq!(
+        ffi_build_quads_native(
+            buf_id,
+            32,
+            48,
+            1,
+            particles.as_ptr(),
+            8,
+            &quad_cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut res,
+        ),
+        1
+    );
+    assert_eq!(res.vertex_count, 32);
+    assert_eq!(res.index_count, 48);
+
+    // Shrink to 4 quads -> reuses prefix cleanly; grow to 16 quads -> extends 48..96 cleanly.
+    assert_eq!(
+        ffi_build_quads_native(
+            buf_id,
+            16,
+            24,
+            1,
+            particles.as_ptr(),
+            4,
+            &quad_cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut res,
+        ),
+        1
+    );
+    assert_eq!(res.index_count, 24);
+    assert_eq!(
+        ffi_build_quads_native(
+            buf_id,
+            64,
+            96,
+            1,
+            particles.as_ptr(),
+            16,
+            &quad_cfg,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &mut res,
+        ),
+        1
+    );
+    assert_eq!(res.index_count, 96);
+    with_native_mesh(buf_id, |snap| {
+        assert_eq!(snap.indices.len(), 96);
+        for q in 0..16usize {
+            let v0 = (q * 4) as i32;
+            let i0 = q * 6;
+            assert_eq!(
+                &snap.indices[i0..i0 + 6],
+                &[v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3]
+            );
+        }
+    })
+    .unwrap();
+
+    // 2. Switch same buffer to Mesh mode (single source mesh) with non-uniform scale vs uniform scale:
+    //    verifies pattern tag switches cleanly and uniform-scale normal fast path matches cofactor math.
+    let src_verts = [
+        [-0.5_f32, -0.5, 0.0],
+        [0.5, -0.5, 0.0],
+        [0.5, 0.5, 0.0],
+        [-0.5, 0.5, 0.0],
+    ];
+    let src_norms = [[0.0_f32, 0.0, -1.0]; 4];
+    let src_indices = [0i32, 1, 2, 0, 2, 3];
+    let src_mesh = NativeSourceMesh {
+        vertices: src_verts.as_ptr(),
+        normals: src_norms.as_ptr(),
+        tangents: std::ptr::null(),
+        colors: std::ptr::null(),
+        uvs: [std::ptr::null(); 4],
+        uv_lens: [0; 4],
+        indices: src_indices.as_ptr(),
+        vertex_count: 4,
+        normal_count: 4,
+        tangent_count: 0,
+        color_count: 0,
+        index_count: 6,
+        bounds_size: [1.0, 1.0, 0.0],
+    };
+    let mesh_cfg_uniform = NativeParticleBuildConfig {
+        flags: BUILD_FLAG_MEASURED
+            | BUILD_FLAG_STREAM_NORMALS
+            | BUILD_FLAG_STREAM_COLORS
+            | BUILD_FLAG_FAST_DEFAULT_UV,
+        render_mode: RENDER_MODE_MESH,
+        alignment: ALIGN_VIEW,
+        to_world: identity_mat(),
+        local_frame: identity_mat(),
+        emitter_scale: [2.0, 2.0, 2.0],
+        system_rotation: [0.0, 0.0, 0.0, 1.0],
+        output_rotation: [0.0, 0.0, 0.0, 1.0],
+        view: default_view(),
+        ..Default::default()
+    };
+    assert_eq!(
+        ffi_build_meshes_native(
+            buf_id,
+            32,
+            48,
+            1,
+            particles.as_ptr(),
+            8,
+            &mesh_cfg_uniform,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &src_mesh,
+            1,
+            &mut res,
+        ),
+        1
+    );
+    assert_eq!(res.vertex_count, 32);
+    assert_eq!(res.index_count, 48);
+    let mut uniform_normals = Vec::new();
+    with_native_mesh(buf_id, |snap| {
+        uniform_normals.extend_from_slice(snap.normals);
+    })
+    .unwrap();
+
+    // Control: force cofactor path via BUILD_FLAG_STORAGE_3D_SIZE (with uniform start_size) -> identical normals!
+    let mut mesh_cfg_cofactor = mesh_cfg_uniform;
+    mesh_cfg_cofactor.flags |= BUILD_FLAG_STORAGE_3D_SIZE;
+    assert_eq!(
+        ffi_build_meshes_native(
+            buf_id,
+            32,
+            48,
+            1,
+            particles.as_ptr(),
+            8,
+            &mesh_cfg_cofactor,
+            curves.as_ptr(),
+            curves.len() as u32,
+            std::ptr::null(),
+            0,
+            gradients.as_ptr(),
+            gradients.len() as u32,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+            0,
+            &src_mesh,
+            1,
+            &mut res,
+        ),
+        1
+    );
+    with_native_mesh(buf_id, |snap| {
+        let cofactor_normals = snap.normals;
+        assert_eq!(uniform_normals.len(), cofactor_normals.len());
+        for i in 0..uniform_normals.len() {
+            for k in 0..3 {
+                assert!(
+                    (uniform_normals[i][k] - cofactor_normals[i][k]).abs() < 1e-5,
+                    "uniform fast normal differed from cofactor at v={i} k={k}: {} vs {}",
+                    uniform_normals[i][k],
+                    cofactor_normals[i][k]
+                );
+            }
+        }
+    })
+    .unwrap();
+
+    ffi_buffer_destroy(buf_id);
+}

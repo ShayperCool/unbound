@@ -2821,3 +2821,303 @@ fn bvh_dynamic_shadow_mode_mask_prunes_lightmapped_subtrees_and_tracks_toggle() 
         unsafe { hierarchy::destroy_header(h) };
     }
 }
+
+#[test]
+fn math_affine_mul_and_trs_rot_delta_match_scalar_reference() {
+    fn scalar_mat4_mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
+        let mut out = [0.0f32; 16];
+        for col in 0..4 {
+            let b0 = b[col * 4];
+            let b1 = b[col * 4 + 1];
+            let b2 = b[col * 4 + 2];
+            let b3 = b[col * 4 + 3];
+            for row in 0..4 {
+                out[col * 4 + row] =
+                    a[row] * b0 + a[4 + row] * b1 + a[8 + row] * b2 + a[12 + row] * b3;
+            }
+        }
+        out
+    }
+
+    let scales = [
+        [1.0f32, 1.0, 1.0],
+        [2.5, -1.25, 0.5],
+        [0.0, 1.0, 2.0],
+        [-0.001, 0.001, -3.0],
+    ];
+    let quats = [
+        math::QUAT_IDENTITY,
+        math::normalize_parenting_rotation([0.2, -0.3, 0.4, 0.8]),
+        math::normalize_parenting_rotation([-0.5, 0.5, -0.5, 0.5]),
+        math::normalize_parenting_rotation([0.0, 1.0, 0.0, 0.0]),
+    ];
+
+    for (i, &q1) in quats.iter().enumerate() {
+        for (j, &s1) in scales.iter().enumerate() {
+            let a = math::trs([1.5 * i as f32, -2.0, 0.75 * j as f32], q1, s1, true);
+            let b = math::trs(
+                [-0.5, 3.25, 1.125],
+                quats[(i + 1) % quats.len()],
+                scales[(j + 1) % scales.len()],
+                true,
+            );
+
+            let ref_ab = scalar_mat4_mul(&a, &b);
+            let got_mul = crate::skinning::mat4_mul(&a, &b);
+            let got_aff = math::multiply_affine(&a, &b);
+            for k in 0..16 {
+                assert!(
+                    (got_mul[k] - ref_ab[k]).abs() <= 1e-5,
+                    "mat4_mul mismatch at [{k}]: {} vs {}",
+                    got_mul[k],
+                    ref_ab[k]
+                );
+                assert!(
+                    (got_aff[k] - ref_ab[k]).abs() <= 1e-5,
+                    "multiply_affine mismatch at [{k}]: {} vs {}",
+                    got_aff[k],
+                    ref_ab[k]
+                );
+            }
+
+            let m_separate = math::trs([1.0, -2.0, 3.0], q1, s1, true);
+            let d_separate = math::rotate_hierarchy_delta(q1);
+            let (m_fused, d_fused) = math::trs_and_rot_delta([1.0, -2.0, 3.0], q1, s1, true);
+            for k in 0..16 {
+                assert_eq!(m_fused[k].to_bits(), m_separate[k].to_bits());
+            }
+            for k in 0..9 {
+                assert_eq!(d_fused[k].to_bits(), d_separate[k].to_bits());
+            }
+        }
+    }
+}
+
+#[test]
+fn skinning_batch_bone_assembly_matches_single_and_propagates_dirty_hierarchies() {
+    use crate::skinning::{
+        self, BONE_ASSEMBLY_FLAG_RESOLVE_RENDERER, BONE_ASSEMBLY_FLAG_ROOTED,
+        NativeBoneAssemblyJob, NativeBoneTransform,
+    };
+
+    const CHARS: usize = 10; // >= 2 jobs & 80 total bones >= 32 -> exercises parallel fan-out
+    const BONES: usize = 8;
+
+    unsafe {
+        let mut headers = Vec::with_capacity(CHARS);
+        let mut bones_vec: Vec<Vec<NativeBoneTransform>> = Vec::with_capacity(CHARS);
+        let mut bindposes = Vec::with_capacity(CHARS);
+        let mut to_root_mats = Vec::with_capacity(CHARS);
+        let mut norm_to_root_mats = Vec::with_capacity(CHARS);
+        let mut out_batch = Vec::with_capacity(CHARS);
+        let mut out_batch_norm = Vec::with_capacity(CHARS);
+        let mut out_single = Vec::with_capacity(CHARS);
+        let mut out_single_norm = Vec::with_capacity(CHARS);
+        let mut out_fallback = vec![[0.0f32; 16]; CHARS];
+        let mut out_norm_fallback = vec![[0.0f32; 16]; CHARS];
+
+        for c in 0..CHARS {
+            let h = hierarchy::create_root(false, (c * 100) as i32, BONES as u32 + 2);
+            *(*h).local_pos = [0.25 * (c as f32 + 1.0), -0.5, 0.1 * c as f32];
+            *(*h).local_rot =
+                math::normalize_parenting_rotation([0.01 * c as f32, 0.04 * c as f32, -0.02, 0.99]);
+            *(*h).local_scale = if c % 2 == 0 {
+                [1.0, 1.0, 1.0]
+            } else {
+                [1.2, 0.85, 1.1]
+            };
+            headers.push(h);
+
+            let mut bs = Vec::with_capacity(BONES);
+            let mut binds = Vec::with_capacity(BONES);
+            bs.push(NativeBoneTransform {
+                header: h,
+                slot: 0,
+                _pad: 0,
+            });
+            binds.push(math::trs(
+                [0.0, 0.05, 0.02],
+                math::QUAT_IDENTITY,
+                [1.0, 1.0, 1.0],
+                true,
+            ));
+            for b in 1..BONES {
+                let q = math::normalize_parenting_rotation([
+                    0.02 * (b as f32),
+                    0.03 * (c as f32),
+                    -0.01 * (b as f32),
+                    0.99,
+                ]);
+                let sc = if c % 2 == 0 {
+                    [1.0, 1.0, 1.0]
+                } else {
+                    [1.05, 0.95, 1.02]
+                };
+                let s = hierarchy::append_node(
+                    &mut *h,
+                    (b - 1) as i32,
+                    [0.1 * (c as f32 + 1.0), 0.2 * (b as f32), -0.05],
+                    q,
+                    sc,
+                    0,
+                    0,
+                    0,
+                    (c * 100 + b) as i32,
+                );
+                // Exercise null-bone fallback on the last bone of char 5.
+                if c == 5 && b == BONES - 1 {
+                    bs.push(NativeBoneTransform {
+                        header: std::ptr::null_mut(),
+                        slot: 0,
+                        _pad: 0,
+                    });
+                } else {
+                    bs.push(NativeBoneTransform {
+                        header: h,
+                        slot: s as u32,
+                        _pad: 0,
+                    });
+                }
+                binds.push(math::trs(
+                    [-0.1 * b as f32, 0.05, 0.02],
+                    math::QUAT_IDENTITY,
+                    [1.0, 1.0, 1.0],
+                    true,
+                ));
+            }
+            let to_root = math::trs(
+                [-0.5 * c as f32, 0.0, 0.25],
+                math::QUAT_IDENTITY,
+                [1.0, 1.0, 1.0],
+                true,
+            );
+            bones_vec.push(bs);
+            bindposes.push(binds);
+            to_root_mats.push(to_root);
+            norm_to_root_mats.push(to_root);
+            out_batch.push(vec![[0.0f32; 16]; BONES]);
+            out_batch_norm.push(vec![[0.0f32; 16]; BONES]);
+            out_single.push(vec![[0.0f32; 16]; BONES]);
+            out_single_norm.push(vec![[0.0f32; 16]; BONES]);
+        }
+
+        let api = skinning::api();
+
+        // Build parallel batch jobs while hierarchies are STILL DIRTY so concurrent propagation runs.
+        let mut jobs = Vec::with_capacity(CHARS);
+        for c in 0..CHARS {
+            let rooted = c % 2 == 1;
+            let mut flags = BONE_ASSEMBLY_FLAG_RESOLVE_RENDERER;
+            if rooted {
+                flags |= BONE_ASSEMBLY_FLAG_ROOTED;
+            }
+            jobs.push(NativeBoneAssemblyJob {
+                bones: bones_vec[c].as_ptr(),
+                bindposes: bindposes[c].as_ptr(),
+                out_matrices: out_batch[c].as_mut_ptr(),
+                out_normal_matrices: if rooted {
+                    out_batch_norm[c].as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                out_fallback: &mut out_fallback[c],
+                out_normal_fallback: &mut out_norm_fallback[c],
+                renderer_transform: NativeBoneTransform {
+                    header: headers[c],
+                    slot: 0,
+                    _pad: 0,
+                },
+                renderer_to_world: [0.0; 16],
+                to_root: to_root_mats[c],
+                normal_to_root: norm_to_root_mats[c],
+                bone_count: BONES as u32,
+                flags,
+            });
+        }
+
+        let ok = (api.assemble_bone_matrices_batch)(jobs.as_ptr(), CHARS as u32, 1, 0);
+        assert_eq!(ok, 1);
+
+        // Compare bit-for-bit against the reference single-renderer FFI entry point.
+        for c in 0..CHARS {
+            let rooted = c % 2 == 1;
+            let r2w = *(*headers[c]).local_to_world;
+            let changed = (api.assemble_bone_matrices_from_transforms)(
+                bones_vec[c].as_ptr(),
+                bindposes[c].as_ptr(),
+                BONES as u32,
+                &r2w,
+                if rooted {
+                    &to_root_mats[c]
+                } else {
+                    std::ptr::null()
+                },
+                if rooted {
+                    &norm_to_root_mats[c]
+                } else {
+                    std::ptr::null()
+                },
+                1,
+                out_single[c].as_mut_ptr(),
+                if rooted {
+                    out_single_norm[c].as_mut_ptr()
+                } else {
+                    std::ptr::null_mut()
+                },
+                0,
+            );
+            assert_eq!(changed, 1);
+            for b in 0..BONES {
+                assert_eq!(
+                    out_batch[c][b], out_single[c][b],
+                    "batch vs single bone matrix mismatch char={c} bone={b}"
+                );
+                if rooted {
+                    assert_eq!(
+                        out_batch_norm[c][b], out_single_norm[c][b],
+                        "batch vs single normal matrix mismatch char={c} bone={b}"
+                    );
+                }
+            }
+            let expected_fb = if rooted {
+                crate::skinning::mat4_mul(&to_root_mats[c], &r2w)
+            } else {
+                r2w
+            };
+            assert_eq!(out_fallback[c], expected_fb);
+        }
+
+        // Control: mutate one bone in char 3, mark subtree dirty, re-run parallel batch WITHOUT
+        // calling propagate_hierarchy manually -> char 3 downstream bones update, others unchanged.
+        let prev_char3_leaf = out_batch[3][BONES - 1];
+        let prev_char4_leaf = out_batch[4][BONES - 1];
+        *(*headers[3]).local_pos.add(2) = [5.0, -3.0, 2.0];
+        hierarchy::mark_subtree_dirty(&mut *headers[3], 2, true);
+
+        let ok2 = (api.assemble_bone_matrices_batch)(jobs.as_ptr(), CHARS as u32, 1, 0);
+        assert_eq!(ok2, 1);
+        assert_ne!(out_batch[3][BONES - 1], prev_char3_leaf);
+        assert_eq!(out_batch[4][BONES - 1], prev_char4_leaf);
+
+        // Verify updated char 3 matches single-threaded reference too.
+        let r2w3 = *(*headers[3]).local_to_world;
+        (api.assemble_bone_matrices_from_transforms)(
+            bones_vec[3].as_ptr(),
+            bindposes[3].as_ptr(),
+            BONES as u32,
+            &r2w3,
+            &to_root_mats[3],
+            &norm_to_root_mats[3],
+            1,
+            out_single[3].as_mut_ptr(),
+            out_single_norm[3].as_mut_ptr(),
+            0,
+        );
+        assert_eq!(out_batch[3], out_single[3]);
+        assert_eq!(out_batch_norm[3], out_single_norm[3]);
+
+        for h in headers {
+            hierarchy::destroy_header(h);
+        }
+    }
+}
