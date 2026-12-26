@@ -31,6 +31,9 @@ namespace Unbound.Box2D.Dynamics.Contacts
         internal int SlotIndex = -1;
         internal bool IsContinuousSlot;
 
+        /// <summary>Unbound: inline pre-solve/post-solve contact observation data (zero per-contact heap allocs).</summary>
+        internal ContactObservationData Observation;
+
         internal float Friction;
 
         /// <summary>
@@ -97,6 +100,7 @@ namespace Unbound.Box2D.Dynamics.Contacts
             Captured = false;
             SlotIndex = -1;
             IsContinuousSlot = false;
+            Observation = default;
             FixtureA = default;
             FixtureB = default;
             Flags = default;
@@ -405,5 +409,17 @@ namespace Unbound.Box2D.Dynamics.Contacts
         {
             Flags &= ~flag;
         }
+    }
+
+    internal struct ContactObservationData
+    {
+        internal FixedArray2<System.Numerics.Vector2> Points;
+        internal FixedArray2<System.Numerics.Vector2> Velocities;
+        internal FixedArray2<float> Separations;
+        internal FixedArray2<float> NormalImpulses;
+        internal FixedArray2<float> TangentImpulses;
+        internal ulong ImpulseStep;
+        internal int PointCount;
+        internal bool HasObservation;
     }
 }

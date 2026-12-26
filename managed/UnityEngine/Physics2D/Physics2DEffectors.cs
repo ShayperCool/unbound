@@ -41,6 +41,7 @@ namespace Unbound.Runtime
             && s_Effectors.TryGetValue(collider.m_GameObject, out var effector) ? effector : null;
         internal static bool? LayerDecision(Collider2D a, Collider2D b, int layerA, int layerB)
         {
+            if (s_Effectors.Count == 0) return null;
             var ea = Of(a); var eb = Of(b);
             bool? allowA = ea != null && ea.m_UseColliderMask ? (ea.m_ColliderMask & (1 << layerB)) != 0 : null;
             bool? allowB = eb != null && eb.m_UseColliderMask ? (eb.m_ColliderMask & (1 << layerA)) != 0 : null;
@@ -48,13 +49,17 @@ namespace Unbound.Runtime
         }
         internal static void End(Contact contact)
         {
-            if (s_PlatformContacts.Remove(contact, out var platforms)) foreach (var platform in platforms) platform.Forget(contact);
-            if (s_Overrides.Remove(contact)) { contact.ResetFriction(); contact.ResetRestitution(); }
+            if (s_PlatformContacts.Count == 0 && s_Overrides.Count == 0) return;
+            if (s_PlatformContacts.Count > 0 && s_PlatformContacts.Remove(contact, out var platforms))
+                foreach (var platform in platforms) platform.Forget(contact);
+            if (s_Overrides.Count > 0 && s_Overrides.Remove(contact)) { contact.ResetFriction(); contact.ResetRestitution(); }
         }
         internal static void PreSolve(Contact contact, Collider2D a, Collider2D b)
         {
-            var ea = Of(a); var eb = Of(b);
-            if (s_Overrides.Remove(contact)) { contact.ResetFriction(); contact.ResetRestitution(); }
+            if (s_Effectors.Count == 0 && s_Overrides.Count == 0) return;
+            var ea = s_Effectors.Count > 0 ? Of(a) : null;
+            var eb = s_Effectors.Count > 0 ? Of(b) : null;
+            if (s_Overrides.Count > 0 && s_Overrides.Remove(contact)) { contact.ResetFriction(); contact.ResetRestitution(); }
             if (ea == null && eb == null) return;
             contact.GetWorldManifold(out var world);
             Apply(ea, contact, Physics2DWorld.ToUnity(world.Normal), contact.FixtureB.Body);
@@ -91,6 +96,7 @@ namespace Unbound.Runtime
         }
         internal static void PostSolve(Contact contact)
         {
+            if (s_Effectors.Count == 0) return;
             var ea = Of(contact.FixtureA.UserData as Collider2D); var eb = Of(contact.FixtureB.UserData as Collider2D);
             if (ea is not SurfaceEffector2D && eb is not SurfaceEffector2D) return;
             contact.GetWorldManifold(out var world);

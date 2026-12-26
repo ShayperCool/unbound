@@ -88,7 +88,6 @@ namespace Unbound.Runtime
             // fills a slot from the end. Solver edges keep their linked order.
             internal readonly List<Pair> ContactPairs = new List<Pair>();
             internal uint ContactPairRemovalVersion;
-            internal readonly Dictionary<Contact, ContactObservation> ContactObservations = new Dictionary<Contact, ContactObservation>();
             internal int SubStepCount;
             internal float SubStepLostTime;
             /// <summary>Removal exits that waited for another dispatch to end.</summary>
@@ -134,7 +133,6 @@ namespace Unbound.Runtime
         static Dictionary<PairKey, Pair> s_Pairs => s_Space.Pairs;
         static List<Pair> s_ContactPairs => s_Space.ContactPairs;
         static uint s_ContactPairRemovalVersion { get => s_Space.ContactPairRemovalVersion; set => s_Space.ContactPairRemovalVersion = value; }
-        static Dictionary<Contact, ContactObservation> s_ContactObservations => s_Space.ContactObservations;
         internal static int SubStepCount => s_Default.SubStepCount;
         internal static float SubStepLostTime => s_Default.SubStepLostTime;
 
@@ -1358,9 +1356,14 @@ namespace Unbound.Runtime
             // A simulation pose does not rebuild authored shapes. Rotating under a
             // nonuniform parent changes the transform's apparent scale and shear,
             // but Unity retains the physics shape and its inertia until an external edit.
-            foreach (var fixture in rb.m_Body.Fixtures)
-                if (fixture.UserData is Collider2D collider)
-                    collider.m_TransformVersion = collider.m_GameObject.m_Transform.m_Version;
+            var fixtures = rb.m_Body.Fixtures;
+            for (int i = 0; i < fixtures.Count; i++)
+            {
+                if (fixtures[i].UserData is Collider2D collider)
+                    collider.m_TransformVersion = ReferenceEquals(collider.m_GameObject, rb.m_GameObject)
+                        ? rb.m_TransformVersion
+                        : collider.m_GameObject.m_Transform.m_Version;
+            }
         }
 
         /// <summary>Interpolated and extrapolated bodies: their transforms show the pose between steps.</summary>
@@ -1556,14 +1559,25 @@ namespace Unbound.Runtime
             internal Vector2 EnterRelativeVelocity;
         }
 
-        internal sealed class ContactObservation
+        static readonly Stack<Pair> s_PairPool = new Stack<Pair>(128);
+
+        static Pair RentPair(Collider2D a, Collider2D b)
         {
-            internal readonly Vector2[] Points = new Vector2[2];
-            internal readonly Vector2[] Velocities = new Vector2[2];
-            internal readonly float[] Separations = new float[2];
-            internal Unbound.Box2D.Common.FixedArray2<float> NormalImpulses, TangentImpulses;
-            internal ulong ImpulseStep;
-            internal int PointCount;
+            var pair = s_PairPool.Count > 0 ? s_PairPool.Pop() : new Pair();
+            pair.A = a;
+            pair.B = b;
+            pair.Touching = 0;
+            pair.IsTrigger = false;
+            pair.EnterPending = false;
+            pair.ExitPending = false;
+            pair.RemovalExit = false;
+            pair.FirstIsB = b.m_ContactOrder > a.m_ContactOrder;
+            pair.PublicListed = false;
+            pair.PublicListIndex = -1;
+            pair.DispatchStamp = 0;
+            pair.VelocityCaptured = false;
+            pair.EnterRelativeVelocity = default;
+            return pair;
         }
 
         internal static List<Pair> ContactPairsOf(Object view)
@@ -1615,7 +1629,6 @@ namespace Unbound.Runtime
                 using var scope = Enter(m_Owner);
                 s_Pairs.Clear();
                 s_ContactPairs.Clear();
-                s_ContactObservations.Clear();
             }
 
             static bool CapturesContact(Collider2D a, Collider2D b)
@@ -1647,7 +1660,7 @@ namespace Unbound.Runtime
                 var key = new PairKey(a, b);
                 if (!s_Pairs.TryGetValue(key, out var pair))
                 {
-                    pair = new Pair { A = a, B = b, FirstIsB = b.m_ContactOrder > a.m_ContactOrder };
+                    pair = RentPair(a, b);
                     s_Pairs[key] = pair;
                 }
                 pair.IsTrigger = contact.FixtureA.IsSensor || contact.FixtureB.IsSensor;
@@ -1672,7 +1685,8 @@ namespace Unbound.Runtime
             public void EndContact(Contact contact)
             {
                 using var scope = Enter(m_Owner);
-                s_ContactObservations.Remove(contact);
+                contact.Observation.HasObservation = false;
+                contact.Observation.PointCount = 0;
                 Physics2DEffectors.End(contact);
                 if (!contact.Captured) return;
                 contact.Captured = false;
@@ -1703,28 +1717,32 @@ namespace Unbound.Runtime
                 // contact whose layer moves out of capture freezes its last recorded observation.
                 if (!contact.Captured || !CapturesContact(a, b)) return;
                 Physics2DEffectors.PreSolve(contact, a, b);
-                if (!s_ContactObservations.TryGetValue(contact, out var observation))
-                    s_ContactObservations[contact] = observation = new ContactObservation();
+                ref var observation = ref contact.Observation;
+                observation.HasObservation = true;
                 contact.GetWorldManifold(out var observedWorld);
                 int pointCount = contact.Manifold.PointCount;
                 observation.PointCount = pointCount;
+                var bodyA = contact.FixtureA.Body;
+                var bodyB = contact.FixtureB.Body;
                 for (int i = 0; i < pointCount; i++)
                 {
                     var point = observedWorld.Points[i];
-                    observation.Points[i] = ToUnity(point);
+                    observation.Points[i] = point;
                     observation.Separations[i] = observedWorld.Separations[i];
-                    observation.Velocities[i] = ToUnity(contact.FixtureB.Body.GetLinearVelocityFromWorldPoint(point)
-                        - contact.FixtureA.Body.GetLinearVelocityFromWorldPoint(point));
+                    observation.Velocities[i] = bodyB.GetLinearVelocityFromWorldPoint(point)
+                        - bodyA.GetLinearVelocityFromWorldPoint(point);
                 }
                 if (!s_MeasuredSimulation && pointCount > 0 &&
                     s_Pairs.TryGetValue(new PairKey(a, b), out var pair) && pair.EnterPending && !pair.VelocityCaptured)
                 {
-                    pair.EnterRelativeVelocity = pair.A == (object)a ? observation.Velocities[0] : -observation.Velocities[0];
+                    var vel0 = ToUnity(observation.Velocities.Value0);
+                    pair.EnterRelativeVelocity = pair.A == (object)a ? vel0 : -vel0;
                     pair.VelocityCaptured = true;
                 }
                 if (observation.ImpulseStep != step)
                 {
-                    observation.NormalImpulses = observation.TangentImpulses = default;
+                    observation.NormalImpulses = default;
+                    observation.TangentImpulses = default;
                     observation.ImpulseStep = step;
                 }
             }
@@ -1737,12 +1755,15 @@ namespace Unbound.Runtime
                 if (!contact.Captured || a == null || b == null || !CapturesContact(a, b)) return;
                 // Accumulate every solve in this step, including time-of-impact solves.
                 // The manifold impulses remain the discrete solver's warm-start cache.
-                if (s_MeasuredSimulation && s_ContactObservations.TryGetValue(contact, out var observation))
+                if (s_MeasuredSimulation && contact.Observation.HasObservation)
+                {
+                    ref var observation = ref contact.Observation;
                     for (int i = 0; i < impulse.Count; i++)
                     {
                         observation.NormalImpulses[i] += impulse.NormalImpulses[i];
                         observation.TangentImpulses[i] += impulse.TangentImpulses[i];
                     }
+                }
                 Physics2DEffectors.PostSolve(contact);
             }
 
@@ -1751,6 +1772,12 @@ namespace Unbound.Runtime
             {
                 s_Pairs.Remove(new PairKey(pair.A, pair.B));
                 RemovePublicContactPair(pair);
+                if (s_PairPool.Count < 2048)
+                {
+                    pair.A = null;
+                    pair.B = null;
+                    s_PairPool.Push(pair);
+                }
             }
 
             // Drain real EndContact notifications only after fixture/body removal is complete.
@@ -1890,18 +1917,30 @@ namespace Unbound.Runtime
             var rbGo = rb != null && !rb.m_Destroyed ? rb.m_GameObject : null;
             if (pair.IsTrigger)
             {
+                int slot = 3 + (int)phase;
                 var name = s_TriggerMessages[(int)phase];
-                Deliver(go, name, typeof(Collider2D), other);
-                if (rbGo != null && rbGo != go && rbGo.activeInHierarchy) Deliver(rbGo, name, typeof(Collider2D), other);
+                DeliverSlot(go, slot, name, other);
+                if (rbGo != null && rbGo != go && rbGo.activeInHierarchy) DeliverSlot(rbGo, slot, name, other);
             }
             else
             {
+                int slot = (int)phase;
                 var name = s_CollisionMessages[(int)phase];
-                bool ownReceiver = HasReceiver(go, name, typeof(Collision2D));
-                bool bodyReceiver = rbGo != null && rbGo != go && rbGo.activeInHierarchy && HasReceiver(rbGo, name, typeof(Collision2D));
+                bool ownReceiver = FindReceiverSlot(go, slot, out var ownTarget, out var ownCall, out bool ownMultiple);
+                bool bodyReceiver = !ownReceiver && rbGo != null && rbGo != go && rbGo.activeInHierarchy && HasReceiverSlot(rbGo, slot);
                 if (!ownReceiver && !bodyReceiver) return;
                 var collision = MakeCollision(pair, self, other, phase, flip);
-                if (ownReceiver) Deliver(go, name, typeof(Collision2D), collision);
+                if (ownReceiver)
+                {
+                    if (!ownMultiple)
+                    {
+                        if (!ownTarget.m_Destroyed) InvokeReceiver(ownTarget, ownCall, name, collision);
+                    }
+                    else
+                    {
+                        DeliverSlot(go, slot, name, collision);
+                    }
+                }
                 if (rbGo != null && rbGo != go && rbGo.activeInHierarchy)
                 {
                     if (Physics2D.s_ReuseCollisionCallbacks && !ReferenceEquals(collision, s_ReusedCollision))
@@ -1913,7 +1952,7 @@ namespace Unbound.Runtime
                     {
                         collision = collision.Clone();
                     }
-                    Deliver(rbGo, name, typeof(Collision2D), collision);
+                    DeliverSlot(rbGo, slot, name, collision);
                 }
             }
         }
@@ -1981,17 +2020,39 @@ namespace Unbound.Runtime
             return Velocity(other) - Velocity(self);
         }
 
+        static int TotalContactEdges(Collider2D c)
+        {
+            int total = 0;
+            var fixtures = c.m_Fixtures;
+            for (int i = 0; i < fixtures.Count; i++)
+            {
+                var b = fixtures[i].Body;
+                if (b != null) total += b.ContactEdges.Count;
+            }
+            return total;
+        }
+
         internal static bool HasEnabledContact(Collider2D self, Collider2D other)
         {
-            foreach (var fixture in self.m_Fixtures)
+            Collider2D scan = self;
+            Collider2D target = other;
+            if (other != null && TotalContactEdges(other) < TotalContactEdges(self))
             {
-                if (fixture.Body == null) continue;
-                for (var edge = fixture.Body.ContactEdges.First; edge != null; edge = edge.Next)
+                scan = other;
+                target = self;
+            }
+            var fixtures = scan.m_Fixtures;
+            for (int i = 0; i < fixtures.Count; i++)
+            {
+                var fixture = fixtures[i];
+                var body = fixture.Body;
+                if (body == null) continue;
+                for (var edge = body.ContactEdges.First; edge != null; edge = edge.Next)
                 {
                     var contact = edge.Value.Contact;
                     if (!contact.IsTouching || !contact.IsEnabled || !contact.Captured) continue;
-                    if (contact.FixtureA == fixture && contact.FixtureB.UserData == (object)other
-                        || contact.FixtureB == fixture && contact.FixtureA.UserData == (object)other) return true;
+                    if (contact.FixtureA == fixture && contact.FixtureB.UserData == (object)target
+                        || contact.FixtureB == fixture && contact.FixtureA.UserData == (object)target) return true;
                 }
             }
             return false;
@@ -1999,15 +2060,25 @@ namespace Unbound.Runtime
 
         internal static bool HasContactPoints(Collider2D self, Collider2D other)
         {
-            foreach (var fixture in self.m_Fixtures)
+            Collider2D scan = self;
+            Collider2D target = other;
+            if (other != null && TotalContactEdges(other) < TotalContactEdges(self))
             {
-                if (fixture.Body == null) continue;
-                foreach (var edge in fixture.Body.ContactEdges)
+                scan = other;
+                target = self;
+            }
+            var fixtures = scan.m_Fixtures;
+            for (int i = 0; i < fixtures.Count; i++)
+            {
+                var fixture = fixtures[i];
+                var body = fixture.Body;
+                if (body == null) continue;
+                for (var edge = body.ContactEdges.First; edge != null; edge = edge.Next)
                 {
-                    var contact = edge.Contact;
+                    var contact = edge.Value.Contact;
                     if (!contact.IsTouching || !contact.Captured || contact.Manifold.PointCount == 0) continue;
-                    if (contact.FixtureA == fixture && contact.FixtureB.UserData == (object)other ||
-                        contact.FixtureB == fixture && contact.FixtureA.UserData == (object)other) return true;
+                    if (contact.FixtureA == fixture && contact.FixtureB.UserData == (object)target ||
+                        contact.FixtureB == fixture && contact.FixtureA.UserData == (object)target) return true;
                 }
             }
             return false;
@@ -2019,9 +2090,38 @@ namespace Unbound.Runtime
         internal static bool CollectContacts(Collider2D self, Collider2D other, List<ContactPoint2D> into)
         {
             bool enabled = true;
-            var observations = SpaceOf(self).ContactObservations;
-            foreach (var f in self.m_Fixtures)
+            // When both colliders have a single fixture, iterate the body with fewer contact edges
+            // (avoids scanning every static contact on the shared StaticBody while preserving exact order).
+            if (other != null && self.m_Fixtures.Count == 1 && other.m_Fixtures.Count == 1)
             {
+                var sf = self.m_Fixtures[0];
+                var of = other.m_Fixtures[0];
+                var sb = sf.Body;
+                var ob = of.Body;
+                if (sb == null || ob == null) return true;
+                bool scanOther = ob.ContactEdges.Count < sb.ContactEdges.Count;
+                var scanBody = scanOther ? ob : sb;
+                var otherBodyExpected = scanOther ? sb : ob;
+                for (var node = scanBody.ContactEdges.First; node != null; node = node.Next)
+                {
+                    var edge = node.Value;
+                    if (edge.Other != otherBodyExpected) continue;
+                    var contact = edge.Contact;
+                    bool selfIsA;
+                    if (contact.FixtureA == sf && contact.FixtureB == of) selfIsA = true;
+                    else if (contact.FixtureB == sf && contact.FixtureA == of) selfIsA = false;
+                    else continue;
+                    if (!contact.IsTouching || !contact.Captured) continue;
+                    enabled &= contact.IsEnabled;
+                    AppendContactPoints(contact, self, other, selfIsA, into);
+                }
+                return enabled;
+            }
+
+            var selfFixtures = self.m_Fixtures;
+            for (int fi = 0; fi < selfFixtures.Count; fi++)
+            {
+                var f = selfFixtures[fi];
                 var body = f.Body;
                 if (body == null) continue;
                 for (var node = body.ContactEdges.First; node != null; node = node.Next)
@@ -2034,29 +2134,35 @@ namespace Unbound.Runtime
                     if (!contact.IsTouching || !contact.Captured) continue;
                     var otherCollider = (selfIsA ? contact.FixtureB.UserData : contact.FixtureA.UserData) as Collider2D;
                     enabled &= contact.IsEnabled;
-                    int count = contact.Manifold.PointCount;
-                    if (count == 0) continue;
-                    contact.GetWorldManifold(out var world);
-                    var normal = ToUnity(world.Normal);
-                    if (selfIsA) normal = -normal;
-                    var selfBody = selfIsA ? contact.FixtureA.Body : contact.FixtureB.Body;
-                    var otherBody = selfIsA ? contact.FixtureB.Body : contact.FixtureA.Body;
-                    observations.TryGetValue(contact, out var observation);
-                    for (int i = 0; i < count; i++)
-                    {
-                        var p = world.Points[i];
-                        var mp = contact.Manifold.Points[i];
-                        bool hasObs = observation != null && i < observation.PointCount;
-                        var rel = hasObs ? (selfIsA ? observation.Velocities[i] : -observation.Velocities[i])
-                            : ToUnity(otherBody.GetLinearVelocityFromWorldPoint(p) - selfBody.GetLinearVelocityFromWorldPoint(p));
-                        into.Add(new ContactPoint2D(hasObs ? observation.Points[i] : ToUnity(p), normal, rel, contact.Friction, contact.Restitution,
-                            hasObs ? observation.Separations[i] : world.Separations[i],
-                            s_MeasuredSimulation && hasObs ? observation.NormalImpulses[i] : mp.NormalImpulse,
-                            s_MeasuredSimulation && hasObs ? observation.TangentImpulses[i] : mp.TangentImpulse, otherCollider, self, contact.IsEnabled));
-                    }
+                    AppendContactPoints(contact, self, otherCollider, selfIsA, into);
                 }
             }
             return enabled;
+        }
+
+        static void AppendContactPoints(Contact contact, Collider2D self, Collider2D otherCollider, bool selfIsA, List<ContactPoint2D> into)
+        {
+            int count = contact.Manifold.PointCount;
+            if (count == 0) return;
+            contact.GetWorldManifold(out var world);
+            var normal = ToUnity(world.Normal);
+            if (selfIsA) normal = -normal;
+            var selfBody = selfIsA ? contact.FixtureA.Body : contact.FixtureB.Body;
+            var otherBody = selfIsA ? contact.FixtureB.Body : contact.FixtureA.Body;
+            ref readonly var observation = ref contact.Observation;
+            bool obsValid = observation.HasObservation;
+            for (int i = 0; i < count; i++)
+            {
+                var p = world.Points[i];
+                var mp = contact.Manifold.Points[i];
+                bool hasObs = obsValid && i < observation.PointCount;
+                var rel = hasObs ? ToUnity(selfIsA ? observation.Velocities[i] : -observation.Velocities[i])
+                    : ToUnity(otherBody.GetLinearVelocityFromWorldPoint(p) - selfBody.GetLinearVelocityFromWorldPoint(p));
+                into.Add(new ContactPoint2D(hasObs ? ToUnity(observation.Points[i]) : ToUnity(p), normal, rel, contact.Friction, contact.Restitution,
+                    hasObs ? observation.Separations[i] : world.Separations[i],
+                    s_MeasuredSimulation && hasObs ? observation.NormalImpulses[i] : mp.NormalImpulse,
+                    s_MeasuredSimulation && hasObs ? observation.TangentImpulses[i] : mp.TangentImpulse, otherCollider, self, contact.IsEnabled));
+            }
         }
 
         // ------------------------------------------------------------------ messages
@@ -2074,6 +2180,134 @@ namespace Unbound.Runtime
             s_ReusedCollision.ClearReferences();
             Physics2D.ClearCaches();
             Physics2DQueries.ClearCaches();
+        }
+
+        sealed class MessageTable
+        {
+            internal readonly Func<MonoBehaviour, object, object>[] Slots = new Func<MonoBehaviour, object, object>[6];
+            internal readonly byte Mask;
+
+            internal MessageTable(Type type)
+            {
+                byte mask = 0;
+                for (int i = 0; i < 3; i++)
+                {
+                    var fn = Compile(type, s_CollisionMessages[i], typeof(Collision2D));
+                    Slots[i] = fn;
+                    if (fn != null) mask |= (byte)(1 << i);
+                }
+                for (int i = 0; i < 3; i++)
+                {
+                    var fn = Compile(type, s_TriggerMessages[i], typeof(Collider2D));
+                    Slots[3 + i] = fn;
+                    if (fn != null) mask |= (byte)(1 << (3 + i));
+                }
+                Mask = mask;
+            }
+        }
+
+        static readonly ConcurrentDictionary<Type, MessageTable> s_MessageTables = new ConcurrentDictionary<Type, MessageTable>();
+
+        static MessageTable GetMessageTable(Type type)
+        {
+            if (s_MessageTables.TryGetValue(type, out var table)) return table;
+            table = new MessageTable(type);
+            s_MessageTables[type] = table;
+            return table;
+        }
+
+        static bool HasReceiverSlot(GameObject go, int slot)
+        {
+            var components = go.m_Components;
+            int count = components.Count;
+            byte bit = (byte)(1 << slot);
+            for (int i = 0; i < count; i++)
+            {
+                if (components[i] is not MonoBehaviour mb || mb.m_Destroyed) continue;
+                if ((GetMessageTable(mb.GetType()).Mask & bit) != 0) return true;
+            }
+            return false;
+        }
+
+        static bool FindReceiverSlot(GameObject go, int slot, out MonoBehaviour firstTarget, out Func<MonoBehaviour, object, object> firstCall, out bool multiple)
+        {
+            firstTarget = null;
+            firstCall = null;
+            multiple = false;
+            var components = go.m_Components;
+            int count = components.Count;
+            byte bit = (byte)(1 << slot);
+            for (int i = 0; i < count; i++)
+            {
+                if (components[i] is not MonoBehaviour mb || mb.m_Destroyed) continue;
+                var table = GetMessageTable(mb.GetType());
+                if ((table.Mask & bit) == 0) continue;
+                if (firstTarget == null)
+                {
+                    firstTarget = mb;
+                    firstCall = table.Slots[slot];
+                }
+                else
+                {
+                    multiple = true;
+                    return true;
+                }
+            }
+            return firstTarget != null;
+        }
+
+        static void DeliverSlot(GameObject go, int slot, string name, object argument)
+        {
+            var components = go.m_Components;
+            int count = components.Count;
+            if (count == 0) return;
+
+            byte bit = (byte)(1 << slot);
+            MonoBehaviour firstTarget = null;
+            Func<MonoBehaviour, object, object> firstCall = null;
+            List<(MonoBehaviour Target, Func<MonoBehaviour, object, object> Call)> batch = null;
+            for (int i = 0; i < count; i++)
+            {
+                if (components[i] is not MonoBehaviour mb || mb.m_Destroyed) continue;
+                var table = GetMessageTable(mb.GetType());
+                if ((table.Mask & bit) == 0) continue;
+                var call = table.Slots[slot];
+                if (firstTarget == null)
+                {
+                    firstTarget = mb;
+                    firstCall = call;
+                }
+                else
+                {
+                    if (batch == null)
+                    {
+                        batch = s_DeliverPool.Count > 0 ? s_DeliverPool.Pop() : new List<(MonoBehaviour, Func<MonoBehaviour, object, object>)>(4);
+                        batch.Clear();
+                        batch.Add((firstTarget, firstCall));
+                    }
+                    batch.Add((mb, call));
+                }
+            }
+            if (firstTarget == null) return;
+            if (batch == null)
+            {
+                InvokeReceiver(firstTarget, firstCall, name, argument);
+                return;
+            }
+            try
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var item = batch[i];
+                    if (item.Target.m_Destroyed) continue;
+                    InvokeReceiver(item.Target, item.Call, name, argument);
+                }
+            }
+            finally
+            {
+                batch.Clear();
+                s_DeliverPool.Push(batch);
+            }
         }
 
         static Func<MonoBehaviour, object, object> LookupCall(Type type, string name, Type argumentType)
