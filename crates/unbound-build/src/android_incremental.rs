@@ -38,7 +38,7 @@ pub const ANDROID_STAGE_FORMAT_VERSION: u32 = 1;
 /// Bump whenever [`StageManifest`] serialization or semantics change.
 pub const STAGE_MANIFEST_VERSION: u32 = 1;
 /// Bump whenever `.udoc` cache entry layout or baking logic changes.
-pub const UDOC_CACHE_FORMAT_VERSION: u32 = 3;
+pub const UDOC_CACHE_FORMAT_VERSION: u32 = 4;
 /// Bump whenever ScriptedImporter cache layout changes.
 pub const SCRIPTED_CACHE_FORMAT_VERSION: u32 = 3;
 /// Bump whenever Cecil IL rewrite + PE normalization cache layout changes.

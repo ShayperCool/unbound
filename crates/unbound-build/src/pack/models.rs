@@ -33,7 +33,6 @@ pub(crate) fn encode_imported_model_umesh(
 /// Encodes an already-imported 3D model into a ZIP-archive-friendly `.umesh` v5 container
 /// (`CHUNK_CODEC_RAW` + lossless `UMB3`) so enclosing APK ZIP DEFLATE compresses once without
 /// `DEFLATE(LZ4HC)` double-compression or extra runtime decompression passes.
-#[allow(dead_code)] // Called by Android APK packaging (`build_android.rs`).
 pub(crate) fn encode_imported_model_umesh_for_zip_archive(
     guid: Guid,
     unity_path: &str,

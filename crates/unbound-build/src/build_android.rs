@@ -18,7 +18,9 @@ use crate::pack::docs::{
     DocumentLoadOutcome, build_umesh_document_loader, extract_prefab_root_info,
     is_lighting_or_probes_doc, load_documents_with_fallback, read_yaml_first_file_id,
 };
-use crate::pack::models::{collect_scoped_model_db_entries, encode_imported_model_umesh};
+use crate::pack::models::{
+    collect_scoped_model_db_entries, encode_imported_model_umesh_for_zip_archive,
+};
 use crate::pack::shaders::{
     extract_compute_kernel_pragmas, extract_packed_shader_metadata,
     merge_precompiled_shader_headers,
@@ -4902,7 +4904,8 @@ fn android_tex_cache_key(
 }
 
 /// Imports reachable `.fbx`/`.obj`/`.dae` models on the host into compact `.umesh` binary blobs
-/// (binary-encoded Unity documents + LZ4-compressed mesh geometry) cached by content hash under
+/// (binary-encoded Unity documents + `UMB3` mesh geometry with `CHUNK_CODEC_RAW` framing for
+/// single-pass APK ZIP DEFLATE) cached by content hash under
 /// `<project-data>/android-model-cache/`. Updates `staged_asset_sources` directly to point at
 /// cached `.umesh` files so no raw model file is copied and deleted during staging.
 fn bake_android_models_incremental(
@@ -4916,7 +4919,7 @@ fn bake_android_models_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_assets::Importer as _;
 
-    const ANDROID_UMESH_CACHE_VERSION: u32 = 5;
+    const ANDROID_UMESH_CACHE_VERSION: u32 = 6;
 
     struct ModelJob {
         index: usize,
@@ -4994,27 +4997,31 @@ fn bake_android_models_incremental(
             hash_len_prefixed(&mut hasher, &meta_bytes);
             let cache_file = cache_dir.join(format!("{}.umesh", hasher.finalize().to_hex()));
 
-            let main_file_id = if let Ok(fid) =
-                unbound_bundle::umesh::read_main_file_id_from_file(&cache_file)
-            {
-                cached_hits.fetch_add(1, Ordering::Relaxed);
-                fid
-            } else {
-                let source_bytes = fs::read(&job.source_path)
-                    .with_context(|| format!("reading model {}", job.source_path.display()))?;
-                let meta_val = std::str::from_utf8(&meta_bytes)
-                    .ok()
-                    .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
-                    .unwrap_or(unbound_yaml::Value::Null);
-                let imported = importer
-                    .import(&job.source_path, &source_bytes, &meta_val)
-                    .with_context(|| format!("importing model {}", job.unity_path))?;
-                let encoded =
-                    encode_imported_model_umesh(job.guid, &job.unity_path, &imported, db, false)?
-                        .expect("skip_if_empty_docs=false always returns Some");
-                android_incremental::atomic_write_bytes(&cache_file, &encoded.bytes)?;
-                encoded.main_file_id
-            };
+            let main_file_id =
+                if let Ok(fid) = unbound_bundle::umesh::read_main_file_id_from_file(&cache_file) {
+                    cached_hits.fetch_add(1, Ordering::Relaxed);
+                    fid
+                } else {
+                    let source_bytes = fs::read(&job.source_path)
+                        .with_context(|| format!("reading model {}", job.source_path.display()))?;
+                    let meta_val = std::str::from_utf8(&meta_bytes)
+                        .ok()
+                        .and_then(|s| unbound_yaml::parse_meta_value(s).ok())
+                        .unwrap_or(unbound_yaml::Value::Null);
+                    let imported = importer
+                        .import(&job.source_path, &source_bytes, &meta_val)
+                        .with_context(|| format!("importing model {}", job.unity_path))?;
+                    let encoded = encode_imported_model_umesh_for_zip_archive(
+                        job.guid,
+                        &job.unity_path,
+                        &imported,
+                        db,
+                        false,
+                    )?
+                    .expect("skip_if_empty_docs=false always returns Some");
+                    android_incremental::atomic_write_bytes(&cache_file, &encoded.bytes)?;
+                    encoded.main_file_id
+                };
             let new_pack_path = format!("{}.umesh", job.old_pack_path);
             Ok((
                 job.index,
@@ -5240,8 +5247,9 @@ fn bake_android_yaml_documents_incremental(
                 };
             };
             let class_ids = collect_doc_class_ids(&docs);
-            let Ok(encoded) = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))
-            else {
+            let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
+                unbound_scene::encode_documents(&docs),
+            ) else {
                 return BakedSceneResult {
                     baked: None,
                     class_ids,
@@ -5436,8 +5444,9 @@ fn bake_android_yaml_documents_incremental(
             } else {
                 (0, None)
             };
-            let Ok(encoded) = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))
-            else {
+            let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
+                unbound_scene::encode_documents(&docs),
+            ) else {
                 return AssetBakeOutcome {
                     baked: None,
                     class_ids,
@@ -12936,6 +12945,375 @@ mod tests {
             fallback_index
                 .iter()
                 .any(|e| e.unity_path == "Assets/Custom/Baked.hlsl")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn android_packed_udoc_and_umesh_avoid_double_compression_and_shrink_zip_deflate() {
+        use std::io::Write as _;
+        use unbound_assets::Importer as _;
+
+        fn zip_deflate_size(name: &str, payload: &[u8]) -> usize {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            {
+                let mut zw = zip::ZipWriter::new(&mut cursor);
+                let opts = zip::write::SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Deflated);
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(payload).unwrap();
+                zw.finish().unwrap();
+            }
+            cursor.into_inner().len()
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_zip_udoc_umesh_no_double_compress_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Assets/Data")).unwrap();
+        fs::create_dir_all(root.join("Assets/Models")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            "{\"dependencies\": {}}\n",
+        )
+        .unwrap();
+
+        let mut scene_yaml = String::from("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n");
+        for i in 0..48 {
+            let go_id = 1000 + i * 2;
+            let tr_id = 1001 + i * 2;
+            scene_yaml.push_str(&format!(
+                "--- !u!1 &{go_id}\n\
+                 GameObject:\n\
+                   m_Component:\n\
+                   - component: {{fileID: {tr_id}}}\n\
+                   m_Layer: 0\n\
+                   m_Name: PropInstance_{i:02}\n\
+                   m_TagString: Untagged\n\
+                   m_IsActive: 1\n\
+                 --- !u!4 &{tr_id}\n\
+                 Transform:\n\
+                   m_GameObject: {{fileID: {go_id}}}\n\
+                   m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}\n\
+                   m_LocalPosition: {{x: {x:.2}, y: 0, z: {z:.2}}}\n\
+                   m_LocalScale: {{x: 1, y: 1, z: 1}}\n\
+                   m_Children: []\n\
+                   m_Father: {{fileID: 0}}\n",
+                x = (i % 8) as f32 * 2.5,
+                z = (i / 8) as f32 * 2.5,
+            ));
+        }
+        let scene_path = root.join("Assets/Scenes/Main.unity");
+        fs::write(&scene_path, &scene_yaml).unwrap();
+        fs::write(
+            root.join("Assets/Scenes/Main.unity.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101010\n",
+        )
+        .unwrap();
+
+        let mut asset_yaml = String::from(
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!114 &11400000\nMonoBehaviour:\n  m_Name: CatalogData\n  m_Entries:\n",
+        );
+        let categories = [
+            "Weapon",
+            "Armor",
+            "Consumable",
+            "Material",
+            "Quest",
+            "Relic",
+        ];
+        let rarities = ["Common", "Uncommon", "Rare", "Epic", "Legendary"];
+        for i in 0..96 {
+            let cat = categories[i % categories.len()];
+            let rar = rarities[(i * 3) % rarities.len()];
+            asset_yaml.push_str(&format!(
+                "  - id: item_{cat}_{i:03}\n\
+                     displayName: \"{rar} {cat} #{i} of the Northern Citadel\"\n\
+                     prefab: {{fileID: {}, guid: {:08x}a1b2c3d4e5f60718293a4b5c, type: 3}}\n\
+                     stats: {{attack: {:.2}, defense: {:.2}, weight: {:.3}, tier: {}}}\n\
+                     cost: {}\n",
+                100000 + i * 17,
+                0x1000_0000u32 + (i as u32 * 2654435761u32.wrapping_rem(997)),
+                12.5 + (i as f32) * 1.37,
+                4.25 + ((i * 7) % 23) as f32 * 0.85,
+                0.75 + ((i * 5) % 19) as f32 * 0.125,
+                1 + (i % 5),
+                100 + i * 35
+            ));
+        }
+        let asset_path = root.join("Assets/Data/Catalog.asset");
+        fs::write(&asset_path, &asset_yaml).unwrap();
+        fs::write(
+            root.join("Assets/Data/Catalog.asset.meta"),
+            "fileFormatVersion: 2\nguid: 20202020202020202020202020202020\n",
+        )
+        .unwrap();
+
+        // Build a 16x16 smooth OBJ grid (256 verts, 450 triangles) with normals and UVs so
+        // UMB3 + CHUNK_CODEC_RAW exercises real geometry compression inside ZIP DEFLATE.
+        let mut obj = String::new();
+        let grid = 16usize;
+        for z in 0..grid {
+            for x in 0..grid {
+                let fx = x as f32 * 0.25;
+                let fz = z as f32 * 0.25;
+                let fy = ((fx * 0.7).sin() * (fz * 0.7).cos()) * 0.5;
+                obj.push_str(&format!("v {fx:.5} {fy:.5} {fz:.5}\n"));
+            }
+        }
+        for z in 0..grid {
+            for x in 0..grid {
+                obj.push_str(&format!(
+                    "vt {:.5} {:.5}\n",
+                    x as f32 / (grid - 1) as f32,
+                    z as f32 / (grid - 1) as f32
+                ));
+            }
+        }
+        for _ in 0..(grid * grid) {
+            obj.push_str("vn 0.00000 1.00000 0.00000\n");
+        }
+        for z in 0..(grid - 1) {
+            for x in 0..(grid - 1) {
+                let v00 = z * grid + x + 1;
+                let v10 = v00 + 1;
+                let v01 = v00 + grid;
+                let v11 = v01 + 1;
+                obj.push_str(&format!(
+                    "f {v00}/{v00}/{v00} {v01}/{v01}/{v01} {v10}/{v10}/{v10}\n\
+                     f {v10}/{v10}/{v10} {v01}/{v01}/{v01} {v11}/{v11}/{v11}\n"
+                ));
+            }
+        }
+        let obj_path = root.join("Assets/Models/Grid.obj");
+        fs::write(&obj_path, &obj).unwrap();
+        fs::write(
+            root.join("Assets/Models/Grid.obj.meta"),
+            "fileFormatVersion: 2\nguid: 30303030303030303030303030303030\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+
+        let mut packed_scenes = vec![PackedScene {
+            build_index: 0,
+            unity_path: "Assets/Scenes/Main.unity".into(),
+            pack_path: "scenes/0.unity".into(),
+        }];
+        let mut packed_assets = vec![
+            "assets/Assets/Data/Catalog.asset".to_string(),
+            "assets/Assets/Models/Grid.obj".to_string(),
+        ];
+        let mut asset_index = vec![
+            PackedAssetEntry {
+                guid: "20202020202020202020202020202020".into(),
+                unity_path: "Assets/Data/Catalog.asset".into(),
+                pack_path: "assets/Assets/Data/Catalog.asset".into(),
+                kind: "yaml".into(),
+                main_file_id: 11400000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "30303030303030303030303030303030".into(),
+                unity_path: "Assets/Models/Grid.obj".into(),
+                pack_path: "assets/Assets/Models/Grid.obj".into(),
+                kind: "model".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+        ];
+        let mut staged_sources = BTreeMap::new();
+        staged_sources.insert("scenes/0.unity".into(), scene_path.clone());
+        staged_sources.insert(
+            "assets/Assets/Data/Catalog.asset".into(),
+            asset_path.clone(),
+        );
+        staged_sources.insert("assets/Assets/Models/Grid.obj".into(), obj_path.clone());
+
+        // 1. Bake models -> Android `.umesh` (UMSH v5 + CHUNK_CODEC_RAW + UMB3)
+        bake_android_models_incremental(
+            &project,
+            &db,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut staged_sources,
+        )
+        .unwrap();
+
+        // 2. Bake YAML scenes & assets -> Android `.udoc` (raw UYB2 passthrough, no UDZ1)
+        let cache_dir = project.unbound_dir().join("android-build/cache");
+        bake_android_yaml_documents_incremental(
+            &db,
+            &cache_dir,
+            &mut packed_scenes,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut staged_sources,
+        )
+        .unwrap();
+
+        // Verify both Android-baked `.udoc` payloads emit raw UYB2 (not UDZ1), round-trip
+        // zero-copy through `udoc::decode_owned`, and shrink ZIP_DEFLATE vs legacy `udoc::encode`.
+        for (label, pack_key, expected_src) in [
+            ("scene", "scenes/0.unity.udoc", &scene_path),
+            (
+                "asset",
+                "assets/Assets/Data/Catalog.asset.udoc",
+                &asset_path,
+            ),
+        ] {
+            let udoc_path = staged_sources
+                .get(pack_key)
+                .unwrap_or_else(|| panic!("expected baked {label} .udoc at {pack_key}"));
+            let baked_bytes = fs::read(udoc_path).unwrap();
+            assert_eq!(
+                &baked_bytes[..4],
+                unbound_bundle::udoc::UDOC_RAW_MAGIC,
+                "Android {label} .udoc must store raw UYB2 (no UDZ1 LZ4 double-compression)"
+            );
+            assert_ne!(&baked_bytes[..4], unbound_bundle::udoc::UDOC_LZ4_MAGIC);
+
+            let legacy_udz1 = unbound_bundle::udoc::encode(&baked_bytes).unwrap();
+            assert_eq!(
+                &legacy_udz1[..4],
+                unbound_bundle::udoc::UDOC_LZ4_MAGIC,
+                "control: legacy udoc::encode must emit UDZ1 on {label} payload"
+            );
+
+            let new_zip_len = zip_deflate_size(pack_key, &baked_bytes);
+            let legacy_zip_len = zip_deflate_size(pack_key, &legacy_udz1);
+            assert!(
+                new_zip_len < legacy_zip_len,
+                "Android raw UYB2 {label} .udoc must shrink ZIP_DEFLATE vs legacy DEFLATE(UDZ1): {new_zip_len} vs {legacy_zip_len}"
+            );
+
+            let orig_ptr = baked_bytes.as_ptr();
+            let decoded = unbound_bundle::udoc::decode_owned(baked_bytes).unwrap();
+            assert_eq!(
+                decoded.as_ptr(),
+                orig_ptr,
+                "udoc::decode_owned must be zero-copy for raw UYB2 {label} .udoc"
+            );
+            let roundtrip_docs = unbound_scene::decode_documents(&decoded).unwrap();
+            let expected_docs = unbound_scene::read_documents(expected_src).unwrap();
+            assert_eq!(roundtrip_docs.len(), expected_docs.len());
+            assert_eq!(
+                unbound_scene::encode_documents(&roundtrip_docs),
+                unbound_scene::encode_documents(&expected_docs)
+            );
+        }
+
+        // Verify Android-baked `.umesh` uses UMSH v5 + CHUNK_CODEC_RAW + UMB3, round-trips
+        // losslessly, and shrinks ZIP_DEFLATE vs legacy `encode_imported_model_umesh`.
+        let umesh_path = staged_sources
+            .get("assets/Assets/Models/Grid.obj.umesh")
+            .expect("expected baked Grid.obj.umesh");
+        let android_umesh = fs::read(umesh_path).unwrap();
+        assert_eq!(&android_umesh[..4], unbound_bundle::umesh::UMESH_MAGIC);
+        let version = u16::from_le_bytes([android_umesh[4], android_umesh[5]]);
+        assert_eq!(version, unbound_bundle::umesh::UMESH_FORMAT_VERSION);
+        let flags = u16::from_le_bytes([android_umesh[6], android_umesh[7]]);
+        assert_ne!(flags & unbound_bundle::umesh::HEADER_FLAG_CODEC_TAGGED, 0);
+        let docs_len = u32::from_le_bytes(android_umesh[16..20].try_into().unwrap()) as usize;
+        let mesh_count = u32::from_le_bytes(android_umesh[20..24].try_into().unwrap()) as usize;
+        assert!(
+            mesh_count >= 1,
+            "expected at least 1 mesh in Grid.obj.umesh"
+        );
+        // Docs chunk starts at offset 24: `[u32 uncompressed_len][u8 codec][payload]`
+        assert_eq!(
+            android_umesh[24 + 4],
+            unbound_bundle::umesh::CHUNK_CODEC_RAW,
+            "Android .umesh docs chunk must use CHUNK_CODEC_RAW"
+        );
+        // Mesh directory starts at `24 + docs_len`, 8 bytes per mesh (`off: u32, len: u32`).
+        let dir_offset = 24 + docs_len;
+        for i in 0..mesh_count {
+            let entry = &android_umesh[dir_offset + i * 8..dir_offset + (i + 1) * 8];
+            let off = u32::from_le_bytes(entry[0..4].try_into().unwrap()) as usize;
+            let len = u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize;
+            let chunk = &android_umesh[off..off + len];
+            assert_eq!(
+                chunk[4],
+                unbound_bundle::umesh::CHUNK_CODEC_RAW,
+                "Android .umesh mesh[{i}] chunk must use CHUNK_CODEC_RAW"
+            );
+            assert_eq!(
+                &chunk[5..9],
+                unbound_bundle::umesh::UMB3_MAGIC,
+                "Android .umesh mesh[{i}] payload must use UMB3 codec"
+            );
+        }
+
+        // Control: encode the same imported model with legacy standalone `encode_imported_model_umesh`
+        // and verify identical lossless decode + smaller ZIP_DEFLATE size.
+        let importer = unbound_assets::ModelImporter::for_release(&project.version);
+        let imported = importer
+            .import(&obj_path, obj.as_bytes(), &unbound_yaml::Value::Null)
+            .unwrap();
+        let guid = Guid::parse("30303030303030303030303030303030").unwrap();
+        let legacy_umesh = crate::pack::models::encode_imported_model_umesh(
+            guid,
+            "Assets/Models/Grid.obj",
+            &imported,
+            &db,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            unbound_bundle::umesh::read_main_file_id(&android_umesh).unwrap(),
+            legacy_umesh.main_file_id
+        );
+        assert_eq!(
+            unbound_bundle::umesh::read_docs_blob(&android_umesh).unwrap(),
+            unbound_bundle::umesh::read_docs_blob(&legacy_umesh.bytes).unwrap()
+        );
+        for i in 0..mesh_count {
+            let got_payload = unbound_bundle::umesh::read_mesh_payload(&android_umesh, i).unwrap();
+            let exp_payload =
+                unbound_bundle::umesh::read_mesh_payload(&legacy_umesh.bytes, i).unwrap();
+            assert_eq!(got_payload, exp_payload);
+            let got_mesh = unbound_bundle::umesh::decode_binary_mesh(&got_payload).unwrap();
+            let exp_mesh = unbound_bundle::umesh::decode_binary_mesh(&exp_payload).unwrap();
+            assert_eq!(got_mesh.positions, exp_mesh.positions);
+            assert_eq!(got_mesh.normals, exp_mesh.normals);
+            assert_eq!(got_mesh.uvs, exp_mesh.uvs);
+            assert_eq!(got_mesh.submeshes, exp_mesh.submeshes);
+            assert_eq!(got_mesh.meta_json, exp_mesh.meta_json);
+        }
+
+        let new_umesh_zip_len =
+            zip_deflate_size("assets/Assets/Models/Grid.obj.umesh", &android_umesh);
+        let legacy_umesh_zip_len =
+            zip_deflate_size("assets/Assets/Models/Grid.obj.umesh", &legacy_umesh.bytes);
+        assert!(
+            new_umesh_zip_len < legacy_umesh_zip_len,
+            "Android CHUNK_CODEC_RAW UMB3 .umesh must shrink ZIP_DEFLATE vs legacy double-compressed .umesh: {new_umesh_zip_len} vs {legacy_umesh_zip_len}"
         );
 
         let _ = fs::remove_dir_all(&root);

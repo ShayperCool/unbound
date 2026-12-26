@@ -24,12 +24,12 @@ pub const UMB1_MAGIC: &[u8; 4] = b"UMB1";
 /// Legacy v4 wire magic for byte-plane-shuffled + `u16`-index-compacted binary mesh chunks.
 const UMB2_MAGIC: &[u8; 4] = b"UMB2";
 /// Current v5 wire magic for adaptive component-delta + triangle-varint + Base64-compacted chunks.
-const UMB3_MAGIC: &[u8; 4] = b"UMB3";
+pub const UMB3_MAGIC: &[u8; 4] = b"UMB3";
 /// Header flag indicating codec-tagged chunk framing (`[u32 uncompressed_len][u8 codec][payload]`).
-const HEADER_FLAG_CODEC_TAGGED: u16 = 1;
+pub const HEADER_FLAG_CODEC_TAGGED: u16 = 1;
 const CHUNK_CODEC_LZ4: u8 = 0;
 const CHUNK_CODEC_DEFLATE: u8 = 1;
-const CHUNK_CODEC_RAW: u8 = 2;
+pub const CHUNK_CODEC_RAW: u8 = 2;
 const HEADER_LEN: usize = 24;
 /// Upper bound on a single decompressed `model-mesh` JSON payload to prevent OOM aborts on
 /// corrupted `.umesh` files.

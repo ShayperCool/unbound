@@ -1267,14 +1267,14 @@ impl StandalonePack {
         let file = self.data_dir.join(pack_path);
         if pack_path.ends_with(".udoc") {
             let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-            return unbound_bundle::udoc::decode(&bytes);
+            return unbound_bundle::udoc::decode_owned(bytes);
         }
         if pack_path.ends_with(".umesh") {
             return unbound_bundle::umesh::read_docs_blob_from_file(&file);
         }
         let bytes = fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
         if unbound_bundle::udoc::is_udoc(&bytes) {
-            return unbound_bundle::udoc::decode(&bytes);
+            return unbound_bundle::udoc::decode_owned(bytes);
         }
         if unbound_bundle::umesh::is_umesh(&bytes) {
             return unbound_bundle::umesh::read_docs_blob(&bytes);
@@ -1349,7 +1349,7 @@ impl StandalonePack {
             let rel_or_abs = candidate.to_string_lossy();
             if rel_or_abs.ends_with(".udoc") {
                 let bytes = fs::read(candidate)?;
-                return unbound_bundle::udoc::decode(&bytes);
+                return unbound_bundle::udoc::decode_owned(bytes);
             }
             if rel_or_abs.ends_with(".umesh") {
                 return unbound_bundle::umesh::read_docs_blob_from_file(candidate);
@@ -1360,7 +1360,7 @@ impl StandalonePack {
         let with_udoc = PathBuf::from(format!("{clean_key}.udoc"));
         if with_udoc.is_file() {
             let bytes = fs::read(&with_udoc)?;
-            return unbound_bundle::udoc::decode(&bytes);
+            return unbound_bundle::udoc::decode_owned(bytes);
         }
 
         bail!("standalone pack: no document for '{key}'")

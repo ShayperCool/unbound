@@ -561,7 +561,7 @@ fn load_android_subdoc_standalone(file_id: i64, target: &str) -> anyhow::Result<
             {
                 let bytes = read_asset_bytes(&pack_path, &local_file)
                     .ok_or_else(|| anyhow::anyhow!("missing .udoc asset {pack_path}"))?;
-                unbound_bundle::udoc::decode(&bytes)?
+                unbound_bundle::udoc::decode_owned(bytes)?
             } else {
                 return Ok(unbound_scene::empty_uyb2());
             }
@@ -2607,7 +2607,7 @@ pub unsafe extern "C" fn unbound_android_load_documents(
             .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
         {
             match read_asset_bytes(&pack_path, &local_file) {
-                Some(bytes) => match unbound_bundle::udoc::decode(&bytes) {
+                Some(bytes) => match unbound_bundle::udoc::decode_owned(bytes) {
                     Ok(decoded) => {
                         unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
                         return 0;
@@ -2654,7 +2654,7 @@ pub unsafe extern "C" fn unbound_android_load_documents(
         .is_some_and(|e| e.eq_ignore_ascii_case("udoc"))
     {
         match std::fs::read(&local) {
-            Ok(bytes) => match unbound_bundle::udoc::decode(&bytes) {
+            Ok(bytes) => match unbound_bundle::udoc::decode_owned(bytes) {
                 Ok(decoded) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(decoded) };
                     return 0;
