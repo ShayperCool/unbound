@@ -180,11 +180,15 @@ pub fn strip_png_metadata(bytes: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Validates that `path` exists, is at least 8 bytes, and begins with the PNG signature.
+/// Minimum byte length of a valid PNG (`8`-byte signature + `25`-byte `IHDR` + `12`-byte
+/// empty `IDAT` + `12`-byte `IEND`).
+const MIN_VALID_PNG_LEN: u64 = 8 + (12 + 13) + 12 + 12;
+
+/// Validates that `path` exists, meets the minimum PNG byte length, and begins with the PNG signature.
 pub fn is_valid_png_cache_file(path: &Path) -> Option<u64> {
     let mut f = File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    if len < PNG_SIGNATURE.len() as u64 {
+    if len < MIN_VALID_PNG_LEN {
         return None;
     }
     let mut sig = [0u8; 8];

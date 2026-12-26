@@ -6386,7 +6386,7 @@ fn compress_android_textures_incremental(
             ext_requires_host_decode,
         });
     }
-    let checked_pack_paths: BTreeSet<String> =
+    let mut checked_pack_paths: BTreeSet<String> =
         candidates.iter().map(|c| c.old_pack_path.clone()).collect();
 
     let cache_dir = project.unbound_dir().join("android-tex-cache");
@@ -7083,6 +7083,7 @@ fn compress_android_textures_incremental(
     let mut compressed_count = 0usize;
     for res in results.into_iter().flatten() {
         let (idx, old_pack, new_pack, cache_file, is_utex) = res;
+        checked_pack_paths.insert(new_pack.clone());
         staged_asset_sources.remove(&old_pack);
         staged_asset_sources.insert(new_pack.clone(), cache_file);
         asset_index[idx].pack_path = new_pack.clone();

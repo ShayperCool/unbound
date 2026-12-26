@@ -4093,7 +4093,7 @@ fn bake_desktop_textures_inner(
                 src.display()
             );
         }
-        let effective_src =
+        let (effective_src, was_stripped) =
             if !crate::asset_discovery::is_streaming_assets_unity_path(&entry.unity_path)
                 && src
                     .extension()
@@ -4104,13 +4104,13 @@ fn bake_desktop_textures_inner(
                 stripped_png_count += 1;
                 stripped_src_bytes += stripped.source_bytes;
                 stripped_out_bytes += stripped.stripped_bytes;
-                stripped.path
+                (stripped.path, true)
             } else {
-                src
+                (src, false)
             };
         if let Some(ref mut s) = sync {
             s.sync_file_from_source(&dest, &effective_src, None, false)?;
-        } else if !dest.is_file() {
+        } else if !dest.is_file() || was_stripped {
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
