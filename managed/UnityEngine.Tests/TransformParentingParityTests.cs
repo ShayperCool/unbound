@@ -119,13 +119,74 @@ namespace UnityEngine.Tests
                 parent.transform.localScale = new Vector3(1.3f,.7f,1.1f);
                 child.transform.rotation = Quaternion.Euler(0f,0f,12f);
                 child.transform.localScale = new Vector3(.5f,-.8f,1.3f);
+                var worldRotation = child.transform.rotation;
+                var worldScale = child.transform.lossyScale;
                 child.transform.SetParent(parent.transform,true);
-                var expected = new Vector3(.392445117f,-1.102024913f,1.181818128f);
-                // Exact on x86_64 (the Linux Editor's); the processor's reciprocal estimate elsewhere.
-                if (Architecture == System.Runtime.InteropServices.Architecture.X64) Assert.Equal(expected,child.transform.localScale);
-                else Assert.True((expected - child.transform.localScale).magnitude < 1e-6f);
+                var measured = new Vector3(.392445117f,-1.102024913f,1.181818128f);
+                var actual = child.transform.localScale;
+                if (Architecture == System.Runtime.InteropServices.Architecture.X64)
+                {
+                    Assert.True(Sse.IsSupported);
+                    // Recompute the inherited scale diagonal in the child's original rotation frame,
+                    // then apply the host CPU's 12-bit SSE rcpss estimate + 2x Newton-Raphson refinement
+                    // (Intel and AMD rcpss lookup tables can differ by 1 ULP after refinement).
+                    var rotationMatrix = Transform.MultiplyRotationScale(
+                        parent.transform.localToWorldMatrix,
+                        Matrix4x4.Rotate(child.transform.localRotation));
+                    var inheritedScale = Transform.MultiplyRotationScale(
+                        Matrix4x4.Rotate(Quaternion.Inverse(worldRotation)),
+                        rotationMatrix);
+                    var hostExpected = new Vector3(
+                        worldScale.x * BitConverter.UInt32BitsToSingle(SseReciprocalBits(inheritedScale.m00)),
+                        worldScale.y * BitConverter.UInt32BitsToSingle(SseReciprocalBits(inheritedScale.m11)),
+                        worldScale.z * BitConverter.UInt32BitsToSingle(SseReciprocalBits(inheritedScale.m22)));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(hostExpected.x), BitConverter.SingleToUInt32Bits(actual.x));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(hostExpected.y), BitConverter.SingleToUInt32Bits(actual.y));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(hostExpected.z), BitConverter.SingleToUInt32Bits(actual.z));
+                    Assert.True(UlpDistance(measured.x, actual.x) <= 1);
+                    Assert.True(UlpDistance(measured.y, actual.y) <= 1);
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(measured.z), BitConverter.SingleToUInt32Bits(actual.z));
+
+                    // Control: every valid 12-bit SSE rcpss estimate for 61f (within 1.5 * 2^-12 of 1/61)
+                    // refines to 0x3c864b8b, whereas IEEE float division (1f / 61f) produces 0x3c864b8a,
+                    // proving SetParent uses the SSE reciprocal path rather than naive division on both
+                    // Intel and AMD CPUs.
+                    var controlParent = new GameObject("controlParent");
+                    var controlChild = new GameObject("controlChild");
+                    try
+                    {
+                        controlParent.transform.localScale = new Vector3(61f, 61f, 61f);
+                        controlChild.transform.SetParent(controlParent.transform, true);
+                        uint actualControlBits = BitConverter.SingleToUInt32Bits(controlChild.transform.localScale.x);
+                        uint sseControlBits = SseReciprocalBits(61f);
+                        uint ieeeDivBits = BitConverter.SingleToUInt32Bits(1f / 61f);
+                        Assert.Equal(0x3c864b8bu, sseControlBits);
+                        Assert.Equal(0x3c864b8au, ieeeDivBits);
+                        Assert.Equal(sseControlBits, actualControlBits);
+                        Assert.NotEqual(ieeeDivBits, actualControlBits);
+                    }
+                    finally
+                    {
+                        Object.DestroyImmediate(controlChild);
+                        Object.DestroyImmediate(controlParent);
+                    }
+                }
+                else
+                {
+                    Assert.True((measured - actual).magnitude < 1e-6f);
+                }
             }
             finally { Object.DestroyImmediate(child); Object.DestroyImmediate(parent); }
+        }
+        static long UlpDistance(float a, float b)
+        {
+            Assert.True(float.IsFinite(a) && float.IsFinite(b));
+            static long Ordered(float v)
+            {
+                int bits = BitConverter.SingleToInt32Bits(v);
+                return bits < 0 ? (long)int.MinValue - bits : bits;
+            }
+            return Math.Abs(Ordered(a) - Ordered(b));
         }
         [MethodImpl(MethodImplOptions.NoInlining)]
         static uint SseReciprocalBits(float scale)
