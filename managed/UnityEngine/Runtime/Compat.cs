@@ -1238,6 +1238,13 @@ namespace Unbound.Runtime
         /// Unity 6 upgrade guide), and later ones are not measured.</summary>
         internal static bool SceneWithoutLightingDataMeasured => Family == ReleaseFamily.Unity6000_0;
 
+        /// <summary>Unity 6000.0.71f1 ignores legacy serialized <c>m_IndirectSpecularColor</c>
+        /// in RenderSettings (both with and without a LightingDataAsset, in Linear and Gamma color
+        /// spaces) and always derives <c>unity_IndirectSpecColor</c> from the active skybox and
+        /// stored ambient probe DC term. Other release families keep honoring serialized
+        /// <c>m_IndirectSpecularColor</c> when present.</summary>
+        internal static bool IndirectSpecularIgnoresSerializedMeasured => Family == ReleaseFamily.Unity6000_0;
+
         /// <summary>The project's release's major version (2022, 6000, ...).</summary>
         internal static int Major
         {

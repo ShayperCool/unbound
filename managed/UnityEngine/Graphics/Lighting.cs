@@ -391,9 +391,6 @@ namespace UnityEngine
             internal YNode Body;
             internal IReferenceResolver Resolver;
             internal object[] Saved;
-            /// <summary>The DC term (linear) of the ambient probe of this scene's own baked lighting
-            /// data (<c>m_BakedAmbientProbeInLinear</c>, a project LightingData asset), or null.</summary>
-            internal Color? BakedSkyboxDC;
             /// <summary>The ambient probe and skybox reflection of this scene's lighting data, read
             /// while another scene's settings were in effect: they are the ones in effect once
             /// this scene's settings are.</summary>
@@ -922,6 +919,8 @@ namespace UnityEngine
             s_AmbientGround = b.Color("m_AmbientGroundColor", s_AmbientGround);
             s_AmbientIntensity = b.Float("m_AmbientIntensity", 1f);
             s_AmbientMode = (AmbientMode)b.Int("m_AmbientMode");
+            s_BakedProbe = null;
+            s_EnvironmentProbe = null;
             s_CustomProbe = null;
             s_PendingAutoSkyboxProbe = false;
             s_PendingAutoSkyboxReflection = false;
@@ -1088,9 +1087,7 @@ namespace UnityEngine
         }
 
         static bool CanAutoBakeSkyboxProbe() =>
-            s_AmbientMode == AmbientMode.Skybox
-            && s_AmbientSkybox
-            && s_Skybox != null
+            s_Skybox != null
             && !s_Skybox.m_Destroyed
             && !s_BakedProbe.HasValue
             && !s_SerializedProbe.HasValue
@@ -1310,7 +1307,6 @@ namespace UnityEngine
             SphericalHarmonicsL2? ambient = null;
             Cubemap sky = null;
             if (firstScene) LightmapSettings.Reset();
-            BindBakedSkybox(file, reference, null);
             bool loaded = false;
             bool attempted = false;
             bool canRead = Native.IsReady || s_ReadLightingDataForTests != null;
@@ -1377,7 +1373,6 @@ namespace UnityEngine
                     k++;
                 }
                 ambient = sh;
-                BindBakedSkybox(file, reference, sh);
                 BakedLighting.Read(root, file, scene, reference, setMode);
                 sky = DefaultReflectionOf(root);
                 return true;
@@ -1407,7 +1402,6 @@ namespace UnityEngine
             {
                 entry.BakedProbe = null;
                 entry.BakedReflection = null;
-                entry.BakedSkyboxDC = null;
                 entry.PendingAutoSkyboxProbe = false;
                 entry.PendingAutoSkyboxReflection = false;
                 if (entry.Saved != null)
@@ -1595,17 +1589,6 @@ namespace UnityEngine
                 if (ambient.HasValue) owner.PendingAutoSkyboxProbe = false;
                 if (reflection != null) owner.PendingAutoSkyboxReflection = false;
             }
-        }
-
-        /// <summary>Gives the scene whose RenderSettings were read with <paramref name="file"/> the
-        /// DC term of its lighting data's ambient probe, or none. Only a project's baked
-        /// LightingData counts: the built-in one of a scene without a bake is not measured as a
-        /// source.</summary>
-        internal static void BindBakedSkybox(IReferenceResolver file, ObjectRef reference, SphericalHarmonicsL2? probe)
-        {
-            if (SettingsOf(file) is not SceneSettings settings) return;
-            bool project = !reference.IsNull && reference.Guid != null && !reference.Guid.StartsWith("0000000000000000", StringComparison.Ordinal);
-            settings.BakedSkyboxDC = project && probe is { } sh ? new Color(sh[0, 0], sh[1, 0], sh[2, 0], 1f) : (Color?)null;
         }
 
         /// <summary>The settings of the scene whose RenderSettings were read with
@@ -1889,22 +1872,37 @@ namespace UnityEngine
         internal static Texture haloTexture => s_HaloTexture;
 
         /// <summary>
-        /// <c>unity_IndirectSpecColor</c> in the project's color space. A serialized
-        /// <c>m_IndirectSpecularColor</c> is a gamma color, converted for linear projects. Without
-        /// one, with the default reflection the skybox's, Trilight ambient and the scene's own baked
-        /// lighting data, the Editor gives the lighting data's ambient probe DC term (linear) times
-        /// reflectionIntensity, sRGB-encoded per channel in gamma projects; ambientIntensity does not
-        /// change it, alpha is reflectionIntensity (measured: tests/projects/indirectspec, both color
-        /// spaces, ambientIntensity 1/0.5 x reflectionIntensity 1/0.25). Any other case (a Custom
-        /// reflection, Skybox/Flat ambient, after DynamicGI.UpdateEnvironment, no project bake) is not
-        /// measured and keeps the serialized value (black when absent).
+        /// <c>unity_IndirectSpecColor</c> in the project's color space.
+        /// Measured on Unity 6000.0.71f1 in both Linear and Gamma color spaces
+        /// (tests/projects/indirectspec and runtime controls): legacy serialized
+        /// <c>m_IndirectSpecularColor</c> is ignored; when <see cref="skybox"/> is null, returns
+        /// <c>(0, 0, 0, 1)</c> regardless of <see cref="ambientMode"/>,
+        /// <see cref="defaultReflectionMode"/>, or <see cref="reflectionIntensity"/>; otherwise takes
+        /// the stored ambient probe's DC term (latest of script-assigned <see cref="ambientProbe"/>,
+        /// <see cref="DynamicGI.UpdateEnvironment"/>, baked/built-in/auto-baked probe, or inline
+        /// built-scene probe; zero when absent), multiplies by <see cref="reflectionIntensity"/>,
+        /// sRGB-encodes per channel in Gamma projects, and writes <see cref="reflectionIntensity"/> in
+        /// alpha, independently of <see cref="ambientMode"/>, <see cref="ambientIntensity"/>, and
+        /// <see cref="defaultReflectionMode"/>. Release families outside 6000.0 retain serialized
+        /// <c>m_IndirectSpecularColor</c> when present.
         /// </summary>
         internal static Vector4 IndirectSpecularGlobal(bool linear)
         {
-            if (!s_IndirectSpecularSerialized && s_SettingsOwner?.BakedSkyboxDC is { } dc
-                && s_DefaultReflectionMode == DefaultReflectionMode.Skybox && s_AmbientMode == AmbientMode.Trilight && !s_EnvironmentProbe.HasValue)
+            if (s_IndirectSpecularSerialized && !Compat.IndirectSpecularIgnoresSerializedMeasured)
+                return (Vector4)(linear ? s_IndirectSpecular.linear : s_IndirectSpecular);
+
+            if (s_Skybox == null || s_Skybox.m_Destroyed)
+                return new Vector4(0f, 0f, 0f, 1f);
+
+            if (s_PendingAutoSkyboxProbe && !FrameBuilder.InDrawingFrame && !DynamicGI.InSkyRender)
+                ResolvePendingAutoSkyboxAmbient();
+
+            var stored = s_CustomProbe ?? s_EnvironmentProbe ?? s_BakedProbe ?? s_SerializedProbe;
+            if (stored is { } sh)
             {
-                float r = dc.r * s_ReflectionIntensity, g = dc.g * s_ReflectionIntensity, b = dc.b * s_ReflectionIntensity;
+                float r = sh[0, 0] * s_ReflectionIntensity;
+                float g = sh[1, 0] * s_ReflectionIntensity;
+                float b = sh[2, 0] * s_ReflectionIntensity;
                 if (!linear)
                 {
                     r = Mathf.LinearToGammaSpace(r);
@@ -1913,7 +1911,7 @@ namespace UnityEngine
                 }
                 return new Vector4(r, g, b, s_ReflectionIntensity);
             }
-            return (Vector4)(linear ? s_IndirectSpecular.linear : s_IndirectSpecular);
+            return new Vector4(0f, 0f, 0f, s_ReflectionIntensity);
         }
     }
 

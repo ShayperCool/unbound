@@ -150,10 +150,19 @@ namespace Unbound.Tests
                     lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 1);
                 Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
 
-                // Control: non-Skybox ambient mode is NOT auto-baked.
+                // Non-Skybox ambient modes (Flat/Trilight) ALSO schedule auto-bake of the skybox
+                // ambient probe when auto-environment is requested (measured on Unity 6000.0.71f1:
+                // both unity_IndirectSpecColor and AmbientMode.Custom read the auto-baked probe).
+                ApplySceneLighting(data, AmbientMode.Flat, hasSkybox: true,
+                    lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
+
+                // Control: disabled ambientProbeBaking suppresses scheduling even with a skybox.
+                SupportedRenderingFeatures.active.ambientProbeBaking = false;
                 ApplySceneLighting(data, AmbientMode.Flat, hasSkybox: true,
                     lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0, lightingSettingsGiWorkflowMode: 0);
                 Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                SupportedRenderingFeatures.active.ambientProbeBaking = true;
 
                 // Control: missing skybox material is NOT auto-baked.
                 ApplySceneLighting(data, AmbientMode.Skybox, hasSkybox: false,
@@ -285,14 +294,15 @@ namespace Unbound.Tests
             try
             {
                 // Standalone Gamma scene with AmbientMode.Trilight + DefaultReflectionMode.Skybox:
-                // ambient probe is NOT scheduled, but default skybox reflection IS scheduled.
+                // both ambient probe (for unity_IndirectSpecColor / AmbientMode.Custom) and default
+                // skybox reflection are scheduled (measured on Unity 6000.0.71f1).
                 ProjectInfo.IsAndroidPlayer = true;
                 data.OpenedInEditor = false;
                 ApplySceneLighting(data, AmbientMode.Trilight, hasSkybox: true,
                     lightmapSettingsVersion: 12, lightmapGiWorkflowMode: 0, bakeOnSceneLoad: 0,
                     lightingSettingsGiWorkflowMode: 0, reflectionMode: DefaultReflectionMode.Skybox,
                     reflectionResolution: 64);
-                Assert.False(RenderSettings.HasPendingAutoSkyboxProbe);
+                Assert.True(RenderSettings.HasPendingAutoSkyboxProbe);
                 Assert.True(RenderSettings.HasPendingAutoSkyboxReflection);
 
                 // Reading ReflectionProbe.defaultTexture lazily resolves and caches the reflection cubemap.

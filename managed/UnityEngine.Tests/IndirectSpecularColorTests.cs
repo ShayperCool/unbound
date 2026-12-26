@@ -24,7 +24,8 @@ namespace Unbound.Tests
         static readonly Color L0 = new Color(0.18028377f, 0.22571412f, 0.30692285f, 1f);
         const float Tolerance = 2e-5f; // analyze.py's predeclared tolerance
 
-        /// <summary>The fixture's RenderSettings (serializedVersion 10: no m_IndirectSpecularColor).</summary>
+        /// <summary>The fixture's RenderSettings (serializedVersion 10: no m_IndirectSpecularColor;
+        /// skybox material resolved via local id 1001, matching Main.unity's Default-Skybox).</summary>
         const string Version10 = @"RenderSettings:
   serializedVersion: 10
   m_Fog: 0
@@ -33,7 +34,7 @@ namespace Unbound.Tests
   m_AmbientGroundColor: {r: 0.1, g: 0.08, b: 0.06, a: 1}
   m_AmbientIntensity: 1
   m_AmbientMode: 1
-  m_SkyboxMaterial: {fileID: 0}
+  m_SkyboxMaterial: {fileID: 1001}
   m_HaloTexture: {fileID: 0}
   m_DefaultReflectionMode: 0
   m_DefaultReflectionResolution: 128
@@ -42,6 +43,8 @@ namespace Unbound.Tests
   m_CustomReflection: {fileID: 0}
   m_Sun: {fileID: 0}
 ";
+
+        static string NoSkybox(string yaml) => yaml.Replace("m_SkyboxMaterial: {fileID: 1001}", "m_SkyboxMaterial: {fileID: 0}");
 
         static string Explicit(string color) => Version10.Replace("serializedVersion: 10", "serializedVersion: 9")
             + $"  m_IndirectSpecularColor: {color}\n";
@@ -98,8 +101,27 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void AnExplicitColorKeepsTheGammaToLinearConversionAndItsAlpha()
+        public void MeasuredReleaseIgnoresLegacySerializedIndirectSpecularColor()
         {
+            // Measured on Unity 6000.0.71f1 (V9NoData and V9WithData, both color spaces):
+            // serialized m_IndirectSpecularColor is ignored.
+            using var release = UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Measured);
+            using var state = new State();
+            state.Activate(state.Scene(Explicit("{r: 0.9, g: 0.4, b: 0.1, a: 1}"), ProjectBake, Probe(L0)));
+            RenderSettings.reflectionIntensity = 0.25f;
+            AssertNear(new[] { 0.0450709425f, 0.05642853f, 0.07673071f, 0.25f }, RenderSettings.IndirectSpecularGlobal(true), "v9 with bake linear");
+            AssertNear(new[] { 0.234985322f, 0.2634517f, 0.3069564f, 0.25f }, RenderSettings.IndirectSpecularGlobal(false), "v9 with bake gamma");
+
+            state.Activate(state.Scene(Explicit("{r: 0.9, g: 0.4, b: 0.1, a: 1}"), default, null));
+            RenderSettings.reflectionIntensity = 0.5f;
+            AssertNear(new[] { 0f, 0f, 0f, 0.5f }, RenderSettings.IndirectSpecularGlobal(true), "v9 unbaked linear");
+            AssertNear(new[] { 0f, 0f, 0f, 0.5f }, RenderSettings.IndirectSpecularGlobal(false), "v9 unbaked gamma");
+        }
+
+        [Fact]
+        public void UnmeasuredReleaseKeepsLegacySerializedIndirectSpecularColor()
+        {
+            using var release = UnityEngine.Tests.TestRelease.Pin(UnityEngine.Tests.TestRelease.Unmeasured);
             using var state = new State();
             state.Activate(state.Scene(Explicit("{r: 0.44657898, g: 0.4964133, b: 0.5748178, a: 0.75}"), ProjectBake, Probe(L0)));
             RenderSettings.reflectionIntensity = 0.25f;
@@ -107,49 +129,108 @@ namespace Unbound.Tests
             // GammaToLinearSpace of each channel (exact sRGB), alpha as serialized.
             AssertNear(new[] { 0.167883681f, 0.210736356f, 0.289941199f, 0.75f }, RenderSettings.IndirectSpecularGlobal(true), "linear");
             AssertNear(new[] { 0.44657898f, 0.4964133f, 0.5748178f, 0.75f }, RenderSettings.IndirectSpecularGlobal(false), "gamma");
-        }
 
-        [Fact]
-        public void AnExplicitBlackStaysBlack()
-        {
-            using var state = new State();
             state.Activate(state.Scene(Explicit("{r: 0, g: 0, b: 0, a: 1}"), ProjectBake, Probe(L0)));
-            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "linear");
-            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(false), "gamma");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "explicit black linear");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(false), "explicit black gamma");
         }
 
         [Fact]
-        public void WithoutAProjectBakeItStaysAsBefore()
+        public void UnbakedSceneWithSkyboxUsesZeroRgbAndReflectionIntensityAlpha()
         {
             using var state = new State();
-            var none = new[] { 0f, 0f, 0f, 0f };
-            foreach (var (reference, probe) in new (ObjectRef, SphericalHarmonicsL2?)[] { (default, null), (ProjectBake, null), (BuiltinData, Probe(L0)) })
+            foreach (var (reference, probe) in new (ObjectRef, SphericalHarmonicsL2?)[] { (default, null), (ProjectBake, null) })
             {
                 state.Activate(state.Scene(Version10, reference, probe));
-                AssertNear(none, RenderSettings.IndirectSpecularGlobal(true), $"linear {reference.Guid}");
-                AssertNear(none, RenderSettings.IndirectSpecularGlobal(false), $"gamma {reference.Guid}");
+                RenderSettings.reflectionIntensity = 0.5f;
+                AssertNear(new[] { 0f, 0f, 0f, 0.5f }, RenderSettings.IndirectSpecularGlobal(true), $"linear {reference.Guid}");
+                AssertNear(new[] { 0f, 0f, 0f, 0.5f }, RenderSettings.IndirectSpecularGlobal(false), $"gamma {reference.Guid}");
             }
         }
 
         [Fact]
-        public void UnmeasuredEnvironmentsStayAsBefore()
+        public void BuiltinLightingDataAndInlineSerializedProbeProvideIndirectSpecularDC()
         {
             using var state = new State();
+            // Built-in LightingDataAsset probe (measured on Unity 6000.0.71f1: BuiltinData).
+            state.Activate(state.Scene(Version10, BuiltinData, Probe(L0)));
+            RenderSettings.ambientMode = AmbientMode.Flat;
+            AssertNear(new[] { 0.18028377f, 0.225714117f, 0.306922853f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "builtin linear");
+            AssertNear(new[] { 0.461695135f, 0.5124164f, 0.589933038f, 1f }, RenderSettings.IndirectSpecularGlobal(false), "builtin gamma");
+
+            // Inline built-scene m_AmbientProbe (AssetBundle scene without LightingDataAsset).
+            var serialized = Version10 + "  m_AmbientProbe:\n    sh[ 0]: 0.18028377\n    sh[ 9]: 0.22571412\n    sh[18]: 0.30692285\n";
+            state.Activate(state.Scene(serialized, default, null));
+            RenderSettings.ambientMode = AmbientMode.Flat;
+            RenderSettings.reflectionIntensity = 0.5f;
+            AssertNear(new[] { 0.090141885f, 0.11285706f, 0.15346143f, 0.5f }, RenderSettings.IndirectSpecularGlobal(true), "inline serialized linear");
+            AssertNear(new[] { 0.3320842f, 0.370082f, 0.428154f, 0.5f }, RenderSettings.IndirectSpecularGlobal(false), "inline serialized gamma");
+        }
+
+        [Fact]
+        public void AppliesAcrossAllAmbientAndReflectionModesAndStoredProbeSources()
+        {
+            // Measured on Unity 6000.0.71f1 across Flat, Skybox, Trilight, Custom ambient modes,
+            // Skybox & Custom defaultReflectionMode, DynamicGI.UpdateEnvironment, and script-assigned
+            // RenderSettings.ambientProbe (precedence: Custom > Environment > Baked > Serialized).
+            using var state = new State();
             state.Activate(state.Scene(Version10, ProjectBake, Probe(L0)));
-            var none = new[] { 0f, 0f, 0f, 0f };
-            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
-            AssertNear(none, RenderSettings.IndirectSpecularGlobal(true), "custom reflection");
-            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Skybox;
-            foreach (var mode in new[] { AmbientMode.Skybox, AmbientMode.Flat })
+            var expectedLinear = new[] { 0.18028377f, 0.225714117f, 0.306922853f, 1f };
+            var expectedGamma = new[] { 0.461695135f, 0.5124164f, 0.589933038f, 1f };
+
+            foreach (var reflMode in new[] { DefaultReflectionMode.Skybox, DefaultReflectionMode.Custom })
             {
-                RenderSettings.ambientMode = mode;
-                AssertNear(none, RenderSettings.IndirectSpecularGlobal(true), mode.ToString());
+                RenderSettings.defaultReflectionMode = reflMode;
+                foreach (var ambMode in new[] { AmbientMode.Skybox, AmbientMode.Trilight, AmbientMode.Flat, AmbientMode.Custom })
+                {
+                    RenderSettings.ambientMode = ambMode;
+                    AssertNear(expectedLinear, RenderSettings.IndirectSpecularGlobal(true), $"{reflMode}/{ambMode} linear");
+                    AssertNear(expectedGamma, RenderSettings.IndirectSpecularGlobal(false), $"{reflMode}/{ambMode} gamma");
+                }
             }
-            RenderSettings.ambientMode = AmbientMode.Trilight;
-            RenderSettings.s_EnvironmentProbe = new SphericalHarmonicsL2();
-            AssertNear(none, RenderSettings.IndirectSpecularGlobal(true), "UpdateEnvironment");
-            RenderSettings.s_EnvironmentProbe = null;
-            AssertNear(new[] { 0.18028377f, 0.225714117f, 0.306922853f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "back in the measured case");
+
+            // DynamicGI.UpdateEnvironment probe overrides baked probe.
+            var env = Probe(new Color(0.127318f, 0.134148f, 0.121079f, 1f));
+            RenderSettings.SetEnvironmentProbe(env);
+            RenderSettings.reflectionIntensity = 0.5f;
+            AssertNear(new[] { 0.063659f, 0.067074f, 0.0605395f, 0.5f }, RenderSettings.IndirectSpecularGlobal(true), "UpdateEnvironment linear");
+
+            // Script-assigned RenderSettings.ambientProbe overrides environment probe even in Flat mode.
+            RenderSettings.ambientMode = AmbientMode.Flat;
+            RenderSettings.ambientProbe = Probe(new Color(0.8f, 0.1f, 0.05f, 1f));
+            AssertNear(new[] { 0.4f, 0.05f, 0.025f, 0.5f }, RenderSettings.IndirectSpecularGlobal(true), "customProbe refl0.5 linear");
+            AssertNear(new[] { 0.665185f, 0.247801f, 0.171844f, 0.5f }, RenderSettings.IndirectSpecularGlobal(false), "customProbe refl0.5 gamma");
+            RenderSettings.reflectionIntensity = 1f;
+            AssertNear(new[] { 0.8f, 0.1f, 0.05f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "customProbe refl1 linear");
+            AssertNear(new[] { 0.906332f, 0.349190f, 0.247801f, 1f }, RenderSettings.IndirectSpecularGlobal(false), "customProbe refl1 gamma");
+        }
+
+        [Fact]
+        public void NullSkyboxAlwaysReturnsOpaqueBlackRegardlessOfProbeOrReflectionSettings()
+        {
+            // Measured on Unity 6000.0.71f1 (MainNullSky and runtime RenderSettings.skybox = null).
+            using var state = new State();
+            state.Activate(state.Scene(NoSkybox(Version10), ProjectBake, Probe(L0)));
+            RenderSettings.reflectionIntensity = 0.5f;
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "serialized null skybox linear");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(false), "serialized null skybox gamma");
+
+            state.Activate(state.Scene(Version10, ProjectBake, Probe(L0)));
+            var origSky = RenderSettings.skybox;
+            Assert.NotNull(origSky);
+            RenderSettings.ambientMode = AmbientMode.Flat;
+            RenderSettings.ambientProbe = Probe(new Color(0.8f, 0.1f, 0.05f, 1f));
+            RenderSettings.reflectionIntensity = 0.5f;
+
+            RenderSettings.skybox = null;
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "runtime null skybox drmSkybox");
+            RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "runtime null skybox drmCustom");
+
+            // Restoring skybox immediately restores the stored probe's indirect specular color.
+            RenderSettings.skybox = origSky;
+            AssertNear(new[] { 0.4f, 0.05f, 0.025f, 0.5f }, RenderSettings.IndirectSpecularGlobal(true), "restored skybox linear");
+            AssertNear(new[] { 0.665185f, 0.247801f, 0.171844f, 0.5f }, RenderSettings.IndirectSpecularGlobal(false), "restored skybox gamma");
         }
 
         [Fact]
@@ -168,7 +249,7 @@ namespace Unbound.Tests
             state.Activate(b);
             AssertNear(new[] { 0.05f, 0.1f, 0.2f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "b, its own bake and settings");
             state.Activate(c);
-            AssertNear(new[] { 0f, 0f, 0f, 0f }, RenderSettings.IndirectSpecularGlobal(true), "c, no bake: not a's or b's");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "c, no bake: not a's or b's");
             // Back to a: its script-set reflectionIntensity and its own source are restored.
             state.Activate(a);
             AssertNear(new[] { 0.0450709425f, 0.05642853f, 0.07673071f, 0.25f }, RenderSettings.IndirectSpecularGlobal(true), "a restored");
@@ -215,14 +296,14 @@ namespace Unbound.Tests
         }
 
         [Fact]
-        public void SettingsReadWithoutASceneHaveNoBakedSource()
+        public void SettingsReadWithoutASceneClearPriorBakedProbe()
         {
             using var state = new State();
             state.Activate(state.Scene(Version10, ProjectBake, Probe(L0)));
             var resolver = new LoadedFile();
+            resolver.Objects[1001] = state.Sky;
             RenderSettings.SceneLoaded(null, UnityEngine.Tests.TestYaml.DocumentBody(Version10), resolver);
-            RenderSettings.BindBakedSkybox(resolver, ProjectBake, Probe(L0));
-            AssertNear(new[] { 0f, 0f, 0f, 0f }, RenderSettings.IndirectSpecularGlobal(true), "sceneless settings");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "sceneless settings");
         }
 
         [Fact]
@@ -233,7 +314,7 @@ namespace Unbound.Tests
             state.Activate(scene);
             // No lighting data reference: returns before the native side, the old source is gone.
             RenderSettings.ReadLightingData(default, state.ResolverOf(scene), firstScene: false);
-            AssertNear(new[] { 0f, 0f, 0f, 0f }, RenderSettings.IndirectSpecularGlobal(true), "after re-read");
+            AssertNear(new[] { 0f, 0f, 0f, 1f }, RenderSettings.IndirectSpecularGlobal(true), "after re-read");
         }
 
         [Fact]
@@ -540,6 +621,7 @@ namespace Unbound.Tests
             readonly List<(object Key, object Value)> m_SceneEntries = new List<(object, object)>();
             readonly Texture m_Halo = Shader.GetGlobalTexture("_HaloFalloff");
             readonly Dictionary<SceneData, LoadedFile> m_Resolvers = new Dictionary<SceneData, LoadedFile>();
+            internal readonly Material Sky = new Material();
 
             internal State()
             {
@@ -555,9 +637,10 @@ namespace Unbound.Tests
             {
                 var scene = new SceneData { IsLoaded = true, LoadingState = UnityEngine.SceneManagement.Scene.LoadingState.Loaded };
                 var resolver = new LoadedFile();
+                resolver.Objects[1001] = Sky;
                 m_Resolvers[scene] = resolver;
                 RenderSettings.SceneLoaded(scene, UnityEngine.Tests.TestYaml.DocumentBody(renderSettings), resolver);
-                RenderSettings.BindBakedSkybox(resolver, lightingData, probe);
+                RenderSettings.SetBakedEnvironment(resolver, !lightingData.IsNull ? probe : null, null);
                 return scene;
             }
 
@@ -571,6 +654,7 @@ namespace Unbound.Tests
                 m_Scenes.Clear();
                 foreach (var (key, value) in m_SceneEntries) m_Scenes[key] = value;
                 Shader.SetGlobalTexture("_HaloFalloff", m_Halo);
+                if (Sky != null && !Sky.m_Destroyed) UnityEngine.Object.DestroyImmediate(Sky);
             }
         }
     }
