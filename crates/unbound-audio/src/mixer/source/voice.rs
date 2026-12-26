@@ -134,12 +134,13 @@ pub(in crate::mixer) fn voice_frame(
     measured_matrix: bool,
     measured_resampling: bool,
     callback: Option<Callback>,
+    nonblocking: bool,
 ) -> [f32; MAX_INPUT_CHANNELS] {
     if let Some(stream) = &mut voice.stream {
         let i = voice.position.floor();
         let frac = (voice.position - i) as f32;
         let i = i as u64;
-        stream.ensure(i + 1, clip, voice.clip, looping, callback);
+        stream.ensure(i + 1, clip, voice.clip, looping, callback, nonblocking);
         let mut input = [0.0; MAX_INPUT_CHANNELS];
         if inputs > 2 {
             let (first, next) = (stream.frames(i, inputs), stream.frames(i + 1, inputs));
@@ -244,6 +245,7 @@ pub(in crate::mixer) fn render_voice_locked(
             measured_resampling,
             measured_matrix,
             stream_completion,
+            nonblocking,
             out,
             callback,
             zone_send,
@@ -271,6 +273,7 @@ pub(in crate::mixer) fn render_voice_locked(
         measured_resampling,
         measured_matrix,
         stream_completion,
+        nonblocking,
         out,
         callback,
         zone_send,
@@ -283,8 +286,11 @@ pub(in crate::mixer) fn retire_voice_stream(
     voice: &mut Voice,
     retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
 ) {
-    if let (Some(retire), Some(stream)) = (retire, voice.stream.take()) {
-        retire.push(crate::queue::RetiredPayload::Stream(stream));
+    if let Some(stream) = voice.stream.take() {
+        stream.mark_closed();
+        if let Some(retire) = retire {
+            retire.push(crate::queue::RetiredPayload::Stream(stream));
+        }
     }
 }
 
@@ -613,6 +619,7 @@ pub(in crate::mixer) fn render_voice(
     measured_resampling: bool,
     measured_matrix: bool,
     stream_completion: bool,
+    nonblocking: bool,
     mut out: Option<&mut [f32]>,
     callback: Option<Callback>,
     mut zone_send: Option<&mut ZoneSend<'_>>,
@@ -912,6 +919,7 @@ pub(in crate::mixer) fn render_voice(
                 measured_matrix,
                 measured_resampling,
                 callback,
+                nonblocking,
             )
         };
         if let Some(out) = out.as_deref_mut() {

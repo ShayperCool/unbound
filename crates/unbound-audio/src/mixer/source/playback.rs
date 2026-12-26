@@ -34,6 +34,7 @@ pub(in crate::mixer) fn render_ambisonic_voice_locked(
             looping,
             measured_resampling,
             measured_matrix,
+            nonblocking,
             out,
             callback,
         );
@@ -51,6 +52,7 @@ pub(in crate::mixer) fn render_ambisonic_voice_locked(
         looping,
         measured_resampling,
         measured_matrix,
+        nonblocking,
         out,
         callback,
     )
@@ -70,6 +72,7 @@ pub(in crate::mixer) fn render_ambisonic_voice(
     looping: bool,
     measured_resampling: bool,
     measured_matrix: bool,
+    nonblocking: bool,
     mut out: Option<&mut [f32]>,
     callback: Option<Callback>,
 ) -> Option<u64> {
@@ -104,6 +107,7 @@ pub(in crate::mixer) fn render_ambisonic_voice(
                 measured_matrix,
                 measured_resampling,
                 callback,
+                nonblocking,
             );
             let base = f * ch;
             for c in 0..ch {
@@ -189,6 +193,7 @@ fn render_decoded_voice_with_gains(
             measured_resampling,
             measured_matrix,
             stream_completion,
+            false,
             out,
             callback,
             zone_send,
@@ -211,6 +216,7 @@ fn render_decoded_voice_with_gains(
             measured_resampling,
             measured_matrix,
             stream_completion,
+            false,
             out,
             callback,
             zone_send,

@@ -63,10 +63,13 @@ impl Mixer {
              spat: Option<(PluginInstance, usize)>,
              ambi: Option<(PluginInstance, usize)>,
              bufs: Option<Box<PreparedSourceResources>>| {
-                if let Some(retire) = retire {
-                    if let Some(s) = stream {
+                if let Some(s) = stream {
+                    s.mark_closed();
+                    if let Some(retire) = retire {
                         retire.push(crate::queue::RetiredPayload::Stream(s));
                     }
+                }
+                if let Some(retire) = retire {
                     if let Some((p, _)) = spat {
                         retire.push(crate::queue::RetiredPayload::Plugin(p));
                     }
@@ -130,8 +133,11 @@ impl Mixer {
             }
         };
         let retire_voice_stream = |voice: &mut Voice| {
-            if let (Some(retire), Some(stream)) = (retire, voice.stream.take()) {
-                retire.push(crate::queue::RetiredPayload::Stream(stream));
+            if let Some(stream) = voice.stream.take() {
+                stream.mark_closed();
+                if let Some(retire) = retire {
+                    retire.push(crate::queue::RetiredPayload::Stream(stream));
+                }
             }
         };
         let mut admitted = true;
@@ -199,17 +205,52 @@ impl Mixer {
                     );
                     return true;
                 }
-                let clip_meta = match read_clip_store_guard(clip_store, nonblocking) {
-                    Some(store) => store
-                        .clips
-                        .get(&clip_handle)
-                        .map(|c| (c.frames, c.stream, c.ambisonic, c.disallows_negative_pitch)),
-                    None => caller_clip_meta
-                        .filter(|m| m.clip == clip_handle)
-                        .map(|m| (m.frames, m.stream, m.ambisonic, m.disallows_negative_pitch)),
-                };
-                let Some((clip_frames, clip_stream, clip_ambisonic, clip_disallows_negative_pitch)) =
-                    clip_meta
+                let (clip_meta, clip_compressed_source) =
+                    match read_clip_store_guard(clip_store, nonblocking) {
+                        Some(store) => {
+                            let compressed = store.clip_compressed.contains_key(&clip_handle);
+                            let source = if compressed
+                                && !nonblocking
+                                && !prepared_stream.as_ref().is_some_and(|s| s.is_compressed())
+                            {
+                                store.clip_compressed.get(&clip_handle).cloned()
+                            } else {
+                                None
+                            };
+                            let meta = store.clips.get(&clip_handle).map(|c| {
+                                (
+                                    c.frames,
+                                    c.channels,
+                                    c.stream,
+                                    compressed,
+                                    c.ambisonic,
+                                    c.disallows_negative_pitch,
+                                )
+                            });
+                            (meta, source)
+                        }
+                        None => (
+                            caller_clip_meta.filter(|m| m.clip == clip_handle).map(|m| {
+                                (
+                                    m.frames,
+                                    m.channels,
+                                    m.stream,
+                                    m.compressed,
+                                    m.ambisonic,
+                                    m.disallows_negative_pitch,
+                                )
+                            }),
+                            None,
+                        ),
+                    };
+                let Some((
+                    clip_frames,
+                    clip_channels,
+                    clip_stream,
+                    clip_compressed,
+                    clip_ambisonic,
+                    clip_disallows_negative_pitch,
+                )) = clip_meta
                 else {
                     if let Some(mut old) = source.main.take() {
                         if old.stream_token != 0 {
@@ -287,7 +328,7 @@ impl Mixer {
                 } else {
                     source.params.pitch
                 };
-                if position == 0.0 && effective_pitch < 0.0 && !clip_stream {
+                if position == 0.0 && effective_pitch < 0.0 && !clip_stream && !clip_compressed {
                     position = clip_frames as f64;
                 }
                 // A second Play before submission restarts the pending voice immediately.
@@ -300,7 +341,11 @@ impl Mixer {
                     if old.stream_token != 0 {
                         *tracked_stream_tokens = tracked_stream_tokens.saturating_sub(1);
                     }
-                    if clip_stream && prepared_stream.is_none() {
+                    if clip_stream
+                        && !clip_compressed
+                        && prepared_stream.is_none()
+                        && old.stream.as_ref().is_some_and(|s| !s.is_compressed())
+                    {
                         reused_stream = old.stream.take();
                     } else {
                         retire_voice_stream(&mut old);
@@ -339,9 +384,36 @@ impl Mixer {
                             position as i64,
                         );
                     }
+                } else if clip_compressed {
+                    let origin = (position as usize).min(clip_frames);
+                    voice.position = 0.0;
+                    if let Some(mut s) = prepared_stream.take().filter(|s| s.is_compressed()) {
+                        s.reset_to(origin);
+                        voice.stream = Some(s);
+                    } else if let Some(src) = clip_compressed_source {
+                        match CompressedStream::new_inline(
+                            src.as_ref(),
+                            clip_channels.max(1),
+                            clip_frames,
+                            origin,
+                        ) {
+                            Ok(cs) => {
+                                voice.stream =
+                                    Some(Box::new(StreamState::from_compressed(origin, cs)));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "AudioClip {clip_handle}: failed to open compressed decoder: {err:#}"
+                                );
+                            }
+                        }
+                    }
                 }
-                if let (Some(retire), Some(unused)) = (retire, reused_stream) {
-                    retire.push(crate::queue::RetiredPayload::Stream(unused));
+                if let Some(unused) = reused_stream {
+                    unused.mark_closed();
+                    if let Some(retire) = retire {
+                        retire.push(crate::queue::RetiredPayload::Stream(unused));
+                    }
                 }
                 source.main = Some(voice);
             }
@@ -409,16 +481,49 @@ impl Mixer {
             }
             command::PLAY_ONE_SHOT => {
                 source.components_stopped = false;
-                let clip_meta = match read_clip_store_guard(clip_store, nonblocking) {
-                    Some(store) => store
-                        .clips
-                        .get(&cmd.clip)
-                        .map(|c| (c.frames, c.stream, c.disallows_negative_pitch)),
-                    None => caller_clip_meta
-                        .filter(|m| m.clip == cmd.clip)
-                        .map(|m| (m.frames, m.stream, m.disallows_negative_pitch)),
-                };
-                let Some((clip_frames, clip_stream, clip_disallows_negative_pitch)) = clip_meta
+                let (clip_meta, clip_compressed_source) =
+                    match read_clip_store_guard(clip_store, nonblocking) {
+                        Some(store) => {
+                            let compressed = store.clip_compressed.contains_key(&cmd.clip);
+                            let source = if compressed
+                                && !nonblocking
+                                && !prepared_stream.as_ref().is_some_and(|s| s.is_compressed())
+                            {
+                                store.clip_compressed.get(&cmd.clip).cloned()
+                            } else {
+                                None
+                            };
+                            let meta = store.clips.get(&cmd.clip).map(|c| {
+                                (
+                                    c.frames,
+                                    c.channels,
+                                    c.stream,
+                                    compressed,
+                                    c.disallows_negative_pitch,
+                                )
+                            });
+                            (meta, source)
+                        }
+                        None => (
+                            caller_clip_meta.filter(|m| m.clip == cmd.clip).map(|m| {
+                                (
+                                    m.frames,
+                                    m.channels,
+                                    m.stream,
+                                    m.compressed,
+                                    m.disallows_negative_pitch,
+                                )
+                            }),
+                            None,
+                        ),
+                    };
+                let Some((
+                    clip_frames,
+                    clip_channels,
+                    clip_stream,
+                    clip_compressed,
+                    clip_disallows_negative_pitch,
+                )) = clip_meta
                 else {
                     retire_unused(
                         prepared_stream,
@@ -436,7 +541,7 @@ impl Mixer {
                 } else {
                     source.params.pitch
                 };
-                let position = if effective_pitch < 0.0 && !clip_stream {
+                let position = if effective_pitch < 0.0 && !clip_stream && !clip_compressed {
                     clip_frames as f64
                 } else {
                     0.0
@@ -457,6 +562,28 @@ impl Mixer {
                         }
                         None => Box::new(StreamState::default()),
                     });
+                } else if clip_compressed {
+                    if let Some(mut s) = prepared_stream.take().filter(|s| s.is_compressed()) {
+                        s.reset_to(0);
+                        voice.stream = Some(s);
+                    } else if let Some(src) = clip_compressed_source {
+                        match CompressedStream::new_inline(
+                            src.as_ref(),
+                            clip_channels.max(1),
+                            clip_frames,
+                            0,
+                        ) {
+                            Ok(cs) => {
+                                voice.stream = Some(Box::new(StreamState::from_compressed(0, cs)));
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    "AudioClip {}: failed to open compressed decoder: {err:#}",
+                                    cmd.clip
+                                );
+                            }
+                        }
+                    }
                 }
                 source.one_shots.push(voice);
                 source.completed_shots.reserve(source.one_shots.len());
@@ -477,9 +604,10 @@ impl Mixer {
                     Some(main) => {
                         if let Some(stream) = &mut main.stream {
                             // Reset in place so seeking a streamed clip allocates and frees nothing.
+                            let invoke_pcm_pos = !stream.is_compressed();
                             stream.reset_to(position as usize);
                             main.position = 0.0;
-                            if let Some(cb) = callback {
+                            if invoke_pcm_pos && let Some(cb) = callback {
                                 invoke_callback(
                                     cb,
                                     callback::PCM_SET_POSITION,

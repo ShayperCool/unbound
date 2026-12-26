@@ -30,11 +30,12 @@ pub(crate) mod wavetable;
 
 use anyhow::Result;
 pub use mixer::{
-    Clip, ClipStore, Mixer, MixerConfig, PreparedClipPcm, SourceParams, StreamProvider,
+    Clip, ClipStore, CompressedClipSource, CompressedDecoder, Mixer, MixerConfig, PreparedClipPcm,
+    SourceParams, StreamProvider, UnloadedClipData, prepare_clip_pcm, prepare_clip_pcm_compact,
 };
 use mixer::{
-    PreparedSourceResources, PublishedSourceSnapshot, SharedRing, StreamState, prepare_filter_set,
-    prepare_zone_reverb,
+    CompressedStream, DecodeWorker, PreparedSourceResources, PublishedSourceSnapshot, SharedRing,
+    StreamState, prepare_filter_set, prepare_zone_reverb,
 };
 use protocol::{
     AudioFramePacket, AudioSourceCommand, AudioSourceState, AudioStatus, Callback, callback,
@@ -953,6 +954,7 @@ pub struct Engine {
     capturing: Arc<AtomicBool>,
     capture_pending: Mutex<f64>,
     reset_worker: Mutex<Option<ResetWorker>>,
+    decode_worker: Mutex<Option<DecodeWorker>>,
     /// The output channels the virtual device stands for (see [`VIRTUAL_CHANNELS_VARIABLE`]).
     virtual_channels: usize,
     output_rules: unbound_compat::AudioOutputRules,
@@ -1088,6 +1090,7 @@ impl Engine {
             capturing: Arc::new(AtomicBool::new(false)),
             capture_pending: Mutex::new(0.0),
             reset_worker: Mutex::new(None),
+            decode_worker: Mutex::new(None),
             virtual_channels,
             output_rules,
             microphone: microphone::Recorder::new(),
@@ -1341,10 +1344,28 @@ impl Engine {
         let requested = *self.configuration.lock().unwrap_or_else(|e| e.into_inner());
         let buffer = self.output_rules.buffer_size(requested.dsp_buffer_size);
         let wanted = (requested.sample_rate > 0).then_some(requested.sample_rate);
+        let has_compressed = !self
+            .clip_store
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clip_compressed
+            .is_empty();
         {
-            // Clear discard_output before opening so the first RT callback does not drop output.
+            // Clear discard_output before opening so the first RT callback does not drop output,
+            // and move any playing inline compressed decoders to the async decode worker.
             let mut mixer = self.mixer();
             mixer.discard_output = false;
+            if has_compressed {
+                let mut guard = self.decode_worker.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_none()
+                    && let Ok(worker) = DecodeWorker::spawn()
+                {
+                    *guard = Some(worker);
+                }
+                if let Some(worker) = guard.as_ref() {
+                    mixer.attach_decode_worker(worker);
+                }
+            }
         }
         let render = self.build_render_fn();
         match opener.open(wanted, buffer, render) {
@@ -1606,6 +1627,25 @@ impl Engine {
         drop(displaced);
     }
 
+    pub fn add_clip_compressed(
+        &self,
+        handle: u64,
+        clip: Clip,
+        source: Arc<dyn CompressedClipSource>,
+    ) {
+        if clip.channels > 2 {
+            self.config_snapshot
+                .has_multichannel_clips
+                .store(true, Ordering::Release);
+        }
+        let displaced = self
+            .clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .add_clip_compressed_replacing(handle, clip, source);
+        drop(displaced);
+    }
+
     pub fn add_backed_clip(&self, handle: u64, clip: Clip, backing: String) {
         if clip.channels > 2 {
             self.config_snapshot
@@ -1652,7 +1692,18 @@ impl Engine {
             .set_clip_pcm(handle, pcm)
     }
 
-    pub fn unload_clip_samples(&self, handle: u64) -> (bool, Option<PreparedClipPcm>) {
+    pub fn set_clip_compressed(
+        &self,
+        handle: u64,
+        source: Arc<dyn CompressedClipSource>,
+    ) -> (bool, Option<Arc<dyn CompressedClipSource>>) {
+        self.clip_store
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_clip_compressed(handle, source)
+    }
+
+    pub fn unload_clip_samples(&self, handle: u64) -> (bool, Option<UnloadedClipData>) {
         if in_audio_callback() {
             return (false, None);
         }
@@ -2086,6 +2137,7 @@ impl Engine {
                 admission_params,
                 main_clip,
                 active_main_clip,
+                optimistic_origin,
                 prev_spat_id,
                 prev_ambi_id,
                 prev_buf_epoch,
@@ -2098,13 +2150,18 @@ impl Engine {
                         entry.as_admission_params(),
                         entry.clip,
                         entry.active_main_clip,
+                        if entry.state.main == voice_state::NONE {
+                            entry.state.position.max(0.0) as usize
+                        } else {
+                            0
+                        },
                         entry.spatializer_def_id,
                         entry.ambisonic_def_id,
                         entry.buffers_epoch,
                         entry.has_spatializer_buffers,
                         entry.has_ambisonic_buffers,
                     ),
-                    _ => (SourceParams::default(), 0, 0, 0, 0, 0, false, false),
+                    _ => (SourceParams::default(), 0, 0, 0, 0, 0, 0, false, false),
                 }
             };
             let target_clip = match cmd.kind {
@@ -2124,12 +2181,19 @@ impl Engine {
                 clip_frames,
                 clip_channels,
                 clip_stream,
+                clip_compressed_source,
                 clip_ambisonic,
                 clip_disallows_negative_pitch,
                 clip_rejected,
             ) = if target_clip != 0 {
                 let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
                 let clip = store.clip(target_clip);
+                let compressed_source =
+                    if matches!(cmd.kind, command::PLAY | command::PLAY_ONE_SHOT) {
+                        store.clip_compressed.get(&target_clip).cloned()
+                    } else {
+                        None
+                    };
                 let rejected = match cmd.kind {
                     command::PLAY | command::PLAY_ONE_SHOT | command::UNPAUSE => {
                         Mixer::input_mode_rejects_clip(
@@ -2147,17 +2211,20 @@ impl Engine {
                     clip.map_or(0, |c| c.frames),
                     clip.map_or(0, |c| c.channels),
                     clip.is_some_and(|c| c.stream),
+                    compressed_source,
                     clip.is_some_and(|c| c.ambisonic),
                     clip.is_some_and(|c| c.disallows_negative_pitch),
                     rejected,
                 )
             } else {
-                (false, 0, 0, false, false, false, false)
+                (false, 0, 0, false, None, false, false, false)
             };
             let clip_meta = clip_exists.then_some(queue::ClipCommandMeta {
                 clip: target_clip,
                 frames: clip_frames,
+                channels: clip_channels,
                 stream: clip_stream,
+                compressed: clip_compressed_source.is_some(),
                 ambisonic: clip_ambisonic,
                 disallows_negative_pitch: clip_disallows_negative_pitch,
             });
@@ -2168,6 +2235,33 @@ impl Engine {
                 {
                     prepared_stream =
                         Some(Box::new(StreamState::preallocated(0, clip_channels.max(1))));
+                } else if let Some(ref src) = clip_compressed_source
+                    && matches!(cmd.kind, command::PLAY | command::PLAY_ONE_SHOT)
+                    && prepared_stream.is_none()
+                {
+                    let origin = if cmd.kind == command::PLAY {
+                        optimistic_origin.min(clip_frames)
+                    } else {
+                        0
+                    };
+                    let mut worker_guard =
+                        self.decode_worker.lock().unwrap_or_else(|e| e.into_inner());
+                    if worker_guard.is_none()
+                        && let Ok(worker) = DecodeWorker::spawn()
+                    {
+                        *worker_guard = Some(worker);
+                    }
+                    if let Some(worker) = worker_guard.as_ref()
+                        && let Ok(cs) = CompressedStream::new_async(
+                            src.as_ref(),
+                            clip_channels.max(1),
+                            clip_frames,
+                            origin,
+                            worker,
+                        )
+                    {
+                        prepared_stream = Some(Box::new(StreamState::from_compressed(origin, cs)));
+                    }
                 }
                 if cmd.kind == command::PLAY {
                     let (active_spat, active_ambi) = {

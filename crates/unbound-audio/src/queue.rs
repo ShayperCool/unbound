@@ -86,7 +86,9 @@ pub(crate) struct FrameUpdate {
 pub(crate) struct ClipCommandMeta {
     pub clip: u64,
     pub frames: usize,
+    pub channels: usize,
     pub stream: bool,
+    pub compressed: bool,
     pub ambisonic: bool,
     pub disallows_negative_pitch: bool,
 }

@@ -1448,7 +1448,9 @@ impl Mixer {
                 doppler: source_spatial(&source.params, &self.listener, self.config, None).pitch,
             };
             for voice in source.main.iter_mut().chain(&mut source.one_shots) {
-                if let Some(stream) = &mut voice.stream {
+                if let Some(stream) = &mut voice.stream
+                    && !stream.is_compressed()
+                {
                     let clip_info = {
                         let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
                         store

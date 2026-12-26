@@ -277,8 +277,11 @@ impl Mixer {
                         self.completed_stream_tokens
                             .push((handle, main.stream_token));
                     }
-                    if let (Some(retire), Some(stream)) = (retire, main.stream.take()) {
-                        retire.push(crate::queue::RetiredPayload::Stream(stream));
+                    if let Some(stream) = main.stream.take() {
+                        stream.mark_closed();
+                        if let Some(retire) = retire {
+                            retire.push(crate::queue::RetiredPayload::Stream(stream));
+                        }
                     }
                 }
                 source.pending_position = 0.0;
@@ -300,8 +303,11 @@ impl Mixer {
                         self.completed_stream_tokens
                             .push((handle, voice.stream_token));
                     }
-                    if let (Some(retire), Some(stream)) = (retire, voice.stream.take()) {
-                        retire.push(crate::queue::RetiredPayload::Stream(stream));
+                    if let Some(stream) = voice.stream.take() {
+                        stream.mark_closed();
+                        if let Some(retire) = retire {
+                            retire.push(crate::queue::RetiredPayload::Stream(stream));
+                        }
                     }
                 }
                 keep

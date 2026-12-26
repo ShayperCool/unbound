@@ -29,6 +29,7 @@ use std::sync::{
 };
 
 mod clip;
+mod compressed;
 mod graph;
 mod routing;
 mod source;
@@ -37,7 +38,12 @@ mod tests;
 mod voice_dsp;
 
 pub(crate) use clip::StreamState;
-pub use clip::{Clip, ClipStore, PreparedClipPcm, STREAM_CHUNK, StreamProvider, prepare_clip_pcm};
+pub use clip::{
+    Clip, ClipStore, PreparedClipPcm, STREAM_CHUNK, StreamProvider, UnloadedClipData,
+    prepare_clip_pcm, prepare_clip_pcm_compact,
+};
+pub use compressed::{CompressedClipSource, CompressedDecoder};
+pub(crate) use compressed::{CompressedStream, DecodeWorker};
 pub use routing::Group;
 pub(crate) use source::PreparedSourceResources;
 pub use source::{INPUT_UNSUPPORTED, Source, SourceParams};
