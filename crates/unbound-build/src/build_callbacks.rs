@@ -450,6 +450,54 @@ pub fn prepare_editor_build_callbacks(
     skip_scripts: bool,
     runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
 ) -> Result<PreparedBuildCallbacks> {
+    prepare_editor_build_callbacks_inner(
+        project,
+        platform,
+        ios_sdk,
+        extra_markers,
+        run_build_callbacks,
+        no_build_callbacks,
+        skip_scripts,
+        false,
+        runtime_slot,
+    )
+}
+
+/// Prepares the Editor domain solely for build-time document validation (`OnValidate()`),
+/// honoring `defer_initialize_on_load` so `--no-build-callbacks` builds load assemblies without
+/// invoking `[InitializeOnLoad]` callbacks.
+pub(crate) fn prepare_editor_domain_for_validation(
+    project: &Project,
+    platform: &str,
+    ios_sdk: Option<&str>,
+    defer_initialize_on_load: bool,
+    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<PreparedBuildCallbacks> {
+    prepare_editor_build_callbacks_inner(
+        project,
+        platform,
+        ios_sdk,
+        &[],
+        true,
+        false,
+        false,
+        defer_initialize_on_load,
+        runtime_slot,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_editor_build_callbacks_inner(
+    project: &Project,
+    platform: &str,
+    ios_sdk: Option<&str>,
+    extra_markers: &[&str],
+    run_build_callbacks: bool,
+    no_build_callbacks: bool,
+    skip_scripts: bool,
+    defer_initialize_on_load: bool,
+    runtime_slot: &mut Option<unbound_host::ManagedRuntime>,
+) -> Result<PreparedBuildCallbacks> {
     if no_build_callbacks || (skip_scripts && !run_build_callbacks) {
         return Ok(PreparedBuildCallbacks::default());
     }
@@ -572,6 +620,7 @@ pub fn prepare_editor_build_callbacks(
             "scripts": scripts_by_asm,
             "assemblyMeta": assembly_meta,
             "packages": packages_json,
+            "deferInitializeOnLoad": defer_initialize_on_load,
         }),
     )?;
     if prep.failed > 0 {

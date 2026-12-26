@@ -463,6 +463,7 @@ pub(crate) fn generate_ios_xcode_project(
         struct PipelineIosEditorHooks<'a, 'rt> {
             project: &'a Project,
             ios_sdk: String,
+            defer_initialize_on_load: bool,
             validate_fp: Option<String>,
             managed_runtime: &'a mut crate::execute_method::RuntimeHandle<'rt>,
             editor_domain_prepared: &'a mut bool,
@@ -539,6 +540,7 @@ pub(crate) fn generate_ios_xcode_project(
                     "iOS",
                     Some(self.ios_sdk.as_str()),
                     false,
+                    self.defer_initialize_on_load,
                     self.validate_fp.as_deref(),
                     scratch_dir,
                     self.managed_runtime,
@@ -553,6 +555,7 @@ pub(crate) fn generate_ios_xcode_project(
         let mut hooks = PipelineIosEditorHooks {
             project: &project,
             ios_sdk: sdk.unity_sdk_version().to_string(),
+            defer_initialize_on_load: args.no_build_callbacks,
             validate_fp,
             managed_runtime: &mut managed_runtime,
             editor_domain_prepared: &mut editor_domain_prepared,

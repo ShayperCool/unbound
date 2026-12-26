@@ -110,18 +110,24 @@ namespace Unbound.Runtime
         /// or null for a component whose class has no writer. References to objects
         /// <paramref name="ids"/> does not hold are empty.</summary>
         internal static string Document(Object o, long id, Dictionary<Object, long> ids, Dictionary<Object, (string, long)> assets,
-            Dictionary<Object, string> located = null)
+            Dictionary<Object, string> located = null,
+            AssetDatabaseRuntime.Locations locations = null,
+            Func<Object, string> references = null)
         {
             if (o is Component c && !(c is MonoBehaviour) && !Writable(c.GetType())) return null;
             var sb = new StringBuilder();
-            Append(sb, o, id, ids, assets, located);
+            Append(sb, o, id, ids, assets, located, locations, references);
             return sb.ToString();
         }
 
         static void Append(StringBuilder sb, Object o, long id, Dictionary<Object, long> ids, Dictionary<Object, (string, long)> assets,
-            Dictionary<Object, string> located = null)
+            Dictionary<Object, string> located = null,
+            AssetDatabaseRuntime.Locations locations = null,
+            Func<Object, string> references = null)
         {
-            var w = new UnityYamlWriter.Writer(sb, ids, assets, located);
+            var w = locations != null || references != null
+                ? new UnityYamlWriter.Writer(sb, ids, assets, references, locations)
+                : new UnityYamlWriter.Writer(sb, ids, assets, located);
             if (o is GameObject go)
             {
                 sb.Append("--- !u!1 &").Append(id).Append("\nGameObject:\n");

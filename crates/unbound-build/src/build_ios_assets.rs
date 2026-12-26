@@ -1531,37 +1531,42 @@ pub(crate) fn pack_ios_assets_incremental(
         }
     }
 
-    let yaml_results: Vec<Result<(QueuedIosAsset, PackedYamlJobOutcome)>> = yaml_phase1
-        .into_par_iter()
-        .map(|item| match item {
-            YamlJobPhase1::Ready(job, outcome) => Ok((job, outcome)),
-            YamlJobPhase1::Pending(job, pending) => {
-                let mut outcome = PackedYamlJobOutcome {
-                    packed_kind: None,
-                    main_file_id: job.main_file_id,
-                    main_name: None,
-                    doc_rel: String::new(),
-                    raw_rel: String::new(),
-                    expected_doc_file: None,
-                    expected_raw_file: None,
-                    material_meta: None,
-                    serialize_reference_types: Vec::new(),
-                    packed_doc: false,
-                    doc_cache_hit: false,
-                };
-                let doc_res = finalize_cached_yaml_doc(
-                    pending,
-                    &guid_map,
-                    &alias_to_primary_guid,
-                    &models_out,
-                    &model_umesh_hashes,
-                    &file_hash_memo,
-                )?;
-                apply_packed_yaml_doc_result(&job, doc_res, &mut outcome);
-                Ok((job, outcome))
+    let yaml_results = run_parallel_grouped_by_key(
+        yaml_phase1,
+        |item| match item {
+            YamlJobPhase1::Ready(job, _) | YamlJobPhase1::Pending(job, _) => job.guid.clone(),
+        },
+        |item| -> Result<(QueuedIosAsset, PackedYamlJobOutcome)> {
+            match item {
+                YamlJobPhase1::Ready(job, outcome) => Ok((job, outcome)),
+                YamlJobPhase1::Pending(job, pending) => {
+                    let mut outcome = PackedYamlJobOutcome {
+                        packed_kind: None,
+                        main_file_id: job.main_file_id,
+                        main_name: None,
+                        doc_rel: String::new(),
+                        raw_rel: String::new(),
+                        expected_doc_file: None,
+                        expected_raw_file: None,
+                        material_meta: None,
+                        serialize_reference_types: Vec::new(),
+                        packed_doc: false,
+                        doc_cache_hit: false,
+                    };
+                    let doc_res = finalize_cached_yaml_doc(
+                        pending,
+                        &guid_map,
+                        &alias_to_primary_guid,
+                        &models_out,
+                        &model_umesh_hashes,
+                        &file_hash_memo,
+                    )?;
+                    apply_packed_yaml_doc_result(&job, doc_res, &mut outcome);
+                    Ok((job, outcome))
+                }
             }
-        })
-        .collect();
+        },
+    );
     for entry in yaml_results {
         let (job, outcome) = entry?;
         if outcome.packed_doc {

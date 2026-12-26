@@ -1451,6 +1451,7 @@ pub(crate) fn build_android_with_runtime(
     let mut doc_validate_ctx = AndroidDocValidateCtx {
         project: &project,
         skip_scripts: args.skip_scripts,
+        defer_initialize_on_load: args.no_build_callbacks,
         scripts_fingerprint: on_validate_fp.as_deref(),
         managed_runtime: &mut managed_runtime,
         editor_domain_prepared: &mut editor_domain_prepared,
@@ -5133,6 +5134,7 @@ fn append_compat_asset_index_aliases(
 struct AndroidDocValidateCtx<'a, 'rt> {
     project: &'a Project,
     skip_scripts: bool,
+    defer_initialize_on_load: bool,
     scripts_fingerprint: Option<&'a str>,
     managed_runtime: &'a mut crate::execute_method::RuntimeHandle<'rt>,
     editor_domain_prepared: &'a mut bool,
@@ -5540,6 +5542,7 @@ fn bake_android_yaml_documents_incremental_inner(
             "Android",
             None,
             ctx.skip_scripts,
+            ctx.defer_initialize_on_load,
             ctx.scripts_fingerprint,
             &udoc_cache_dir,
             ctx.managed_runtime,

@@ -168,17 +168,17 @@ namespace UnityEditor
                         localIds.TryAdd(kv.Value, kv.Key);
                 }
 
-                var located = new Dictionary<Object, string>(ReferenceEqualityComparer.Instance);
                 var locations = new AssetDatabaseRuntime.Locations();
+                var scratch = new StringBuilder(512);
 
-                // 1. Snapshot serialized fields BEFORE OnValidate.
-                var beforeSnapshots = new List<(long FileId, Object Obj, bool IsScript, Dictionary<string, string> Fields)>();
+                // 1. Snapshot serialized fields BEFORE OnValidate (no runtime-instanced clones exist yet).
+                var beforeSnapshots = new List<(long FileId, Object Obj, bool IsScript, YText BodyMap)>(orderedObjects.Count);
                 for (int i = 0; i < orderedObjects.Count; i++)
                 {
                     var (fileId, obj) = orderedObjects[i];
-                    if (!TrySnapshotObject(obj, fileId, localIds, located, locations, out bool isScript, out var fields, out _))
+                    if (!TrySnapshotObject(obj, fileId, localIds, locations, references: null, scratch, out bool isScript, out var bodyMap))
                         continue;
-                    beforeSnapshots.Add((fileId, obj, isScript, fields));
+                    beforeSnapshots.Add((fileId, obj, isScript, bodyMap));
                 }
 
                 // 2. Run OnValidate in document order, suppressing dirty flags on project assets.
@@ -196,35 +196,57 @@ namespace UnityEditor
                     }
                 });
 
+                // Collect runtime-instanced material clones created by `Renderer.material` during
+                // OnValidate so they emit UnlocatedReference and never overwrite persistent
+                // `m_Materials` entries with `{fileID: 0}`.
+                HashSet<Material> ownedMaterials = null;
+                for (int i = 0; i < orderedObjects.Count; i++)
+                {
+                    if (orderedObjects[i].Obj is Renderer renderer && renderer.m_OwnedMaterials.Count > 0)
+                    {
+                        ownedMaterials ??= new HashSet<Material>(ReferenceEqualityComparer.Instance);
+                        foreach (var mat in renderer.m_OwnedMaterials)
+                            if (mat != null) ownedMaterials.Add(mat);
+                    }
+                }
+
+                Func<Object, string> afterReferenceOverride = o =>
+                {
+                    if (o is Mesh mesh && mesh.m_InstanceOwnerId != 0)
+                        return UnityYamlWriter.Writer.UnlocatedReference;
+                    if (ownedMaterials != null && o is Material mat && ownedMaterials.Contains(mat))
+                        return UnityYamlWriter.Writer.UnlocatedReference;
+                    return null;
+                };
+
                 // 3. Snapshot AFTER OnValidate and emit ONLY changed/added keys per object.
                 for (int i = 0; i < beforeSnapshots.Count; i++)
                 {
-                    var (fileId, obj, isScript, beforeFields) = beforeSnapshots[i];
+                    var (fileId, obj, isScript, beforeMap) = beforeSnapshots[i];
                     if (obj == null || obj.m_Destroyed) continue;
-                    if (!TrySnapshotObject(obj, fileId, localIds, located, locations, out _, out var afterFields, out var afterMap))
+                    if (!TrySnapshotObject(obj, fileId, localIds, locations, afterReferenceOverride, scratch, out _, out var afterMap))
                         continue;
 
                     var skipKeys = isScript
                         ? s_ScriptHeaderKeys
                         : (obj is GameObject ? s_GameObjectHeaderKeys : s_NativeComponentHeaderKeys);
 
-                    var patchMap = YText.Map();
+                    YText patchMap = null;
                     for (int k = 0; k < afterMap.Keys.Count; k++)
                     {
                         string key = afterMap.Keys[k];
                         if (skipKeys.Contains(key)) continue;
-                        if (!afterFields.TryGetValue(key, out string afterText)) continue;
-                        if (beforeFields.TryGetValue(key, out string beforeText)
-                            && string.Equals(beforeText, afterText, StringComparison.Ordinal))
-                        {
+                        var afterVal = afterMap.Values[k];
+                        var beforeVal = beforeMap.Get(key);
+                        if (beforeVal != null && YTextEquals(beforeVal, afterVal))
                             continue;
-                        }
-                        if (afterText.Contains(UnityYamlWriter.Writer.UnlocatedReference, StringComparison.Ordinal))
+                        if (ContainsUnlocatedReference(afterVal))
                             continue;
-                        patchMap.Set(key, afterMap.Values[k]);
+                        patchMap ??= YText.Map();
+                        patchMap.Set(key, afterVal);
                     }
 
-                    if (patchMap.Keys.Count > 0)
+                    if (patchMap != null && patchMap.Keys.Count > 0)
                     {
                         string yaml = UnityYamlText.WriteTopLevel(patchMap);
                         if (!string.IsNullOrEmpty(yaml))
@@ -244,14 +266,13 @@ namespace UnityEditor
             Object obj,
             long fileId,
             Dictionary<Object, long> localIds,
-            Dictionary<Object, string> located,
             AssetDatabaseRuntime.Locations locations,
+            Func<Object, string> references,
+            StringBuilder scratch,
             out bool isScript,
-            out Dictionary<string, string> canonicalByKey,
             out YText bodyMap)
         {
             isScript = false;
-            canonicalByKey = null;
             bodyMap = null;
             if (obj == null || obj.m_Destroyed || obj.m_MissingScriptPlaceholder)
                 return false;
@@ -259,18 +280,19 @@ namespace UnityEditor
             if (obj is MonoBehaviour || obj is ScriptableObject)
             {
                 isScript = true;
-                var sb = new StringBuilder(256);
-                sb.Append("MonoBehaviour:\n");
-                var writer = new UnityYamlWriter.Writer(sb, localIds, null, null, locations);
+                scratch.Clear();
+                scratch.Append("MonoBehaviour:\n");
+                var writer = new UnityYamlWriter.Writer(scratch, localIds, null, references, locations);
                 writer.ScriptBody(obj);
-                var parsed = UnityYamlText.ParseTopLevel(sb.ToString());
+                var parsed = UnityYamlText.ParseTopLevel(scratch.ToString());
                 if (parsed == null || parsed.Kind != YKind.Map || parsed.Values.Count == 0)
                     return false;
                 bodyMap = parsed.Values[0];
             }
             else if (obj is GameObject || (obj is Component comp && ImportedPrefabDocuments.Writable(comp.GetType())))
             {
-                string docText = ImportedPrefabDocuments.Document(obj, fileId, localIds, null, located);
+                string docText = ImportedPrefabDocuments.Document(
+                    obj, fileId, localIds, null, located: null, locations: locations, references: references);
                 if (string.IsNullOrEmpty(docText))
                     return false;
                 var docs = UnityYamlText.Parse(ImportedPrefabDocuments.YamlHeader + docText);
@@ -283,21 +305,69 @@ namespace UnityEditor
                 return false;
             }
 
-            if (bodyMap == null || bodyMap.Kind != YKind.Map)
-                return false;
-
-            canonicalByKey = new Dictionary<string, string>(bodyMap.Keys.Count, StringComparer.Ordinal);
-            for (int i = 0; i < bodyMap.Keys.Count; i++)
-            {
-                var single = YText.Map();
-                single.Add(bodyMap.Keys[i], bodyMap.Values[i]);
-                canonicalByKey[bodyMap.Keys[i]] = UnityYamlText.WriteTopLevel(single);
-            }
-            return true;
+            return bodyMap != null && bodyMap.Kind == YKind.Map;
         }
 
-        /// <summary>Releases temporary validation objects without firing user lifecycle callbacks
-        /// (<c>OnDisable</c>/<c>OnDestroy</c>), since they were never awakened.</summary>
+        static bool YTextEquals(YText a, YText b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null) return false;
+            if (a.Kind != b.Kind) return false;
+            switch (a.Kind)
+            {
+                case YKind.Scalar:
+                    return string.Equals(a.Raw, b.Raw, StringComparison.Ordinal);
+                case YKind.Seq:
+                    if (a.Items.Count != b.Items.Count) return false;
+                    for (int i = 0; i < a.Items.Count; i++)
+                        if (!YTextEquals(a.Items[i], b.Items[i])) return false;
+                    return true;
+                case YKind.Map:
+                    if (a.Flow && b.Flow && a.Raw != null && b.Raw != null)
+                        return string.Equals(a.Raw, b.Raw, StringComparison.Ordinal);
+                    if (a.Keys.Count != b.Keys.Count) return false;
+                    for (int i = 0; i < a.Keys.Count; i++)
+                    {
+                        if (!string.Equals(a.Keys[i], b.Keys[i], StringComparison.Ordinal))
+                            return false;
+                        if (!YTextEquals(a.Values[i], b.Values[i]))
+                            return false;
+                    }
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        static bool ContainsUnlocatedReference(YText node)
+        {
+            if (node == null) return false;
+            switch (node.Kind)
+            {
+                case YKind.Scalar:
+                    return node.Raw != null
+                        && node.Raw.Contains(UnityYamlWriter.Writer.UnlocatedReference, StringComparison.Ordinal);
+                case YKind.Seq:
+                    for (int i = 0; i < node.Items.Count; i++)
+                        if (ContainsUnlocatedReference(node.Items[i])) return true;
+                    return false;
+                case YKind.Map:
+                    if (node.Flow && node.Raw != null
+                        && node.Raw.Contains(UnityYamlWriter.Writer.UnlocatedReference, StringComparison.Ordinal))
+                    {
+                        return true;
+                    }
+                    for (int i = 0; i < node.Values.Count; i++)
+                        if (ContainsUnlocatedReference(node.Values[i])) return true;
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>Releases temporary validation objects and their native resources without
+        /// firing user lifecycle callbacks (<c>OnDisable</c>/<c>OnDestroy</c>), since they were
+        /// never awakened.</summary>
         static void CleanupTemporaryFile(LoadedFile file)
         {
             if (file == null) return;
@@ -308,11 +378,7 @@ namespace UnityEditor
                 {
                     if (obj is Shader shader)
                         Shader.Unregister(shader);
-                    obj.m_Destroyed = true;
-                    if (obj is Component comp)
-                        comp.OnEngineDestroy();
-                    ObjectRegistry.Unregister(obj);
-                    EditorHooks.Current.ForgetDestroyed(obj.m_InstanceID);
+                    obj.MarkDestroyed();
                 }
                 catch
                 {

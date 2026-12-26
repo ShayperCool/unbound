@@ -20,6 +20,7 @@ namespace Unbound.Tests
         const string ThrowingOnValidateGuid = "11112222333344445555666677778804";
         const string NoOpOnValidateGuid = "11112222333344445555666677778805";
         const string ValidatedSoGuid = "11112222333344445555666677778806";
+        const string MaterialAccessorOnValidateGuid = "11112222333344445555666677778807";
 
         public sealed class AutoWiredRendererBehaviour : MonoBehaviour
         {
@@ -89,6 +90,22 @@ namespace Unbound.Tests
             {
                 if (string.IsNullOrEmpty(_bakedLabel))
                     _bakedLabel = Application.isEditor ? "from-editor-validate" : "from-player";
+            }
+        }
+
+        public sealed class MaterialAccessorBehaviour : MonoBehaviour
+        {
+            [SerializeField] private MeshRenderer _meshRenderer;
+
+            void OnValidate()
+            {
+                _meshRenderer = GetComponent<MeshRenderer>();
+                // Accessing `.material` creates an owned runtime Material instance; BuildDocumentValidator
+                // must NOT overwrite the prefab's persistent `m_Materials` with `{fileID: 0}`.
+                if (_meshRenderer != null)
+                {
+                    var _ = _meshRenderer.material;
+                }
             }
         }
 
@@ -480,6 +497,82 @@ MonoBehaviour:
                     "Assets/Prefabs/AutoWiredItem.prefab");
 
                 Assert.Empty(patches);
+            }
+            finally
+            {
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+            }
+        }
+
+        [Fact]
+        public void RendererMaterialAccessInOnValidate_DoesNotWipePersistentMaterials()
+        {
+            using var _reg = RegisterScript(MaterialAccessorOnValidateGuid, typeof(MaterialAccessorBehaviour));
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+
+            string yaml = $@"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_ObjectHideFlags: 0
+  m_Component:
+  - component: {{fileID: 101}}
+  - component: {{fileID: 102}}
+  - component: {{fileID: 103}}
+  m_Layer: 0
+  m_Name: MaterialHolder
+  m_TagString: Untagged
+  m_IsActive: 1
+--- !u!4 &101
+Transform:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_LocalRotation: {{x: 0, y: 0, z: 0, w: 1}}
+  m_LocalPosition: {{x: 0, y: 0, z: 0}}
+  m_LocalScale: {{x: 1, y: 1, z: 1}}
+  m_Children: []
+  m_Father: {{fileID: 0}}
+--- !u!21 &105
+Material:
+  m_ObjectHideFlags: 0
+  m_Name: PersistentMat
+  m_Shader: {{fileID: 0}}
+--- !u!23 &102
+MeshRenderer:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_Materials:
+  - {{fileID: 105}}
+--- !u!114 &103
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_GameObject: {{fileID: 100}}
+  m_Enabled: 1
+  m_Script: {{fileID: 11500000, guid: {MaterialAccessorOnValidateGuid}, type: 3}}
+";
+            try
+            {
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+
+                var patches = BuildDocumentValidator.ValidateDocuments(
+                    UnityYaml.Parse(yaml),
+                    "prefab",
+                    "ffff0000000000000000000000000001",
+                    "Assets/Prefabs/MaterialHolder.prefab");
+
+                // Only the MonoBehaviour receives the `_meshRenderer` patch; MeshRenderer's
+                // `m_Materials` must NOT be overwritten with `{fileID: 0}`.
+                Assert.Single(patches);
+                Assert.Equal(103L, patches[0].FileId);
+                Assert.Contains("_meshRenderer: {fileID: 102}", patches[0].FieldsYaml);
+                Assert.DoesNotContain(patches, p => p.FileId == 102L && p.FieldsYaml.Contains("m_Materials"));
             }
             finally
             {

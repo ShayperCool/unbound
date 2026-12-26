@@ -5,7 +5,7 @@
 //! assets are loaded in the Editor domain so `OnValidate()` populates or updates serialized fields
 //! before binary `.udoc` packing, while standalone players never invoke `OnValidate()` at runtime.
 
-use crate::build_callbacks::{prepare_editor_build_callbacks, read_cli_strings_heap};
+use crate::build_callbacks::{prepare_editor_domain_for_validation, read_cli_strings_heap};
 use crate::execute_method::RuntimeHandle;
 use crate::incremental::unique_tmp_suffix;
 use crate::pack::{is_editor_path, is_excluded_player_assembly};
@@ -22,7 +22,15 @@ use walkdir::WalkDir;
 
 const ON_VALIDATE_NEEDLE: &[u8] = b"OnValidate";
 
-/// Returns a deterministic content-addressed fingerprint over runtime scripts/plugins when any
+#[derive(Clone, Copy)]
+enum FingerprintFileKind {
+    Cs,
+    Dll,
+    BuildConfig,
+}
+
+/// Returns a deterministic content-addressed fingerprint over runtime scripts, plugins, and
+/// compilation config files (`.asmdef`, `.asmref`, `.rsp`, `ProjectSettings.asset`) when any
 /// non-Editor `.cs` source or runtime `.dll` plugin in the project or its packages declares or
 /// references `OnValidate`; returns `None` when no runtime script mentions `OnValidate`.
 ///
@@ -33,12 +41,13 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
     project: &Project,
     platform: &str,
 ) -> Option<String> {
-    let mut candidates: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut candidates: Vec<(String, PathBuf, FingerprintFileKind)> = Vec::new();
     let mut collect_root = |label: &str, root: &Path| {
         if !root.is_dir() {
             return;
         }
         for entry in WalkDir::new(root)
+            .follow_links(true)
             .into_iter()
             .filter_entry(|e| {
                 if e.depth() == 0 {
@@ -64,19 +73,24 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            let is_cs = ext.eq_ignore_ascii_case("cs");
-            let is_dll = ext.eq_ignore_ascii_case("dll");
-            if !is_cs && !is_dll {
-                continue;
-            }
-            if is_dll {
+            let kind = if ext.eq_ignore_ascii_case("cs") {
+                FingerprintFileKind::Cs
+            } else if ext.eq_ignore_ascii_case("dll") {
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if is_excluded_player_assembly(fname) {
                     continue;
                 }
-            }
+                FingerprintFileKind::Dll
+            } else if ext.eq_ignore_ascii_case("asmdef")
+                || ext.eq_ignore_ascii_case("asmref")
+                || ext.eq_ignore_ascii_case("rsp")
+            {
+                FingerprintFileKind::BuildConfig
+            } else {
+                continue;
+            };
             let key = format!("{label}/{}", rel.to_string_lossy().replace('\\', "/"));
-            candidates.push((key, path.to_path_buf(), is_cs));
+            candidates.push((key, path.to_path_buf(), kind));
         }
     };
 
@@ -96,18 +110,23 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
 
     let scanned: Vec<(String, String, bool)> = candidates
         .into_par_iter()
-        .filter_map(|(key, path, is_cs)| {
-            if is_cs {
+        .filter_map(|(key, path, kind)| match kind {
+            FingerprintFileKind::Cs => {
                 let bytes = fs::read(&path).ok()?;
-                let mentions = contains_ascii_subslice(&bytes, ON_VALIDATE_NEEDLE);
+                let mentions = cs_bytes_mention_on_validate(&path, &bytes);
                 let hash = blake3::hash(&bytes).to_hex().to_string();
                 Some((key, hash, mentions))
-            } else {
+            }
+            FingerprintFileKind::Dll => {
                 let mentions = read_cli_strings_heap(&path).is_some_and(|heap| {
                     heap.split(|&b| b == 0).any(|tok| tok == ON_VALIDATE_NEEDLE)
                 });
                 let hash = crate::incremental::blake3_file_hex(&path).ok()?;
                 Some((key, hash, mentions))
+            }
+            FingerprintFileKind::BuildConfig => {
+                let hash = crate::incremental::blake3_file_hex(&path).ok()?;
+                Some((key, hash, false))
             }
         })
         .collect();
@@ -117,7 +136,7 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
     }
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"unbound-on-validate-scripts-v1\0");
+    hasher.update(b"unbound-on-validate-scripts-v2\0");
     hasher.update(project.version.to_string().as_bytes());
     hasher.update(b"\0");
     hasher.update(platform.as_bytes());
@@ -134,6 +153,14 @@ pub(crate) fn compute_on_validate_scripts_fingerprint(
         hasher.update(b"\n");
     }
     Some(hasher.finalize().to_hex().to_string())
+}
+
+fn cs_bytes_mention_on_validate(path: &Path, bytes: &[u8]) -> bool {
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return unbound_project::script_class::read_source_text(path)
+            .is_some_and(|text| text.contains("OnValidate"));
+    }
+    contains_ascii_subslice(bytes, ON_VALIDATE_NEEDLE)
 }
 
 fn contains_ascii_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -289,6 +316,7 @@ pub(crate) fn validate_documents_batch(
     platform: &str,
     ios_sdk: Option<&str>,
     skip_scripts: bool,
+    defer_initialize_on_load: bool,
     scripts_fingerprint: Option<&str>,
     scratch_dir: &Path,
     managed_runtime: &mut RuntimeHandle<'_>,
@@ -314,14 +342,11 @@ pub(crate) fn validate_documents_batch(
     }
 
     if !*editor_domain_prepared && let RuntimeHandle::Owned(owned_slot) = managed_runtime {
-        let prep = prepare_editor_build_callbacks(
+        let prep = prepare_editor_domain_for_validation(
             project,
             platform,
             ios_sdk,
-            &[],
-            true,
-            false,
-            false,
+            defer_initialize_on_load,
             owned_slot,
         )?;
         *editor_domain_prepared = prep.editor_domain_loaded;
@@ -538,7 +563,7 @@ MonoBehaviour:
     }
 
     #[test]
-    fn scripts_fingerprint_none_without_on_validate_and_invalidates_on_edit() {
+    fn scripts_fingerprint_tracks_edits_defines_and_symlinks() {
         let base = std::env::temp_dir().join(format!(
             "unbound-on-validate-fp-{}-{}",
             std::process::id(),
@@ -556,6 +581,11 @@ MonoBehaviour:
             "public class EditorTool { void OnValidate() {} }\n",
         )
         .unwrap();
+        // Build config files alone must not trigger runtime validation.
+        let asmdef_path = base.join("Assets/Scripts/Game.asmdef");
+        fs::write(&asmdef_path, r#"{"name":"Game","defineConstraints":[]}"#).unwrap();
+        let rsp_path = base.join("Assets/csc.rsp");
+        fs::write(&rsp_path, "-define:FLAG_A\n").unwrap();
 
         let project = test_project(&base);
         assert_eq!(
@@ -575,6 +605,22 @@ MonoBehaviour:
             .expect("expected iOS fingerprint");
         assert_ne!(fp1, fp_ios, "platform must be folded into fingerprint");
 
+        // Editing .rsp or .asmdef must invalidate the fingerprint.
+        fs::write(&rsp_path, "-define:FLAG_B\n").unwrap();
+        let fp_rsp = compute_on_validate_scripts_fingerprint(&project, "Android").unwrap();
+        assert_ne!(fp1, fp_rsp, "editing csc.rsp must invalidate fingerprint");
+
+        fs::write(
+            &asmdef_path,
+            r#"{"name":"Game","defineConstraints":["FLAG_B"]}"#,
+        )
+        .unwrap();
+        let fp_asmdef = compute_on_validate_scripts_fingerprint(&project, "Android").unwrap();
+        assert_ne!(
+            fp_rsp, fp_asmdef,
+            "editing .asmdef must invalidate fingerprint"
+        );
+
         fs::write(
             &runtime_script,
             "public class Validated : UnityEngine.MonoBehaviour { void OnValidate() { int x = 2; } }\n",
@@ -583,9 +629,33 @@ MonoBehaviour:
         let fp2 = compute_on_validate_scripts_fingerprint(&project, "Android")
             .expect("expected updated fingerprint");
         assert_ne!(
-            fp1, fp2,
+            fp_asmdef, fp2,
             "editing OnValidate script must invalidate fingerprint"
         );
+
+        // Unix symlinked script test: deleting the direct file and exposing an OnValidate script
+        // via a symlink must still be discovered and invalidate on edit.
+        #[cfg(unix)]
+        {
+            fs::remove_file(&runtime_script).unwrap();
+            assert_eq!(
+                compute_on_validate_scripts_fingerprint(&project, "Android"),
+                None
+            );
+            let external = base.join("External/LinkedValidated.cs");
+            fs::create_dir_all(external.parent().unwrap()).unwrap();
+            fs::write(
+                &external,
+                "public class LinkedValidated : UnityEngine.MonoBehaviour { void OnValidate() {} }\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&external, base.join("Assets/Scripts/LinkedValidated.cs"))
+                .unwrap();
+            assert!(
+                compute_on_validate_scripts_fingerprint(&project, "Android").is_some(),
+                "symlinked runtime script with OnValidate must be discovered"
+            );
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
