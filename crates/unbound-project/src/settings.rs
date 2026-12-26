@@ -54,6 +54,12 @@ pub struct Settings {
     pub android_target_sdk_version: i32,
     /// `PlayerSettings.Android.androidIsGame` (`AndroidIsGame`).
     pub android_is_game: bool,
+    /// `PlayerSettings.Android.minifyRelease` (`AndroidMinifyRelease`, default `false`).
+    pub android_minify_release: bool,
+    /// `PlayerSettings.Android.minifyDebug` (`AndroidMinifyDebug`, default `false`).
+    pub android_minify_debug: bool,
+    /// `PlayerSettings.Android.useCustomProguardFile` (`useCustomProguardFile`, default `false`).
+    pub android_use_custom_proguard_file: bool,
     /// `PlayerSettings.Android.resizeableActivity` (`androidResizeableActivity`, default `true`).
     pub android_resizeable_activity: bool,
     /// `PlayerSettings.Android.supportedAspectRatioMode` (`androidSupportedAspectRatio`:
@@ -707,6 +713,9 @@ impl Settings {
             settings.android_min_sdk_version = int("AndroidMinSdkVersion", 24).max(0) as i32;
             settings.android_target_sdk_version = int("AndroidTargetSdkVersion", 0).max(0) as i32;
             settings.android_is_game = flag("AndroidIsGame");
+            settings.android_minify_release = flag("AndroidMinifyRelease");
+            settings.android_minify_debug = flag("AndroidMinifyDebug");
+            settings.android_use_custom_proguard_file = flag("useCustomProguardFile");
             settings.android_resizeable_activity = flag("androidResizeableActivity");
             settings.android_supported_aspect_ratio = int("androidSupportedAspectRatio", 1) as i32;
             settings.android_max_aspect_ratio = float("androidMaxAspectRatio", 2.4);
@@ -1622,5 +1631,34 @@ mod tests {
         let enabled = Settings::read(&dir).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert!(enabled.use_32_bit_display_buffer);
+    }
+
+    #[test]
+    fn android_minify_and_proguard_settings_parse_with_defaults() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-minify-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ProjectSettings")).unwrap();
+
+        let defaults = Settings::read(&dir).unwrap();
+        assert!(!defaults.android_minify_release);
+        assert!(!defaults.android_minify_debug);
+        assert!(!defaults.android_use_custom_proguard_file);
+
+        std::fs::write(
+            dir.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+             productName: Demo\n  AndroidMinifyRelease: 1\n  AndroidMinifyDebug: 1\n  \
+             useCustomProguardFile: 1\n",
+        )
+        .unwrap();
+        let custom = Settings::read(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+
+        assert!(custom.android_minify_release);
+        assert!(custom.android_minify_debug);
+        assert!(custom.android_use_custom_proguard_file);
     }
 }

@@ -100,6 +100,7 @@ pub struct BuildContextOverrides {
     pub aab: bool,
     pub texture_compression: Option<String>,
     pub managed_trim: Option<String>,
+    pub minify: Option<String>,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -458,6 +459,11 @@ fn handle_native_build_player_request(
                 managed_trim: ctx.overrides.managed_trim.clone().unwrap_or_else(|| {
                     crate::managed_trim::DEFAULT_ANDROID_MANAGED_TRIM_MODE.into()
                 }),
+                minify: ctx
+                    .overrides
+                    .minify
+                    .clone()
+                    .unwrap_or_else(|| "auto".into()),
                 keystore: ctx.overrides.keystore.clone(),
                 keystore_pass: ctx.overrides.keystore_pass.clone(),
                 key_alias: ctx.overrides.key_alias.clone(),

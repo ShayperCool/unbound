@@ -871,6 +871,10 @@ enum BuildCommand {
         /// `auto` enables assembly pruning and ReadyToRun stripping for `--release` builds.
         #[arg(long, default_value = "auto")]
         managed_trim: String,
+        /// Android Gradle R8 DEX shrinking mode (`auto`, `r8`, or `off`).
+        /// `auto` enables R8 in `--release` builds and honors `AndroidMinifyDebug` for `--debug`.
+        #[arg(long, default_value = "auto")]
+        minify: String,
         /// Keystore file for signing (auto-generates a debug keystore if omitted).
         #[arg(long)]
         keystore: Option<PathBuf>,
@@ -1909,6 +1913,7 @@ fn main() -> anyhow::Result<()> {
                         no_build_callbacks,
                         texture_compression,
                         managed_trim,
+                        minify,
                         keystore,
                         keystore_pass,
                         key_alias,
@@ -1944,6 +1949,7 @@ fn main() -> anyhow::Result<()> {
                                             aab,
                                             texture_compression: Some(texture_compression),
                                             managed_trim: Some(managed_trim),
+                                            minify: Some(minify),
                                             keystore,
                                             keystore_pass,
                                             key_alias,
@@ -1983,6 +1989,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_callbacks,
                                 texture_compression,
                                 managed_trim,
+                                minify,
                                 keystore,
                                 keystore_pass,
                                 key_alias,
@@ -2276,6 +2283,7 @@ fn main() -> anyhow::Result<()> {
                                 no_build_callbacks: false,
                                 texture_compression: "etc2".into(),
                                 managed_trim: "auto".into(),
+                                minify: "auto".into(),
                                 keystore: None,
                                 keystore_pass: None,
                                 key_alias: None,

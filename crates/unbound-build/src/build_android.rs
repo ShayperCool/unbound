@@ -75,6 +75,7 @@ pub struct AndroidBuildArgs {
     pub no_build_callbacks: bool,
     pub texture_compression: String,
     pub managed_trim: String,
+    pub minify: String,
     pub keystore: Option<PathBuf>,
     pub keystore_pass: Option<String>,
     pub key_alias: Option<String>,
@@ -941,6 +942,7 @@ pub(crate) fn build_android_with_runtime(
             aab: args.aab,
             texture_compression: Some(args.texture_compression.clone()),
             managed_trim: Some(args.managed_trim.clone()),
+            minify: Some(args.minify.clone()),
             keystore: args.keystore.clone(),
             keystore_pass: args.keystore_pass.clone(),
             key_alias: args.key_alias.clone(),
@@ -1734,6 +1736,11 @@ pub(crate) fn build_android_with_runtime(
 
     let (keystore, ks_pass, key_alias, key_pass) = resolve_signing_config(&toolchain, args)?;
     let display_manifest = AndroidDisplayManifestConfig::from_settings(settings);
+    let minify_mode = build_android_gradle::AndroidMinifyMode::parse(&args.minify)?;
+    let (minify_release, minify_debug) = minify_mode.resolve(
+        settings.android_minify_release,
+        settings.android_minify_debug,
+    );
 
     // Decide between Gradle mode and direct aapt2/d8 mode before committing staging so direct-mode
     // plugin overlays are committed in a single pass when `--export-gradle` is not also set.
@@ -1777,6 +1784,9 @@ pub(crate) fn build_android_with_runtime(
                 lib_stage: &lib_stage,
                 assets_stage: &assets_stage,
                 plugins: &plugins,
+                minify_release,
+                minify_debug,
+                use_custom_proguard_file: settings.android_use_custom_proguard_file,
                 signing: Some(GradleSigningConfig {
                     keystore: &keystore,
                     keystore_pass: &ks_pass,
@@ -1872,6 +1882,9 @@ pub(crate) fn build_android_with_runtime(
                         lib_stage: &lib_stage,
                         assets_stage: &assets_stage,
                         plugins: &plugins,
+                        minify_release,
+                        minify_debug,
+                        use_custom_proguard_file: settings.android_use_custom_proguard_file,
                         signing: Some(GradleSigningConfig {
                             keystore: &keystore,
                             keystore_pass: &ks_pass,

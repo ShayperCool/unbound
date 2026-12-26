@@ -2301,6 +2301,38 @@ pub(crate) fn stage_android_app_icons_from_file(src: &Path, res_stage: &Path) ->
 // Full Gradle Project Generation & Invocation (`.apk` + `.aab`)
 // =============================================================================
 
+/// Android Gradle R8 DEX shrinking policy (`--minify <auto|r8|off>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AndroidMinifyMode {
+    /// Enable R8 for `--release` builds and honor `ProjectSettings.asset`'s `AndroidMinifyDebug`
+    /// for `--debug` builds.
+    Auto,
+    /// Force R8 DEX shrinking on for both release and debug Gradle builds.
+    R8,
+    /// Disable R8 DEX shrinking (`minifyEnabled false`).
+    Off,
+}
+
+impl AndroidMinifyMode {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(Self::Auto),
+            "r8" | "on" | "true" | "minify" => Ok(Self::R8),
+            "off" | "false" | "none" => Ok(Self::Off),
+            other => bail!("unsupported `--minify` mode '{other}' (expected auto, r8, or off)"),
+        }
+    }
+
+    /// Resolves `(minify_release, minify_debug)` from the CLI mode and Unity `ProjectSettings`.
+    pub fn resolve(self, settings_release: bool, settings_debug: bool) -> (bool, bool) {
+        match self {
+            Self::Auto => (true || settings_release, settings_debug),
+            Self::R8 => (true, true),
+            Self::Off => (false, false),
+        }
+    }
+}
+
 pub struct GradleProjectConfig<'a> {
     pub out_dir: &'a Path,
     pub package_name: &'a str,
@@ -2321,6 +2353,9 @@ pub struct GradleProjectConfig<'a> {
     pub lib_stage: &'a Path,
     pub assets_stage: &'a Path,
     pub plugins: &'a AndroidSdkPlugins,
+    pub minify_release: bool,
+    pub minify_debug: bool,
+    pub use_custom_proguard_file: bool,
     pub signing: Option<GradleSigningConfig<'a>>,
 }
 
@@ -2482,8 +2517,14 @@ pub fn generate_gradle_project_incremental(
     )?;
     sync.add_bytes("app/build.gradle", app_gradle)?;
 
-    // 7b. Optional `proguard-user.txt`
-    if let Some(pg) = &cfg.plugins.proguard_user {
+    // 7b. Built-in Unbound/Unity/CoreCLR-Android R8 keep rules + optional `proguard-user.txt`
+    sync.add_bytes(
+        "app/proguard-unbound.txt",
+        generate_unbound_proguard_rules(cfg.plugins),
+    )?;
+    if cfg.use_custom_proguard_file
+        && let Some(pg) = &cfg.plugins.proguard_user
+    {
         sync.add_file("app/proguard-user.txt", pg)?;
     }
 
@@ -2997,6 +3038,74 @@ fn generate_root_build_gradle(
     Ok(format!("plugins {{\n{plugins_block}}}\n"))
 }
 
+/// Generates Unbound's baseline R8/ProGuard keep rules covering Unity 6000.0's Android player
+/// contracts, CoreCLR-Android JNI crypto hooks (`net.dot.android.**`), Unbound's JNI proxy bridge
+/// (`com.unbound.android.**`), and project-authored Java/Kotlin bridge classes invoked via C#
+/// `AndroidJNI`.
+pub(crate) fn generate_unbound_proguard_rules(plugins: &AndroidSdkPlugins) -> String {
+    let mut rules = String::from(
+        r#"# Unbound Android R8/ProGuard keep rules (Unity 6000.0 + CoreCLR-Android + Unbound JNI)
+-keep class bitter.jnibridge.* { *; }
+-keep class com.unity3d.player.** { *; }
+-keep interface com.unity3d.player.IUnityPlayerLifecycleEvents { *; }
+-keep interface com.unity3d.player.IPermissionRequestCallbacks { *; }
+-keep public class * extends com.unity3d.player.UnityPlayerActivity { *; }
+-keep class com.unbound.android.** { *; }
+-keep class net.dot.android.** { *; }
+-keep class org.fmod.* { *; }
+-keep class com.google.androidgamesdk.** { *; }
+-keep class androidx.core.graphics.Insets** { *; }
+-keep class androidx.core.view.WindowInsetsCompat** { *; }
+-keep class com.google.android.games.paddleboat.** { *; }
+-keepclasseswithmembernames,includedescriptorclasses class * {
+    native <methods>;
+}
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,*Annotation*
+"#,
+    );
+
+    // Preserve project-authored Java/Kotlin bridge classes that C# may call solely via AndroidJNI.
+    let mut project_classes = BTreeSet::new();
+    for src in plugins
+        .direct_java_sources
+        .iter()
+        .chain(plugins.kotlin_sources.iter())
+        .chain(
+            plugins
+                .androidlibs
+                .iter()
+                .flat_map(|lib| lib.java_sources.iter().chain(lib.kotlin_sources.iter())),
+        )
+    {
+        if let Ok(rel) = jvm_source_package_rel_path(src) {
+            let trimmed = rel
+                .strip_suffix(".java")
+                .or_else(|| rel.strip_suffix(".kt"))
+                .unwrap_or(&rel);
+            let fqcn = trimmed.replace('/', ".");
+            if !fqcn.is_empty()
+                && !fqcn.starts_with("com.unity3d.player.")
+                && !fqcn.starts_with("com.unbound.android.")
+                && !fqcn.starts_with("net.dot.android.")
+            {
+                project_classes.insert(fqcn);
+            }
+        }
+    }
+    if !project_classes.is_empty() {
+        rules.push_str("# Project-authored Android plugin bridge classes\n");
+        for fqcn in &project_classes {
+            rules.push_str(&format!("-keep class {fqcn} {{ *; }}\n"));
+            rules.push_str(&format!("-keep class {fqcn}$* {{ *; }}\n"));
+        }
+    }
+
+    // Keep Java class/method names intact so C# AndroidJavaClass / AndroidJavaObject string
+    // lookups continue to resolve after R8 dead-code shrinking.
+    rules.push_str("-dontobfuscate\n-ignorewarnings\n");
+    rules
+}
+
 fn generate_app_build_gradle(
     cfg: &GradleProjectConfig<'_>,
     compile_sdk: u32,
@@ -3055,10 +3164,21 @@ fn generate_app_build_gradle(
         ""
     };
 
-    let proguard_line = if cfg.plugins.proguard_user.is_some() {
-        "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-user.txt'"
+    let include_user_proguard = cfg.use_custom_proguard_file && cfg.plugins.proguard_user.is_some();
+    let proguard_files_line = if include_user_proguard {
+        "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-unbound.txt', 'proguard-user.txt'"
     } else {
-        ""
+        "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-unbound.txt'"
+    };
+    let debug_minify_line = if cfg.minify_debug {
+        format!("minifyEnabled true\n            {proguard_files_line}")
+    } else {
+        "minifyEnabled false".to_string()
+    };
+    let release_minify_line = if cfg.minify_release {
+        format!("minifyEnabled true\n            {proguard_files_line}")
+    } else {
+        format!("minifyEnabled false\n            {proguard_files_line}")
     };
 
     // Match Unity's `mainTemplate.gradle` ordering: standalone `.jar` plugins first, then
@@ -3175,12 +3295,12 @@ android {{
 {signing_block}
     buildTypes {{
         debug {{
+            {debug_minify_line}
             {signing_ref}
         }}
         release {{
-            minifyEnabled false
+            {release_minify_line}
             {signing_ref}
-            {proguard_line}
         }}
     }}
 
@@ -5173,6 +5293,9 @@ PluginImporter:
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
             plugins: &plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: false,
             signing: None,
         })
         .unwrap();
@@ -5467,6 +5590,9 @@ dependencies {
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
             plugins: &plain_plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: false,
             signing: None,
         })
         .unwrap();
@@ -5509,6 +5635,9 @@ dependencies {
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
             plugins: &crash_plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: false,
             signing: None,
         })
         .unwrap();
@@ -5613,6 +5742,9 @@ dependencies {
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
             plugins: &plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: false,
             signing: None,
         })
         .unwrap();
@@ -5883,6 +6015,9 @@ android {
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
             plugins: &plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: false,
             signing: None,
         })
         .unwrap();
@@ -5998,6 +6133,9 @@ android {
             lib_stage: &stage_libs,
             assets_stage: &stage_assets,
             plugins: &plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: false,
             signing: None,
         })
         .unwrap();
@@ -6517,6 +6655,9 @@ android {
                     lib_stage: &lib_stage,
                     assets_stage: &assets_stage,
                     plugins: &plugins,
+                    minify_release: true,
+                    minify_debug: false,
+                    use_custom_proguard_file: false,
                     signing: None,
                 },
                 clean,
@@ -6704,5 +6845,168 @@ android {
         // CI always enforces --no-daemon so ephemeral runners never leak daemon processes.
         assert_eq!(gradle_daemon_flag(Some("1"), Some("true")), "--no-daemon");
         assert_eq!(gradle_daemon_flag(Some("true"), Some("1")), "--no-daemon");
+    }
+
+    #[test]
+    fn android_minify_mode_parses_and_resolves_release_and_debug() {
+        assert_eq!(
+            AndroidMinifyMode::parse("auto")
+                .unwrap()
+                .resolve(false, false),
+            (true, false)
+        );
+        assert_eq!(
+            AndroidMinifyMode::parse("auto")
+                .unwrap()
+                .resolve(false, true),
+            (true, true)
+        );
+        assert_eq!(
+            AndroidMinifyMode::parse("r8")
+                .unwrap()
+                .resolve(false, false),
+            (true, true)
+        );
+        assert_eq!(
+            AndroidMinifyMode::parse("off").unwrap().resolve(true, true),
+            (false, false)
+        );
+        assert!(AndroidMinifyMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn gradle_generation_emits_r8_minify_and_keep_rules_with_opt_out_control() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-android-r8-minify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("stage/res");
+        let stage_java = dir.join("stage/java");
+        let stage_libs = dir.join("stage/libs");
+        let stage_assets = dir.join("stage/assets");
+        let proj_java = dir.join("proj/MyBridge.java");
+        let proj_pg = dir.join("proj/proguard-user.txt");
+        fs::create_dir_all(&stage_res).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+        fs::create_dir_all(&stage_assets).unwrap();
+        fs::create_dir_all(proj_java.parent().unwrap()).unwrap();
+        fs::write(
+            &proj_java,
+            "package com.example.game;\npublic class MyBridge { public static void ping() {} }\n",
+        )
+        .unwrap();
+        fs::write(&proj_pg, "-keep class com.example.custom.** { *; }\n").unwrap();
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.direct_java_sources.push(proj_java);
+        plugins.proguard_user = Some(proj_pg);
+
+        // 1. Enabled release R8 + custom proguard-user.txt
+        let out_r8 = dir.join("gradle-r8");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_r8,
+            package_name: "com.example.game",
+            product_name: "Game",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: true,
+            minify_debug: false,
+            use_custom_proguard_file: true,
+            signing: None,
+        })
+        .unwrap();
+
+        let app_gradle = fs::read_to_string(out_r8.join("app/build.gradle")).unwrap();
+        assert!(app_gradle.contains("release {\n            minifyEnabled true"));
+        assert!(app_gradle.contains("debug {\n            minifyEnabled false"));
+        assert!(app_gradle.contains(
+            "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-unbound.txt', 'proguard-user.txt'"
+        ));
+        assert!(out_r8.join("app/proguard-user.txt").is_file());
+        let rules = fs::read_to_string(out_r8.join("app/proguard-unbound.txt")).unwrap();
+        for required in [
+            "-keep class bitter.jnibridge.* { *; }",
+            "-keep class com.unity3d.player.** { *; }",
+            "-keep class com.unbound.android.** { *; }",
+            "-keep class net.dot.android.** { *; }",
+            "-keep class com.example.game.MyBridge { *; }",
+            "native <methods>;",
+            "-dontobfuscate",
+            "-ignorewarnings",
+        ] {
+            assert!(
+                rules.contains(required),
+                "proguard-unbound.txt missing required keep rule: {required}"
+            );
+        }
+
+        // 2. Control: `--minify off` + `useCustomProguardFile: 0` disables R8 and omits proguard-user.txt.
+        let out_off = dir.join("gradle-off");
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &out_off,
+            package_name: "com.example.game",
+            product_name: "Game",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+
+        let off_gradle = fs::read_to_string(out_off.join("app/build.gradle")).unwrap();
+        assert!(off_gradle.contains("release {\n            minifyEnabled false"));
+        assert!(!off_gradle.contains("'proguard-user.txt'"));
+        assert!(!out_off.join("app/proguard-user.txt").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
