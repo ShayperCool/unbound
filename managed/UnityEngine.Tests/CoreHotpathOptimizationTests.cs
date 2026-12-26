@@ -233,6 +233,42 @@ namespace UnityEngine.Tests
                     mutEv.RemoveListener(pingAction);
                 }, 16, 1_000, out _);
                 Assert.Equal(0, removeOnlyAlloc);
+
+                // 8. Immediate reference release on RemoveListener when another listener remains (no strong-ref/ALC leak).
+                var releaseEv = new UnityEvent();
+                int survivorHits = 0;
+                UnityAction survivor = () => survivorHits++;
+                UnityAction transient = worker.OnPing;
+                releaseEv.AddListener(survivor);
+                releaseEv.AddListener(transient);
+                releaseEv.Invoke();
+                releaseEv.RemoveListener(transient);
+                var callsField = typeof(UnityEventBase).GetField("m_Calls", BindingFlags.Instance | BindingFlags.NonPublic);
+                var callList = callsField.GetValue(releaseEv);
+                var execField = callList.GetType().GetField("m_ExecutingCalls", BindingFlags.Instance | BindingFlags.NonPublic);
+                var execList = (System.Collections.ICollection)execField.GetValue(callList);
+                Assert.Empty(execList);
+                releaseEv.Invoke();
+                Assert.Equal(2, survivorHits);
+
+                // 9. RemoveListener with >64 listeners (ArrayPool<bool> fallback path) + exception during Invoke unwinds m_ActiveInvokes.
+                var largeEv = new UnityEvent();
+                int largeHits = 0;
+                UnityAction target70 = () => largeHits += 10;
+                for (int i = 0; i < 80; i++)
+                    largeEv.AddListener(i == 70 ? target70 : () => largeHits++);
+                largeEv.Invoke();
+                Assert.Equal(79 + 10, largeHits);
+                largeEv.RemoveListener(target70);
+                largeHits = 0;
+                largeEv.Invoke();
+                Assert.Equal(79, largeHits);
+
+                var throwingEv = new UnityEvent();
+                throwingEv.AddListener(() => throw new InvalidOperationException("boom"));
+                Assert.Throws<InvalidOperationException>(() => throwingEv.Invoke());
+                var activeField = callList.GetType().GetField("m_ActiveInvokes", BindingFlags.Instance | BindingFlags.NonPublic);
+                Assert.Equal(0, (int)activeField.GetValue(callsField.GetValue(throwingEv)));
             }
             finally
             {
@@ -374,13 +410,22 @@ namespace UnityEngine.Tests
                 Assert.Equal(1 + 32 + iters, wChild.enableCount);
                 Assert.Equal(32 + iters, wChild.disableCount);
 
-                // Control: nested activation transition depth > 1 overflow path stays balanced back to 0.
+                // Control: nested activation transition depth > 1 overflow path stays balanced back to 0,
+                // including simultaneous multi-GameObject depth>=2 (root) + depth==1 (child).
                 Assert.Equal(0, root.m_ActivationTransitionDepth);
+                Assert.Equal(0, child.m_ActivationTransitionDepth);
                 root.m_ActivationTransitionDepth = 1;
+                child.m_ActivationTransitionDepth = 1;
                 Assert.Equal(1, root.m_ActivationTransitionDepth);
+                Assert.Equal(1, child.m_ActivationTransitionDepth);
                 root.m_ActivationTransitionDepth = 2;
                 Assert.Equal(2, root.m_ActivationTransitionDepth);
+                Assert.Equal(1, child.m_ActivationTransitionDepth);
                 root.m_ActivationTransitionDepth = 3;
+                Assert.Equal(3, root.m_ActivationTransitionDepth);
+                Assert.Equal(1, child.m_ActivationTransitionDepth);
+                child.m_ActivationTransitionDepth = 0;
+                Assert.Equal(0, child.m_ActivationTransitionDepth);
                 Assert.Equal(3, root.m_ActivationTransitionDepth);
                 root.m_ActivationTransitionDepth = 1;
                 Assert.Equal(1, root.m_ActivationTransitionDepth);
@@ -579,6 +624,7 @@ namespace UnityEngine.Tests
                     Object.DestroyImmediate(tmp);
                 }
 
+                int runtimeSlotsBefore = CountObjectRegistryLiveSlots();
                 EmptyAllocationContext();
                 long allocBefore = GC.GetAllocatedBytesForCurrentThread();
                 var sw = Stopwatch.StartNew();
@@ -593,9 +639,10 @@ namespace UnityEngine.Tests
                 m_Output.WriteLine($"Instantiate+DestroyImmediate 3-node hierarchy ({cycles} cycles): {bytesPerCycle:F1} B/cycle, {cycles / sw.Elapsed.TotalSeconds:N0} cycles/s ({sw.Elapsed.TotalMilliseconds:F1} ms)");
 
                 // Verify ObjectRegistry did not accumulate dead runtime pages/slots across 13,500+ transient IDs.
-                int liveRuntimeSlots = CountObjectRegistryLiveSlots();
-                m_Output.WriteLine($"ObjectRegistry retained runtime slot array entries after {cycles} cycles: {liveRuntimeSlots}");
-                Assert.True(liveRuntimeSlots < 4096, $"Expected bounded ObjectRegistry slot storage after destroy cycles, got {liveRuntimeSlots}");
+                int runtimeSlotsAfter = CountObjectRegistryLiveSlots();
+                int runtimeSlotDelta = runtimeSlotsAfter - runtimeSlotsBefore;
+                m_Output.WriteLine($"ObjectRegistry runtime slots before={runtimeSlotsBefore}, after={runtimeSlotsAfter}, delta={runtimeSlotDelta}");
+                Assert.True(runtimeSlotDelta <= 1024, $"Expected bounded ObjectRegistry slot storage delta across {cycles} destroy cycles, got delta={runtimeSlotDelta} (before={runtimeSlotsBefore}, after={runtimeSlotsAfter})");
 
                 // Control: GameObject.InstantiateGameObjects batch path wakes each copy and reuses pooled scratch.
                 using var batchIds = new Unity.Collections.NativeArray<int>(4, Unity.Collections.Allocator.Temp);
@@ -608,6 +655,85 @@ namespace UnityEngine.Tests
                     Assert.Equal(batchTrIds[i], batchGo.transform.GetInstanceID());
                     Assert.Equal(1, batchGo.GetComponent<PooledWorker>().awakeCount);
                     Object.DestroyImmediate(batchGo);
+                }
+
+                // Control: captureSourceWorldPose: true preserves world pose when instantiating a child
+                // of a transformed parent under a new parent (both instantiateInWorldSpace and InstantiateParameters).
+                var srcParent = new GameObject("SrcParent");
+                var srcChild = new GameObject("SrcChild");
+                var dstParent = new GameObject("DstParent");
+                try
+                {
+                    srcParent.transform.position = new Vector3(10f, 5f, -3f);
+                    srcParent.transform.rotation = Quaternion.Euler(0f, 90f, 0f);
+                    srcParent.transform.localScale = new Vector3(2f, 2f, 2f);
+                    srcChild.transform.SetParent(srcParent.transform, false);
+                    srcChild.transform.localPosition = new Vector3(1f, 0f, 0f);
+                    dstParent.transform.position = new Vector3(-4f, 2f, 6f);
+                    dstParent.transform.rotation = Quaternion.Euler(0f, -45f, 0f);
+
+                    var expectedWorldPos = srcChild.transform.position;
+                    var expectedWorldRot = srcChild.transform.rotation;
+
+                    var worldClone = (GameObject)Object.Instantiate(srcChild, dstParent.transform, instantiateInWorldSpace: true);
+                    Assert.True((worldClone.transform.position - expectedWorldPos).sqrMagnitude < 1e-4f);
+                    Assert.True(Mathf.Abs(Quaternion.Dot(worldClone.transform.rotation, expectedWorldRot)) > 0.9999f);
+                    Object.DestroyImmediate(worldClone);
+
+                    var explicitPos = new Vector3(7f, -2f, 9f);
+                    var explicitRot = Quaternion.Euler(15f, 30f, 45f);
+                    var placedClone = Object.Instantiate(srcChild, explicitPos, explicitRot, dstParent.transform);
+                    Assert.True((placedClone.transform.position - explicitPos).sqrMagnitude < 1e-4f);
+                    Assert.True(Mathf.Abs(Quaternion.Dot(placedClone.transform.rotation, explicitRot)) > 0.9999f);
+                    Object.DestroyImmediate(placedClone);
+
+                    var paramClone = (GameObject)Object.Instantiate(srcChild, new InstantiateParameters { parent = dstParent.transform, worldSpace = true });
+                    Assert.True((paramClone.transform.position - expectedWorldPos).sqrMagnitude < 1e-4f);
+                    Assert.True(Mathf.Abs(Quaternion.Dot(paramClone.transform.rotation, expectedWorldRot)) > 0.9999f);
+                    Object.DestroyImmediate(paramClone);
+                }
+                finally
+                {
+                    Object.DestroyImmediate(dstParent);
+                    Object.DestroyImmediate(srcParent);
+                }
+
+                // Control: ObjectRegistry paged SlotMap boundary releases (min/middle/max pages) + IDictionary save/restore + null write.
+                var sObjectsField = typeof(ObjectRegistry).GetField("s_Objects", BindingFlags.Static | BindingFlags.NonPublic);
+                var slotMap = (System.Collections.IDictionary)sObjectsField.GetValue(null);
+                var savedEntries = new List<System.Collections.DictionaryEntry>(slotMap.Count);
+                foreach (System.Collections.DictionaryEntry entry in slotMap)
+                    savedEntries.Add(entry);
+                var pageObjs = new List<Texture2D>();
+                try
+                {
+                    // Allocate across 4 pages (~3500 objects), then release middle page, max page, and min page.
+                    for (int i = 0; i < 3_500; i++)
+                        pageObjs.Add(new Texture2D(1, 1));
+                    for (int i = 1024; i < 2048; i++) Object.DestroyImmediate(pageObjs[i]);
+                    Assert.Same(pageObjs[0], ObjectRegistry.FindById(pageObjs[0].GetInstanceID()));
+                    Assert.Same(pageObjs[3499], ObjectRegistry.FindById(pageObjs[3499].GetInstanceID()));
+                    for (int i = 2048; i < 3500; i++) Object.DestroyImmediate(pageObjs[i]);
+                    Assert.Same(pageObjs[0], ObjectRegistry.FindById(pageObjs[0].GetInstanceID()));
+                    for (int i = 0; i < 1024; i++) Object.DestroyImmediate(pageObjs[i]);
+                    Assert.Null(ObjectRegistry.FindById(pageObjs[0].GetInstanceID()));
+
+                    // IDictionary Clear + restore + null write guard.
+                    var probeObj = new Texture2D(1, 1);
+                    int probeId = probeObj.GetInstanceID();
+                    slotMap[probeId] = null;
+                    Assert.Null(ObjectRegistry.FindById(probeId));
+                    Object.DestroyImmediate(probeObj);
+
+                    slotMap.Clear();
+                    foreach (var entry in savedEntries)
+                        slotMap[entry.Key] = entry.Value;
+                    Assert.Same(prefab, ObjectRegistry.FindById(prefab.GetInstanceID()));
+                }
+                finally
+                {
+                    for (int i = 0; i < pageObjs.Count; i++)
+                        if (pageObjs[i] != null) Object.DestroyImmediate(pageObjs[i]);
                 }
             }
             finally

@@ -38,7 +38,8 @@ namespace Unbound.Runtime
             {
                 internal readonly WeakReference<Object>[] Slots = new WeakReference<Object>[PageSize];
                 internal int LiveCount;
-                internal int BaseSlot = -1;
+                // Signed space+page key: +(pageIdx + 1) for asset pages, -(pageIdx + 1) for runtime pages, 0 when pooled.
+                internal int PageKey;
             }
 
             SlotPage[] m_AssetPages = Array.Empty<SlotPage>();
@@ -68,7 +69,7 @@ namespace Unbound.Runtime
                         if (page != null)
                         {
                             var wr = Volatile.Read(ref page.Slots[slot & PageMask]);
-                            if (wr != null && Volatile.Read(ref page.BaseSlot) == (slot & ~PageMask))
+                            if (wr != null && Volatile.Read(ref page.PageKey) == pageIdx + 1)
                                 return wr;
                         }
                     }
@@ -84,7 +85,7 @@ namespace Unbound.Runtime
                         if (page != null)
                         {
                             var wr = Volatile.Read(ref page.Slots[slot & PageMask]);
-                            if (wr != null && Volatile.Read(ref page.BaseSlot) == (slot & ~PageMask))
+                            if (wr != null && Volatile.Read(ref page.PageKey) == -(pageIdx + 1))
                                 return wr;
                         }
                     }
@@ -96,6 +97,11 @@ namespace Unbound.Runtime
 
             internal void Set(int id, WeakReference<Object> value)
             {
+                if (value == null)
+                {
+                    RemoveId(id);
+                    return;
+                }
                 // Keep any ID already stored in overflow in place so lock-free readers in FindFast
                 // never observe a transient miss during an overflow-to-dense migration.
                 if (m_Overflow != null && m_Overflow.ContainsKey(id))
@@ -109,7 +115,7 @@ namespace Unbound.Runtime
                     int pageIdx = slot >> PageShift;
                     if (slot <= MaxDenseSlot && (pageIdx < m_AssetPages.Length || slot <= m_AssetHighSlot + MaxSparseGap || id == s_NextAssetId - 2))
                     {
-                        SetPaged(ref m_AssetPages, ref m_AssetMinPage, ref m_AssetPageLimit, ref m_AssetHighSlot, slot, value);
+                        SetPaged(ref m_AssetPages, ref m_AssetMinPage, ref m_AssetPageLimit, ref m_AssetHighSlot, slot, value, isAsset: true);
                         return;
                     }
                 }
@@ -119,7 +125,7 @@ namespace Unbound.Runtime
                     int pageIdx = slot >> PageShift;
                     if (slot <= MaxDenseSlot && (pageIdx < m_RuntimePages.Length || slot <= m_RuntimeHighSlot + MaxSparseGap || id == s_NextRuntimeId + 2))
                     {
-                        SetPaged(ref m_RuntimePages, ref m_RuntimeMinPage, ref m_RuntimePageLimit, ref m_RuntimeHighSlot, slot, value);
+                        SetPaged(ref m_RuntimePages, ref m_RuntimeMinPage, ref m_RuntimePageLimit, ref m_RuntimeHighSlot, slot, value, isAsset: false);
                         return;
                     }
                 }
@@ -128,7 +134,7 @@ namespace Unbound.Runtime
                 Volatile.Write(ref m_HasOverflow, 1);
             }
 
-            SlotPage RentPage(int baseSlot)
+            SlotPage RentPage(int pageKey)
             {
                 SlotPage page;
                 if (m_PagePoolCount > 0)
@@ -141,18 +147,18 @@ namespace Unbound.Runtime
                     page = new SlotPage();
                 }
                 page.LiveCount = 0;
-                Volatile.Write(ref page.BaseSlot, baseSlot);
+                Volatile.Write(ref page.PageKey, pageKey);
                 return page;
             }
 
             void ReturnPage(SlotPage page)
             {
-                Volatile.Write(ref page.BaseSlot, -1);
+                Volatile.Write(ref page.PageKey, 0);
                 if (m_PagePoolCount < MaxPooledPages)
                     m_PagePool[m_PagePoolCount++] = page;
             }
 
-            void SetPaged(ref SlotPage[] pages, ref int minPage, ref int pageLimit, ref int highSlot, int slot, WeakReference<Object> value)
+            void SetPaged(ref SlotPage[] pages, ref int minPage, ref int pageLimit, ref int highSlot, int slot, WeakReference<Object> value, bool isAsset)
             {
                 int pageIdx = slot >> PageShift;
                 int offset = slot & PageMask;
@@ -170,7 +176,7 @@ namespace Unbound.Runtime
                 var page = dir[pageIdx];
                 if (page == null)
                 {
-                    page = RentPage(slot & ~PageMask);
+                    page = RentPage(isAsset ? pageIdx + 1 : -(pageIdx + 1));
                     Volatile.Write(ref page.Slots[offset], value);
                     page.LiveCount = 1;
                     Volatile.Write(ref dir[pageIdx], page);

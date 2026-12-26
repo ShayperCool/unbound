@@ -404,16 +404,9 @@ namespace UnityEngine.Events
             int total = Count;
             if (m_ActiveInvokes == 0)
             {
-                if (total == 0)
-                {
-                    if (!ReferenceEquals(m_ExecutingCalls, s_EmptyCalls))
-                        m_ExecutingCalls.Clear();
-                    m_NeedsUpdate = false;
-                }
-                else
-                {
-                    m_NeedsUpdate = true;
-                }
+                if (!ReferenceEquals(m_ExecutingCalls, s_EmptyCalls))
+                    m_ExecutingCalls.Clear();
+                m_NeedsUpdate = total != 0;
                 return;
             }
             if (total == 0)
