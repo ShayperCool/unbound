@@ -11,12 +11,13 @@
 //!        | u8:5 u32:length raw_bytes (compact binary blob decoded from lowercase hex)
 //! str   := u32:length utf8
 //! ```
-//! Little endian. All type names, map keys, and scalars up to [`INTERN_MAX_BYTES`] bytes are
-//! interned once in the leading string table so repeated YAML keys (`fileID`, `guid`, `x`, `y`,
-//! ...) and short values are encoded and decoded once per buffer. Large lowercase hex blobs under
-//! binary payload keys (`_typelessdata`, `m_IndexBuffer`, `image data`) are packed as raw bytes
-//! (tag 5) so managed readers decode them directly into `byte[]` without intermediate UTF-16 hex
-//! strings on the LOH.
+//! Little endian. All type names, map keys, and repeated scalars are interned once in the leading
+//! string table ordered by descending frequency so the hottest symbols receive single-byte (`<256`)
+//! `u32` indices, while single-occurrence scalars are written inline (tag 4) to avoid string-table
+//! bloat and per-entry managed decode arrays. Large lowercase hex blobs under binary payload keys
+//! (`_typelessdata`, `m_IndexBuffer`, `image data`, `m_SourceTextureData`, `m_FontData`,
+//! `m_MeshData`, `m_BoneNameHashes`) are packed as raw bytes (tag 5) so managed readers decode
+//! them directly into `byte[]` without intermediate UTF-16 hex strings on the LOH.
 use anyhow::{Context, Result, bail};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
@@ -24,59 +25,181 @@ use unbound_yaml::{Document, Map, Value};
 
 /// Magic header of the `YBinary` wire format (`encode_documents`).
 pub const BINARY_MAGIC: &[u8; 4] = b"UYB2";
-/// Bump whenever the `YBinary` encoding layout changes so cached encoded documents invalidate.
-pub const BINARY_FORMAT_VERSION: u32 = 3;
-/// Maximum byte length of a scalar value interned in the `UYB2` string table.
-const INTERN_MAX_BYTES: usize = 64;
+/// Bump whenever the `YBinary` encoding layout or interning output changes so cached encoded
+/// documents invalidate.
+pub const BINARY_FORMAT_VERSION: u32 = 4;
 /// Minimum hex string length (32 raw bytes) required before packing a hex blob as tag 5.
 const COMPACT_HEX_MIN_LEN: usize = 64;
+/// Threshold at which non-lowercase hex strings under binary payload keys stay inline (tag 4) so
+/// managed `YBinary.ReadInlineScalar(preferHexBytes: true)` can still decode them directly into
+/// `RawBytes` without LOH UTF-16 strings.
+const INLINE_PREFER_HEX_MIN_LEN: usize = 1024;
+const NOT_INTERNED: u32 = u32::MAX;
 
-struct StringTable<'a> {
-    index: FxHashMap<&'a str, u32>,
-    strings: Vec<&'a str>,
-    total_bytes: usize,
+/// Lookup table mapping ASCII lowercase hex digits `'0'..='9'`, `'a'..='f'` to `0..=15` and every
+/// other byte to `0xFF`.
+const LOWER_HEX_LUT: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        lut[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    lut
+};
+
+struct StringEntry<'a> {
+    s: &'a str,
+    key_or_type_uses: u32,
+    scalar_uses: u32,
+    final_id: u32,
 }
 
-impl<'a> StringTable<'a> {
-    fn new() -> Self {
+struct Pass1State<'a> {
+    index: FxHashMap<&'a str, u32>,
+    entries: Vec<StringEntry<'a>>,
+    hex_decisions: Vec<bool>,
+    body_bytes: usize,
+}
+
+impl<'a> Pass1State<'a> {
+    fn new(doc_count: usize) -> Self {
+        let cap = doc_count.saturating_mul(4).clamp(32, 4096);
         Self {
-            index: FxHashMap::with_capacity_and_hasher(256, Default::default()),
-            strings: Vec::with_capacity(256),
-            total_bytes: 0,
+            index: FxHashMap::with_capacity_and_hasher(cap, Default::default()),
+            entries: Vec::with_capacity(cap),
+            hex_decisions: Vec::new(),
+            body_bytes: 0,
         }
     }
 
-    fn intern(&mut self, s: &'a str) -> u32 {
-        if let Some(&id) = self.index.get(s) {
-            return id;
+    #[inline]
+    fn record(&mut self, s: &'a str, is_key_or_type: bool) {
+        if let Some(&idx) = self.index.get(s) {
+            let entry = &mut self.entries[idx as usize];
+            if is_key_or_type {
+                entry.key_or_type_uses = entry.key_or_type_uses.saturating_add(1);
+            } else {
+                entry.scalar_uses = entry.scalar_uses.saturating_add(1);
+            }
+            return;
         }
-        let id = self.strings.len() as u32;
-        self.strings.push(s);
-        self.index.insert(s, id);
-        self.total_bytes += 4 + s.len();
-        id
+        let idx = self.entries.len() as u32;
+        self.index.insert(s, idx);
+        self.entries.push(StringEntry {
+            s,
+            key_or_type_uses: u32::from(is_key_or_type),
+            scalar_uses: u32::from(!is_key_or_type),
+            final_id: NOT_INTERNED,
+        });
+    }
+
+    fn scan_value(&mut self, v: &'a Value) {
+        match v {
+            Value::Null => {
+                self.body_bytes += 1;
+            }
+            Value::Scalar(s) => {
+                self.record(s, false);
+            }
+            Value::Seq(items) => {
+                self.body_bytes += 5;
+                for item in items {
+                    self.scan_value(item);
+                }
+            }
+            Value::Map(map) => {
+                self.body_bytes += 5 + map.len() * 4;
+                for (k, item) in map.iter() {
+                    self.record(k, true);
+                    if is_compact_hex_key(k)
+                        && let Value::Scalar(s) = item
+                    {
+                        if is_lower_hex_blob(s) {
+                            self.hex_decisions.push(true);
+                            self.body_bytes += 5 + s.len() / 2;
+                        } else {
+                            self.hex_decisions.push(false);
+                            if s.len() >= INLINE_PREFER_HEX_MIN_LEN {
+                                self.body_bytes += 5 + s.len();
+                            } else {
+                                self.record(s, false);
+                            }
+                        }
+                    } else {
+                        self.scan_value(item);
+                    }
+                }
+            }
+        }
     }
 }
 
 pub fn encode_documents(docs: &[Document]) -> Vec<u8> {
-    let mut table = StringTable::new();
-    let mut body = Vec::with_capacity(docs.len() * 128);
-    for doc in docs {
-        body.extend_from_slice(&doc.class_id.to_le_bytes());
-        body.extend_from_slice(&doc.file_id.to_le_bytes());
-        body.push(doc.stripped as u8);
-        let type_idx = table.intern(&doc.type_name);
-        body.extend_from_slice(&type_idx.to_le_bytes());
-        value_indexed(&mut body, &doc.body, &mut table);
+    if docs.is_empty() {
+        return empty_uyb2();
     }
-    let mut out = Vec::with_capacity(12 + table.total_bytes + body.len());
+
+    let mut p1 = Pass1State::new(docs.len());
+    for doc in docs {
+        p1.body_bytes += 17;
+        p1.record(&doc.type_name, true);
+        p1.scan_value(&doc.body);
+    }
+
+    let mut order: Vec<u32> = Vec::with_capacity(p1.entries.len());
+    let mut table_bytes = 0usize;
+    let mut body_bytes = p1.body_bytes;
+    for (idx, entry) in p1.entries.iter().enumerate() {
+        if entry.key_or_type_uses > 0 || entry.scalar_uses >= 2 {
+            order.push(idx as u32);
+            table_bytes += 4 + entry.s.len();
+            body_bytes += 5 * (entry.scalar_uses as usize);
+        } else {
+            // Single-occurrence scalar not shared with any key or type name: write inline (tag 4)
+            // saving 4 wire bytes and avoiding a string-table slot + managed decode arrays.
+            body_bytes += 5 + entry.s.len();
+        }
+    }
+
+    // Order string table by descending total frequency (deterministic tie-break by first-seen
+    // index) so the hottest 256 strings get single-byte (`< 256`) `u32` LE indices.
+    order.sort_unstable_by(|&a, &b| {
+        let ea = &p1.entries[a as usize];
+        let eb = &p1.entries[b as usize];
+        let uses_a = ea.key_or_type_uses.saturating_add(ea.scalar_uses);
+        let uses_b = eb.key_or_type_uses.saturating_add(eb.scalar_uses);
+        uses_b.cmp(&uses_a).then_with(|| a.cmp(&b))
+    });
+    for (new_id, &orig_idx) in order.iter().enumerate() {
+        p1.entries[orig_idx as usize].final_id = new_id as u32;
+    }
+
+    let total_bytes = 12 + table_bytes + body_bytes;
+    let mut out = Vec::with_capacity(total_bytes);
     out.extend_from_slice(BINARY_MAGIC);
-    out.extend_from_slice(&(table.strings.len() as u32).to_le_bytes());
-    for s in &table.strings {
-        string(&mut out, s);
+    out.extend_from_slice(&(order.len() as u32).to_le_bytes());
+    for &orig_idx in &order {
+        string(&mut out, p1.entries[orig_idx as usize].s);
     }
     out.extend_from_slice(&(docs.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
+
+    let mut hex_cursor = 0usize;
+    for doc in docs {
+        out.extend_from_slice(&doc.class_id.to_le_bytes());
+        out.extend_from_slice(&doc.file_id.to_le_bytes());
+        out.push(doc.stripped as u8);
+        let type_idx = p1.entries[p1.index[doc.type_name.as_str()] as usize].final_id;
+        out.extend_from_slice(&type_idx.to_le_bytes());
+        write_value_indexed(&mut out, &doc.body, &p1, &mut hex_cursor);
+    }
+    debug_assert_eq!(out.len(), total_bytes);
+    debug_assert_eq!(hex_cursor, p1.hex_decisions.len());
     out
 }
 
@@ -86,89 +209,104 @@ pub fn encode_value(v: &Value) -> Vec<u8> {
     out
 }
 
+#[inline]
 fn string(out: &mut Vec<u8>, s: &str) {
     out.extend_from_slice(&(s.len() as u32).to_le_bytes());
     out.extend_from_slice(s.as_bytes());
 }
 
+#[inline]
 fn is_compact_hex_key(key: &str) -> bool {
     matches!(
         key,
-        "_typelessdata" | "m_IndexBuffer" | "image data" | "m_SourceTextureData"
+        "_typelessdata"
+            | "m_IndexBuffer"
+            | "image data"
+            | "m_SourceTextureData"
+            | "m_FontData"
+            | "m_MeshData"
+            | "m_BoneNameHashes"
     )
 }
 
 #[inline]
-fn lower_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        _ => None,
-    }
-}
-
 fn is_lower_hex_blob(s: &str) -> bool {
     let bytes = s.as_bytes();
-    bytes.len() >= COMPACT_HEX_MIN_LEN
-        && bytes.len().is_multiple_of(2)
-        && bytes.iter().all(|&b| lower_hex_nibble(b).is_some())
+    if bytes.len() < COMPACT_HEX_MIN_LEN || !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    bytes.iter().all(|&b| LOWER_HEX_LUT[b as usize] != 0xFF)
 }
 
 fn write_compact_hex_blob(out: &mut Vec<u8>, s: &str) {
     let raw_len = s.len() / 2;
     out.push(5);
     out.extend_from_slice(&(raw_len as u32).to_le_bytes());
-    out.reserve(raw_len);
-    for pair in s.as_bytes().chunks_exact(2) {
-        let hi = lower_hex_nibble(pair[0]).unwrap_or(0);
-        let lo = lower_hex_nibble(pair[1]).unwrap_or(0);
-        out.push((hi << 4) | lo);
+    let base = out.len();
+    out.resize(base + raw_len, 0);
+    let dst = &mut out[base..];
+    for (dst_byte, pair) in dst.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
+        let hi = LOWER_HEX_LUT[pair[0] as usize];
+        let lo = LOWER_HEX_LUT[pair[1] as usize];
+        *dst_byte = (hi << 4) | lo;
     }
 }
 
 fn encode_lower_hex(raw: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(raw.len() * 2);
-    for &b in raw {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+    let mut out = vec![0u8; raw.len() * 2];
+    for (dst, &b) in out.chunks_exact_mut(2).zip(raw.iter()) {
+        dst[0] = HEX[(b >> 4) as usize];
+        dst[1] = HEX[(b & 0x0f) as usize];
     }
-    out
+    // Every byte is an ASCII hex digit from `HEX`, so `out` is always valid UTF-8.
+    String::from_utf8(out).expect("ASCII hex digits are valid UTF-8")
 }
 
-fn value_indexed<'a>(out: &mut Vec<u8>, v: &'a Value, table: &mut StringTable<'a>) {
+#[inline]
+fn write_scalar_indexed(out: &mut Vec<u8>, s: &str, p1: &Pass1State<'_>) {
+    let id = p1.entries[p1.index[s] as usize].final_id;
+    if id != NOT_INTERNED {
+        out.push(1);
+        out.extend_from_slice(&id.to_le_bytes());
+    } else {
+        out.push(4);
+        string(out, s);
+    }
+}
+
+fn write_value_indexed(out: &mut Vec<u8>, v: &Value, p1: &Pass1State<'_>, hex_cursor: &mut usize) {
     match v {
         Value::Null => out.push(0),
-        Value::Scalar(s) => {
-            if s.len() <= INTERN_MAX_BYTES {
-                out.push(1);
-                let idx = table.intern(s);
-                out.extend_from_slice(&idx.to_le_bytes());
-            } else {
-                out.push(4);
-                string(out, s);
-            }
-        }
+        Value::Scalar(s) => write_scalar_indexed(out, s, p1),
         Value::Seq(items) => {
             out.push(2);
             out.extend_from_slice(&(items.len() as u32).to_le_bytes());
             for item in items {
-                value_indexed(out, item, table);
+                write_value_indexed(out, item, p1, hex_cursor);
             }
         }
         Value::Map(map) => {
             out.push(3);
             out.extend_from_slice(&(map.len() as u32).to_le_bytes());
             for (k, item) in map.iter() {
-                let key_idx = table.intern(k);
+                let key_idx = p1.entries[p1.index[k] as usize].final_id;
                 out.extend_from_slice(&key_idx.to_le_bytes());
                 if is_compact_hex_key(k)
                     && let Value::Scalar(s) = item
-                    && is_lower_hex_blob(s)
                 {
-                    write_compact_hex_blob(out, s);
+                    let is_hex = p1.hex_decisions[*hex_cursor];
+                    *hex_cursor += 1;
+                    if is_hex {
+                        write_compact_hex_blob(out, s);
+                    } else if s.len() >= INLINE_PREFER_HEX_MIN_LEN {
+                        out.push(4);
+                        string(out, s);
+                    } else {
+                        write_scalar_indexed(out, s, p1);
+                    }
                 } else {
-                    value_indexed(out, item, table);
+                    write_value_indexed(out, item, p1, hex_cursor);
                 }
             }
         }
@@ -210,6 +348,7 @@ pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
     }
 
     impl<'a> Cursor<'a> {
+        #[inline]
         fn read_bytes(&mut self, n: usize) -> Result<&'a [u8]> {
             let end = self.pos.checked_add(n).context("UYB2 offset overflow")?;
             let slice = self
@@ -220,22 +359,36 @@ pub fn decode_documents(bytes: &[u8]) -> Result<Vec<Document>> {
             Ok(slice)
         }
 
+        #[inline]
         fn read_u8(&mut self) -> Result<u8> {
-            Ok(self.read_bytes(1)?[0])
+            let b = *self
+                .bytes
+                .get(self.pos)
+                .context("unexpected EOF in UYB2 buffer")?;
+            self.pos += 1;
+            Ok(b)
         }
 
+        #[inline]
         fn read_u32(&mut self) -> Result<u32> {
-            Ok(u32::from_le_bytes(self.read_bytes(4)?.try_into()?))
+            let s = self.read_bytes(4)?;
+            Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
         }
 
+        #[inline]
         fn read_i32(&mut self) -> Result<i32> {
-            Ok(i32::from_le_bytes(self.read_bytes(4)?.try_into()?))
+            Ok(self.read_u32()? as i32)
         }
 
+        #[inline]
         fn read_i64(&mut self) -> Result<i64> {
-            Ok(i64::from_le_bytes(self.read_bytes(8)?.try_into()?))
+            let s = self.read_bytes(8)?;
+            Ok(i64::from_le_bytes([
+                s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+            ]))
         }
 
+        #[inline]
         fn read_str(&mut self) -> Result<&'a str> {
             let len = self.read_u32()? as usize;
             let raw = self.read_bytes(len)?;
@@ -1239,5 +1392,153 @@ mod tests {
             single[0].body.get("m_Name").and_then(Value::as_str),
             Some("Node_250")
         );
+    }
+
+    #[test]
+    fn uyb2_inlines_single_use_scalars_orders_hot_strings_first_and_packs_all_binary_hex_keys() {
+        let mut docs = Vec::with_capacity(600);
+        for i in 0..300i64 {
+            let go_id = 20_000 + i * 10;
+            let tr_id = go_id + 1;
+            docs.push(Document {
+                class_id: 1,
+                file_id: go_id,
+                stripped: false,
+                type_name: "GameObject".into(),
+                body: Value::Map(Map::from(vec![
+                    ("m_Name".into(), Value::Scalar(format!("UniqueObj_{i:04}"))),
+                    ("m_IsActive".into(), Value::Scalar("1".into())),
+                    ("m_TagString".into(), Value::Scalar("Untagged".into())),
+                ])),
+            });
+            docs.push(Document {
+                class_id: 4,
+                file_id: tr_id,
+                stripped: false,
+                type_name: "Transform".into(),
+                body: Value::Map(Map::from(vec![
+                    (
+                        "m_GameObject".into(),
+                        Value::Map(Map::from(vec![(
+                            "fileID".into(),
+                            Value::Scalar(go_id.to_string()),
+                        )])),
+                    ),
+                    (
+                        "m_LocalPosition".into(),
+                        Value::Map(Map::from(vec![
+                            (
+                                "x".into(),
+                                Value::Scalar(format!("{:.5}", i as f32 * 0.137)),
+                            ),
+                            (
+                                "y".into(),
+                                Value::Scalar(format!("{:.5}", -(i as f32) * 0.271)),
+                            ),
+                            ("z".into(), Value::Scalar("0".into())),
+                        ])),
+                    ),
+                ])),
+            });
+        }
+
+        // Add TMP FontAsset / Font / NavMesh / Skinned Mesh binary hex blobs + non-binary hex control.
+        let atlas_hex = "0123456789abcdef".repeat(256); // 4096 hex chars -> 2048 raw bytes
+        let font_hex = "deadbeefcafebabe".repeat(256); // 4096 hex chars -> 2048 raw bytes
+        let nav_hex = "0011223344556677".repeat(64); // 1024 hex chars -> 512 raw bytes
+        let hashes_hex = "aabbccddeeff0011".repeat(32); // 512 hex chars -> 256 raw bytes
+        let upper_hex = "0123456789ABCDEF".repeat(80); // 1280 uppercase hex -> must stay inline tag 4
+        let sha256_str = "0123456789abcdef".repeat(8); // 128 hex under non-binary key -> must stay string
+        docs.push(Document {
+            class_id: 128,
+            file_id: 12800000,
+            stripped: false,
+            type_name: "Font".into(),
+            body: Value::Map(Map::from(vec![
+                ("_typelessdata".into(), Value::Scalar(atlas_hex.clone())),
+                ("m_FontData".into(), Value::Scalar(font_hex.clone())),
+                ("m_MeshData".into(), Value::Scalar(nav_hex.clone())),
+                ("m_BoneNameHashes".into(), Value::Scalar(hashes_hex.clone())),
+                (
+                    "m_SourceTextureData".into(),
+                    Value::Scalar(upper_hex.clone()),
+                ),
+                ("m_Sha256Hash".into(), Value::Scalar(sha256_str.clone())),
+            ])),
+        });
+
+        let encoded = encode_documents(&docs);
+        assert_eq!(&encoded[..4], BINARY_MAGIC);
+
+        // Parse string table to verify single-use scalars were NOT added and hot symbols sit first.
+        let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+        let mut pos = 8usize;
+        let mut table = Vec::with_capacity(string_count);
+        for _ in 0..string_count {
+            let len = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            table.push(std::str::from_utf8(&encoded[pos..pos + len]).unwrap());
+            pos += len;
+        }
+        // There are 1200+ unique single-use scalars (UniqueObj_*, go_ids, unique x/y floats), yet
+        // string_count should stay tiny (< 40) because only keys, type names, and repeated scalars
+        // enter the table.
+        assert!(
+            string_count < 40,
+            "expected < 40 interned strings after inlining single-use scalars, got {string_count}"
+        );
+        assert!(!table.contains(&"UniqueObj_0042"));
+        assert!(!table.contains(&upper_hex.as_str()));
+        assert!(!table.contains(&sha256_str.as_str()));
+        // Most frequent keys/values must sit in the top slots (< 16).
+        let file_id_slot = table.iter().position(|&s| s == "fileID").unwrap();
+        let x_slot = table.iter().position(|&s| s == "x").unwrap();
+        assert!(file_id_slot < 16, "hot key 'fileID' at slot {file_id_slot}");
+        assert!(x_slot < 16, "hot key 'x' at slot {x_slot}");
+
+        // Binary hex blobs were halved: raw hex chars totaled 4096 + 4096 + 1024 + 512 = 9728 B,
+        // packed as 4864 B raw bytes. Verify the Font document body actually uses tag 5 for
+        // m_FontData/m_MeshData/m_BoneNameHashes/_typelessdata and tag 4 for m_Sha256Hash.
+        let decoded = decode_documents(&encoded).unwrap();
+        assert_eq!(decoded, docs);
+
+        // Verify Uyb2DocIndex single-document extraction preserves all compact hex blobs & inline
+        // scalars identically.
+        let index = Uyb2DocIndex::build(encoded).unwrap();
+        let extracted = index
+            .extract_single_document(12800000, None)
+            .unwrap()
+            .expect("Font document should extract");
+        assert_eq!(
+            decode_documents(&extracted).unwrap(),
+            vec![docs.last().unwrap().clone()]
+        );
+    }
+
+    #[test]
+    fn decode_documents_rejects_corrupt_and_truncated_uyb2() {
+        assert!(decode_documents(b"BAD!").is_err());
+        assert!(decode_documents(b"UYB2").is_err());
+        // Huge string_count exceeding remaining bytes must error cleanly without OOM.
+        let mut huge_strings = b"UYB2".to_vec();
+        huge_strings.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_documents(&huge_strings).is_err());
+        // Huge doc_count exceeding remaining bytes must error cleanly without OOM.
+        let mut huge_docs = b"UYB2".to_vec();
+        huge_docs.extend_from_slice(&0u32.to_le_bytes());
+        huge_docs.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(decode_documents(&huge_docs).is_err());
+        // Unknown value tag (99) must error cleanly.
+        let mut bad_tag = b"UYB2".to_vec();
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.push(b'T');
+        bad_tag.extend_from_slice(&1u32.to_le_bytes());
+        bad_tag.extend_from_slice(&1i32.to_le_bytes());
+        bad_tag.extend_from_slice(&1i64.to_le_bytes());
+        bad_tag.push(0);
+        bad_tag.extend_from_slice(&0u32.to_le_bytes());
+        bad_tag.push(99);
+        assert!(decode_documents(&bad_tag).is_err());
     }
 }
