@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq.Expressions;
+using System.Runtime.CompilerServices;
 using Unbound.Box2D.Collision.Collider;
 using Unbound.Box2D.Collision.Shapes;
 using Unbound.Box2D.Dynamics;
@@ -1582,6 +1583,7 @@ namespace Unbound.Runtime
             internal bool FirstIsB;
             internal bool PublicListed;
             internal int PublicListIndex = -1;
+            internal bool Pooled;
             internal ulong DispatchStamp;
             internal bool VelocityCaptured;
             internal Vector2 EnterRelativeVelocity;
@@ -1602,6 +1604,7 @@ namespace Unbound.Runtime
             pair.FirstIsB = b.m_ContactOrder > a.m_ContactOrder;
             pair.PublicListed = false;
             pair.PublicListIndex = -1;
+            pair.Pooled = false;
             pair.DispatchStamp = 0;
             pair.VelocityCaptured = false;
             pair.EnterRelativeVelocity = default;
@@ -1659,6 +1662,7 @@ namespace Unbound.Runtime
                 s_Pairs.Clear();
                 s_ContactPairs.Clear();
                 s_Space.TriggerPairCount = 0;
+                Physics2DQueries.ClearScratchResults();
             }
 
             static bool CapturesContact(Collider2D a, Collider2D b)
@@ -1820,14 +1824,15 @@ namespace Unbound.Runtime
 
             internal static void Forget(Pair pair)
             {
-                s_Pairs.Remove(new PairKey(pair.A, pair.B));
+                if (pair.Pooled) return;
+                if (pair.A != null && pair.B != null)
+                    s_Pairs.Remove(new PairKey(pair.A, pair.B));
                 RemovePublicContactPair(pair);
+                pair.Pooled = true;
+                pair.A = null;
+                pair.B = null;
                 if (s_PairPool.Count < 2048)
-                {
-                    pair.A = null;
-                    pair.B = null;
                     s_PairPool.Push(pair);
-                }
             }
 
             // Drain real EndContact notifications only after fixture/body removal is complete.
@@ -1864,7 +1869,7 @@ namespace Unbound.Runtime
                         RemovePublicContactPair(next);
                         Send(next, Phase.Exit);
                         sent = true;
-                        if (next.Touching == 0 && !next.EnterPending) Forget(next);
+                        if (!next.Pooled && next.Touching == 0 && !next.EnterPending) Forget(next);
                     }
                 }
                 finally { s_Dispatching = false; }
@@ -1917,7 +1922,7 @@ namespace Unbound.Runtime
                             if (exit)
                             {
                                 Send(pair, Phase.Exit);
-                                if (pair.Touching == 0 && !pair.EnterPending) Forget(pair);
+                                if (!pair.Pooled && pair.Touching == 0 && !pair.EnterPending) Forget(pair);
                             }
                             // A callback may remove an earlier slot and move an unvisited
                             // tail behind us. Revisit current slots, keeping each pair once.
@@ -1946,15 +1951,18 @@ namespace Unbound.Runtime
 
         static void Send(Pair pair, Phase phase)
         {
+            var a = pair.A;
+            var b = pair.B;
+            if (a == null || b == null) return;
             if (pair.FirstIsB)
             {
-                SendSide(pair, pair.B, pair.A, phase, flip: true);
-                SendSide(pair, pair.A, pair.B, phase, flip: false);
+                SendSide(pair, b, a, phase, flip: true);
+                SendSide(pair, a, b, phase, flip: false);
             }
             else
             {
-                SendSide(pair, pair.A, pair.B, phase, flip: false);
-                SendSide(pair, pair.B, pair.A, phase, flip: true);
+                SendSide(pair, a, b, phase, flip: false);
+                SendSide(pair, b, a, phase, flip: true);
             }
         }
 
@@ -2303,15 +2311,11 @@ namespace Unbound.Runtime
             }
         }
 
-        static readonly ConcurrentDictionary<Type, MessageTable> s_MessageTables = new ConcurrentDictionary<Type, MessageTable>();
+        static readonly ConditionalWeakTable<Type, MessageTable> s_MessageTables = new ConditionalWeakTable<Type, MessageTable>();
+        static readonly ConditionalWeakTable<Type, MessageTable>.CreateValueCallback s_CreateMessageTable = static t => new MessageTable(t);
 
-        static MessageTable GetMessageTable(Type type)
-        {
-            if (s_MessageTables.TryGetValue(type, out var table)) return table;
-            table = new MessageTable(type);
-            s_MessageTables[type] = table;
-            return table;
-        }
+        static MessageTable GetMessageTable(Type type) =>
+            s_MessageTables.TryGetValue(type, out var table) ? table : s_MessageTables.GetValue(type, s_CreateMessageTable);
 
         static bool HasReceiverSlot(GameObject go, int slot)
         {

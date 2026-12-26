@@ -163,15 +163,18 @@ namespace Unbound.Runtime
             if (pooled) s_InQuery = false;
         }
 
+        internal static void ClearScratchResults()
+        {
+            if (s_InQuery) return;
+            s_Scratch.ClearWork();
+            s_Scratch.Cast.Hits.Clear();
+            s_Scratch.Colliders.Clear();
+        }
+
         internal static void ClearCaches()
         {
             s_SinglePoint = null;
-            if (!s_InQuery)
-            {
-                s_Scratch.ClearWork();
-                s_Scratch.Cast.Hits.Clear();
-                s_Scratch.Colliders.Clear();
-            }
+            ClearScratchResults();
         }
 
         static CircleShape PrepareCircle(QueryScratch scratch, float radius)
@@ -462,8 +465,10 @@ namespace Unbound.Runtime
                 if (!CollisionUtils.TestOverlap(in proxy.AABB, in SegmentAABB)) return 1f;
                 var center = proxy.AABB.GetCenter();
                 var extents = proxy.AABB.GetExtents();
-                float sep = MathF.Abs(B2.Dot(AxisV, P1 - center)) - B2.Dot(AbsAxisV, extents);
-                if (sep > 1e-4f) return 1f;
+                var delta = P1 - center;
+                float margin = 1e-4f + 1e-6f * (MathF.Abs(delta.X) + MathF.Abs(delta.Y));
+                float sep = MathF.Abs(B2.Dot(AxisV, delta)) - B2.Dot(AbsAxisV, extents);
+                if (sep > margin) return 1f;
 
                 if (!f.RayCast(out var output, in subInput, proxy.ChildIndex)) return 1f;
 
@@ -1174,8 +1179,10 @@ namespace Unbound.Runtime
                 {
                     var center = proxy.AABB.GetCenter();
                     var h = proxy.AABB.GetExtents() + HalfExtents;
-                    float sep = MathF.Abs(B2.Dot(AxisV, StartCenter - center)) - B2.Dot(AbsAxisV, h);
-                    if (sep > 1e-4f) return true;
+                    var delta = StartCenter - center;
+                    float margin = 1e-4f + 1e-6f * (MathF.Abs(delta.X) + MathF.Abs(delta.Y));
+                    float sep = MathF.Abs(B2.Dot(AxisV, delta)) - B2.Dot(AbsAxisV, h);
+                    if (sep > margin) return true;
                 }
 
                 if (f.ProxyCount > 1) HasMultiChild = true;
@@ -1406,34 +1413,44 @@ namespace Unbound.Runtime
 
             float prevZ = colliders[0].m_GameObject.m_Transform.position.z;
             bool sorted = true;
+            bool hasNaN = float.IsNaN(prevZ);
             for (int i = 1; i < count; i++)
             {
                 float z = colliders[i].m_GameObject.m_Transform.position.z;
-                if (z < prevZ) { sorted = false; break; }
+                if (float.IsNaN(z)) { hasNaN = true; sorted = false; break; }
+                if (!(z >= prevZ)) { sorted = false; break; }
                 prevZ = z;
             }
-            if (sorted) return colliders;
+            if (sorted && !hasNaN) return colliders;
 
-            if (count <= 16)
+            if (count <= 16 && !hasNaN)
             {
                 Span<float> zs = stackalloc float[16];
-                for (int i = 0; i < count; i++) zs[i] = colliders[i].m_GameObject.m_Transform.position.z;
-                for (int i = 1; i < count; i++)
+                for (int i = 0; i < count; i++)
                 {
-                    float z = zs[i];
-                    var c = colliders[i];
-                    int j = i - 1;
-                    if (zs[j] <= z) continue;
-                    while (j >= 0 && zs[j] > z)
-                    {
-                        zs[j + 1] = zs[j];
-                        colliders[j + 1] = colliders[j];
-                        j--;
-                    }
-                    zs[j + 1] = z;
-                    colliders[j + 1] = c;
+                    float z = colliders[i].m_GameObject.m_Transform.position.z;
+                    if (float.IsNaN(z)) { hasNaN = true; break; }
+                    zs[i] = z;
                 }
-                return colliders;
+                if (!hasNaN)
+                {
+                    for (int i = 1; i < count; i++)
+                    {
+                        float z = zs[i];
+                        var c = colliders[i];
+                        int j = i - 1;
+                        if (zs[j] <= z) continue;
+                        while (j >= 0 && zs[j] > z)
+                        {
+                            zs[j + 1] = zs[j];
+                            colliders[j + 1] = colliders[j];
+                            j--;
+                        }
+                        zs[j + 1] = z;
+                        colliders[j + 1] = c;
+                    }
+                    return colliders;
+                }
             }
 
             scratchKeyed.Clear();

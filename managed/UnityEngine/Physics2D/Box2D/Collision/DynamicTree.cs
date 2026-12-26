@@ -371,8 +371,10 @@ namespace Unbound.Box2D.Collision
                     {
                         var c = node.AABB.GetCenter();
                         var h = node.AABB.GetExtents() + halfExtents;
-                        float separation = MathF.Abs(Vector2.Dot(v, startCenter - c)) - Vector2.Dot(absV, h);
-                        if (separation > 1e-4f)
+                        var offset = startCenter - c;
+                        float margin = 1e-4f + 1e-6f * (MathF.Abs(offset.X) + MathF.Abs(offset.Y));
+                        float separation = MathF.Abs(Vector2.Dot(v, offset)) - Vector2.Dot(absV, h);
+                        if (separation > margin)
                         {
                             continue;
                         }
@@ -675,10 +677,9 @@ namespace Unbound.Box2D.Collision
 
                 var index1 = nodes[iMin];
                 var index2 = nodes[jMin];
+                var parentIndex = AllocateNode();
                 ref var child1 = ref _treeNodes[index1];
                 ref var child2 = ref _treeNodes[index2];
-
-                var parentIndex = AllocateNode();
                 ref var parent = ref _treeNodes[parentIndex];
                 parent.Child1 = index1;
                 parent.Child2 = index2;
@@ -789,11 +790,11 @@ namespace Unbound.Box2D.Collision
 
             var sibling = index;
 
-            // Create a new parent.
-            ref readonly var oldNode = ref _treeNodes[sibling];
-
-            var oldParent = oldNode.Parent;
+            // Create a new parent. Allocate before taking ref to sibling so _treeNodes reallocation
+            // inside AllocateNode() cannot invalidate the ref into a cleared/returned ArrayPool buffer.
+            var oldParent = _treeNodes[sibling].Parent;
             var newParent = AllocateNode();
+            ref readonly var oldNode = ref _treeNodes[sibling];
             ref var newParentNode = ref _treeNodes[newParent];
             newParentNode.Parent = oldParent;
             newParentNode.UserData = null;

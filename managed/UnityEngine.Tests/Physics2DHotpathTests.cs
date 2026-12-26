@@ -360,14 +360,15 @@ namespace UnityEngine.Tests
 
             m_Output.WriteLine($"[CONTACT STORM 200x250] sim+cb={stormUsPerStep:F1} us/step | alloc={stormBytesPerStep} B/step | peakContacts={peakContacts} | stormHash=0x{stormHash:X16} | cb={stormCb}");
 
-            // Assert exact simulation parity against pre-optimization origin/main baseline.
+            // Assert exact simulation parity against pre-optimization origin/main baseline,
+            // and pin deterministic query checksums.
             Assert.Equal(0x7C0101229FB0C844UL, simHash);
             Assert.Equal(461033L, cbSummary);
             Assert.Equal(0x786A7F234B41E041UL, stormHash);
             Assert.Equal(67324L, stormCb);
             Assert.Equal(828, peakContacts);
-            Assert.True(queryHash != 0UL);
-            Assert.True(denseHash != 0UL);
+            Assert.Equal(0x816BDC1D82ADDED7UL, queryHash);
+            Assert.Equal(0x6E509ED70D5EF0A4UL, denseHash);
         }
 
         [Fact]
@@ -952,6 +953,205 @@ namespace UnityEngine.Tests
                 Physics2D.Simulate(Dt);
             long simBytes = GC.GetAllocatedBytesForCurrentThread() - sim0;
             Assert.Equal(0L, simBytes);
+        }
+
+        sealed class ForgetInExitListener : MonoBehaviour
+        {
+            public Collider2D SelfCollider;
+            public int Exits;
+
+            void OnCollisionExit2D(Collision2D c)
+            {
+                Exits++;
+                if (SelfCollider != null)
+                {
+                    // Triggers RecalculateContactCapture -> Listener.Forget(pair) mid-Send!
+                    SelfCollider.contactCaptureLayers = 0;
+                }
+            }
+        }
+
+        [Fact]
+        public void ReentrantForgetInExitCallback_DoesNotThrowOrAliasPooledPair()
+        {
+            var goA = Make("ForgetA", new Vector2(0f, 0f));
+            var rbA = goA.AddComponent<Rigidbody2D>();
+            rbA.gravityScale = 0f;
+            var colA = goA.AddComponent<BoxCollider2D>();
+            var listenerA = goA.AddComponent<ForgetInExitListener>();
+            listenerA.SelfCollider = colA;
+
+            var goB = Make("ForgetB", new Vector2(0.5f, 0f));
+            var rbB = goB.AddComponent<Rigidbody2D>();
+            rbB.gravityScale = 0f;
+            goB.AddComponent<BoxCollider2D>();
+            var listenerB = goB.AddComponent<CounterListener>();
+
+            Physics2D.Simulate(Dt);
+
+            // Separate A and B so OnCollisionExit2D runs; A calls Forget(pair) mid-Send.
+            rbA.position = new Vector2(-10f, 0f);
+            Physics2D.Simulate(Dt);
+
+            Assert.Equal(1, listenerA.Exits);
+            Assert.Equal(1, listenerB.CollisionExits);
+
+            // Now create two brand-new colliding pairs that will rent from s_PairPool.
+            // If Forget double-pushed the same Pair, these two pairs would alias and corrupt callbacks.
+            var c1 = Make("PairC1", new Vector2(10f, 0f));
+            c1.AddComponent<Rigidbody2D>().gravityScale = 0f;
+            c1.AddComponent<BoxCollider2D>();
+            var lc1 = c1.AddComponent<CounterListener>();
+            var c2 = Make("PairC2", new Vector2(10.5f, 0f));
+            c2.AddComponent<BoxCollider2D>();
+
+            var d1 = Make("PairD1", new Vector2(20f, 0f));
+            d1.AddComponent<Rigidbody2D>().gravityScale = 0f;
+            d1.AddComponent<BoxCollider2D>();
+            var ld1 = d1.AddComponent<CounterListener>();
+            var d2 = Make("PairD2", new Vector2(20.5f, 0f));
+            d2.AddComponent<BoxCollider2D>();
+
+            Physics2D.Simulate(Dt);
+            Assert.Equal(1, lc1.CollisionEnters);
+            Assert.Equal(1, ld1.CollisionEnters);
+
+            c1.GetComponent<Rigidbody2D>().position = new Vector2(10f, 5f);
+            Physics2D.Simulate(Dt);
+            Assert.Equal(1, lc1.CollisionExits);
+            Assert.Equal(0, ld1.CollisionExits);
+            Assert.True(ld1.CollisionStays >= 1);
+        }
+
+        [Fact]
+        public void DynamicTree_CapacityDoubling_PreservesParentAABBsAndQueries()
+        {
+            // Directly stress DynamicTree.InsertLeaf + RebuildBottomUp across capacity doublings (16->32->64->128->256)
+            var tree = new DynamicTree();
+            for (int i = 0; i < 150; i++)
+            {
+                float x = (i % 15) * 3f;
+                float y = (i / 15) * 3f;
+                var aabb = new AABB(new B2(x - 0.5f, y - 0.5f), new B2(x + 0.5f, y + 0.5f));
+                tree.CreateProxy(in aabb, i);
+            }
+            tree.Validate();
+            tree.RebuildBottomUp();
+            tree.Validate();
+
+            // Insert 150 colliders in Physics2D world to exercise world BroadPhase capacity doubling
+            var cols = new Collider2D[150];
+            for (int i = 0; i < cols.Length; i++)
+            {
+                float x = (i % 15) * 3f;
+                float y = (i / 15) * 3f;
+                var go = Make($"TreeCol_{i}", new Vector2(x, y));
+                var box = go.AddComponent<BoxCollider2D>();
+                box.size = new Vector2(1f, 1f);
+                cols[i] = box;
+            }
+
+            Physics2D.Simulate(Dt);
+
+            // Every inserted collider must remain findable by point overlap and raycast
+            for (int i = 0; i < cols.Length; i++)
+            {
+                float x = (i % 15) * 3f;
+                float y = (i / 15) * 3f;
+                Assert.Equal(cols[i], Physics2D.OverlapPoint(new Vector2(x, y)));
+            }
+            var rowHits = Physics2D.RaycastAll(new Vector2(-5f, 6f), Vector2.right, 60f);
+            Assert.Equal(15, rowHits.Length);
+        }
+
+        [Fact]
+        public void LongRangeCastsAndRays_ZeroRadiusShapes_And_ZeroTranslation_PreserveParity()
+        {
+            // 1. Long-range LinearCast (|s0| = 25000 where float32 ULP exceeds 0.25*LinearCastSlop)
+            var boxA = new PolygonShape();
+            boxA.SetAsBox(1f, 1f);
+            var circleB = new CircleShape { Radius = 0.5f };
+            var proxyA = new DistanceProxy();
+            proxyA.Set(boxA, 0);
+            var proxyB = new DistanceProxy();
+            proxyB.Set(circleB, 0);
+
+            var longCast = new ShapeCastInput
+            {
+                ProxyA = proxyA,
+                ProxyB = proxyB,
+                TransformA = new B2Transform(new B2(25000f, 0f), new Rotation(0f)),
+                TransformB = new B2Transform(new B2(0f, 0f), new Rotation(0f)),
+                TranslationB = new B2(50000f, 0f),
+            };
+            bool longHit = TimeOfImpact.LinearCast(out var longOut, in longCast, Settings.LinearCastSlop);
+            Assert.True(longHit, "Long-range LinearCast must not fail or jump to tMax=1.0f");
+            Assert.InRange(longOut.Lambda, 0.499f, 0.501f);
+
+            // 2. Zero-translation LinearCast (separated -> miss)
+            var zeroTrans = new ShapeCastInput
+            {
+                ProxyA = proxyA,
+                ProxyB = proxyB,
+                TransformA = new B2Transform(new B2(5f, 0f), new Rotation(0f)),
+                TransformB = new B2Transform(new B2(0f, 0f), new Rotation(0f)),
+                TranslationB = B2.Zero,
+            };
+            Assert.False(TimeOfImpact.LinearCast(out _, in zeroTrans, Settings.LinearCastSlop));
+
+            // 3. Zero-radius CircleShape vs Box (radiiSum == polygonRadius)
+            var zeroCircle = new CircleShape { Radius = 0f };
+            var proxyZero = new DistanceProxy();
+            proxyZero.Set(zeroCircle, 0);
+            var zeroRadCast = new ShapeCastInput
+            {
+                ProxyA = proxyA,
+                ProxyB = proxyZero,
+                TransformA = new B2Transform(new B2(4f, 0f), new Rotation(0.3f)),
+                TransformB = new B2Transform(new B2(0f, 0f), new Rotation(0f)),
+                TranslationB = new B2(8f, 0f),
+            };
+            Assert.True(TimeOfImpact.LinearCast(out var zeroRadOut, in zeroRadCast, Settings.LinearCastSlop));
+            Assert.InRange(zeroRadOut.Lambda, 0.25f, 0.5f);
+
+            // 4. Long oblique raycast and circlecast (distance > 20000) must not be falsely pruned
+            var farTarget = Make("FarTarget", new Vector2(15000f, 15000f));
+            farTarget.AddComponent<Rigidbody2D>().bodyType = RigidbodyType2D.Static;
+            var farCol = farTarget.AddComponent<BoxCollider2D>();
+            farCol.size = new Vector2(0.5f, 0.5f);
+            Physics2D.Simulate(Dt);
+
+            var rayHit = Physics2D.Raycast(new Vector2(0f, 0f), new Vector2(1f, 1f), 25000f);
+            Assert.Equal(farCol, rayHit.collider);
+            var circleHit = Physics2D.CircleCast(new Vector2(0f, 0f), 0.2f, new Vector2(1f, 1f), 25000f);
+            Assert.Equal(farCol, circleHit.collider);
+        }
+
+        [Fact]
+        public void ClearCaches_ReleasesQueryScratchReferences()
+        {
+            static WeakReference QueryAndDrop()
+            {
+                var go = new GameObject("ScratchTemp");
+                var col = go.AddComponent<BoxCollider2D>();
+                col.size = new Vector2(2f, 2f);
+                var hit = Physics2D.Raycast(new Vector2(-5f, 0f), Vector2.right, 10f);
+                var ov = Physics2D.OverlapPoint(Vector2.zero);
+                Assert.Equal(col, hit.collider);
+                Assert.Equal(col, ov);
+                var weak = new WeakReference(col);
+                Object.DestroyImmediate(go);
+                Physics2DWorld.ClearCaches();
+                return weak;
+            }
+
+            var weakRef = QueryAndDrop();
+            for (int i = 0; i < 4 && weakRef.IsAlive; i++)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+                GC.WaitForPendingFinalizers();
+            }
+            Assert.False(weakRef.IsAlive, "Physics2DWorld.ClearCaches() must release Collider2D references held by query scratch");
         }
 
         void RunMixedScenario(

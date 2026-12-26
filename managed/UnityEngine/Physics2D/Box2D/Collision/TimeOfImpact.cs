@@ -136,6 +136,7 @@ namespace Unbound.Box2D.Collision
                 else
                 {
                     distanceInput.TransformB = new Transform(xfB0.Position + t1 * translation, xfB0.Rotation);
+                    cache = new SimplexCache();
                     DistanceAlgorithm.Distance(out distanceOutput, ref cache, in distanceInput);
                 }
 
@@ -146,7 +147,7 @@ namespace Unbound.Box2D.Collision
 
                 if (distanceOutput.Distance < target + tolerance)
                 {
-                    if (distanceOutput.Distance > Settings.Epsilon && distanceOutput.Distance > radiiSum)
+                    if (distanceOutput.Distance > Settings.Epsilon && distanceOutput.Distance - radiiSum > Settings.Epsilon)
                     {
                         return false;
                     }
@@ -167,7 +168,7 @@ namespace Unbound.Box2D.Collision
                 var bv1 = cache.IndexB.Value1;
 
                 var xfB1 = new Transform(xfB0.Position + t1 * translation, xfB0.Rotation);
-                float s0, ds;
+                double s1d, dsd;
 
                 if (count == 1)
                 {
@@ -179,10 +180,10 @@ namespace Unbound.Box2D.Collision
                     int indexA = proxyA.GetSupport(MathUtils.MulT(xfA.Rotation, axis));
                     int indexB = proxyB.GetSupport(MathUtils.MulT(xfB0.Rotation, -axis));
                     var pA = MathUtils.Mul(xfA, proxyA.GetVertex(indexA));
-                    var pB0 = MathUtils.Mul(xfB0, proxyB.GetVertex(indexB));
+                    var pB1 = MathUtils.Mul(xfB1, proxyB.GetVertex(indexB));
 
-                    s0 = Vector2.Dot(pB0 - pA, axis);
-                    ds = Vector2.Dot(translation, axis);
+                    s1d = (double)(pB1.X - pA.X) * axis.X + (double)(pB1.Y - pA.Y) * axis.Y;
+                    dsd = (double)translation.X * axis.X + (double)translation.Y * axis.Y;
                 }
                 else if (av0 == av1)
                 {
@@ -202,10 +203,9 @@ namespace Unbound.Box2D.Collision
 
                     int indexA = proxyA.GetSupport(MathUtils.MulT(xfA.Rotation, -normal));
                     var pA = MathUtils.Mul(xfA, proxyA.GetVertex(indexA));
-                    var pB0 = MathUtils.Mul(xfB0, localPointB);
 
-                    s0 = Vector2.Dot(pA - pB0, normal);
-                    ds = -Vector2.Dot(translation, normal);
+                    s1d = (double)(pA.X - pointB1.X) * normal.X + (double)(pA.Y - pointB1.Y) * normal.Y;
+                    dsd = -((double)translation.X * normal.X + (double)translation.Y * normal.Y);
                 }
                 else
                 {
@@ -224,36 +224,38 @@ namespace Unbound.Box2D.Collision
                     }
 
                     int indexB = proxyB.GetSupport(MathUtils.MulT(xfB0.Rotation, -normal));
-                    var pB0 = MathUtils.Mul(xfB0, proxyB.GetVertex(indexB));
+                    var pB1 = MathUtils.Mul(xfB1, proxyB.GetVertex(indexB));
 
-                    s0 = Vector2.Dot(pB0 - pA, normal);
-                    ds = Vector2.Dot(translation, normal);
+                    s1d = (double)(pB1.X - pA.X) * normal.X + (double)(pB1.Y - pA.Y) * normal.Y;
+                    dsd = (double)translation.X * normal.X + (double)translation.Y * normal.Y;
                 }
 
-                float s2 = s0 + tMax * ds;
-                if (s2 > target + tolerance)
+                double targetD = target;
+                double toleranceD = tolerance;
+                double t1D = t1;
+                double s2d = s1d + (1.0 - t1D) * dsd;
+                if (s2d > targetD + toleranceD)
                 {
                     return false;
                 }
 
-                if (s2 > target - tolerance)
+                if (s2d > targetD - toleranceD)
                 {
                     t1 = tMax;
                     continue;
                 }
 
-                float s1 = s0 + t1 * ds;
-                if (s1 < target - tolerance)
+                if (s1d < targetD - toleranceD)
                 {
                     return false;
                 }
 
-                if (s1 <= target + tolerance)
+                if (s1d <= targetD + toleranceD)
                 {
-                    distanceInput.TransformB = new Transform(xfB0.Position + t1 * translation, xfB0.Rotation);
+                    distanceInput.TransformB = xfB1;
                     var contactCache = new SimplexCache();
                     DistanceAlgorithm.Distance(out var contactCore, ref contactCache, in distanceInput);
-                    if (contactCore.Distance > Settings.Epsilon && contactCore.Distance > radiiSum)
+                    if (contactCore.Distance > Settings.Epsilon && contactCore.Distance - radiiSum > Settings.Epsilon)
                     {
                         return false;
                     }
@@ -264,24 +266,27 @@ namespace Unbound.Box2D.Collision
                     return true;
                 }
 
-                // Match Box2D's alternating bisection/secant root finder on linear s(t) = s0 + t * ds.
+                // Match Box2D's alternating bisection/secant root finder on linear s(t) = s1 + (t - t1) * ds.
+                // Anchoring at xfB1 and evaluating in double avoids catastrophic cancellation on long casts.
                 // Iteration 0 (bisection) preserves Unity's exact acceptance when midpoint is within
                 // tolerance; iteration 1 (secant) is exact for linear s(t), so this finishes in <= 2 steps.
-                float a1 = t1, a2 = tMax;
-                float sa1 = s1, sa2 = s2;
-                float tRoot = tMax;
+                double a1 = t1D, a2 = 1.0;
+                double sa1 = s1d, sa2 = s2d;
+                float tRoot = t1;
+                bool converged = false;
                 for (int rootIter = 0; rootIter < 50; ++rootIter)
                 {
-                    float t = (rootIter & 1) != 0
-                        ? a1 + (target - sa1) * (a2 - a1) / (sa2 - sa1)
-                        : 0.5f * (a1 + a2);
-                    float s = s0 + t * ds;
-                    if (MathF.Abs(s - target) < tolerance)
+                    double t = (rootIter & 1) != 0
+                        ? a1 + (targetD - sa1) * (a2 - a1) / (sa2 - sa1)
+                        : 0.5 * (a1 + a2);
+                    double s = s1d + (t - t1D) * dsd;
+                    if (Math.Abs(s - targetD) < toleranceD)
                     {
-                        tRoot = t;
+                        tRoot = (float)t;
+                        converged = true;
                         break;
                     }
-                    if (s > target)
+                    if (s > targetD)
                     {
                         a1 = t;
                         sa1 = s;
@@ -290,6 +295,19 @@ namespace Unbound.Box2D.Collision
                     {
                         a2 = t;
                         sa2 = s;
+                    }
+                }
+                if (!converged)
+                {
+                    tRoot = (float)(0.5 * (a1 + a2));
+                }
+                if (!(tRoot > t1))
+                {
+                    // Guard against float32 rounding back onto t1 when 1 ULP of t exceeds tolerance.
+                    tRoot = MathF.BitIncrement(t1);
+                    if (tRoot > tMax)
+                    {
+                        return false;
                     }
                 }
                 t1 = tRoot;
