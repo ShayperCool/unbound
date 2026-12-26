@@ -1195,5 +1195,149 @@ namespace UnityEngine.Tests
             AssetDatabaseRuntime.AddLoaded(lf);
             return new WeakReference<Object>(so);
         }
+
+        [Serializable]
+        public struct OmittedInnerStruct
+        {
+            public GameObject goRef;
+            public string label;
+            public List<int> nums;
+        }
+
+        [Serializable]
+        public struct OuterStructWithNested
+        {
+            public int tag;
+            public OmittedInnerStruct omittedInner;
+            public OmittedInnerStruct presentInner;
+        }
+
+        public class NestedStructOmissionHolder : MonoBehaviour
+        {
+            public OuterStructWithNested outer;
+        }
+
+        [Fact]
+        public void YamlReader_OmittedNestedStruct_DoesNotAssignUnityObjectPlaceholders()
+        {
+            var go = new GameObject("OmittedNestedStructGO");
+            try
+            {
+                var comp = go.AddComponent<NestedStructOmissionHolder>();
+                var body = YNode.MakeMap(
+                    ("outer", YNode.MakeMap(
+                        ("tag", YNode.MakeScalar("7")),
+                        // omittedInner intentionally absent -> FillMissing path (no Unassigned placeholder)
+                        // presentInner explicitly present as empty map -> ReadMembers path (Unassigned placeholder)
+                        ("presentInner", YNode.MakeMap()))));
+                var reader = new YamlReader(new LoadedFile());
+                reader.ReadScriptObject(comp, body);
+
+                Assert.Equal(7, comp.outer.tag);
+                // Omitted nested struct: UnityObject remains true CLR null, while FillMissing initializes string/List.
+                Assert.True((object)comp.outer.omittedInner.goRef == null,
+                    "Omitted nested struct must not allocate Unassigned UnityObject placeholders.");
+                Assert.Equal("", comp.outer.omittedInner.label);
+                Assert.NotNull(comp.outer.omittedInner.nums);
+
+                // Control: present nested struct with omitted UnityObject field DOES create an Unassigned placeholder.
+                Assert.True((object)comp.outer.presentInner.goRef != null,
+                    "Present nested struct with missing UnityObject field should receive an Unassigned placeholder.");
+                Assert.Equal("", comp.outer.presentInner.label);
+                Assert.NotNull(comp.outer.presentInner.nums);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+            }
+        }
+
+        [Serializable]
+        public struct TextAssetContainerStruct
+        {
+            public TextAsset text;
+        }
+
+        public class TextAndDomainHolder : MonoBehaviour
+        {
+            public Dictionary<int, TextAssetContainerStruct> textMap;
+            public object domainPayload;
+        }
+
+        [Fact]
+        public void Reachability_WalkTargets_TextAssets_And_DomainContext_Modes_Parity()
+        {
+            var keptText = new TextAsset("kept");
+            keptText.IsPersistentAsset = true;
+            var otherText = new TextAsset("other");
+            otherText.IsPersistentAsset = true;
+            var go = new GameObject("WalkModesGO");
+            try
+            {
+                var holder = go.AddComponent<TextAndDomainHolder>();
+                holder.textMap = new Dictionary<int, TextAssetContainerStruct>
+                {
+                    [1] = new TextAssetContainerStruct { text = keptText },
+                };
+
+                // WalkTargets (WalkMode.TextAssets): finds TextAsset nested inside Dictionary<int, Struct>.
+                var targets = new HashSet<Object>(ReferenceEqualityComparer.Instance) { keptText, otherText };
+                var found = AssetDatabaseRuntime.Reachability.WalkTargets(targets);
+                Assert.Contains(keptText, found);
+                Assert.DoesNotContain(otherText, found);
+
+                // ObjectsHoldDomainReference (WalkMode.DomainContext): negative and positive controls.
+                var alc = new System.Runtime.Loader.AssemblyLoadContext("ReachabilityTestAlc", isCollectible: true);
+                try
+                {
+                    holder.domainPayload = new Dictionary<int, object> { [0] = "plain" };
+                    Assert.False(AssetDatabaseRuntime.Reachability.ObjectsHoldDomainReference(new Object[] { go }, alc));
+
+                    var selfAlc = System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(TextAndDomainHolder).Assembly);
+                    Assert.True(AssetDatabaseRuntime.Reachability.ObjectsHoldDomainReference(new Object[] { go }, selfAlc));
+                }
+                finally
+                {
+                    alc.Unload();
+                }
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
+                Object.DestroyImmediate(keptText, true);
+                Object.DestroyImmediate(otherText, true);
+            }
+        }
+
+        [Fact]
+        public unsafe void YBinary_SharedInternedScalars_AreNeverMutatedByFieldCoverageTrack()
+        {
+            var uyb2 = BuildSceneUyb2Buffer(4);
+            List<YDocument> docs;
+            fixed (byte* ptr = uyb2)
+                docs = YBinary.DecodeDocuments(ptr, uyb2.Length);
+
+            var emptyBefore = YNode.EmptyScalar;
+            Assert.False(emptyBefore.CoverageOn);
+
+            foreach (var doc in docs)
+                FieldCoverage.Track(doc.Body);
+
+            // Tracking must clone/replace or skip shared static scalar singletons rather than setting CoverageOn on them.
+            Assert.False(YNode.EmptyScalar.CoverageOn, "YNode.EmptyScalar shared singleton must never have CoverageOn mutated.");
+
+            // Fresh decode after FieldCoverage.Track must yield untracked nodes.
+            List<YDocument> fresh;
+            fixed (byte* ptr = uyb2)
+                fresh = YBinary.DecodeDocuments(ptr, uyb2.Length);
+            foreach (var doc in fresh)
+            {
+                Assert.False(doc.Body.CoverageOn);
+                var nameNode = doc.Body.Get("m_Name");
+                if (nameNode != null) Assert.False(nameNode.CoverageOn);
+                var activeNode = doc.Body.Get("m_IsActive");
+                if (activeNode != null) Assert.False(activeNode.CoverageOn);
+            }
+        }
     }
 }
