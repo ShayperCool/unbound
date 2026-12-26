@@ -10,6 +10,7 @@ pub(crate) mod models;
 pub(crate) mod shaders;
 pub(crate) mod streaming;
 pub(crate) mod textures;
+pub(crate) mod validate;
 
 use std::collections::BTreeMap;
 use std::fs;

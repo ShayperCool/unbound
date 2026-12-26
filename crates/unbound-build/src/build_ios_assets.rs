@@ -28,7 +28,7 @@ use walkdir::WalkDir;
 
 const IOS_UTEX_CACHE_VERSION: u32 = 8;
 const IOS_UMESH_CACHE_VERSION: u32 = 5;
-const IOS_UDOC_CACHE_VERSION: u32 = 3;
+const IOS_UDOC_CACHE_VERSION: u32 = 4;
 
 fn asset_importers_source_identity() -> &'static str {
     static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -547,6 +547,43 @@ pub struct ScriptedIosAssetRequest {
 pub type ScriptedImporterFn<'a> =
     &'a mut dyn FnMut(&[ScriptedIosAssetRequest]) -> Result<BTreeMap<String, (i64, String)>>;
 
+/// Internal host-build hooks allowing `build_ios::pipeline` to share one Editor managed runtime
+/// across both `ScriptedImporter` evaluation and build-time `OnValidate()` document baking.
+pub(crate) trait IosEditorBuildHooks {
+    fn import_scripted(
+        &mut self,
+        reqs: &[ScriptedIosAssetRequest],
+    ) -> Result<BTreeMap<String, (i64, String)>>;
+
+    fn validate_scripts_fingerprint(&self) -> Option<&str> {
+        None
+    }
+
+    fn validate_documents(
+        &mut self,
+        scratch_dir: &Path,
+        candidates: &mut [crate::pack::validate::ValidationCandidate<'_>],
+    ) -> Result<usize> {
+        let _ = (scratch_dir, candidates);
+        Ok(0)
+    }
+}
+
+struct ScriptedOnlyIosHooks<'a>(Option<ScriptedImporterFn<'a>>);
+
+impl IosEditorBuildHooks for ScriptedOnlyIosHooks<'_> {
+    fn import_scripted(
+        &mut self,
+        reqs: &[ScriptedIosAssetRequest],
+    ) -> Result<BTreeMap<String, (i64, String)>> {
+        if let Some(cb) = self.0.as_mut() {
+            cb(reqs)
+        } else {
+            Ok(BTreeMap::new())
+        }
+    }
+}
+
 /// Scans the Unity project (`Assets/` and resolved `Packages/`) via `Project::asset_db()` and
 /// packs textures (canonical `unbound_bundle::utex` ASTC/RGBA8), models (canonical
 /// `unbound_bundle::umesh`), materials (`.mat`), sprites, reachable `Resources/**` assets, and
@@ -585,12 +622,13 @@ pub fn pack_ios_assets_with_options(
     post_preprocess_preloaded_assets: &[(String, i64)],
     scripted_importer: Option<ScriptedImporterFn<'_>>,
 ) -> Result<IosAssetPackSummary> {
+    let mut hooks = ScriptedOnlyIosHooks(scripted_importer);
     let (summary, _) = pack_ios_assets_incremental(
         project,
         unbound_data_dir,
         override_scenes,
         post_preprocess_preloaded_assets,
-        scripted_importer,
+        Some(&mut hooks),
         true,
     )?;
     Ok(summary)
@@ -601,7 +639,7 @@ pub(crate) fn pack_ios_assets_incremental(
     unbound_data_dir: &Path,
     override_scenes: &[String],
     post_preprocess_preloaded_assets: &[(String, i64)],
-    scripted_importer: Option<ScriptedImporterFn<'_>>,
+    mut editor_hooks: Option<&mut dyn IosEditorBuildHooks>,
     write_resources_json: bool,
 ) -> Result<(IosAssetPackSummary, PackedIosResourcesIndex)> {
     let assets_out = unbound_data_dir.join("assets");
@@ -1358,10 +1396,50 @@ pub(crate) fn pack_ios_assets_incremental(
         doc_cache_hit: bool,
     }
 
-    let yaml_results = run_parallel_grouped_by_key(
+    let validate_fp: Option<String> = editor_hooks
+        .as_deref()
+        .and_then(|h| h.validate_scripts_fingerprint().map(str::to_owned));
+    let validate_fp_ref = validate_fp.as_deref();
+
+    let apply_packed_yaml_doc_result =
+        |job: &QueuedIosAsset, doc_res: PackedYamlDocResult, outcome: &mut PackedYamlJobOutcome| {
+            outcome.packed_doc = true;
+            outcome.doc_cache_hit = doc_res.cache_hit;
+            outcome.expected_doc_file = Some(PathBuf::from(format!("{}.udoc", job.guid)));
+            outcome.doc_rel = format!("docs/{}.udoc", job.guid);
+            if job.ext == "mat" {
+                outcome.material_meta = doc_res.material_meta;
+                outcome.packed_kind = Some("yaml");
+            } else if job.ext == "prefab" {
+                if doc_res.main_file_id != 0 {
+                    outcome.main_file_id = doc_res.main_file_id;
+                }
+                outcome.main_name = doc_res.main_name;
+                outcome.serialize_reference_types = doc_res.serialize_reference_types;
+                outcome.packed_kind = Some("prefab");
+            } else {
+                outcome.serialize_reference_types = doc_res.serialize_reference_types;
+                outcome.packed_kind = Some("yaml");
+                if doc_res.is_lighting_data {
+                    let raw_file = raw_out.join(format!("{}.bin", job.guid));
+                    if copy_file_if_changed(&job.path, &raw_file).is_ok() {
+                        outcome.expected_raw_file =
+                            Some(PathBuf::from(format!("{}.bin", job.guid)));
+                        outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                    }
+                }
+            }
+        };
+
+    enum YamlJobPhase1 {
+        Ready(QueuedIosAsset, PackedYamlJobOutcome),
+        Pending(QueuedIosAsset, PendingIosYamlDoc),
+    }
+
+    let yaml_phase1_results = run_parallel_grouped_by_key(
         yaml_doc_jobs,
         |job| job.guid.clone(),
-        |job| -> Result<(QueuedIosAsset, PackedYamlJobOutcome)> {
+        |job| -> Result<YamlJobPhase1> {
             let out_file = docs_out.join(format!("{}.udoc", job.guid));
             let mut outcome = PackedYamlJobOutcome {
                 packed_kind: None,
@@ -1377,61 +1455,7 @@ pub(crate) fn pack_ios_assets_incremental(
                 doc_cache_hit: false,
             };
 
-            if job.ext == "mat" {
-                match pack_cached_yaml_doc(
-                    &doc_loader,
-                    &job.path,
-                    &job.guid,
-                    &job.rel_str,
-                    &job.ext,
-                    &out_file,
-                    &doc_cache_dir,
-                    &guid_map,
-                    &alias_to_primary_guid,
-                    &models_out,
-                    &model_umesh_hashes,
-                    &file_hash_memo,
-                )? {
-                    Some(doc_res) => {
-                        outcome.packed_doc = true;
-                        outcome.doc_cache_hit = doc_res.cache_hit;
-                        outcome.material_meta = doc_res.material_meta;
-                        outcome.expected_doc_file =
-                            Some(PathBuf::from(format!("{}.udoc", job.guid)));
-                        outcome.doc_rel = format!("docs/{}.udoc", job.guid);
-                        outcome.packed_kind = Some("yaml");
-                    }
-                    None => {
-                        outcome.material_meta = parse_unity_material(&job.path).ok();
-                    }
-                }
-            } else if job.ext == "prefab" {
-                if let Some(doc_res) = pack_cached_yaml_doc(
-                    &doc_loader,
-                    &job.path,
-                    &job.guid,
-                    &job.rel_str,
-                    &job.ext,
-                    &out_file,
-                    &doc_cache_dir,
-                    &guid_map,
-                    &alias_to_primary_guid,
-                    &models_out,
-                    &model_umesh_hashes,
-                    &file_hash_memo,
-                )? {
-                    outcome.packed_doc = true;
-                    outcome.doc_cache_hit = doc_res.cache_hit;
-                    if doc_res.main_file_id != 0 {
-                        outcome.main_file_id = doc_res.main_file_id;
-                    }
-                    outcome.main_name = doc_res.main_name;
-                    outcome.serialize_reference_types = doc_res.serialize_reference_types;
-                    outcome.expected_doc_file = Some(PathBuf::from(format!("{}.udoc", job.guid)));
-                    outcome.doc_rel = format!("docs/{}.udoc", job.guid);
-                    outcome.packed_kind = Some("prefab");
-                }
-            } else if let Some(doc_res) = pack_cached_yaml_doc(
+            match prepare_cached_yaml_doc(
                 &doc_loader,
                 &job.path,
                 &job.guid,
@@ -1444,40 +1468,100 @@ pub(crate) fn pack_ios_assets_incremental(
                 &models_out,
                 &model_umesh_hashes,
                 &file_hash_memo,
+                validate_fp_ref,
             )? {
-                outcome.packed_doc = true;
-                outcome.doc_cache_hit = doc_res.cache_hit;
-                outcome.serialize_reference_types = doc_res.serialize_reference_types;
-                outcome.expected_doc_file = Some(PathBuf::from(format!("{}.udoc", job.guid)));
-                outcome.doc_rel = format!("docs/{}.udoc", job.guid);
-                outcome.packed_kind = Some("yaml");
-                // Keep raw bytes for YAML LightingDataAsset / LightProbes so iOS `lighting-data`
-                // can decode them through the shared parser too.
-                if doc_res.is_lighting_data {
-                    let raw_file = raw_out.join(format!("{}.bin", job.guid));
-                    if copy_file_if_changed(&job.path, &raw_file).is_ok() {
+                Some(PreparedIosYamlDoc::Hit(doc_res)) => {
+                    apply_packed_yaml_doc_result(&job, doc_res, &mut outcome);
+                    Ok(YamlJobPhase1::Ready(job, outcome))
+                }
+                Some(PreparedIosYamlDoc::Miss(pending)) => Ok(YamlJobPhase1::Pending(job, pending)),
+                None => {
+                    if job.ext == "mat" {
+                        outcome.material_meta = parse_unity_material(&job.path).ok();
+                    } else if job.ext == "asset"
+                        && let Ok(bytes) = fs::read(&job.path)
+                        && unbound_bundle::serialized::looks_like_binary_header(
+                            &bytes,
+                            bytes.len() as u64,
+                        )
+                        && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
+                    {
+                        // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary
+                        // `LightProbes`) cannot parse as YAML; pack raw bytes so iOS
+                        // `lighting-data` decodes them at runtime.
+                        let raw_file = raw_out.join(format!("{}.bin", job.guid));
+                        let _ = write_bytes_if_changed(&raw_file, &bytes)?;
                         outcome.expected_raw_file =
                             Some(PathBuf::from(format!("{}.bin", job.guid)));
                         outcome.raw_rel = format!("raw/{}.bin", job.guid);
+                        outcome.packed_kind = Some("binary-asset");
                     }
+                    Ok(YamlJobPhase1::Ready(job, outcome))
                 }
-            } else if job.ext == "asset"
-                && let Ok(bytes) = fs::read(&job.path)
-                && unbound_bundle::serialized::looks_like_binary_header(&bytes, bytes.len() as u64)
-                && unbound_bundle::serialized::SerializedFile::parse(&bytes).is_ok()
-            {
-                // Binary SerializedFile `.asset` (e.g. `LightingData.asset`, binary `LightProbes`)
-                // cannot parse as YAML; pack raw bytes so iOS `lighting-data` decodes them at runtime.
-                let raw_file = raw_out.join(format!("{}.bin", job.guid));
-                let _ = write_bytes_if_changed(&raw_file, &bytes)?;
-                outcome.expected_raw_file = Some(PathBuf::from(format!("{}.bin", job.guid)));
-                outcome.raw_rel = format!("raw/{}.bin", job.guid);
-                outcome.packed_kind = Some("binary-asset");
             }
-
-            Ok((job, outcome))
         },
     );
+
+    let mut yaml_phase1: Vec<YamlJobPhase1> = Vec::with_capacity(yaml_phase1_results.len());
+    for res in yaml_phase1_results {
+        yaml_phase1.push(res?);
+    }
+
+    if let Some(hooks) = editor_hooks.as_deref_mut() {
+        let mut candidates: Vec<crate::pack::validate::ValidationCandidate<'_>> = Vec::new();
+        for item in &mut yaml_phase1 {
+            if let YamlJobPhase1::Pending(job, pending) = item
+                && job.ext != "mat"
+            {
+                let kind = if job.ext == "prefab" {
+                    "prefab"
+                } else {
+                    "yaml"
+                };
+                candidates.push(crate::pack::validate::ValidationCandidate {
+                    kind,
+                    guid: job.guid.clone(),
+                    unity_path: job.rel_str.clone(),
+                    docs: &mut pending.docs,
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            let _ = hooks.validate_documents(&doc_cache_dir, &mut candidates)?;
+        }
+    }
+
+    let yaml_results: Vec<Result<(QueuedIosAsset, PackedYamlJobOutcome)>> = yaml_phase1
+        .into_par_iter()
+        .map(|item| match item {
+            YamlJobPhase1::Ready(job, outcome) => Ok((job, outcome)),
+            YamlJobPhase1::Pending(job, pending) => {
+                let mut outcome = PackedYamlJobOutcome {
+                    packed_kind: None,
+                    main_file_id: job.main_file_id,
+                    main_name: None,
+                    doc_rel: String::new(),
+                    raw_rel: String::new(),
+                    expected_doc_file: None,
+                    expected_raw_file: None,
+                    material_meta: None,
+                    serialize_reference_types: Vec::new(),
+                    packed_doc: false,
+                    doc_cache_hit: false,
+                };
+                let doc_res = finalize_cached_yaml_doc(
+                    pending,
+                    &guid_map,
+                    &alias_to_primary_guid,
+                    &models_out,
+                    &model_umesh_hashes,
+                    &file_hash_memo,
+                )?;
+                apply_packed_yaml_doc_result(&job, doc_res, &mut outcome);
+                Ok((job, outcome))
+            }
+        })
+        .collect();
     for entry in yaml_results {
         let (job, outcome) = entry?;
         if outcome.packed_doc {
@@ -1686,10 +1770,10 @@ pub(crate) fn pack_ios_assets_incremental(
     }
 
     if !pending_scripted.is_empty() {
-        let imported_map = if let Some(import_fn) = scripted_importer {
+        let imported_map = if let Some(hooks) = editor_hooks.as_deref_mut() {
             let reqs: Vec<ScriptedIosAssetRequest> =
                 pending_scripted.iter().map(|p| p.req.clone()).collect();
-            import_fn(&reqs).unwrap_or_default()
+            hooks.import_scripted(&reqs).unwrap_or_default()
         } else {
             BTreeMap::new()
         };
@@ -1773,21 +1857,24 @@ pub(crate) fn pack_ios_assets_incremental(
         let (guid, _) = read_asset_guid_and_meta(src, scene_rel)?;
         scene_jobs.push((idx, scene_rel.as_str(), src.as_path(), guid));
     }
-    let scene_results: Vec<
-        Result<(
+    enum SceneJobPhase1<'a> {
+        Ready(
             usize,
-            &str,
-            &Path,
+            &'a str,
+            &'a Path,
             String,
             String,
             Option<PackedYamlDocResult>,
-        )>,
-    > = scene_jobs
+        ),
+        Pending(usize, &'a str, &'a Path, String, String, PendingIosYamlDoc),
+    }
+
+    let scene_phase1_results: Vec<Result<SceneJobPhase1<'_>>> = scene_jobs
         .into_par_iter()
         .map(|(idx, scene_rel, src, guid)| {
             let rel_doc = format!("scenes/{idx}.udoc");
             let out_file = unbound_data_dir.join(&rel_doc);
-            let doc_res = pack_cached_yaml_doc(
+            match prepare_cached_yaml_doc(
                 &doc_loader,
                 src,
                 &guid,
@@ -1800,8 +1887,73 @@ pub(crate) fn pack_ios_assets_incremental(
                 &models_out,
                 &model_umesh_hashes,
                 &file_hash_memo,
-            )?;
-            Ok((idx, scene_rel, src, guid, rel_doc, doc_res))
+                validate_fp_ref,
+            )? {
+                Some(PreparedIosYamlDoc::Hit(doc_res)) => Ok(SceneJobPhase1::Ready(
+                    idx,
+                    scene_rel,
+                    src,
+                    guid,
+                    rel_doc,
+                    Some(doc_res),
+                )),
+                Some(PreparedIosYamlDoc::Miss(pending)) => Ok(SceneJobPhase1::Pending(
+                    idx, scene_rel, src, guid, rel_doc, pending,
+                )),
+                None => Ok(SceneJobPhase1::Ready(
+                    idx, scene_rel, src, guid, rel_doc, None,
+                )),
+            }
+        })
+        .collect();
+    let mut scene_phase1: Vec<SceneJobPhase1<'_>> = Vec::with_capacity(scene_phase1_results.len());
+    for res in scene_phase1_results {
+        scene_phase1.push(res?);
+    }
+
+    if let Some(hooks) = editor_hooks.as_deref_mut() {
+        let mut candidates: Vec<crate::pack::validate::ValidationCandidate<'_>> = Vec::new();
+        for item in &mut scene_phase1 {
+            if let SceneJobPhase1::Pending(_, scene_rel, _, guid, _, pending) = item {
+                candidates.push(crate::pack::validate::ValidationCandidate {
+                    kind: "scene",
+                    guid: guid.clone(),
+                    unity_path: (*scene_rel).to_string(),
+                    docs: &mut pending.docs,
+                });
+            }
+        }
+        if !candidates.is_empty() {
+            let _ = hooks.validate_documents(&doc_cache_dir, &mut candidates)?;
+        }
+    }
+
+    let scene_results: Vec<
+        Result<(
+            usize,
+            &str,
+            &Path,
+            String,
+            String,
+            Option<PackedYamlDocResult>,
+        )>,
+    > = scene_phase1
+        .into_par_iter()
+        .map(|item| match item {
+            SceneJobPhase1::Ready(idx, scene_rel, src, guid, rel_doc, doc_res) => {
+                Ok((idx, scene_rel, src, guid, rel_doc, doc_res))
+            }
+            SceneJobPhase1::Pending(idx, scene_rel, src, guid, rel_doc, pending) => {
+                let doc_res = finalize_cached_yaml_doc(
+                    pending,
+                    &guid_map,
+                    &alias_to_primary_guid,
+                    &models_out,
+                    &model_umesh_hashes,
+                    &file_hash_memo,
+                )?;
+                Ok((idx, scene_rel, src, guid, rel_doc, Some(doc_res)))
+            }
         })
         .collect();
     for entry in scene_results {
@@ -2368,8 +2520,24 @@ fn resolve_doc_dep_hash(
         .map(|h| format!("{fname}:{h}"))
 }
 
+struct PendingIosYamlDoc {
+    path: PathBuf,
+    rel_str: String,
+    ext: String,
+    out_file: PathBuf,
+    cached_udoc: PathBuf,
+    cached_sidecar: PathBuf,
+    docs: Vec<unbound_yaml::Document>,
+    deps_opt: Option<Vec<unbound_yaml::Guid>>,
+}
+
+enum PreparedIosYamlDoc {
+    Hit(PackedYamlDocResult),
+    Miss(PendingIosYamlDoc),
+}
+
 #[allow(clippy::too_many_arguments)]
-fn pack_cached_yaml_doc<F>(
+fn prepare_cached_yaml_doc<F>(
     loader: &unbound_scene::DocumentLoader<F>,
     path: &Path,
     guid: &str,
@@ -2382,7 +2550,8 @@ fn pack_cached_yaml_doc<F>(
     models_out: &Path,
     model_umesh_hashes: &HashMap<String, String>,
     file_hash_memo: &FileHashMemo,
-) -> Result<Option<PackedYamlDocResult>>
+    validate_fp: Option<&str>,
+) -> Result<Option<PreparedIosYamlDoc>>
 where
     F: Fn(unbound_yaml::Guid) -> Option<PathBuf> + Send + Sync,
 {
@@ -2404,6 +2573,8 @@ where
     key_hasher.update(guid.as_bytes());
     key_hasher.update(b"\0");
     key_hasher.update(src_hash.as_bytes());
+    key_hasher.update(b"\0");
+    key_hasher.update(validate_fp.unwrap_or("").as_bytes());
     let cache_key = key_hasher.finalize().to_hex().to_string();
 
     let cached_udoc = doc_cache_dir.join(format!("{cache_key}.udoc"));
@@ -2439,14 +2610,14 @@ where
                 false
             };
             if cache_valid {
-                return Ok(Some(PackedYamlDocResult {
+                return Ok(Some(PreparedIosYamlDoc::Hit(PackedYamlDocResult {
                     main_file_id: sidecar.main_file_id,
                     main_name: sidecar.main_name,
                     serialize_reference_types: sidecar.serialize_reference_types,
                     material_meta: sidecar.material_meta,
                     is_lighting_data: sidecar.is_lighting_data,
                     cache_hit: true,
-                }));
+                })));
             }
         }
     }
@@ -2467,31 +2638,51 @@ where
         }
     };
 
-    let (main_file_id, main_name) = if ext == "prefab" {
-        extract_prefab_root_info(rel_str, &docs)
+    Ok(Some(PreparedIosYamlDoc::Miss(PendingIosYamlDoc {
+        path: path.to_path_buf(),
+        rel_str: rel_str.to_string(),
+        ext: ext.to_string(),
+        out_file: out_file.to_path_buf(),
+        cached_udoc,
+        cached_sidecar,
+        docs,
+        deps_opt,
+    })))
+}
+
+fn finalize_cached_yaml_doc(
+    pending: PendingIosYamlDoc,
+    guid_map: &BTreeMap<String, PathBuf>,
+    alias_to_primary_guid: &HashMap<String, String>,
+    models_out: &Path,
+    model_umesh_hashes: &HashMap<String, String>,
+    file_hash_memo: &FileHashMemo,
+) -> Result<PackedYamlDocResult> {
+    let (main_file_id, main_name) = if pending.ext == "prefab" {
+        extract_prefab_root_info(&pending.rel_str, &pending.docs)
     } else {
         (0, None)
     };
 
-    let material_meta = if ext == "mat" {
-        parse_unity_material(path).ok()
+    let material_meta = if pending.ext == "mat" {
+        parse_unity_material(&pending.path).ok()
     } else {
         None
     };
 
-    let is_lighting_data = ext == "asset" && is_lighting_or_probes_doc(&docs);
+    let is_lighting_data = pending.ext == "asset" && is_lighting_or_probes_doc(&pending.docs);
 
     let mut sr_set = BTreeSet::new();
-    if ext != "mat" {
-        collect_serialize_reference_types(&docs, &mut sr_set);
+    if pending.ext != "mat" {
+        collect_serialize_reference_types(&pending.docs, &mut sr_set);
     }
     let serialize_reference_types: Vec<(String, String)> = sr_set.into_iter().collect();
 
-    let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&docs))?;
+    let bin = unbound_bundle::udoc::encode(&unbound_scene::encode_documents(&pending.docs))?;
     let udoc_blake3 = blake3_hex(&bin);
-    let _ = write_bytes_if_changed(out_file, &bin)?;
+    let _ = write_bytes_if_changed(&pending.out_file, &bin)?;
 
-    if let Some(raw_deps) = deps_opt {
+    if let Some(raw_deps) = pending.deps_opt {
         let mut dep_guids: BTreeSet<String> = BTreeSet::new();
         for g in raw_deps {
             dep_guids.insert(g.to_string().to_ascii_lowercase());
@@ -2521,19 +2712,19 @@ where
             is_lighting_data,
         };
         if let Ok(sidecar_json) = serde_json::to_string(&sidecar) {
-            let _ = write_file_atomic(&cached_udoc, &bin);
-            let _ = write_file_atomic(&cached_sidecar, sidecar_json.as_bytes());
+            let _ = write_file_atomic(&pending.cached_udoc, &bin);
+            let _ = write_file_atomic(&pending.cached_sidecar, sidecar_json.as_bytes());
         }
     }
 
-    Ok(Some(PackedYamlDocResult {
+    Ok(PackedYamlDocResult {
         main_file_id,
         main_name,
         serialize_reference_types,
         material_meta,
         is_lighting_data,
         cache_hit: false,
-    }))
+    })
 }
 
 fn is_valid_unity_guid(s: &str) -> bool {

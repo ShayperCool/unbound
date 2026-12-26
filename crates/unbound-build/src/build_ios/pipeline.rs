@@ -460,56 +460,109 @@ pub(crate) fn generate_ios_xcode_project(
     prune_directory_to_expected(&raw_dst, &expected_raw_files, true)?;
 
     let (asset_summary, mut res_index) = if !args.skip_scripts {
-        let mut import_scripted = |reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest]| -> Result<BTreeMap<String, (i64, String)>> {
-            if reqs.is_empty() {
-                return Ok(BTreeMap::new());
+        struct PipelineIosEditorHooks<'a, 'rt> {
+            project: &'a Project,
+            ios_sdk: String,
+            validate_fp: Option<String>,
+            managed_runtime: &'a mut crate::execute_method::RuntimeHandle<'rt>,
+            editor_domain_prepared: &'a mut bool,
+        }
+        impl crate::build_ios_assets::IosEditorBuildHooks for PipelineIosEditorHooks<'_, '_> {
+            fn import_scripted(
+                &mut self,
+                reqs: &[crate::build_ios_assets::ScriptedIosAssetRequest],
+            ) -> Result<BTreeMap<String, (i64, String)>> {
+                if reqs.is_empty() {
+                    return Ok(BTreeMap::new());
+                }
+                if !*self.editor_domain_prepared
+                    && let crate::execute_method::RuntimeHandle::Owned(owned_slot) =
+                        self.managed_runtime
+                {
+                    let prep = crate::build_callbacks::prepare_editor_build_callbacks(
+                        self.project,
+                        "iOS",
+                        Some(self.ios_sdk.as_str()),
+                        &[],
+                        true,
+                        false,
+                        false,
+                        owned_slot,
+                    )?;
+                    *self.editor_domain_prepared = prep.editor_domain_loaded;
+                }
+                let Some(runtime) = self
+                    .managed_runtime
+                    .as_ref()
+                    .filter(|_| *self.editor_domain_prepared)
+                else {
+                    return Ok(BTreeMap::new());
+                };
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct ImportedItem {
+                    guid: String,
+                    main_file_id: i64,
+                    yaml: String,
+                }
+                #[derive(Deserialize)]
+                struct Resp {
+                    #[serde(default)]
+                    assets: Vec<ImportedItem>,
+                }
+                let resp: Resp =
+                    runtime.call("import-scripted-assets", &json!({ "assets": reqs }))?;
+                let mut out = BTreeMap::new();
+                for item in resp.assets {
+                    out.insert(
+                        item.guid.to_ascii_lowercase(),
+                        (item.main_file_id, item.yaml),
+                    );
+                }
+                if !out.is_empty() {
+                    println!("Imported {} ScriptedImporter asset(s) for iOS", out.len());
+                }
+                Ok(out)
             }
-            if !editor_domain_prepared
-                && let crate::execute_method::RuntimeHandle::Owned(owned_slot) = &mut managed_runtime
-            {
-                let prep = crate::build_callbacks::prepare_editor_build_callbacks(
-                    &project,
+
+            fn validate_scripts_fingerprint(&self) -> Option<&str> {
+                self.validate_fp.as_deref()
+            }
+
+            fn validate_documents(
+                &mut self,
+                scratch_dir: &Path,
+                candidates: &mut [crate::pack::validate::ValidationCandidate<'_>],
+            ) -> Result<usize> {
+                crate::pack::validate::validate_documents_batch(
+                    self.project,
                     "iOS",
-                    Some(sdk.unity_sdk_version()),
-                    &[],
-                    true,
+                    Some(self.ios_sdk.as_str()),
                     false,
-                    false,
-                    owned_slot,
-                )?;
-                editor_domain_prepared = prep.editor_domain_loaded;
+                    self.validate_fp.as_deref(),
+                    scratch_dir,
+                    self.managed_runtime,
+                    self.editor_domain_prepared,
+                    candidates,
+                )
             }
-            let Some(runtime) = managed_runtime.as_ref().filter(|_| editor_domain_prepared) else {
-                return Ok(BTreeMap::new());
-            };
-            #[derive(Deserialize)]
-            #[serde(rename_all = "camelCase")]
-            struct ImportedItem {
-                guid: String,
-                main_file_id: i64,
-                yaml: String,
-            }
-            #[derive(Deserialize)]
-            struct Resp {
-                #[serde(default)]
-                assets: Vec<ImportedItem>,
-            }
-            let resp: Resp = runtime.call("import-scripted-assets", &json!({ "assets": reqs }))?;
-            let mut out = BTreeMap::new();
-            for item in resp.assets {
-                out.insert(item.guid.to_ascii_lowercase(), (item.main_file_id, item.yaml));
-            }
-            if !out.is_empty() {
-                println!("Imported {} ScriptedImporter asset(s) for iOS", out.len());
-            }
-            Ok(out)
+        }
+
+        let validate_fp =
+            crate::pack::validate::compute_on_validate_scripts_fingerprint(&project, "iOS");
+        let mut hooks = PipelineIosEditorHooks {
+            project: &project,
+            ios_sdk: sdk.unity_sdk_version().to_string(),
+            validate_fp,
+            managed_runtime: &mut managed_runtime,
+            editor_domain_prepared: &mut editor_domain_prepared,
         };
         crate::build_ios_assets::pack_ios_assets_incremental(
             &project,
             &unbound_data_dir,
             &args.scenes,
             &post_preprocess_preloaded_assets,
-            Some(&mut import_scripted),
+            Some(&mut hooks),
             false,
         )?
     } else {

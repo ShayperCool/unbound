@@ -46,6 +46,19 @@ namespace Unbound.Runtime
 
         static readonly ConcurrentDictionary<Type, System.Reflection.MethodInfo> s_OnValidate = new ConcurrentDictionary<Type, System.Reflection.MethodInfo>();
 
+        /// <summary>Whether <paramref name="type"/> (or any base class) declares a parameterless
+        /// <c>OnValidate</c> callback on a concrete <see cref="MonoBehaviour"/> or
+        /// <see cref="ScriptableObject"/>.</summary>
+        internal static bool HasOnValidate(Type type)
+        {
+            if (type == null || type.IsAbstract || type.IsGenericTypeDefinition) return false;
+            if (typeof(MonoBehaviour).IsAssignableFrom(type))
+                return For(type).OnValidate != null;
+            if (typeof(ScriptableObject).IsAssignableFrom(type))
+                return s_OnValidate.GetOrAdd(type, t => Find(t, "OnValidate", Type.EmptyTypes)) != null;
+            return false;
+        }
+
         /// <summary>Calls OnValidate, as the Editor does on a loaded asset's behaviours and scriptable
         /// objects and on an added component (after its OnEnable): measured in
         /// tests/projects/lifecycle. Unity documents OnValidate as Editor-only

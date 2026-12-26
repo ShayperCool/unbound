@@ -1076,6 +1076,22 @@ pub(crate) fn build_desktop_with_runtime(
         &mut pack_result.assets,
         Some(&mut sync),
     )?;
+    let on_validate_fp = (!args.skip_scripts)
+        .then(|| {
+            crate::pack::validate::compute_on_validate_scripts_fingerprint(
+                &project,
+                callback_platform,
+            )
+        })
+        .flatten();
+    let mut desktop_doc_validate_ctx = DesktopDocValidateCtx {
+        project: &project,
+        platform: callback_platform,
+        skip_scripts: args.skip_scripts,
+        scripts_fingerprint: on_validate_fp.as_deref(),
+        managed_runtime: &mut managed_runtime,
+        editor_domain_prepared: &mut editor_domain_prepared,
+    };
     bake_desktop_yaml_documents_inner(
         &asset_db,
         &paths.data_dir,
@@ -1085,6 +1101,7 @@ pub(crate) fn build_desktop_with_runtime(
         &mut pack_result.scenes,
         &mut pack_result.assets,
         Some(&mut sync),
+        Some(&mut desktop_doc_validate_ctx),
     )?;
     bake_desktop_textures_inner(
         &project,
@@ -3142,6 +3159,15 @@ fn append_compat_desktop_asset_aliases(
     assets.extend(additions);
 }
 
+struct DesktopDocValidateCtx<'a, 'rt> {
+    project: &'a Project,
+    platform: &'a str,
+    skip_scripts: bool,
+    scripts_fingerprint: Option<&'a str>,
+    managed_runtime: &'a mut crate::execute_method::RuntimeHandle<'rt>,
+    editor_domain_prepared: &'a mut bool,
+}
+
 #[cfg(test)]
 fn bake_desktop_yaml_documents(
     asset_db: &unbound_project::AssetDb,
@@ -3160,6 +3186,7 @@ fn bake_desktop_yaml_documents(
         packed_scenes,
         assets,
         None,
+        None,
     )
 }
 
@@ -3173,6 +3200,7 @@ fn bake_desktop_yaml_documents_inner(
     packed_scenes: &mut [DesktopPackedScene],
     assets: &mut [DesktopPackedAsset],
     mut sync: Option<&mut BundleSyncSession>,
+    mut validate_ctx: Option<&mut DesktopDocValidateCtx<'_, '_>>,
 ) -> Result<()> {
     let mut by_guid: HashMap<Guid, PathBuf> = HashMap::with_capacity(assets.len());
     for entry in assets.iter() {
@@ -3303,6 +3331,11 @@ fn bake_desktop_yaml_documents_inner(
         prefab_root_name: Option<String>,
     }
 
+    let validate_fp: Option<String> = validate_ctx
+        .as_deref()
+        .and_then(|ctx| ctx.scripts_fingerprint.map(str::to_owned));
+    let validate_fp_ref = validate_fp.as_deref().unwrap_or("");
+
     let make_src_key = |tag: &str, unity_path: &str, src_hash: &str| -> String {
         let mut h = blake3::Hasher::new();
         h.update(&DESKTOP_UDOC_CACHE_VERSION.to_le_bytes());
@@ -3313,6 +3346,8 @@ fn bake_desktop_yaml_documents_inner(
         h.update(unity_path.as_bytes());
         h.update(b"\0");
         h.update(src_hash.as_bytes());
+        h.update(b"\0");
+        h.update(validate_fp_ref.as_bytes());
         h.finalize().to_hex().to_string()
     };
 
@@ -3332,10 +3367,38 @@ fn bake_desktop_yaml_documents_inner(
 
     let cached_udoc_hits = AtomicUsize::new(0);
 
-    // 1. Pre-flatten and encode scenes into `.udoc` while all `.prefab` YAML sources are still present.
-    let scene_results: Vec<Option<BakedSceneResult>> = scene_sources
+    struct PendingDesktopScene {
+        idx: usize,
+        guid: String,
+        unity_path: String,
+        old_pack: String,
+        new_pack: String,
+        cache_info: Option<(String, PathBuf)>,
+        docs: Vec<unbound_yaml::Document>,
+        dep_guids: Vec<Guid>,
+        deps_tracked: bool,
+    }
+
+    enum DesktopScenePhase1 {
+        Done(Option<BakedSceneResult>),
+        Pending(PendingDesktopScene),
+    }
+
+    let scene_guids: Vec<String> = scene_sources
+        .iter()
+        .map(|(_, unity_path, _, _)| {
+            asset_db
+                .by_path(unity_path)
+                .map(|a| a.guid.to_string().to_ascii_lowercase())
+                .unwrap_or_default()
+        })
+        .collect();
+
+    // 1. Pre-flatten scenes while all `.prefab` YAML sources are still present.
+    let mut scene_phase1: Vec<DesktopScenePhase1> = scene_sources
         .into_par_iter()
-        .map(|(idx, unity_path, old_pack, src)| {
+        .zip(scene_guids.into_par_iter())
+        .map(|((idx, unity_path, old_pack, src), guid)| {
             let new_pack = format!("{old_pack}.udoc");
             let cache_info = udoc_cache_dir.and_then(|dir| {
                 let src_hash = file_hashes.get(&src)?;
@@ -3351,9 +3414,9 @@ fn bake_desktop_yaml_documents_inner(
             {
                 cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
                 if header.is_empty_skip || header.is_lighting_skip {
-                    return None;
+                    return DesktopScenePhase1::Done(None);
                 }
-                return Some(BakedSceneResult {
+                return DesktopScenePhase1::Done(Some(BakedSceneResult {
                     idx,
                     old_pack,
                     new_pack,
@@ -3362,7 +3425,7 @@ fn bake_desktop_yaml_documents_inner(
                         cache_file: cache_file.clone(),
                         payload_offset,
                     },
-                });
+                }));
             }
 
             let (docs, dep_guids, deps_tracked) = match load_documents_with_fallback(&loader, &src)
@@ -3388,47 +3451,52 @@ fn bake_desktop_yaml_documents_inner(
                             let _ = write_bytes_atomic(cache_file, &entry);
                         }
                     }
-                    return None;
+                    return DesktopScenePhase1::Done(None);
                 }
-                DocumentLoadOutcome::Unavailable => return None,
+                DocumentLoadOutcome::Unavailable => return DesktopScenePhase1::Done(None),
             };
-            let encoded =
-                unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
-                    .ok()?;
-            let input_key = if deps_tracked && let Some((ref src_key, ref cache_file)) = cache_info
-            {
-                let header = UdocCacheHeader {
-                    format_version: DESKTOP_UDOC_CACHE_VERSION,
-                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                    is_lighting_skip: false,
-                    is_empty_skip: false,
-                    prefab_root_id: 0,
-                    prefab_root_name: None,
-                    deps: build_sorted_deps(&dep_guids),
-                };
-                let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
-                if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
-                    let _ = write_bytes_atomic(cache_file, &entry);
-                }
-                key
-            } else {
-                None
-            };
-            Some(BakedSceneResult {
+            DesktopScenePhase1::Pending(PendingDesktopScene {
                 idx,
+                guid,
+                unity_path,
                 old_pack,
                 new_pack,
-                input_key,
-                payload: UdocPayloadSource::Fresh(encoded),
+                cache_info,
+                docs,
+                dep_guids,
+                deps_tracked,
             })
         })
         .collect();
 
-    // 2. Pre-flatten and encode YAML assets and prefabs in parallel.
-    let asset_results: Vec<Option<BakedAssetResult>> = asset_jobs
+    struct PendingDesktopAsset {
+        idx: usize,
+        kind: String,
+        guid: String,
+        unity_path: String,
+        old_pack: String,
+        new_pack: String,
+        cache_info: Option<(String, PathBuf)>,
+        docs: Vec<unbound_yaml::Document>,
+        dep_guids: Vec<Guid>,
+        deps_tracked: bool,
+    }
+
+    enum DesktopAssetPhase1 {
+        Done(Option<BakedAssetResult>),
+        Pending(PendingDesktopAsset),
+    }
+
+    let asset_guids: Vec<String> = asset_jobs
+        .iter()
+        .map(|(idx, _, _, _, _)| assets[*idx].guid.to_ascii_lowercase())
+        .collect();
+
+    // 2. Pre-flatten YAML assets and prefabs in parallel.
+    let mut asset_phase1: Vec<DesktopAssetPhase1> = asset_jobs
         .into_par_iter()
-        .map(|(idx, kind, unity_path, old_pack, src)| {
+        .zip(asset_guids.into_par_iter())
+        .map(|((idx, kind, unity_path, old_pack, src), guid)| {
             let new_pack = format!("{old_pack}.udoc");
             let cache_info = udoc_cache_dir.and_then(|dir| {
                 let src_hash = file_hashes.get(&src)?;
@@ -3444,9 +3512,9 @@ fn bake_desktop_yaml_documents_inner(
             {
                 cached_udoc_hits.fetch_add(1, Ordering::Relaxed);
                 if header.is_empty_skip || header.is_lighting_skip {
-                    return None;
+                    return DesktopAssetPhase1::Done(None);
                 }
-                return Some(BakedAssetResult {
+                return DesktopAssetPhase1::Done(Some(BakedAssetResult {
                     idx,
                     old_pack,
                     new_pack,
@@ -3457,7 +3525,7 @@ fn bake_desktop_yaml_documents_inner(
                     },
                     prefab_root_id: header.prefab_root_id,
                     prefab_root_name: header.prefab_root_name,
-                });
+                }));
             }
 
             let (docs, dep_guids, deps_tracked) = match load_documents_with_fallback(&loader, &src)
@@ -3483,9 +3551,9 @@ fn bake_desktop_yaml_documents_inner(
                             let _ = write_bytes_atomic(cache_file, &entry);
                         }
                     }
-                    return None;
+                    return DesktopAssetPhase1::Done(None);
                 }
-                DocumentLoadOutcome::Unavailable => return None,
+                DocumentLoadOutcome::Unavailable => return DesktopAssetPhase1::Done(None),
             };
 
             // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML/binary so the
@@ -3506,46 +3574,149 @@ fn bake_desktop_yaml_documents_inner(
                         let _ = write_bytes_atomic(cache_file, &entry);
                     }
                 }
-                return None;
+                return DesktopAssetPhase1::Done(None);
             }
 
-            let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
-                extract_prefab_root_info(&unity_path, &docs)
-            } else {
-                (0, None)
-            };
-            let encoded =
-                unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&docs))
-                    .ok()?;
-            let input_key = if deps_tracked && let Some((ref src_key, ref cache_file)) = cache_info
-            {
-                let header = UdocCacheHeader {
-                    format_version: DESKTOP_UDOC_CACHE_VERSION,
-                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                    is_lighting_skip: false,
-                    is_empty_skip: false,
-                    prefab_root_id,
-                    prefab_root_name: prefab_root_name.clone(),
-                    deps: build_sorted_deps(&dep_guids),
-                };
-                let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
-                if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
-                    let _ = write_bytes_atomic(cache_file, &entry);
-                }
-                key
-            } else {
-                None
-            };
-            Some(BakedAssetResult {
+            DesktopAssetPhase1::Pending(PendingDesktopAsset {
                 idx,
+                kind,
+                guid,
+                unity_path,
                 old_pack,
                 new_pack,
-                input_key,
-                payload: UdocPayloadSource::Fresh(encoded),
-                prefab_root_id,
-                prefab_root_name,
+                cache_info,
+                docs,
+                dep_guids,
+                deps_tracked,
             })
+        })
+        .collect();
+
+    // 2b. Run batched Editor-domain OnValidate() across all cache-missed scenes, prefabs, and
+    //     ScriptableObject assets before binary `.udoc` encoding.
+    if let Some(ctx) = validate_ctx.as_deref_mut() {
+        let mut candidates: Vec<crate::pack::validate::ValidationCandidate<'_>> = Vec::new();
+        for item in &mut scene_phase1 {
+            if let DesktopScenePhase1::Pending(p) = item {
+                candidates.push(crate::pack::validate::ValidationCandidate {
+                    kind: "scene",
+                    guid: p.guid.clone(),
+                    unity_path: p.unity_path.clone(),
+                    docs: &mut p.docs,
+                });
+            }
+        }
+        for item in &mut asset_phase1 {
+            if let DesktopAssetPhase1::Pending(p) = item {
+                let kind = if p.kind == "prefab" { "prefab" } else { "yaml" };
+                candidates.push(crate::pack::validate::ValidationCandidate {
+                    kind,
+                    guid: p.guid.clone(),
+                    unity_path: p.unity_path.clone(),
+                    docs: &mut p.docs,
+                });
+            }
+        }
+        let fallback_scratch = std::env::temp_dir();
+        let scratch_dir = udoc_cache_dir.unwrap_or(&fallback_scratch);
+        let _ = crate::pack::validate::validate_documents_batch(
+            ctx.project,
+            ctx.platform,
+            None,
+            ctx.skip_scripts,
+            ctx.scripts_fingerprint,
+            scratch_dir,
+            ctx.managed_runtime,
+            ctx.editor_domain_prepared,
+            &mut candidates,
+        )?;
+    }
+
+    // 3. Encode and cache all newly baked scenes and YAML assets in parallel.
+    let scene_results: Vec<Option<BakedSceneResult>> = scene_phase1
+        .into_par_iter()
+        .map(|phase| match phase {
+            DesktopScenePhase1::Done(done) => done,
+            DesktopScenePhase1::Pending(p) => {
+                let encoded =
+                    unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&p.docs))
+                        .ok()?;
+                let input_key = if p.deps_tracked
+                    && let Some((ref src_key, ref cache_file)) = p.cache_info
+                {
+                    let header = UdocCacheHeader {
+                        format_version: DESKTOP_UDOC_CACHE_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                        is_lighting_skip: false,
+                        is_empty_skip: false,
+                        prefab_root_id: 0,
+                        prefab_root_name: None,
+                        deps: build_sorted_deps(&p.dep_guids),
+                    };
+                    let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
+                    if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
+                        let _ = write_bytes_atomic(cache_file, &entry);
+                    }
+                    key
+                } else {
+                    None
+                };
+                Some(BakedSceneResult {
+                    idx: p.idx,
+                    old_pack: p.old_pack,
+                    new_pack: p.new_pack,
+                    input_key,
+                    payload: UdocPayloadSource::Fresh(encoded),
+                })
+            }
+        })
+        .collect();
+
+    let asset_results: Vec<Option<BakedAssetResult>> = asset_phase1
+        .into_par_iter()
+        .map(|phase| match phase {
+            DesktopAssetPhase1::Done(done) => done,
+            DesktopAssetPhase1::Pending(p) => {
+                let (prefab_root_id, prefab_root_name) = if p.kind == "prefab" {
+                    extract_prefab_root_info(&p.unity_path, &p.docs)
+                } else {
+                    (0, None)
+                };
+                let encoded =
+                    unbound_bundle::udoc::encode_compact(&unbound_scene::encode_documents(&p.docs))
+                        .ok()?;
+                let input_key = if p.deps_tracked
+                    && let Some((ref src_key, ref cache_file)) = p.cache_info
+                {
+                    let header = UdocCacheHeader {
+                        format_version: DESKTOP_UDOC_CACHE_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                        is_lighting_skip: false,
+                        is_empty_skip: false,
+                        prefab_root_id,
+                        prefab_root_name: prefab_root_name.clone(),
+                        deps: build_sorted_deps(&p.dep_guids),
+                    };
+                    let key = validate_udoc_deps_and_key(src_key, &header, &current_dep_hashes);
+                    if let Ok(entry) = encode_udoc_cache_entry(&header, &encoded) {
+                        let _ = write_bytes_atomic(cache_file, &entry);
+                    }
+                    key
+                } else {
+                    None
+                };
+                Some(BakedAssetResult {
+                    idx: p.idx,
+                    old_pack: p.old_pack,
+                    new_pack: p.new_pack,
+                    input_key,
+                    payload: UdocPayloadSource::Fresh(encoded),
+                    prefab_root_id,
+                    prefab_root_name,
+                })
+            }
         })
         .collect();
 

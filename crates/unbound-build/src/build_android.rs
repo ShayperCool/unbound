@@ -1439,16 +1439,30 @@ pub(crate) fn build_android_with_runtime(
         &mut staged_asset_sources,
     )?;
 
-    // 4a2b. Pre-flatten & binary-encode reachable YAML scenes, prefabs, materials, and `.asset`
-    //       files on the host into cached `UYB2` `.udoc` blobs with exact transitive dep tracking,
-    //       and collect every serialized Unity class ID for conservative managed module trimming.
-    let serialized_class_ids = bake_android_yaml_documents_incremental(
+    // 4a2b. Pre-flatten, run build-time Editor OnValidate() on cache-missed scenes/prefabs/assets,
+    //       and binary-encode reachable YAML documents on the host into cached `UYB2` `.udoc`
+    //       blobs with exact transitive dep tracking, collecting every serialized Unity class ID
+    //       for conservative managed module trimming.
+    let on_validate_fp = (!args.skip_scripts)
+        .then(|| {
+            crate::pack::validate::compute_on_validate_scripts_fingerprint(&project, "Android")
+        })
+        .flatten();
+    let mut doc_validate_ctx = AndroidDocValidateCtx {
+        project: &project,
+        skip_scripts: args.skip_scripts,
+        scripts_fingerprint: on_validate_fp.as_deref(),
+        managed_runtime: &mut managed_runtime,
+        editor_domain_prepared: &mut editor_domain_prepared,
+    };
+    let serialized_class_ids = bake_android_yaml_documents_incremental_inner(
         &asset_db,
         &cache_dir,
         &mut packed_scenes,
         &mut packed_assets,
         &mut asset_index,
         &mut staged_asset_sources,
+        Some(&mut doc_validate_ctx),
     )?;
 
     // 4a3. Compress eligible packed textures on host into cached GPU-ready `.utex` containers.
@@ -4862,14 +4876,21 @@ fn compute_android_model_db_fingerprint(db: &unbound_project::AssetDb) -> [u8; 3
 }
 
 /// Computes the Android `.udoc` cache key, folding the `unbound-scene`/`unbound-yaml` producer
-/// identity with length-framing so scene/YAML flattener code changes invalidate cached `.udoc`s.
-fn android_udoc_cache_key(kind: &str, unity_path: &str, source_hash: &str) -> String {
+/// identity and build-time `OnValidate` scripts fingerprint with length-framing so scene/YAML
+/// flattener or `OnValidate` script changes invalidate cached `.udoc`s.
+fn android_udoc_cache_key(
+    kind: &str,
+    unity_path: &str,
+    source_hash: &str,
+    validate_fp: Option<&str>,
+) -> String {
     let mut h = blake3::Hasher::new();
     hash_len_prefixed(
         &mut h,
         unbound_runtime::shader_declarations::YAML_SCENE_IDENTITY.as_bytes(),
     );
     hash_len_prefixed(&mut h, source_hash.as_bytes());
+    hash_len_prefixed(&mut h, validate_fp.unwrap_or("").as_bytes());
     let composite_source = h.finalize().to_hex().to_string();
     android_incremental::udoc_cache_key(kind, unity_path, &composite_source)
 }
@@ -5109,6 +5130,15 @@ fn append_compat_asset_index_aliases(
 /// Returns the deduplicated set of serialized Unity `class_id`s across all reachable scenes,
 /// prefabs, and YAML assets (both cached `.udoc` hits and raw/unbaked YAML files) so managed
 /// module trimming always preserves every module required by serialized objects.
+struct AndroidDocValidateCtx<'a, 'rt> {
+    project: &'a Project,
+    skip_scripts: bool,
+    scripts_fingerprint: Option<&'a str>,
+    managed_runtime: &'a mut crate::execute_method::RuntimeHandle<'rt>,
+    editor_domain_prepared: &'a mut bool,
+}
+
+#[cfg(test)]
 fn bake_android_yaml_documents_incremental(
     asset_db: &unbound_project::AssetDb,
     cache_dir: &Path,
@@ -5116,6 +5146,26 @@ fn bake_android_yaml_documents_incremental(
     packed_assets: &mut Vec<String>,
     asset_index: &mut [PackedAssetEntry],
     staged_asset_sources: &mut BTreeMap<String, PathBuf>,
+) -> Result<BTreeSet<i32>> {
+    bake_android_yaml_documents_incremental_inner(
+        asset_db,
+        cache_dir,
+        packed_scenes,
+        packed_assets,
+        asset_index,
+        staged_asset_sources,
+        None,
+    )
+}
+
+fn bake_android_yaml_documents_incremental_inner(
+    asset_db: &unbound_project::AssetDb,
+    cache_dir: &Path,
+    packed_scenes: &mut [PackedScene],
+    packed_assets: &mut Vec<String>,
+    asset_index: &mut [PackedAssetEntry],
+    staged_asset_sources: &mut BTreeMap<String, PathBuf>,
+    mut validate_ctx: Option<&mut AndroidDocValidateCtx<'_, '_>>,
 ) -> Result<BTreeSet<i32>> {
     use rayon::prelude::*;
     use std::collections::HashMap;
@@ -5137,6 +5187,11 @@ fn bake_android_yaml_documents_incremental(
         }
         set.into_iter().collect()
     }
+
+    let validate_fp: Option<String> = validate_ctx
+        .as_deref()
+        .and_then(|ctx| ctx.scripts_fingerprint.map(str::to_owned));
+    let validate_fp_ref = validate_fp.as_deref();
 
     let udoc_cache_dir = cache_dir.join("udoc");
     fs::create_dir_all(&udoc_cache_dir)?;
@@ -5194,13 +5249,23 @@ fn bake_android_yaml_documents_incremental(
 
     let cached_hits = AtomicUsize::new(0);
 
-    // 1. Pre-flatten & encode scenes (cache-checked by source hash + transitive GUID deps).
-    let scene_jobs: Vec<(usize, String, String, PathBuf)> = packed_scenes
+    // 1. Pre-flatten scenes (cache-checked by source hash + transitive GUID deps + OnValidate fp).
+    let scene_jobs: Vec<(usize, String, String, String, PathBuf)> = packed_scenes
         .iter()
         .enumerate()
         .filter_map(|(idx, scene)| {
             let src = staged_asset_sources.get(&scene.pack_path)?.clone();
-            Some((idx, scene.unity_path.clone(), scene.pack_path.clone(), src))
+            let guid = asset_db
+                .by_path(&scene.unity_path)
+                .map(|a| a.guid.to_string().to_ascii_lowercase())
+                .unwrap_or_default();
+            Some((
+                idx,
+                guid,
+                scene.unity_path.clone(),
+                scene.pack_path.clone(),
+                src,
+            ))
         })
         .collect();
 
@@ -5209,16 +5274,33 @@ fn bake_android_yaml_documents_incremental(
         class_ids: Vec<i32>,
     }
 
-    let scene_results: Vec<BakedSceneResult> = scene_jobs
+    struct PendingSceneBake {
+        idx: usize,
+        guid: String,
+        unity_path: String,
+        old_pack: String,
+        key: String,
+        udoc_path: PathBuf,
+        docs: Vec<unbound_yaml::Document>,
+        deps: Vec<(String, Option<String>)>,
+        cacheable: bool,
+    }
+
+    enum ScenePhase1 {
+        Done(BakedSceneResult),
+        Pending(PendingSceneBake),
+    }
+
+    let mut scene_phase1: Vec<ScenePhase1> = scene_jobs
         .into_par_iter()
-        .map(|(idx, unity_path, old_pack, src)| {
+        .map(|(idx, guid, unity_path, old_pack, src)| {
             let Ok(source_hash) = android_incremental::hash_file_blake3(&src) else {
-                return BakedSceneResult {
+                return ScenePhase1::Done(BakedSceneResult {
                     baked: None,
                     class_ids: scan_raw_yaml_file_class_ids(&src),
-                };
+                });
             };
-            let key = android_udoc_cache_key("scene", &unity_path, &source_hash);
+            let key = android_udoc_cache_key("scene", &unity_path, &source_hash, validate_fp_ref);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
                 &udoc_cache_dir,
@@ -5230,10 +5312,10 @@ fn bake_android_yaml_documents_incremental(
                     .meta
                     .produced_udoc
                     .then(|| (idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path));
-                return BakedSceneResult {
+                return ScenePhase1::Done(BakedSceneResult {
                     baked,
                     class_ids: hit.meta.class_ids,
-                };
+                });
             }
             let DocumentLoadOutcome::Loaded {
                 docs,
@@ -5241,79 +5323,34 @@ fn bake_android_yaml_documents_incremental(
                 deps_tracked: cacheable,
             } = load_documents_with_fallback(&loader, &src)
             else {
-                return BakedSceneResult {
+                return ScenePhase1::Done(BakedSceneResult {
                     baked: None,
                     class_ids: scan_raw_yaml_file_class_ids(&src),
-                };
+                });
             };
-            let class_ids = collect_doc_class_ids(&docs);
-            let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
-                unbound_scene::encode_documents(&docs),
-            ) else {
-                return BakedSceneResult {
-                    baked: None,
-                    class_ids,
-                };
-            };
-            if cacheable {
-                let mut deps: Vec<(String, Option<String>)> = dep_guids
-                    .into_iter()
-                    .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
-                    .collect();
-                deps.sort_by(|a, b| a.0.cmp(&b.0));
-                deps.dedup_by(|a, b| a.0 == b.0);
-                let meta = UdocCacheEntryMeta {
-                    format_version: UDOC_CACHE_FORMAT_VERSION,
-                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                    deps,
-                    produced_udoc: true,
-                    udoc_hash: None,
-                    prefab_root_id: 0,
-                    prefab_root_name: None,
-                    class_ids: class_ids.clone(),
-                };
-                if android_incremental::store_udoc_cache_entry(
-                    &udoc_cache_dir,
-                    &key,
-                    &meta,
-                    Some(&encoded),
-                )
-                .is_err()
-                {
-                    return BakedSceneResult {
-                        baked: None,
-                        class_ids,
-                    };
-                }
-                BakedSceneResult {
-                    baked: Some((idx, old_pack.clone(), format!("{old_pack}.udoc"), udoc_path)),
-                    class_ids,
-                }
-            } else {
-                let uncached_path = udoc_cache_dir.join(format!("uncached-{key}.udoc"));
-                if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
-                    return BakedSceneResult {
-                        baked: None,
-                        class_ids,
-                    };
-                }
-                BakedSceneResult {
-                    baked: Some((
-                        idx,
-                        old_pack.clone(),
-                        format!("{old_pack}.udoc"),
-                        uncached_path,
-                    )),
-                    class_ids,
-                }
-            }
+            let mut deps: Vec<(String, Option<String>)> = dep_guids
+                .into_iter()
+                .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
+                .collect();
+            deps.sort_by(|a, b| a.0.cmp(&b.0));
+            deps.dedup_by(|a, b| a.0 == b.0);
+            ScenePhase1::Pending(PendingSceneBake {
+                idx,
+                guid,
+                unity_path,
+                old_pack,
+                key,
+                udoc_path,
+                docs,
+                deps,
+                cacheable,
+            })
         })
         .collect();
 
-    // 2. Pre-flatten & encode YAML assets and prefabs in parallel, also scanning any raw
+    // 2. Pre-flatten YAML assets and prefabs in parallel, also scanning any raw
     //    StreamingAssets YAML files for serialized class IDs without baking them.
-    let mut asset_jobs: Vec<(usize, String, String, String, PathBuf)> = Vec::new();
+    let mut asset_jobs: Vec<(usize, String, String, String, String, PathBuf)> = Vec::new();
     let mut unbaked_yaml_paths: Vec<PathBuf> = Vec::new();
     for (idx, entry) in asset_index.iter().enumerate() {
         if !matches!(entry.kind.as_str(), "yaml" | "prefab") {
@@ -5337,6 +5374,7 @@ fn bake_android_yaml_documents_incremental(
         asset_jobs.push((
             idx,
             entry.kind.clone(),
+            entry.guid.to_ascii_lowercase(),
             entry.unity_path.clone(),
             entry.pack_path.clone(),
             src,
@@ -5357,20 +5395,38 @@ fn bake_android_yaml_documents_incremental(
         class_ids: Vec<i32>,
     }
 
-    let asset_results: Vec<AssetBakeOutcome> = asset_jobs
+    struct PendingAssetBake {
+        idx: usize,
+        kind: String,
+        guid: String,
+        unity_path: String,
+        old_pack: String,
+        key: String,
+        udoc_path: PathBuf,
+        docs: Vec<unbound_yaml::Document>,
+        deps: Vec<(String, Option<String>)>,
+        cacheable: bool,
+    }
+
+    enum AssetPhase1 {
+        Done(AssetBakeOutcome),
+        Pending(PendingAssetBake),
+    }
+
+    let mut asset_phase1: Vec<AssetPhase1> = asset_jobs
         .into_par_iter()
-        .map(|(idx, kind, unity_path, old_pack, src)| {
+        .map(|(idx, kind, guid, unity_path, old_pack, src)| {
             let Some(source_hash) = path_hashes
                 .get(&src)
                 .cloned()
                 .or_else(|| android_incremental::hash_file_blake3(&src).ok())
             else {
-                return AssetBakeOutcome {
+                return AssetPhase1::Done(AssetBakeOutcome {
                     baked: None,
                     class_ids: scan_raw_yaml_file_class_ids(&src),
-                };
+                });
             };
-            let key = android_udoc_cache_key(&kind, &unity_path, &source_hash);
+            let key = android_udoc_cache_key(&kind, &unity_path, &source_hash, validate_fp_ref);
             let udoc_path = udoc_cache_dir.join(format!("{key}.udoc"));
             if let Some(hit) = android_incremental::load_udoc_cache_hit(
                 &udoc_cache_dir,
@@ -5386,10 +5442,10 @@ fn bake_android_yaml_documents_incremental(
                     prefab_root_id: hit.meta.prefab_root_id,
                     prefab_root_name: hit.meta.prefab_root_name,
                 });
-                return AssetBakeOutcome {
+                return AssetPhase1::Done(AssetBakeOutcome {
                     baked,
                     class_ids: hit.meta.class_ids,
-                };
+                });
             }
 
             let DocumentLoadOutcome::Loaded {
@@ -5398,12 +5454,11 @@ fn bake_android_yaml_documents_incremental(
                 deps_tracked: cacheable,
             } = load_documents_with_fallback(&loader, &src)
             else {
-                return AssetBakeOutcome {
+                return AssetPhase1::Done(AssetBakeOutcome {
                     baked: None,
                     class_ids: scan_raw_yaml_file_class_ids(&src),
-                };
+                });
             };
-            let class_ids = collect_doc_class_ids(&docs);
             let mut deps: Vec<(String, Option<String>)> = dep_guids
                 .into_iter()
                 .map(|g| (g.to_string(), current_guid_hashes.get(&g).cloned()))
@@ -5414,6 +5469,7 @@ fn bake_android_yaml_documents_incremental(
             // Keep LightingDataAsset (1120) and LightProbes (258) as raw YAML so the
             // `lighting-data` native RPC can read them with the shared YAML/binary parser.
             if is_lighting_or_probes_doc(&docs) {
+                let class_ids = collect_doc_class_ids(&docs);
                 if cacheable {
                     let meta = UdocCacheEntryMeta {
                         format_version: UDOC_CACHE_FORMAT_VERSION,
@@ -5433,71 +5489,202 @@ fn bake_android_yaml_documents_incremental(
                         None,
                     );
                 }
-                return AssetBakeOutcome {
+                return AssetPhase1::Done(AssetBakeOutcome {
                     baked: None,
                     class_ids,
-                };
+                });
             }
 
-            let (prefab_root_id, prefab_root_name) = if kind == "prefab" {
-                extract_prefab_root_info(&unity_path, &docs)
-            } else {
-                (0, None)
-            };
-            let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
-                unbound_scene::encode_documents(&docs),
-            ) else {
-                return AssetBakeOutcome {
-                    baked: None,
+            AssetPhase1::Pending(PendingAssetBake {
+                idx,
+                kind,
+                guid,
+                unity_path,
+                old_pack,
+                key,
+                udoc_path,
+                docs,
+                deps,
+                cacheable,
+            })
+        })
+        .collect();
+
+    // 2b. Run batched Editor-domain OnValidate() across all cache-missed scenes, prefabs, and
+    //     ScriptableObject assets before binary `.udoc` encoding.
+    if let Some(ctx) = validate_ctx.as_deref_mut() {
+        let mut candidates: Vec<crate::pack::validate::ValidationCandidate<'_>> = Vec::new();
+        for item in &mut scene_phase1 {
+            if let ScenePhase1::Pending(p) = item {
+                candidates.push(crate::pack::validate::ValidationCandidate {
+                    kind: "scene",
+                    guid: p.guid.clone(),
+                    unity_path: p.unity_path.clone(),
+                    docs: &mut p.docs,
+                });
+            }
+        }
+        for item in &mut asset_phase1 {
+            if let AssetPhase1::Pending(p) = item {
+                let kind = if p.kind == "prefab" { "prefab" } else { "yaml" };
+                candidates.push(crate::pack::validate::ValidationCandidate {
+                    kind,
+                    guid: p.guid.clone(),
+                    unity_path: p.unity_path.clone(),
+                    docs: &mut p.docs,
+                });
+            }
+        }
+        let _ = crate::pack::validate::validate_documents_batch(
+            ctx.project,
+            "Android",
+            None,
+            ctx.skip_scripts,
+            ctx.scripts_fingerprint,
+            &udoc_cache_dir,
+            ctx.managed_runtime,
+            ctx.editor_domain_prepared,
+            &mut candidates,
+        )?;
+    }
+
+    // 3. Encode and cache all newly baked scenes and YAML assets in parallel.
+    let scene_results: Vec<BakedSceneResult> = scene_phase1
+        .into_par_iter()
+        .map(|phase| match phase {
+            ScenePhase1::Done(done) => done,
+            ScenePhase1::Pending(p) => {
+                let class_ids = collect_doc_class_ids(&p.docs);
+                let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
+                    unbound_scene::encode_documents(&p.docs),
+                ) else {
+                    return BakedSceneResult {
+                        baked: None,
+                        class_ids,
+                    };
+                };
+                if p.cacheable {
+                    let meta = UdocCacheEntryMeta {
+                        format_version: UDOC_CACHE_FORMAT_VERSION,
+                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        deps: p.deps,
+                        produced_udoc: true,
+                        udoc_hash: None,
+                        prefab_root_id: 0,
+                        prefab_root_name: None,
+                        class_ids: class_ids.clone(),
+                    };
+                    if android_incremental::store_udoc_cache_entry(
+                        &udoc_cache_dir,
+                        &p.key,
+                        &meta,
+                        Some(&encoded),
+                    )
+                    .is_err()
+                    {
+                        return BakedSceneResult {
+                            baked: None,
+                            class_ids,
+                        };
+                    }
+                    BakedSceneResult {
+                        baked: Some((
+                            p.idx,
+                            p.old_pack.clone(),
+                            format!("{}.udoc", p.old_pack),
+                            p.udoc_path,
+                        )),
+                        class_ids,
+                    }
+                } else {
+                    let uncached_path = udoc_cache_dir.join(format!("uncached-{}.udoc", p.key));
+                    if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
+                        return BakedSceneResult {
+                            baked: None,
+                            class_ids,
+                        };
+                    }
+                    BakedSceneResult {
+                        baked: Some((
+                            p.idx,
+                            p.old_pack.clone(),
+                            format!("{}.udoc", p.old_pack),
+                            uncached_path,
+                        )),
+                        class_ids,
+                    }
+                }
+            }
+        })
+        .collect();
+
+    let asset_results: Vec<AssetBakeOutcome> = asset_phase1
+        .into_par_iter()
+        .map(|phase| match phase {
+            AssetPhase1::Done(done) => done,
+            AssetPhase1::Pending(p) => {
+                let class_ids = collect_doc_class_ids(&p.docs);
+                let (prefab_root_id, prefab_root_name) = if p.kind == "prefab" {
+                    extract_prefab_root_info(&p.unity_path, &p.docs)
+                } else {
+                    (0, None)
+                };
+                let Ok(encoded) = unbound_bundle::udoc::encode_for_zip_archive_owned(
+                    unbound_scene::encode_documents(&p.docs),
+                ) else {
+                    return AssetBakeOutcome {
+                        baked: None,
+                        class_ids,
+                    };
+                };
+                let out_cache_path = if p.cacheable {
+                    let meta = UdocCacheEntryMeta {
+                        format_version: UDOC_CACHE_FORMAT_VERSION,
+                        udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
+                        binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
+                        deps: p.deps,
+                        produced_udoc: true,
+                        udoc_hash: None,
+                        prefab_root_id,
+                        prefab_root_name: prefab_root_name.clone(),
+                        class_ids: class_ids.clone(),
+                    };
+                    if android_incremental::store_udoc_cache_entry(
+                        &udoc_cache_dir,
+                        &p.key,
+                        &meta,
+                        Some(&encoded),
+                    )
+                    .is_err()
+                    {
+                        return AssetBakeOutcome {
+                            baked: None,
+                            class_ids,
+                        };
+                    }
+                    p.udoc_path
+                } else {
+                    let uncached_path = udoc_cache_dir.join(format!("uncached-{}.udoc", p.key));
+                    if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
+                        return AssetBakeOutcome {
+                            baked: None,
+                            class_ids,
+                        };
+                    }
+                    uncached_path
+                };
+                AssetBakeOutcome {
+                    baked: Some(BakedAssetResult {
+                        idx: p.idx,
+                        old_pack: p.old_pack.clone(),
+                        new_pack: format!("{}.udoc", p.old_pack),
+                        cache_path: out_cache_path,
+                        prefab_root_id,
+                        prefab_root_name,
+                    }),
                     class_ids,
-                };
-            };
-            let out_cache_path = if cacheable {
-                let meta = UdocCacheEntryMeta {
-                    format_version: UDOC_CACHE_FORMAT_VERSION,
-                    udoc_format_version: unbound_bundle::udoc::UDOC_FORMAT_VERSION,
-                    binary_format_version: unbound_scene::BINARY_FORMAT_VERSION,
-                    deps,
-                    produced_udoc: true,
-                    udoc_hash: None,
-                    prefab_root_id,
-                    prefab_root_name: prefab_root_name.clone(),
-                    class_ids: class_ids.clone(),
-                };
-                if android_incremental::store_udoc_cache_entry(
-                    &udoc_cache_dir,
-                    &key,
-                    &meta,
-                    Some(&encoded),
-                )
-                .is_err()
-                {
-                    return AssetBakeOutcome {
-                        baked: None,
-                        class_ids,
-                    };
                 }
-                udoc_path
-            } else {
-                let uncached_path = udoc_cache_dir.join(format!("uncached-{key}.udoc"));
-                if android_incremental::atomic_write_bytes(&uncached_path, &encoded).is_err() {
-                    return AssetBakeOutcome {
-                        baked: None,
-                        class_ids,
-                    };
-                }
-                uncached_path
-            };
-            AssetBakeOutcome {
-                baked: Some(BakedAssetResult {
-                    idx,
-                    old_pack: old_pack.clone(),
-                    new_pack: format!("{old_pack}.udoc"),
-                    cache_path: out_cache_path,
-                    prefab_root_id,
-                    prefab_root_name,
-                }),
-                class_ids,
             }
         })
         .collect();

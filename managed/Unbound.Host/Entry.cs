@@ -217,6 +217,14 @@ public static unsafe class Entry
                 var bakeRpReq = JsonSerializer.Deserialize<BakeScriptedAssetsRequest>(body, Json)
                     ?? throw new ArgumentException("empty bake-rp-global-settings request");
                 return JsonSerializer.Serialize(BuildCallbacksHost.BakeRenderPipelineGlobalSettings(bakeRpReq), Json);
+            case "filter-on-validate-scripts":
+                var filterValReq = JsonSerializer.Deserialize<FilterOnValidateScriptsRequest>(body, Json)
+                    ?? throw new ArgumentException("empty filter-on-validate-scripts request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.FilterOnValidateScripts(filterValReq), Json);
+            case "validate-build-documents":
+                var valDocsReq = JsonSerializer.Deserialize<ValidateBuildDocumentsRequest>(body, Json)
+                    ?? throw new ArgumentException("empty validate-build-documents request");
+                return JsonSerializer.Serialize(BuildCallbacksHost.ValidateBuildDocuments(valDocsReq), Json);
             case "rewrite-mobile-assemblies":
             case "rewrite-android-assemblies":
                 var rewriteReq = JsonSerializer.Deserialize<RewriteMobileAssembliesRequest>(body, Json)

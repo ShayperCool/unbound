@@ -1,0 +1,592 @@
+//! Shared build-time Editor `OnValidate()` document validation and surgical YAML field patching
+//! for standalone/mobile player builders (Android, iOS, Desktop).
+//!
+//! Matches Unity 6000.0.71f1 `BuildPipeline.BuildPlayer`: scenes, prefabs, and `ScriptableObject`
+//! assets are loaded in the Editor domain so `OnValidate()` populates or updates serialized fields
+//! before binary `.udoc` packing, while standalone players never invoke `OnValidate()` at runtime.
+
+use crate::build_callbacks::{prepare_editor_build_callbacks, read_cli_strings_heap};
+use crate::execute_method::RuntimeHandle;
+use crate::incremental::unique_tmp_suffix;
+use crate::pack::{is_editor_path, is_excluded_player_assembly};
+use anyhow::{Context, Result};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use unbound_project::Project;
+use unbound_yaml::{Document, Value};
+use walkdir::WalkDir;
+
+const ON_VALIDATE_NEEDLE: &[u8] = b"OnValidate";
+
+/// Returns a deterministic content-addressed fingerprint over runtime scripts/plugins when any
+/// non-Editor `.cs` source or runtime `.dll` plugin in the project or its packages declares or
+/// references `OnValidate`; returns `None` when no runtime script mentions `OnValidate`.
+///
+/// Builders fold this fingerprint into `.udoc` cache keys so editing an `OnValidate()` script (or
+/// any runtime helper or scripting define it depends on) invalidates cached `.udoc` files while
+/// warm rebuilds hit cache without booting CoreCLR.
+pub(crate) fn compute_on_validate_scripts_fingerprint(
+    project: &Project,
+    platform: &str,
+) -> Option<String> {
+    let mut candidates: Vec<(String, PathBuf, bool)> = Vec::new();
+    let mut collect_root = |label: &str, root: &Path| {
+        if !root.is_dir() {
+            return;
+        }
+        for entry in WalkDir::new(root)
+            .into_iter()
+            .filter_entry(|e| {
+                if e.depth() == 0 {
+                    return true;
+                }
+                let Some(name) = e.file_name().to_str() else {
+                    return true;
+                };
+                !unbound_project::assetdb::is_hidden(name)
+            })
+            .filter_map(|e| e.ok())
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            if is_editor_path(rel) {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            let is_cs = ext.eq_ignore_ascii_case("cs");
+            let is_dll = ext.eq_ignore_ascii_case("dll");
+            if !is_cs && !is_dll {
+                continue;
+            }
+            if is_dll {
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                if is_excluded_player_assembly(fname) {
+                    continue;
+                }
+            }
+            let key = format!("{label}/{}", rel.to_string_lossy().replace('\\', "/"));
+            candidates.push((key, path.to_path_buf(), is_cs));
+        }
+    };
+
+    collect_root("Assets", &project.assets);
+    let mut pkgs: Vec<_> = project.packages.iter().collect();
+    pkgs.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.root.cmp(&b.root)));
+    for pkg in pkgs {
+        let label = format!("Packages/{}", pkg.name);
+        collect_root(&label, &pkg.root);
+    }
+
+    if candidates.is_empty() {
+        return None;
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    candidates.dedup_by(|a, b| a.0 == b.0);
+
+    let scanned: Vec<(String, String, bool)> = candidates
+        .into_par_iter()
+        .filter_map(|(key, path, is_cs)| {
+            if is_cs {
+                let bytes = fs::read(&path).ok()?;
+                let mentions = contains_ascii_subslice(&bytes, ON_VALIDATE_NEEDLE);
+                let hash = blake3::hash(&bytes).to_hex().to_string();
+                Some((key, hash, mentions))
+            } else {
+                let mentions = read_cli_strings_heap(&path).is_some_and(|heap| {
+                    heap.split(|&b| b == 0).any(|tok| tok == ON_VALIDATE_NEEDLE)
+                });
+                let hash = crate::incremental::blake3_file_hex(&path).ok()?;
+                Some((key, hash, mentions))
+            }
+        })
+        .collect();
+
+    if !scanned.iter().any(|(_, _, mentions)| *mentions) {
+        return None;
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"unbound-on-validate-scripts-v1\0");
+    hasher.update(project.version.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(platform.as_bytes());
+    hasher.update(b"\0");
+    let project_settings = project.root.join("ProjectSettings/ProjectSettings.asset");
+    if let Ok(settings_hash) = crate::incremental::blake3_file_hex(&project_settings) {
+        hasher.update(settings_hash.as_bytes());
+    }
+    hasher.update(b"\0");
+    for (key, hash, _) in &scanned {
+        hasher.update(key.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(hash.as_bytes());
+        hasher.update(b"\n");
+    }
+    Some(hasher.finalize().to_hex().to_string())
+}
+
+fn contains_ascii_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    let first = needle[0];
+    let mut i = 0;
+    let limit = haystack.len() - needle.len();
+    while i <= limit {
+        if haystack[i] == first && &haystack[i..i + needle.len()] == needle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Extracts all unique `(guid_lower, file_id)` `m_Script` references from non-stripped
+/// `MonoBehaviour` / `ScriptableObject` (`class_id == 114`) documents.
+pub(crate) fn collect_doc_script_refs(docs: &[Document]) -> Vec<(String, i64)> {
+    let mut refs: BTreeSet<(String, i64)> = BTreeSet::new();
+    for doc in docs {
+        if doc.stripped || doc.class_id != 114 {
+            continue;
+        }
+        let Some(script_map) = doc.body.get("m_Script").and_then(Value::as_map) else {
+            continue;
+        };
+        let Some(guid) = script_map.get("guid").and_then(Value::as_str) else {
+            continue;
+        };
+        if guid.is_empty() {
+            continue;
+        }
+        let Some(file_id) = script_map.get("fileID").and_then(Value::as_i64) else {
+            continue;
+        };
+        refs.insert((guid.to_ascii_lowercase(), file_id));
+    }
+    refs.into_iter().collect()
+}
+
+/// Applies minimal per-object YAML field patches returned by `BuildDocumentValidator` onto
+/// flattened `Document` bodies, leaving all untouched keys and documents intact.
+pub(crate) fn apply_validated_field_patches(
+    docs: &mut [Document],
+    patches: &[(i64, String)],
+) -> Result<usize> {
+    if patches.is_empty() {
+        return Ok(0);
+    }
+    let mut by_file_id: HashMap<i64, usize> = HashMap::with_capacity(docs.len());
+    for (idx, doc) in docs.iter().enumerate() {
+        if !doc.stripped {
+            by_file_id.entry(doc.file_id).or_insert(idx);
+        }
+    }
+
+    let mut patched_objects = 0usize;
+    for (file_id, fields_yaml) in patches {
+        let Some(&doc_idx) = by_file_id.get(file_id) else {
+            continue;
+        };
+        let parsed = unbound_yaml::parse_value(fields_yaml)
+            .with_context(|| format!("parsing OnValidate field patch for fileID {file_id}"))?;
+        let Value::Map(patch_map) = parsed else {
+            continue;
+        };
+        let Value::Map(ref mut body_map) = docs[doc_idx].body else {
+            continue;
+        };
+        let mut applied_any = false;
+        for (key, value) in patch_map.iter() {
+            body_map.insert(key, value.clone());
+            applied_any = true;
+        }
+        if applied_any {
+            patched_objects += 1;
+        }
+    }
+    Ok(patched_objects)
+}
+
+/// One cache-missed flattened document eligible for Editor `OnValidate()` baking before `.udoc`
+/// encoding.
+pub(crate) struct ValidationCandidate<'a> {
+    pub kind: &'a str,
+    pub guid: String,
+    pub unity_path: String,
+    pub docs: &'a mut Vec<Document>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScriptRefDto {
+    guid: String,
+    file_id: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FilterOnValidateScriptsResponse {
+    #[serde(default)]
+    matching: Vec<ScriptRefDto>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidateDocItemDto {
+    id: String,
+    kind: String,
+    guid: String,
+    path: String,
+    uyb2_path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidatedObjectPatchDto {
+    file_id: i64,
+    fields_yaml: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidateDocResultDto {
+    id: String,
+    #[serde(default)]
+    patches: Vec<ValidatedObjectPatchDto>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ValidateDocumentsResponse {
+    #[serde(default)]
+    results: Vec<ValidateDocResultDto>,
+}
+
+/// Runs Editor-domain `OnValidate()` on the subset of cache-missed `candidates` whose scripts
+/// declare or inherit `OnValidate()`, patching each candidate's `docs` in place before `.udoc`
+/// encoding.
+///
+/// Lazy & zero-cost when unnecessary: returns immediately without booting CoreCLR if
+/// `skip_scripts` is set, no runtime script mentions `OnValidate`, or no candidate contains any
+/// `MonoBehaviour` / `ScriptableObject` (`class_id == 114`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn validate_documents_batch(
+    project: &Project,
+    platform: &str,
+    ios_sdk: Option<&str>,
+    skip_scripts: bool,
+    scripts_fingerprint: Option<&str>,
+    scratch_dir: &Path,
+    managed_runtime: &mut RuntimeHandle<'_>,
+    editor_domain_prepared: &mut bool,
+    candidates: &mut [ValidationCandidate<'_>],
+) -> Result<usize> {
+    if skip_scripts || scripts_fingerprint.is_none() || candidates.is_empty() {
+        return Ok(0);
+    }
+
+    let per_candidate_refs: Vec<Vec<(String, i64)>> = candidates
+        .par_iter()
+        .map(|c| collect_doc_script_refs(c.docs))
+        .collect();
+    let mut all_refs: BTreeSet<(String, i64)> = BTreeSet::new();
+    for refs in &per_candidate_refs {
+        for r in refs {
+            all_refs.insert(r.clone());
+        }
+    }
+    if all_refs.is_empty() {
+        return Ok(0);
+    }
+
+    if !*editor_domain_prepared && let RuntimeHandle::Owned(owned_slot) = managed_runtime {
+        let prep = prepare_editor_build_callbacks(
+            project,
+            platform,
+            ios_sdk,
+            &[],
+            true,
+            false,
+            false,
+            owned_slot,
+        )?;
+        *editor_domain_prepared = prep.editor_domain_loaded;
+    }
+    let Some(runtime) = managed_runtime.as_ref().filter(|_| *editor_domain_prepared) else {
+        return Ok(0);
+    };
+
+    let filter_req: Vec<ScriptRefDto> = all_refs
+        .into_iter()
+        .map(|(guid, file_id)| ScriptRefDto { guid, file_id })
+        .collect();
+    let filter_resp: FilterOnValidateScriptsResponse = runtime
+        .call(
+            "filter-on-validate-scripts",
+            &json!({ "scripts": filter_req }),
+        )
+        .context("filtering scripts with OnValidate() callbacks")?;
+
+    let matching_scripts: HashSet<(String, i64)> = filter_resp
+        .matching
+        .into_iter()
+        .map(|s| (s.guid.to_ascii_lowercase(), s.file_id))
+        .collect();
+    if matching_scripts.is_empty() {
+        return Ok(0);
+    }
+
+    let matching_indices: Vec<usize> = per_candidate_refs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, refs)| {
+            refs.iter()
+                .any(|r| matching_scripts.contains(r))
+                .then_some(idx)
+        })
+        .collect();
+    if matching_indices.is_empty() {
+        return Ok(0);
+    }
+
+    let tmp_dir = scratch_dir.join(format!("on-validate-{}", unique_tmp_suffix()));
+    fs::create_dir_all(&tmp_dir)
+        .with_context(|| format!("creating OnValidate scratch dir {}", tmp_dir.display()))?;
+
+    let rpc_result = (|| -> Result<ValidateDocumentsResponse> {
+        let encoded_items: Vec<Result<ValidateDocItemDto>> = matching_indices
+            .par_iter()
+            .map(|&idx| {
+                let c = &candidates[idx];
+                let uyb2_path = tmp_dir.join(format!("{idx}.uyb2"));
+                let uyb2_bytes = unbound_scene::encode_documents(c.docs);
+                fs::write(&uyb2_path, &uyb2_bytes).with_context(|| {
+                    format!("writing temporary OnValidate UYB2 for '{}'", c.unity_path)
+                })?;
+                Ok(ValidateDocItemDto {
+                    id: idx.to_string(),
+                    kind: c.kind.to_string(),
+                    guid: c.guid.clone(),
+                    path: c.unity_path.clone(),
+                    uyb2_path: uyb2_path.to_string_lossy().into_owned(),
+                })
+            })
+            .collect();
+        let mut items = Vec::with_capacity(encoded_items.len());
+        for item in encoded_items {
+            items.push(item?);
+        }
+
+        runtime
+            .call("validate-build-documents", &json!({ "documents": items }))
+            .context("running Editor OnValidate() build document validation")
+    })();
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    let resp = rpc_result?;
+
+    let mut patched_docs = 0usize;
+    let mut patched_objects = 0usize;
+    for res in resp.results {
+        let Ok(idx) = res.id.parse::<usize>() else {
+            continue;
+        };
+        let Some(candidate) = candidates.get_mut(idx) else {
+            continue;
+        };
+        let patches: Vec<(i64, String)> = res
+            .patches
+            .into_iter()
+            .map(|p| (p.file_id, p.fields_yaml))
+            .collect();
+        let count = apply_validated_field_patches(candidate.docs, &patches)?;
+        if count > 0 {
+            patched_docs += 1;
+            patched_objects += count;
+        }
+    }
+
+    if patched_docs > 0 {
+        println!(
+            "Baked Editor OnValidate() state into {patched_docs} document(s) ({patched_objects} object(s))"
+        );
+    }
+    Ok(patched_docs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn test_project(root: &Path) -> Project {
+        let version = unbound_compat::UnityVersion::new(6000, 0, 71);
+        Project {
+            root: root.to_path_buf(),
+            assets: root.join("Assets"),
+            packages_root: root.to_path_buf(),
+            library_redirect: None,
+            open_options: unbound_project::OpenOptions::default(),
+            version,
+            profile: unbound_compat::Profile::for_version(version).unwrap(),
+            install: unbound_project::UnityInstall {
+                data: root.join("install/Data"),
+                version,
+            },
+            settings: unbound_project::Settings::default(),
+            packages: Vec::new(),
+            missing_packages: Vec::new(),
+            inexact_packages: Vec::new(),
+            package_policy: unbound_project::PackagePolicy::default(),
+            unreplaced_unity_packages: Vec::new(),
+            package_version_upgrades: Vec::new(),
+            replaced_package_aliases: BTreeMap::new(),
+            package_feature_lock: Default::default(),
+        }
+    }
+
+    #[test]
+    fn collect_doc_script_refs_extracts_non_stripped_class_114_only() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Name: Root
+--- !u!114 &200
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Script: {fileID: 11500000, guid: AABBCCDD11223344556677889900AABB, type: 3}
+--- !u!114 &300 stripped
+MonoBehaviour:
+  m_Script: {fileID: 11500000, guid: 11111111111111111111111111111111, type: 3}
+--- !u!114 &400
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Script: {fileID: 11500000, guid: aabbccdd11223344556677889900aabb, type: 3}
+--- !u!23 &500
+MeshRenderer:
+  m_GameObject: {fileID: 100}
+"#;
+        let docs = unbound_yaml::parse_documents(yaml).unwrap();
+        let refs = collect_doc_script_refs(&docs);
+        assert_eq!(
+            refs,
+            vec![("aabbccdd11223344556677889900aabb".to_string(), 11500000)]
+        );
+    }
+
+    #[test]
+    fn apply_validated_field_patches_upserts_new_and_updated_fields_preserving_others() {
+        let yaml = r#"%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!1 &100
+GameObject:
+  m_Name: Item
+--- !u!23 &200
+MeshRenderer:
+  m_GameObject: {fileID: 100}
+  m_Enabled: 1
+--- !u!114 &300
+MonoBehaviour:
+  m_GameObject: {fileID: 100}
+  m_Script: {fileID: 11500000, guid: aabbccdd11223344556677889900aabb, type: 3}
+  _untouched: keep-me
+  _overwritten: 5
+"#;
+        let mut docs = unbound_yaml::parse_documents(yaml).unwrap();
+        let patches = vec![(
+            300i64,
+            "_renderer: {fileID: 200}\n_overwritten: 99\n_items:\n- 10\n- 20\n".to_string(),
+        )];
+
+        let count = apply_validated_field_patches(&mut docs, &patches).unwrap();
+        assert_eq!(count, 1);
+
+        let mb = docs.iter().find(|d| d.file_id == 300).unwrap();
+        assert_eq!(
+            mb.body.get("_untouched").and_then(Value::as_str),
+            Some("keep-me")
+        );
+        assert_eq!(
+            mb.body.get("_overwritten").and_then(Value::as_i64),
+            Some(99)
+        );
+        let r = mb.body.get("_renderer").and_then(Value::as_map).unwrap();
+        assert_eq!(r.get("fileID").and_then(Value::as_i64), Some(200));
+        let items = mb.body.get("_items").and_then(Value::as_seq).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].as_i64(), Some(10));
+        assert_eq!(items[1].as_i64(), Some(20));
+
+        // Untouched documents remain unchanged.
+        let go = docs.iter().find(|d| d.file_id == 100).unwrap();
+        assert_eq!(go.body.get("m_Name").and_then(Value::as_str), Some("Item"));
+    }
+
+    #[test]
+    fn scripts_fingerprint_none_without_on_validate_and_invalidates_on_edit() {
+        let base = std::env::temp_dir().join(format!(
+            "unbound-on-validate-fp-{}-{}",
+            std::process::id(),
+            unique_tmp_suffix()
+        ));
+        fs::create_dir_all(base.join("Assets/Scripts/Editor")).unwrap();
+        fs::write(
+            base.join("Assets/Scripts/Plain.cs"),
+            "public class Plain : UnityEngine.MonoBehaviour { void Start() {} }\n",
+        )
+        .unwrap();
+        // Editor-only script mentioning OnValidate must not trigger runtime validation.
+        fs::write(
+            base.join("Assets/Scripts/Editor/EditorTool.cs"),
+            "public class EditorTool { void OnValidate() {} }\n",
+        )
+        .unwrap();
+
+        let project = test_project(&base);
+        assert_eq!(
+            compute_on_validate_scripts_fingerprint(&project, "Android"),
+            None
+        );
+
+        let runtime_script = base.join("Assets/Scripts/Validated.cs");
+        fs::write(
+            &runtime_script,
+            "public class Validated : UnityEngine.MonoBehaviour { void OnValidate() { int x = 1; } }\n",
+        )
+        .unwrap();
+        let fp1 = compute_on_validate_scripts_fingerprint(&project, "Android")
+            .expect("expected fingerprint when runtime script defines OnValidate");
+        let fp_ios = compute_on_validate_scripts_fingerprint(&project, "iOS")
+            .expect("expected iOS fingerprint");
+        assert_ne!(fp1, fp_ios, "platform must be folded into fingerprint");
+
+        fs::write(
+            &runtime_script,
+            "public class Validated : UnityEngine.MonoBehaviour { void OnValidate() { int x = 2; } }\n",
+        )
+        .unwrap();
+        let fp2 = compute_on_validate_scripts_fingerprint(&project, "Android")
+            .expect("expected updated fingerprint");
+        assert_ne!(
+            fp1, fp2,
+            "editing OnValidate script must invalidate fingerprint"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+}

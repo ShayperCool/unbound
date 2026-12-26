@@ -142,7 +142,7 @@ fn le_u32(b: &[u8], at: usize) -> Option<u32> {
 
 /// Reads the ECMA-335 `#Strings` metadata heap from a managed PE/CLI `.dll` without loading it.
 /// Returns `None` for non-PE files, native DLLs without a CLI header, or malformed metadata.
-fn read_cli_strings_heap(file: &Path) -> Option<Vec<u8>> {
+pub(crate) fn read_cli_strings_heap(file: &Path) -> Option<Vec<u8>> {
     let mut f = fs::File::open(file).ok()?;
     let mut at = |offset: u64, len: usize| -> Option<Vec<u8>> {
         // Bound single metadata reads to 32 MiB to prevent malformed headers from over-allocating.
