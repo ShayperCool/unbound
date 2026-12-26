@@ -29,8 +29,9 @@ namespace UnityEngine
         bool m_MeshAllTransparent;
         Color m_PreparedTint;
         bool m_PreparedLinear;
-        static readonly int s_GammaProperty = Shader.PropertyToID("_UIVertexColorAlwaysGammaSpace");
         Matrix4x4 m_PreparedCanvasFromRenderer;
+        Matrix4x4 m_PreparedLocalToWorld;
+        bool m_PreparedHasLocalToWorld;
         bool m_PreparedHasTransformKey;
         Transform m_PreparedRootTransform;
         int m_PreparedRootTransformVer;
@@ -73,6 +74,7 @@ namespace UnityEngine
         internal Mesh PrepareCanvasMesh(Color tint, bool convertToLinear, in Matrix4x4 canvasFromRenderer)
         {
             m_PreparedHasTransformKey = false;
+            m_PreparedHasLocalToWorld = false;
             return PrepareCanvasMeshCore(tint, convertToLinear, in canvasFromRenderer, transformGuaranteedSame: false);
         }
 
@@ -108,6 +110,51 @@ namespace UnityEngine
             var localToWorld = self.localToWorldMatrix;
             var canvasFromRenderer = rootIsIdentity ? localToWorld : rootFromWorld * localToWorld;
             var result = PrepareCanvasMeshCore(tint, convertToLinear, in canvasFromRenderer, transformGuaranteedSame: false);
+            m_PreparedLocalToWorld = localToWorld;
+            m_PreparedHasLocalToWorld = true;
+            m_PreparedHasTransformKey = true;
+            m_PreparedRootTransform = rootTransform;
+            m_PreparedRootTransformVer = rootTransformVer;
+            m_PreparedSelfTransformVer = self.m_Version;
+            m_PreparedHierarchyRev = hierarchyRev;
+            return result;
+        }
+
+        /// <summary>Transform-version-keyed overload for Camera/WorldSpace canvases that also
+        /// supplies the renderer's cached <c>localToWorldMatrix</c> for world-bounds calculation.</summary>
+        internal Mesh PrepareCanvasMesh(
+            Color tint,
+            bool convertToLinear,
+            Transform self,
+            Transform rootTransform,
+            in Matrix4x4 rootFromWorld,
+            int rootTransformVer,
+            long hierarchyRev,
+            bool rootIsIdentity,
+            out Matrix4x4 localToWorld)
+        {
+            int selfVer = self.m_Version;
+            bool sameTransformKey = m_PreparedMesh != null
+                && m_PreparedVersion == m_MeshVersion
+                && m_PreparedHasTransformKey
+                && m_PreparedHasLocalToWorld
+                && ReferenceEquals(m_PreparedRootTransform, rootTransform)
+                && m_PreparedRootTransformVer == rootTransformVer
+                && m_PreparedSelfTransformVer == selfVer
+                && m_PreparedHierarchyRev == hierarchyRev;
+            if (sameTransformKey)
+            {
+                localToWorld = m_PreparedLocalToWorld;
+                if (m_PreparedTint.Equals(tint) && m_PreparedLinear == convertToLinear)
+                    return m_PreparedMesh;
+                return PrepareCanvasMeshCore(tint, convertToLinear, in m_PreparedCanvasFromRenderer, transformGuaranteedSame: true);
+            }
+
+            localToWorld = self.localToWorldMatrix;
+            var canvasFromRenderer = rootIsIdentity ? localToWorld : rootFromWorld * localToWorld;
+            var result = PrepareCanvasMeshCore(tint, convertToLinear, in canvasFromRenderer, transformGuaranteedSame: false);
+            m_PreparedLocalToWorld = localToWorld;
+            m_PreparedHasLocalToWorld = true;
             m_PreparedHasTransformKey = true;
             m_PreparedRootTransform = rootTransform;
             m_PreparedRootTransformVer = rootTransformVer;
@@ -134,8 +181,16 @@ namespace UnityEngine
             var srcVerts = srcMesh.m_Vertices;
             int count = srcVerts.Length;
 
+            // Preserve prepared.m_Colors across CopyGeometryFrom when the source mesh carries no
+            // color channel; otherwise CopyGeometryFrom overwrites m_Colors with null and forces a
+            // fresh Color32[count] allocation on every SetMesh.
+            Color32[] savedPreparedColors = null;
             if (meshChanged)
+            {
+                if (srcMesh.m_Colors == null || srcMesh.m_Colors.Length == 0)
+                    savedPreparedColors = prepared.m_Colors;
                 prepared.CopyGeometryFrom(srcMesh, reuseArrays: true);
+            }
 
             if (transformChanged)
             {
@@ -145,18 +200,31 @@ namespace UnityEngine
                 Bounds bounds;
                 if (count > 0)
                 {
-                    var v0 = canvasFromRenderer.MultiplyPoint3x4(srcVerts[0]);
-                    dstVerts[0] = v0;
-                    var min = v0;
-                    var max = v0;
+                    float m00 = canvasFromRenderer.m00, m01 = canvasFromRenderer.m01, m02 = canvasFromRenderer.m02, m03 = canvasFromRenderer.m03;
+                    float m10 = canvasFromRenderer.m10, m11 = canvasFromRenderer.m11, m12 = canvasFromRenderer.m12, m13 = canvasFromRenderer.m13;
+                    float m20 = canvasFromRenderer.m20, m21 = canvasFromRenderer.m21, m22 = canvasFromRenderer.m22, m23 = canvasFromRenderer.m23;
+                    var s0 = srcVerts[0];
+                    float x0 = m00 * s0.x + m01 * s0.y + m02 * s0.z + m03;
+                    float y0 = m10 * s0.x + m11 * s0.y + m12 * s0.z + m13;
+                    float z0 = m20 * s0.x + m21 * s0.y + m22 * s0.z + m23;
+                    dstVerts[0] = new Vector3(x0, y0, z0);
+                    float minX = x0, minY = y0, minZ = z0;
+                    float maxX = x0, maxY = y0, maxZ = z0;
                     for (int i = 1; i < count; i++)
                     {
-                        var v = canvasFromRenderer.MultiplyPoint3x4(srcVerts[i]);
-                        dstVerts[i] = v;
-                        min = Vector3.Min(min, v);
-                        max = Vector3.Max(max, v);
+                        var s = srcVerts[i];
+                        float vx = m00 * s.x + m01 * s.y + m02 * s.z + m03;
+                        float vy = m10 * s.x + m11 * s.y + m12 * s.z + m13;
+                        float vz = m20 * s.x + m21 * s.y + m22 * s.z + m23;
+                        dstVerts[i] = new Vector3(vx, vy, vz);
+                        if (vx < minX) minX = vx;
+                        if (vx > maxX) maxX = vx;
+                        if (vy < minY) minY = vy;
+                        if (vy > maxY) maxY = vy;
+                        if (vz < minZ) minZ = vz;
+                        if (vz > maxZ) maxZ = vz;
                     }
-                    bounds = Mesh.BoundsOf(min, max);
+                    bounds = Mesh.BoundsOf(new Vector3(minX, minY, minZ), new Vector3(maxX, maxY, maxZ));
                 }
                 else
                 {
@@ -180,19 +248,30 @@ namespace UnityEngine
             if (convertToLinear) tint = tint.linear;
 
             var source = srcMesh.m_Colors;
-            var colors = prepared.m_Colors;
+            var colors = prepared.m_Colors ?? savedPreparedColors;
             bool colorsChanged = meshChanged || colors == null || colors.Length != count;
-            if (colors == null || colors.Length != count) colors = new Color32[count];
+            if (colors == null || colors.Length != count) colors = count == 0 ? Array.Empty<Color32>() : new Color32[count];
 
             if (count > 0)
             {
                 if (source == null || source.Length == 0)
                 {
                     Color32 quantized = QuantizeCanvasColor(tint);
-                    for (int i = 0; i < count; i++)
+                    if (colorsChanged)
                     {
-                        if (!colorsChanged && !colors[i].Equals(quantized)) colorsChanged = true;
-                        colors[i] = quantized;
+                        Array.Fill(colors, quantized, 0, count);
+                    }
+                    else
+                    {
+                        for (int i = 0; i < count; i++)
+                        {
+                            if (!colors[i].Equals(quantized))
+                            {
+                                colorsChanged = true;
+                                Array.Fill(colors, quantized, i, count - i);
+                                break;
+                            }
+                        }
                     }
                 }
                 else if (!convertToLinear && tint.r == 1f && tint.g == 1f && tint.b == 1f && tint.a == 1f && source.Length >= count)

@@ -27,20 +27,83 @@ namespace Unbound.Runtime
         internal static int s_StructureVersion = 1;
         internal static int s_VisualVersion = 1;
         static long s_RenderOrderHierarchyRev = -1;
-        static bool s_HasScreenSpaceCameraCanvas;
-        static long s_NestedDriverHierarchyRev = -1;
-        static int s_NestedDriverStructureVer = -1;
         static int s_ActiveSortingCount;
         static readonly int s_AlphaTexProperty = Shader.PropertyToID("_AlphaTex");
 
-        static Camera s_CachedCamTarget;
-        static bool s_CachedCamSceneView;
-        static ulong s_CachedCamSceneMask;
-        static int s_CachedCamStructureVer = -1;
-        static long s_CachedCamHierarchyRev = -1;
-        static int s_CachedCamRectVer = -1;
-        static bool s_CachedCamMeasured;
-        static int[] s_CachedCamTransformVersions = Array.Empty<int>();
+        // Tracked ScreenSpaceCamera sorting canvases for EnsureRenderOrder dirty checks without
+        // forcing an unconditional full re-sort every frame when cameras and canvases are static.
+        struct ScreenSpaceCamEntry
+        {
+            internal Canvas Canvas;
+            internal Camera Camera;
+            internal int CanvasTransformVer;
+            internal int CameraTransformVer;
+        }
+        static ScreenSpaceCamEntry[] s_ScreenSpaceCamEntries = Array.Empty<ScreenSpaceCamEntry>();
+        static int s_ScreenSpaceCamCount;
+
+        // Multi-camera cache for DrawnCameraCanvases so multi-camera scenes (e.g. Main + UI/Minimap)
+        // do not ping-pong and re-sort every frame.
+        const int CameraCacheSlotCount = 4;
+        sealed class CameraCanvasCacheSlot
+        {
+            internal bool Used;
+            internal Camera Target;
+            internal bool IsSceneView;
+            internal ulong SceneMask;
+            internal int StructureVer = -1;
+            internal long HierarchyRev = -1;
+            internal int RectVer = -1;
+            internal bool Measured;
+            internal int LastUseStamp;
+            internal readonly List<Canvas> Canvases = new List<Canvas>();
+            internal int[] TransformVersions = Array.Empty<int>();
+
+            internal void Clear()
+            {
+                Used = false;
+                Target = null;
+                StructureVer = -1;
+                HierarchyRev = -1;
+                RectVer = -1;
+                Canvases.Clear();
+            }
+        }
+        static readonly CameraCanvasCacheSlot[] s_CameraCacheSlots = CreateCameraCacheSlots();
+        static int s_CameraCacheStamp;
+
+        static CameraCanvasCacheSlot[] CreateCameraCacheSlots()
+        {
+            var slots = new CameraCanvasCacheSlot[CameraCacheSlotCount];
+            for (int i = 0; i < CameraCacheSlotCount; i++) slots[i] = new CameraCanvasCacheSlot();
+            return slots;
+        }
+
+        static void ClearCameraCanvasCaches()
+        {
+            for (int i = 0; i < CameraCacheSlotCount; i++) s_CameraCacheSlots[i].Clear();
+            if (s_ScreenSpaceCamCount > 0)
+            {
+                Array.Clear(s_ScreenSpaceCamEntries, 0, s_ScreenSpaceCamCount);
+                s_ScreenSpaceCamCount = 0;
+            }
+            if (s_WalkCompiledCount > 0)
+            {
+                Array.Clear(s_WalkCompiledEntries, 0, s_WalkCompiledCount);
+                s_WalkCompiledCount = 0;
+            }
+            s_WalkCompiledCamBounds = Array.Empty<Canvas.CompiledCameraBounds>();
+            if (s_WalkTrackedMeshCount > 0)
+            {
+                Array.Clear(s_WalkTrackedMeshes, 0, s_WalkTrackedMeshCount);
+                s_WalkTrackedMeshCount = 0;
+            }
+            for (int i = 0; i < s_Canvases.Count; i++)
+                s_Canvases[i]?.ClearOverlayDrawCache();
+        }
+
+        static long s_NestedDriverHierarchyRev = -1;
+        static int s_NestedDriverStructureVer = -1;
 
         internal static void MarkRenderOrderDirty()
         {
@@ -58,13 +121,14 @@ namespace Unbound.Runtime
             s_StructureVersion++;
             s_VisualVersion++;
             s_RenderOrderHierarchyRev = -1;
-            s_HasScreenSpaceCameraCanvas = false;
+            if (s_ScreenSpaceCamCount > 0)
+            {
+                Array.Clear(s_ScreenSpaceCamEntries, 0, s_ScreenSpaceCamCount);
+                s_ScreenSpaceCamCount = 0;
+            }
             s_NestedDriverHierarchyRev = -1;
             s_NestedDriverStructureVer = -1;
-            s_CachedCamTarget = null;
-            s_CachedCamStructureVer = -1;
-            s_CachedCamHierarchyRev = -1;
-            s_CachedCamRectVer = -1;
+            for (int i = 0; i < CameraCacheSlotCount; i++) s_CameraCacheSlots[i].Clear();
         }
 
         static CanvasSystem()
@@ -132,6 +196,19 @@ namespace Unbound.Runtime
             s_RenderOrder.Remove(canvas);
             s_SortedCanvases.Remove(canvas);
             s_OverlayBuffer.Remove(canvas);
+            for (int i = 0; i < CameraCacheSlotCount; i++)
+            {
+                var slot = s_CameraCacheSlots[i];
+                if (slot.Used && slot.Canvases.Count > 0)
+                    slot.Canvases.Remove(canvas);
+            }
+            for (int i = 0; i < s_ScreenSpaceCamCount; i++)
+            {
+                if (ReferenceEquals(s_ScreenSpaceCamEntries[i].Canvas, canvas))
+                {
+                    s_ScreenSpaceCamEntries[i] = default;
+                }
+            }
             MarkRenderOrderDirty();
         }
 
@@ -145,13 +222,13 @@ namespace Unbound.Runtime
 
         static int CompareMeasuredOrder(Canvas a, Canvas b)
         {
-            var modeA = a.renderMode;
-            var modeB = b.renderMode;
+            var modeA = a.RenderModeFast();
+            var modeB = b.RenderModeFast();
             int c = ((int)modeA).CompareTo((int)modeB);
             if (c != 0) return c;
             if (modeA == RenderMode.ScreenSpaceOverlay)
             {
-                c = a.sortingOrder.CompareTo(b.sortingOrder);
+                c = a.m_SortingOrder.CompareTo(b.m_SortingOrder);
                 if (c != 0) return c;
             }
             else if (modeA == RenderMode.ScreenSpaceCamera)
@@ -164,6 +241,23 @@ namespace Unbound.Runtime
             return a.m_InstanceID.CompareTo(b.m_InstanceID);
         }
 
+        static bool ScreenSpaceCamerasChanged()
+        {
+            for (int i = 0; i < s_ScreenSpaceCamCount; i++)
+            {
+                ref readonly var entry = ref s_ScreenSpaceCamEntries[i];
+                var canvas = entry.Canvas;
+                if (canvas == null || canvas.m_Destroyed) return true;
+                var cam = canvas.rootCanvas.m_Camera;
+                if (!ReferenceEquals(cam, entry.Camera) || cam == null || cam.m_Destroyed) return true;
+                if (s_ScreenSpaceCamCount >= 2
+                    && (canvas.transform.SyncedVersion != entry.CanvasTransformVer
+                        || cam.transform.SyncedVersion != entry.CameraTransformVer))
+                    return true;
+            }
+            return false;
+        }
+
         /// <summary>Computes <c>Canvas.renderOrder</c> across all active sorting canvases (roots
         /// and enabled <c>overrideSorting</c> nested canvases) as Unity 6000.0.71f1 does
         /// (tests/projects/canvasrenderorder): grouped by render mode (Overlay, ScreenSpaceCamera,
@@ -173,24 +267,39 @@ namespace Unbound.Runtime
         static void EnsureRenderOrder()
         {
             long hierarchyRev = SceneRegistry.HierarchyRevision;
-            if (!s_RenderOrderDirty && s_RenderOrderHierarchyRev == hierarchyRev) return;
+            if (!s_RenderOrderDirty && s_RenderOrderHierarchyRev == hierarchyRev
+                && (s_ScreenSpaceCamCount == 0 || !ScreenSpaceCamerasChanged()))
+                return;
             s_SortedCanvases.Clear();
             s_RenderOrder.Clear();
-            bool hasCameraSpace = false;
+            int prevCamCount = s_ScreenSpaceCamCount;
+            s_ScreenSpaceCamCount = 0;
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
                 if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
-                if (!canvas.m_OverrideSorting && !canvas.isRootCanvas) continue;
-                if (canvas.m_RenderMode == RenderMode.ScreenSpaceCamera && canvas.m_Camera != null)
-                    hasCameraSpace = true;
+                if (!canvas.m_OverrideSorting && canvas.ParentCanvas() != null) continue;
+                var root = canvas.rootCanvas;
+                if (root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera != null)
+                {
+                    if (s_ScreenSpaceCamCount >= s_ScreenSpaceCamEntries.Length)
+                        Array.Resize(ref s_ScreenSpaceCamEntries, Math.Max(4, s_ScreenSpaceCamEntries.Length * 2));
+                    s_ScreenSpaceCamEntries[s_ScreenSpaceCamCount++] = new ScreenSpaceCamEntry
+                    {
+                        Canvas = canvas,
+                        Camera = root.m_Camera,
+                        CanvasTransformVer = canvas.transform.SyncedVersion,
+                        CameraTransformVer = root.m_Camera.transform.SyncedVersion,
+                    };
+                }
                 s_SortedCanvases.Add(canvas);
             }
-            s_SortedCanvases.Sort(s_MeasuredOrder);
+            if (s_ScreenSpaceCamCount < prevCamCount)
+                Array.Clear(s_ScreenSpaceCamEntries, s_ScreenSpaceCamCount, prevCamCount - s_ScreenSpaceCamCount);
+            if (s_SortedCanvases.Count > 1) s_SortedCanvases.Sort(s_MeasuredOrder);
             s_ActiveSortingCount = s_SortedCanvases.Count;
             for (int i = 0; i < s_ActiveSortingCount; i++)
                 s_RenderOrder[s_SortedCanvases[i]] = i;
-            s_HasScreenSpaceCameraCanvas = hasCameraSpace;
             s_RenderOrderHierarchyRev = hierarchyRev;
             s_RenderOrderDirty = false;
         }
@@ -219,14 +328,13 @@ namespace Unbound.Runtime
         /// measured: tests/projects/uidepth <c>forced.now</c>).</summary>
         static void UpdateCanvases()
         {
-            if (s_HasScreenSpaceCameraCanvas || s_RenderOrderHierarchyRev != SceneRegistry.HierarchyRevision)
+            if (s_RenderOrderHierarchyRev != SceneRegistry.HierarchyRevision)
                 s_RenderOrderDirty = true;
             SendWillRenderCanvases();
             UpdateDepths();
         }
 
         static readonly List<Canvas> s_DriveScratch = new List<Canvas>();
-        static readonly List<Canvas> s_CameraCanvasesScratch = new List<Canvas>();
         static readonly List<Canvas> s_OverlayFallbackScratch = new List<Canvas>();
         static readonly Comparison<Canvas> s_CompareCanvases = CompareCanvases;
 
@@ -264,10 +372,8 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_DriveScratch.Count; i++)
                 {
                     var canvas = s_DriveScratch[i];
-                    if (!canvas || !canvas.isActiveAndEnabled) continue;
+                    if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
                     DriveRootRect(canvas);
-                    if (Compat.CanvasRenderOrderMeasured && canvas.renderMode == RenderMode.ScreenSpaceCamera)
-                        s_RenderOrderDirty = true;
                 }
             }
             finally
@@ -280,18 +386,57 @@ namespace Unbound.Runtime
         /// by the scale factor, placed in front of the camera (or in pixel space).</summary>
         static void DriveRootRect(Canvas canvas)
         {
-            if (canvas == null || canvas.m_Destroyed || !canvas.isActiveAndEnabled) return;
-            if (!(canvas.transform is RectTransform drivenRect)) return;
-            if (!canvas.isRootCanvas) return;
+            if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) return;
+            if (!(canvas.transform is RectTransform rect)) return;
+            if (canvas.ParentCanvas() != null) return;
             if (canvas.m_RenderMode == RenderMode.WorldSpace)
             {
-                if (drivenRect.m_DrivenBy == canvas) { drivenRect.m_DrivenBy = null; drivenRect.m_DrivenProperties = DrivenTransformProperties.None; }
+                canvas.m_DriveCacheValid = false;
+                canvas.m_DriveCamera = null;
+                if (rect.m_DrivenBy == canvas) { rect.m_DrivenBy = null; rect.m_DrivenProperties = DrivenTransformProperties.None; }
                 return;
             }
-            if (!(canvas.transform is RectTransform rect)) return;
             float scale = canvas.m_ScaleFactor;
             var camera = canvas.m_RenderMode == RenderMode.ScreenSpaceCamera ? canvas.m_Camera : null;
-            var pixels = camera != null ? camera.pixelRect : new Rect(0, 0, Screen.width, Screen.height);
+            if (camera != null && camera.m_Destroyed) camera = null;
+            long hRev = SceneRegistry.HierarchyRevision;
+            int sVer = s_StructureVersion;
+            bool nestedCheckDone = s_Canvases.Count <= 1
+                || (s_NestedDriverHierarchyRev == hRev && s_NestedDriverStructureVer == sVer);
+
+            if (canvas.m_DriveCacheValid
+                && nestedCheckDone
+                && ReferenceEquals(rect.m_DrivenBy, canvas)
+                && rect.m_DrivenProperties == DrivenTransformProperties.All
+                && rect.SyncedVersion == canvas.m_DriveRectVer
+                && hRev == canvas.m_DriveHierarchyRev
+                && sVer == canvas.m_DriveStructureVer
+                && canvas.m_RenderMode == canvas.m_DriveMode
+                && FloatBits.Same(scale, canvas.m_DriveScale)
+                && ReferenceEquals(camera, canvas.m_DriveCamera))
+            {
+                if (camera == null)
+                {
+                    if (Screen.width == canvas.m_DriveScreenW && Screen.height == canvas.m_DriveScreenH)
+                        return;
+                }
+                else
+                {
+                    var camPixelRect = camera.pixelRect;
+                    if (camPixelRect == canvas.m_DriveCamPixelRect
+                        && camera.transform.SyncedVersion == canvas.m_DriveCamTransformVer
+                        && FloatBits.Same(canvas.m_PlaneDistance, canvas.m_DrivePlaneDist)
+                        && camera.orthographic == canvas.m_DriveCamOrtho
+                        && (camera.orthographic
+                            ? FloatBits.Same(camera.orthographicSize, canvas.m_DriveCamOrthoSize)
+                            : FloatBits.Same(camera.fieldOfView, canvas.m_DriveCamFov)))
+                        return;
+                }
+            }
+
+            int screenW = Screen.width;
+            int screenH = Screen.height;
+            var pixels = camera != null ? camera.pixelRect : new Rect(0, 0, screenW, screenH);
             var size = new Vector2(pixels.width / scale, pixels.height / scale);
             rect.m_DrivenBy = canvas;
             rect.m_DrivenProperties = DrivenTransformProperties.All;
@@ -300,11 +445,23 @@ namespace Unbound.Runtime
             // Driven root-canvas layout updates each backing field and notifies dimension listeners
             // without dirtying the RectTransform or running callbacks inside QuietScope
             // (matches Unity 6000.0.71f1: tests/projects/canvaslifecycle).
-            var before = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
+            var beforeAnchorMin = rect.m_AnchorMin;
+            var beforeAnchorMax = rect.m_AnchorMax;
+            var beforePivot = rect.m_Pivot;
+            var beforeSizeDelta = rect.m_SizeDelta;
+            var beforeLocalRot = rect.m_LocalRotation;
+            var beforeLocalScale = rect.m_LocalScale;
+            var beforeLocalPos = rect.m_LocalPosition;
+            var beforeAnchoredPos = rect.m_AnchoredPosition;
+
             SetDriven(rect, ref rect.m_AnchorMin, Vector2.zero);
             SetDriven(rect, ref rect.m_AnchorMax, Vector2.zero);
             SetDriven(rect, ref rect.m_Pivot, new Vector2(0.5f, 0.5f));
             SetDriven(rect, ref rect.m_SizeDelta, size);
+            int camTVer = 0;
+            bool camOrtho = false;
+            float camOrthoSize = 0f;
+            float camFov = 0f;
             if (camera == null)
             {
                 SetWorldPose(rect, new Vector3(pixels.x + pixels.width / 2f, pixels.y + pixels.height / 2f, 0f),
@@ -313,22 +470,33 @@ namespace Unbound.Runtime
             else
             {
                 var ct = camera.transform;
+                camTVer = ct.SyncedVersion;
+                camOrtho = camera.orthographic;
+                camOrthoSize = camera.orthographicSize;
+                camFov = camera.fieldOfView;
                 float distance = canvas.m_PlaneDistance;
-                float height = camera.orthographic
-                    ? camera.orthographicSize * 2f
-                    : 2f * distance * Mathf.Tan(camera.fieldOfView * 0.5f * Mathf.Deg2Rad);
+                float height = camOrtho
+                    ? camOrthoSize * 2f
+                    : 2f * distance * Mathf.Tan(camFov * 0.5f * Mathf.Deg2Rad);
                 float unit = height / size.y;
                 SetWorldPose(rect, ct.position + ct.forward * distance, ct.rotation, unit);
             }
-            var after = (rect.m_AnchorMin, rect.m_AnchorMax, rect.m_Pivot, rect.m_SizeDelta, rect.m_LocalRotation, rect.m_LocalScale, rect.m_LocalPosition, rect.m_AnchoredPosition);
-            if (!before.Equals(after))
+            bool changed = beforeAnchorMin != rect.m_AnchorMin
+                || beforeAnchorMax != rect.m_AnchorMax
+                || beforePivot != rect.m_Pivot
+                || beforeSizeDelta != rect.m_SizeDelta
+                || beforeLocalRot != rect.m_LocalRotation
+                || beforeLocalScale != rect.m_LocalScale
+                || beforeLocalPos != rect.m_LocalPosition
+                || beforeAnchoredPos != rect.m_AnchoredPosition;
+            if (changed)
             {
                 if (canvas.m_RenderMode == RenderMode.ScreenSpaceCamera) MarkRenderOrderDirty();
                 rect.MarkChanged(layoutChanged: true, deferDirty: false);
             }
             // A root update also releases the driver of canvases which have become nested.
-            long hRev = SceneRegistry.HierarchyRevision;
-            int sVer = s_StructureVersion;
+            hRev = SceneRegistry.HierarchyRevision;
+            sVer = s_StructureVersion;
             if (s_Canvases.Count > 1
                 && (s_NestedDriverHierarchyRev != hRev || s_NestedDriverStructureVer != sVer))
             {
@@ -339,6 +507,24 @@ namespace Unbound.Runtime
                     var nested = s_Canvases[i];
                     if (nested != canvas && nested.rootCanvas == canvas) ReleaseNestedDriver(nested);
                 }
+            }
+            if (!canvas.m_Destroyed)
+            {
+                canvas.m_DriveScreenW = screenW;
+                canvas.m_DriveScreenH = screenH;
+                canvas.m_DriveScale = scale;
+                canvas.m_DrivePlaneDist = canvas.m_PlaneDistance;
+                canvas.m_DriveMode = canvas.m_RenderMode;
+                canvas.m_DriveCamera = camera;
+                canvas.m_DriveCamPixelRect = pixels;
+                canvas.m_DriveCamTransformVer = camTVer;
+                canvas.m_DriveCamOrtho = camOrtho;
+                canvas.m_DriveCamOrthoSize = camOrthoSize;
+                canvas.m_DriveCamFov = camFov;
+                canvas.m_DriveRectVer = rect.SyncedVersion;
+                canvas.m_DriveHierarchyRev = SceneRegistry.HierarchyRevision;
+                canvas.m_DriveStructureVer = s_StructureVersion;
+                canvas.m_DriveCacheValid = true;
             }
         }
 
@@ -361,25 +547,25 @@ namespace Unbound.Runtime
         static void SetWorldPose(RectTransform rect, Vector3 world, Quaternion rotation, float scale)
         {
             var parent = rect.m_Parent;
-            var local = parent == null ? world : parent.worldToLocalMatrix.MultiplyPoint3x4(world);
+            if (parent == null)
+            {
+                rect.m_AnchoredPosition = new Vector2(world.x, world.y);
+                rect.m_LocalPosition = world;
+                rect.m_LocalRotation = rotation;
+                rect.m_LocalScale = Vector3.one * scale;
+                return;
+            }
+            var local = parent.worldToLocalMatrix.MultiplyPoint3x4(world);
             var reference = rect.AnchorReference();
             rect.m_AnchoredPosition = new Vector2(local.x - reference.x, local.y - reference.y);
             rect.m_LocalPosition = local;
-            if (parent == null)
-            {
-                rect.m_LocalRotation = rotation;
-                rect.m_LocalScale = Vector3.one * scale;
-            }
-            else
-            {
-                var parentScale = parent.lossyScale;
-                rect.m_LocalRotation = QuaternionMath.Normalize(Transform.ReflectRotation(Quaternion.Inverse(parent.rotation) * rotation, parentScale));
-                // Unity projects the parent's basis onto the requested world rotation before
-                // solving the scale. Dividing by parent.lossyScale fails under rotated,
-                // non-uniform scale because that basis contains shear.
-                var basis = Matrix4x4.Rotate(Quaternion.Inverse(rotation)) * parent.localToWorldMatrix * Matrix4x4.Rotate(rect.m_LocalRotation);
-                rect.m_LocalScale = new Vector3(scale / basis.m00, scale / basis.m11, scale / basis.m22);
-            }
+            var parentScale = parent.lossyScale;
+            rect.m_LocalRotation = QuaternionMath.Normalize(Transform.ReflectRotation(Quaternion.Inverse(parent.rotation) * rotation, parentScale));
+            // Unity projects the parent's basis onto the requested world rotation before
+            // solving the scale. Dividing by parent.lossyScale fails under rotated,
+            // non-uniform scale because that basis contains shear.
+            var basis = Matrix4x4.Rotate(Quaternion.Inverse(rotation)) * parent.localToWorldMatrix * Matrix4x4.Rotate(rect.m_LocalRotation);
+            rect.m_LocalScale = new Vector3(scale / basis.m00, scale / basis.m11, scale / basis.m22);
         }
 
         /// <summary>Canvases drawn on their own: roots and nested canvases that override sorting.</summary>
@@ -391,7 +577,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < s_Canvases.Count; i++)
             {
                 var canvas = s_Canvases[i];
-                if (!canvas || !canvas.isActiveAndEnabled) continue;
+                if (canvas == null || canvas.m_Destroyed || !canvas.IsActiveAndEnabledNoThrow) continue;
                 var cgo = canvas.m_GameObject;
                 if (cgo != null && (cgo.EffectiveSceneCullingMask & SceneConstants.GameViewObjects) == 0UL) continue;
                 if ((!measured || !canvas.m_OverrideSorting) && UnderDisabledCanvas(canvas)) continue;
@@ -414,29 +600,49 @@ namespace Unbound.Runtime
             int structureVer = s_StructureVersion;
             int rectVer = RectTransform.s_TransformVersion;
 
-            var list = s_CameraCanvasesScratch;
-            if (ReferenceEquals(s_CachedCamTarget, targetCamera)
-                && s_CachedCamSceneView == isSceneView
-                && s_CachedCamSceneMask == camSceneMask
-                && s_CachedCamStructureVer == structureVer
-                && s_CachedCamHierarchyRev == hierarchyRev
-                && s_CachedCamRectVer == rectVer
-                && s_CachedCamMeasured == measured)
+            CameraCanvasCacheSlot matched = null;
+            CameraCanvasCacheSlot lru = s_CameraCacheSlots[0];
+            for (int s = 0; s < CameraCacheSlotCount; s++)
             {
+                var slot = s_CameraCacheSlots[s];
+                if (slot.Used && ReferenceEquals(slot.Target, targetCamera))
+                {
+                    matched = slot;
+                    break;
+                }
+                if (!slot.Used || (lru.Used && slot.LastUseStamp < lru.LastUseStamp))
+                    lru = slot;
+            }
+
+            if (matched != null
+                && matched.IsSceneView == isSceneView
+                && matched.SceneMask == camSceneMask
+                && matched.StructureVer == structureVer
+                && matched.HierarchyRev == hierarchyRev
+                && matched.RectVer == rectVer
+                && matched.Measured == measured)
+            {
+                var cachedList = matched.Canvases;
+                int cachedCount = cachedList.Count;
                 bool posesUnchanged = true;
-                int cachedCount = list.Count;
                 for (int i = 0; i < cachedCount; i++)
                 {
-                    var c = list[i];
-                    if (c == null || c.m_Destroyed || c.transform.SyncedVersion != s_CachedCamTransformVersions[i])
+                    var c = cachedList[i];
+                    if (c == null || c.m_Destroyed || c.transform.SyncedVersion != matched.TransformVersions[i])
                     {
                         posesUnchanged = false;
                         break;
                     }
                 }
-                if (posesUnchanged) return list;
+                if (posesUnchanged)
+                {
+                    matched.LastUseStamp = ++s_CameraCacheStamp;
+                    return cachedList;
+                }
             }
 
+            var dstSlot = matched ?? lru;
+            var list = dstSlot.Canvases;
             list.Clear();
             for (int i = 0; i < s_Canvases.Count; i++)
             {
@@ -457,17 +663,19 @@ namespace Unbound.Runtime
                 list.Add(canvas);
             }
             if (list.Count > 1) list.Sort(s_CompareCanvases);
-            if (s_CachedCamTransformVersions.Length < list.Count)
-                s_CachedCamTransformVersions = new int[Math.Max(list.Count, 16)];
+            if (dstSlot.TransformVersions.Length < list.Count)
+                dstSlot.TransformVersions = new int[Math.Max(list.Count, 16)];
             for (int i = 0; i < list.Count; i++)
-                s_CachedCamTransformVersions[i] = list[i].transform.SyncedVersion;
-            s_CachedCamTarget = targetCamera;
-            s_CachedCamSceneView = isSceneView;
-            s_CachedCamSceneMask = camSceneMask;
-            s_CachedCamStructureVer = structureVer;
-            s_CachedCamHierarchyRev = hierarchyRev;
-            s_CachedCamRectVer = rectVer;
-            s_CachedCamMeasured = measured;
+                dstSlot.TransformVersions[i] = list[i].transform.SyncedVersion;
+            dstSlot.Used = true;
+            dstSlot.Target = targetCamera;
+            dstSlot.IsSceneView = isSceneView;
+            dstSlot.SceneMask = camSceneMask;
+            dstSlot.StructureVer = structureVer;
+            dstSlot.HierarchyRev = hierarchyRev;
+            dstSlot.RectVer = rectVer;
+            dstSlot.Measured = measured;
+            dstSlot.LastUseStamp = ++s_CameraCacheStamp;
             return list;
         }
 
@@ -482,7 +690,7 @@ namespace Unbound.Runtime
                 for (int i = 0; i < s_SortedCanvases.Count; i++)
                 {
                     var c = s_SortedCanvases[i];
-                    if (c.renderMode != RenderMode.ScreenSpaceOverlay) break;
+                    if (c.RenderModeFast() != RenderMode.ScreenSpaceOverlay) break;
                     var cgo = c.m_GameObject;
                     if (cgo != null && (cgo.EffectiveSceneCullingMask & SceneConstants.GameViewObjects) == 0UL) continue;
                     s_OverlayBuffer.Add(c);
@@ -508,28 +716,30 @@ namespace Unbound.Runtime
         /// tests/projects/display, an overlay canvas on Display 2 is not drawn).</summary>
         public void CollectOverlayDraws(List<FrameBuilder.DrawItem> into)
         {
-            foreach (var canvas in OverlayCanvases())
+            var canvases = OverlayCanvases();
+            for (int i = 0; i < canvases.Count; i++)
             {
+                var canvas = canvases[i];
                 var root = canvas.rootCanvas;
                 if ((root != null ? root : canvas).m_TargetDisplay != 0) continue;
                 CollectCanvas(canvas, null, into);
             }
         }
 
-        static bool HasValidDrawSummary(Canvas canvas, long hierarchyRev, int structureVer, int visualVer)
+        static bool HasValidDrawSummary(Canvas canvas, long hierarchyRev, int structureVer, int globalVisualVer)
         {
             return canvas.m_CachedDrawStructureVer == structureVer
                 && canvas.m_CachedDrawHierarchyRev == hierarchyRev
-                && canvas.m_CachedDrawVisualVer == visualVer;
+                && canvas.m_CachedDrawGlobalVisualVer == globalVisualVer
+                && canvas.m_CachedDrawLocalVisualVer == canvas.m_LocalVisualVersion
+                && FloatBits.Same(canvas.m_CachedDrawParentAlpha, InheritedAlphaAbove(canvas.transform.m_Parent));
         }
 
-        static bool HasValidCullBounds(Canvas canvas, long hierarchyRev, int structureVer, int visualVer, int rectVer)
+        static bool HasValidCullBounds(Canvas canvas, long hierarchyRev, int structureVer, int globalVisualVer, int rectVer)
         {
             return canvas.m_CachedHasCullBounds
                 && canvas.m_CachedAllRectTransforms
-                && canvas.m_CachedDrawStructureVer == structureVer
-                && canvas.m_CachedDrawHierarchyRev == hierarchyRev
-                && canvas.m_CachedDrawVisualVer == visualVer
+                && HasValidDrawSummary(canvas, hierarchyRev, structureVer, globalVisualVer)
                 && canvas.m_CachedDrawRectVer == rectVer
                 && canvas.m_CachedDrawRootTransformVer == canvas.transform.SyncedVersion;
         }
@@ -543,15 +753,15 @@ namespace Unbound.Runtime
             int rangeHigh,
             long hierarchyRev,
             int structureVer,
-            int visualVer,
+            int globalVisualVer,
             int rectVer)
         {
             if (isSceneView) return false;
-            if (!HasValidDrawSummary(canvas, hierarchyRev, structureVer, visualVer)) return false;
+            if (!HasValidDrawSummary(canvas, hierarchyRev, structureVer, globalVisualVer)) return false;
             if (canvas.m_CachedMaxQueue < rangeLow || canvas.m_CachedMinQueue > rangeHigh) return true;
             if (hasFrustum
                 && canvas.rootCanvas.m_RenderMode == RenderMode.WorldSpace
-                && HasValidCullBounds(canvas, hierarchyRev, structureVer, visualVer, rectVer)
+                && HasValidCullBounds(canvas, hierarchyRev, structureVer, globalVisualVer, rectVer)
                 && !FrameBuilder.InFrustum(viewProj, canvas.m_CachedCullBounds, allowEmpty: true))
                 return true;
             return false;
@@ -573,13 +783,13 @@ namespace Unbound.Runtime
             Matrix4x4 viewProj = hasFrustum ? camera.Projection * camera.View : default;
             long hierarchyRev = SceneRegistry.HierarchyRevision;
             int structureVer = s_StructureVersion;
-            int visualVer = s_VisualVersion;
+            int globalVisualVer = s_VisualVersion;
             int rectVer = RectTransform.s_TransformVersion;
             for (int ci = 0; ci < count; ci++)
             {
                 var canvas = cameraCanvases[ci];
                 if ((mask & (1 << canvas.m_GameObject.m_Layer)) == 0) continue;
-                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, visualVer, rectVer))
+                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, globalVisualVer, rectVer))
                     continue;
                 return true;
             }
@@ -605,7 +815,7 @@ namespace Unbound.Runtime
             Matrix4x4 viewProj = hasFrustum ? camera.Projection * camera.View : default;
             long hierarchyRev = SceneRegistry.HierarchyRevision;
             int structureVer = s_StructureVersion;
-            int visualVer = s_VisualVersion;
+            int globalVisualVer = s_VisualVersion;
             int rectVer = RectTransform.s_TransformVersion;
             for (int ci = 0; ci < count; ci++)
             {
@@ -616,7 +826,7 @@ namespace Unbound.Runtime
                         Trace.Render($"  canvas '{canvas.name}' culled by camera '{camera.Camera?.name}' (layer {canvas.m_GameObject.m_Layer})");
                     continue;
                 }
-                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, visualVer, rectVer))
+                if (CanSkipCameraCanvas(canvas, isSceneView, hasFrustum, in viewProj, rangeLow, rangeHigh, hierarchyRev, structureVer, globalVisualVer, rectVer))
                     continue;
                 CollectCanvas(canvas, camera, into);
             }
@@ -650,59 +860,78 @@ namespace Unbound.Runtime
             float parentAlpha = InheritedAlphaAbove(canvas.transform.m_Parent);
             bool linearColorSpace = QualitySettings.activeColorSpace == ColorSpace.Linear;
             int alphaTexCount = CanvasRenderer.s_AlphaTextureCount;
+            bool isCamera = camera != null;
+            bool isSceneView = isCamera && camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
 
-            if (camera == null)
+            int structureVer = s_StructureVersion;
+            long hierarchyRev = SceneRegistry.HierarchyRevision;
+            int globalVisualVer = s_VisualVersion;
+            int localVisualVer = canvas.m_LocalVisualVersion;
+            int localGroupVer = canvas.m_LocalGroupVersion;
+            int rectVer = RectTransform.s_TransformVersion;
+            int canvasTVer = canvas.transform.SyncedVersion;
+            int rootTVer = root.transform.SyncedVersion;
+            int matVer = Material.s_AnyVersion;
+            int texSync = Texture.s_SyncEpoch;
+            int texDestroyed = Texture.s_DestroyedEpoch;
+
+            // Tier 1: Whole-canvas draw cache hit (for both Overlay and non-SceneView Camera canvases).
+            if (!isSceneView
+                && canvas.m_CachedOverlayValid
+                && canvas.m_CachedOverlayIsCamera == isCamera
+                && canvas.m_CachedOverlayStructureVer == structureVer
+                && canvas.m_CachedOverlayHierarchyRev == hierarchyRev
+                && canvas.m_CachedOverlayGlobalVisualVer == globalVisualVer
+                && canvas.m_CachedOverlayLocalVisualVer == localVisualVer
+                && canvas.m_CachedOverlayRectVer == rectVer
+                && canvas.m_CachedOverlayCanvasTransformVer == canvasTVer
+                && canvas.m_CachedOverlayRootTransformVer == rootTVer
+                && canvas.m_CachedOverlayMatVer == matVer
+                && canvas.m_CachedOverlayTexSync == texSync
+                && canvas.m_CachedOverlayTexDestroyed == texDestroyed
+                && canvas.m_CachedOverlayLinear == linearColorSpace
+                && canvas.m_CachedOverlayAlphaTexCount == alphaTexCount
+                && canvas.m_CachedOverlayLayer == layer
+                && canvas.m_CachedOverlayOrder == order
+                && FloatBits.Same(canvas.m_CachedOverlayParentAlpha, parentAlpha))
             {
-                int structureVer = s_StructureVersion;
-                long hierarchyRev = SceneRegistry.HierarchyRevision;
-                int visualVer = s_VisualVersion;
-                int rectVer = RectTransform.s_TransformVersion;
-                int canvasTVer = canvas.transform.SyncedVersion;
-                int rootTVer = root.transform.SyncedVersion;
-                int matVer = Material.s_AnyVersion;
-                int texSync = Texture.s_SyncEpoch;
-                int texDestroyed = Texture.s_DestroyedEpoch;
-
-                if (canvas.m_CachedOverlayValid
-                    && canvas.m_CachedOverlayStructureVer == structureVer
-                    && canvas.m_CachedOverlayHierarchyRev == hierarchyRev
-                    && canvas.m_CachedOverlayVisualVer == visualVer
-                    && canvas.m_CachedOverlayRectVer == rectVer
-                    && canvas.m_CachedOverlayCanvasTransformVer == canvasTVer
-                    && canvas.m_CachedOverlayRootTransformVer == rootTVer
-                    && canvas.m_CachedOverlayMatVer == matVer
-                    && canvas.m_CachedOverlayTexSync == texSync
-                    && canvas.m_CachedOverlayTexDestroyed == texDestroyed
-                    && canvas.m_CachedOverlayLinear == linearColorSpace
-                    && canvas.m_CachedOverlayAlphaTexCount == alphaTexCount
-                    && canvas.m_CachedOverlayLayer == layer
-                    && canvas.m_CachedOverlayOrder == order
-                    && FloatBits.Same(canvas.m_CachedOverlayParentAlpha, parentAlpha))
+                bool meshesValid = true;
+                var tracked = canvas.m_CachedOverlayMeshes;
+                int meshCount = canvas.m_CachedOverlayMeshCount;
+                for (int i = 0; i < meshCount; i++)
                 {
-                    bool meshesValid = true;
-                    var tracked = canvas.m_CachedOverlayMeshes;
-                    int meshCount = canvas.m_CachedOverlayMeshCount;
-                    for (int i = 0; i < meshCount; i++)
+                    var (m, ver, bVer) = tracked[i];
+                    if (m == null || m.m_Destroyed || m.m_ContentVersion != ver || m.m_BoundsVersion != bVer)
                     {
-                        var (m, ver) = tracked[i];
-                        if (m == null || m.m_Destroyed || m.m_ContentVersion != ver)
-                        {
-                            meshesValid = false;
-                            break;
-                        }
+                        meshesValid = false;
+                        break;
                     }
-                    if (meshesValid)
+                }
+                if (meshesValid)
+                {
+                    var cached = canvas.m_CachedOverlayItems;
+                    int count = canvas.m_CachedOverlayCount;
+                    if (!isCamera)
                     {
-                        var cached = canvas.m_CachedOverlayItems;
-                        int count = canvas.m_CachedOverlayCount;
                         for (int i = 0; i < count; i++)
                         {
                             var item = cached[i];
                             item.Sequence = FrameBuilder.NextSequence();
                             into.Add(item);
                         }
-                        return;
                     }
+                    else if (count > 0)
+                    {
+                        float cachedDistance = FrameBuilder.Distance(camera, canvas.m_CachedDrawnBoundsCenter);
+                        for (int i = 0; i < count; i++)
+                        {
+                            var item = cached[i];
+                            item.Sequence = FrameBuilder.NextSequence();
+                            item.Distance = cachedDistance;
+                            into.Add(item);
+                        }
+                    }
+                    return;
                 }
             }
 
@@ -711,16 +940,177 @@ namespace Unbound.Runtime
             s_HasCullBounds = false;
             s_WalkMinQueue = int.MaxValue;
             s_WalkMaxQueue = int.MinValue;
-            s_WalkAllRectTransforms = true;
             s_WalkTrackedMeshCount = 0;
             // Nothing the walk does moves the root: its matrices once for the whole canvas.
             var placement = new RootPlacement(root.transform);
-            if (m_Batches.HasEntries) m_Batches.Clear();
-            bool useAlphaBatches = alphaTexCount > 0;
-            bool isSceneView = camera != null && camera.Camera != null && camera.Camera.cameraType == CameraType.SceneView;
-            ulong camSceneMask = isSceneView ? camera.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
-            Walk(canvas.transform, canvas, placement, camera, into, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask);
-            if (camera == null)
+
+            // Tier 2: Flat compiled entry list — skip DFS walk and m_Components scans, and only
+            // rebuild CanvasRenderers whose own visual/transform/mesh version actually changed.
+            bool canUseCompiled = !isSceneView
+                && alphaTexCount == 0
+                && canvas.m_CompiledValid
+                && canvas.m_CompiledHierarchyRev == hierarchyRev
+                && canvas.m_CompiledStructureVer == structureVer
+                && FloatBits.Same(canvas.m_CompiledParentAlpha, parentAlpha)
+                && (!canvas.m_CompiledHasGroups || canvas.m_CompiledLocalGroupVer == localGroupVer);
+
+            if (canUseCompiled)
+            {
+                s_WalkAllRectTransforms = canvas.m_CompiledAllRectTransforms;
+                bool sharedStateSame = canvas.m_CompiledIsCamera == isCamera
+                    && canvas.m_CompiledRootTransformVer == placement.RootTransformVer
+                    && canvas.m_CompiledMatVer == matVer
+                    && canvas.m_CompiledTexSync == texSync
+                    && canvas.m_CompiledTexDestroyed == texDestroyed
+                    && canvas.m_CompiledLinear == linearColorSpace
+                    && canvas.m_CompiledLayer == layer
+                    && canvas.m_CompiledOrder == order
+                    && canvas.m_CompiledGlobalVisualVer == globalVisualVer;
+
+                var entries = canvas.m_CompiledEntries;
+                int entryCount = canvas.m_CompiledEntryCount;
+                var prevItems = canvas.m_CachedOverlayItems;
+                int prevItemCount = canvas.m_CachedOverlayCount;
+                Canvas.CompiledCameraBounds[] camBounds = null;
+                if (isCamera)
+                {
+                    if (canvas.m_CompiledCamBounds == null || canvas.m_CompiledCamBounds.Length < entryCount)
+                        canvas.m_CompiledCamBounds = entryCount > 0 ? new Canvas.CompiledCameraBounds[entryCount] : Array.Empty<Canvas.CompiledCameraBounds>();
+                    camBounds = canvas.m_CompiledCamBounds;
+                }
+                for (int ei = 0; ei < entryCount; ei++)
+                {
+                    ref var entry = ref entries[ei];
+                    byte flags = entry.Flags;
+                    if ((flags & Canvas.CompiledEntry.FlagIsPop) == 0)
+                    {
+                        var cr = entry.Renderer;
+                        bool hasCachedDraw = (flags & Canvas.CompiledEntry.FlagHasCachedDraw) != 0;
+                        bool cachedCulled = (flags & Canvas.CompiledEntry.FlagCachedCulled) != 0;
+                        bool cachedAlwaysGamma = (flags & Canvas.CompiledEntry.FlagCachedAlwaysGamma) != 0;
+                        if (sharedStateSame
+                            && hasCachedDraw
+                            && (cachedCulled || (prevItems != null && (uint)entry.CachedDrawIndex < (uint)prevItemCount))
+                            && cr.m_VisualVersion == entry.CachedRendererVer
+                            && entry.Transform.m_Version == entry.CachedTransformVer
+                            && ReferenceEquals(cr.m_Mesh, entry.CachedMesh)
+                            && (entry.CachedMesh == null || (!entry.CachedMesh.m_Destroyed
+                                && entry.CachedMesh.m_ContentVersion == entry.CachedMeshContentVer
+                                && entry.CachedMesh.m_BoundsVersion == entry.CachedMeshBoundsVer))
+                            && entry.EffectiveCanvas.m_VertexColorAlwaysGammaSpace == cachedAlwaysGamma)
+                        {
+                            if (!cachedCulled)
+                            {
+                                if (entry.CachedMesh != null) TrackWalkMesh(entry.CachedMesh);
+                                var item = prevItems[entry.CachedDrawIndex];
+                                item.Sequence = FrameBuilder.NextSequence();
+                                entry.CachedDrawIndex = into.Count - first;
+                                into.Add(item);
+                                int q = entry.CachedQueue;
+                                if (q < s_WalkMinQueue) s_WalkMinQueue = q;
+                                if (q > s_WalkMaxQueue) s_WalkMaxQueue = q;
+                                if (isCamera)
+                                {
+                                    ref var cb = ref camBounds[ei];
+                                    if (cb.HasDrawnBounds) EncapsulateBounds(ref s_DrawnBounds, ref s_HasDrawnBounds, cb.DrawnBounds);
+                                    if (cb.HasCullBounds) EncapsulateBounds(ref s_CullBounds, ref s_HasCullBounds, cb.CullBounds);
+                                }
+                            }
+                            else if (cr.m_Mesh != null && !cr.m_Cull && cr.m_MaterialCount != 0)
+                            {
+                                TrackWalkMesh(cr.m_Mesh);
+                            }
+                            continue;
+                        }
+                        if (isCamera)
+                            EmitCompiledRendererDraws(ref entry, ref camBounds[ei], in placement, true, into, first, layer, order, linearColorSpace);
+                        else
+                        {
+                            Canvas.CompiledCameraBounds dummyBounds = default;
+                            EmitCompiledRendererDraws(ref entry, ref dummyBounds, in placement, false, into, first, layer, order, linearColorSpace);
+                        }
+                    }
+                    else
+                    {
+                        EmitRendererPopDraws(entry.Renderer, entry.Transform, entry.EffectiveCanvas, in placement, into, layer, order, entry.GroupAlpha, linearColorSpace);
+                    }
+                }
+                canvas.m_CompiledIsCamera = isCamera;
+                canvas.m_CompiledRootTransformVer = placement.RootTransformVer;
+                canvas.m_CompiledMatVer = matVer;
+                canvas.m_CompiledTexSync = texSync;
+                canvas.m_CompiledTexDestroyed = texDestroyed;
+                canvas.m_CompiledLinear = linearColorSpace;
+                canvas.m_CompiledLayer = layer;
+                canvas.m_CompiledOrder = order;
+                canvas.m_CompiledGlobalVisualVer = globalVisualVer;
+            }
+            else
+            {
+                // Tier 3: Full DFS walk (rebuilds flat compiled entry list when !isSceneView && alphaTexCount == 0).
+                s_WalkAllRectTransforms = true;
+                s_WalkCompiledCount = 0;
+                s_WalkHasGroups = false;
+                bool compile = !isSceneView && alphaTexCount == 0;
+                if (m_Batches.HasEntries) m_Batches.Clear();
+                bool useAlphaBatches = alphaTexCount > 0;
+                ulong camSceneMask = isSceneView ? camera.Camera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
+                Walk(canvas.transform, canvas, canvas, in placement, isCamera, into, first, layer, order, isCanvasRoot: true, parentAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask, compile, hierarchyRev, structureVer);
+
+                if (compile)
+                {
+                    int prevCompiled = canvas.m_CompiledEntryCount;
+                    if (s_WalkCompiledCount > 0)
+                    {
+                        if (canvas.m_CompiledEntries == null || canvas.m_CompiledEntries.Length < s_WalkCompiledCount)
+                            canvas.m_CompiledEntries = new Canvas.CompiledEntry[s_WalkCompiledCount];
+                        Array.Copy(s_WalkCompiledEntries, 0, canvas.m_CompiledEntries, 0, s_WalkCompiledCount);
+                        if (isCamera)
+                        {
+                            if (canvas.m_CompiledCamBounds == null || canvas.m_CompiledCamBounds.Length < s_WalkCompiledCount)
+                                canvas.m_CompiledCamBounds = new Canvas.CompiledCameraBounds[s_WalkCompiledCount];
+                            Array.Copy(s_WalkCompiledCamBounds, 0, canvas.m_CompiledCamBounds, 0, s_WalkCompiledCount);
+                        }
+                        else
+                        {
+                            canvas.m_CompiledCamBounds = null;
+                        }
+                    }
+                    if (canvas.m_CompiledEntries != null && s_WalkCompiledCount < prevCompiled)
+                        Array.Clear(canvas.m_CompiledEntries, s_WalkCompiledCount, prevCompiled - s_WalkCompiledCount);
+                    canvas.m_CompiledEntryCount = s_WalkCompiledCount;
+                    canvas.m_CompiledAllRectTransforms = s_WalkAllRectTransforms;
+                    canvas.m_CompiledHasGroups = s_WalkHasGroups;
+                    canvas.m_CompiledIsCamera = isCamera;
+                    canvas.m_CompiledHierarchyRev = hierarchyRev;
+                    canvas.m_CompiledStructureVer = structureVer;
+                    canvas.m_CompiledLocalGroupVer = localGroupVer;
+                    canvas.m_CompiledGlobalVisualVer = globalVisualVer;
+                    canvas.m_CompiledRootTransformVer = placement.RootTransformVer;
+                    canvas.m_CompiledMatVer = matVer;
+                    canvas.m_CompiledTexSync = texSync;
+                    canvas.m_CompiledTexDestroyed = texDestroyed;
+                    canvas.m_CompiledLinear = linearColorSpace;
+                    canvas.m_CompiledLayer = layer;
+                    canvas.m_CompiledOrder = order;
+                    canvas.m_CompiledParentAlpha = parentAlpha;
+                    canvas.m_CompiledValid = true;
+                }
+                else if (!isSceneView)
+                {
+                    if (canvas.m_CompiledEntries != null && canvas.m_CompiledEntryCount > 0)
+                        Array.Clear(canvas.m_CompiledEntries, 0, canvas.m_CompiledEntryCount);
+                    canvas.m_CompiledEntryCount = 0;
+                    canvas.m_CompiledValid = false;
+                }
+                if (s_WalkCompiledCount > 0)
+                {
+                    Array.Clear(s_WalkCompiledEntries, 0, s_WalkCompiledCount);
+                    s_WalkCompiledCount = 0;
+                }
+            }
+
+            if (!isSceneView)
             {
                 if (s_WalkAllRectTransforms)
                 {
@@ -741,26 +1131,30 @@ namespace Unbound.Runtime
                     if (s_WalkTrackedMeshCount > 0)
                     {
                         if (canvas.m_CachedOverlayMeshes == null || canvas.m_CachedOverlayMeshes.Length < s_WalkTrackedMeshCount)
-                            canvas.m_CachedOverlayMeshes = new (Mesh, int)[s_WalkTrackedMeshCount];
+                            canvas.m_CachedOverlayMeshes = new (Mesh, int, int)[s_WalkTrackedMeshCount];
                         Array.Copy(s_WalkTrackedMeshes, 0, canvas.m_CachedOverlayMeshes, 0, s_WalkTrackedMeshCount);
                     }
                     if (canvas.m_CachedOverlayMeshes != null && s_WalkTrackedMeshCount < prevMeshCount)
                         Array.Clear(canvas.m_CachedOverlayMeshes, s_WalkTrackedMeshCount, prevMeshCount - s_WalkTrackedMeshCount);
                     canvas.m_CachedOverlayMeshCount = s_WalkTrackedMeshCount;
-                    canvas.m_CachedOverlayStructureVer = s_StructureVersion;
-                    canvas.m_CachedOverlayHierarchyRev = SceneRegistry.HierarchyRevision;
-                    canvas.m_CachedOverlayVisualVer = s_VisualVersion;
-                    canvas.m_CachedOverlayRectVer = RectTransform.s_TransformVersion;
-                    canvas.m_CachedOverlayCanvasTransformVer = canvas.transform.SyncedVersion;
-                    canvas.m_CachedOverlayRootTransformVer = root.transform.SyncedVersion;
-                    canvas.m_CachedOverlayMatVer = Material.s_AnyVersion;
-                    canvas.m_CachedOverlayTexSync = Texture.s_SyncEpoch;
-                    canvas.m_CachedOverlayTexDestroyed = Texture.s_DestroyedEpoch;
+                    canvas.m_CachedOverlayStructureVer = structureVer;
+                    canvas.m_CachedOverlayHierarchyRev = hierarchyRev;
+                    canvas.m_CachedOverlayGlobalVisualVer = globalVisualVer;
+                    canvas.m_CachedOverlayLocalVisualVer = localVisualVer;
+                    canvas.m_CachedOverlayVisualVer = unchecked(globalVisualVer * 397 ^ localVisualVer);
+                    canvas.m_CachedOverlayRectVer = rectVer;
+                    canvas.m_CachedOverlayCanvasTransformVer = canvasTVer;
+                    canvas.m_CachedOverlayRootTransformVer = rootTVer;
+                    canvas.m_CachedOverlayMatVer = matVer;
+                    canvas.m_CachedOverlayTexSync = texSync;
+                    canvas.m_CachedOverlayTexDestroyed = texDestroyed;
                     canvas.m_CachedOverlayLinear = linearColorSpace;
                     canvas.m_CachedOverlayAlphaTexCount = alphaTexCount;
                     canvas.m_CachedOverlayLayer = layer;
                     canvas.m_CachedOverlayOrder = order;
                     canvas.m_CachedOverlayParentAlpha = parentAlpha;
+                    canvas.m_CachedOverlayIsCamera = isCamera;
+                    canvas.m_CachedDrawnBoundsCenter = s_HasDrawnBounds ? s_DrawnBounds.center : Vector3.zero;
                     canvas.m_CachedOverlayValid = true;
                 }
                 else
@@ -779,20 +1173,23 @@ namespace Unbound.Runtime
                 Array.Clear(s_WalkTrackedMeshes, 0, s_WalkTrackedMeshCount);
                 s_WalkTrackedMeshCount = 0;
             }
-            if (camera != null && !isSceneView)
+            if (isCamera && !isSceneView)
             {
-                canvas.m_CachedDrawStructureVer = s_StructureVersion;
-                canvas.m_CachedDrawHierarchyRev = SceneRegistry.HierarchyRevision;
-                canvas.m_CachedDrawVisualVer = s_VisualVersion;
-                canvas.m_CachedDrawRectVer = RectTransform.s_TransformVersion;
-                canvas.m_CachedDrawRootTransformVer = canvas.transform.SyncedVersion;
+                canvas.m_CachedDrawStructureVer = structureVer;
+                canvas.m_CachedDrawHierarchyRev = hierarchyRev;
+                canvas.m_CachedDrawGlobalVisualVer = globalVisualVer;
+                canvas.m_CachedDrawLocalVisualVer = localVisualVer;
+                canvas.m_CachedDrawVisualVer = unchecked(globalVisualVer * 397 ^ localVisualVer);
+                canvas.m_CachedDrawParentAlpha = parentAlpha;
+                canvas.m_CachedDrawRectVer = rectVer;
+                canvas.m_CachedDrawRootTransformVer = canvasTVer;
                 canvas.m_CachedAllRectTransforms = s_WalkAllRectTransforms;
                 canvas.m_CachedMinQueue = s_WalkMinQueue;
                 canvas.m_CachedMaxQueue = s_WalkMaxQueue;
                 canvas.m_CachedHasCullBounds = s_HasCullBounds;
                 canvas.m_CachedCullBounds = s_CullBounds;
             }
-            if (camera == null || first == into.Count) return;
+            if (!isCamera || first == into.Count) return;
             // Among the camera's draws a canvas sorts as one unit, at the centre of the bounds of
             // what it draws (not at its own transform): a canvas whose content lies behind its root
             // sorts behind (measured in Unity 6, tests/projects/sorting).
@@ -813,18 +1210,36 @@ namespace Unbound.Runtime
         static int s_WalkMinQueue;
         static int s_WalkMaxQueue;
         static bool s_WalkAllRectTransforms;
-        static (Mesh Mesh, int ContentVer)[] s_WalkTrackedMeshes = new (Mesh, int)[16];
+        static bool s_WalkHasGroups;
+        static (Mesh Mesh, int ContentVer, int BoundsVer)[] s_WalkTrackedMeshes = new (Mesh, int, int)[16];
         static int s_WalkTrackedMeshCount;
+        static Canvas.CompiledEntry[] s_WalkCompiledEntries = new Canvas.CompiledEntry[16];
+        static Canvas.CompiledCameraBounds[] s_WalkCompiledCamBounds = Array.Empty<Canvas.CompiledCameraBounds>();
+        static int s_WalkCompiledCount;
 
         static void TrackWalkMesh(Mesh m)
         {
             if (m == null) return;
             if (s_WalkTrackedMeshCount >= s_WalkTrackedMeshes.Length)
                 Array.Resize(ref s_WalkTrackedMeshes, s_WalkTrackedMeshes.Length * 2);
-            s_WalkTrackedMeshes[s_WalkTrackedMeshCount++] = (m, m.m_ContentVersion);
+            s_WalkTrackedMeshes[s_WalkTrackedMeshCount++] = (m, m.m_ContentVersion, m.m_BoundsVersion);
         }
 
-        static void AddBoundsInto(ref Bounds accum, ref bool hasBounds, Bounds local, Matrix4x4 model)
+        static int AllocWalkCompiledSlot(bool isCamera)
+        {
+            int idx = s_WalkCompiledCount++;
+            if (idx >= s_WalkCompiledEntries.Length)
+                Array.Resize(ref s_WalkCompiledEntries, s_WalkCompiledEntries.Length * 2);
+            if (isCamera && idx >= s_WalkCompiledCamBounds.Length)
+            {
+                int nextLen = s_WalkCompiledCamBounds.Length == 0 ? 16 : s_WalkCompiledCamBounds.Length * 2;
+                while (nextLen <= idx) nextLen *= 2;
+                Array.Resize(ref s_WalkCompiledCamBounds, nextLen);
+            }
+            return idx;
+        }
+
+        static Bounds TransformBounds(Bounds local, in Matrix4x4 model)
         {
             var c = model.MultiplyPoint3x4(local.center);
             var e = local.extents;
@@ -835,24 +1250,34 @@ namespace Unbound.Runtime
                 Math.Abs(x.x) + Math.Abs(y.x) + Math.Abs(z.x),
                 Math.Abs(x.y) + Math.Abs(y.y) + Math.Abs(z.y),
                 Math.Abs(x.z) + Math.Abs(y.z) + Math.Abs(z.z));
-            var world = new Bounds(c, extents * 2f);
+            return new Bounds(c, extents * 2f);
+        }
+
+        static void EncapsulateBounds(ref Bounds accum, ref bool hasBounds, Bounds world)
+        {
             if (hasBounds) accum.Encapsulate(world);
             else { accum = world; hasBounds = true; }
         }
 
-        static void AddDrawnBounds(Bounds local, Matrix4x4 model) =>
-            AddBoundsInto(ref s_DrawnBounds, ref s_HasDrawnBounds, local, model);
+        static void AddBoundsInto(ref Bounds accum, ref bool hasBounds, Bounds local, in Matrix4x4 model) =>
+            EncapsulateBounds(ref accum, ref hasBounds, TransformBounds(local, in model));
 
-        static void AddCullBounds(Bounds local, Matrix4x4 model) =>
-            AddBoundsInto(ref s_CullBounds, ref s_HasCullBounds, local, model);
+        static void AddDrawnBounds(Bounds local, in Matrix4x4 model) =>
+            AddBoundsInto(ref s_DrawnBounds, ref s_HasDrawnBounds, local, in model);
+
+        static void AddCullBounds(Bounds local, in Matrix4x4 model) =>
+            AddBoundsInto(ref s_CullBounds, ref s_HasCullBounds, local, in model);
 
         /// <summary>Whether a canvas lies under a disabled one: nothing there is drawn, enabled
         /// canvases included (measured, 6000.0, tests/projects/sorting).</summary>
         static bool UnderDisabledCanvas(Canvas canvas)
         {
             for (var t = canvas.transform.m_Parent; t != null; t = t.m_Parent)
-                foreach (var c in t.m_GameObject.m_Components)
-                    if (c is Canvas parent && !parent.m_Destroyed && !parent.m_Enabled) return true;
+            {
+                var comps = t.m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                    if (comps[i] is Canvas parent && !parent.m_Destroyed && !parent.m_Enabled) return true;
+            }
             return false;
         }
 
@@ -894,9 +1319,9 @@ namespace Unbound.Runtime
             return alpha;
         }
 
-        void Walk(Transform t, Canvas canvas, in RootPlacement root, FrameBuilder.CameraContext camera, List<FrameBuilder.DrawItem> into,
-            int layer, int order, bool isCanvasRoot, float parentAlpha, bool linearColorSpace, bool useAlphaBatches,
-            bool isSceneView, ulong camSceneMask)
+        void Walk(Transform t, Canvas sortingCanvas, Canvas canvas, in RootPlacement root, bool isCamera, List<FrameBuilder.DrawItem> into,
+            int firstDrawIndex, int layer, int order, bool isCanvasRoot, float parentAlpha, bool linearColorSpace, bool useAlphaBatches,
+            bool isSceneView, ulong camSceneMask, bool compile, long hierarchyRev, int structureVer)
         {
             var go = t.m_GameObject;
             if (!go.m_IsActive) return;
@@ -922,13 +1347,17 @@ namespace Unbound.Runtime
                     // Color batching follows the nearest Canvas, independently of sorting.
                     canvas = nested;
                 }
-                else if (!stopGroups && c is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
+                else if (c is CanvasGroup g && !g.m_Destroyed)
                 {
-                    localGroupAlpha *= g.m_Alpha;
-                    if (g.m_IgnoreParentGroups)
+                    s_WalkHasGroups = true;
+                    if (!stopGroups && g.m_Enabled)
                     {
-                        ignoreParentGroups = true;
-                        stopGroups = true;
+                        localGroupAlpha *= g.m_Alpha;
+                        if (g.m_IgnoreParentGroups)
+                        {
+                            ignoreParentGroups = true;
+                            stopGroups = true;
+                        }
                     }
                 }
                 else if (!hiddenInSceneView && c is CanvasRenderer cr && !cr.m_Destroyed)
@@ -943,19 +1372,19 @@ namespace Unbound.Runtime
             {
                 if (!multiCr)
                 {
-                    EmitRendererDraws(singleCr, t, canvas, in root, camera, into, layer, order, groupAlpha, linearColorSpace, useAlphaBatches);
+                    EmitWalkRenderer(singleCr, t, sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, compile, hierarchyRev, structureVer);
                 }
                 else
                 {
                     for (int ci = 0; ci < compCount; ci++)
                         if (comps[ci] is CanvasRenderer cr && !cr.m_Destroyed)
-                            EmitRendererDraws(cr, t, canvas, in root, camera, into, layer, order, groupAlpha, linearColorSpace, useAlphaBatches);
+                            EmitWalkRenderer(cr, t, sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, compile, hierarchyRev, structureVer);
                 }
             }
             var children = t.m_Children;
             int childCount = children.Count;
             for (int i = 0; i < childCount; i++)
-                Walk(children[i], canvas, in root, camera, into, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask);
+                Walk(children[i], sortingCanvas, canvas, in root, isCamera, into, firstDrawIndex, layer, order, isCanvasRoot: false, groupAlpha, linearColorSpace, useAlphaBatches, isSceneView, camSceneMask, compile, hierarchyRev, structureVer);
             // A mask's pop instructions after its children: its mesh again with the materials that
             // undo its stencil (uGUI's Mask sets them; they write no colour). Without them a mask's
             // stencil stays for everything drawn after it.
@@ -963,34 +1392,117 @@ namespace Unbound.Runtime
             {
                 if (!multiCr)
                 {
+                    if (compile)
+                    {
+                        int idx = AllocWalkCompiledSlot(isCamera);
+                        ref var popEntry = ref s_WalkCompiledEntries[idx];
+                        popEntry = default;
+                        popEntry.Renderer = singleCr;
+                        popEntry.Transform = t;
+                        popEntry.EffectiveCanvas = canvas;
+                        popEntry.GroupAlpha = groupAlpha;
+                        popEntry.CachedDrawIndex = -1;
+                        popEntry.Flags = Canvas.CompiledEntry.FlagIsPop;
+                        if (isCamera) s_WalkCompiledCamBounds[idx] = default;
+                    }
                     EmitRendererPopDraws(singleCr, t, canvas, in root, into, layer, order, groupAlpha, linearColorSpace);
                 }
                 else
                 {
                     for (int ci = 0; ci < compCount; ci++)
                         if (comps[ci] is CanvasRenderer cr && !cr.m_Destroyed && cr.m_PopMaterialCount != 0)
+                        {
+                            if (compile)
+                            {
+                                int idx = AllocWalkCompiledSlot(isCamera);
+                                ref var popEntry = ref s_WalkCompiledEntries[idx];
+                                popEntry = default;
+                                popEntry.Renderer = cr;
+                                popEntry.Transform = t;
+                                popEntry.EffectiveCanvas = canvas;
+                                popEntry.GroupAlpha = groupAlpha;
+                                popEntry.CachedDrawIndex = -1;
+                                popEntry.Flags = Canvas.CompiledEntry.FlagIsPop;
+                                if (isCamera) s_WalkCompiledCamBounds[idx] = default;
+                            }
                             EmitRendererPopDraws(cr, t, canvas, in root, into, layer, order, groupAlpha, linearColorSpace);
+                        }
                 }
             }
         }
 
-        void EmitRendererDraws(CanvasRenderer cr, Transform t, Canvas canvas, in RootPlacement root, FrameBuilder.CameraContext camera,
-            List<FrameBuilder.DrawItem> into, int layer, int order, float groupAlpha, bool linearColorSpace, bool useAlphaBatches)
+        void EmitWalkRenderer(CanvasRenderer cr, Transform t, Canvas sortingCanvas, Canvas effectiveCanvas, in RootPlacement root, bool isCamera,
+            List<FrameBuilder.DrawItem> into, int firstDrawIndex, int layer, int order, float groupAlpha, bool linearColorSpace, bool useAlphaBatches,
+            bool isSceneView, bool compile, long hierarchyRev, int structureVer)
         {
-            if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) return;
-            if (camera == null) TrackWalkMesh(cr.m_Mesh);
-            // A renderer whose alpha (its own times its groups') is zero or less is never drawn,
-            // cullTransparentMesh or not; the flag adds the test for all-transparent vertices
-            // (6000.0.71f1, tests/projects/uitransparentcull).
-            float alpha = cr.m_Color.a * groupAlpha;
-            if (alpha <= 0f) return;
-            if (cr.m_CullTransparentMesh && cr.IsMeshAllTransparent()) return;
-            var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
+            if (compile)
+            {
+                cr.m_OwningCanvas = sortingCanvas;
+                cr.m_OwningHierarchyRev = hierarchyRev;
+                cr.m_OwningStructureVer = structureVer;
+                int idx = AllocWalkCompiledSlot(isCamera);
+                ref var entry = ref s_WalkCompiledEntries[idx];
+                entry = default;
+                entry.Renderer = cr;
+                entry.Transform = t;
+                entry.EffectiveCanvas = effectiveCanvas;
+                entry.GroupAlpha = groupAlpha;
+                entry.CachedDrawIndex = -1;
+                if (isCamera)
+                {
+                    s_WalkCompiledCamBounds[idx] = default;
+                    EmitCompiledRendererDraws(ref entry, ref s_WalkCompiledCamBounds[idx], in root, true, into, firstDrawIndex, layer, order, linearColorSpace);
+                }
+                else
+                {
+                    Canvas.CompiledCameraBounds dummyBounds = default;
+                    EmitCompiledRendererDraws(ref entry, ref dummyBounds, in root, false, into, firstDrawIndex, layer, order, linearColorSpace);
+                }
+                return;
+            }
+            EmitRendererDraws(cr, t, effectiveCanvas, in root, isCamera, isSceneView, into, layer, order, groupAlpha, linearColorSpace, useAlphaBatches);
+        }
+
+        void EmitCompiledRendererDraws(ref Canvas.CompiledEntry entry, ref Canvas.CompiledCameraBounds camBounds, in RootPlacement root, bool isCamera,
+            List<FrameBuilder.DrawItem> into, int firstDrawIndex, int layer, int order, bool linearColorSpace)
+        {
+            var cr = entry.Renderer;
+            var t = entry.Transform;
+            var canvas = entry.EffectiveCanvas;
+            float groupAlpha = entry.GroupAlpha;
             bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
+            var srcMesh = cr.m_Mesh;
+            byte gammaBit = alwaysGamma ? Canvas.CompiledEntry.FlagCachedAlwaysGamma : (byte)0;
+
+            entry.CachedRendererVer = cr.m_VisualVersion;
+            entry.CachedTransformVer = t.m_Version;
+            entry.CachedMesh = srcMesh;
+            entry.CachedMeshContentVer = srcMesh != null ? srcMesh.m_ContentVersion : 0;
+            entry.CachedMeshBoundsVer = srcMesh != null ? srcMesh.m_BoundsVersion : 0;
+            entry.CachedDrawIndex = -1;
+            if (isCamera)
+            {
+                camBounds.HasDrawnBounds = false;
+                camBounds.HasCullBounds = false;
+            }
+
+            if (cr.m_Cull || srcMesh == null || cr.m_MaterialCount == 0)
+            {
+                entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
+                return;
+            }
+            TrackWalkMesh(srcMesh);
+            float alpha = cr.m_Color.a * groupAlpha;
+            if (alpha <= 0f || (cr.m_CullTransparentMesh && cr.IsMeshAllTransparent()))
+            {
+                entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
+                return;
+            }
+            var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
             var model = root.ToWorld;
             Mesh preparedMesh;
             long tPrep = StageProfile.BeginTimestamp();
-            if (camera == null)
+            if (!isCamera)
             {
                 preparedMesh = cr.PrepareCanvasMesh(
                     color,
@@ -1004,12 +1516,147 @@ namespace Unbound.Runtime
             }
             else
             {
-                var localToWorld = t.localToWorldMatrix;
-                var canvasFromRenderer = root.IsIdentity ? localToWorld : root.FromWorld * localToWorld;
-                preparedMesh = cr.PrepareCanvasMesh(color, linearColorSpace && !alwaysGamma, in canvasFromRenderer);
-                AddDrawnBounds(cr.m_Mesh.bounds, localToWorld);
+                preparedMesh = cr.PrepareCanvasMesh(
+                    color,
+                    linearColorSpace && !alwaysGamma,
+                    t,
+                    root.Root,
+                    in root.FromWorld,
+                    root.RootTransformVer,
+                    root.HierarchyRev,
+                    root.IsIdentity,
+                    out var localToWorld);
+                var drawnBounds = TransformBounds(srcMesh.bounds, in localToWorld);
+                EncapsulateBounds(ref s_DrawnBounds, ref s_HasDrawnBounds, drawnBounds);
+                camBounds.HasDrawnBounds = true;
+                camBounds.DrawnBounds = drawnBounds;
                 if (preparedMesh.m_Vertices != null && preparedMesh.m_Vertices.Length > 0)
-                    AddCullBounds(preparedMesh.bounds, model);
+                {
+                    var cullBounds = TransformBounds(preparedMesh.bounds, in model);
+                    EncapsulateBounds(ref s_CullBounds, ref s_HasCullBounds, cullBounds);
+                    camBounds.HasCullBounds = true;
+                    camBounds.CullBounds = cullBounds;
+                }
+            }
+            if (tPrep != 0L) StageProfile.AddCanvasPrepTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrep);
+            ulong mesh = preparedMesh.SyncFast();
+            ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
+            int matCount = cr.m_MaterialCount;
+            if (matCount == 1)
+            {
+                var held = cr.m_Materials.Length > 0 ? cr.m_Materials[0] : null;
+                if (!ReferenceEquals(held, null) && held == null)
+                {
+                    entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
+                    return;
+                }
+                var material = held ?? DefaultMaterial;
+                var drawMaterial = cr.CanvasMaterial(material);
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, 0, 1, out long tris, out long verts);
+                int queue = material.RenderQueueInternal();
+                if (queue < s_WalkMinQueue) s_WalkMinQueue = queue;
+                if (queue > s_WalkMaxQueue) s_WalkMaxQueue = queue;
+                int drawIndex = into.Count - firstDrawIndex;
+                into.Add(new FrameBuilder.DrawItem
+                {
+                    Mesh = mesh,
+                    CanvasDraw = true,
+                    Submesh = 0,
+                    Triangles = tris,
+                    Vertices = verts,
+                    Material = drawMaterial,
+                    Model = model,
+                    Color = Color.white,
+                    Properties = DrawProperties(cr, alwaysGamma, null, cr.m_Texture, 0),
+                    MainTexture = texture,
+                    Queue = queue,
+                    SortingLayer = layer,
+                    SortingOrder = order,
+                    Sequence = FrameBuilder.NextSequence(),
+                });
+                entry.CachedQueue = queue;
+                entry.CachedDrawIndex = drawIndex;
+                entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | gammaBit);
+                return;
+            }
+
+            // Multi-material CanvasRenderer: emit all slots directly without single-draw caching.
+            entry.Flags = gammaBit;
+            int submeshes = Math.Max(1, srcMesh.m_SubMeshes.Count);
+            for (int i = 0; i < matCount; i++)
+            {
+                var held = i < cr.m_Materials.Length ? cr.m_Materials[i] : null;
+                if (!ReferenceEquals(held, null) && held == null) continue;
+                var material = held ?? DefaultMaterial;
+                var drawMaterial = cr.CanvasMaterial(material);
+                int submesh = Math.Min(i, submeshes - 1);
+                Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, submesh, 1, out long tris, out long verts);
+                int queue = material.RenderQueueInternal();
+                if (queue < s_WalkMinQueue) s_WalkMinQueue = queue;
+                if (queue > s_WalkMaxQueue) s_WalkMaxQueue = queue;
+                into.Add(new FrameBuilder.DrawItem
+                {
+                    Mesh = mesh,
+                    CanvasDraw = true,
+                    Submesh = submesh,
+                    Triangles = tris,
+                    Vertices = verts,
+                    Material = drawMaterial,
+                    Model = model,
+                    Color = Color.white,
+                    Properties = DrawProperties(cr, alwaysGamma, null, cr.m_Texture, i),
+                    MainTexture = texture,
+                    Queue = queue,
+                    SortingLayer = layer,
+                    SortingOrder = order,
+                    Sequence = FrameBuilder.NextSequence(),
+                });
+            }
+        }
+
+        void EmitRendererDraws(CanvasRenderer cr, Transform t, Canvas canvas, in RootPlacement root, bool isCamera, bool isSceneView,
+            List<FrameBuilder.DrawItem> into, int layer, int order, float groupAlpha, bool linearColorSpace, bool useAlphaBatches)
+        {
+            if (cr.m_Cull || cr.m_Mesh == null || cr.m_MaterialCount == 0) return;
+            if (!isSceneView) TrackWalkMesh(cr.m_Mesh);
+            // A renderer whose alpha (its own times its groups') is zero or less is never drawn,
+            // cullTransparentMesh or not; the flag adds the test for all-transparent vertices
+            // (6000.0.71f1, tests/projects/uitransparentcull).
+            float alpha = cr.m_Color.a * groupAlpha;
+            if (alpha <= 0f) return;
+            if (cr.m_CullTransparentMesh && cr.IsMeshAllTransparent()) return;
+            var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
+            bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
+            var model = root.ToWorld;
+            Mesh preparedMesh;
+            long tPrep = StageProfile.BeginTimestamp();
+            if (!isCamera)
+            {
+                preparedMesh = cr.PrepareCanvasMesh(
+                    color,
+                    linearColorSpace && !alwaysGamma,
+                    t,
+                    root.Root,
+                    in root.FromWorld,
+                    root.RootTransformVer,
+                    root.HierarchyRev,
+                    root.IsIdentity);
+            }
+            else
+            {
+                preparedMesh = cr.PrepareCanvasMesh(
+                    color,
+                    linearColorSpace && !alwaysGamma,
+                    t,
+                    root.Root,
+                    in root.FromWorld,
+                    root.RootTransformVer,
+                    root.HierarchyRev,
+                    root.IsIdentity,
+                    out var localToWorld);
+                AddDrawnBounds(cr.m_Mesh.bounds, in localToWorld);
+                if (preparedMesh.m_Vertices != null && preparedMesh.m_Vertices.Length > 0)
+                    AddCullBounds(preparedMesh.bounds, in model);
             }
             if (tPrep != 0L) StageProfile.AddCanvasPrepTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrep);
             ulong mesh = preparedMesh.SyncFast();
@@ -1110,45 +1757,76 @@ namespace Unbound.Runtime
         /// is sampled (matches the Unity 6000.0.71f1 Editor, tests/projects/uialphaborders canvas:
         /// UI/DefaultETC1 with and without a material _AlphaTex).</summary>
         static readonly int s_TextureSampleAddProperty = Shader.PropertyToID("_TextureSampleAdd");
-        static readonly object s_AlphaSampleAdd = new Vector4(1f, 1f, 1f, 0f);
 
         static Dictionary<int, object> DrawProperties(CanvasRenderer cr, bool alwaysGamma, Texture alphaTexture, Texture mainTexture, int drawSlot)
         {
-            var properties = cr.CanvasProperties(alwaysGamma, drawSlot);
             bool alpha8 = mainTexture != null && mainTexture is Texture2D t2 && t2.format == TextureFormat.Alpha8;
+            if (!cr.m_HasRectClipping && alphaTexture == null && drawSlot == 0)
+                return CanvasRenderer.SharedUnclippedProperties(alwaysGamma, alpha8);
+
+            var properties = cr.CanvasPropertiesMutable(alwaysGamma, drawSlot);
+            bool mutated = false;
             if (drawSlot == 0)
             {
                 if (alphaTexture != null)
                 {
-                    properties[s_AlphaTexProperty] = alphaTexture;
-                    cr.m_Slot0HasAlphaTex = true;
+                    if (!cr.m_Slot0HasAlphaTex || !properties.TryGetValue(s_AlphaTexProperty, out var prevAlpha) || !ReferenceEquals(prevAlpha, alphaTexture))
+                    {
+                        properties[s_AlphaTexProperty] = alphaTexture;
+                        cr.m_Slot0HasAlphaTex = true;
+                        mutated = true;
+                    }
                 }
                 else if (cr.m_Slot0HasAlphaTex)
                 {
                     properties.Remove(s_AlphaTexProperty);
                     cr.m_Slot0HasAlphaTex = false;
+                    mutated = true;
                 }
                 if (alpha8)
                 {
                     if (!cr.m_Slot0HasSampleAdd)
                     {
-                        properties[s_TextureSampleAddProperty] = s_AlphaSampleAdd;
+                        properties[s_TextureSampleAddProperty] = CanvasRenderer.s_AlphaSampleAddBoxed;
                         cr.m_Slot0HasSampleAdd = true;
+                        mutated = true;
                     }
                 }
                 else if (cr.m_Slot0HasSampleAdd)
                 {
                     properties.Remove(s_TextureSampleAddProperty);
                     cr.m_Slot0HasSampleAdd = false;
+                    mutated = true;
                 }
             }
             else
             {
-                if (alphaTexture != null) properties[s_AlphaTexProperty] = alphaTexture;
-                else properties.Remove(s_AlphaTexProperty);
-                if (alpha8) properties[s_TextureSampleAddProperty] = s_AlphaSampleAdd;
-                else properties.Remove(s_TextureSampleAddProperty);
+                if (alphaTexture != null)
+                {
+                    if (!properties.TryGetValue(s_AlphaTexProperty, out var prevAlpha) || !ReferenceEquals(prevAlpha, alphaTexture))
+                    {
+                        properties[s_AlphaTexProperty] = alphaTexture;
+                        mutated = true;
+                    }
+                }
+                else if (properties.Remove(s_AlphaTexProperty))
+                {
+                    mutated = true;
+                }
+                if (alpha8)
+                {
+                    if (!properties.ContainsKey(s_TextureSampleAddProperty))
+                    {
+                        properties[s_TextureSampleAddProperty] = CanvasRenderer.s_AlphaSampleAddBoxed;
+                        mutated = true;
+                    }
+                }
+                else if (properties.Remove(s_TextureSampleAddProperty))
+                {
+                    mutated = true;
+                }
             }
+            if (mutated) GfxStream.InvalidateDrawPropertyReuse();
             return properties;
         }
 

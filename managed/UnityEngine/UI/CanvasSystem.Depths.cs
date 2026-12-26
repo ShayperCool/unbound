@@ -46,12 +46,12 @@ namespace Unbound.Runtime
             s_SortedCanvases.Clear();
             s_OverlayBuffer.Clear();
             s_DriveScratch.Clear();
-            s_CameraCanvasesScratch.Clear();
             s_OverlayFallbackScratch.Clear();
             s_Numbered.Clear();
             s_NumberedBefore.Clear();
             s_LastDepthsHierarchyRev = -1;
             s_LastDepthsStructureVer = -1;
+            ClearCameraCanvasCaches();
             CanvasRenderer.ClearDomainState();
             ResetCaches();
         }
@@ -176,8 +176,9 @@ namespace Unbound.Runtime
 
         static Canvas CanvasOf(Transform t)
         {
-            foreach (var c in t.m_GameObject.m_Components)
-                if (c is Canvas canvas && !canvas.m_Destroyed) return canvas;
+            var comps = t.m_GameObject.m_Components;
+            for (int i = 0; i < comps.Count; i++)
+                if (comps[i] is Canvas canvas && !canvas.m_Destroyed) return canvas;
             return null;
         }
 
@@ -210,12 +211,20 @@ namespace Unbound.Runtime
 
         static void Release(Transform t, Canvas nearest, Canvas root, bool dead)
         {
+            var comps = t.m_GameObject.m_Components;
+            int compCount = comps.Count;
             Canvas own = null;
-            bool numbered = false;
-            foreach (var c in t.m_GameObject.m_Components)
+            CanvasRenderer singleCr = null;
+            bool multiCr = false;
+            for (int i = 0; i < compCount; i++)
             {
+                var c = comps[i];
                 if (own == null && c is Canvas canvas && !canvas.m_Destroyed) own = canvas;
-                else if (c is CanvasRenderer cr && cr.m_AbsoluteDepth >= 0) numbered = true;
+                else if (c is CanvasRenderer cr && cr.m_AbsoluteDepth >= 0)
+                {
+                    if (singleCr == null) singleCr = cr;
+                    else multiCr = true;
+                }
             }
             if (own != null)
             {
@@ -223,12 +232,23 @@ namespace Unbound.Runtime
                 if (own.m_OverrideSorting || root == null) { root = own; dead = !own.IsActiveAndEnabledNoThrow; }
                 else if (!own.IsActiveAndEnabledNoThrow) dead = true;
             }
-            if (numbered)
-                foreach (var c in t.m_GameObject.m_Components)
-                    if (c is CanvasRenderer cr && cr.m_AbsoluteDepth >= 0 &&
-                        (dead || cr.m_DepthCanvas != nearest || cr.m_DepthRoot != root))
-                        ClearDepth(cr);
-            foreach (var child in t.m_Children) Release(child, nearest, root, dead);
+            if (singleCr != null)
+            {
+                if (!multiCr)
+                {
+                    if (dead || singleCr.m_DepthCanvas != nearest || singleCr.m_DepthRoot != root)
+                        ClearDepth(singleCr);
+                }
+                else
+                {
+                    for (int i = 0; i < compCount; i++)
+                        if (comps[i] is CanvasRenderer cr && cr.m_AbsoluteDepth >= 0 &&
+                            (dead || cr.m_DepthCanvas != nearest || cr.m_DepthRoot != root))
+                            ClearDepth(cr);
+                }
+            }
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++) Release(children[i], nearest, root, dead);
         }
     }
 }

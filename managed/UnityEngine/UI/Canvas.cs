@@ -48,9 +48,14 @@ namespace UnityEngine
         /// <summary>Cached per-canvas draw queue range and world-space culling bounds populated by
         /// <see cref="CanvasSystem"/> so static WorldSpace canvases can be skipped by queue range
         /// and frustum-culled without walking their hierarchy every pass.</summary>
+        internal int m_LocalVisualVersion = 1;
+        internal int m_LocalGroupVersion = 1;
         internal int m_CachedDrawStructureVer;
         internal long m_CachedDrawHierarchyRev;
         internal int m_CachedDrawVisualVer;
+        internal int m_CachedDrawGlobalVisualVer;
+        internal int m_CachedDrawLocalVisualVer;
+        internal float m_CachedDrawParentAlpha;
         internal int m_CachedDrawRectVer;
         internal int m_CachedDrawRootTransformVer;
         internal bool m_CachedAllRectTransforms;
@@ -58,13 +63,17 @@ namespace UnityEngine
         internal int m_CachedMaxQueue = int.MinValue;
         internal bool m_CachedHasCullBounds;
         internal Bounds m_CachedCullBounds;
+        internal Vector3 m_CachedDrawnBoundsCenter;
 
-        // Cached overlay draw list when the canvas hierarchy, visuals, meshes, materials, and
-        // transforms are unchanged between frames.
+        // Cached overlay and non-SceneView camera draw list when the canvas hierarchy, visuals,
+        // meshes, materials, and transforms are unchanged between frames.
         internal bool m_CachedOverlayValid;
+        internal bool m_CachedOverlayIsCamera;
         internal int m_CachedOverlayStructureVer;
         internal long m_CachedOverlayHierarchyRev;
         internal int m_CachedOverlayVisualVer;
+        internal int m_CachedOverlayGlobalVisualVer;
+        internal int m_CachedOverlayLocalVisualVer;
         internal int m_CachedOverlayRectVer;
         internal int m_CachedOverlayCanvasTransformVer;
         internal int m_CachedOverlayRootTransformVer;
@@ -79,7 +88,76 @@ namespace UnityEngine
         internal int m_CachedOverlayCount;
         internal Unbound.Runtime.FrameBuilder.DrawItem[] m_CachedOverlayItems;
         internal int m_CachedOverlayMeshCount;
-        internal (Mesh Mesh, int ContentVer)[] m_CachedOverlayMeshes;
+        internal (Mesh Mesh, int ContentVer, int BoundsVer)[] m_CachedOverlayMeshes;
+
+        // Flattened renderer order and per-entry draw index cached while hierarchy and canvas
+        // structure are unchanged so partial dirty frames only rebuild mutated CanvasRenderers
+        // without duplicating DrawItem structs (64 bytes per entry).
+        internal struct CompiledEntry
+        {
+            internal const byte FlagIsPop = 1 << 0;
+            internal const byte FlagHasCachedDraw = 1 << 1;
+            internal const byte FlagCachedCulled = 1 << 2;
+            internal const byte FlagCachedAlwaysGamma = 1 << 3;
+
+            internal CanvasRenderer Renderer;
+            internal Transform Transform;
+            internal Canvas EffectiveCanvas;
+            internal Mesh CachedMesh;
+            internal float GroupAlpha;
+            internal int CachedRendererVer;
+            internal int CachedTransformVer;
+            internal int CachedMeshContentVer;
+            internal int CachedMeshBoundsVer;
+            internal int CachedQueue;
+            internal int CachedDrawIndex;
+            internal byte Flags;
+        }
+
+        internal struct CompiledCameraBounds
+        {
+            internal Bounds DrawnBounds;
+            internal Bounds CullBounds;
+            internal bool HasDrawnBounds;
+            internal bool HasCullBounds;
+        }
+
+        internal bool m_CompiledValid;
+        internal bool m_CompiledAllRectTransforms;
+        internal bool m_CompiledHasGroups;
+        internal bool m_CompiledIsCamera;
+        internal long m_CompiledHierarchyRev;
+        internal int m_CompiledStructureVer;
+        internal int m_CompiledLocalGroupVer;
+        internal int m_CompiledGlobalVisualVer;
+        internal int m_CompiledRootTransformVer;
+        internal int m_CompiledMatVer;
+        internal int m_CompiledTexSync;
+        internal int m_CompiledTexDestroyed;
+        internal bool m_CompiledLinear;
+        internal int m_CompiledLayer;
+        internal int m_CompiledOrder;
+        internal float m_CompiledParentAlpha;
+        internal int m_CompiledEntryCount;
+        internal CompiledEntry[] m_CompiledEntries;
+        internal CompiledCameraBounds[] m_CompiledCamBounds;
+
+        // Cached DriveRootRect inputs to skip redundant RectTransform writes on steady frames.
+        internal bool m_DriveCacheValid;
+        internal int m_DriveScreenW;
+        internal int m_DriveScreenH;
+        internal float m_DriveScale;
+        internal float m_DrivePlaneDist;
+        internal RenderMode m_DriveMode;
+        internal Camera m_DriveCamera;
+        internal Rect m_DriveCamPixelRect;
+        internal int m_DriveCamTransformVer;
+        internal bool m_DriveCamOrtho;
+        internal float m_DriveCamOrthoSize;
+        internal float m_DriveCamFov;
+        internal int m_DriveRectVer;
+        internal long m_DriveHierarchyRev;
+        internal int m_DriveStructureVer;
 
         internal void ClearOverlayDrawCache()
         {
@@ -88,6 +166,12 @@ namespace UnityEngine
             m_CachedOverlayMeshCount = 0;
             m_CachedOverlayItems = null;
             m_CachedOverlayMeshes = null;
+            m_CompiledValid = false;
+            m_CompiledEntryCount = 0;
+            m_CompiledEntries = null;
+            m_CompiledCamBounds = null;
+            m_DriveCacheValid = false;
+            m_DriveCamera = null;
         }
 
         internal override void OnAttached()
@@ -113,8 +197,12 @@ namespace UnityEngine
         {
             if (t == null) return;
             Messaging.SendFast(t.gameObject, "OnCanvasHierarchyChanged");
-            foreach (var child in t.m_Children)
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+            {
+                var child = children[i];
                 if (child.gameObject.activeInHierarchy) SendHierarchyChanged(child);
+            }
         }
 
         internal override void OnEngineDisable()
@@ -134,13 +222,20 @@ namespace UnityEngine
             if (m_GameObject != null && !m_GameObject.m_Destroyed) SendHierarchyChanged(m_GameObject.m_Transform);
         }
 
+        internal RenderMode RenderModeFast()
+        {
+            var root = rootCanvas;
+            return root.m_RenderMode == RenderMode.ScreenSpaceCamera && root.m_Camera == null
+                ? RenderMode.ScreenSpaceOverlay
+                : root.m_RenderMode;
+        }
+
         // A nested canvas reports its root's render mode, camera and plane distance, whatever its
         // own (a prefab saved as World Space instantiated under a Screen Space - Camera canvas):
         // its GraphicRaycaster casts with the root's camera (measured, 6000.0).
         public RenderMode renderMode
         {
-            get { MainThreadCheck.Check("get_renderMode"); return ParentCanvas() is Canvas parent ? parent.renderMode :
-                m_RenderMode == RenderMode.ScreenSpaceCamera && m_Camera == null ? RenderMode.ScreenSpaceOverlay : m_RenderMode; }
+            get { MainThreadCheck.Check("get_renderMode"); return RenderModeFast(); }
             set
             { MainThreadCheck.Check("set_renderMode");
                 if (ParentCanvas() is Canvas parent) { parent.renderMode = value; return; }
@@ -274,7 +369,7 @@ namespace UnityEngine
 
         public float scaleFactor
         {
-            get { MainThreadCheck.Check("get_scaleFactor"); return isRootCanvas ? m_ScaleFactor : rootCanvas.scaleFactor; }
+            get { MainThreadCheck.Check("get_scaleFactor"); return rootCanvas.m_ScaleFactor; }
             set
             { MainThreadCheck.Check("set_scaleFactor");
                 if (!isRootCanvas || value <= 0f) return;
@@ -316,13 +411,22 @@ namespace UnityEngine
             {
                 if (m_VertexColorAlwaysGammaSpace == value) return;
                 m_VertexColorAlwaysGammaSpace = value;
-                CanvasSystem.MarkVisualDirty();
+                var owner = SortingSource;
+                if (owner != null && !owner.m_Destroyed)
+                {
+                    owner.m_LocalVisualVersion++;
+                    owner.m_LocalGroupVersion++;
+                }
+                else
+                {
+                    CanvasSystem.MarkVisualDirty();
+                }
             }
         }
 
         public bool pixelPerfect
         {
-            get => isRootCanvas || !m_OverridePixelPerfect ? (isRootCanvas ? m_PixelPerfect : rootCanvas.m_PixelPerfect) : m_PixelPerfect;
+            get => m_OverridePixelPerfect ? m_PixelPerfect : rootCanvas.m_PixelPerfect;
             set => m_PixelPerfect = value;
         }
 
@@ -540,7 +644,7 @@ namespace UnityEngine
             {
                 if (m_Interactable == value) return;
                 m_Interactable = value;
-                GroupChanged();
+                NotifyGroupHierarchyChanged();
             }
         }
 
@@ -551,7 +655,7 @@ namespace UnityEngine
             {
                 if (m_BlocksRaycasts == value) return;
                 m_BlocksRaycasts = value;
-                GroupChanged();
+                NotifyGroupHierarchyChanged();
             }
         }
 
@@ -568,12 +672,47 @@ namespace UnityEngine
 
         public bool IsRaycastLocationValid(Vector2 sp, Camera eventCamera) => blocksRaycasts;
 
-        /// <summary>Unity sends OnCanvasGroupChanged to the subtree.</summary>
-        void GroupChanged()
+        void NotifyGroupHierarchyChanged()
         {
-            CanvasSystem.MarkVisualDirty();
             if (m_GameObject == null || !m_GameObject.activeInHierarchy) return;
             Messaging.SendToHierarchy(transform, "OnCanvasGroupChanged");
+        }
+
+        /// <summary>Unity sends OnCanvasGroupChanged to the subtree; visual alpha/ignore changes
+        /// also dirty the owning sorting canvas (ancestor groups above overriding canvases are
+        /// observed via InheritedAlphaAbove).</summary>
+        void GroupChanged()
+        {
+            MarkVisualOwnerDirty();
+            NotifyGroupHierarchyChanged();
+        }
+
+        void MarkVisualOwnerDirty()
+        {
+            var t = m_GameObject != null ? m_GameObject.m_Transform : null;
+            for (; t != null; t = t.m_Parent)
+            {
+                var comps = t.m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                {
+                    if (comps[i] is Canvas c && !c.m_Destroyed)
+                    {
+                        if (!c.m_Enabled)
+                        {
+                            CanvasSystem.MarkVisualDirty();
+                            return;
+                        }
+                        if (c.m_OverrideSorting || c.ParentCanvas() == null)
+                        {
+                            c.m_LocalVisualVersion++;
+                            c.m_LocalGroupVersion++;
+                            return;
+                        }
+                        break;
+                    }
+                }
+            }
+            CanvasSystem.MarkVisualDirty();
         }
 
         internal override void OnEngineEnable() => GroupChanged();
@@ -624,7 +763,7 @@ namespace UnityEngine
         internal Mesh m_Mesh;
         Mesh m_Own;
         internal Material[] m_Materials = new Material[1];
-        internal Material[] m_PopMaterials = new Material[1];
+        internal Material[] m_PopMaterials = Array.Empty<Material>();
         internal int m_MaterialCount;
         internal int m_PopMaterialCount;
         internal Texture m_Texture;
@@ -643,6 +782,32 @@ namespace UnityEngine
         internal Canvas m_DepthCanvas, m_DepthRoot;
         internal int m_DepthPass;
 
+        internal int m_VisualVersion = 1;
+        internal Canvas m_OwningCanvas;
+        internal long m_OwningHierarchyRev = -1;
+        internal int m_OwningStructureVer = -1;
+        int m_LastSourceInstanceId;
+        int m_LastSourceContentVer;
+        int m_LastSourceBoundsVer;
+        int m_LastOwnContentVer;
+        int m_LastOwnBoundsVer;
+
+        internal void MarkRendererVisualDirty()
+        {
+            m_VisualVersion++;
+            var owner = m_OwningCanvas;
+            if (owner != null && !owner.m_Destroyed
+                && m_OwningHierarchyRev == SceneRegistry.HierarchyRevision
+                && m_OwningStructureVer == CanvasSystem.s_StructureVersion)
+            {
+                owner.m_LocalVisualVersion++;
+            }
+            else
+            {
+                CanvasSystem.MarkVisualDirty();
+            }
+        }
+
         public CanvasRenderer() { }
 
         public bool hasPopInstruction { get; set; }
@@ -656,7 +821,7 @@ namespace UnityEngine
                 if (m_MaterialCount != next)
                 {
                     m_MaterialCount = next;
-                    CanvasSystem.MarkVisualDirty();
+                    MarkRendererVisualDirty();
                 }
                 if (m_Materials.Length < m_MaterialCount) Array.Resize(ref m_Materials, m_MaterialCount);
             }
@@ -670,8 +835,11 @@ namespace UnityEngine
                 int next = Math.Max(0, value);
                 if (m_PopMaterialCount != next)
                 {
+                    bool hadPop = m_PopMaterialCount != 0;
+                    bool hasPop = next != 0;
                     m_PopMaterialCount = next;
-                    CanvasSystem.MarkVisualDirty();
+                    MarkRendererVisualDirty();
+                    if (hadPop != hasPop) CanvasSystem.MarkStructureDirty();
                 }
                 if (m_PopMaterials.Length < m_PopMaterialCount) Array.Resize(ref m_PopMaterials, m_PopMaterialCount);
             }
@@ -687,7 +855,7 @@ namespace UnityEngine
             {
                 if (m_CullTransparentMesh == value) return;
                 m_CullTransparentMesh = value;
-                CanvasSystem.MarkVisualDirty();
+                MarkRendererVisualDirty();
             }
         }
         public bool hasRectClipping => m_HasRectClipping;
@@ -699,7 +867,7 @@ namespace UnityEngine
             {
                 if (m_Cull == value) return;
                 m_Cull = value;
-                CanvasSystem.MarkVisualDirty();
+                MarkRendererVisualDirty();
             }
         }
         public Vector2 clippingSoftness
@@ -710,7 +878,7 @@ namespace UnityEngine
                 if (FloatBits.Same(m_ClippingSoftness, value)) return;
                 m_ClippingSoftness = value;
                 m_CanvasClipDirty = true;
-                CanvasSystem.MarkVisualDirty();
+                MarkRendererVisualDirty();
             }
         }
 
@@ -721,7 +889,7 @@ namespace UnityEngine
         {
             if (m_Color == color) return;
             m_Color = color;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
         public Color GetColor() => m_Color;
         public void EnableRectClipping(Rect rect)
@@ -732,7 +900,7 @@ namespace UnityEngine
             m_HasRectClipping = true;
             m_ClipRect = rect;
             m_CanvasClipDirty = true;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
 
         public void DisableRectClipping()
@@ -740,16 +908,17 @@ namespace UnityEngine
             if (!m_HasRectClipping) return;
             m_HasRectClipping = false;
             m_CanvasClipDirty = true;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
 
         public void SetMaterial(Material material, int index)
         {
             if (index < 0) return;
+            if (index < m_MaterialCount && ReferenceEquals(m_Materials[index], material)) return;
             if (index >= m_Materials.Length) Array.Resize(ref m_Materials, index + 1);
             m_Materials[index] = material;
             if (m_MaterialCount <= index) m_MaterialCount = index + 1;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
 
         public void SetMaterial(Material material, Texture texture)
@@ -773,8 +942,9 @@ namespace UnityEngine
                 Debug.LogError("Failed setting material. Index is out of bounds.");
                 return;
             }
+            if (ReferenceEquals(m_PopMaterials[index], material)) return;
             m_PopMaterials[index] = material;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
 
         /// <summary>A pop material; a destroyed one reads as null, by analogy with a destroyed
@@ -785,7 +955,7 @@ namespace UnityEngine
         {
             if (ReferenceEquals(m_Texture, texture)) return;
             m_Texture = texture;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
 
         /// <summary>The texture each draw of this renderer passes to the shader as <c>_AlphaTex</c>
@@ -796,11 +966,13 @@ namespace UnityEngine
         {
             bool had = !ReferenceEquals(m_AlphaTexture, null);
             bool has = !ReferenceEquals(texture, null);
+            bool hadAny = s_AlphaTextureCount > 0;
             if (had != has) s_AlphaTextureCount += has ? 1 : -1;
             if (!ReferenceEquals(m_AlphaTexture, texture))
             {
                 m_AlphaTexture = texture;
-                CanvasSystem.MarkVisualDirty();
+                MarkRendererVisualDirty();
+                if (hadAny || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
             }
         }
 
@@ -816,16 +988,33 @@ namespace UnityEngine
                 Debug.LogError($"Mesh '{mesh.name}' is not readable and can not be used. The CanvasRenderer requires read access to the mesh.");
                 return;
             }
-            m_MeshVersion++;
-            CanvasSystem.MarkVisualDirty();
             if (mesh == null)
             {
+                if (m_Mesh == null) return;
+                m_MeshVersion++;
                 m_Mesh = null;
+                m_LastSourceInstanceId = 0;
+                MarkRendererVisualDirty();
                 return;
             }
             if (ReferenceEquals(mesh, m_Own))
             {
+                m_MeshVersion++;
                 m_Mesh = m_Own;
+                m_LastSourceInstanceId = 0;
+                MarkRendererVisualDirty();
+                return;
+            }
+            if (ReferenceEquals(m_Mesh, m_Own) && m_Own != null
+                && m_LastSourceInstanceId != 0
+                && mesh.m_InstanceID == m_LastSourceInstanceId
+                && mesh.m_ContentVersion == m_LastSourceContentVer
+                && mesh.m_BoundsVersion == m_LastSourceBoundsVer
+                && m_Own.m_ContentVersion == m_LastOwnContentVer
+                && m_Own.m_BoundsVersion == m_LastOwnBoundsVer
+                && !mesh.m_DeferredModel
+                && !mesh.m_CpuDataReleased)
+            {
                 return;
             }
             if (m_Own == null)
@@ -836,13 +1025,21 @@ namespace UnityEngine
             // The renderer's own retained copy, refilled in place.
             m_Own.CopyGeometryFrom(mesh, reuseArrays: true);
             m_Mesh = m_Own;
+            m_MeshVersion++;
+            m_LastSourceInstanceId = mesh.m_InstanceID;
+            m_LastSourceContentVer = mesh.m_ContentVersion;
+            m_LastSourceBoundsVer = mesh.m_BoundsVersion;
+            m_LastOwnContentVer = m_Own.m_ContentVersion;
+            m_LastOwnBoundsVer = m_Own.m_BoundsVersion;
+            MarkRendererVisualDirty();
         }
 
         public Mesh GetMesh() => m_Mesh;
 
         internal override void OnEngineDestroy()
         {
-            if (!ReferenceEquals(m_AlphaTexture, null))
+            bool hadAlpha = !ReferenceEquals(m_AlphaTexture, null);
+            if (hadAlpha)
             {
                 s_AlphaTextureCount--;
                 m_AlphaTexture = null;
@@ -852,24 +1049,38 @@ namespace UnityEngine
             m_PreparedMesh = null;
             m_Own = null;
             m_Mesh = null;
-            CanvasSystem.MarkVisualDirty();
+            m_LastSourceInstanceId = 0;
+            m_CanvasProperties = null;
+            m_ExtraCanvasProperties = null;
+            m_Slot0HasAlphaTex = false;
+            m_Slot0HasSampleAdd = false;
+            m_CachedCanvasMatSource = null;
+            m_CachedCanvasMatResult = null;
+            MarkRendererVisualDirty();
+            m_OwningCanvas = null;
+            if (hadAlpha || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
         }
 
         public void Clear()
         {
+            if (m_Mesh == null && m_Texture == null && ReferenceEquals(m_AlphaTexture, null) && m_MaterialCount == 0)
+                return;
             m_MeshVersion++;
             m_Mesh = null;
+            m_LastSourceInstanceId = 0;
             m_Texture = null;
             // The API says only "Remove all cached vertices"; the alpha texture goes with the
             // texture, until it is set again (matches the Unity 6000.0.71f1 Editor,
             // tests/projects/uialphaborders canvas etc1.cleared).
-            if (!ReferenceEquals(m_AlphaTexture, null))
+            bool hadAlpha = !ReferenceEquals(m_AlphaTexture, null);
+            if (hadAlpha)
             {
                 s_AlphaTextureCount--;
                 m_AlphaTexture = null;
             }
             m_MaterialCount = 0;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
+            if (hadAlpha || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
         }
 
         public float GetAlpha() => m_Color.a;
@@ -878,7 +1089,7 @@ namespace UnityEngine
         {
             if (m_Color.a == alpha) return;
             m_Color.a = alpha;
-            CanvasSystem.MarkVisualDirty();
+            MarkRendererVisualDirty();
         }
 
         /// <summary>The product of the alphas of the CanvasGroups above, as Unity applies it.</summary>
@@ -887,9 +1098,10 @@ namespace UnityEngine
             float alpha = 1f;
             for (var t = transform; t != null; t = t.m_Parent)
             {
-                foreach (var c in t.m_GameObject.m_Components)
+                var comps = t.m_GameObject.m_Components;
+                for (int i = 0; i < comps.Count; i++)
                 {
-                    if (c is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
+                    if (comps[i] is CanvasGroup g && g.m_Enabled && !g.m_Destroyed)
                     {
                         alpha *= g.m_Alpha;
                         if (g.m_IgnoreParentGroups) return alpha;
@@ -994,6 +1206,7 @@ namespace UnityEngine
         internal static void ClearDomainState()
         {
             s_UiVertexScratchPool = null;
+            ClearClippingDomainState();
         }
 
         [Obsolete("UI System now uses meshes.Generate a mesh and use 'SetMesh' instead", false)]
@@ -1072,7 +1285,8 @@ namespace UnityEngine
                 m_Own.UpdateBounds();
                 m_MeshVersion++;
                 m_Mesh = m_Own;
-                CanvasSystem.MarkVisualDirty();
+                m_LastSourceInstanceId = 0;
+                MarkRendererVisualDirty();
             }
             finally
             {
