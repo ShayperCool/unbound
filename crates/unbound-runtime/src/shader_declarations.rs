@@ -255,7 +255,10 @@ fn procedural_instancing(code: &str) -> Option<bool> {
 
 /// Blanks `//` line comments and `/* ... */` block comments with spaces while preserving newlines
 /// and string literals (single pass, matching `ShaderLab.BlankComments`).
-fn blank_comments(code: &str) -> String {
+fn blank_comments(code: &str) -> std::borrow::Cow<'_, str> {
+    if !code.contains("//") && !code.contains("/*") {
+        return std::borrow::Cow::Borrowed(code);
+    }
     let bytes = code.as_bytes();
     let mut out = String::with_capacity(code.len());
     let mut i = 0;
@@ -303,7 +306,7 @@ fn blank_comments(code: &str) -> String {
             i += ch.len_utf8();
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
 }
 
 /// Whether a program declares GPU instancing (`#pragma multi_compile_instancing`, or a surface
@@ -365,12 +368,124 @@ const SOURCE_RETRY_DELAY: Duration = Duration::from_secs(30);
 const DECL_BLOB_MAGIC: &[u8; 4] = b"UBSD";
 const PASSES_BLOB_MAGIC: &[u8; 4] = b"UBSP";
 
+/// Answers larger than this threshold are LZ4-compressed in memory so cached JSON payloads
+/// carrying pass HLSL source stay compact without changing the on-disk format.
+const COMPACT_ANSWER_MIN_BYTES: usize = 2048;
+
+/// Maximum resident RAM retained by `State::shader_decl_mem` (LZ4-compressed entries).
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_SHADER_DECL_MEM_BYTES: usize = 1 << 20;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_SHADER_DECL_MEM_BYTES: usize = 4 << 20;
+
+/// Maximum resident RAM retained by `State::shader_passes_mem` (LZ4-compressed entries).
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_SHADER_PASSES_MEM_BYTES: usize = 512 << 10;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+const MAX_SHADER_PASSES_MEM_BYTES: usize = 2 << 20;
+
+/// Maximum number of entries retained by `State::kernel_threads_mem`.
+const MAX_KERNEL_THREADS_MEM_ENTRIES: usize = 256;
+
+#[derive(Debug, Clone)]
+enum CompactAnswer {
+    Raw(Box<str>),
+    Lz4(Box<[u8]>),
+}
+
+impl CompactAnswer {
+    fn from_str(s: &str) -> Self {
+        if s.len() > COMPACT_ANSWER_MIN_BYTES {
+            let compressed = lz4_flex::compress_prepend_size(s.as_bytes());
+            if compressed.len() < s.len() {
+                return Self::Lz4(compressed.into_boxed_slice());
+            }
+        }
+        Self::Raw(Box::from(s))
+    }
+
+    fn to_string_value(&self) -> String {
+        match self {
+            Self::Raw(s) => s.to_string(),
+            Self::Lz4(bytes) => {
+                let raw = lz4_flex::decompress_size_prepended(bytes)
+                    .expect("valid in-memory LZ4 cached shader answer");
+                String::from_utf8(raw).expect("valid UTF-8 cached shader answer")
+            }
+        }
+    }
+
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Raw(s) => s.len(),
+            Self::Lz4(b) => b.len(),
+        }
+    }
+}
+
+fn deps_bytes(deps: &Deps) -> usize {
+    let files: usize = deps
+        .files
+        .iter()
+        .map(|f| {
+            f.path.as_os_str().len()
+                + f.hash.len()
+                + std::mem::size_of::<unbound_shaders::precache::FileDep>()
+        })
+        .sum();
+    let absent: usize = deps
+        .absent
+        .iter()
+        .map(|p| p.as_os_str().len() + std::mem::size_of::<PathBuf>())
+        .sum();
+    files + absent
+}
+
+fn lookups_bytes(lookups: &[(String, Option<PathBuf>)]) -> usize {
+    lookups
+        .iter()
+        .map(|(k, p)| {
+            k.len()
+                + p.as_ref().map_or(0, |path| path.as_os_str().len())
+                + std::mem::size_of::<(String, Option<PathBuf>)>()
+        })
+        .sum()
+}
+
 #[derive(Debug, Clone)]
 struct CachedShaderDeclaration {
     deps: Deps,
-    project_lookups: Vec<(String, Option<PathBuf>)>,
-    answer: String,
-    reason: String,
+    project_lookups: Box<[(String, Option<PathBuf>)]>,
+    answer: CompactAnswer,
+    reason: Box<str>,
+    approx_bytes: usize,
+    last_use: u64,
+}
+
+impl CachedShaderDeclaration {
+    fn new(
+        deps: Deps,
+        project_lookups: Vec<(String, Option<PathBuf>)>,
+        answer: &str,
+        reason: String,
+    ) -> Self {
+        let project_lookups = project_lookups.into_boxed_slice();
+        let answer = CompactAnswer::from_str(answer);
+        let reason = reason.into_boxed_str();
+        let approx_bytes = std::mem::size_of::<Self>()
+            + deps_bytes(&deps)
+            + lookups_bytes(&project_lookups)
+            + answer.byte_len()
+            + reason.len();
+        Self {
+            deps,
+            project_lookups,
+            answer,
+            reason,
+            approx_bytes,
+            last_use: 0,
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -383,8 +498,36 @@ struct CachedShaderDeclarationHeader<'a> {
 #[derive(Debug, Clone)]
 struct CachedShaderPasses {
     deps: Deps,
-    lookups: Vec<(String, Option<PathBuf>)>,
-    answer: String,
+    lookups: Box<[(String, Option<PathBuf>)]>,
+    answer: CompactAnswer,
+    approx_bytes: usize,
+    last_use: u64,
+}
+
+impl CachedShaderPasses {
+    fn new(deps: Deps, lookups: Vec<(String, Option<PathBuf>)>, answer: &str) -> Self {
+        let lookups = lookups.into_boxed_slice();
+        let answer = CompactAnswer::from_str(answer);
+        let approx_bytes = std::mem::size_of::<Self>()
+            + deps_bytes(&deps)
+            + lookups_bytes(&lookups)
+            + answer.byte_len();
+        Self {
+            deps,
+            lookups,
+            answer,
+            approx_bytes,
+            last_use: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedKernelThreads {
+    size: [u32; 3],
+    deps: Deps,
+    approx_bytes: usize,
+    last_use: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -428,7 +571,7 @@ fn read_framed_cache<H: for<'de> Deserialize<'de>>(
     path: &Path,
     magic: &[u8; 4],
 ) -> Option<(H, String)> {
-    let bytes = std::fs::read(path).ok()?;
+    let mut bytes = std::fs::read(path).ok()?;
     if bytes.len() < 12 || &bytes[0..4] != magic {
         return None;
     }
@@ -442,46 +585,60 @@ fn read_framed_cache<H: for<'de> Deserialize<'de>>(
         return None;
     }
     let header: H = serde_json::from_slice(&bytes[12..body_start]).ok()?;
-    let answer = String::from_utf8(bytes[body_start..].to_vec()).ok()?;
+    bytes.drain(..body_start);
+    let answer = String::from_utf8(bytes).ok()?;
     Some((header, answer))
 }
 
-fn read_cached_declaration(path: &Path) -> Option<CachedShaderDeclaration> {
+fn read_cached_declaration(path: &Path) -> Option<(CachedShaderDeclaration, String)> {
     let (header, answer): (CachedShaderDeclarationHeader<'static>, String) =
         read_framed_cache(path, DECL_BLOB_MAGIC)?;
-    Some(CachedShaderDeclaration {
-        deps: header.deps.into_owned(),
-        project_lookups: header.project_lookups.into_owned(),
-        answer,
-        reason: header.reason.into_owned(),
-    })
+    let entry = CachedShaderDeclaration::new(
+        header.deps.into_owned(),
+        header.project_lookups.into_owned(),
+        &answer,
+        header.reason.into_owned(),
+    );
+    Some((entry, answer))
 }
 
-fn write_cached_declaration(path: &Path, entry: &CachedShaderDeclaration) -> bool {
+fn write_cached_declaration_parts(
+    path: &Path,
+    deps: &Deps,
+    project_lookups: &[(String, Option<PathBuf>)],
+    reason: &str,
+    answer: &str,
+) -> bool {
     let header = CachedShaderDeclarationHeader {
-        deps: std::borrow::Cow::Borrowed(&entry.deps),
-        project_lookups: std::borrow::Cow::Borrowed(&entry.project_lookups),
-        reason: std::borrow::Cow::Borrowed(&entry.reason),
+        deps: std::borrow::Cow::Borrowed(deps),
+        project_lookups: std::borrow::Cow::Borrowed(project_lookups),
+        reason: std::borrow::Cow::Borrowed(reason),
     };
-    write_framed_cache(path, DECL_BLOB_MAGIC, &header, &entry.answer)
+    write_framed_cache(path, DECL_BLOB_MAGIC, &header, answer)
 }
 
-fn read_cached_passes(path: &Path) -> Option<CachedShaderPasses> {
+fn read_cached_passes(path: &Path) -> Option<(CachedShaderPasses, String)> {
     let (header, answer): (CachedShaderPassesHeader<'static>, String) =
         read_framed_cache(path, PASSES_BLOB_MAGIC)?;
-    Some(CachedShaderPasses {
-        deps: header.deps.into_owned(),
-        lookups: header.lookups.into_owned(),
-        answer,
-    })
+    let entry = CachedShaderPasses::new(
+        header.deps.into_owned(),
+        header.lookups.into_owned(),
+        &answer,
+    );
+    Some((entry, answer))
 }
 
-fn write_cached_passes(path: &Path, entry: &CachedShaderPasses) -> bool {
+fn write_cached_passes_parts(
+    path: &Path,
+    deps: &Deps,
+    lookups: &[(String, Option<PathBuf>)],
+    answer: &str,
+) -> bool {
     let header = CachedShaderPassesHeader {
-        deps: std::borrow::Cow::Borrowed(&entry.deps),
-        lookups: std::borrow::Cow::Borrowed(&entry.lookups),
+        deps: std::borrow::Cow::Borrowed(deps),
+        lookups: std::borrow::Cow::Borrowed(lookups),
     };
-    write_framed_cache(path, PASSES_BLOB_MAGIC, &header, &entry.answer)
+    write_framed_cache(path, PASSES_BLOB_MAGIC, &header, answer)
 }
 
 struct EvalTracker {
@@ -593,7 +750,6 @@ fn answer_has_transient_pass(answer: &Value) -> bool {
     false
 }
 
-#[derive(Default)]
 struct State {
     project: Option<ShaderIndex>,
     builtin: Option<(Arc<DeclarationMap>, Stamp)>,
@@ -606,11 +762,44 @@ struct State {
     compiler: Option<unbound_shaders::ShaderCompiler>,
     file_hashes: FileHashCache,
     declarations_cache_dir: Option<Option<PathBuf>>,
+    lru_tick: u64,
+    max_decl_mem_bytes: usize,
+    max_passes_mem_bytes: usize,
     shader_decl_mem: HashMap<String, CachedShaderDeclaration>,
+    shader_decl_mem_bytes: usize,
     shader_passes_mem: HashMap<(String, String), CachedShaderPasses>,
-    kernel_threads_mem: HashMap<(PathBuf, String, Vec<String>), ([u32; 3], Deps)>,
+    shader_passes_mem_bytes: usize,
+    kernel_threads_mem: HashMap<(PathBuf, String, Vec<String>), CachedKernelThreads>,
+    kernel_threads_mem_bytes: usize,
     /// Conditions already warned about.
     warned: HashSet<String>,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            project: None,
+            builtin: None,
+            sources_paths: None,
+            sources_index: None,
+            passes_resolver: None,
+            builtin_failed: None,
+            sources_failed: None,
+            compiler: None,
+            file_hashes: FileHashCache::default(),
+            declarations_cache_dir: None,
+            lru_tick: 0,
+            max_decl_mem_bytes: MAX_SHADER_DECL_MEM_BYTES,
+            max_passes_mem_bytes: MAX_SHADER_PASSES_MEM_BYTES,
+            shader_decl_mem: HashMap::new(),
+            shader_decl_mem_bytes: 0,
+            shader_passes_mem: HashMap::new(),
+            shader_passes_mem_bytes: 0,
+            kernel_threads_mem: HashMap::new(),
+            kernel_threads_mem_bytes: 0,
+            warned: HashSet::new(),
+        }
+    }
 }
 
 /// Resolves shader and compute shader declarations, passes, compiler messages, and kernel thread
@@ -644,9 +833,52 @@ impl ShaderDeclarations {
         }
         state.file_hashes.clear();
         state.shader_decl_mem.clear();
+        state.shader_decl_mem.shrink_to_fit();
+        state.shader_decl_mem_bytes = 0;
         state.shader_passes_mem.clear();
+        state.shader_passes_mem.shrink_to_fit();
+        state.shader_passes_mem_bytes = 0;
         state.kernel_threads_mem.clear();
+        state.kernel_threads_mem.shrink_to_fit();
+        state.kernel_threads_mem_bytes = 0;
         state.warned.clear();
+    }
+
+    /// Releases transient in-memory shader declaration, pass, kernel-thread, and index caches
+    /// under memory pressure or after scene transitions. Disk caches remain intact and subsequent
+    /// queries reload transparently without repeating already-logged warnings.
+    pub fn trim_caches(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.project = None;
+        state.builtin = None;
+        state.sources_index = None;
+        state.passes_resolver = None;
+        if let Some(compiler) = state.compiler.as_mut() {
+            compiler.clear_caches();
+        }
+        state.file_hashes.clear();
+        state.shader_decl_mem.clear();
+        state.shader_decl_mem.shrink_to_fit();
+        state.shader_decl_mem_bytes = 0;
+        state.shader_passes_mem.clear();
+        state.shader_passes_mem.shrink_to_fit();
+        state.shader_passes_mem_bytes = 0;
+        state.kernel_threads_mem.clear();
+        state.kernel_threads_mem.shrink_to_fit();
+        state.kernel_threads_mem_bytes = 0;
+    }
+
+    /// Approximate resident RAM bytes currently held by in-memory declaration, pass, and kernel
+    /// thread caches.
+    pub fn resident_cache_bytes(&self) -> usize {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.shader_decl_mem_bytes + state.shader_passes_mem_bytes + state.kernel_threads_mem_bytes
     }
 
     /// Creates lazy shader declaration inputs for `project` and build `target` without reading,
@@ -964,7 +1196,7 @@ impl Description {
         }
     }
 
-    fn to_json(&self, name: &str) -> Value {
+    fn into_json(self, name: &str) -> Value {
         let mut reasons = Vec::new();
         let mut transient = false;
         let ser_err = self
@@ -989,11 +1221,21 @@ impl Description {
         } else {
             format!("shader `{name}`: {}", reasons.join("; "))
         };
-        let (serialized_known, serialized_val) = match &self.serialized_subshaders {
-            Some(Ok(list)) => (true, Value::Array(list.clone())),
+        let subshaders_known = self.subshaders.is_ok();
+        let keywords_known = self.keywords.is_ok();
+        let (serialized_known, serialized_val) = match self.serialized_subshaders {
+            Some(Ok(list)) => (true, Value::Array(list)),
             Some(Err(_)) => (false, Value::Null),
-            None => (self.subshaders.is_ok(), Value::Null),
+            None => (subshaders_known, Value::Null),
         };
+        let subshaders_val = self
+            .subshaders
+            .map(Value::Array)
+            .unwrap_or_else(|_| json!([]));
+        let keywords_val = self
+            .keywords
+            .map(|k| keywords_json(&k))
+            .unwrap_or_else(|_| json!([]));
         json!({
             "found": self.found,
             "builtin": self.builtin,
@@ -1001,12 +1243,12 @@ impl Description {
             "serialized_subshader_count": self.serialized_subshader_count,
             "serialized_subshaders_known": serialized_known,
             "serialized_subshaders": serialized_val,
-            "subshaders_known": self.subshaders.is_ok(),
-            "keywords_known": self.keywords.is_ok(),
+            "subshaders_known": subshaders_known,
+            "keywords_known": keywords_known,
             "transient": transient,
             "reason": reason,
-            "subshaders": self.subshaders.as_ref().map(|s| Value::Array(s.clone())).unwrap_or(json!([])),
-            "keywords": self.keywords.as_ref().map(|k| keywords_json(k)).unwrap_or(json!([])),
+            "subshaders": subshaders_val,
+            "keywords": keywords_val,
         })
     }
 }
@@ -1432,9 +1674,132 @@ impl State {
         Self::declaration_entry_valid_parts(&mut self.file_hashes, &mut self.project, inputs, entry)
     }
 
+    fn next_lru_tick(&mut self) -> u64 {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        self.lru_tick
+    }
+
+    fn insert_shader_decl_mem(&mut self, key: String, mut entry: CachedShaderDeclaration) {
+        if let Some(old) = self.shader_decl_mem.remove(&key) {
+            self.shader_decl_mem_bytes = self
+                .shader_decl_mem_bytes
+                .saturating_sub(key.len() + old.approx_bytes);
+        }
+        let entry_bytes = key.len() + entry.approx_bytes;
+        if entry_bytes > self.max_decl_mem_bytes {
+            return;
+        }
+        while self.shader_decl_mem_bytes + entry_bytes > self.max_decl_mem_bytes
+            && !self.shader_decl_mem.is_empty()
+        {
+            let Some(victim_key) = self
+                .shader_decl_mem
+                .iter()
+                .min_by_key(|(_, v)| v.last_use)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = self.shader_decl_mem.remove(&victim_key) {
+                self.shader_decl_mem_bytes = self
+                    .shader_decl_mem_bytes
+                    .saturating_sub(victim_key.len() + removed.approx_bytes);
+            }
+        }
+        entry.last_use = self.next_lru_tick();
+        self.shader_decl_mem_bytes += entry_bytes;
+        self.shader_decl_mem.insert(key, entry);
+    }
+
+    fn insert_shader_passes_mem(&mut self, key: (String, String), mut entry: CachedShaderPasses) {
+        let key_bytes = key.0.len() + key.1.len();
+        if let Some(old) = self.shader_passes_mem.remove(&key) {
+            self.shader_passes_mem_bytes = self
+                .shader_passes_mem_bytes
+                .saturating_sub(key_bytes + old.approx_bytes);
+        }
+        let entry_bytes = key_bytes + entry.approx_bytes;
+        if entry_bytes > self.max_passes_mem_bytes {
+            return;
+        }
+        while self.shader_passes_mem_bytes + entry_bytes > self.max_passes_mem_bytes
+            && !self.shader_passes_mem.is_empty()
+        {
+            let Some(victim_key) = self
+                .shader_passes_mem
+                .iter()
+                .min_by_key(|(_, v)| v.last_use)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            let victim_key_bytes = victim_key.0.len() + victim_key.1.len();
+            if let Some(removed) = self.shader_passes_mem.remove(&victim_key) {
+                self.shader_passes_mem_bytes = self
+                    .shader_passes_mem_bytes
+                    .saturating_sub(victim_key_bytes + removed.approx_bytes);
+            }
+        }
+        entry.last_use = self.next_lru_tick();
+        self.shader_passes_mem_bytes += entry_bytes;
+        self.shader_passes_mem.insert(key, entry);
+    }
+
+    fn kernel_key_bytes(key: &(PathBuf, String, Vec<String>)) -> usize {
+        key.0.as_os_str().len()
+            + key.1.len()
+            + key
+                .2
+                .iter()
+                .map(|s| s.len() + std::mem::size_of::<String>())
+                .sum::<usize>()
+    }
+
+    fn insert_kernel_threads_mem(
+        &mut self,
+        key: (PathBuf, String, Vec<String>),
+        size: [u32; 3],
+        deps: Deps,
+    ) {
+        let key_bytes = Self::kernel_key_bytes(&key);
+        if let Some(old) = self.kernel_threads_mem.remove(&key) {
+            self.kernel_threads_mem_bytes = self
+                .kernel_threads_mem_bytes
+                .saturating_sub(key_bytes + old.approx_bytes);
+        }
+        while self.kernel_threads_mem.len() >= MAX_KERNEL_THREADS_MEM_ENTRIES {
+            let Some(victim_key) = self
+                .kernel_threads_mem
+                .iter()
+                .min_by_key(|(_, v)| v.last_use)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            let v_bytes = Self::kernel_key_bytes(&victim_key);
+            if let Some(removed) = self.kernel_threads_mem.remove(&victim_key) {
+                self.kernel_threads_mem_bytes = self
+                    .kernel_threads_mem_bytes
+                    .saturating_sub(v_bytes + removed.approx_bytes);
+            }
+        }
+        let approx_bytes = std::mem::size_of::<CachedKernelThreads>() + deps_bytes(&deps);
+        let tick = self.next_lru_tick();
+        self.kernel_threads_mem_bytes += key_bytes + approx_bytes;
+        self.kernel_threads_mem.insert(
+            key,
+            CachedKernelThreads {
+                size,
+                deps,
+                approx_bytes,
+                last_use: tick,
+            },
+        );
+    }
+
     fn describe_cached(&mut self, inputs: &Inputs, name: &str) -> String {
         if !name.is_empty() {
-            if let Some(cached) = self.shader_decl_mem.get(name)
+            if let Some(cached) = self.shader_decl_mem.get_mut(name)
                 && Self::declaration_entry_valid_parts(
                     &mut self.file_hashes,
                     &mut self.project,
@@ -1442,8 +1807,10 @@ impl State {
                     cached,
                 )
             {
-                let answer = cached.answer.clone();
-                let reason = cached.reason.clone();
+                self.lru_tick = self.lru_tick.wrapping_add(1);
+                cached.last_use = self.lru_tick;
+                let answer = cached.answer.to_string_value();
+                let reason = cached.reason.to_string();
                 self.warn_reason(&reason);
                 return answer;
             }
@@ -1451,16 +1818,15 @@ impl State {
                 .cache_dir(inputs)
                 .map(|dir| dir.join(format!("sd-{}.bin", shader_declaration_key(inputs, name))));
             if let Some(path) = &cache_path
-                && let Some(cached) = read_cached_declaration(path)
+                && let Some((cached, answer)) = read_cached_declaration(path)
                 && self.declaration_entry_valid(inputs, &cached)
             {
                 self.warn_reason(&cached.reason);
-                let answer = cached.answer.clone();
-                self.shader_decl_mem.insert(name.to_string(), cached);
+                self.insert_shader_decl_mem(name.to_string(), cached);
                 return answer;
             }
             let mut tracker = EvalTracker::default();
-            let answer = self.description(inputs, name, &mut tracker).to_json(name);
+            let answer = self.description(inputs, name, &mut tracker).into_json(name);
             let reason = answer["reason"].as_str().unwrap_or("").to_string();
             self.warn_reason(&reason);
             let answer_str = answer.to_string();
@@ -1469,21 +1835,26 @@ impl State {
                 && answer["transient"].as_bool() != Some(true)
                 && !answer_has_transient_pass(&answer);
             if cacheable {
-                let entry = CachedShaderDeclaration {
-                    deps: tracker.deps.into_deps(),
-                    project_lookups: tracker.project_lookups.into_iter().collect(),
-                    answer: answer_str.clone(),
-                    reason,
-                };
+                let deps = tracker.deps.into_deps();
+                let project_lookups: Vec<(String, Option<PathBuf>)> =
+                    tracker.project_lookups.into_iter().collect();
                 if let Some(path) = &cache_path {
-                    write_cached_declaration(path, &entry);
+                    write_cached_declaration_parts(
+                        path,
+                        &deps,
+                        &project_lookups,
+                        &reason,
+                        &answer_str,
+                    );
                 }
-                self.shader_decl_mem.insert(name.to_string(), entry);
+                let entry =
+                    CachedShaderDeclaration::new(deps, project_lookups, &answer_str, reason);
+                self.insert_shader_decl_mem(name.to_string(), entry);
             }
             return answer_str;
         }
         let mut tracker = EvalTracker::default();
-        let answer = self.description(inputs, name, &mut tracker).to_json(name);
+        let answer = self.description(inputs, name, &mut tracker).into_json(name);
         self.warn(&answer);
         answer.to_string()
     }
@@ -1613,10 +1984,12 @@ impl State {
 
     fn shader_passes_cached(&mut self, inputs: &Inputs, shader: &str, pipeline: &str) -> String {
         let mem_key = (shader.to_string(), pipeline.to_string());
-        if let Some(cached) = self.shader_passes_mem.get(&mem_key)
+        if let Some(cached) = self.shader_passes_mem.get_mut(&mem_key)
             && self.file_hashes.deps_valid(&cached.deps)
         {
-            return cached.answer.clone();
+            self.lru_tick = self.lru_tick.wrapping_add(1);
+            cached.last_use = self.lru_tick;
+            return cached.answer.to_string_value();
         }
         let cache_path = self.cache_dir(inputs).map(|dir| {
             dir.join(format!(
@@ -1625,11 +1998,10 @@ impl State {
             ))
         });
         if let Some(path) = &cache_path
-            && let Some(cached) = read_cached_passes(path)
+            && let Some((cached, answer)) = read_cached_passes(path)
             && self.passes_entry_valid(inputs, pipeline, &cached)
         {
-            let answer = cached.answer.clone();
-            self.shader_passes_mem.insert(mem_key, cached);
+            self.insert_shader_passes_mem(mem_key, cached);
             return answer;
         }
         let (answer, extra_deps) = {
@@ -1640,15 +2012,11 @@ impl State {
         if let Some((deps, lookups)) =
             self.collect_passes_deps(inputs, shader, pipeline, &answer, &extra_deps)
         {
-            let entry = CachedShaderPasses {
-                deps,
-                lookups,
-                answer: answer.clone(),
-            };
             if let Some(path) = &cache_path {
-                write_cached_passes(path, &entry);
+                write_cached_passes_parts(path, &deps, &lookups, &answer);
             }
-            self.shader_passes_mem.insert(mem_key, entry);
+            let entry = CachedShaderPasses::new(deps, lookups, &answer);
+            self.insert_shader_passes_mem(mem_key, entry);
         }
         answer
     }
@@ -1662,10 +2030,12 @@ impl State {
     ) -> Option<Result<[u32; 3], String>> {
         let path = PathBuf::from(file);
         let mem_key = (path.clone(), kernel.to_string(), keywords.to_vec());
-        if let Some((size, deps)) = self.kernel_threads_mem.get(&mem_key).cloned()
-            && self.file_hashes.deps_valid(&deps)
+        if let Some(entry) = self.kernel_threads_mem.get_mut(&mem_key)
+            && self.file_hashes.deps_valid(&entry.deps)
         {
-            return Some(Ok(size));
+            self.lru_tick = self.lru_tick.wrapping_add(1);
+            entry.last_use = self.lru_tick;
+            return Some(Ok(entry.size));
         }
         let source = match std::fs::read_to_string(&path) {
             Ok(s) => s,
@@ -1684,8 +2054,7 @@ impl State {
                 let mut recorder = DepRecorder::default();
                 recorder.record_resolved(path, program.source.as_bytes());
                 recorder.merge(&include_deps);
-                self.kernel_threads_mem
-                    .insert(mem_key, (size, recorder.into_deps()));
+                self.insert_kernel_threads_mem(mem_key, size, recorder.into_deps());
                 Some(Ok(size))
             }
             Err(e) => Some(Err(format!("{e:#}"))),

@@ -3582,7 +3582,7 @@ fn shader_declarations_persisted_file_stamps_hit_and_invalidate_on_edits() {
         .find(|e| e.file_name().to_string_lossy().starts_with("sd-"))
         .expect("sd-* cache file")
         .path();
-    let entry = read_cached_declaration(&cache_file).expect("framed declaration cache");
+    let (entry, _raw) = read_cached_declaration(&cache_file).expect("framed declaration cache");
     assert!(
         entry.deps.files.iter().any(|dep| dep.stamp.is_some()),
         "aged dependencies should persist FileStamp metadata"
@@ -3823,4 +3823,197 @@ fn bench_shader_declarations_warm_startup() {
         warm_mem_samples[2],
         warm_mem_samples[2] / shader_names.len() as f64,
     );
+}
+
+#[test]
+#[ignore]
+fn bench_runtime_opt_shader_declarations_ram() {
+    use std::time::Instant;
+    let scratch = Scratch::new("bench-sd-ram");
+    scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    let filler: String = (0..500)
+        .map(|i| {
+            format!(
+                "float helper_{i:03}(float4 v) {{ return dot(v, float4({i}.0, 1.0, 2.0, 3.0)); }}\n"
+            )
+        })
+        .collect();
+    let mut names = Vec::new();
+    for i in 0..80 {
+        let name = format!("RamBench/Shader{i:03}");
+        let src = format!(
+            r#"Shader "{name}" {{
+    SubShader {{
+        Tags {{ "RenderType"="Opaque" }}
+        Pass {{
+            Name "FORWARD"
+            Tags {{ "LightMode"="ForwardBase" }}
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile _ KEY_{i}_A KEY_{i}_B
+            {filler}
+            ENDHLSL
+        }}
+        Pass {{
+            Name "SHADOW"
+            Tags {{ "LightMode"="ShadowCaster" }}
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            {filler}
+            ENDHLSL
+        }}
+    }}
+}}"#
+        );
+        scratch.write(&format!("Assets/S{i:03}.shader"), &src);
+        names.push(name);
+    }
+    let inputs = cached_inputs(&scratch, vec![scratch.0.join("Assets")], vec![], MEASURED);
+    let p = Provider::new(inputs);
+    let t0 = Instant::now();
+    let mut raw_answer_bytes = 0usize;
+    for name in &names {
+        let s = p.shader(name);
+        assert!(s.contains("\"found\":true"));
+        raw_answer_bytes += s.len();
+    }
+    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let resident_bytes = p.resident_cache_bytes();
+    let entries = p.state.lock().unwrap().shader_decl_mem.len();
+    let t1 = Instant::now();
+    for name in &names {
+        let s = p.shader(name);
+        assert!(s.contains("\"found\":true"));
+    }
+    let warm_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    p.trim_caches();
+    let after_trim_bytes = p.resident_cache_bytes();
+    eprintln!(
+        "BENCH_OPT shader_decl_ram: n={} raw_answers={}B resident={}B after_trim={}B entries={} cold={:.2}ms warm={:.2}ms",
+        names.len(),
+        raw_answer_bytes,
+        resident_bytes,
+        after_trim_bytes,
+        entries,
+        cold_ms,
+        warm_ms
+    );
+}
+
+#[test]
+fn shader_declarations_cache_compresses_evicts_and_trims_with_parity() {
+    let scratch = Scratch::new("sd-compress-evict-trim");
+    scratch.write("CGIncludes/UnityCG.cginc", "// stand-in\n");
+    let filler: String = (0..320)
+        .map(|i| {
+            format!(
+                "float helper_{i:03}(float4 v) {{ return dot(v, float4({i}.0, 1.0, 2.0, 3.0)); }}\n"
+            )
+        })
+        .collect();
+    let mut names = Vec::new();
+    for i in 0..48 {
+        let name = format!("MemReg/Shader{i:03}");
+        let src = format!(
+            r#"Shader "{name}" {{
+    SubShader {{
+        Tags {{ "RenderType"="Opaque" }}
+        Pass {{
+            Name "FORWARD"
+            Tags {{ "LightMode"="ForwardBase" }}
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma multi_compile _ KEY_{i}_A KEY_{i}_B
+            {filler}
+            ENDHLSL
+        }}
+        Pass {{
+            Name "SHADOW"
+            Tags {{ "LightMode"="ShadowCaster" }}
+            HLSLPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            {filler}
+            ENDHLSL
+        }}
+    }}
+}}"#
+        );
+        scratch.write(&format!("Assets/S{i:03}.shader"), &src);
+        names.push(name);
+    }
+
+    let inputs = cached_inputs(&scratch, vec![scratch.0.join("Assets")], vec![], MEASURED);
+    let p = Provider::new(inputs);
+
+    // 1. LZ4 compression keeps resident cache strictly below 25% of raw JSON answer bytes.
+    let mut expected_answers = Vec::with_capacity(names.len());
+    let mut raw_bytes = 0usize;
+    for name in &names {
+        let ans = p.shader(name);
+        assert!(ans.contains("\"found\":true"));
+        raw_bytes += ans.len();
+        expected_answers.push(ans);
+    }
+    let compressed_resident = p.resident_cache_bytes();
+    assert!(
+        compressed_resident < raw_bytes / 4,
+        "expected LZ4-compressed resident bytes ({compressed_resident}) < 25% of raw ({raw_bytes})"
+    );
+    assert!(
+        compressed_resident <= MAX_SHADER_DECL_MEM_BYTES,
+        "resident bytes ({compressed_resident}) exceeded budget ({MAX_SHADER_DECL_MEM_BYTES})"
+    );
+
+    // 2. Tight byte ceiling triggers LRU eviction without losing parity or repeating preprocesses.
+    let tight_limit = 32 * 1024;
+    {
+        let mut st = p.state.lock().unwrap();
+        st.max_decl_mem_bytes = tight_limit;
+    }
+    p.trim_caches();
+    assert_eq!(p.resident_cache_bytes(), 0);
+    let preprocess_before = p.preprocess_runs();
+    for (name, expected) in names.iter().zip(&expected_answers) {
+        let ans = p.shader(name);
+        assert_eq!(
+            &ans, expected,
+            "eviction/disk reload altered answer for {name}"
+        );
+        assert!(
+            p.resident_cache_bytes() <= tight_limit,
+            "resident bytes {} exceeded tight limit {tight_limit}",
+            p.resident_cache_bytes()
+        );
+    }
+    assert_eq!(
+        p.preprocess_runs(),
+        preprocess_before,
+        "reloading evicted entries from disk cache must not re-run preprocessor"
+    );
+    let evicted_entries = p.state.lock().unwrap().shader_decl_mem.len();
+    assert!(
+        evicted_entries < names.len(),
+        "expected LRU eviction under tight limit (entries={evicted_entries}, total={})",
+        names.len()
+    );
+
+    // 3. trim_caches() releases all resident memory while keeping warned-set dedup intact.
+    p.trim_caches();
+    assert_eq!(p.resident_cache_bytes(), 0);
+    assert!(p.state.lock().unwrap().shader_decl_mem.is_empty());
+    assert_eq!(p.shader(&names[0]), expected_answers[0]);
+
+    // 4. blank_comments zero-alloc fast path vs comment-stripping control.
+    assert!(matches!(
+        blank_comments("#pragma vertex vert\nfloat4 f() { return 1; }\n"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    let with_comments = blank_comments("#pragma surface surf Lambert // noinstancing\n/* a */");
+    assert!(matches!(with_comments, std::borrow::Cow::Owned(_)));
+    assert!(!with_comments.contains("noinstancing"));
+    assert!(!with_comments.contains("/*"));
 }
