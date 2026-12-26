@@ -20,19 +20,27 @@ use super::layout::{Layout, Node, read_exact_at_offset};
 use super::{Bundle, StreamSource};
 
 pub(super) enum ArchiveStorage {
-    /// Single contiguous decompressed stream shared across all nodes with zero per-file copies.
+    /// Single contiguous decompressed stream shared across all nodes with zero per-file copies
+    /// (used only for tiny `<= 256 KiB` archives or non-Unix file loads).
     Eager(Vec<u8>),
     /// On-demand chunked UnityFS reader (LZ4/uncompressed, with streaming CRC verification when
-    /// `crc != 0`) backed by a globally bounded decoded-block cache.
+    /// `crc != 0`) backed by the globally bounded LRU decoded-block cache.
     Chunked(ChunkedArchive),
+    /// Lazy streaming LZMA reader for large (`> 256 KiB`) LZMA UnityFS archives: verifies nonzero
+    /// CRC via bounded 64 KiB streaming, retains zero uncompressed RAM at open time, caches blocks
+    /// fitting the global LRU budget for fast repeat reads, and streams prefix/range slices when a
+    /// single LZMA block exceeds the global budget.
+    LazyLzma(ChunkedArchive),
 }
 
 /// A runtime-opened UnityFS AssetBundle archive.
 ///
-/// For chunk-based archives (uncompressed / LZ4 / LZ4HC), only the header and block/directory info
-/// table are read at open time (with nonzero `crc` verified via bounded streaming batches); data
-/// blocks decompress on demand through a globally bounded block cache. For LZMA or tiny archives,
-/// blocks are decompressed once into a single contiguous buffer.
+/// For chunk-based archives (uncompressed / LZ4 / LZ4HC) and large LZMA archives (`> 256 KiB`),
+/// only the header and block/directory info table are read at open time (with nonzero `crc`
+/// verified via bounded streaming); data blocks decompress on demand through the globally bounded
+/// LRU decoded-block cache and can be evicted at any time via [`Archive::evict_caches`] or
+/// [`super::evict_global_block_cache`]. Tiny archives (`<= 256 KiB`) decompress once into a single
+/// contiguous buffer so they do not hold open file descriptors.
 pub struct Archive {
     pub unity_version: String,
     pub nodes: Vec<Node>,
@@ -54,8 +62,9 @@ impl Archive {
     pub fn open_bytes(data: Vec<u8>, crc: u32) -> Result<Self> {
         let layout = Layout::read(&data)?;
         let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
-        let can_lazy = layout.is_chunk_seekable(total_uncompressed);
-        if can_lazy {
+        let can_chunked = layout.is_chunk_seekable(total_uncompressed);
+        let can_lazy_lzma = !can_chunked && layout.is_lazy_lzma(total_uncompressed);
+        if can_chunked || can_lazy_lzma {
             if crc != 0 {
                 let source = CrcSpanSource::Memory {
                     data: &data,
@@ -65,10 +74,15 @@ impl Archive {
             }
             let chunked =
                 ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(data));
+            let storage = if can_chunked {
+                ArchiveStorage::Chunked(chunked)
+            } else {
+                ArchiveStorage::LazyLzma(chunked)
+            };
             return Ok(Self::with_storage(
                 layout.unity_version,
                 layout.nodes,
-                ArchiveStorage::Chunked(chunked),
+                storage,
             ));
         }
         let stream = layout.content(&data, crc)?;
@@ -83,8 +97,9 @@ impl Archive {
     pub fn open_slice(data: &[u8], crc: u32) -> Result<Self> {
         let layout = Layout::read(data)?;
         let (_, total_uncompressed) = layout.validate(data.len() as u64)?;
-        let can_lazy = layout.is_chunk_seekable(total_uncompressed);
-        if can_lazy {
+        let can_chunked = layout.is_chunk_seekable(total_uncompressed);
+        let can_lazy_lzma = !can_chunked && layout.is_lazy_lzma(total_uncompressed);
+        if can_chunked || can_lazy_lzma {
             if crc != 0 {
                 let source = CrcSpanSource::Memory {
                     data,
@@ -95,10 +110,15 @@ impl Archive {
             let owned: Vec<u8> = data.to_vec();
             let chunked =
                 ChunkedArchive::new(&layout, total_uncompressed, ChunkSource::Memory(owned));
+            let storage = if can_chunked {
+                ArchiveStorage::Chunked(chunked)
+            } else {
+                ArchiveStorage::LazyLzma(chunked)
+            };
             return Ok(Self::with_storage(
                 layout.unity_version,
                 layout.nodes,
-                ArchiveStorage::Chunked(chunked),
+                storage,
             ));
         }
         let stream = layout.content(data, crc)?;
@@ -124,14 +144,16 @@ impl Archive {
         let (total_stored, total_uncompressed) = layout.validate(archive_len)?;
 
         #[cfg(unix)]
-        let can_lazy = layout.is_chunk_seekable(total_uncompressed);
+        let can_chunked = layout.is_chunk_seekable(total_uncompressed);
+        #[cfg(unix)]
+        let can_lazy_lzma = !can_chunked && layout.is_lazy_lzma(total_uncompressed);
         #[cfg(not(unix))]
-        let can_lazy = {
+        let (can_chunked, can_lazy_lzma) = {
             let _ = total_uncompressed;
-            false
+            (false, false)
         };
 
-        if can_lazy {
+        if can_chunked || can_lazy_lzma {
             #[cfg(unix)]
             {
                 if crc != 0 {
@@ -149,10 +171,15 @@ impl Archive {
                         base_offset: offset,
                     },
                 );
+                let storage = if can_chunked {
+                    ArchiveStorage::Chunked(chunked)
+                } else {
+                    ArchiveStorage::LazyLzma(chunked)
+                };
                 return Ok(Self::with_storage(
                     layout.unity_version,
                     layout.nodes,
-                    ArchiveStorage::Chunked(chunked),
+                    storage,
                 ));
             }
         }
@@ -236,7 +263,52 @@ impl Archive {
                         .context("bundle slice out of range")?,
                 ))
             }
-            ArchiveStorage::Chunked(chunked) => Ok(Cow::Owned(chunked.read_range(offset, size)?)),
+            ArchiveStorage::Chunked(chunked) | ArchiveStorage::LazyLzma(chunked) => {
+                Ok(Cow::Owned(chunked.read_range(offset, size)?))
+            }
+        }
+    }
+
+    /// Resident backing buffer bytes owned directly by this archive (`0` for file-backed lazy
+    /// archives, compressed archive bytes for memory-backed lazy archives, or full uncompressed
+    /// bytes for small eager archives).
+    pub fn backing_bytes(&self) -> usize {
+        match &self.storage {
+            ArchiveStorage::Eager(content) => content.len(),
+            ArchiveStorage::Chunked(chunked) | ArchiveStorage::LazyLzma(chunked) => {
+                chunked.backing_bytes()
+            }
+        }
+    }
+
+    /// Decoded block bytes currently cached for this archive inside the global LRU block cache.
+    pub fn cached_block_bytes(&self) -> usize {
+        match &self.storage {
+            ArchiveStorage::Eager(_) => 0,
+            ArchiveStorage::Chunked(chunked) | ArchiveStorage::LazyLzma(chunked) => {
+                chunked.cached_block_bytes()
+            }
+        }
+    }
+
+    /// Total resident archive memory (`backing_bytes + cached_block_bytes`).
+    pub fn resident_bytes(&self) -> usize {
+        self.backing_bytes() + self.cached_block_bytes()
+    }
+
+    /// Evicts this archive's decoded blocks from the global LRU cache and drops parsed serialized
+    /// file header indices (which rebuild lazily if needed again). Returns the number of decoded
+    /// block bytes reclaimed.
+    pub fn evict_caches(&self) -> usize {
+        self.serialized_indices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        match &self.storage {
+            ArchiveStorage::Eager(_) => 0,
+            ArchiveStorage::Chunked(chunked) | ArchiveStorage::LazyLzma(chunked) => {
+                chunked.evict_cached_blocks()
+            }
         }
     }
 
@@ -490,6 +562,12 @@ impl OpenBundle {
             archive: Arc::new(archive),
             closure_decoded: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Evicts this open bundle's rebuildable decoded-block and serialized-index caches without
+    /// closing the bundle or losing incremental closure state.
+    pub fn evict_caches(&self) -> usize {
+        self.archive.evict_caches()
     }
 
     pub fn documents_for_request(

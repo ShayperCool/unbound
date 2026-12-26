@@ -2,12 +2,40 @@
 //! decoded-block cache eviction, and header info-size bounds.
 
 use std::fs::File;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::archive::{Archive, ArchiveStorage};
-use super::chunked::{GLOBAL_CHUNK_CACHE_MAX_BYTES, GlobalBlockCache};
+use super::cache::{CacheCompression, cache_form_with};
+use super::chunked::{
+    GLOBAL_CHUNK_CACHE_MAX_BYTES, GlobalBlockCache, evict_global_block_cache,
+    global_block_cache_budget, global_block_cache_bytes, set_global_block_cache_budget,
+};
 use super::layout::{Block, CrcMismatch, Layout, MAX_BUNDLE_INFO_BYTES};
 use super::tests_archive::{archive, pattern};
+use super::{Bundle, BundleFile, NODE_SERIALIZED};
+
+/// Serializes tests that temporarily adjust or inspect the process-wide `GlobalBlockCache`.
+static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+struct BudgetGuard {
+    previous: usize,
+}
+
+impl BudgetGuard {
+    fn set(budget: usize) -> Self {
+        let previous = global_block_cache_budget();
+        evict_global_block_cache();
+        set_global_block_cache_budget(budget);
+        Self { previous }
+    }
+}
+
+impl Drop for BudgetGuard {
+    fn drop(&mut self) {
+        set_global_block_cache_budget(self.previous);
+        evict_global_block_cache();
+    }
+}
 
 #[test]
 fn archive_lazy_chunked_file_and_memory_match_eager_across_block_boundaries() {
@@ -266,4 +294,359 @@ fn rejects_oversized_info_header_before_allocating() {
     let _ = std::fs::remove_file(&path);
     let err = res.unwrap_err();
     assert!(err.to_string().contains("exceeds maximum"));
+}
+
+#[test]
+fn global_block_cache_is_true_lru_and_honors_dynamic_budget() {
+    let mut cache = GlobalBlockCache::default();
+    let half = GLOBAL_CHUNK_CACHE_MAX_BYTES / 2;
+    cache.insert((1, 0), Arc::from(vec![1u8; half]));
+    cache.insert((1, 1), Arc::from(vec![2u8; half]));
+    assert_eq!(cache.bytes, half * 2);
+
+    // Touch (1, 0) so it becomes most-recently-used and (1, 1) becomes the LRU victim.
+    assert!(cache.get((1, 0)).is_some());
+    cache.insert((2, 0), Arc::from(vec![3u8; half]));
+    assert!(cache.bytes <= GLOBAL_CHUNK_CACHE_MAX_BYTES);
+    assert!(
+        cache.get((1, 0)).is_some(),
+        "hot block (1, 0) must survive LRU eviction"
+    );
+    assert!(
+        cache.get((1, 1)).is_none(),
+        "cold block (1, 1) must be evicted first"
+    );
+    assert!(cache.get((2, 0)).is_some());
+
+    // Shrinking the budget immediately evicts LRU entries down to the new cap.
+    cache.set_max_bytes(half);
+    assert_eq!(cache.bytes, half);
+    assert!(cache.get((2, 0)).is_some());
+    assert!(cache.get((1, 0)).is_none());
+
+    cache.evict_all();
+    assert_eq!(cache.bytes, 0);
+}
+
+#[test]
+fn lazy_lzma_archive_avoids_eager_ram_streams_crc_and_bounds_cache() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _budget = BudgetGuard::set(512 * 1024);
+
+    // 3 MiB single-block LZMA bundle (typical Android Addressables bundle, > 512 KiB budget).
+    let cab = pattern(17, 192 * 1024);
+    let ress = pattern(43, 3 * 1024 * 1024 - cab.len());
+    let total_len = cab.len() + ress.len();
+    let (raw_archive, crc) = Bundle {
+        unity_version: "6000.0.71f1".to_string(),
+        files: vec![
+            BundleFile {
+                path: "CAB-lzma".to_string(),
+                flags: NODE_SERIALIZED,
+                data: cab.clone(),
+            },
+            BundleFile {
+                path: "CAB-lzma.resS".to_string(),
+                flags: 0,
+                data: ress.clone(),
+            },
+        ],
+    }
+    .write_with_compression(1, false)
+    .unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-lazy-lzma-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("big_lzma.bundle");
+    std::fs::write(&path, &raw_archive).unwrap();
+
+    // Open with nonzero CRC: CRC must stream without retaining the 3 MiB uncompressed payload.
+    let arch = Archive::open_file(&path, 0, crc).unwrap();
+    #[cfg(unix)]
+    {
+        assert!(matches!(arch.storage, ArchiveStorage::LazyLzma(_)));
+        assert_eq!(arch.backing_bytes(), 0);
+    }
+    assert_eq!(arch.cached_block_bytes(), 0);
+    #[cfg(unix)]
+    assert_eq!(arch.resident_bytes(), 0);
+
+    // Prefix, middle, and suffix reads from the oversized LZMA block must stream cleanly with
+    // zero full-block cache residency.
+    assert_eq!(
+        arch.file_bytes("CAB-lzma").unwrap().as_ref(),
+        cab.as_slice()
+    );
+    let mid_off = 1_234_567usize;
+    let mid_len = 65_536usize;
+    assert_eq!(
+        arch.stream("CAB-lzma.resS", mid_off, mid_len)
+            .unwrap()
+            .as_ref(),
+        &ress[mid_off..mid_off + mid_len]
+    );
+    let tail_len = 8192usize;
+    let tail_off = ress.len() - tail_len;
+    assert_eq!(
+        arch.stream("CAB-lzma.resS", tail_off, tail_len)
+            .unwrap()
+            .as_ref(),
+        &ress[tail_off..]
+    );
+    assert_eq!(arch.cached_block_bytes(), 0);
+    #[cfg(unix)]
+    assert_eq!(arch.resident_bytes(), 0);
+
+    // Wrong CRC must still fail cleanly with exact actual CRC.
+    let err = Archive::open_file(&path, 0, crc ^ 1)
+        .err()
+        .expect("mismatch");
+    let mm = err.downcast_ref::<CrcMismatch>().unwrap();
+    assert_eq!((mm.expected, mm.actual), (crc ^ 1, crc));
+
+    // When the LZMA block fits inside the cache budget, reads populate LRU cache and evict cleanly.
+    drop(arch);
+    set_global_block_cache_budget(4 * 1024 * 1024);
+    let cached_arch = Archive::open_file(&path, 0, 0).unwrap();
+    assert_eq!(cached_arch.cached_block_bytes(), 0);
+    let extracted = cached_arch
+        .stream("CAB-lzma.resS", 4096, 4096)
+        .unwrap()
+        .into_owned();
+    assert_eq!(extracted.as_slice(), &ress[4096..8192]);
+    #[cfg(unix)]
+    assert_eq!(cached_arch.cached_block_bytes(), total_len);
+    // Repeat read hits cache and stays exact.
+    assert_eq!(
+        cached_arch
+            .stream("CAB-lzma.resS", 8192, 4096)
+            .unwrap()
+            .as_ref(),
+        &ress[8192..12288]
+    );
+    // Explicit cache eviction drops cached blocks to 0 while keeping archive readable.
+    cached_arch.evict_caches();
+    assert_eq!(cached_arch.cached_block_bytes(), 0);
+    assert_eq!(
+        cached_arch
+            .stream("CAB-lzma.resS", 16384, 2048)
+            .unwrap()
+            .as_ref(),
+        &ress[16384..18432]
+    );
+    // Dropping the archive (Unload) purges its cached blocks while extracted bytes remain valid.
+    drop(cached_arch);
+    assert_eq!(global_block_cache_bytes(), 0);
+    assert_eq!(extracted.as_slice(), &ress[4096..8192]);
+
+    // Regression control: unaligned partial reads on real committed Unity Editor LZMA bundles
+    // whose LZ77 matches straddle the requested slice boundary must succeed cleanly under a tight
+    // cache cap (exercising `decompress_lzma_range` directly on Editor LZMA streams).
+    set_global_block_cache_budget(64 * 1024);
+    for rel in [
+        "../../tests/projects/assetbundles/Reference/bundles/lzma/scene",
+        "../../tests/projects/assetbundles/Reference/bundles/lzma/things",
+    ] {
+        let editor_lzma = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        assert!(
+            editor_lzma.exists(),
+            "committed Editor LZMA reference bundle missing: {}",
+            editor_lzma.display()
+        );
+        let raw_editor = std::fs::read(&editor_lzma).unwrap();
+        let eager = Bundle::parse(&raw_editor).unwrap();
+        let lazy = Archive::open_file(&editor_lzma, 0, 0).unwrap();
+        for f in &eager.files {
+            assert_eq!(
+                lazy.file_bytes(&f.path).unwrap().as_ref(),
+                f.data.as_slice()
+            );
+            if f.data.len() > 257 {
+                assert_eq!(
+                    lazy.stream(&f.path, 13, 199).unwrap().as_ref(),
+                    &f.data[13..212]
+                );
+            }
+        }
+        assert_eq!(lazy.cached_block_bytes(), 0);
+    }
+
+    // Corrupt / truncated LZMA payload must fail cleanly through both streaming CRC and
+    // oversized-block `decompress_lzma_range` (never returning partial garbage as Ok).
+    let mut corrupt_lzma = raw_archive.clone();
+    let mid_idx = corrupt_lzma.len() / 2;
+    corrupt_lzma[mid_idx] ^= 0xFF;
+    let corrupt_path = dir.join("corrupt_lzma.bundle");
+    std::fs::write(&corrupt_path, &corrupt_lzma).unwrap();
+    assert!(
+        Archive::open_file(&corrupt_path, 0, crc).is_err(),
+        "corrupted LZMA archive must fail streaming CRC verification"
+    );
+    if let Ok(corrupt_arch) = Archive::open_file(&corrupt_path, 0, 0) {
+        assert!(
+            corrupt_arch.file_bytes("CAB-lzma.resS").is_err(),
+            "corrupted oversized LZMA block must fail range streaming"
+        );
+        assert!(
+            corrupt_arch
+                .stream("CAB-lzma.resS", ress.len() - 4096, 4096)
+                .is_none(),
+            "corrupted oversized LZMA stream slice must return None"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn chunked_lz4_file_stays_bounded_under_cache_budget_and_evicts_on_drop() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let cap = 1024 * 1024; // 1 MiB cap across a 6 MiB bundle (48 x 128 KiB blocks).
+    let _budget = BudgetGuard::set(cap);
+
+    const BLOCK_COUNT: usize = 48;
+    const BLOCK_SIZE: usize = 128 * 1024;
+    let blocks_data: Vec<Vec<u8>> = (0..BLOCK_COUNT)
+        .map(|i| pattern((i as u8).wrapping_mul(13).wrapping_add(1), BLOCK_SIZE))
+        .collect();
+    let mut content = Vec::with_capacity(BLOCK_COUNT * BLOCK_SIZE);
+    for b in &blocks_data {
+        content.extend_from_slice(b);
+    }
+    let crc = crc32fast::hash(&content);
+    let block_specs: Vec<(&[u8], u32)> = blocks_data.iter().map(|b| (b.as_slice(), 2u32)).collect();
+    let (raw_archive, _) = archive(&block_specs, &[(0, content.len(), "CAB-big.resS")]);
+
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-bounded-lz4-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("six_mib_lz4.bundle");
+    std::fs::write(&path, &raw_archive).unwrap();
+
+    let arch = Archive::open_file(&path, 0, crc).unwrap();
+    #[cfg(unix)]
+    {
+        assert!(matches!(arch.storage, ArchiveStorage::Chunked(_)));
+        assert_eq!(arch.backing_bytes(), 0);
+    }
+    assert_eq!(arch.cached_block_bytes(), 0);
+
+    // Touch every block across the 6 MiB archive; cache residency must stay strictly <= 1 MiB.
+    for i in 0..BLOCK_COUNT {
+        let off = i * BLOCK_SIZE + 123;
+        let slice = arch.stream("CAB-big.resS", off, 512).unwrap();
+        assert_eq!(slice.as_ref(), &content[off..off + 512]);
+        assert!(
+            arch.cached_block_bytes() <= cap,
+            "block {i}: cached {} exceeded cap {cap}",
+            arch.cached_block_bytes()
+        );
+    }
+
+    // Multi-batch range read (> 4 MiB batch window) with partial first & last blocks.
+    let big_off = 30_000usize;
+    let big_len = 5 * 1024 * 1024 + 77_777;
+    let big_slice = arch.stream("CAB-big.resS", big_off, big_len).unwrap();
+    assert_eq!(big_slice.as_ref(), &content[big_off..big_off + big_len]);
+    assert!(arch.cached_block_bytes() <= cap);
+
+    // Explicit eviction and Drop both reclaim 100% of cached block bytes.
+    arch.evict_caches();
+    assert_eq!(arch.cached_block_bytes(), 0);
+    let extracted = arch.stream("CAB-big.resS", 0, 4096).unwrap().into_owned();
+    #[cfg(unix)]
+    assert_eq!(arch.cached_block_bytes(), BLOCK_SIZE);
+    drop(arch);
+    assert_eq!(global_block_cache_bytes(), 0);
+    assert_eq!(extracted.as_slice(), &content[..4096]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn memory_uncompressed_blocks_do_not_pollute_global_block_cache() {
+    let _lock = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _budget = BudgetGuard::set(4 * 1024 * 1024);
+
+    let b0 = pattern(3, 128 * 1024);
+    let b1 = pattern(9, 128 * 1024);
+    let b2 = pattern(27, 128 * 1024);
+    let content = [b0.as_slice(), b1.as_slice(), b2.as_slice()].concat();
+    let (raw_archive, _) = archive(
+        &[(&b0, 0), (&b1, 0), (&b2, 0)],
+        &[(0, content.len(), "CAB-raw.resS")],
+    );
+
+    let arch = Archive::open_bytes(raw_archive, 0).unwrap();
+    assert!(matches!(arch.storage, ArchiveStorage::Chunked(_)));
+    // Cross-block and single-block reads must slice directly from memory without caching copies.
+    assert_eq!(
+        arch.stream("CAB-raw.resS", 1000, 4096).unwrap().as_ref(),
+        &content[1000..5096]
+    );
+    assert_eq!(
+        arch.stream("CAB-raw.resS", 128 * 1024 - 256, 1024)
+            .unwrap()
+            .as_ref(),
+        &content[128 * 1024 - 256..128 * 1024 + 768]
+    );
+    assert_eq!(
+        arch.cached_block_bytes(),
+        0,
+        "uncompressed in-memory blocks must not be duplicated into GlobalBlockCache"
+    );
+}
+
+#[test]
+fn streaming_cache_form_rewrites_large_lzma_with_exact_content_and_crc() {
+    let cab = pattern(5, 64 * 1024);
+    let ress = pattern(61, 1_500_000);
+    let (raw_lzma, crc) = Bundle {
+        unity_version: "6000.0.71f1".to_string(),
+        files: vec![
+            BundleFile {
+                path: "CAB-src".to_string(),
+                flags: NODE_SERIALIZED,
+                data: cab.clone(),
+            },
+            BundleFile {
+                path: "CAB-src.resS".to_string(),
+                flags: 0,
+                data: ress.clone(),
+            },
+        ],
+    }
+    .write_with_compression(1, false)
+    .unwrap();
+
+    for compress in [true, false] {
+        let rewritten = cache_form_with(&raw_lzma, compress, CacheCompression::Lz4Flex).unwrap();
+        assert!(
+            rewritten.rewritten,
+            "LZMA bundle must be rewritten to cache form"
+        );
+        let reopened = Archive::open_bytes(rewritten.data, crc).unwrap();
+        assert!(matches!(reopened.storage, ArchiveStorage::Chunked(_)));
+        assert_eq!(
+            reopened.file_bytes("CAB-src").unwrap().as_ref(),
+            cab.as_slice()
+        );
+        assert_eq!(
+            reopened.file_bytes("CAB-src.resS").unwrap().as_ref(),
+            ress.as_slice()
+        );
+    }
 }

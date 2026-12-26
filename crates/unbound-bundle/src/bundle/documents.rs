@@ -148,8 +148,13 @@ fn take_stream_or_image_data(bundle: &impl StreamSource, map: &mut Map) -> Resul
             .stream_bytes(path, *offset, *size)
             .with_context(|| format!("its stream {path} is not in the bundle"))?
             .into_owned(),
-        None => match map.get("image data") {
-            Some(Value::Scalar(h)) => unhex(h),
+        None => match get_mut(map, "image data") {
+            Some(Value::Scalar(h)) => {
+                // Move and drop the inline hex string immediately before decoding so peak RAM
+                // does not hold both the 2x hex payload and the decoded pixel buffer simultaneously.
+                let taken = std::mem::take(h);
+                unhex(&taken)
+            }
             _ => Vec::new(),
         },
     };
@@ -239,7 +244,14 @@ pub(super) fn inline_cubemap(bundle: &impl StreamSource, body: &mut Value) -> Re
                 "cubemap format {format}: truncated face data ({} < {total_needed} bytes)",
                 pixels.len()
             );
-            let mut decoded_faces = Vec::new();
+            let mut face_rgba_bytes = 0usize;
+            for mip in 0..mips {
+                let w = (width >> mip).max(1);
+                let h = (height >> mip).max(1);
+                face_rgba_bytes =
+                    face_rgba_bytes.saturating_add(w.saturating_mul(h).saturating_mul(4));
+            }
+            let mut decoded_faces = Vec::with_capacity(face_rgba_bytes.saturating_mul(6));
             for face in 0..6 {
                 let start = face * face_bytes;
                 let slice = &pixels[start..start + face_bytes];
@@ -276,6 +288,12 @@ fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
         },
         _ => None,
     };
+    if streamed.is_some()
+        && let Some(Value::Map(stream)) = get_mut(map, "m_StreamData")
+    {
+        set(stream, "path", Value::Scalar(String::new()));
+        set(stream, "size", Value::Scalar("0".into()));
+    }
     if let Some(Value::Map(vertex)) = map
         .0
         .iter_mut()
@@ -284,8 +302,8 @@ fn inline_mesh(bundle: &impl StreamSource, body: &mut Value) {
     {
         let bytes = match streamed {
             Some(b) => b,
-            None => match vertex.get("m_DataSize") {
-                Some(Value::Scalar(h)) => h.clone(),
+            None => match get_mut(vertex, "m_DataSize") {
+                Some(Value::Scalar(h)) => std::mem::take(h),
                 _ => String::new(),
             },
         };
@@ -343,8 +361,8 @@ pub(super) fn inline_sprite(body: &mut Value) {
         if let Some(Value::Map(vertex)) = get_mut(rd, "m_VertexData") {
             set_if_missing(vertex, "serializedVersion", Value::Scalar("3".into()));
             if vertex.get("_typelessdata").is_none() {
-                let bytes = match vertex.get("m_DataSize") {
-                    Some(Value::Scalar(h)) => h.clone(),
+                let bytes = match get_mut(vertex, "m_DataSize") {
+                    Some(Value::Scalar(h)) => std::mem::take(h),
                     _ => String::new(),
                 };
                 set(

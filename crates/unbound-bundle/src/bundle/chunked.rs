@@ -1,27 +1,31 @@
-//! On-demand chunked UnityFS reader, globally bounded decoded-block cache, and streaming /
-//! parallel CRC-32 verification helpers.
+//! On-demand chunked UnityFS reader, globally bounded LRU decoded-block cache, lazy streaming
+//! LZMA block reader, and streaming / parallel CRC-32 verification helpers.
 
-use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(unix)]
 use std::fs::File;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 
-use super::compression::decompress_into;
+use super::compression::{decompress_into, decompress_lzma_range, stream_lzma_from_reader};
 #[cfg(unix)]
 use super::layout::read_exact_at_offset;
 use super::layout::{Block, CrcMismatch, Layout};
 #[cfg(feature = "parallel")]
 use super::layout::{PARALLEL_BLOCK_THRESHOLD, PARALLEL_BYTES_THRESHOLD};
 
-/// Maximum uncompressed bytes kept across ALL open chunked `Archive`s in the global bounded
-/// decoded-block cache (prevents O(N_bundles * 16 MiB) RAM blowup with hundreds of Addressables).
+/// Default maximum uncompressed bytes kept across ALL open lazy `Archive`s in the global bounded
+/// LRU decoded-block cache (prevents O(N_bundles * 16 MiB) RAM blowup with hundreds of
+/// Addressables).
 pub(super) const GLOBAL_CHUNK_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum uncompressed bytes decompressed per streaming batch during chunked CRC verification.
 const CRC_VERIFY_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum uncompressed bytes read per batch for large multi-block file range reads (`span >= 4`),
+/// bounding temporary compressed I/O scratch buffers to ~4 MiB even for 50+ MiB `.resS` slices.
+const READ_RANGE_BATCH_BYTES: usize = 4 * 1024 * 1024;
 
 pub(super) enum ChunkSource {
     #[cfg(unix)]
@@ -33,6 +37,14 @@ pub(super) enum ChunkSource {
 }
 
 impl ChunkSource {
+    pub(super) fn backing_bytes(&self) -> usize {
+        match self {
+            #[cfg(unix)]
+            ChunkSource::File { .. } => 0,
+            ChunkSource::Memory(bytes) => bytes.len(),
+        }
+    }
+
     #[cfg(unix)]
     fn read_exact_at(&self, rel_offset: u64, dst: &mut [u8]) -> Result<()> {
         match self {
@@ -49,59 +61,214 @@ impl ChunkSource {
             }
         }
     }
+
+    fn reader_at(&self, rel_offset: u64, len: usize) -> ChunkSourceReader<'_> {
+        ChunkSourceReader {
+            source: self,
+            cursor: rel_offset,
+            remaining: len,
+        }
+    }
+}
+
+/// Sequential `std::io::Read` adapter over a byte span in a [`ChunkSource`], allowing streaming
+/// LZMA decompression directly from a file descriptor without loading the full compressed block.
+struct ChunkSourceReader<'a> {
+    source: &'a ChunkSource,
+    cursor: u64,
+    remaining: usize,
+}
+
+impl Read for ChunkSourceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = buf.len().min(self.remaining);
+        match self.source {
+            ChunkSource::Memory(bytes) => {
+                let start = usize::try_from(self.cursor).map_err(|_| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
+                let end = start.checked_add(to_read).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
+                let src = bytes.get(start..end).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
+                buf[..to_read].copy_from_slice(src);
+                self.cursor += to_read as u64;
+                self.remaining -= to_read;
+                Ok(to_read)
+            }
+            #[cfg(unix)]
+            ChunkSource::File { file, base_offset } => {
+                use std::os::unix::fs::FileExt;
+                let n = loop {
+                    match file.read_at(&mut buf[..to_read], *base_offset + self.cursor) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.cursor += n as u64;
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+    }
 }
 
 type BlockCacheKey = (u64, usize);
 
-#[derive(Default)]
+/// Globally bounded LRU cache of decoded UnityFS data blocks shared across all open lazy
+/// [`super::Archive`] instances.
 pub(super) struct GlobalBlockCache {
-    entries: HashMap<BlockCacheKey, Arc<[u8]>>,
-    order: VecDeque<BlockCacheKey>,
+    entries: HashMap<BlockCacheKey, (u64, Arc<[u8]>)>,
+    lru: BTreeMap<u64, BlockCacheKey>,
+    clock: u64,
     pub(super) bytes: usize,
+    max_bytes: usize,
+}
+
+impl Default for GlobalBlockCache {
+    fn default() -> Self {
+        Self::with_max_bytes(GLOBAL_CHUNK_CACHE_MAX_BYTES)
+    }
 }
 
 impl GlobalBlockCache {
-    pub(super) fn get(&self, key: BlockCacheKey) -> Option<Arc<[u8]>> {
-        self.entries.get(&key).cloned()
+    pub(super) fn with_max_bytes(max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            lru: BTreeMap::new(),
+            clock: 0,
+            bytes: 0,
+            max_bytes,
+        }
+    }
+
+    pub(super) fn get(&mut self, key: BlockCacheKey) -> Option<Arc<[u8]>> {
+        let (stamp, data) = self.entries.get_mut(&key)?;
+        self.lru.remove(stamp);
+        self.clock += 1;
+        *stamp = self.clock;
+        self.lru.insert(self.clock, key);
+        Some(data.clone())
     }
 
     pub(super) fn insert(&mut self, key: BlockCacheKey, data: Arc<[u8]>) {
-        if self.entries.contains_key(&key) || data.len() > GLOBAL_CHUNK_CACHE_MAX_BYTES {
+        if let Some((stamp, _)) = self.entries.get_mut(&key) {
+            self.lru.remove(stamp);
+            self.clock += 1;
+            *stamp = self.clock;
+            self.lru.insert(self.clock, key);
             return;
         }
-        while self.bytes + data.len() > GLOBAL_CHUNK_CACHE_MAX_BYTES {
-            let Some(oldest) = self.order.pop_front() else {
+        if data.len() > self.max_bytes {
+            return;
+        }
+        while self.bytes.saturating_add(data.len()) > self.max_bytes {
+            let Some((_, oldest)) = self.lru.pop_first() else {
                 break;
             };
-            if let Some(evicted) = self.entries.remove(&oldest) {
+            if let Some((_, evicted)) = self.entries.remove(&oldest) {
                 self.bytes = self.bytes.saturating_sub(evicted.len());
             }
         }
+        self.clock += 1;
         self.bytes += data.len();
-        self.entries.insert(key, data);
-        self.order.push_back(key);
+        self.entries.insert(key, (self.clock, data));
+        self.lru.insert(self.clock, key);
     }
 
-    pub(super) fn purge_archive(&mut self, archive_id: u64) {
-        let mut removed = false;
-        self.entries.retain(|&(id, _), data| {
+    pub(super) fn purge_archive(&mut self, archive_id: u64) -> usize {
+        let mut reclaimed = 0usize;
+        let lru = &mut self.lru;
+        self.entries.retain(|&(id, _), (stamp, data)| {
             if id == archive_id {
-                self.bytes = self.bytes.saturating_sub(data.len());
-                removed = true;
+                lru.remove(stamp);
+                reclaimed += data.len();
                 false
             } else {
                 true
             }
         });
-        if removed {
-            self.order.retain(|&(id, _)| id != archive_id);
+        self.bytes = self.bytes.saturating_sub(reclaimed);
+        reclaimed
+    }
+
+    pub(super) fn evict_all(&mut self) -> usize {
+        let reclaimed = self.bytes;
+        self.entries.clear();
+        self.lru.clear();
+        self.bytes = 0;
+        reclaimed
+    }
+
+    pub(super) fn max_bytes(&self) -> usize {
+        self.max_bytes
+    }
+
+    pub(super) fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+        while self.bytes > self.max_bytes {
+            let Some((_, oldest)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+            }
         }
+    }
+
+    pub(super) fn archive_bytes(&self, archive_id: u64) -> usize {
+        self.entries
+            .iter()
+            .filter(|&(&(id, _), _)| id == archive_id)
+            .map(|(_, (_, data))| data.len())
+            .sum()
     }
 }
 
 fn global_block_cache() -> &'static Mutex<GlobalBlockCache> {
     static CACHE: OnceLock<Mutex<GlobalBlockCache>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(GlobalBlockCache::default()))
+}
+
+/// Returns the total uncompressed bytes currently retained in the global UnityFS decoded-block
+/// LRU cache across all open lazy archives.
+pub fn global_block_cache_bytes() -> usize {
+    global_block_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .bytes
+}
+
+/// Returns the current maximum byte budget of the global UnityFS decoded-block LRU cache.
+pub fn global_block_cache_budget() -> usize {
+    global_block_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .max_bytes()
+}
+
+/// Updates the maximum byte budget of the global UnityFS decoded-block LRU cache, immediately
+/// evicting least-recently-used blocks if the current residency exceeds `max_bytes`.
+pub fn set_global_block_cache_budget(max_bytes: usize) {
+    global_block_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .set_max_bytes(max_bytes);
+}
+
+/// Evicts all decoded blocks from the global UnityFS block cache, returning the number of bytes
+/// released. Open lazy archives remain readable and re-decode blocks on demand if accessed again.
+pub fn evict_global_block_cache() -> usize {
+    global_block_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .evict_all()
 }
 
 fn next_chunked_archive_id() -> u64 {
@@ -149,6 +316,24 @@ impl ChunkedArchive {
         }
     }
 
+    pub(super) fn backing_bytes(&self) -> usize {
+        self.source.backing_bytes()
+    }
+
+    pub(super) fn cached_block_bytes(&self) -> usize {
+        global_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .archive_bytes(self.archive_id)
+    }
+
+    pub(super) fn evict_cached_blocks(&self) -> usize {
+        global_block_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .purge_archive(self.archive_id)
+    }
+
     fn decode_cached_block(&self, idx: usize) -> Result<Arc<[u8]>> {
         let key = (self.archive_id, idx);
         if let Some(hit) = global_block_cache()
@@ -161,23 +346,31 @@ impl ChunkedArchive {
         let block = self.blocks[idx];
         let mut decoded = vec![0u8; block.size as usize];
         let compression = (block.flags & 0x3f) as u32;
-        match &self.source {
-            ChunkSource::Memory(bytes) => {
-                let start = self.block_stored_offsets[idx] as usize;
-                let end = start + block.stored as usize;
-                let src = bytes.get(start..end).context("truncated bundle")?;
-                decompress_into(src, compression, &mut decoded)?;
-            }
-            #[cfg(unix)]
-            ChunkSource::File { .. } => {
-                if compression == 0 {
-                    self.source
-                        .read_exact_at(self.block_stored_offsets[idx], &mut decoded)?;
-                } else {
-                    let mut raw = vec![0u8; block.stored as usize];
-                    self.source
-                        .read_exact_at(self.block_stored_offsets[idx], &mut raw)?;
-                    decompress_into(&raw, compression, &mut decoded)?;
+        if compression == 1 {
+            let mut reader = self
+                .source
+                .reader_at(self.block_stored_offsets[idx], block.stored as usize);
+            let mut cursor = std::io::Cursor::new(decoded.as_mut_slice());
+            stream_lzma_from_reader(&mut reader, block.size as usize, &mut cursor)?;
+        } else {
+            match &self.source {
+                ChunkSource::Memory(bytes) => {
+                    let start = self.block_stored_offsets[idx] as usize;
+                    let end = start + block.stored as usize;
+                    let src = bytes.get(start..end).context("truncated bundle")?;
+                    decompress_into(src, compression, &mut decoded)?;
+                }
+                #[cfg(unix)]
+                ChunkSource::File { .. } => {
+                    if compression == 0 {
+                        self.source
+                            .read_exact_at(self.block_stored_offsets[idx], &mut decoded)?;
+                    } else {
+                        let mut raw = vec![0u8; block.stored as usize];
+                        self.source
+                            .read_exact_at(self.block_stored_offsets[idx], &mut raw)?;
+                        decompress_into(&raw, compression, &mut decoded)?;
+                    }
                 }
             }
         }
@@ -187,6 +380,161 @@ impl ChunkedArchive {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key, arc.clone());
         Ok(arc)
+    }
+
+    fn read_large_non_lzma_span(
+        &self,
+        first: usize,
+        last: usize,
+        offset: u64,
+        end: u64,
+        size: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; size];
+        let mut out_pos = 0usize;
+        let mut raw_batch: Vec<u8> = Vec::new();
+        let mut idx = first;
+
+        while idx <= last {
+            let batch_start = idx;
+            let mut batch_stored = 0usize;
+            let mut batch_unpacked = 0usize;
+            while idx <= last {
+                let b = self.blocks[idx];
+                let next_unpacked = batch_unpacked.saturating_add(b.size as usize);
+                if idx > batch_start && next_unpacked > READ_RANGE_BATCH_BYTES {
+                    break;
+                }
+                batch_stored = batch_stored
+                    .checked_add(b.stored as usize)
+                    .context("bundle read size overflow")?;
+                batch_unpacked = next_unpacked;
+                idx += 1;
+            }
+            let batch_end = idx - 1;
+            let stored_start = self.block_stored_offsets[batch_start];
+            let raw_slice: &[u8] = match &self.source {
+                ChunkSource::Memory(bytes) => {
+                    let start = usize::try_from(stored_start).context("truncated bundle")?;
+                    let stop = start
+                        .checked_add(batch_stored)
+                        .context("truncated bundle")?;
+                    bytes.get(start..stop).context("truncated bundle")?
+                }
+                #[cfg(unix)]
+                ChunkSource::File { .. } => {
+                    if raw_batch.len() < batch_stored {
+                        raw_batch.resize(batch_stored, 0);
+                    }
+                    if batch_stored > 0 {
+                        self.source
+                            .read_exact_at(stored_start, &mut raw_batch[..batch_stored])?;
+                    }
+                    &raw_batch[..batch_stored]
+                }
+            };
+
+            let first_skip = if batch_start == first {
+                (offset - self.block_uncompressed_offsets[first]) as usize
+            } else {
+                0
+            };
+            let last_take = if batch_end == last {
+                (end - self.block_uncompressed_offsets[last]) as usize
+            } else {
+                self.blocks[batch_end].size as usize
+            };
+
+            // Decompress partial leading block (if any), full interior blocks (parallelized when
+            // rayon is enabled), and partial trailing block (if any).
+            let mut cursor = 0usize;
+            let mut full_start = batch_start;
+            let first_partial = first_skip > 0
+                || (batch_start == batch_end && last_take < self.blocks[batch_start].size as usize);
+            if first_partial {
+                let b = self.blocks[batch_start];
+                let src = &raw_slice[cursor..cursor + b.stored as usize];
+                cursor += b.stored as usize;
+                let comp = (b.flags & 0x3f) as u32;
+                let block_take_end = if batch_start == batch_end {
+                    last_take
+                } else {
+                    b.size as usize
+                };
+                let take = block_take_end - first_skip;
+                if first_skip == 0 && take == b.size as usize {
+                    decompress_into(src, comp, &mut out[out_pos..out_pos + take])?;
+                } else {
+                    let mut tmp = vec![0u8; b.size as usize];
+                    decompress_into(src, comp, &mut tmp)?;
+                    out[out_pos..out_pos + take].copy_from_slice(&tmp[first_skip..block_take_end]);
+                }
+                out_pos += take;
+                full_start = batch_start + 1;
+            }
+
+            let last_partial =
+                full_start <= batch_end && last_take < self.blocks[batch_end].size as usize;
+            let full_end_excl = if last_partial {
+                batch_end
+            } else {
+                batch_end + 1
+            };
+
+            if full_start < full_end_excl {
+                let full_bytes: usize = self.blocks[full_start..full_end_excl]
+                    .iter()
+                    .map(|b| b.size as usize)
+                    .sum();
+                let full_dst = &mut out[out_pos..out_pos + full_bytes];
+                #[cfg(feature = "parallel")]
+                let use_parallel = (full_end_excl - full_start) >= PARALLEL_BLOCK_THRESHOLD
+                    && full_bytes >= PARALLEL_BYTES_THRESHOLD;
+                #[cfg(not(feature = "parallel"))]
+                let use_parallel = false;
+
+                if use_parallel {
+                    #[cfg(feature = "parallel")]
+                    {
+                        use rayon::prelude::*;
+                        let mut tasks: Vec<(&[u8], u32, &mut [u8])> =
+                            Vec::with_capacity(full_end_excl - full_start);
+                        let mut rest = full_dst;
+                        for b in &self.blocks[full_start..full_end_excl] {
+                            let src = &raw_slice[cursor..cursor + b.stored as usize];
+                            cursor += b.stored as usize;
+                            let (dst, tail) = rest.split_at_mut(b.size as usize);
+                            rest = tail;
+                            tasks.push((src, (b.flags & 0x3f) as u32, dst));
+                        }
+                        tasks
+                            .into_par_iter()
+                            .try_for_each(|(src, comp, dst)| decompress_into(src, comp, dst))?;
+                    }
+                } else {
+                    let mut rest = full_dst;
+                    for b in &self.blocks[full_start..full_end_excl] {
+                        let src = &raw_slice[cursor..cursor + b.stored as usize];
+                        cursor += b.stored as usize;
+                        let (dst, tail) = rest.split_at_mut(b.size as usize);
+                        rest = tail;
+                        decompress_into(src, (b.flags & 0x3f) as u32, dst)?;
+                    }
+                }
+                out_pos += full_bytes;
+            }
+
+            if last_partial {
+                let b = self.blocks[batch_end];
+                let src = &raw_slice[cursor..cursor + b.stored as usize];
+                let mut tmp = vec![0u8; b.size as usize];
+                decompress_into(src, (b.flags & 0x3f) as u32, &mut tmp)?;
+                out[out_pos..out_pos + last_take].copy_from_slice(&tmp[..last_take]);
+                out_pos += last_take;
+            }
+        }
+        debug_assert_eq!(out_pos, size);
+        Ok(out)
     }
 
     pub(super) fn read_range(&self, offset: u64, size: usize) -> Result<Vec<u8>> {
@@ -207,111 +555,64 @@ impl ChunkedArchive {
             .saturating_sub(1);
 
         let span = last - first + 1;
-        // Large contiguous reads (e.g. a multi-MB serialized CAB file or texture stream) read the
-        // stored block span in one I/O and decompress across rayon without thrashing the block cache.
-        if span >= 4 {
-            let stored_start = self.block_stored_offsets[first];
-            let stored_end = self.block_stored_offsets[last] + u64::from(self.blocks[last].stored);
-            let raw_storage: Cow<'_, [u8]> = match &self.source {
-                ChunkSource::Memory(bytes) => Cow::Borrowed(
-                    bytes
-                        .get(stored_start as usize..stored_end as usize)
-                        .context("truncated bundle")?,
-                ),
-                #[cfg(unix)]
-                ChunkSource::File { .. } => {
-                    let stored_len = usize::try_from(stored_end - stored_start)
-                        .context("bundle read size overflow")?;
-                    let mut buf = vec![0u8; stored_len];
-                    self.source.read_exact_at(stored_start, &mut buf)?;
-                    Cow::Owned(buf)
-                }
-            };
-            let raw_slice: &[u8] = &raw_storage;
-
-            let mut out = vec![0u8; size];
-            let first_block_start = self.block_uncompressed_offsets[first];
-            let first_skip = (offset - first_block_start) as usize;
-            let last_block_start = self.block_uncompressed_offsets[last];
-            let last_take = (end - last_block_start) as usize;
-
-            let first_len = self.blocks[first].size as usize - first_skip;
-            let (first_dst, after_first) = out.split_at_mut(first_len);
-            let last_is_full = last_take == self.blocks[last].size as usize;
-            let (mid_dst, last_dst) = if last_is_full {
-                (after_first, &mut [][..])
-            } else {
-                after_first.split_at_mut(after_first.len() - last_take)
-            };
-
-            // First block (possibly partial prefix).
-            let mut cursor = 0usize;
-            {
-                let b = self.blocks[first];
-                let src = &raw_slice[cursor..cursor + b.stored as usize];
-                cursor += b.stored as usize;
-                let comp = (b.flags & 0x3f) as u32;
-                if first_skip == 0 {
-                    decompress_into(src, comp, first_dst)?;
-                } else {
-                    let mut tmp = vec![0u8; b.size as usize];
-                    decompress_into(src, comp, &mut tmp)?;
-                    first_dst.copy_from_slice(&tmp[first_skip..]);
-                }
-            }
-
-            // Full interior blocks (plus last block when it ends on a block boundary).
-            let mid_end = if last_is_full { last + 1 } else { last };
-            #[cfg(feature = "parallel")]
-            {
-                use rayon::prelude::*;
-                let mut tasks: Vec<(&[u8], u32, &mut [u8])> =
-                    Vec::with_capacity(mid_end - (first + 1));
-                let mut rest = mid_dst;
-                for b in &self.blocks[first + 1..mid_end] {
-                    let src = &raw_slice[cursor..cursor + b.stored as usize];
-                    cursor += b.stored as usize;
-                    let (dst, tail) = rest.split_at_mut(b.size as usize);
-                    rest = tail;
-                    tasks.push((src, (b.flags & 0x3f) as u32, dst));
-                }
-                tasks
-                    .into_par_iter()
-                    .try_for_each(|(src, comp, dst)| decompress_into(src, comp, dst))?;
-            }
-            #[cfg(not(feature = "parallel"))]
-            {
-                let mut rest = mid_dst;
-                for b in &self.blocks[first + 1..mid_end] {
-                    let src = &raw_slice[cursor..cursor + b.stored as usize];
-                    cursor += b.stored as usize;
-                    let (dst, tail) = rest.split_at_mut(b.size as usize);
-                    rest = tail;
-                    decompress_into(src, (b.flags & 0x3f) as u32, dst)?;
-                }
-            }
-
-            // Partial trailing block, if any.
-            if !last_is_full {
-                let b = self.blocks[last];
-                let src = &raw_slice[cursor..cursor + b.stored as usize];
-                let mut tmp = vec![0u8; b.size as usize];
-                decompress_into(src, (b.flags & 0x3f) as u32, &mut tmp)?;
-                last_dst.copy_from_slice(&tmp[..last_take]);
-            }
-            return Ok(out);
+        let has_lzma = self.blocks[first..=last]
+            .iter()
+            .any(|b| (b.flags & 0x3f) == 1);
+        // Large contiguous non-LZ4-thrashed reads (e.g. a multi-MB serialized CAB file or texture
+        // stream) read and decompress in bounded 4 MiB batches without thrashing the LRU cache.
+        if span >= 4 && !has_lzma {
+            return self.read_large_non_lzma_span(first, last, offset, end, size);
         }
 
-        // Small read (1..3 blocks): use bounded FIFO block cache so neighboring stream slices reuse
-        // already-decompressed 128 KiB blocks.
+        // Small chunked reads (1..3 blocks) or LZMA blocks: use zero-copy for uncompressed memory
+        // blocks, bounded LRU cache when blocks fit in budget, and direct prefix/range streaming
+        // for oversized LZMA blocks that exceed the global cache budget.
         let mut out = Vec::with_capacity(size);
         let mut remaining = size;
         let mut cur_offset = offset;
         for idx in first..=last {
+            let block = self.blocks[idx];
+            if block.size == 0 {
+                continue;
+            }
             let block_start = self.block_uncompressed_offsets[idx];
-            let block_data = self.decode_cached_block(idx)?;
             let in_block = (cur_offset - block_start) as usize;
-            let take = remaining.min(block_data.len() - in_block);
+            let take = remaining.min(block.size as usize - in_block);
+            let compression = (block.flags & 0x3f) as u32;
+
+            // Uncompressed blocks already in an owned memory buffer need no copy or block cache slot.
+            if compression == 0
+                && let ChunkSource::Memory(bytes) = &self.source
+            {
+                let start = self.block_stored_offsets[idx] as usize + in_block;
+                let src = bytes.get(start..start + take).context("truncated bundle")?;
+                out.extend_from_slice(src);
+                cur_offset += take as u64;
+                remaining -= take;
+                continue;
+            }
+
+            // Oversized LZMA block (> global cache budget): neither `insert` nor `set_max_bytes`
+            // ever retains oversized blocks, so stream-decompress directly up to `in_block + take`
+            // from the backing source without allocating the full block or taking the cache lock.
+            if compression == 1 && (block.size as usize) > global_block_cache_budget() {
+                let old_len = out.len();
+                out.resize(old_len + take, 0);
+                let mut reader = self
+                    .source
+                    .reader_at(self.block_stored_offsets[idx], block.stored as usize);
+                decompress_lzma_range(
+                    &mut reader,
+                    block.size as usize,
+                    in_block,
+                    &mut out[old_len..old_len + take],
+                )?;
+                cur_offset += take as u64;
+                remaining -= take;
+                continue;
+            }
+
+            let block_data = self.decode_cached_block(idx)?;
             out.extend_from_slice(&block_data[in_block..in_block + take]);
             cur_offset += take as u64;
             remaining -= take;
@@ -330,6 +631,66 @@ pub(super) enum CrcSpanSource<'a> {
         file: &'a File,
         blocks_base: u64,
     },
+}
+
+struct CrcSourceReader<'a> {
+    source: &'a CrcSpanSource<'a>,
+    cursor: u64,
+    remaining: usize,
+}
+
+impl Read for CrcSourceReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.remaining == 0 || buf.is_empty() {
+            return Ok(0);
+        }
+        let to_read = buf.len().min(self.remaining);
+        match self.source {
+            CrcSpanSource::Memory { data, base } => {
+                let start = *base
+                    + usize::try_from(self.cursor).map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                    })?;
+                let end = start.checked_add(to_read).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
+                let src = data.get(start..end).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated bundle")
+                })?;
+                buf[..to_read].copy_from_slice(src);
+                self.cursor += to_read as u64;
+                self.remaining -= to_read;
+                Ok(to_read)
+            }
+            #[cfg(unix)]
+            CrcSpanSource::File { file, blocks_base } => {
+                use std::os::unix::fs::FileExt;
+                let n = loop {
+                    match file.read_at(&mut buf[..to_read], *blocks_base + self.cursor) {
+                        Ok(n) => break n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
+                };
+                self.cursor += n as u64;
+                self.remaining -= n;
+                Ok(n)
+            }
+        }
+    }
+}
+
+struct CrcWriter<'a>(&'a mut crc32fast::Hasher);
+
+impl Write for CrcWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 impl CrcSpanSource<'_> {
@@ -368,11 +729,27 @@ pub(super) fn verify_crc_chunked_blocks(
     let mut stored_scratch: Vec<u8> = Vec::new();
     let mut unpacked_scratch: Vec<u8> = Vec::new();
     while idx < blocks.len() {
+        // Stream LZMA blocks directly into the CRC hasher using a bounded 64 KiB scratch buffer
+        // so verifying CRC on a 100 MiB LZMA archive never materializes its uncompressed stream.
+        if (blocks[idx].flags & 0x3f) == 1 {
+            let b = blocks[idx];
+            let mut reader = CrcSourceReader {
+                source,
+                cursor: stored_cursor,
+                remaining: b.stored as usize,
+            };
+            let mut crc_writer = CrcWriter(&mut combined);
+            stream_lzma_from_reader(&mut reader, b.size as usize, &mut crc_writer)?;
+            stored_cursor += u64::from(b.stored);
+            idx += 1;
+            continue;
+        }
+
         let batch_start = idx;
         let batch_stored_start = stored_cursor;
         let mut batch_stored = 0usize;
         let mut batch_unpacked = 0usize;
-        while idx < blocks.len() {
+        while idx < blocks.len() && (blocks[idx].flags & 0x3f) != 1 {
             let b = blocks[idx];
             let next_unpacked = batch_unpacked.saturating_add(b.size as usize);
             if idx > batch_start && next_unpacked > CRC_VERIFY_BATCH_BYTES {

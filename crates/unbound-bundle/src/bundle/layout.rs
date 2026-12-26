@@ -322,6 +322,14 @@ impl Layout {
                 .all(|b| matches!(b.flags & 0x3f, 0 | 2 | 3))
     }
 
+    /// Whether a non-chunk-seekable archive containing LZMA blocks is large enough to benefit from
+    /// lazy streaming / bounded-LRU storage rather than keeping its full uncompressed stream
+    /// permanently pinned in RAM.
+    pub(super) fn is_lazy_lzma(&self, total_uncompressed: u64) -> bool {
+        total_uncompressed > LAZY_ARCHIVE_THRESHOLD
+            && self.blocks.iter().any(|b| (b.flags & 0x3f) == 1)
+    }
+
     /// Validates block compression methods, stored byte bounds against `archive_len`, and
     /// directory node ranges, returning `(total_stored_bytes, total_uncompressed_bytes)`.
     pub fn validate(&self, archive_len: u64) -> Result<(u64, u64)> {

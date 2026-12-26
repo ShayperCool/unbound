@@ -1,7 +1,324 @@
 //! Block compression and decompression primitives for UnityFS AssetBundle archives
 //! (uncompressed, LZMA1, LZ4, and optional LZ4HC).
 
+use std::io::{Read, Write};
+
 use anyhow::{Result, bail};
+
+/// Streaming scratch buffer size (64 KiB) for incremental LZMA decompression and CRC checks.
+const LZMA_STREAM_BUF_BYTES: usize = 64 * 1024;
+
+#[cfg(not(feature = "native-lzma"))]
+struct SliceWriter<'a> {
+    dst: &'a mut [u8],
+    pos: usize,
+}
+
+#[cfg(not(feature = "native-lzma"))]
+impl Write for SliceWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let end = self.pos.checked_add(buf.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "LZMA output size overflow")
+        })?;
+        if end > self.dst.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "LZMA output exceeded expected block size",
+            ));
+        }
+        self.dst[self.pos..end].copy_from_slice(buf);
+        self.pos = end;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct RangeWriter<'a> {
+    start: usize,
+    end: usize,
+    pos: usize,
+    stop_at_end: bool,
+    dst: &'a mut [u8],
+}
+
+impl Write for RangeWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let chunk_start = self.pos;
+        let chunk_end = chunk_start.checked_add(buf.len()).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "LZMA output size overflow")
+        })?;
+        let copy_start = chunk_start.max(self.start);
+        let copy_end = chunk_end.min(self.end);
+        if copy_start < copy_end {
+            let src_off = copy_start - chunk_start;
+            let dst_off = copy_start - self.start;
+            let len = copy_end - copy_start;
+            self.dst[dst_off..dst_off + len].copy_from_slice(&buf[src_off..src_off + len]);
+        }
+        self.pos = chunk_end;
+        if self.stop_at_end && self.pos >= self.end {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "LZMA range complete",
+            ));
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(feature = "native-lzma"))]
+struct CountingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    written: usize,
+}
+
+#[cfg(not(feature = "native-lzma"))]
+impl<W: Write> Write for CountingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.written = self.written.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Streams `unpacked_size` decompressed bytes from a UnityFS LZMA1 reader
+/// (`[5-byte props][raw LZMA1 stream]`) directly into `writer` using a bounded 64 KiB scratch
+/// buffer, without materializing the entire uncompressed block in RAM.
+#[cfg(feature = "native-lzma")]
+pub(super) fn stream_lzma_from_reader(
+    reader: &mut impl Read,
+    unpacked_size: usize,
+    writer: &mut impl Write,
+) -> Result<()> {
+    stream_lzma_prefix(reader, unpacked_size, unpacked_size, writer)
+}
+
+#[cfg(feature = "native-lzma")]
+fn stream_lzma_prefix(
+    reader: &mut impl Read,
+    block_uncompressed_size: usize,
+    stop_at: usize,
+    writer: &mut impl Write,
+) -> Result<()> {
+    use liblzma::stream::{Action, Status, Stream};
+
+    let mut props = [0u8; 5];
+    reader.read_exact(&mut props).map_err(|_| {
+        anyhow::anyhow!("an LZMA block does not decompress: truncated properties header")
+    })?;
+    if stop_at == 0 {
+        return Ok(());
+    }
+
+    let mut header = [0u8; 13];
+    header[..5].copy_from_slice(&props);
+    header[5..13].copy_from_slice(&(block_uncompressed_size as u64).to_le_bytes());
+
+    let mut stream = Stream::new_lzma_decoder(u64::MAX)
+        .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+
+    let mut out_buf = vec![0u8; stop_at.min(LZMA_STREAM_BUF_BYTES)];
+    let mut total_produced = 0usize;
+    let mut hdr_pos = 0usize;
+    while hdr_pos < header.len() {
+        let remaining = stop_at - total_produced;
+        if remaining == 0 {
+            return Ok(());
+        }
+        let out_cap = remaining.min(out_buf.len());
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = stream
+            .process(&header[hdr_pos..], &mut out_buf[..out_cap], Action::Run)
+            .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        hdr_pos += consumed;
+        if produced > 0 {
+            writer
+                .write_all(&out_buf[..produced])
+                .map_err(|e| anyhow::anyhow!("an LZMA block output write failed: {e}"))?;
+            total_produced += produced;
+        }
+        if total_produced == stop_at {
+            return Ok(());
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            bail!("an LZMA block does not decompress: stalled reading header");
+        }
+    }
+
+    let mut in_buf = vec![0u8; LZMA_STREAM_BUF_BYTES];
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut eof = false;
+    loop {
+        if total_produced == stop_at {
+            return Ok(());
+        }
+        if in_pos >= in_len && !eof {
+            in_pos = 0;
+            in_len = loop {
+                match reader.read(&mut in_buf) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(anyhow::anyhow!("an LZMA block read failed: {e}")),
+                }
+            };
+            if in_len == 0 {
+                eof = true;
+            }
+        }
+        let remaining = stop_at - total_produced;
+        let out_cap = remaining.min(out_buf.len());
+        let action = if eof { Action::Finish } else { Action::Run };
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = stream
+            .process(&in_buf[in_pos..in_len], &mut out_buf[..out_cap], action)
+            .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > 0 {
+            writer
+                .write_all(&out_buf[..produced])
+                .map_err(|e| anyhow::anyhow!("an LZMA block output write failed: {e}"))?;
+            total_produced += produced;
+        }
+        if total_produced == stop_at {
+            return Ok(());
+        }
+        if status == Status::StreamEnd {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            bail!(
+                "an LZMA block does not decompress: truncated stream ({total_produced} of {stop_at} bytes decoded)"
+            );
+        }
+    }
+    if total_produced != stop_at {
+        bail!("an LZMA block does not decompress: expected {stop_at} bytes, got {total_produced}");
+    }
+    Ok(())
+}
+
+/// Pure-Rust streaming LZMA1 UnityFS decoder when `native-lzma` is disabled (mobile builds).
+#[cfg(not(feature = "native-lzma"))]
+pub(super) fn stream_lzma_from_reader(
+    reader: &mut impl Read,
+    unpacked_size: usize,
+    writer: &mut impl Write,
+) -> Result<()> {
+    let mut props = [0u8; 5];
+    reader.read_exact(&mut props).map_err(|_| {
+        anyhow::anyhow!("an LZMA block does not decompress: truncated properties header")
+    })?;
+    if unpacked_size == 0 {
+        return Ok(());
+    }
+    let chained = std::io::Cursor::new(props).chain(reader);
+    let mut buffered = std::io::BufReader::with_capacity(LZMA_STREAM_BUF_BYTES, chained);
+    let mut counting = CountingWriter {
+        inner: writer,
+        written: 0,
+    };
+    let options = lzma_rs::decompress::Options {
+        unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(unpacked_size as u64)),
+        ..Default::default()
+    };
+    lzma_rs::lzma_decompress_with_options(&mut buffered, &mut counting, &options)
+        .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
+    if counting.written != unpacked_size {
+        bail!(
+            "an LZMA block does not decompress: expected {unpacked_size} bytes, got {}",
+            counting.written
+        );
+    }
+    Ok(())
+}
+
+/// Streams a UnityFS LZMA1 block up to `start + dst.len()`, discarding bytes before `start` and
+/// copying only `start..start + dst.len()` into `dst`.
+pub(super) fn decompress_lzma_range(
+    reader: &mut impl Read,
+    block_uncompressed_size: usize,
+    start: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    let end = start
+        .checked_add(dst.len())
+        .filter(|&e| e <= block_uncompressed_size)
+        .ok_or_else(|| anyhow::anyhow!("LZMA slice out of range"))?;
+    if dst.is_empty() {
+        return Ok(());
+    }
+    #[cfg(feature = "native-lzma")]
+    {
+        let mut range_writer = RangeWriter {
+            start,
+            end,
+            pos: 0,
+            stop_at_end: false,
+            dst,
+        };
+        stream_lzma_prefix(reader, block_uncompressed_size, end, &mut range_writer)
+    }
+    #[cfg(not(feature = "native-lzma"))]
+    {
+        let mut props = [0u8; 5];
+        reader.read_exact(&mut props).map_err(|_| {
+            anyhow::anyhow!("an LZMA block does not decompress: truncated properties header")
+        })?;
+        let chained = std::io::Cursor::new(props).chain(reader);
+        let mut buffered = std::io::BufReader::with_capacity(LZMA_STREAM_BUF_BYTES, chained);
+        let mut range_writer = RangeWriter {
+            start,
+            end,
+            pos: 0,
+            stop_at_end: end < block_uncompressed_size,
+            dst,
+        };
+        let options = lzma_rs::decompress::Options {
+            unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(
+                block_uncompressed_size as u64,
+            )),
+            ..Default::default()
+        };
+        match lzma_rs::lzma_decompress_with_options(&mut buffered, &mut range_writer, &options) {
+            Ok(()) => {
+                if range_writer.pos < end {
+                    bail!(
+                        "an LZMA block does not decompress: expected at least {end} bytes, got {}",
+                        range_writer.pos
+                    );
+                }
+                Ok(())
+            }
+            Err(lzma_rs::error::Error::IoError(e))
+                if e.kind() == std::io::ErrorKind::BrokenPipe && range_writer.pos >= end =>
+            {
+                Ok(())
+            }
+            Err(e) => bail!("an LZMA block does not decompress: {e}"),
+        }
+    }
+}
 
 /// Decompresses an LZMA1 UnityFS block (`[5-byte props][raw stream]`) directly into `dst`.
 #[cfg(feature = "native-lzma")]
@@ -93,23 +410,26 @@ fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
 }
 
 /// Pure-Rust LZMA1 UnityFS block fallback when `native-lzma` is disabled (lightweight/mobile builds).
+/// Writes directly into `dst` without allocating a duplicate uncompressed `Vec<u8>`.
 #[cfg(not(feature = "native-lzma"))]
 fn decompress_lzma_into(data: &[u8], dst: &mut [u8]) -> Result<()> {
-    let mut out = Vec::with_capacity(dst.len());
+    if data.len() < 5 {
+        bail!("an LZMA block does not decompress: truncated properties header");
+    }
+    let expected = dst.len();
+    let mut writer = SliceWriter { dst, pos: 0 };
     let options = lzma_rs::decompress::Options {
-        unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(dst.len() as u64)),
+        unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(expected as u64)),
         ..Default::default()
     };
-    lzma_rs::lzma_decompress_with_options(&mut std::io::Cursor::new(data), &mut out, &options)
+    lzma_rs::lzma_decompress_with_options(&mut std::io::Cursor::new(data), &mut writer, &options)
         .map_err(|e| anyhow::anyhow!("an LZMA block does not decompress: {e}"))?;
-    if out.len() != dst.len() {
+    if writer.pos != expected {
         bail!(
-            "an LZMA block does not decompress: expected {} bytes, got {}",
-            dst.len(),
-            out.len()
+            "an LZMA block does not decompress: expected {expected} bytes, got {}",
+            writer.pos
         );
     }
-    dst.copy_from_slice(&out);
     Ok(())
 }
 

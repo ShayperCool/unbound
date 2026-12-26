@@ -32,6 +32,10 @@ pub use self::cache::{
     CACHE_REWRITTEN_FLAGS_LZ4, CACHE_REWRITTEN_FLAGS_LZ4HC, CacheCompression, CacheForm,
     cache_form, cache_form_with,
 };
+pub use self::chunked::{
+    evict_global_block_cache, global_block_cache_budget, global_block_cache_bytes,
+    set_global_block_cache_budget,
+};
 pub(crate) use self::compression::{compress_lz4_chunk, compress_lzma};
 pub use self::documents::TextureInlineMode;
 pub use self::layout::{Block, CrcMismatch, Layout, Node};
