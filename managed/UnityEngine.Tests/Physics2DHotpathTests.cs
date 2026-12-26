@@ -1132,6 +1132,63 @@ namespace UnityEngine.Tests
         }
 
         [Fact]
+        public void ShapeCast_UnmeasuredRelease_QueriesStartInCollidersFalse_SkipsMultiPathCollider()
+        {
+            PolygonCollider2D BuildMultiPathPoly()
+            {
+                var polyGo = Make("MultiPathPoly", Vector2.zero);
+                var poly = polyGo.AddComponent<PolygonCollider2D>();
+                poly.pathCount = 2;
+                // Path 0 around x=0 (cast starts overlapping it), path 1 further right around x=4.
+                poly.SetPath(0, new[]
+                {
+                    new Vector2(-1f, -1f),
+                    new Vector2(1f, -1f),
+                    new Vector2(1f, 1f),
+                    new Vector2(-1f, 1f),
+                });
+                poly.SetPath(1, new[]
+                {
+                    new Vector2(3f, -1f),
+                    new Vector2(5f, -1f),
+                    new Vector2(5f, 1f),
+                    new Vector2(3f, 1f),
+                });
+                Physics2D.SyncTransforms();
+                return poly;
+            }
+
+            Physics2D.queriesStartInColliders = false;
+
+            // Control (measured 6000.0): skipping the initially overlapping fixture leaves path 1 castable.
+            using (TestRelease.Pin(TestRelease.Measured))
+            {
+                CleanupMade();
+                ResetPhysics2D();
+                Physics2D.queriesStartInColliders = false;
+                var poly = BuildMultiPathPoly();
+                var measuredHit = Physics2D.BoxCast(Vector2.zero, new Vector2(0.5f, 0.5f), 0f, Vector2.right, 10f);
+                Assert.Equal(poly, measuredHit.collider);
+                Assert.True(measuredHit.distance > 2f);
+            }
+
+            // Unmeasured fallback: overlapping any fixture of the collider skips the entire collider.
+            using (TestRelease.Pin(TestRelease.Unmeasured))
+            {
+                CleanupMade();
+                ResetPhysics2D();
+                Physics2D.queriesStartInColliders = false;
+                var poly = BuildMultiPathPoly();
+                var unmeasuredHit = Physics2D.BoxCast(Vector2.zero, new Vector2(0.5f, 0.5f), 0f, Vector2.right, 10f);
+                Assert.Null(unmeasuredHit.collider);
+
+                // Subsequent cast starting outside path 0 must not see stale Skipped entries.
+                var outsideHit = Physics2D.BoxCast(new Vector2(-3f, 0f), new Vector2(0.5f, 0.5f), 0f, Vector2.right, 10f);
+                Assert.Equal(poly, outsideHit.collider);
+            }
+        }
+
+        [Fact]
         public void ClearCaches_ReleasesQueryScratchReferences()
         {
             static WeakReference QueryAndDrop()

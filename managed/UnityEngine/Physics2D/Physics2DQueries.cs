@@ -43,32 +43,6 @@ namespace Unbound.Runtime
 
         static Target InSpaceOf(Collider2D c) => new Target(c != null ? W.SpaceOfCollider(c) : s_Target);
 
-        internal sealed class AabbQuery : IQueryCallback
-        {
-            internal readonly List<Fixture> Found = new List<Fixture>();
-            internal readonly List<(int Order, Fixture Fixture, int Child)> Children = new List<(int, Fixture, int)>();
-            readonly Dictionary<Fixture, int> order = new Dictionary<Fixture, int>();
-            readonly bool retainChildren;
-
-            internal AabbQuery(bool retainChildren = false) { this.retainChildren = retainChildren; }
-            internal void Clear() { Found.Clear(); Children.Clear(); order.Clear(); }
-
-            public bool QueryCallback(Fixture fixture, int childIndex)
-            {
-                if (!order.TryGetValue(fixture, out int index))
-                {
-                    index = Found.Count;
-                    order.Add(fixture, index);
-                    Found.Add(fixture);
-                }
-                if (retainChildren) Children.Add((index, fixture, childIndex));
-                return true;
-            }
-
-            internal void OrderChildren() => Children.Sort(static (a, b) =>
-                a.Order != b.Order ? a.Order.CompareTo(b.Order) : a.Child.CompareTo(b.Child));
-        }
-
         internal readonly struct CastQueryView
         {
             internal readonly List<(Fixture Fixture, int Child, FixtureProxy Proxy)> Children;
@@ -850,7 +824,8 @@ namespace Unbound.Runtime
             var castScratch = scratch.Cast;
             castScratch.Hits.Clear();
             if (QueryWorld.ProxyCount == 0) return;
-            CastShape(shape, pose, direction, distance, filter, castScratch, null, null, null, 0, null);
+            castScratch.Skipped.Clear();
+            CastShape(shape, pose, direction, distance, filter, castScratch, null, null, castScratch.Skipped, 0, null);
             if (sort) SortHitsStable(castScratch.Hits, castScratch.Ordered);
         }
 

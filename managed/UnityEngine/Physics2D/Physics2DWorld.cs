@@ -2420,18 +2420,6 @@ namespace Unbound.Runtime
             return call;
         }
 
-        internal static bool HasReceiver(GameObject go, string name, Type argumentType)
-        {
-            var components = go.m_Components;
-            int count = components.Count;
-            for (int i = 0; i < count; i++)
-            {
-                if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
-                if (LookupCall(mb.GetType(), name, argumentType) != null) return true;
-            }
-            return false;
-        }
-
         /// <summary>A physics message to every script of a GameObject, enabled or not, as Unity sends
         /// them (so a callback can enable its behaviour). The method may take the argument or nothing,
         /// and may be a coroutine.</summary>
