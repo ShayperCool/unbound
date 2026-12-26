@@ -59,6 +59,11 @@ namespace UnityEngine.Tests
         readonly bool m_SavedReuseCollisionCallbacks;
         readonly bool m_SavedAutoSync3D;
         readonly bool m_SavedAutoSync2D;
+        readonly bool m_SavedQueriesHitTriggers3D;
+        readonly bool m_SavedQueriesHitBackfaces3D;
+        readonly bool m_SavedQueriesHitTriggers2D;
+        readonly Vector3 m_SavedGravity3D;
+        readonly Vector2 m_SavedGravity2D;
         readonly SimulationMode m_SavedSimMode3D;
         readonly SimulationMode2D m_SavedSimMode2D;
 
@@ -68,6 +73,11 @@ namespace UnityEngine.Tests
             m_SavedReuseCollisionCallbacks = Physics.reuseCollisionCallbacks;
             m_SavedAutoSync3D = Physics.autoSyncTransforms;
             m_SavedAutoSync2D = Physics2D.autoSyncTransforms;
+            m_SavedQueriesHitTriggers3D = Physics.queriesHitTriggers;
+            m_SavedQueriesHitBackfaces3D = Physics.queriesHitBackfaces;
+            m_SavedQueriesHitTriggers2D = Physics2D.queriesHitTriggers;
+            m_SavedGravity3D = Physics.gravity;
+            m_SavedGravity2D = Physics2D.gravity;
             m_SavedSimMode3D = Physics.simulationMode;
             m_SavedSimMode2D = Physics2D.simulationMode;
 
@@ -99,6 +109,11 @@ namespace UnityEngine.Tests
             Physics.reuseCollisionCallbacks = m_SavedReuseCollisionCallbacks;
             Physics.autoSyncTransforms = m_SavedAutoSync3D;
             Physics2D.autoSyncTransforms = m_SavedAutoSync2D;
+            Physics.queriesHitTriggers = m_SavedQueriesHitTriggers3D;
+            Physics.queriesHitBackfaces = m_SavedQueriesHitBackfaces3D;
+            Physics2D.queriesHitTriggers = m_SavedQueriesHitTriggers2D;
+            Physics.gravity = m_SavedGravity3D;
+            Physics2D.gravity = m_SavedGravity2D;
             Physics.simulationMode = m_SavedSimMode3D;
             Physics2D.simulationMode = m_SavedSimMode2D;
         }
@@ -956,6 +971,7 @@ namespace UnityEngine.Tests
                     MaskBits = ~0ul,
                     EnableContactEvents = 1,
                     UpdateBodyMass = 1,
+                    LayerFlags = B3.LayerContactReports,
                 };
                 for (int i = 0; i < 40; i++)
                 {
@@ -968,65 +984,113 @@ namespace UnityEngine.Tests
                 B3.ua3_world_step(world, Dt, 1);
 
                 using var cts = new CancellationTokenSource();
+                using var readersReady = new CountdownEvent(4);
+                using var writersReady = new CountdownEvent(2);
                 long totalReaderQueries = 0;
                 long totalReaderHits = 0;
-                var readerTasks = new Task[4];
+                Exception workerError = null;
+                var readerThreads = new Thread[4];
+                var writerThreads = new Thread[2];
 
-                for (int t = 0; t < readerTasks.Length; t++)
+                try
                 {
-                    int tid = t;
-                    readerTasks[t] = Task.Run(() =>
+                    for (int t = 0; t < readerThreads.Length; t++)
                     {
-                        long localQueries = 0;
-                        long localHits = 0;
-                        int step = 0;
-                        B3.Hit hit;
-                        ulong* overlapIds = stackalloc ulong[16];
-                        while (!cts.IsCancellationRequested)
+                        int tid = t;
+                        readerThreads[t] = new Thread(() =>
                         {
-                            float x = (((step + tid * 3) % 10) - 4.5f) * 2f;
-                            float z = ((((step + tid) / 10) % 4) - 1.5f) * 2f;
-                            if (B3.ua3_raycast(world, new Vector3(x, 8f, z), new Vector3(0f, -20f, 0f), ~0ul, 0, 1, &hit, 1) > 0)
-                                localHits++;
-                            if (B3.ua3_shapecast(world, (int)B3.Proxy.Sphere, new Vector3(-12f, 1f, z), Vector3.zero, Quaternion.identity, 0.3f, new Vector3(25f, 0f, 0f), ~0ul, 0, 1, &hit, 1) > 0)
-                                localHits++;
-                            if (B3.ua3_overlap(world, (int)B3.Proxy.Sphere, new Vector3(x, 1f, z), Vector3.zero, Quaternion.identity, 0.8f, ~0ul, 0, overlapIds, 16) > 0)
-                                localHits++;
-                            localQueries += 3;
-                            step++;
-                        }
-                        Interlocked.Add(ref totalReaderQueries, localQueries);
-                        Interlocked.Add(ref totalReaderHits, localHits);
-                    });
-                }
-
-                // Main thread concurrently acquires StateUniqueGuard (create/destroy bodies & shapes)
-                // and SceneWriteGuard (ua3_world_step) while 4 threads hammer StateSharedGuard queries.
-                var tempBodies = new ulong[8];
-                var dynDef = new B3.BodyDef
-                {
-                    Type = (int)B3.BodyType.Dynamic,
-                    Rotation = Quaternion.identity,
-                    GravityScale = 1f,
-                    EnableSleep = 1,
-                    IsAwake = 1,
-                };
-                for (int iter = 0; iter < 80; iter++)
-                {
-                    for (int j = 0; j < tempBodies.Length; j++)
-                    {
-                        dynDef.Position = new Vector3((j - 3.5f) * 1.5f, 3f, 0f);
-                        ulong body = B3.ua3_body_create(world, in dynDef);
-                        B3.ua3_shape_box(body, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(0.4f, 0.4f, 0.4f));
-                        tempBodies[j] = body;
+                            try
+                            {
+                                long localQueries = 0;
+                                long localHits = 0;
+                                int step = 0;
+                                B3.Hit hit;
+                                ulong* overlapIds = stackalloc ulong[16];
+                                readersReady.Signal();
+                                while (!cts.IsCancellationRequested)
+                                {
+                                    float x = (((step + tid * 3) % 10) - 4.5f) * 2f;
+                                    float z = ((((step + tid) / 10) % 4) - 1.5f) * 2f;
+                                    if (B3.ua3_raycast(world, new Vector3(x, 8f, z), new Vector3(0f, -20f, 0f), ~0ul, 0, 1, &hit, 1) > 0)
+                                        localHits++;
+                                    if (B3.ua3_shapecast(world, (int)B3.Proxy.Sphere, new Vector3(-12f, 1f, z), Vector3.zero, Quaternion.identity, 0.3f, new Vector3(25f, 0f, 0f), ~0ul, 0, 1, &hit, 1) > 0)
+                                        localHits++;
+                                    if (B3.ua3_overlap(world, (int)B3.Proxy.Sphere, new Vector3(x, 1f, z), Vector3.zero, Quaternion.identity, 0.8f, ~0ul, 0, overlapIds, 16) > 0)
+                                        localHits++;
+                                    localQueries += 3;
+                                    step++;
+                                }
+                                Interlocked.Add(ref totalReaderQueries, localQueries);
+                                Interlocked.Add(ref totalReaderHits, localHits);
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.CompareExchange(ref workerError, ex, null);
+                            }
+                        }) { IsBackground = true };
+                        readerThreads[t].Start();
                     }
-                    B3.ua3_world_step(world, Dt, 1);
-                    for (int j = 0; j < tempBodies.Length; j++)
-                        B3.ua3_body_destroy(tempBodies[j]);
+
+                    Assert.True(readersReady.Wait(TimeSpan.FromSeconds(10)), "Reader threads failed to start");
+
+                    // 2 concurrent writer threads acquire StateUniqueGuard (create/destroy bodies & shapes)
+                    // simultaneously while main thread steps the scene, exercising FastSharedMutex multi-writer
+                    // queueing (m_waitingWriters > 1) and writer-to-writer handoff alongside 4 active readers.
+                    for (int w = 0; w < writerThreads.Length; w++)
+                    {
+                        int wid = w;
+                        writerThreads[w] = new Thread(() =>
+                        {
+                            try
+                            {
+                                var tempBodies = new ulong[4];
+                                var dynDef = new B3.BodyDef
+                                {
+                                    Type = (int)B3.BodyType.Dynamic,
+                                    Rotation = Quaternion.identity,
+                                    GravityScale = 1f,
+                                    EnableSleep = 1,
+                                    IsAwake = 1,
+                                };
+                                writersReady.Signal();
+                                for (int iter = 0; iter < 60; iter++)
+                                {
+                                    for (int j = 0; j < tempBodies.Length; j++)
+                                    {
+                                        dynDef.Position = new Vector3((j - 1.5f) * 1.5f, 3f + wid * 2f, wid * 3f);
+                                        ulong body = B3.ua3_body_create(world, in dynDef);
+                                        B3.ua3_shape_box(body, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(0.4f, 0.4f, 0.4f));
+                                        tempBodies[j] = body;
+                                    }
+                                    for (int j = 0; j < tempBodies.Length; j++)
+                                        B3.ua3_body_destroy(tempBodies[j]);
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Interlocked.CompareExchange(ref workerError, ex, null);
+                            }
+                        }) { IsBackground = true };
+                        writerThreads[w].Start();
+                    }
+
+                    Assert.True(writersReady.Wait(TimeSpan.FromSeconds(10)), "Writer threads failed to start");
+                    for (int iter = 0; iter < 60; iter++)
+                        B3.ua3_world_step(world, Dt, 1);
+
+                    foreach (var wt in writerThreads)
+                        Assert.True(wt.Join(TimeSpan.FromSeconds(15)), "Writer thread deadlocked under FastSharedMutex multi-writer contention");
+                }
+                finally
+                {
+                    cts.Cancel();
+                    foreach (var wt in writerThreads)
+                        wt?.Join(TimeSpan.FromSeconds(15));
+                    foreach (var rt in readerThreads)
+                        rt?.Join(TimeSpan.FromSeconds(15));
                 }
 
-                cts.Cancel();
-                Assert.True(Task.WaitAll(readerTasks, TimeSpan.FromSeconds(15)), "Reader threads deadlocked or stalled under FastSharedMutex contention");
+                Assert.Null(workerError);
                 Assert.True(Volatile.Read(ref totalReaderQueries) > 0);
                 Assert.True(Volatile.Read(ref totalReaderHits) > 0);
             }
@@ -1034,6 +1098,122 @@ namespace UnityEngine.Tests
             {
                 B3.ua3_world_destroy(world);
             }
+        }
+
+        [Fact]
+        public void NativeEdgeCases_NullBuffersTruncationInitialDepthAndVehicleBodyDestroy()
+        {
+            var sceneDef = new B3.SceneDef { EnablePcm = 1 };
+            uint world = B3.ua3_world_create(new Vector3(0f, -9.81f, 0f), 2f, 0f, 1, in sceneDef);
+            Assert.NotEqual(0u, world);
+            try
+            {
+                var staticDef = new B3.BodyDef { Type = (int)B3.BodyType.Static, Rotation = Quaternion.identity };
+                var dynDef = new B3.BodyDef
+                {
+                    Type = (int)B3.BodyType.Dynamic,
+                    Rotation = Quaternion.identity,
+                    GravityScale = 1f,
+                    EnableSleep = 0,
+                    IsAwake = 1,
+                };
+                var shapeDef = new B3.ShapeDef
+                {
+                    Density = 1f,
+                    Friction = 0.6f,
+                    StaticFriction = 0.6f,
+                    CategoryBits = 1ul,
+                    MaskBits = ~0ul,
+                    EnableContactEvents = 1,
+                    UpdateBodyMass = 1,
+                    LayerFlags = B3.LayerContactReports,
+                };
+
+                // Floor + dynamic box resting on it
+                staticDef.Position = new Vector3(0f, -0.5f, 0f);
+                ulong floorBody = B3.ua3_body_create(world, in staticDef);
+                ulong floorShape = B3.ua3_shape_box(floorBody, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(10f, 0.5f, 10f));
+
+                dynDef.Position = new Vector3(0f, 0.45f, 0f);
+                ulong boxBody = B3.ua3_body_create(world, in dynDef);
+                ulong boxShape = B3.ua3_shape_box(boxBody, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(0.5f, 0.5f, 0.5f));
+
+                // Two identical co-planar boxes at exact same distance x=5 for closest tie-breaking
+                staticDef.Position = new Vector3(5f, 5f, 0f);
+                ulong tieA = B3.ua3_body_create(world, in staticDef);
+                B3.ua3_shape_box(tieA, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(0.5f, 0.5f, 0.5f));
+                ulong tieB = B3.ua3_body_create(world, in staticDef);
+                B3.ua3_shape_box(tieB, in shapeDef, Vector3.zero, Quaternion.identity, new Vector3(0.5f, 0.5f, 0.5f));
+
+                for (int i = 0; i < 5; i++) B3.ua3_world_step(world, Dt, 1);
+
+                // 1. ua3_shape_contacts null buffer / negative & zero capacity / truncated capacity
+                int fullContacts = B3.ua3_shape_contacts(boxShape, null, 0);
+                Assert.True(fullContacts >= 2, $"Expected >=2 contact points, got {fullContacts}");
+                Assert.Equal(fullContacts, B3.ua3_shape_contacts(boxShape, null, -5));
+                B3.Contact oneContact;
+                Assert.Equal(fullContacts, B3.ua3_shape_contacts(boxShape, &oneContact, 1));
+                Assert.True(oneContact.ShapeA == boxShape || oneContact.ShapeB == boxShape);
+                Assert.True(oneContact.ShapeA == floorShape || oneContact.ShapeB == floorShape);
+
+                // 2. ua3_world_events null buffer / negative capacity / zero capacity
+                int persistCount = B3.ua3_world_events(world, (int)B3.Events.ContactPersist, null, 0);
+                Assert.True(persistCount >= 1);
+                Assert.Equal(persistCount, B3.ua3_world_events(world, (int)B3.Events.ContactPersist, null, -1));
+
+                // 3. Closest raycast & shapecast with null hits / capacity == 0
+                Assert.Equal(1, B3.ua3_raycast(world, new Vector3(0f, 5f, 0f), new Vector3(20f, 0f, 0f), ~0ul, 0, 1, null, 0));
+                Assert.Equal(1, B3.ua3_shapecast(world, (int)B3.Proxy.Sphere, new Vector3(0f, 5f, 0f), Vector3.zero, Quaternion.identity, 0.2f, new Vector3(20f, 0f, 0f), ~0ul, 0, 1, null, 0));
+
+                // 4. Exact-distance tie-breaking is deterministic across repeated closest raycasts
+                B3.Hit tieHit1, tieHit2;
+                Assert.Equal(1, B3.ua3_raycast(world, new Vector3(0f, 5f, 0f), new Vector3(20f, 0f, 0f), ~0ul, 0, 1, &tieHit1, 1));
+                Assert.Equal(1, B3.ua3_raycast(world, new Vector3(0f, 5f, 0f), new Vector3(20f, 0f, 0f), ~0ul, 0, 1, &tieHit2, 1));
+                Assert.Equal(tieHit1.Shape, tieHit2.Shape);
+                Assert.Equal(tieHit1.Fraction, tieHit2.Fraction);
+
+                // 5. QueryInitialDepth (bit 4 = 16) on closest spherecast starting inside box reports negative MTD fraction
+                B3.Hit depthHit;
+                const int QueryInitialDepth = 16;
+                int depthCount = B3.ua3_shapecast(world, (int)B3.Proxy.Sphere, new Vector3(5f, 5f, 0f), Vector3.zero, Quaternion.identity, 0.25f, new Vector3(10f, 0f, 0f), ~0ul, QueryInitialDepth, 1, &depthHit, 1);
+                Assert.Equal(1, depthCount);
+                Assert.True(depthHit.Fraction <= 0f, $"Expected negative/zero MTD penetration fraction, got {depthHit.Fraction}");
+            }
+            finally
+            {
+                B3.ua3_world_destroy(world);
+            }
+
+            // 6. Vehicle + WheelCollider step (update_vehicles scratch pooling) and body destroy (backward vehicle loop)
+            var vScene = CreateIsolatedScene("vehicle_destroy");
+            var vPs = vScene.GetPhysicsScene();
+            var vFloor = MakeIn(vScene, "v_floor", new Vector3(0f, -0.5f, 0f));
+            vFloor.AddComponent<BoxCollider>().size = new Vector3(40f, 1f, 40f);
+
+            var car = MakeIn(vScene, "car", new Vector3(0f, 1.0f, 0f));
+            var carRb = car.AddComponent<Rigidbody>();
+            carRb.mass = 1200f;
+            car.AddComponent<BoxCollider>().size = new Vector3(1.8f, 0.6f, 3.6f);
+            Vector3[] wheelOffsets =
+            {
+                new Vector3(-0.8f, -0.2f, 1.2f),
+                new Vector3(0.8f, -0.2f, 1.2f),
+                new Vector3(-0.8f, -0.2f, -1.2f),
+                new Vector3(0.8f, -0.2f, -1.2f),
+            };
+            for (int i = 0; i < wheelOffsets.Length; i++)
+            {
+                var w = new GameObject("w_" + i);
+                w.transform.SetParent(car.transform, false);
+                w.transform.localPosition = wheelOffsets[i];
+                var wc = w.AddComponent<WheelCollider>();
+                wc.radius = 0.35f;
+                wc.suspensionDistance = 0.25f;
+            }
+            for (int i = 0; i < 10; i++) vPs.Simulate(Dt);
+            Assert.True(float.IsFinite(carRb.position.y));
+            Object.DestroyImmediate(car);
+            for (int i = 0; i < 5; i++) vPs.Simulate(Dt);
         }
     }
 }
