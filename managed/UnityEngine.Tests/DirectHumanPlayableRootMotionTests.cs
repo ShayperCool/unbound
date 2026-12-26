@@ -904,6 +904,165 @@ namespace UnityEngine.Tests
             public void LogException(Exception exception, Object context) => Messages.Add(exception.ToString());
         }
 
+        struct NoopJob : IAnimationJob
+        {
+            public void ProcessRootMotion(AnimationStream stream) { }
+            public void ProcessAnimation(AnimationStream stream) { }
+        }
+
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        [InlineData("6000.4.2f1")]
+        public void HumanoidOutputWithNullSourceDoesNotThrow(string release)
+        {
+            using var pin = TestRelease.Pin(release);
+            var root = Rig(out var animator, out var avatar);
+            var graph = PlayableGraph.Create("null-source-human");
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var output = AnimationPlayableOutput.Create(graph, "animation", animator);
+                // Unset source (o.Source == null).
+                graph.Evaluate(0f);
+                graph.Evaluate(0.25f);
+                Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
+
+                // Explicit Playable.Null source after being connected once.
+                var clip = Clip(turn: false);
+                try
+                {
+                    output.SetSourcePlayable(AnimationClipPlayable.Create(graph, clip));
+                    graph.Evaluate(0f);
+                    output.SetSourcePlayable(Playable.Null);
+                    graph.Evaluate(0.25f);
+                    Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
+                }
+                finally { Object.DestroyImmediate(clip); }
+            }
+            finally
+            {
+                graph.Destroy();
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(avatar);
+            }
+        }
+
+        [Theory]
+        [InlineData(TestRelease.Unmeasured)]
+        [InlineData("6000.4.2f1")]
+        public void UnmeasuredMultiInputJobAndSharedDirectClipStayDiagnostic(string release)
+        {
+            using var pin = TestRelease.Pin(release);
+            const string diagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
+            int Hits() => Stubs.HitReport().FirstOrDefault(hit => hit.Key == diagnostic).Value;
+
+            // 1. Two-input AnimationScriptPlayable must NOT pass through on unmeasured releases.
+            var rootA = Rig(out var animA, out var avatarA);
+            var clipA = Clip(turn: false);
+            var graphA = PlayableGraph.Create("multi-input-job-unmeasured");
+            graphA.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var job = AnimationScriptPlayable.Create(graphA, new NoopJob(), 2);
+                var c0 = AnimationClipPlayable.Create(graphA, clipA);
+                var c1 = AnimationClipPlayable.Create(graphA, clipA);
+                c0.SetApplyFootIK(false);
+                c1.SetApplyFootIK(false);
+                job.ConnectInput(0, c0, 0, 1f);
+                job.ConnectInput(1, c1, 0, 0.5f);
+                AnimationPlayableOutput.Create(graphA, "animation", animA).SetSourcePlayable(job);
+                int before = Hits();
+                graphA.Evaluate(0f);
+                graphA.Evaluate(0.25f);
+                Assert.True(Hits() > before);
+                Near.Equal(Vector3.zero, rootA.transform.position, 1e-5f);
+            }
+            finally
+            {
+                graphA.Destroy();
+                Object.DestroyImmediate(rootA);
+                Object.DestroyImmediate(avatarA);
+                Object.DestroyImmediate(clipA);
+            }
+
+            // 2. Direct AnimationClipPlayable shared via SetOutputCount(2) stays diagnostic on unmeasured releases.
+            var rootB = Rig(out var animB, out var avatarB);
+            var clipB = Clip(turn: false);
+            var graphB = PlayableGraph.Create("shared-direct-clip-unmeasured");
+            graphB.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                var direct = AnimationClipPlayable.Create(graphB, clipB);
+                direct.SetApplyFootIK(false);
+                direct.SetOutputCount(2);
+                var other = AnimationMixerPlayable.Create(graphB, 1);
+                other.ConnectInput(0, direct, 1, 1f);
+                AnimationPlayableOutput.Create(graphB, "animation", animB).SetSourcePlayable(direct);
+                int before = Hits();
+                graphB.Evaluate(0f);
+                graphB.Evaluate(0.25f);
+                Assert.True(Hits() > before);
+                Near.Equal(Vector3.zero, rootB.transform.position, 1e-5f);
+            }
+            finally
+            {
+                graphB.Destroy();
+                Object.DestroyImmediate(rootB);
+                Object.DestroyImmediate(avatarB);
+                Object.DestroyImmediate(clipB);
+            }
+        }
+
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        [InlineData("6000.4.2f1")]
+        public void MixWrapperAndControllerUnderLayerMixerAndNanEmptyLayerMoveAcrossReleases(string release)
+        {
+            using var pin = TestRelease.Pin(release);
+            const string diagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
+            int Hits() => Stubs.HitReport().FirstOrDefault(hit => hit.Key == diagnostic).Value;
+
+            var root = Rig(out var animator, out var avatar);
+            var clip = Clip(turn: false);
+            var ctrl = new AnimatorController();
+            ctrl.AddLayer("Base");
+            ctrl.layers[0].stateMachine.AddState("Walk").motion = clip;
+
+            var graph = PlayableGraph.Create("mix-wrapper-ctrl-layer");
+            graph.SetTimeUpdateMode(DirectorUpdateMode.Manual);
+            try
+            {
+                // Single-input PlayableTraversalMode.Mix ScriptPlayable wrapper above LayerMixer
+                // with humanoid AnimatorControllerPlayable on layer 0 and an empty NaN-weight
+                // sub-mixer on layer 1.
+                var wrapper = ScriptPlayable<PassthroughBehaviour>.Create(graph, 1);
+                wrapper.SetTraversalMode(PlayableTraversalMode.Mix);
+                var layerMixer = AnimationLayerMixerPlayable.Create(graph, 2);
+                var ctrlPlayable = AnimatorControllerPlayable.Create(graph, ctrl);
+                var emptyOverlay = AnimationMixerPlayable.Create(graph, 1);
+                layerMixer.ConnectInput(0, ctrlPlayable, 0, 1f);
+                layerMixer.ConnectInput(1, emptyOverlay, 0, float.NaN);
+                wrapper.ConnectInput(0, layerMixer, 0, 1f);
+                AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(wrapper);
+
+                int before = Hits();
+                graph.Evaluate(0f);
+                graph.Evaluate(0.25f);
+                Assert.Equal(before, Hits());
+                Near.Equal(0.5f, root.transform.position.x, 1e-4f);
+            }
+            finally
+            {
+                graph.Destroy();
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(avatar);
+                Object.DestroyImmediate(ctrl);
+                Object.DestroyImmediate(clip);
+            }
+        }
+
         [Theory]
         [InlineData(TestRelease.Unmeasured, true)]
         [InlineData(TestRelease.Measured, false)]

@@ -475,34 +475,39 @@ namespace Unbound.Runtime.Playables
         /// AnimationMixerPlayable page specifies no normalization).</summary>
         internal static float InputWeight(float weight) => weight > 0f ? weight : 0f;
 
+        enum HumanMotionTreeKind { Invalid, Empty, Human }
+
         /// <summary>Whether a mixer or layer mixer tree composes humanoid root motion through the
         /// humanoid sampler: every connected input (unwrapping passthrough/single-input playables
-        /// and animation jobs passing their input whole) is a humanoid motion clip (mirrored or
-        /// unmirrored), a humanoid AnimatorControllerPlayable, such a mixer or layer mixer, or an
-        /// empty weight-0 sub-mixer, reached through port 0 and feeding only this mixer at a weight
-        /// that is not infinite (any sum: <see cref="HumanRootMotion.Blend"/> sums the inputs
-        /// unnormalized). Documented across Unity 6000.0/6000.4 (AnimationMixerPlayable,
+        /// and single-input animation jobs passing their input whole) is a humanoid motion clip
+        /// (mirrored or unmirrored), a humanoid AnimatorControllerPlayable, such a mixer or layer
+        /// mixer, or an empty non-positive-weight sub-mixer, reached through port 0 and feeding
+        /// only this mixer at a weight that is not infinite (any sum: <see cref="HumanRootMotion.Blend"/>
+        /// sums the inputs unnormalized). Documented across Unity 6000.0/6000.4 (AnimationMixerPlayable,
         /// AnimationLayerMixerPlayable, PlayableTraversalMode.Passthrough). A clip gives its body
         /// whole, with some of the body curves or none (<see cref="ClipKind.WholeHuman"/>).</summary>
-        internal static bool HumanMotionTree(PlayableNode node, int depth = 0)
+        internal static bool HumanMotionTree(PlayableNode node) =>
+            ClassifyHumanMotionTree(node, 0) == HumanMotionTreeKind.Human;
+
+        static HumanMotionTreeKind ClassifyHumanMotionTree(PlayableNode node, int depth)
         {
-            if (node == null || node.Destroyed || depth > MaxHumanTreeDepth || node.Traversal != PlayableTraversalMode.Mix) return false;
-            if (node.Kind is not (MixerKind or LayerMixerKind)) return false;
-            int connected = 0;
+            if (node == null || node.Destroyed || depth > MaxHumanTreeDepth || node.Traversal != PlayableTraversalMode.Mix)
+                return HumanMotionTreeKind.Invalid;
+            if (node.Kind is not (MixerKind or LayerMixerKind)) return HumanMotionTreeKind.Invalid;
             bool hasHumanLeaf = false;
             for (int i = 0; i < node.Inputs.Count; i++)
             {
                 var input = node.Inputs[i];
                 if (input.Node == null) continue;
-                connected++;
-                if (float.IsInfinity(input.Weight) || ConsumerCount(input.Node) != 1) return false;
+                if (float.IsInfinity(input.Weight) || ConsumerCount(input.Node) != 1) return HumanMotionTreeKind.Invalid;
                 var child = AnimationEvaluation.BelowPassthroughAndJobs(input.Node, input.SourcePort, out int childPort);
-                if (child == null || childPort != 0) return false;
+                if (child == null || childPort != 0) return HumanMotionTreeKind.Invalid;
                 if (child.Kind is MixerKind or LayerMixerKind)
                 {
-                    if (HumanMotionTree(child, depth + 1)) { hasHumanLeaf = true; continue; }
-                    if (input.Weight <= 0f && IsEmptyMixerTree(child, depth + 1)) continue;
-                    return false;
+                    var sub = ClassifyHumanMotionTree(child, depth + 1);
+                    if (sub == HumanMotionTreeKind.Human) { hasHumanLeaf = true; continue; }
+                    if (sub == HumanMotionTreeKind.Empty && !(input.Weight > 0f)) continue;
+                    return HumanMotionTreeKind.Invalid;
                 }
                 if (child.Kind is ControllerKind { HasHumanClips: true })
                 {
@@ -514,24 +519,9 @@ namespace Unbound.Runtime.Playables
                     hasHumanLeaf = true;
                     continue;
                 }
-                return false;
+                return HumanMotionTreeKind.Invalid;
             }
-            return connected > 0 && hasHumanLeaf;
-        }
-
-        static bool IsEmptyMixerTree(PlayableNode node, int depth)
-        {
-            if (node == null || node.Destroyed || depth > MaxHumanTreeDepth || node.Traversal != PlayableTraversalMode.Mix) return false;
-            if (node.Kind is not (MixerKind or LayerMixerKind)) return false;
-            for (int i = 0; i < node.Inputs.Count; i++)
-            {
-                var input = node.Inputs[i];
-                if (input.Node == null) continue;
-                if (float.IsInfinity(input.Weight) || ConsumerCount(input.Node) != 1) return false;
-                var child = AnimationEvaluation.BelowPassthroughAndJobs(input.Node, input.SourcePort, out int childPort);
-                if (child == null || childPort != 0 || !IsEmptyMixerTree(child, depth + 1)) return false;
-            }
-            return true;
+            return hasHumanLeaf ? HumanMotionTreeKind.Human : HumanMotionTreeKind.Empty;
         }
 
         /// <summary>Whether a tree is only clips and mixers (the shapes the visibility re-blend

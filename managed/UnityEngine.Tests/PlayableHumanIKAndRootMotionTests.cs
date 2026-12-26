@@ -133,11 +133,21 @@ namespace UnityEngine.Tests
                 var output = AnimationPlayableOutput.Create(graph, "Anim", animator);
                 output.SetSourcePlayable(job);
 
+                const string diagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
+                int Hits()
+                {
+                    foreach (var hit in Unbound.Runtime.Stubs.HitReport())
+                        if (hit.Key == diagnostic) return hit.Value;
+                    return 0;
+                }
+
                 ReadVelocityJob.LastVelocity = Vector3.zero;
+                int beforeHits = Hits();
                 graph.Evaluate(0f);
                 graph.Evaluate(0.25f);
 
-                // Velocity from humanoid AnimatorControllerPlayable is non-zero (~4 along X) and root moved.
+                // Velocity from humanoid AnimatorControllerPlayable is non-zero (~4 along X), root moved, and no unsupported diagnostic fired.
+                Assert.Equal(beforeHits, Hits());
                 Assert.True(ReadVelocityJob.LastVelocity.x > 3.0f,
                     $"Expected humanoid controller job velocity.x > 3, got {ReadVelocityJob.LastVelocity}");
                 Assert.True(root.transform.position.x > 0.5f,

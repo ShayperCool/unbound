@@ -1308,14 +1308,14 @@ namespace Unbound.Runtime.Playables
             {
                 var o = outputs[0].Output;
                 // Outputs of the same graph for other Animators do not take part.
-                if (!o.Destroyed && o.Weight == 1f
+                if (!o.Destroyed && o.Source != null && !o.Source.Destroyed && o.Weight == 1f
                     && (o.Engine as AnimationOutputState)?.StreamSource == AnimationStreamSource.DefaultValues)
                 {
                     // Passthrough / single-input playables and animation jobs pass their input's
                     // humanoid motion on (Unity 6000.0/6000.4 PlayableTraversalMode.Passthrough and
                     // AnimationScriptPlayable; 6000.0.71f1 tests/projects/humanoid stream.*).
                     var source = BelowPassthroughAndJobs(o.Source, o.SourcePort, out int sourcePort);
-                    if (sourcePort == 0 && HumanMotionClip(source, allowMirrored: true))
+                    if (sourcePort == 0 && !o.Source.HasConnectedOutput() && HumanMotionClip(source, allowMirrored: true))
                         return RootMotionMode.Human;
                     // A controller's current generic base can move the Animator even when the asset
                     // also contains humanoid clips (6000.0.71f1, humanoid genericController.*).
@@ -1383,6 +1383,8 @@ namespace Unbound.Runtime.Playables
                     if (port != 0 || node.Inputs.Count == 0 || node.Inputs[0].Node == null || node.Inputs[0].Weight != 1f
                         || node.Inputs[0].SourcePort != 0 || MixerKind.ConsumerCount(node.Inputs[0].Node) != 1)
                         return null;
+                    for (int i = 1; i < node.Inputs.Count; i++)
+                        if (node.Inputs[i].Node != null) return null;
                     node = node.Inputs[0].Node;
                     port = 0;
                     continue;
