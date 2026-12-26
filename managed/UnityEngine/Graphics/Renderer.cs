@@ -551,14 +551,23 @@ namespace UnityEngine
 
         public void GetMaterials(List<Material> m)
         {
+            MainThreadCheck.Check("IsPersistent");
             m.Clear();
-            m.AddRange(materials);
+            if (NoMaterialInstances) return;
+            for (int i = 0; i < m_Materials.Length; i++)
+            {
+                var owned = Own(m_Materials[i]);
+                if (!ReferenceEquals(owned, m_Materials[i])) Dirty();
+                m_Materials[i] = owned;
+                m.Add(owned);
+            }
         }
 
         public void GetSharedMaterials(List<Material> m)
         {
             m.Clear();
-            m.AddRange(m_Materials);
+            for (int i = 0; i < m_Materials.Length; i++)
+                m.Add(m_Materials[i]);
         }
 
         public void SetMaterials(List<Material> materials) => sharedMaterials = materials.ToArray();
@@ -641,14 +650,21 @@ namespace UnityEngine
         public void SetPropertyBlock(MaterialPropertyBlock properties)
         {
             if (properties == null)
-                m_PropertyBlock = null;
-            else
             {
-                (m_OwnBlock ??= new MaterialPropertyBlock()).Assign(properties);
-                m_PropertyBlock = m_OwnBlock;
+                if (m_PropertyBlock == null) return;
+                m_PropertyBlock = null;
                 GfxStream.InvalidateDrawPropertyReuse();
+                Dirty();
+                return;
             }
-            Dirty();
+            bool wasNull = m_PropertyBlock == null;
+            bool changed = (m_OwnBlock ??= new MaterialPropertyBlock()).Assign(properties);
+            m_PropertyBlock = m_OwnBlock;
+            if (wasNull || changed)
+            {
+                GfxStream.InvalidateDrawPropertyReuse();
+                Dirty();
+            }
         }
 
         public void SetPropertyBlock(MaterialPropertyBlock properties, int materialIndex)
@@ -671,31 +687,42 @@ namespace UnityEngine
             }
             if (properties == null || (!measured && properties.isEmpty))
             {
-                m_MaterialBlocks?.Remove(materialIndex);
+                bool removed = m_MaterialBlocks != null && m_MaterialBlocks.Remove(materialIndex);
                 if (measured && (m_MaterialBlocks?.Count ?? 0) == 0) m_IndexedBlockStorageActive = false;
-            }
-            else if (properties.isEmpty)
-                (m_MaterialBlocks ??= new Dictionary<int, MaterialPropertyBlock>())[materialIndex] = null;
-            else if (m_MaterialBlocks != null && m_MaterialBlocks.TryGetValue(materialIndex, out var own) && own != null)
-            {
-                own.Assign(properties);
+                if (!removed) return;
                 GfxStream.InvalidateDrawPropertyReuse();
+                Dirty();
+                return;
             }
-            else
-                (m_MaterialBlocks ??= new Dictionary<int, MaterialPropertyBlock>())[materialIndex] = properties.Copy();
+            if (properties.isEmpty)
+            {
+                (m_MaterialBlocks ??= new Dictionary<int, MaterialPropertyBlock>())[materialIndex] = null;
+                GfxStream.InvalidateDrawPropertyReuse();
+                Dirty();
+                return;
+            }
+            if (m_MaterialBlocks != null && m_MaterialBlocks.TryGetValue(materialIndex, out var own) && own != null)
+            {
+                if (!own.Assign(properties)) return;
+                GfxStream.InvalidateDrawPropertyReuse();
+                Dirty();
+                return;
+            }
+            (m_MaterialBlocks ??= new Dictionary<int, MaterialPropertyBlock>())[materialIndex] = properties.Copy();
+            GfxStream.InvalidateDrawPropertyReuse();
             Dirty();
         }
 
         public void GetPropertyBlock(MaterialPropertyBlock properties)
         {
-            properties.Clear();
-            if (m_PropertyBlock != null) properties.CopyFrom(m_PropertyBlock);
+            if (m_PropertyBlock != null) properties.Assign(m_PropertyBlock);
+            else properties.Clear();
         }
 
         public void GetPropertyBlock(MaterialPropertyBlock properties, int materialIndex)
         {
-            properties.Clear();
-            if (m_MaterialBlocks != null && m_MaterialBlocks.TryGetValue(materialIndex, out var own) && own != null) properties.CopyFrom(own);
+            if (m_MaterialBlocks != null && m_MaterialBlocks.TryGetValue(materialIndex, out var own) && own != null) properties.Assign(own);
+            else properties.Clear();
         }
 
         public void GetClosestReflectionProbes(List<Rendering.ReflectionProbeBlendInfo> result) => ReflectionProbe.Closest(this, result);
@@ -2109,6 +2136,13 @@ namespace UnityEngine
         Dictionary<int, object> m_LegacyValues;
         int m_LegacyValuesVersion = -1;
 
+        const int MaxSpareArraysPerKind = 16;
+        const int MaxSpareArrayElements = 4096;
+        List<float[]> m_SpareFloatArrays;
+        List<Vector4[]> m_SpareVectorArrays;
+        List<Matrix4x4[]> m_SpareMatrixArrays;
+        bool m_ArraysExposed;
+
         internal Dictionary<int, object> m_Values
         {
             get
@@ -2120,6 +2154,8 @@ namespace UnityEngine
                 foreach (var p in m_Entries)
                 {
                     var val = p.Value;
+                    if (val.Kind == PropertyKind.FloatArray || val.Kind == PropertyKind.VectorArray || val.Kind == PropertyKind.MatrixArray)
+                        m_ArraysExposed = true;
                     dict[p.Key] = ToBoxedObject(in val);
                 }
                 m_LegacyValuesVersion = m_Version;
@@ -2138,9 +2174,97 @@ namespace UnityEngine
 
         public bool isEmpty => m_Entries.Count == 0;
 
+        void RecycleOwnedArrays()
+        {
+            if (!m_ArraysExposed && m_Entries.Count > 0)
+            {
+                foreach (var p in m_Entries)
+                {
+                    var v = p.Value;
+                    switch (v.Kind)
+                    {
+                        case PropertyKind.FloatArray:
+                            if (v.Ref is float[] fa && fa.Length <= MaxSpareArrayElements)
+                            {
+                                var pool = m_SpareFloatArrays ??= new List<float[]>(4);
+                                if (pool.Count < MaxSpareArraysPerKind) pool.Add(fa);
+                            }
+                            break;
+                        case PropertyKind.VectorArray:
+                            if (v.Ref is Vector4[] va && va.Length <= MaxSpareArrayElements)
+                            {
+                                var pool = m_SpareVectorArrays ??= new List<Vector4[]>(4);
+                                if (pool.Count < MaxSpareArraysPerKind) pool.Add(va);
+                            }
+                            break;
+                        case PropertyKind.MatrixArray:
+                            if (v.Ref is Matrix4x4[] ma && ma.Length <= MaxSpareArrayElements)
+                            {
+                                var pool = m_SpareMatrixArrays ??= new List<Matrix4x4[]>(4);
+                                if (pool.Count < MaxSpareArraysPerKind) pool.Add(ma);
+                            }
+                            break;
+                    }
+                }
+            }
+            m_ArraysExposed = false;
+        }
+
+        float[] RentFloatArray(int length)
+        {
+            if (m_SpareFloatArrays != null)
+            {
+                for (int i = m_SpareFloatArrays.Count - 1; i >= 0; i--)
+                {
+                    if (m_SpareFloatArrays[i].Length == length)
+                    {
+                        var arr = m_SpareFloatArrays[i];
+                        m_SpareFloatArrays.RemoveAt(i);
+                        return arr;
+                    }
+                }
+            }
+            return new float[length];
+        }
+
+        Vector4[] RentVectorArray(int length)
+        {
+            if (m_SpareVectorArrays != null)
+            {
+                for (int i = m_SpareVectorArrays.Count - 1; i >= 0; i--)
+                {
+                    if (m_SpareVectorArrays[i].Length == length)
+                    {
+                        var arr = m_SpareVectorArrays[i];
+                        m_SpareVectorArrays.RemoveAt(i);
+                        return arr;
+                    }
+                }
+            }
+            return new Vector4[length];
+        }
+
+        Matrix4x4[] RentMatrixArray(int length)
+        {
+            if (m_SpareMatrixArrays != null)
+            {
+                for (int i = m_SpareMatrixArrays.Count - 1; i >= 0; i--)
+                {
+                    if (m_SpareMatrixArrays[i].Length == length)
+                    {
+                        var arr = m_SpareMatrixArrays[i];
+                        m_SpareMatrixArrays.RemoveAt(i);
+                        return arr;
+                    }
+                }
+            }
+            return new Matrix4x4[length];
+        }
+
         public void Clear()
         {
             if (m_Entries.Count > 0) m_StructureVersion++;
+            RecycleOwnedArrays();
             m_Entries.Clear();
             m_MatrixValues?.Clear();
             m_LegacyValues?.Clear();
@@ -2163,6 +2287,8 @@ namespace UnityEngine
         {
             if (m_Entries.TryGetValue(nameID, out var v))
             {
+                if (v.Kind == PropertyKind.FloatArray || v.Kind == PropertyKind.VectorArray || v.Kind == PropertyKind.MatrixArray)
+                    m_ArraysExposed = true;
                 value = ToBoxedObject(in v);
                 return true;
             }
@@ -2372,14 +2498,29 @@ namespace UnityEngine
                         SetMatrix(p.Key, other.m_MatrixValues[src.IntValue]);
                         break;
                     case PropertyKind.FloatArray:
-                        Put(p.Key, PropertyValue.FromFloatArray((float[])((float[])src.Ref).Clone()));
+                    {
+                        var s = (float[])src.Ref;
+                        var dst = RentFloatArray(s.Length);
+                        Array.Copy(s, dst, s.Length);
+                        Put(p.Key, PropertyValue.FromFloatArray(dst));
                         break;
+                    }
                     case PropertyKind.VectorArray:
-                        Put(p.Key, PropertyValue.FromVectorArray((Vector4[])((Vector4[])src.Ref).Clone()));
+                    {
+                        var s = (Vector4[])src.Ref;
+                        var dst = RentVectorArray(s.Length);
+                        Array.Copy(s, dst, s.Length);
+                        Put(p.Key, PropertyValue.FromVectorArray(dst));
                         break;
+                    }
                     case PropertyKind.MatrixArray:
-                        Put(p.Key, PropertyValue.FromMatrixArray((Matrix4x4[])((Matrix4x4[])src.Ref).Clone()));
+                    {
+                        var s = (Matrix4x4[])src.Ref;
+                        var dst = RentMatrixArray(s.Length);
+                        Array.Copy(s, dst, s.Length);
+                        Put(p.Key, PropertyValue.FromMatrixArray(dst));
                         break;
+                    }
                     default:
                         Put(p.Key, in src);
                         break;
@@ -2399,6 +2540,7 @@ namespace UnityEngine
                 m_Version++;
                 return true;
             }
+            RecycleOwnedArrays();
             m_Entries.Clear();
             m_MatrixValues?.Clear();
             m_Entries[nameID] = PropertyValue.FromVector(value);
@@ -2438,10 +2580,10 @@ namespace UnityEngine
 
         /// <summary>Makes this block hold <paramref name="other"/>'s values, as a copy (later edits
         /// of <paramref name="other"/> do not reach it). Unchanged values leave it and its version as
-        /// they are, so setting the same values again remakes nothing.</summary>
-        internal void Assign(MaterialPropertyBlock other)
+        /// they are, so setting the same values again remakes nothing. Returns whether anything changed.</summary>
+        internal bool Assign(MaterialPropertyBlock other)
         {
-            if (SameValues(other)) return;
+            if (SameValues(other)) return false;
             if (CanAssignInPlace(other))
             {
                 foreach (var p in other.m_Entries)
@@ -2476,12 +2618,14 @@ namespace UnityEngine
                     }
                 }
                 m_Version++;
-                return;
+                return true;
             }
+            RecycleOwnedArrays();
             m_Entries.Clear();
             m_MatrixValues?.Clear();
             m_StructureVersion++;
             CopyFrom(other);
+            return true;
         }
 
         bool SameValues(MaterialPropertyBlock other)
@@ -2548,27 +2692,106 @@ namespace UnityEngine
 
         static int Bits(float f) => BitConverter.SingleToInt32Bits(f);
         static bool Same(Vector4 a, Vector4 b) => Bits(a.x) == Bits(b.x) && Bits(a.y) == Bits(b.y) && Bits(a.z) == Bits(b.z) && Bits(a.w) == Bits(b.w);
-        static bool Same(Matrix4x4 a, Matrix4x4 b) =>
-            Same(a.GetColumn(0), b.GetColumn(0)) && Same(a.GetColumn(1), b.GetColumn(1)) && Same(a.GetColumn(2), b.GetColumn(2)) && Same(a.GetColumn(3), b.GetColumn(3));
+        static bool Same(in Matrix4x4 a, in Matrix4x4 b) =>
+            Bits(a.m00) == Bits(b.m00) && Bits(a.m10) == Bits(b.m10) && Bits(a.m20) == Bits(b.m20) && Bits(a.m30) == Bits(b.m30)
+            && Bits(a.m01) == Bits(b.m01) && Bits(a.m11) == Bits(b.m11) && Bits(a.m21) == Bits(b.m21) && Bits(a.m31) == Bits(b.m31)
+            && Bits(a.m02) == Bits(b.m02) && Bits(a.m12) == Bits(b.m12) && Bits(a.m22) == Bits(b.m22) && Bits(a.m32) == Bits(b.m32)
+            && Bits(a.m03) == Bits(b.m03) && Bits(a.m13) == Bits(b.m13) && Bits(a.m23) == Bits(b.m23) && Bits(a.m33) == Bits(b.m33);
 
-        void SetArray<T>(int nameID, IReadOnlyList<T> values, PropertyKind kind)
+        float[] PrepareFloatArraySlot(int nameID, int length)
+        {
+            bool hadExisting = m_Entries.TryGetValue(nameID, out var existing);
+            if (hadExisting && existing.Kind == PropertyKind.FloatArray && existing.Ref is float[] same)
+                return same;
+            var array = RentFloatArray(length);
+            m_Entries[nameID] = PropertyValue.FromFloatArray(array);
+            if (hadExisting && existing.Kind == PropertyKind.Matrix)
+                ReleaseMatrixSlot(existing.IntValue);
+            m_StructureVersion++;
+            return array;
+        }
+
+        Vector4[] PrepareVectorArraySlot(int nameID, int length)
+        {
+            bool hadExisting = m_Entries.TryGetValue(nameID, out var existing);
+            if (hadExisting && existing.Kind == PropertyKind.VectorArray && existing.Ref is Vector4[] same)
+                return same;
+            var array = RentVectorArray(length);
+            m_Entries[nameID] = PropertyValue.FromVectorArray(array);
+            if (hadExisting && existing.Kind == PropertyKind.Matrix)
+                ReleaseMatrixSlot(existing.IntValue);
+            m_StructureVersion++;
+            return array;
+        }
+
+        Matrix4x4[] PrepareMatrixArraySlot(int nameID, int length)
+        {
+            bool hadExisting = m_Entries.TryGetValue(nameID, out var existing);
+            if (hadExisting && existing.Kind == PropertyKind.MatrixArray && existing.Ref is Matrix4x4[] same)
+                return same;
+            var array = RentMatrixArray(length);
+            m_Entries[nameID] = PropertyValue.FromMatrixArray(array);
+            if (hadExisting && existing.Kind == PropertyKind.Matrix)
+                ReleaseMatrixSlot(existing.IntValue);
+            m_StructureVersion++;
+            return array;
+        }
+
+        void SetFloatArrayCore(int nameID, float[] values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Length == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            var array = PrepareFloatArraySlot(nameID, values.Length);
+            int count = Math.Min(array.Length, values.Length);
+            Array.Copy(values, 0, array, 0, count);
+            m_Version++;
+        }
+
+        void SetFloatArrayCore(int nameID, List<float> values)
         {
             if (values == null) throw new ArgumentNullException(nameof(values));
             if (values.Count == 0) throw new ArgumentException("Zero-sized array is not allowed.");
-            T[] array;
-            bool hadExisting = m_Entries.TryGetValue(nameID, out var existing);
-            if (hadExisting && existing.Kind == kind && existing.Ref is T[] same)
-            {
-                array = same;
-            }
-            else
-            {
-                array = new T[values.Count];
-                m_Entries[nameID] = new PropertyValue { Kind = kind, Ref = array };
-                if (hadExisting && existing.Kind == PropertyKind.Matrix)
-                    ReleaseMatrixSlot(existing.IntValue);
-                m_StructureVersion++;
-            }
+            var array = PrepareFloatArraySlot(nameID, values.Count);
+            int count = Math.Min(array.Length, values.Count);
+            for (int i = 0; i < count; i++) array[i] = values[i];
+            m_Version++;
+        }
+
+        void SetVectorArrayCore(int nameID, Vector4[] values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Length == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            var array = PrepareVectorArraySlot(nameID, values.Length);
+            int count = Math.Min(array.Length, values.Length);
+            Array.Copy(values, 0, array, 0, count);
+            m_Version++;
+        }
+
+        void SetVectorArrayCore(int nameID, List<Vector4> values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Count == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            var array = PrepareVectorArraySlot(nameID, values.Count);
+            int count = Math.Min(array.Length, values.Count);
+            for (int i = 0; i < count; i++) array[i] = values[i];
+            m_Version++;
+        }
+
+        void SetMatrixArrayCore(int nameID, Matrix4x4[] values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Length == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            var array = PrepareMatrixArraySlot(nameID, values.Length);
+            int count = Math.Min(array.Length, values.Length);
+            Array.Copy(values, 0, array, 0, count);
+            m_Version++;
+        }
+
+        void SetMatrixArrayCore(int nameID, List<Matrix4x4> values)
+        {
+            if (values == null) throw new ArgumentNullException(nameof(values));
+            if (values.Count == 0) throw new ArgumentException("Zero-sized array is not allowed.");
+            var array = PrepareMatrixArraySlot(nameID, values.Count);
             int count = Math.Min(array.Length, values.Count);
             for (int i = 0; i < count; i++) array[i] = values[i];
             m_Version++;
@@ -2634,17 +2857,17 @@ namespace UnityEngine
             Put(HdrDecode.IdOf(nameID), PropertyValue.FromVector((Vector4)HdrDecode.Of(value)));
         }
         public void SetFloatArray(string name, float[] values) => SetFloatArray(Shader.PropertyToID(name), values);
-        public void SetFloatArray(int nameID, float[] values) => SetArray(nameID, values, PropertyKind.FloatArray);
+        public void SetFloatArray(int nameID, float[] values) => SetFloatArrayCore(nameID, values);
         public void SetFloatArray(string name, List<float> values) => SetFloatArray(Shader.PropertyToID(name), values);
-        public void SetFloatArray(int nameID, List<float> values) => SetArray(nameID, values, PropertyKind.FloatArray);
+        public void SetFloatArray(int nameID, List<float> values) => SetFloatArrayCore(nameID, values);
         public void SetVectorArray(string name, Vector4[] values) => SetVectorArray(Shader.PropertyToID(name), values);
-        public void SetVectorArray(int nameID, Vector4[] values) => SetArray(nameID, values, PropertyKind.VectorArray);
+        public void SetVectorArray(int nameID, Vector4[] values) => SetVectorArrayCore(nameID, values);
         public void SetVectorArray(string name, List<Vector4> values) => SetVectorArray(Shader.PropertyToID(name), values);
-        public void SetVectorArray(int nameID, List<Vector4> values) => SetArray(nameID, values, PropertyKind.VectorArray);
+        public void SetVectorArray(int nameID, List<Vector4> values) => SetVectorArrayCore(nameID, values);
         public void SetMatrixArray(string name, Matrix4x4[] values) => SetMatrixArray(Shader.PropertyToID(name), values);
-        public void SetMatrixArray(int nameID, Matrix4x4[] values) => SetArray(nameID, values, PropertyKind.MatrixArray);
+        public void SetMatrixArray(int nameID, Matrix4x4[] values) => SetMatrixArrayCore(nameID, values);
         public void SetMatrixArray(string name, List<Matrix4x4> values) => SetMatrixArray(Shader.PropertyToID(name), values);
-        public void SetMatrixArray(int nameID, List<Matrix4x4> values) => SetArray(nameID, values, PropertyKind.MatrixArray);
+        public void SetMatrixArray(int nameID, List<Matrix4x4> values) => SetMatrixArrayCore(nameID, values);
         public float[] GetFloatArray(string name) => GetFloatArray(Shader.PropertyToID(name));
         public float[] GetFloatArray(int nameID) => GetArray<float>(nameID, PropertyKind.FloatArray);
         public Vector4[] GetVectorArray(string name) => GetVectorArray(Shader.PropertyToID(name));
@@ -2757,7 +2980,8 @@ namespace UnityEngine
         Vector4[] ProbeArray(int nameID, int count)
         {
             if (m_Entries.TryGetValue(nameID, out var v) && v.Kind == PropertyKind.VectorArray && v.Ref is Vector4[] existing) return existing;
-            var array = new Vector4[count];
+            var array = RentVectorArray(count);
+            Array.Clear(array, 0, array.Length);
             Put(nameID, PropertyValue.FromVectorArray(array));
             return array;
         }

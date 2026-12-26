@@ -199,7 +199,23 @@ namespace UnityEngine
             {
                 int offset = FloatLength;
                 EnsureFloats(16);
-                for (int i = 0; i < 16; i++) Floats[offset + i] = m[i];
+                var dst = Floats;
+                dst[offset] = m.m00;
+                dst[offset + 1] = m.m10;
+                dst[offset + 2] = m.m20;
+                dst[offset + 3] = m.m30;
+                dst[offset + 4] = m.m01;
+                dst[offset + 5] = m.m11;
+                dst[offset + 6] = m.m21;
+                dst[offset + 7] = m.m31;
+                dst[offset + 8] = m.m02;
+                dst[offset + 9] = m.m12;
+                dst[offset + 10] = m.m22;
+                dst[offset + 11] = m.m32;
+                dst[offset + 12] = m.m03;
+                dst[offset + 13] = m.m13;
+                dst[offset + 14] = m.m23;
+                dst[offset + 15] = m.m33;
                 FloatLength = offset + 16;
                 return offset;
             }
@@ -241,10 +257,27 @@ namespace UnityEngine
                         length = ms.Length * 16;
                         int offset = FloatLength;
                         EnsureFloats(length);
+                        var dst = Floats;
                         for (int i = 0; i < ms.Length; i++)
                         {
+                            ref readonly var m = ref ms[i];
                             int j = offset + i * 16;
-                            for (int k = 0; k < 16; k++) Floats[j + k] = ms[i][k];
+                            dst[j] = m.m00;
+                            dst[j + 1] = m.m10;
+                            dst[j + 2] = m.m20;
+                            dst[j + 3] = m.m30;
+                            dst[j + 4] = m.m01;
+                            dst[j + 5] = m.m11;
+                            dst[j + 6] = m.m21;
+                            dst[j + 7] = m.m31;
+                            dst[j + 8] = m.m02;
+                            dst[j + 9] = m.m12;
+                            dst[j + 10] = m.m22;
+                            dst[j + 11] = m.m32;
+                            dst[j + 12] = m.m03;
+                            dst[j + 13] = m.m13;
+                            dst[j + 14] = m.m23;
+                            dst[j + 15] = m.m33;
                         }
                         FloatLength = offset + length;
                         return offset;
@@ -286,7 +319,7 @@ namespace UnityEngine
         {
             if (!linear || m_RawBindings.Contains(id)) return false;
             if (bindings != null && bindings.Found && bindings.ColorProperties != null)
-                return bindings.ColorProperties.Contains(Shader.IdToName(id) ?? "");
+                return bindings.ColorProperties.Count > 0 && bindings.ColorProperties.Contains(Shader.IdToName(id) ?? "");
             var p = m_Shader?.PropertyById(id);
             return p != null && ((p.Flags & ShaderPropertyFlags.Gamma) != 0 ||
                 (p.Type == ShaderPropertyType.Color && (p.Flags & ShaderPropertyFlags.HDR) == 0));
@@ -413,8 +446,11 @@ namespace UnityEngine
             // `<name>_HDR` of every texture property: the texture's decode values, which Unity sets
             // with the texture, unless a vector of that name was set after it (matches the Unity
             // 6000.0.71f1 Editor, tests/projects/lightmapencoding material/* and precedence/*).
-            foreach (var p in m_Textures)
-                if (!IsStaleSerializedTexture(p.Key)) HdrDecode.IdOf(p.Key);
+            if (m_Vectors.Count > 0 && m_Textures.Count > 0)
+            {
+                foreach (var p in m_Textures)
+                    if (!IsStaleSerializedTexture(p.Key)) HdrDecode.IdOf(p.Key);
+            }
             foreach (var p in m_Vectors)
             {
                 if (TextureDecodeWins(p.Key)) continue;
