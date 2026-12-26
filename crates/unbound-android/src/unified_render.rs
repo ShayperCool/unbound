@@ -635,17 +635,17 @@ where
     F: FnMut(MobileBackend) -> Result<(T, SelectedAdapterMeta)>,
     L: FnMut(bool, &str),
 {
-    let can_skip_software_vulkan = !allow_software_vulkan
-        && backend_order.contains(&MobileBackend::Vulkan)
-        && backend_order.contains(&MobileBackend::Gl);
     let mut deferred_software_vulkan = false;
     let mut last_err: Option<anyhow::Error> = None;
 
-    for &backend in backend_order {
+    for (idx, &backend) in backend_order.iter().enumerate() {
+        let has_later_gl = !allow_software_vulkan
+            && backend == MobileBackend::Vulkan
+            && backend_order[idx + 1..].contains(&MobileBackend::Gl);
         match try_create(backend) {
             Ok((candidate, meta)) => {
                 let is_sw = is_software_adapter(meta.device_type, &meta.name);
-                if backend == MobileBackend::Vulkan && is_sw && can_skip_software_vulkan {
+                if has_later_gl && is_sw {
                     log(
                         true,
                         &format!(
@@ -1527,5 +1527,35 @@ mod selection_rules_tests {
         .expect("explicit software GPU must honor CPU Vulkan");
         assert_eq!(chosen_explicit.backend, MobileBackend::Vulkan);
         assert_eq!(tried_explicit, vec![MobileBackend::Vulkan]);
+        drop(chosen_explicit);
+
+        // Control: when GL precedes Vulkan and fails, software Vulkan is accepted directly without
+        // a redundant drop-and-recreate cycle.
+        let gl_first = [MobileBackend::Gl, MobileBackend::Vulkan];
+        let mut tried_gl_first = Vec::new();
+        let chosen_gl_first = select_mobile_backend(
+            &gl_first,
+            false,
+            |backend| {
+                tried_gl_first.push(backend);
+                match backend {
+                    MobileBackend::Gl => Err(anyhow::anyhow!("EGL unavailable")),
+                    MobileBackend::Vulkan => Ok((
+                        TrackedSurface::new(backend, active.clone()),
+                        SelectedAdapterMeta {
+                            device_type: AdapterDeviceKind::Cpu,
+                            name: "SwiftShader Device (LLVM 10.0.0)".into(),
+                        },
+                    )),
+                }
+            },
+            |_, _| {},
+        )
+        .expect("Vulkan after failed GL must succeed without redundant retry");
+        assert_eq!(chosen_gl_first.backend, MobileBackend::Vulkan);
+        assert_eq!(
+            tried_gl_first,
+            vec![MobileBackend::Gl, MobileBackend::Vulkan]
+        );
     }
 }

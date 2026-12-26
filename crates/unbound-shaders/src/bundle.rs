@@ -1699,10 +1699,7 @@ fn is_instancing_mode_keyword(kw: &str) -> bool {
     )
 }
 
-fn keyword_match_score(
-    candidate: &[String],
-    requested: &[String],
-) -> (i32, i32, i32, i32, i32, i32) {
+fn keyword_match_score(candidate: &[String], requested: &[String]) -> (i32, i32, i32, i32, i32) {
     let mut matched = 0i32;
     let mut extra = 0i32;
     let mut incompatible_extra = 0i32;
@@ -1739,18 +1736,17 @@ fn keyword_match_score(
     // 2. Exact subset of requested keywords (no unrequested extras at all).
     // 3. Fewest semantically incompatible unrequested extras (never select LIGHTMAP_ON /
     //    DIRLIGHTMAP_COMBINED / VERTEXLIGHT_ON / SHADOWS / FOG when not requested).
-    // 4. Fewest unrequested additive lighting keywords (`LIGHTPROBE_SH`, `DIRECTIONAL`): never
-    //    inject extra spherical-harmonic ambient or directional lighting when a variant without
-    //    those extras exists, while still letting `LIGHTPROBE_SH` beat `LIGHTMAP_ON` when all
-    //    variants of a `multi_compile_fwdbase` pass require one of them.
-    // 5. Most matched requested keywords minus unrelated material feature extras.
-    // 6. Shortest candidate keyword list.
+    // 4. Highest weighted keyword match score, penalizing unrequested additive lighting keywords
+    //    (`LIGHTPROBE_SH`, `DIRECTIONAL`: -12 each) more strongly than unrelated material feature
+    //    extras (-8 each), while still letting strong multi-keyword matches beat 0-match variants
+    //    with many wrong material features, and letting `LIGHTPROBE_SH` beat `LIGHTMAP_ON` when
+    //    every variant of a `multi_compile_fwdbase` pass requires one of them.
+    // 5. Shortest candidate keyword list.
     (
         i32::from(!instancing_mismatch),
         is_subset,
         -incompatible_extra,
-        -additive_lighting_extra,
-        matched * 4 - non_lighting_extra * 8,
+        matched * 4 - non_lighting_extra * 8 - additive_lighting_extra * 12,
         -(candidate.len() as i32),
     )
 }
@@ -3894,5 +3890,37 @@ mod tests {
         assert!(score_dir_only > score_dir_sh);
         assert!(score_dir_sh > score_vertexlight);
         assert!(score_dir_sh > score_lightmap);
+
+        // Control: a strong multi-keyword match with 1 unrequested `DIRECTIONAL` must still beat
+        // a 0-match candidate carrying multiple unrelated material feature keywords.
+        let multi_req = vec![
+            "MODE_A".to_string(),
+            "SHADOWS_SCREEN".to_string(),
+            "_FEAT_1".to_string(),
+            "_FEAT_2".to_string(),
+        ];
+        let strong_match_with_dir = keyword_match_score(
+            &[
+                "DIRECTIONAL".into(),
+                "MODE_A".into(),
+                "SHADOWS_SCREEN".into(),
+                "_FEAT_1".into(),
+                "_FEAT_2".into(),
+            ],
+            &multi_req,
+        );
+        let zero_match_wrong_features = keyword_match_score(
+            &[
+                "MODE_B".into(),
+                "_WRONG_1".into(),
+                "_WRONG_2".into(),
+                "_WRONG_3".into(),
+            ],
+            &multi_req,
+        );
+        assert!(
+            strong_match_with_dir > zero_match_wrong_features,
+            "strong multi-keyword match must beat 0-match unrelated material features"
+        );
     }
 }
