@@ -149,7 +149,6 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     private boolean mDisplayMetaLoaded = false;
     private boolean mRenderOutsideSafeArea = true;
     private boolean mLaunchFullscreen = true;
-    private boolean mStatusBarHidden = true;
     private boolean mUse32BitDisplayBuffer = true;
 
     @SuppressWarnings("deprecation")
@@ -169,6 +168,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
             if ("false".equalsIgnoreCase(s) || "0".equals(s)) {
                 return false;
             }
+            return defaultValue;
         }
         if (raw instanceof Integer) {
             return ((Integer) raw).intValue() != 0;
@@ -190,8 +190,6 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                         getMetaBoolean(appInfo.metaData, "unity.render-outside-safearea", true);
                 mLaunchFullscreen =
                         getMetaBoolean(appInfo.metaData, "unity.launch-fullscreen", true);
-                mStatusBarHidden =
-                        getMetaBoolean(appInfo.metaData, "unity.status-bar-hidden", true);
                 mUse32BitDisplayBuffer =
                         getMetaBoolean(appInfo.metaData, "unity.use-32-bit-display-buffer", true);
             }
@@ -222,63 +220,53 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         }
         ensureDisplayMetaLoaded();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        if (!mStatusBarHidden) {
-            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             WindowManager.LayoutParams lp = window.getAttributes();
             lp.layoutInDisplayCutoutMode =
                     mRenderOutsideSafeArea
-                            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
                             : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER;
             window.setAttributes(lp);
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            // Fit system windows when renderOutsideSafeArea is false or system bars are requested
-            // visible so the Activity respects display cutout / system bar insets instead of
-            // drawing edge-to-edge underneath them (paired with windowOptOutEdgeToEdgeEnforcement
-            // on API 35).
-            window.setDecorFitsSystemWindows(
-                    !mRenderOutsideSafeArea || !mLaunchFullscreen || !mStatusBarHidden);
+            // Fit system windows when renderOutsideSafeArea or startInFullscreen is disabled so
+            // the Activity respects display cutouts / visible navigation bars instead of drawing
+            // edge-to-edge underneath them (paired with windowOptOutEdgeToEdgeEnforcement on
+            // API 35 when compileSdk >= 35 and no custom UnityThemeSelector overrides it).
+            window.setDecorFitsSystemWindows(!mRenderOutsideSafeArea || !mLaunchFullscreen);
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
-                int hideTypes = 0;
-                int showTypes = 0;
-                if (mStatusBarHidden) {
-                    hideTypes |= WindowInsets.Type.statusBars();
-                } else {
-                    showTypes |= WindowInsets.Type.statusBars();
-                }
+                // Unity 6000.0 documents statusBarHidden as iOS-only; Android hides the status bar
+                // by default while startInFullscreen controls navigation bar visibility.
+                int hideTypes = WindowInsets.Type.statusBars();
                 if (mLaunchFullscreen) {
                     hideTypes |= WindowInsets.Type.navigationBars();
-                } else {
-                    showTypes |= WindowInsets.Type.navigationBars();
                 }
-                if (hideTypes != 0) {
-                    controller.hide(hideTypes);
-                    controller.setSystemBarsBehavior(
-                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
-                }
-                if (showTypes != 0) {
-                    controller.show(showTypes);
+                controller.hide(hideTypes);
+                controller.setSystemBarsBehavior(
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                if (!mLaunchFullscreen) {
+                    controller.show(WindowInsets.Type.navigationBars());
                 }
             }
         } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                WindowManager.LayoutParams lp = window.getAttributes();
+                lp.layoutInDisplayCutoutMode =
+                        mRenderOutsideSafeArea
+                                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER;
+                window.setAttributes(lp);
+            }
             View decor = window.getDecorView();
             if (decor != null) {
-                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+                int flags =
+                        View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
                 if (mLaunchFullscreen) {
-                    flags |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
-                    if (mRenderOutsideSafeArea) {
-                        flags |= View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
-                    }
-                }
-                if (mStatusBarHidden) {
-                    flags |= View.SYSTEM_UI_FLAG_FULLSCREEN;
-                    if (mRenderOutsideSafeArea) {
-                        flags |= View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
-                    }
+                    flags |=
+                            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                                    | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
                 }
                 decor.setSystemUiVisibility(flags);
             }
@@ -604,9 +592,6 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                     insetRight = Math.max(cut.right, bars.right);
                     insetBottom = Math.max(cut.bottom, bars.bottom);
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                    if (!mStatusBarHidden) {
-                        insetTop = Math.max(insetTop, insets.getSystemWindowInsetTop());
-                    }
                     if (!mLaunchFullscreen) {
                         insetLeft = Math.max(insetLeft, insets.getSystemWindowInsetLeft());
                         insetRight = Math.max(insetRight, insets.getSystemWindowInsetRight());

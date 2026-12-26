@@ -78,6 +78,7 @@ pub struct Settings {
     /// `FullScreenWindow`, `3` = `Windowed`).
     pub android_fullscreen_mode: u8,
     /// `PlayerSettings.statusBarHidden` (`uIStatusBarHidden`, default `true`).
+    /// Unity 6000.0 documents this as iOS-only (on Android, the status bar is hidden by default).
     pub status_bar_hidden: bool,
     /// `PlayerSettings.use32BitDisplayBuffer` (`use32BitDisplayBuffer`, default `true`).
     pub use_32_bit_display_buffer: bool,

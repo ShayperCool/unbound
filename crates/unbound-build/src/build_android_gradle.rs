@@ -1400,8 +1400,6 @@ pub struct AndroidDisplayManifestConfig {
     /// `PlayerSettings.Android.startInFullscreen` (`unity.launch-fullscreen` meta-data, default `true`;
     /// false when `startInFullscreen` is disabled or `androidFullscreenMode == 3` (`Windowed`)).
     pub start_in_fullscreen: bool,
-    /// `PlayerSettings.statusBarHidden` (`unity.status-bar-hidden` meta-data, default `true`).
-    pub status_bar_hidden: bool,
     /// `PlayerSettings.use32BitDisplayBuffer` (`unity.use-32-bit-display-buffer` meta-data, default `true`).
     pub use_32_bit_display_buffer: bool,
 }
@@ -1414,7 +1412,6 @@ impl Default for AndroidDisplayManifestConfig {
             min_aspect_ratio: None,
             render_outside_safe_area: true,
             start_in_fullscreen: true,
-            status_bar_hidden: true,
             use_32_bit_display_buffer: true,
         }
     }
@@ -1446,7 +1443,6 @@ impl AndroidDisplayManifestConfig {
             render_outside_safe_area: settings.android_render_outside_safe_area,
             start_in_fullscreen: settings.android_start_in_fullscreen
                 && settings.android_fullscreen_mode != 3,
-            status_bar_hidden: settings.status_bar_hidden,
             use_32_bit_display_buffer: settings.use_32_bit_display_buffer,
         }
     }
@@ -1640,12 +1636,7 @@ pub fn merge_manifest_strings(
                         let is_launcher = child.raw.contains("android.intent.action.MAIN")
                             && child.raw.contains("android.intent.category.LAUNCHER");
                         if is_launcher {
-                            custom_launcher_activity = Some(ensure_lib_name_meta(
-                                &child.raw,
-                                opts.screen_orientation,
-                                opts.display,
-                                opts.target_sdk,
-                            ));
+                            custom_launcher_activity = Some(child.raw);
                         } else {
                             activities.push(child.raw);
                         }
@@ -1721,18 +1712,6 @@ pub fn merge_manifest_strings(
             )
         });
     meta_data
-        .entry("unity.status-bar-hidden".to_string())
-        .or_insert_with(|| {
-            format!(
-                "<meta-data android:name=\"unity.status-bar-hidden\" android:value=\"{}\" />",
-                if opts.display.status_bar_hidden {
-                    "true"
-                } else {
-                    "false"
-                }
-            )
-        });
-    meta_data
         .entry("unity.use-32-bit-display-buffer".to_string())
         .or_insert_with(|| {
             format!(
@@ -1755,26 +1734,41 @@ pub fn merge_manifest_strings(
             });
     }
 
-    let launcher_activity = custom_launcher_activity.unwrap_or_else(|| {
-        let mut aspect_attrs = String::new();
-        if let Some(max_ratio) = opts.display.max_aspect_ratio {
-            aspect_attrs.push_str(&format!(
-                "\n    android:maxAspectRatio=\"{}\"",
-                format_aspect_ratio(max_ratio)
-            ));
-        }
-        if opts.target_sdk >= 29
-            && let Some(min_ratio) = opts.display.min_aspect_ratio
-        {
-            aspect_attrs.push_str(&format!(
-                "\n    android:minAspectRatio=\"{}\"",
-                format_aspect_ratio(min_ratio)
-            ));
-        }
-        format!(
-            r#"<activity
-    android:name="com.unity3d.player.UnityPlayerActivity"
-    android:theme="@style/UnityThemeSelector"
+    let app_has_theme = app_extra_attrs.contains_key("android:theme");
+    let launcher_activity = custom_launcher_activity
+        .map(|raw| {
+            ensure_lib_name_meta(
+                &raw,
+                opts.screen_orientation,
+                opts.display,
+                opts.target_sdk,
+                app_has_theme,
+            )
+        })
+        .unwrap_or_else(|| {
+            let mut aspect_attrs = String::new();
+            if let Some(max_ratio) = opts.display.max_aspect_ratio {
+                aspect_attrs.push_str(&format!(
+                    "\n    android:maxAspectRatio=\"{}\"",
+                    format_aspect_ratio(max_ratio)
+                ));
+            }
+            if opts.target_sdk >= 29
+                && let Some(min_ratio) = opts.display.min_aspect_ratio
+            {
+                aspect_attrs.push_str(&format!(
+                    "\n    android:minAspectRatio=\"{}\"",
+                    format_aspect_ratio(min_ratio)
+                ));
+            }
+            let theme_attr = if app_has_theme {
+                ""
+            } else {
+                "\n    android:theme=\"@style/UnityThemeSelector\""
+            };
+            format!(
+                r#"<activity
+    android:name="com.unity3d.player.UnityPlayerActivity"{theme_attr}
     android:exported="true"
     android:launchMode="singleTask"
     android:screenOrientation="{orientation}"
@@ -1786,15 +1780,16 @@ pub fn merge_manifest_strings(
         <category android:name="android.intent.category.LAUNCHER" />
     </intent-filter>
 </activity>"#,
-            orientation = opts.screen_orientation,
-            resizeable = if opts.display.resizeable_activity {
-                "true"
-            } else {
-                "false"
-            },
-            aspect_attrs = aspect_attrs,
-        )
-    });
+                theme_attr = theme_attr,
+                orientation = opts.screen_orientation,
+                resizeable = if opts.display.resizeable_activity {
+                    "true"
+                } else {
+                    "false"
+                },
+                aspect_attrs = aspect_attrs,
+            )
+        });
 
     let mut app_children = String::new();
     app_children.push_str(&indent_xml(&launcher_activity, "        "));
@@ -1870,6 +1865,7 @@ fn ensure_lib_name_meta(
     screen_orientation: &str,
     display: AndroidDisplayManifestConfig,
     target_sdk: u32,
+    app_has_theme: bool,
 ) -> String {
     let mut out = activity_xml.to_string();
     // Android 12+ (`targetSdk >= 31`) requires explicit `android:exported="true"` on activities
@@ -1884,7 +1880,7 @@ fn ensure_lib_name_meta(
             extra_attrs.push_str(" android:exported=\"true\"");
         }
         if !is_activity_alias {
-            if extract_xml_attr(&header, "android:theme").is_none() {
+            if !app_has_theme && extract_xml_attr(&header, "android:theme").is_none() {
                 extra_attrs.push_str(" android:theme=\"@style/UnityThemeSelector\"");
             }
             if extract_xml_attr(&header, "android:resizeableActivity").is_none() {
@@ -2732,13 +2728,65 @@ pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option
     }
 }
 
-/// Android 15 (API 35) `values-v35/styles.xml` emitted when `compileSdk >= 35` and non-edge-to-edge
-/// framing is required (`!render_outside_safe_area`, `!start_in_fullscreen`, or
-/// `!status_bar_hidden`), so `UnityThemeSelector` opts out of mandatory edge-to-edge enforcement
-/// and honors the configured display cutout mode + system bar framing.
+/// Returns `true` if any `values` or `values-*` directory under `res_dirs` declares `<style name="{style_name}" ...>`.
+fn res_dirs_define_style_in_any_values(res_dirs: &[PathBuf], style_name: &str) -> bool {
+    for res_dir in res_dirs {
+        let Ok(subdirs) = fs::read_dir(res_dir) else {
+            continue;
+        };
+        for subdir in subdirs.flatten() {
+            let sub_path = subdir.path();
+            if !sub_path.is_dir() {
+                continue;
+            }
+            let Some(name) = sub_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name != "values" && !name.starts_with("values-") {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&sub_path) else {
+                continue;
+            };
+            for file in files.flatten() {
+                let fp = file.path();
+                if !fp
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+                {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&fp) else {
+                    continue;
+                };
+                let clean = strip_xml_comments(raw.trim_start_matches('\u{feff}'));
+                for el in extract_xml_elements(&clean, "style") {
+                    if extract_xml_attr(opening_tag_slice(&el), "name").as_deref()
+                        == Some(style_name)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Android 15 (API 35) `values-v35/styles.xml` emitted when `compileSdk >= 35`, non-edge-to-edge
+/// framing is explicitly requested (`!render_outside_safe_area || !start_in_fullscreen`), and no
+/// project/plugin resource already defines `UnityThemeSelector`.
+///
+/// Unity 6000.0 documents that on Android 15 targeting API 35, edge-to-edge is enforced by default
+/// (whereas targeting API 34 honors `renderOutsideSafeArea` and `startInFullscreen`). Emitting
+/// `windowOptOutEdgeToEdgeEnforcement="true"` only for projects that explicitly disable
+/// `renderOutsideSafeArea` or `startInFullscreen` preserves safe-area/non-fullscreen framing when
+/// the host SDK compiles with API 35, while default projects (`renderOutsideSafeArea == true &&
+/// startInFullscreen == true`) emit no `values-v35/styles.xml` and run standard API 35 behavior.
 pub fn android_v35_safe_area_styles_xml(render_outside_safe_area: bool) -> String {
     let cutout_mode = if render_outside_safe_area {
-        "shortEdges"
+        "always"
     } else {
         "never"
     };
@@ -2767,10 +2815,18 @@ fn emit_unbound_compat_subproject(
         "unbound_compat/src/main/res/values/styles.xml",
         default_unity_android_styles_xml(),
     )?;
-    let needs_v35_opt_out = !cfg.display.render_outside_safe_area
-        || !cfg.display.start_in_fullscreen
-        || !cfg.display.status_bar_hidden;
-    if compile_sdk >= 35 && needs_v35_opt_out {
+    let needs_v35_opt_out =
+        !cfg.display.render_outside_safe_area || !cfg.display.start_in_fullscreen;
+    let mut custom_res_dirs: Vec<PathBuf> = cfg.plugins.res_dirs.clone();
+    custom_res_dirs.push(cfg.res_stage.to_path_buf());
+    for lib in &cfg.plugins.androidlibs {
+        if let Some(res_dir) = &lib.res_dir {
+            custom_res_dirs.push(res_dir.clone());
+        }
+    }
+    let has_custom_theme_selector =
+        res_dirs_define_style_in_any_values(&custom_res_dirs, "UnityThemeSelector");
+    if compile_sdk >= 35 && needs_v35_opt_out && !has_custom_theme_selector {
         sync.add_bytes(
             "unbound_compat/src/main/res/values-v35/styles.xml",
             android_v35_safe_area_styles_xml(cfg.display.render_outside_safe_area),
@@ -5852,18 +5908,19 @@ dependencies {
     fn launcher_activity_replaces_default_full_sensor_with_player_settings_orientation() {
         let activity = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="fullSensor"><intent-filter><action android:name="android.intent.action.MAIN" /></intent-filter></activity>"#;
         let display = AndroidDisplayManifestConfig::default();
-        let updated = ensure_lib_name_meta(activity, "sensorLandscape", display, 35);
+        let updated = ensure_lib_name_meta(activity, "sensorLandscape", display, 35, false);
         assert!(updated.contains("android:screenOrientation=\"sensorLandscape\""));
         assert!(!updated.contains("android:screenOrientation=\"fullSensor\""));
 
         // Explicit non-default orientation (e.g. portrait) in a project manifest is preserved.
         let explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation="portrait"></activity>"#;
-        let kept = ensure_lib_name_meta(explicit, "sensorLandscape", display, 35);
+        let kept = ensure_lib_name_meta(explicit, "sensorLandscape", display, 35, false);
         assert!(kept.contains("android:screenOrientation=\"portrait\""));
 
         // Single-quoted screenOrientation attributes are handled without duplication.
         let single_default = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation='fullSensor'></activity>"#;
-        let single_updated = ensure_lib_name_meta(single_default, "sensorLandscape", display, 35);
+        let single_updated =
+            ensure_lib_name_meta(single_default, "sensorLandscape", display, 35, false);
         assert!(single_updated.contains("android:screenOrientation='sensorLandscape'"));
         assert_eq!(
             single_updated.matches("android:screenOrientation=").count(),
@@ -5871,7 +5928,8 @@ dependencies {
         );
 
         let single_explicit = r#"<activity android:name="com.example.CustomActivity" android:screenOrientation='portrait'></activity>"#;
-        let single_kept = ensure_lib_name_meta(single_explicit, "sensorLandscape", display, 35);
+        let single_kept =
+            ensure_lib_name_meta(single_explicit, "sensorLandscape", display, 35, false);
         assert!(single_kept.contains("android:screenOrientation='portrait'"));
         assert_eq!(single_kept.matches("android:screenOrientation=").count(), 1);
     }
@@ -6274,13 +6332,14 @@ android {
         assert!(
             UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.render-outside-safearea")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.launch-fullscreen")
-                && UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.status-bar-hidden")
+                && !UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.status-bar-hidden")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("setDecorFitsSystemWindows(")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE")
                 && UNITY_PLAYER_ACTIVITY_JAVA.contains("SYSTEM_UI_FLAG_IMMERSIVE_STICKY"),
-            "UnityPlayerActivity.java must honor render-outside-safearea, launch-fullscreen, status-bar-hidden, cutout modes, and immersive sticky flags"
+            "UnityPlayerActivity.java must honor render-outside-safearea, launch-fullscreen, API 28-35 cutout modes, and immersive sticky flags"
         );
         assert!(
             UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.use-32-bit-display-buffer")
@@ -6650,11 +6709,12 @@ android {
         settings.android_render_outside_safe_area = false;
         settings.android_start_in_fullscreen = false;
         settings.android_fullscreen_mode = 1;
+        // Unity 6000.0 documents statusBarHidden as iOS-only; setting it false must NOT emit
+        // unity.status-bar-hidden on Android.
         settings.status_bar_hidden = false;
         let display_safe = AndroidDisplayManifestConfig::from_settings(&settings);
         assert!(!display_safe.render_outside_safe_area);
         assert!(!display_safe.start_in_fullscreen);
-        assert!(!display_safe.status_bar_hidden);
 
         let merged_safe = merge_manifest_strings(
             &ManifestMergeOptions {
@@ -6690,19 +6750,91 @@ android {
             "{merged_safe}"
         );
         assert!(
-            merged_safe.contains(
-                r#"<meta-data android:name="unity.status-bar-hidden" android:value="false" />"#
-            ),
-            "{merged_safe}"
+            !merged_safe.contains("unity.status-bar-hidden"),
+            "statusBarHidden is iOS-only in Unity 6000.0 and must not be emitted to Android manifest: {merged_safe}"
+        );
+
+        // Custom launcher activity inherits <application android:theme="..."> instead of being
+        // overridden with @style/UnityThemeSelector, and preserves explicit <activity android:theme>.
+        let app_theme_manifest = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application android:theme="@style/CustomAppTheme">
+    <activity android:name="com.example.CustomActivity">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"#;
+        let merged_app_theme = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: display_safe,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[app_theme_manifest.to_string()],
+        )
+        .unwrap();
+        assert!(
+            merged_app_theme.contains(r#"android:theme="@style/CustomAppTheme""#),
+            "{merged_app_theme}"
+        );
+        assert!(
+            !merged_app_theme.contains(r#"android:theme="@style/UnityThemeSelector""#),
+            "activity must inherit <application android:theme> without UnityThemeSelector override: {merged_app_theme}"
+        );
+
+        let activity_theme_manifest = r#"<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <application>
+    <activity android:name="com.example.CustomActivity" android:theme="@style/CustomActivityTheme">
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>"#;
+        let merged_activity_theme = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: display_safe,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[activity_theme_manifest.to_string()],
+        )
+        .unwrap();
+        assert!(
+            merged_activity_theme.contains(r#"android:theme="@style/CustomActivityTheme""#),
+            "{merged_activity_theme}"
+        );
+        assert!(
+            !merged_activity_theme.contains(r#"android:theme="@style/UnityThemeSelector""#),
+            "{merged_activity_theme}"
         );
 
         // Windowed androidFullscreenMode (3) forces launch-fullscreen = false even if startInFullscreen = true.
+        settings.android_render_outside_safe_area = true;
         settings.android_start_in_fullscreen = true;
         settings.android_fullscreen_mode = 3;
-        settings.status_bar_hidden = true;
         let display_windowed = AndroidDisplayManifestConfig::from_settings(&settings);
+        assert!(display_windowed.render_outside_safe_area);
         assert!(!display_windowed.start_in_fullscreen);
-        assert!(display_windowed.status_bar_hidden);
 
         // Gradle generation: renderOutsideSafeArea == false on compileSdk 35 emits values-v35/styles.xml
         // opting out of Android 15 edge-to-edge enforcement with cutout mode "never".
@@ -6779,7 +6911,87 @@ android {
             "{v35_xml}"
         );
 
-        // Control 1: renderOutsideSafeArea == true + fullscreen on compileSdk 35 prunes values-v35/styles.xml.
+        // Control 1: renderOutsideSafeArea == true && !startInFullscreen (windowed) on compileSdk 35
+        // keeps cutout mode "always" while opting out of edge-to-edge for visible navigation bars.
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &gradle_out,
+            package_name: "com.example.demo",
+            product_name: "Demo",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: display_windowed,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let v35_windowed_xml = fs::read_to_string(&v35_styles_path).unwrap();
+        assert!(
+            v35_windowed_xml.contains("android:windowOptOutEdgeToEdgeEnforcement\">true<"),
+            "{v35_windowed_xml}"
+        );
+        assert!(
+            v35_windowed_xml.contains("android:windowLayoutInDisplayCutoutMode\">always<"),
+            "{v35_windowed_xml}"
+        );
+
+        // Control 2: custom project res/values/styles.xml defining UnityThemeSelector suppresses
+        // unbound_compat values-v35/styles.xml so AGP merging never clobbers the custom theme.
+        let custom_plugin_res = dir.join("plugin-res");
+        fs::create_dir_all(custom_plugin_res.join("values")).unwrap();
+        fs::write(
+            custom_plugin_res.join("values/styles.xml"),
+            "<resources><style name=\"UnityThemeSelector\" parent=\"Theme.AppCompat.NoActionBar\" /></resources>",
+        )
+        .unwrap();
+        let mut plugins_with_theme = AndroidSdkPlugins::default();
+        plugins_with_theme.res_dirs.push(custom_plugin_res);
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &gradle_out,
+            package_name: "com.example.demo",
+            product_name: "Demo",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: safe_only,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins_with_theme,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        assert!(
+            !v35_styles_path.exists(),
+            "values-v35/styles.xml must not clobber a custom project/plugin UnityThemeSelector"
+        );
+
+        // Control 3: renderOutsideSafeArea == true + fullscreen on compileSdk 35 omits values-v35/styles.xml.
         generate_gradle_project(&GradleProjectConfig {
             out_dir: &gradle_out,
             package_name: "com.example.demo",
@@ -6811,7 +7023,7 @@ android {
             "values-v35/styles.xml must not be emitted when renderOutsideSafeArea && fullscreen are enabled"
         );
 
-        // Control 2: compileSdk 34 omits values-v35/styles.xml even when renderOutsideSafeArea == false
+        // Control 4: compileSdk 34 omits values-v35/styles.xml even when renderOutsideSafeArea == false
         // so AAPT2 does not fail on API 35-only windowOptOutEdgeToEdgeEnforcement.
         let mut toolchain_34 = toolchain;
         toolchain_34.target_sdk = 34;
