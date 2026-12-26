@@ -1607,6 +1607,17 @@ pub(crate) fn build_android_with_runtime(
         managed_facades.push(format!("facades/{name}"));
     }
 
+    // 4a3d. Drop redundant raw shader / compile-time include payloads whose metadata and headers
+    //       are already precompiled into `shaders.ushader` and `manifest.shader_headers` (after
+    //       `bake_scripted_importer_assets_cached` has finished consuming `.shadergraph` /
+    //       `.shadersubgraph` sources).
+    prune_android_redundant_staged_assets(
+        &mut packed_assets,
+        &mut asset_index,
+        &mut staged_asset_sources,
+        &shader_headers,
+    );
+
     // Schedule all finalized scenes & assets (baked `.udoc`/`.umesh`/`.utex` or raw passthrough)
     // directly into `stage_sync` — zero raw-file-then-delete disk churn.
     for (pack_rel, src_path) in &staged_asset_sources {
@@ -4647,9 +4658,6 @@ fn discover_android_scenes_and_assets(
         if scene_file_set.contains(asset_path) || !asset_path.is_file() {
             continue;
         }
-        if crate::asset_discovery::is_excluded_runtime_asset(asset_path) {
-            continue;
-        }
         let unity_path = if let Some(u) = discovered.path_to_unity.get(asset_path) {
             u.clone()
         } else if let Ok(rel) = asset_path.strip_prefix(&project.root) {
@@ -4657,7 +4665,28 @@ fn discover_android_scenes_and_assets(
         } else {
             continue;
         };
+        // `seed_project_settings` seeds `ProjectSettings/*.asset` purely to walk transitive GUID
+        // references (render pipelines, always-included shaders, icons). Runtime-essential
+        // `ProjectSettings/*.asset` files are staged directly under `ProjectSettings/` by
+        // `stage_project_settings_into_sync`, so do not duplicate all editor/project settings
+        // files under `assets/ProjectSettings/`.
+        if unity_path.starts_with("ProjectSettings/") {
+            continue;
+        }
         if crate::asset_discovery::has_native_bundle_segment(&unity_path) {
+            continue;
+        }
+        let in_streaming_assets =
+            crate::asset_discovery::is_streaming_assets_unity_path(&unity_path);
+        if in_streaming_assets {
+            if asset_path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("meta"))
+                || crate::asset_discovery::is_os_junk_file(asset_path)
+            {
+                continue;
+            }
+        } else if crate::asset_discovery::is_excluded_runtime_asset(asset_path) {
             continue;
         }
         let pack_rel = format!("assets/{unity_path}");
@@ -5561,10 +5590,114 @@ fn bake_android_yaml_documents(
     Ok(())
 }
 
+/// Removes redundant raw shader sources and compile-time shader includes from Android APK staging
+/// after host baking (`bake_scripted_importer_assets_cached`) has finished.
+///
+/// - `.shader` / `.shadergraph` entries with a resolved `shader_name` keep their `asset_index`
+///   record (used by `Shader.Find`, `Resources.Load<Shader>`, and `PackedShaderRegistry`) while
+///   omitting the raw source file, since variants are precompiled in `shaders.ushader` and
+///   ShaderLab headers live in `manifest.shader_headers`.
+/// - `.compute` entries whose `#pragma kernel` header is already recorded in `shader_headers`
+///   likewise omit their raw HLSL file while keeping their `asset_index` record.
+/// - Compile-time includes (`.cginc`, `.hlsl`, `.glslinc`, `.hlslinc`, `.shadersubgraph`) outside
+///   `StreamingAssets/` (when not baked into a `scripted` artifact) are dropped completely.
+fn prune_android_redundant_staged_assets(
+    packed_assets: &mut Vec<String>,
+    asset_index: &mut Vec<PackedAssetEntry>,
+    staged_asset_sources: &mut BTreeMap<String, PathBuf>,
+    shader_headers: &BTreeMap<String, String>,
+) {
+    let mut dropped_packs: BTreeSet<String> = BTreeSet::new();
+    let mut keep_index = Vec::with_capacity(asset_index.len());
+
+    for entry in asset_index.iter() {
+        let in_sa = crate::asset_discovery::is_streaming_assets_unity_path(&entry.unity_path);
+        if in_sa {
+            keep_index.push(true);
+            continue;
+        }
+        let ext = Path::new(&entry.unity_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+
+        if entry.kind == "shader"
+            && matches!(ext.as_str(), "shader" | "shadergraph")
+            && entry.shader_name.as_deref().is_some_and(|n| !n.is_empty())
+        {
+            dropped_packs.insert(entry.pack_path.clone());
+            keep_index.push(true);
+            continue;
+        }
+
+        if entry.kind == "compute"
+            && ext == "compute"
+            && shader_headers
+                .get(&entry.unity_path)
+                .is_some_and(|h| !h.is_empty())
+        {
+            dropped_packs.insert(entry.pack_path.clone());
+            keep_index.push(true);
+            continue;
+        }
+
+        if entry.kind != "scripted"
+            && matches!(
+                ext.as_str(),
+                "cginc" | "hlsl" | "glslinc" | "hlslinc" | "shadersubgraph"
+            )
+        {
+            dropped_packs.insert(entry.pack_path.clone());
+            keep_index.push(false);
+            continue;
+        }
+
+        keep_index.push(true);
+    }
+
+    // Also drop any unindexed compile-time shader include files outside `StreamingAssets/`.
+    for pack_rel in staged_asset_sources.keys() {
+        let unity_rel = pack_rel.strip_prefix("assets/").unwrap_or(pack_rel);
+        if crate::asset_discovery::is_streaming_assets_unity_path(unity_rel) {
+            continue;
+        }
+        let ext = Path::new(unity_rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "cginc" | "hlsl" | "glslinc" | "hlslinc" | "shadersubgraph"
+        ) {
+            dropped_packs.insert(pack_rel.clone());
+        }
+    }
+
+    if dropped_packs.is_empty() {
+        return;
+    }
+
+    let mut idx = 0usize;
+    asset_index.retain(|_| {
+        let keep = keep_index[idx];
+        idx += 1;
+        keep
+    });
+    for pack_rel in &dropped_packs {
+        staged_asset_sources.remove(pack_rel);
+    }
+    packed_assets.retain(|p| !dropped_packs.contains(p));
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AndroidTextureCompression {
     Etc2,
     Astc4x4,
+    Astc6x6,
+    Astc8x8,
+    AstcAuto,
     None,
 }
 
@@ -5572,10 +5705,13 @@ impl AndroidTextureCompression {
     fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "etc2" | "etc" => Ok(Self::Etc2),
-            "astc" | "astc4x4" | "astc_4x4" => Ok(Self::Astc4x4),
+            "astc" | "astc_auto" | "astc-auto" => Ok(Self::AstcAuto),
+            "astc4x4" | "astc_4x4" | "astc-4x4" => Ok(Self::Astc4x4),
+            "astc6x6" | "astc_6x6" | "astc-6x6" => Ok(Self::Astc6x6),
+            "astc8x8" | "astc_8x8" | "astc-8x8" => Ok(Self::Astc8x8),
             "none" | "off" | "rgba" => Ok(Self::None),
             other => bail!(
-                "unsupported Android texture compression '{other}' (expected etc2, astc, or none)"
+                "unsupported Android texture compression '{other}' (expected etc2, astc, astc4x4, astc6x6, astc8x8, or none)"
             ),
         }
     }
@@ -5584,64 +5720,91 @@ impl AndroidTextureCompression {
         match self {
             Self::Etc2 => "etc2",
             Self::Astc4x4 => "astc4x4",
+            Self::Astc6x6 => "astc6x6",
+            Self::Astc8x8 => "astc8x8",
+            Self::AstcAuto => "astc",
             Self::None => "none",
         }
     }
 }
 
-struct ParsedAndroidTextureMeta {
-    uncompressed: bool,
+/// Parsed Android `TextureImporter` metadata controlling downscaling, NPOT scaling, opacity,
+/// block format selection, and host import routing.
+#[derive(Debug, Clone)]
+struct AndroidTextureMeta {
+    settings: unbound_assets::texture::TextureSettings,
+    has_meta: bool,
     dilate: bool,
-    max_size: Option<u32>,
     requires_host_import: bool,
-    sampler: (u32, u32, u32, u32),
 }
 
-/// Parses `<asset>.meta` bytes once to extract compression flags, layered/lightmap host-import
-/// requirement, and sampler state for Android texture baking.
-fn parse_android_texture_meta_bytes(meta_bytes: &[u8]) -> ParsedAndroidTextureMeta {
-    let default = ParsedAndroidTextureMeta {
-        uncompressed: false,
-        dilate: false,
-        max_size: None,
-        requires_host_import: false,
-        sampler: (0, 0, 0, 1),
-    };
-    if meta_bytes.is_empty() {
-        return default;
+impl AndroidTextureMeta {
+    fn from_meta_bytes(meta_bytes: &[u8]) -> Self {
+        let parsed = if meta_bytes.is_empty() {
+            None
+        } else {
+            std::str::from_utf8(meta_bytes)
+                .ok()
+                .and_then(|text| unbound_yaml::parse_meta_value(text).ok())
+        };
+        let has_meta = parsed.is_some();
+        let val = parsed.unwrap_or(unbound_yaml::Value::Null);
+        let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
+        let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
+        let requires_host_import = settings.shape
+            != unbound_assets::texture::TextureShape::Texture2D
+            || matches!(
+                settings.texture_type,
+                unbound_assets::texture::TextureType::Lightmap
+                    | unbound_assets::texture::TextureType::Shadowmask
+                    | unbound_assets::texture::TextureType::DirectionalLightmap
+                    | unbound_assets::texture::TextureType::Cookie
+                    | unbound_assets::texture::TextureType::SingleChannel
+            )
+            || (settings.texture_type == unbound_assets::texture::TextureType::NormalMap
+                && (settings.normal_from_height.is_some() || settings.flip_green))
+            || settings.alpha_source == unbound_assets::texture::AlphaSource::FromGrayScale
+            || settings.remove_matte;
+        Self {
+            settings,
+            has_meta,
+            dilate,
+            requires_host_import,
+        }
     }
-    let Ok(text) = std::str::from_utf8(meta_bytes) else {
-        return default;
-    };
-    let Ok(val) = unbound_yaml::parse_meta_value(text) else {
-        return default;
-    };
-    let settings = unbound_assets::texture::TextureSettings::read(&val, "Android");
-    let dilate = settings.alpha_is_transparency && settings.format_alpha != Some(false);
-    // Apply Android `maxTextureSize` downscaling to all 2D textures (including Sprite textures,
-    // matching `ANDROID_TEXTURE_META_POLICY.scale_sprites_to_imported_dims = true`).
-    let max_size = (settings.max_size >= 16).then_some(settings.max_size);
-    let requires_host_import = val.get("TextureImporter").is_some_and(|imp| {
-        let shape = imp
-            .get("textureShape")
-            .and_then(|v| v.as_i64())
-            .unwrap_or(1);
-        let tex_type = imp.get("textureType").and_then(|v| v.as_i64()).unwrap_or(0);
-        // 2 = Cube, 4 = Texture2DArray, 8 = Texture3D; textureType 6 = Lightmap (requires host
-        // radiance encoding into DoubleLDR / RGBM / Rgba16F matching the build target's shaders).
-        matches!(shape, 2 | 4 | 8) || tex_type == 6
-    });
-    ParsedAndroidTextureMeta {
-        uncompressed: settings.uncompressed,
-        dilate,
-        max_size,
-        requires_host_import,
-        sampler: (
-            settings.wrap_u as u32,
-            settings.wrap_v as u32,
-            settings.wrap_w as u32,
-            settings.filter as u32,
-        ),
+
+    #[cfg(test)]
+    fn read(source_path: &Path) -> Self {
+        let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
+        let meta_bytes = fs::read(&meta_path).unwrap_or_default();
+        Self::from_meta_bytes(&meta_bytes)
+    }
+
+    /// True when Unity's Android import contract discards alpha (normal maps encoded XYZ via
+    /// `NORMALMAP_PLAIN`, `AlphaSource::None`, or explicit alpha-less target formats like
+    /// `ETC2_RGB`/`RGB24`).
+    fn force_opaque(&self) -> bool {
+        self.settings.texture_type == unbound_assets::texture::TextureType::NormalMap
+            || self.settings.alpha_source == unbound_assets::texture::AlphaSource::None
+            || self.settings.format_alpha == Some(false)
+    }
+
+    /// True for non-color / baked textures (normal maps, lightmaps, shadowmasks, cookies, single
+    /// channel) that should always be packed as `.utex` rather than leaking raw `.png` payloads.
+    fn is_baked_or_data_texture(&self) -> bool {
+        matches!(
+            self.settings.texture_type,
+            unbound_assets::texture::TextureType::NormalMap
+                | unbound_assets::texture::TextureType::Lightmap
+                | unbound_assets::texture::TextureType::Shadowmask
+                | unbound_assets::texture::TextureType::DirectionalLightmap
+                | unbound_assets::texture::TextureType::Cookie
+                | unbound_assets::texture::TextureType::SingleChannel
+        )
+    }
+
+    fn effective_max_size(&self) -> Option<u32> {
+        (self.has_meta && self.settings.max_size >= 16).then_some(self.settings.max_size)
     }
 }
 
@@ -5649,10 +5812,136 @@ fn parse_android_texture_meta_bytes(meta_bytes: &[u8]) -> ParsedAndroidTextureMe
 /// `TextureImporter` `.meta` parser in `unbound_assets::texture::TextureSettings`.
 #[cfg(test)]
 fn texture_meta_compression_flags(source_path: &Path) -> (bool, bool, Option<u32>) {
-    let meta_path = PathBuf::from(format!("{}.meta", source_path.display()));
-    let meta_bytes = fs::read(&meta_path).unwrap_or_default();
-    let parsed = parse_android_texture_meta_bytes(&meta_bytes);
-    (parsed.uncompressed, parsed.dilate, parsed.max_size)
+    let meta = AndroidTextureMeta::read(source_path);
+    if !meta.has_meta {
+        return (false, false, None);
+    }
+    (
+        meta.settings.uncompressed,
+        meta.dilate,
+        meta.effective_max_size(),
+    )
+}
+
+/// Selects a GPU-uploadable Android block-compressed `.utex` format for `(width, height)`,
+/// guaranteeing `width % block_dim == 0 && height % block_dim == 0` so `unbound-render`'s
+/// `can_upload_blocks` uploads native GPU blocks without falling back to uncompressed RGBA8.
+fn select_android_block_format(
+    mode: AndroidTextureCompression,
+    width: u32,
+    height: u32,
+    opaque: bool,
+    explicit_format: Option<i64>,
+    compression_tier: i32,
+    texture_type: unbound_assets::texture::TextureType,
+) -> Option<unbound_bundle::utex::UtexFormat> {
+    use unbound_bundle::utex::UtexFormat;
+
+    let aligned = |bd: u32| width >= 16 && height >= 16 && width % bd == 0 && height % bd == 0;
+    match mode {
+        AndroidTextureCompression::None => None,
+        AndroidTextureCompression::Etc2 => {
+            if !aligned(4) {
+                return None;
+            }
+            match explicit_format {
+                Some(34 | 45) => Some(UtexFormat::Etc2Rgb8),
+                Some(47) if texture_type != unbound_assets::texture::TextureType::NormalMap => {
+                    Some(UtexFormat::Etc2Rgba8)
+                }
+                _ if opaque => Some(UtexFormat::Etc2Rgb8),
+                _ => Some(UtexFormat::Etc2Rgba8),
+            }
+        }
+        AndroidTextureCompression::Astc4x4 => aligned(4).then_some(UtexFormat::Astc4x4),
+        AndroidTextureCompression::Astc6x6 => {
+            if aligned(6) {
+                Some(UtexFormat::Astc6x6)
+            } else if aligned(4) {
+                Some(UtexFormat::Astc4x4)
+            } else {
+                None
+            }
+        }
+        AndroidTextureCompression::Astc8x8 => {
+            if aligned(8) {
+                Some(UtexFormat::Astc8x8)
+            } else if aligned(4) {
+                Some(UtexFormat::Astc4x4)
+            } else {
+                None
+            }
+        }
+        AndroidTextureCompression::AstcAuto => {
+            // Honor explicit Android `.meta` block formats when GPU-block-aligned.
+            match explicit_format {
+                Some(48 | 54) if aligned(4) => return Some(UtexFormat::Astc4x4),
+                Some(50 | 56) if aligned(6) => return Some(UtexFormat::Astc6x6),
+                Some(51 | 57) if aligned(8) => return Some(UtexFormat::Astc8x8),
+                Some(34 | 45) if aligned(4) => return Some(UtexFormat::Etc2Rgb8),
+                Some(47) if aligned(4) => return Some(UtexFormat::Etc2Rgba8),
+                _ => {}
+            }
+            let is_normal_map = texture_type == unbound_assets::texture::TextureType::NormalMap;
+            match compression_tier {
+                // High Quality: preserve fine detail at 4x4 (8 bpp).
+                2 => aligned(4).then_some(UtexFormat::Astc4x4),
+                // Low Quality: prefer compact 8x8 (2 bpp) -> 6x6 (3.56 bpp) -> 4x4.
+                3 => {
+                    if aligned(8) {
+                        Some(UtexFormat::Astc8x8)
+                    } else if aligned(6) {
+                        Some(UtexFormat::Astc6x6)
+                    } else if aligned(4) {
+                        Some(UtexFormat::Astc4x4)
+                    } else {
+                        None
+                    }
+                }
+                // Normal Quality: 6x6 when 6-aligned, else 8x8 for non-normal textures on POT
+                // sizes (4x VRAM savings vs 4x4 while staying GPU-uploadable), else 4x4.
+                _ => {
+                    if aligned(6) {
+                        Some(UtexFormat::Astc6x6)
+                    } else if !is_normal_map && aligned(8) {
+                        Some(UtexFormat::Astc8x8)
+                    } else if aligned(4) {
+                        Some(UtexFormat::Astc4x4)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format.
+fn compress_android_block_slice(
+    fmt: unbound_bundle::utex::UtexFormat,
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    compression_quality: i32,
+) -> Vec<u8> {
+    use unbound_bundle::utex::UtexFormat;
+    match fmt {
+        UtexFormat::Etc2Rgb8 => unbound_assets::texture::compress_etc2_rgb8(rgba, width, height),
+        UtexFormat::Etc2Rgba8 => unbound_assets::texture::compress_etc2_rgba8(rgba, width, height),
+        UtexFormat::Astc4x4 => {
+            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 4, compression_quality)
+                .unwrap_or_else(|| unbound_assets::texture::compress_astc_4x4(rgba, width, height))
+        }
+        UtexFormat::Astc6x6 => {
+            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 6, compression_quality)
+                .unwrap_or_else(|| rgba.to_vec())
+        }
+        UtexFormat::Astc8x8 => {
+            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 8, compression_quality)
+                .unwrap_or_else(|| rgba.to_vec())
+        }
+        _ => rgba.to_vec(),
+    }
 }
 
 fn resized_image_pack_path(old_pack_path: &str, target_ext: &str) -> String {
@@ -5735,12 +6024,19 @@ fn encode_resized_jpeg_opaque(rgba: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
 }
 
 /// Host-compresses and downscales eligible packed Android textures:
-/// - 4×4-aligned, >= 16×16, non-StreamingAssets, non-uncompressed textures are encoded into `.utex`
-///   ETC2 or ASTC 4×4 containers (after applying Android `maxTextureSize` downscaling).
-/// - Oversized textures (`max(w, h) > maxTextureSize`) whose downscaled dimensions are non-4×4,
-///   `< 16`, marked `uncompressed`, or built with `--texture-compression none` are downscaled to
-///   exact `fit_max_size` dimensions and cached as compact PNG/JPEG files so both APK size and
-///   GPU VRAM shrink while keeping sprite UVs pixel-exact.
+/// - Applies Android `nPOTScale` (for non-UI textures) and `maxTextureSize` downscaling for all 2D
+///   textures, matching `ANDROID_TEXTURE_META_POLICY.scale_sprites_to_imported_dims = true` so
+///   9-slice sprites stay pixel-aligned while NPOT normal maps and diffuse textures become
+///   power-of-two block-compressible textures.
+/// - Encodes eligible non-readable, non-uncompressed textures into GPU-aligned ETC2 (`Etc2Rgb8`
+///   4 bpp for opaque/normal maps/`AlphaSource::None`, `Etc2Rgba8` 8 bpp for alpha) or ASTC
+///   (`Astc4x4`/`Astc6x6`/`Astc8x8`) `.utex` containers wrapped with LZ4 `UTZ1` envelopes whenever
+///   compression shrinks the payload.
+/// - Packs baked/data textures (normal maps, lightmaps, shadowmasks, cookies, single-channel) and
+///   large non-JPEG uncompressed/`isReadable`/non-4×4 textures (>= 256 KiB or >= 512 px) into
+///   lossless `UTZ1`-wrapped `Rgba8` `.utex` so oversized raw `.png` files never leak into the APK
+///   or stall on-device PNG decoding.
+/// - Small downscaled non-block-aligned / uncompressed sprites stay compact `.resized.png`/`.resized.jpg`.
 ///
 /// Results (including negative `.skip` markers) are cached by content hash under
 /// `<project-data>/android-tex-cache/`.
@@ -5755,8 +6051,10 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 19;
-    const SKIP_MARKER: &[u8] = b"v19-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 20;
+    const SKIP_MARKER: &[u8] = b"v20-skip";
+    const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
+    const LARGE_RAW_TEXTURE_DIM: u32 = 512;
     let lighting = project.settings.lighting_encodings("Android");
     let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
     let measured_import_encoders =
@@ -5776,14 +6074,16 @@ fn compress_android_textures_incremental(
         old_pack_path: String,
         source_path: PathBuf,
         ext_lower: String,
-        srgb: bool,
+        srgb: Option<bool>,
         is_cubemap: bool,
         ext_requires_host_decode: bool,
     }
 
     let mut candidates = Vec::new();
     for (idx, entry) in asset_index.iter().enumerate() {
-        if entry.kind != "texture" || entry.unity_path.starts_with("Assets/StreamingAssets/") {
+        if entry.kind != "texture"
+            || crate::asset_discovery::is_streaming_assets_unity_path(&entry.unity_path)
+        {
             continue;
         }
         let ext_lower = Path::new(&entry.unity_path)
@@ -5804,7 +6104,7 @@ fn compress_android_textures_incremental(
         if !source_path.is_file() {
             continue;
         }
-        let srgb = entry.texture.as_ref().map(|t| t.srgb).unwrap_or(true);
+        let srgb = entry.texture.as_ref().map(|t| t.srgb);
         let is_cubemap = entry.texture.as_ref().is_some_and(|t| t.is_cubemap);
         candidates.push(TexCandidate {
             index: idx,
@@ -5840,42 +6140,200 @@ fn compress_android_textures_incremental(
         old_pack_path: String,
         source_path: PathBuf,
         srgb: bool,
-        dilate: bool,
-        max_size: Option<u32>,
-        uncompressed: bool,
+        meta: AndroidTextureMeta,
     }
+
+    let encode_via_importer = |job: &TexJob,
+                               source_bytes: &[u8],
+                               meta_bytes: &[u8],
+                               encoded_stats: &mut Option<(u64, u64)>|
+     -> Option<EncodedTex> {
+        let meta_val = std::str::from_utf8(meta_bytes)
+            .ok()
+            .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
+            .unwrap_or(unbound_yaml::Value::Null);
+        let mut settings = unbound_assets::texture::TextureSettings::read(&meta_val, "Android");
+        settings.uncompressed = true;
+        let is_layered_shape = settings.shape != unbound_assets::texture::TextureShape::Texture2D;
+        if !is_layered_shape {
+            settings.mipmaps = false;
+        }
+        settings.normal_maps_xyz = true;
+        settings.gamma_hdr = settings.resolve_gamma_hdr(gamma, measured_import_encoders);
+        settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
+        if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
+            settings.npot_scale = unbound_assets::texture::NpotScale::None;
+        }
+        let mut imported = match unbound_assets::texture::import_texture(
+            &job.source_path,
+            source_bytes,
+            &meta_val,
+            settings,
+        ) {
+            Ok(img) => img,
+            Err(err) => {
+                tracing::warn!(
+                    "Android .utex import failed for {}: {err:#}",
+                    job.source_path.display()
+                );
+                return None;
+            }
+        };
+        unbound_assets::texture::encode_lighting(&mut imported);
+        let top = imported.mips.first()?;
+        let tw = top.width.max(1);
+        let th = top.height.max(1);
+        let (dim, layer_count, mip_count, flat_subs) =
+            match flatten_imported_subresources(&imported) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(
+                        "Android .utex subresource layout failed for {}: {err:#}",
+                        job.source_path.display()
+                    );
+                    return None;
+                }
+            };
+        let wrap_u = imported.wrap_u as u32;
+        let wrap_v = imported.wrap_v as u32;
+        let wrap_w = imported.wrap_w as u32;
+        let filter_mode = imported.filter as u32;
+
+        if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
+            // Preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3 + UTZ1).
+            match encode_hdr_subresources_rgba16f(
+                dim,
+                tw,
+                th,
+                layer_count,
+                mip_count,
+                wrap_u,
+                wrap_v,
+                wrap_w,
+                filter_mode,
+                &flat_subs,
+            ) {
+                Ok((b, _)) => {
+                    let packed = unbound_bundle::utex::compress_envelope(b);
+                    let rgba_len = (tw as usize) * (th as usize) * 8 * (layer_count as usize);
+                    let packed_len = packed.len();
+                    *encoded_stats = Some((rgba_len as u64, packed_len as u64));
+                    total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                    total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
+                    Some(EncodedTex::Utex(packed))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Android HDR .utex encode failed for {}: {err:#}",
+                        job.source_path.display()
+                    );
+                    None
+                }
+            }
+        } else {
+            let opaque = job.meta.force_opaque() || is_all_subresources_opaque(&flat_subs);
+            let target_fmt = if dim != UtexDimension::Tex3D
+                && !job.meta.settings.uncompressed
+                && !imported.is_readable
+            {
+                select_android_block_format(
+                    mode,
+                    tw,
+                    th,
+                    opaque,
+                    job.meta.settings.explicit_format,
+                    job.meta.settings.compression,
+                    job.meta.settings.texture_type,
+                )
+            } else {
+                None
+            };
+            let (fmt, subs): (UtexFormat, Vec<(u32, u32, Vec<u8>)>) =
+                if let Some(target_fmt) = target_fmt {
+                    let mut out_subs = Vec::with_capacity(flat_subs.len());
+                    for &(mw, mh, _level_idx, slice_data) in &flat_subs {
+                        let data = compress_android_block_slice(
+                            target_fmt,
+                            slice_data,
+                            mw,
+                            mh,
+                            job.meta.settings.compression_quality,
+                        );
+                        out_subs.push((mw, mh, data));
+                    }
+                    (target_fmt, out_subs)
+                } else {
+                    let out_subs = flat_subs
+                        .iter()
+                        .map(|&(mw, mh, _, d)| (mw, mh, d.to_vec()))
+                        .collect();
+                    (UtexFormat::Rgba8, out_subs)
+                };
+            match unbound_bundle::utex::encode_layered(
+                fmt,
+                imported.srgb,
+                dim,
+                tw,
+                th,
+                layer_count,
+                mip_count,
+                wrap_u,
+                wrap_v,
+                wrap_w,
+                filter_mode,
+                &subs,
+            ) {
+                Ok(b) => {
+                    let packed = unbound_bundle::utex::compress_envelope(b);
+                    let packed_len = packed.len();
+                    let rgba_len = (tw as usize) * (th as usize) * 4 * (layer_count as usize);
+                    *encoded_stats = Some((rgba_len as u64, packed_len as u64));
+                    total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                    total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
+                    Some(EncodedTex::Utex(packed))
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Android layered .utex encode failed for {}: {err:#}",
+                        job.source_path.display()
+                    );
+                    None
+                }
+            }
+        }
+    };
 
     let results: Vec<Option<(usize, String, String, PathBuf, bool)>> = candidates
         .into_par_iter()
         .map(|cand| {
-            // Read `.meta` once and parse once inside the parallel worker (instead of 3× sequential
-            // reads/parses + 2× `has_psd_magic` opens).
+            // Read `.meta` once and parse once inside the parallel worker (instead of sequential
+            // reads/parses + duplicate `has_psd_magic` opens).
             let meta_bytes = fs::read(PathBuf::from(format!(
                 "{}.meta",
                 cand.source_path.display()
             )))
             .unwrap_or_default();
-            let parsed_meta = parse_android_texture_meta_bytes(&meta_bytes);
+            let meta = AndroidTextureMeta::from_meta_bytes(&meta_bytes);
             let use_importer = cand.ext_requires_host_decode
                 || cand.is_cubemap
-                || parsed_meta.requires_host_import
+                || meta.requires_host_import
                 || has_psd_magic(&cand.source_path);
-            if !use_importer
-                && parsed_meta.max_size.is_none()
-                && (mode == AndroidTextureCompression::None || parsed_meta.uncompressed)
-            {
-                return None;
-            }
+            let srgb = cand.srgb.unwrap_or(meta.settings.srgb);
             let job = TexJob {
                 index: cand.index,
                 old_pack_path: cand.old_pack_path,
                 source_path: cand.source_path,
-                srgb: cand.srgb,
-                dilate: parsed_meta.dilate,
-                max_size: parsed_meta.max_size,
-                uncompressed: parsed_meta.uncompressed,
+                srgb,
+                meta,
             };
             let source_hash = android_incremental::hash_file_blake3(&job.source_path).ok()?;
+            let explicit_fmt_tag = job
+                .meta
+                .settings
+                .explicit_format
+                .unwrap_or(-1)
+                .clamp(-1, 254) as i16;
+            let explicit_fmt_bytes = explicit_fmt_tag.to_le_bytes();
             let hash_hex = android_tex_cache_key(
                 ANDROID_UTEX_CACHE_VERSION,
                 u32::from(UTEX_FORMAT_VERSION),
@@ -5885,15 +6343,24 @@ fn compress_android_textures_incremental(
                 &cand.ext_lower,
                 &[
                     u8::from(job.srgb),
-                    u8::from(job.dilate),
-                    u8::from(job.uncompressed),
+                    u8::from(job.meta.dilate),
+                    u8::from(job.meta.settings.uncompressed),
+                    u8::from(job.meta.settings.is_readable),
                     u8::from(use_importer),
                     u8::from(gamma),
                     u8::from(measured_import_encoders),
                     hdr_encoding_tag(lighting.lightmap),
                     hdr_encoding_tag(lighting.cubemap),
+                    job.meta.settings.npot_scale as u8,
+                    job.meta.settings.texture_type as u8,
+                    job.meta.settings.alpha_source as u8,
+                    u8::from(job.meta.force_opaque()),
+                    job.meta.settings.compression.clamp(0, 255) as u8,
+                    job.meta.settings.compression_quality.clamp(0, 100) as u8,
+                    explicit_fmt_bytes[0],
+                    explicit_fmt_bytes[1],
                 ],
-                job.max_size.unwrap_or(0),
+                job.meta.effective_max_size().unwrap_or(0),
                 &source_hash,
                 &meta_bytes,
             );
@@ -5980,277 +6447,201 @@ fn compress_android_textures_incremental(
             let mut encoded_stats: Option<(u64, u64)> = None;
             let maybe_encoded: Option<EncodedTex> = (|| {
                 if use_importer {
-                    let meta_val = std::str::from_utf8(&meta_bytes)
-                        .ok()
-                        .and_then(|t| unbound_yaml::parse_meta_value(t).ok())
-                        .unwrap_or(unbound_yaml::Value::Null);
-                    let mut settings =
-                        unbound_assets::texture::TextureSettings::read(&meta_val, "Android");
-                    settings.uncompressed = true;
-                    let is_layered_shape =
-                        settings.shape != unbound_assets::texture::TextureShape::Texture2D;
-                    if !is_layered_shape {
-                        settings.mipmaps = false;
-                    }
-                    settings.normal_maps_xyz = true;
-                    settings.gamma_hdr =
-                        settings.resolve_gamma_hdr(gamma, measured_import_encoders);
-                    settings.hdr_encoding = settings.resolve_hdr_encoding(lighting);
-                    if settings.texture_type == unbound_assets::texture::TextureType::Sprite {
-                        settings.npot_scale = unbound_assets::texture::NpotScale::None;
-                    }
-                    let mut imported = match unbound_assets::texture::import_texture(
-                        &job.source_path,
+                    return encode_via_importer(
+                        &job,
                         &source_bytes,
-                        &meta_val,
-                        settings,
-                    ) {
-                        Ok(img) => img,
-                        Err(err) => {
-                            tracing::warn!(
-                                "Android .utex import failed for {}: {err:#}",
-                                job.source_path.display()
-                            );
-                            return None;
-                        }
-                    };
-                    unbound_assets::texture::encode_lighting(&mut imported);
-                    let top = imported.mips.first()?;
-                    let tw = top.width.max(1);
-                    let th = top.height.max(1);
-                    let (dim, layer_count, mip_count, flat_subs) =
-                        match flatten_imported_subresources(&imported) {
-                            Ok(v) => v,
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Android .utex subresource layout failed for {}: {err:#}",
-                                    job.source_path.display()
-                                );
-                                return None;
-                            }
-                        };
-                    let wrap_u = imported.wrap_u as u32;
-                    let wrap_v = imported.wrap_v as u32;
-                    let wrap_w = imported.wrap_w as u32;
-                    let filter_mode = imported.filter as u32;
+                        &meta_bytes,
+                        &mut encoded_stats,
+                    );
+                }
 
-                    if imported.format == unbound_assets::texture::TextureFormat::Rgba32F {
-                        // Preserve unclamped HDR radiance (> 1.0) in compact RGBA16F (.utex v3).
-                        match encode_hdr_subresources_rgba16f(
-                            dim,
-                            tw,
-                            th,
-                            layer_count,
-                            mip_count,
-                            wrap_u,
-                            wrap_v,
-                            wrap_w,
-                            filter_mode,
-                            &flat_subs,
-                        ) {
-                            Ok((b, total_bytes)) => {
-                                total_rgba_bytes.fetch_add(
-                                    (tw as usize) * (th as usize) * 8 * (layer_count as usize),
-                                    Ordering::Relaxed,
-                                );
-                                total_compressed_bytes.fetch_add(total_bytes, Ordering::Relaxed);
-                                Some(EncodedTex::Utex(b))
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Android HDR .utex encode failed for {}: {err:#}",
-                                    job.source_path.display()
-                                );
-                                return None;
-                            }
-                        }
-                    } else {
-                        let opaque = is_all_subresources_opaque(&flat_subs);
-                        let can_block_compress = dim != UtexDimension::Tex3D
-                            && mode != AndroidTextureCompression::None
-                            && !job.uncompressed
-                            && !imported.is_readable
-                            && tw >= 16
-                            && th >= 16
-                            && tw % 4 == 0
-                            && th % 4 == 0;
-                        let (fmt, subs): (UtexFormat, Vec<(u32, u32, Vec<u8>)>) =
-                            if can_block_compress {
-                                let target_fmt = match mode {
-                                    AndroidTextureCompression::Etc2 => {
-                                        if opaque {
-                                            UtexFormat::Etc2Rgb8
-                                        } else {
-                                            UtexFormat::Etc2Rgba8
-                                        }
-                                    }
-                                    AndroidTextureCompression::Astc4x4 => UtexFormat::Astc4x4,
-                                    AndroidTextureCompression::None => UtexFormat::Rgba8,
-                                };
-                                let mut out_subs = Vec::with_capacity(flat_subs.len());
-                                for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                                    let data = match target_fmt {
-                                        UtexFormat::Etc2Rgb8 => {
-                                            unbound_assets::texture::compress_etc2_rgb8(
-                                                slice_data, mw, mh,
-                                            )
-                                        }
-                                        UtexFormat::Etc2Rgba8 => {
-                                            unbound_assets::texture::compress_etc2_rgba8(
-                                                slice_data, mw, mh,
-                                            )
-                                        }
-                                        UtexFormat::Astc4x4 => {
-                                            unbound_assets::texture::compress_astc_4x4(
-                                                slice_data, mw, mh,
-                                            )
-                                        }
-                                        _ => slice_data.to_vec(),
-                                    };
-                                    out_subs.push((mw, mh, data));
-                                }
-                                (target_fmt, out_subs)
-                            } else {
-                                let out_subs = flat_subs
-                                    .iter()
-                                    .map(|&(mw, mh, _, d)| (mw, mh, d.to_vec()))
-                                    .collect();
-                                (UtexFormat::Rgba8, out_subs)
-                            };
-                        let packed_len: usize = subs.iter().map(|s| s.2.len()).sum();
-                        let rgba_len = (tw as usize) * (th as usize) * 4 * (layer_count as usize);
-                        encoded_stats = Some((rgba_len as u64, packed_len as u64));
-                        total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
-                        total_compressed_bytes.fetch_add(packed_len, Ordering::Relaxed);
-                        match unbound_bundle::utex::encode_layered(
-                            fmt,
-                            imported.srgb,
-                            dim,
-                            tw,
-                            th,
-                            layer_count,
-                            mip_count,
-                            wrap_u,
-                            wrap_v,
-                            wrap_w,
-                            filter_mode,
-                            &subs,
-                        ) {
-                            Ok(b) => Some(EncodedTex::Utex(b)),
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Android layered .utex encode failed for {}: {err:#}",
-                                    job.source_path.display()
-                                );
-                                return None;
-                            }
-                        }
-                    }
-                } else {
-                    let mut decoded =
-                        unbound_assets::image_io::decode_for_path(&job.source_path, &source_bytes)
-                            .ok()?;
-                    let (mut w, mut h) = (decoded.width, decoded.height);
-                    let resize_target = if let Some(max_size) = job.max_size
+                let Ok(mut decoded) =
+                    unbound_assets::image_io::decode_for_path(&job.source_path, &source_bytes)
+                else {
+                    // Fallback to full `TextureImporter` decode for exotic PNG/TIFF/TGA encodings
+                    // (e.g. 24-bit TGA with attribute bits) so valid textures never silently leak.
+                    return encode_via_importer(
+                        &job,
+                        &source_bytes,
+                        &meta_bytes,
+                        &mut encoded_stats,
+                    );
+                };
+                let (mut w, mut h) = (decoded.width, decoded.height);
+                // Apply Unity's `imported_2d_dimensions` (`nPOTScale` + `maxTextureSize`) for all
+                // >= 16×16 or oversized 2D textures. Tiny (< 16×16) textures within `maxTextureSize`
+                // are left untouched so small icons skip cleanly.
+                let (final_w, final_h) = if w < 16 || h < 16 {
+                    if let Some(max_size) = job.meta.effective_max_size()
                         && w.max(h) > max_size
                     {
-                        Some(unbound_assets::texture::fit_max_size(w, h, max_size))
+                        unbound_assets::texture::fit_max_size(w, h, max_size)
+                    } else {
+                        (w, h)
+                    }
+                } else {
+                    unbound_assets::texture::imported_2d_dimensions(w, h, &job.meta.settings)
+                };
+                let resize_target = ((final_w, final_h) != (w, h)).then_some((final_w, final_h));
+                let force_opaque = job.meta.force_opaque();
+                let mut opaque = force_opaque
+                    || decoded.jpeg
+                    || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
+                if force_opaque {
+                    for px in decoded.rgba.chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                let target_block_fmt =
+                    if !job.meta.settings.uncompressed && !job.meta.settings.is_readable {
+                        select_android_block_format(
+                            mode,
+                            final_w,
+                            final_h,
+                            opaque,
+                            job.meta.settings.explicit_format,
+                            job.meta.settings.compression,
+                            job.meta.settings.texture_type,
+                        )
                     } else {
                         None
                     };
-                    let (final_w, final_h) = resize_target.unwrap_or((w, h));
-                    let can_block_compress = mode != AndroidTextureCompression::None
-                        && !job.uncompressed
-                        && final_w >= 16
-                        && final_h >= 16
-                        && final_w % 4 == 0
-                        && final_h % 4 == 0;
-                    if !can_block_compress && resize_target.is_none() {
-                        return None;
+                let is_oversized_raw = source_bytes.len() >= LARGE_RAW_TEXTURE_BYTES
+                    || final_w.max(final_h) >= LARGE_RAW_TEXTURE_DIM;
+                let pack_uncompressed_utex = target_block_fmt.is_none()
+                    && !decoded.jpeg
+                    && final_w >= 16
+                    && final_h >= 16
+                    && (job.meta.is_baked_or_data_texture() || is_oversized_raw);
+                if target_block_fmt.is_none() && !pack_uncompressed_utex && resize_target.is_none()
+                {
+                    return None;
+                }
+                if !opaque && job.meta.dilate {
+                    // Dilate transparent texel RGB into alpha == 0 pixels before downscaling and
+                    // block compression (matching Unity's alphaIsTransparency importer order) so
+                    // resampling, bilinear filtering, and 4×4 ETC2/ASTC blocks do not bleed dark
+                    // halos around transparent edges.
+                    unbound_assets::texture::dilate_rgba8(
+                        &mut decoded.rgba,
+                        w as usize,
+                        h as usize,
+                        false,
+                    );
+                }
+                if let Some((rw, rh)) = resize_target {
+                    decoded.rgba =
+                        unbound_assets::texture::resize_pixels(w, h, &decoded.rgba, rw, rh);
+                    w = rw;
+                    h = rh;
+                    if force_opaque {
+                        for px in decoded.rgba.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
                     }
-                    let opaque = decoded.jpeg || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
-                    if !opaque && job.dilate {
-                        // Dilate transparent texel RGB into alpha == 0 pixels before downscaling and
-                        // block compression (matching Unity's alphaIsTransparency importer order) so
-                        // resampling, bilinear filtering, and 4×4 ETC2/ASTC blocks do not bleed dark
-                        // halos around transparent edges.
-                        unbound_assets::texture::dilate_rgba8(
-                            &mut decoded.rgba,
-                            w as usize,
-                            h as usize,
-                            false,
-                        );
-                    }
-                    if let Some((rw, rh)) = resize_target {
-                        decoded.rgba =
-                            unbound_assets::texture::resize_pixels(w, h, &decoded.rgba, rw, rh);
-                        w = rw;
-                        h = rh;
-                    }
-                    let opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
-                    let rgba = decoded.rgba;
-                    if can_block_compress {
-                        let (fmt, blocks) = match mode {
-                            AndroidTextureCompression::Etc2 => {
-                                if opaque {
-                                    (
-                                        UtexFormat::Etc2Rgb8,
-                                        unbound_assets::texture::compress_etc2_rgb8(&rgba, w, h),
-                                    )
-                                } else {
-                                    (
-                                        UtexFormat::Etc2Rgba8,
-                                        unbound_assets::texture::compress_etc2_rgba8(&rgba, w, h),
-                                    )
-                                }
-                            }
-                            AndroidTextureCompression::Astc4x4 => (
-                                UtexFormat::Astc4x4,
-                                unbound_assets::texture::compress_astc_4x4(&rgba, w, h),
-                            ),
-                            AndroidTextureCompression::None => return None,
-                        };
-                        let (wrap_u, wrap_v, wrap_w, filter_mode) = parsed_meta.sampler;
-                        let rgba_len = (w as usize) * (h as usize) * 4;
-                        let comp_len = blocks.len();
-                        encoded_stats = Some((rgba_len as u64, comp_len as u64));
-                        total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
-                        total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
-                        match unbound_bundle::utex::encode_layered(
-                            fmt,
-                            job.srgb,
-                            UtexDimension::Tex2D,
+                }
+                opaque = opaque || decoded.rgba.chunks_exact(4).all(|p| p[3] == 255);
+                let target_block_fmt =
+                    if !job.meta.settings.uncompressed && !job.meta.settings.is_readable {
+                        select_android_block_format(
+                            mode,
                             w,
                             h,
-                            1,
-                            1,
-                            wrap_u,
-                            wrap_v,
-                            wrap_w,
-                            filter_mode,
-                            &[(w, h, blocks)],
-                        ) {
-                            Ok(b) => Some(EncodedTex::Utex(b)),
-                            Err(err) => {
-                                tracing::warn!(
-                                    "Android 2D .utex encode failed for {}: {err:#}",
-                                    job.source_path.display()
-                                );
-                                None
-                            }
-                        }
-                    } else if decoded.jpeg && opaque {
-                        let encoded = encode_resized_jpeg_opaque(&rgba, w, h)
-                            .map(EncodedTex::ResizedJpg)
-                            .or_else(|| {
-                                encode_resized_png_rgba8(&rgba, w, h, true)
-                                    .map(EncodedTex::ResizedPng)
-                            })?;
-                        Some(encoded)
+                            opaque,
+                            job.meta.settings.explicit_format,
+                            job.meta.settings.compression,
+                            job.meta.settings.texture_type,
+                        )
                     } else {
-                        let bytes = encode_resized_png_rgba8(&rgba, w, h, opaque)?;
-                        Some(EncodedTex::ResizedPng(bytes))
+                        None
+                    };
+                let rgba = decoded.rgba;
+                let wrap_u = job.meta.settings.wrap_u as u32;
+                let wrap_v = job.meta.settings.wrap_v as u32;
+                let wrap_w = job.meta.settings.wrap_w as u32;
+                let filter_mode = job.meta.settings.filter as u32;
+
+                if let Some(fmt) = target_block_fmt {
+                    let blocks = compress_android_block_slice(
+                        fmt,
+                        &rgba,
+                        w,
+                        h,
+                        job.meta.settings.compression_quality,
+                    );
+                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    match unbound_bundle::utex::encode_layered(
+                        fmt,
+                        job.srgb,
+                        UtexDimension::Tex2D,
+                        w,
+                        h,
+                        1,
+                        1,
+                        wrap_u,
+                        wrap_v,
+                        wrap_w,
+                        filter_mode,
+                        &[(w, h, blocks)],
+                    ) {
+                        Ok(b) => {
+                            let packed = unbound_bundle::utex::compress_envelope(b);
+                            let comp_len = packed.len();
+                            encoded_stats = Some((rgba_len as u64, comp_len as u64));
+                            total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                            total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
+                            Some(EncodedTex::Utex(packed))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Android 2D .utex encode failed for {}: {err:#}",
+                                job.source_path.display()
+                            );
+                            None
+                        }
                     }
+                } else if pack_uncompressed_utex {
+                    let rgba_len = (w as usize) * (h as usize) * 4;
+                    match unbound_bundle::utex::encode_layered(
+                        UtexFormat::Rgba8,
+                        job.srgb,
+                        UtexDimension::Tex2D,
+                        w,
+                        h,
+                        1,
+                        1,
+                        wrap_u,
+                        wrap_v,
+                        wrap_w,
+                        filter_mode,
+                        &[(w, h, rgba)],
+                    ) {
+                        Ok(b) => {
+                            let packed = unbound_bundle::utex::compress_envelope(b);
+                            let comp_len = packed.len();
+                            encoded_stats = Some((rgba_len as u64, comp_len as u64));
+                            total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                            total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
+                            Some(EncodedTex::Utex(packed))
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                "Android lossless .utex encode failed for {}: {err:#}",
+                                job.source_path.display()
+                            );
+                            None
+                        }
+                    }
+                } else if decoded.jpeg && opaque {
+                    let encoded = encode_resized_jpeg_opaque(&rgba, w, h)
+                        .map(EncodedTex::ResizedJpg)
+                        .or_else(|| {
+                            encode_resized_png_rgba8(&rgba, w, h, true).map(EncodedTex::ResizedPng)
+                        })?;
+                    Some(encoded)
+                } else {
+                    let bytes = encode_resized_png_rgba8(&rgba, w, h, opaque)?;
+                    Some(EncodedTex::ResizedPng(bytes))
                 }
             })();
 
@@ -11376,6 +11767,256 @@ mod tests {
     }
 
     #[test]
+    fn compress_android_textures_bakes_normal_maps_npot_and_oversized_uncompressed_to_utex() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_normal_utex_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/StreamingAssets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Packages/manifest.json"),
+            r#"{"dependencies":{}}"#,
+        )
+        .unwrap();
+
+        let write_png =
+            |path: &Path, w: u32, h: u32, mut f: Box<dyn FnMut(u32, u32) -> [u8; 4]>| {
+                let mut img = image::RgbaImage::new(w, h);
+                for y in 0..h {
+                    for x in 0..w {
+                        img.put_pixel(x, y, image::Rgba(f(x, y)));
+                    }
+                }
+                img.save(path).unwrap();
+            };
+
+        // 1) NPOT 70x70 NormalMap PNG with non-255 alpha (alpha=128):
+        //    must scale to 64x64 (default nPOTScale: ToNearest), bake to 4 bpp Etc2Rgb8 (opaque),
+        //    linear (srgb == false), with UTZ1 LZ4 envelope.
+        let npot_norm = root.join("Assets/Brick_Normal.png");
+        write_png(&npot_norm, 70, 70, Box::new(|_, _| [128, 128, 255, 128]));
+        fs::write(
+            root.join("Assets/Brick_Normal.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 2) Height-to-normal (`convertToNormalMap: 1`, `flipGreenChannel: 1`) 64x64 PNG:
+        //    must route through import_texture (normal_maps_xyz = true) and emit Etc2Rgb8 linear.
+        let height_norm = root.join("Assets/Bump_Normal.png");
+        write_png(
+            &height_norm,
+            64,
+            64,
+            Box::new(|x, y| {
+                let v = (((x * 4) + (y * 2)) % 256) as u8;
+                [v, v, v, 255]
+            }),
+        );
+        fs::write(
+            root.join("Assets/Bump_Normal.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 1\n  bumpmap:\n    convertToNormalMap: 1\n    heightScale: 0.25\n    normalMapFilter: 0\n    flipGreenChannel: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 3) Uncompressed (`textureCompression: 0`) 64x64 NormalMap PNG:
+        //    must NOT escape as raw .png; must bake to lossless UTZ1 Rgba8 .utex (linear).
+        let uncomp_norm = root.join("Assets/Baked_Normal.png");
+        write_png(&uncomp_norm, 64, 64, Box::new(|_, _| [140, 120, 250, 100]));
+        fs::write(
+            root.join("Assets/Baked_Normal.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101003\nTextureImporter:\n  serializedVersion: 12\n  textureType: 1\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureCompression: 0\n",
+        )
+        .unwrap();
+
+        // 4) Large 512x512 `isReadable: 1` diffuse PNG:
+        //    must stay lossless Rgba8 (for CPU GetPixels32) inside UTZ1 .utex (no oversized raw PNG!).
+        let readable_big = root.join("Assets/ReadableBig.png");
+        write_png(&readable_big, 512, 512, Box::new(|_, _| [33, 66, 99, 200]));
+        fs::write(
+            root.join("Assets/ReadableBig.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 5) 64x64 texture with `alphaUsage: 0` (`AlphaSource::None`) and stray alpha=50:
+        //    must be treated as opaque -> 4 bpp Etc2Rgb8 (2x smaller VRAM than Etc2Rgba8).
+        let alpha_none = root.join("Assets/OpaqueAlbedo.png");
+        write_png(&alpha_none, 64, 64, Box::new(|_, _| [200, 150, 100, 50]));
+        fs::write(
+            root.join("Assets/OpaqueAlbedo.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101005\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  alphaUsage: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 6) Control: 512x512 PNG inside StreamingAssets/ must stay untouched raw PNG.
+        let sa_png = root.join("Assets/StreamingAssets/RawNormal.png");
+        write_png(&sa_png, 512, 512, Box::new(|_, _| [128, 128, 255, 255]));
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let lighting = project.settings.lighting_encodings("Android");
+
+        let items = [
+            (
+                "10101010101010101010101010101001",
+                "Assets/Brick_Normal.png",
+                &npot_norm,
+            ),
+            (
+                "10101010101010101010101010101002",
+                "Assets/Bump_Normal.png",
+                &height_norm,
+            ),
+            (
+                "10101010101010101010101010101003",
+                "Assets/Baked_Normal.png",
+                &uncomp_norm,
+            ),
+            (
+                "10101010101010101010101010101004",
+                "Assets/ReadableBig.png",
+                &readable_big,
+            ),
+            (
+                "10101010101010101010101010101005",
+                "Assets/OpaqueAlbedo.png",
+                &alpha_none,
+            ),
+            (
+                "10101010101010101010101010101006",
+                "Assets/StreamingAssets/RawNormal.png",
+                &sa_png,
+            ),
+        ];
+
+        let mut packed_assets = Vec::new();
+        let mut asset_index = Vec::new();
+        let mut sources = BTreeMap::new();
+        for (guid, upath, src) in items {
+            let ppath = format!("assets/{upath}");
+            packed_assets.push(ppath.clone());
+            sources.insert(ppath.clone(), src.clone());
+            asset_index.push(PackedAssetEntry {
+                guid: guid.into(),
+                unity_path: upath.into(),
+                pack_path: ppath,
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: parse_packed_texture_meta(src, lighting),
+            });
+        }
+
+        compress_android_textures_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+            AndroidTextureCompression::Etc2,
+        )
+        .unwrap();
+
+        // 1) NPOT normal map -> 64x64 linear Etc2Rgb8 .utex (UTZ1 wrapped).
+        assert_eq!(
+            asset_index[0].pack_path,
+            "assets/Assets/Brick_Normal.png.utex"
+        );
+        let b0 = fs::read(&sources["assets/Assets/Brick_Normal.png.utex"]).unwrap();
+        assert_eq!(&b0[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
+        let d0 = unbound_bundle::utex::decode(&b0).unwrap();
+        assert_eq!((d0.width, d0.height), (64, 64));
+        assert_eq!(d0.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
+        assert!(!d0.srgb);
+
+        // 2) Height-to-normal + flipGreenChannel -> 64x64 linear Etc2Rgb8 .utex with Z-up blue channel.
+        assert_eq!(
+            asset_index[1].pack_path,
+            "assets/Assets/Bump_Normal.png.utex"
+        );
+        let b1 = fs::read(&sources["assets/Assets/Bump_Normal.png.utex"]).unwrap();
+        let d1 = unbound_bundle::utex::decode(&b1).unwrap();
+        assert_eq!((d1.width, d1.height), (64, 64));
+        assert_eq!(d1.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
+        assert!(!d1.srgb);
+        let rgba1 =
+            unbound_bundle::utex::decode_to_rgba8(d1.format, d1.width, d1.height, d1.blocks())
+                .unwrap();
+        // Tangent-space normals always have dominant positive Z (blue > 180) unlike grayscale ramp.
+        let sample_px = &rgba1[(16 * 64 + 16) * 4..][..4];
+        assert!(
+            sample_px[2] > 180,
+            "expected converted tangent-space normal with high Z/blue channel, got {sample_px:?}"
+        );
+
+        // 3) Uncompressed normal map -> lossless UTZ1 Rgba8 .utex (never raw .png!).
+        assert_eq!(
+            asset_index[2].pack_path,
+            "assets/Assets/Baked_Normal.png.utex"
+        );
+        let b2 = fs::read(&sources["assets/Assets/Baked_Normal.png.utex"]).unwrap();
+        assert_eq!(&b2[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
+        assert!(b2.len() < 64 * 64 * 4);
+        let d2 = unbound_bundle::utex::decode(&b2).unwrap();
+        assert_eq!((d2.width, d2.height), (64, 64));
+        assert_eq!(d2.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert!(!d2.srgb);
+        assert_eq!(&d2.blocks()[0..4], &[140, 120, 250, 255]);
+
+        // 4) Large isReadable texture -> lossless UTZ1 Rgba8 .utex with exact CPU-readable pixels.
+        assert_eq!(
+            asset_index[3].pack_path,
+            "assets/Assets/ReadableBig.png.utex"
+        );
+        let b3 = fs::read(&sources["assets/Assets/ReadableBig.png.utex"]).unwrap();
+        assert_eq!(&b3[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
+        assert!(
+            b3.len() < 512 * 512 * 4 / 10,
+            "UTZ1 should shrink uniform 512x512 RGBA8 dramatically"
+        );
+        let d3 = unbound_bundle::utex::decode(&b3).unwrap();
+        assert_eq!((d3.width, d3.height), (512, 512));
+        assert_eq!(d3.format, unbound_bundle::utex::UtexFormat::Rgba8);
+        assert_eq!(&d3.blocks()[0..4], &[33, 66, 99, 200]);
+
+        // 5) AlphaSource::None with stray alpha -> 4 bpp Etc2Rgb8.
+        assert_eq!(
+            asset_index[4].pack_path,
+            "assets/Assets/OpaqueAlbedo.png.utex"
+        );
+        let b4 = fs::read(&sources["assets/Assets/OpaqueAlbedo.png.utex"]).unwrap();
+        let d4 = unbound_bundle::utex::decode(&b4).unwrap();
+        assert_eq!(d4.format, unbound_bundle::utex::UtexFormat::Etc2Rgb8);
+
+        // 6) Control: StreamingAssets/ stays untouched raw .png.
+        assert_eq!(
+            asset_index[5].pack_path,
+            "assets/Assets/StreamingAssets/RawNormal.png"
+        );
+        assert_eq!(
+            sources["assets/Assets/StreamingAssets/RawNormal.png"],
+            sa_png
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn plan_android_il_dotnet_cache_skips_pure_il_and_reuses_per_dll_cache_entries() {
         let root =
             std::env::temp_dir().join(format!("unbound-android-r2r-plan-{}", std::process::id()));
@@ -11521,6 +12162,337 @@ mod tests {
                 .unwrap()
                 .contains("0123456789abcdef")
         );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn compress_android_textures_astc_modes_and_block_alignment_guard() {
+        use unbound_assets::texture::TextureType;
+        use unbound_bundle::utex::UtexFormat;
+
+        assert_eq!(
+            AndroidTextureCompression::parse("etc2").unwrap(),
+            AndroidTextureCompression::Etc2
+        );
+        assert_eq!(
+            AndroidTextureCompression::parse("astc").unwrap(),
+            AndroidTextureCompression::AstcAuto
+        );
+        assert_eq!(
+            AndroidTextureCompression::parse("astc4x4").unwrap(),
+            AndroidTextureCompression::Astc4x4
+        );
+        assert_eq!(
+            AndroidTextureCompression::parse("astc6x6").unwrap(),
+            AndroidTextureCompression::Astc6x6
+        );
+        assert_eq!(
+            AndroidTextureCompression::parse("astc8x8").unwrap(),
+            AndroidTextureCompression::Astc8x8
+        );
+        assert_eq!(
+            AndroidTextureCompression::parse("none").unwrap(),
+            AndroidTextureCompression::None
+        );
+
+        // Verify block alignment guard: never emit Astc6x6 on POT dimensions like 64x64 (64 % 6 != 0),
+        // because unbound-render's `can_upload_blocks` would fall back to CPU RGBA8 decode!
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Astc6x6,
+                64,
+                64,
+                true,
+                None,
+                1,
+                TextureType::Default
+            ),
+            Some(UtexFormat::Astc4x4)
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::Astc6x6,
+                48,
+                48,
+                true,
+                None,
+                1,
+                TextureType::Default
+            ),
+            Some(UtexFormat::Astc6x6)
+        );
+        // AstcAuto picks Astc8x8 (2 bpp, 4x VRAM savings vs Astc4x4) for POT color textures,
+        // Astc6x6 when 6-aligned, and preserves Astc4x4 for normal maps on POT sizes.
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::AstcAuto,
+                64,
+                64,
+                false,
+                None,
+                1,
+                TextureType::Default
+            ),
+            Some(UtexFormat::Astc8x8)
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::AstcAuto,
+                64,
+                64,
+                true,
+                None,
+                1,
+                TextureType::NormalMap
+            ),
+            Some(UtexFormat::Astc4x4)
+        );
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::AstcAuto,
+                64,
+                64,
+                false,
+                None,
+                2, // High quality
+                TextureType::Default
+            ),
+            Some(UtexFormat::Astc4x4)
+        );
+
+        // End-to-end AstcAuto encode of a 64x64 albedo (downscaled from 128x128 via Android maxTextureSize)
+        // produces a valid, GPU-aligned Astc8x8 .utex that is 4x smaller than Astc4x4 in VRAM.
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_astc_auto_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+
+        let tex_path = root.join("Assets/Terrain.png");
+        let mut img = image::RgbaImage::new(128, 128);
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            *p = image::Rgba([(x * 2) as u8, (y * 2) as u8, 120, 255]);
+        }
+        img.save(&tex_path).unwrap();
+        fs::write(
+            root.join("Assets/Terrain.png.meta"),
+            "fileFormatVersion: 2\nguid: 20202020202020202020202020202001\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 64\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut packed_assets = vec!["assets/Assets/Terrain.png".to_string()];
+        let mut asset_index = vec![PackedAssetEntry {
+            guid: "20202020202020202020202020202001".into(),
+            unity_path: "Assets/Terrain.png".into(),
+            pack_path: "assets/Assets/Terrain.png".into(),
+            kind: "texture".into(),
+            main_file_id: 0,
+            main_name: None,
+            shader_name: None,
+            texture: None,
+        }];
+        let mut sources = BTreeMap::new();
+        sources.insert("assets/Assets/Terrain.png".into(), tex_path.clone());
+
+        compress_android_textures_incremental(
+            &project,
+            &mut packed_assets,
+            &mut asset_index,
+            &mut sources,
+            AndroidTextureCompression::AstcAuto,
+        )
+        .unwrap();
+
+        assert_eq!(asset_index[0].pack_path, "assets/Assets/Terrain.png.utex");
+        let decoded = unbound_bundle::utex::decode(
+            &fs::read(&sources["assets/Assets/Terrain.png.utex"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!((decoded.width, decoded.height), (64, 64));
+        assert_eq!(decoded.format, UtexFormat::Astc8x8);
+        assert_eq!(decoded.blocks().len(), (64 / 8) * (64 / 8) * 16);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn discover_and_prune_android_assets_drops_redundant_shaders_and_duplicate_project_settings() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound_android_prune_other_test_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Assets/Scenes")).unwrap();
+        fs::create_dir_all(root.join("Assets/Materials")).unwrap();
+        fs::create_dir_all(root.join("Assets/Shaders")).unwrap();
+        fs::create_dir_all(root.join("Assets/Resources")).unwrap();
+        fs::create_dir_all(root.join("Assets/StreamingAssets")).unwrap();
+        fs::create_dir_all(root.join("ProjectSettings")).unwrap();
+        fs::create_dir_all(root.join("Packages")).unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(root.join("Packages/manifest.json"), "{}\n").unwrap();
+        fs::write(
+            root.join("ProjectSettings/EditorSettings.asset"),
+            "%YAML 1.1\n--- !u!159 &1\nEditorSettings:\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/GraphicsSettings.asset"),
+            "%YAML 1.1\n--- !u!30 &1\nGraphicsSettings:\n",
+        )
+        .unwrap();
+
+        let write_asset = |rel: &str, guid: &str, body: &str| {
+            let p = root.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(
+                PathBuf::from(format!("{}.meta", p.display())),
+                format!("fileFormatVersion: 2\nguid: {guid}\n"),
+            )
+            .unwrap();
+        };
+
+        let scene_guid = "30303030303030303030303030303001";
+        let mat_guid = "30303030303030303030303030303002";
+        let shader_guid = "30303030303030303030303030303003";
+        let cginc_guid = "30303030303030303030303030303004";
+        let subg_guid = "30303030303030303030303030303005";
+        let compute_guid = "30303030303030303030303030303006";
+        let txt_guid = "30303030303030303030303030303007";
+        let sa_shader_guid = "30303030303030303030303030303008";
+
+        write_asset(
+            "Assets/Scenes/Main.unity",
+            scene_guid,
+            &format!(
+                "%YAML 1.1\n--- !u!23 &1\nMeshRenderer:\n  m_Materials:\n  - {{fileID: 2100000, guid: {mat_guid}, type: 2}}\n"
+            ),
+        );
+        write_asset(
+            "Assets/Materials/Lit.mat",
+            mat_guid,
+            &format!(
+                "%YAML 1.1\n--- !u!21 &2100000\nMaterial:\n  m_Shader: {{fileID: 4800000, guid: {shader_guid}, type: 3}}\n  m_RefA: {{fileID: 0, guid: {cginc_guid}, type: 3}}\n  m_RefB: {{fileID: 0, guid: {subg_guid}, type: 3}}\n"
+            ),
+        );
+        write_asset(
+            "Assets/Shaders/Custom.shader",
+            shader_guid,
+            "Shader \"Custom/Test\" {\n  SubShader {\n    Pass {\n      CGPROGRAM\n      void vert() {}\n      ENDCG\n    }\n  }\n}\n",
+        );
+        write_asset(
+            "Assets/Shaders/Common.cginc",
+            cginc_guid,
+            "float helper() { return 1.0; }\n",
+        );
+        write_asset("Assets/Shaders/Node.shadersubgraph", subg_guid, "{}\n");
+        write_asset(
+            "Assets/Resources/Sim.compute",
+            compute_guid,
+            "#pragma kernel CSMain\nvoid CSMain() {}\n",
+        );
+        write_asset("Assets/Resources/Data.txt", txt_guid, "hello\n");
+        write_asset(
+            "Assets/StreamingAssets/Raw.shader",
+            sa_shader_guid,
+            "Shader \"Streaming/Raw\" {}\n",
+        );
+        fs::write(root.join("Assets/StreamingAssets/Include.hlsl"), "// raw\n").unwrap();
+        fs::write(
+            root.join("ProjectSettings/EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Scenes/Main.unity\n    guid: {scene_guid}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &root,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+        let (_, mut packed_assets, mut asset_index, _, shader_headers, mut staged_sources) =
+            discover_android_scenes_and_assets(&project, &db, &[]).unwrap();
+
+        // Duplicate ProjectSettings/*.asset files must never be staged under assets/ProjectSettings/.
+        assert!(
+            !packed_assets
+                .iter()
+                .any(|p| p.starts_with("assets/ProjectSettings/")),
+            "assets/ProjectSettings/* must not duplicate ProjectSettings/*: {packed_assets:?}"
+        );
+        assert!(
+            !staged_sources
+                .keys()
+                .any(|p| p.starts_with("assets/ProjectSettings/")),
+            "staged_sources must not contain assets/ProjectSettings/*"
+        );
+
+        prune_android_redundant_staged_assets(
+            &mut packed_assets,
+            &mut asset_index,
+            &mut staged_sources,
+            &shader_headers,
+        );
+
+        // Raw .shader and .compute payloads are dropped while preserving asset_index + shader_headers.
+        assert!(!staged_sources.contains_key("assets/Assets/Shaders/Custom.shader"));
+        assert!(!packed_assets.contains(&"assets/Assets/Shaders/Custom.shader".to_string()));
+        assert!(
+            asset_index
+                .iter()
+                .any(|e| e.guid == shader_guid && e.shader_name.as_deref() == Some("Custom/Test")),
+            "shader asset_index metadata must remain intact for Shader.Find / material refs"
+        );
+        assert!(shader_headers.contains_key("Custom/Test"));
+
+        assert!(!staged_sources.contains_key("assets/Assets/Resources/Sim.compute"));
+        assert!(
+            asset_index.iter().any(|e| e.guid == compute_guid),
+            "compute asset_index entry must remain intact"
+        );
+        assert!(shader_headers.contains_key("Assets/Resources/Sim.compute"));
+
+        // Compile-time shader includes and subgraphs are pruned completely.
+        assert!(!staged_sources.contains_key("assets/Assets/Shaders/Common.cginc"));
+        assert!(!staged_sources.contains_key("assets/Assets/Shaders/Node.shadersubgraph"));
+        assert!(
+            !asset_index
+                .iter()
+                .any(|e| e.guid == cginc_guid || e.guid == subg_guid)
+        );
+
+        // Controls: Material, Resources TextAsset, and StreamingAssets payloads remain staged.
+        assert!(staged_sources.contains_key("assets/Assets/Materials/Lit.mat"));
+        assert!(staged_sources.contains_key("assets/Assets/Resources/Data.txt"));
+        assert!(staged_sources.contains_key("assets/Assets/StreamingAssets/Raw.shader"));
+        assert!(staged_sources.contains_key("assets/Assets/StreamingAssets/Include.hlsl"));
 
         let _ = fs::remove_dir_all(&root);
     }
