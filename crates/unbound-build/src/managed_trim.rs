@@ -15,10 +15,14 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
+/// Default CLI / `BuildPipeline.BuildPlayer` managed trim mode for Android builds.
+pub const DEFAULT_ANDROID_MANAGED_TRIM_MODE: &str = "auto";
+
 /// User-configurable managed trimming mode for `unbound build android`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AndroidManagedTrimMode {
     /// `Full` for `--release` builds, `Off` for debug builds.
+    #[default]
     Auto,
     /// Prune unreachable BCL/facade DLLs AND strip ReadyToRun native code from BCL DLLs.
     Full,
@@ -1426,6 +1430,127 @@ mod tests {
         assert!(kept.contains("System.Facade.dll"));
         assert!(kept.contains("System.NetMatch.dll"));
         assert!(pruned.contains("System.OtherMiss.dll"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_host_csproj_and_release_trim_auto_invariant() {
+        // Default mode (`auto` / empty / `Default::default`) must enable BOTH assembly pruning
+        // and ReadyToRun stripping for release builds while leaving debug builds untrimmed.
+        for mode in [
+            AndroidManagedTrimMode::default(),
+            AndroidManagedTrimMode::parse(DEFAULT_ANDROID_MANAGED_TRIM_MODE).unwrap(),
+            AndroidManagedTrimMode::parse("").unwrap(),
+        ] {
+            assert_eq!(
+                mode.resolve(true),
+                ResolvedManagedTrim {
+                    prune_assemblies: true,
+                    strip_r2r: true,
+                },
+                "release builds must prune unreachable BCL assemblies and strip R2R"
+            );
+            assert_eq!(
+                mode.resolve(false),
+                ResolvedManagedTrim {
+                    prune_assemblies: false,
+                    strip_r2r: false,
+                },
+                "debug builds must resolve Auto managed trim to Off"
+            );
+        }
+
+        // Unbound.AndroidHost.csproj keeps PublishTrimmed=false so dynamic game/SDK assemblies
+        // stay loadable at runtime (relying on `managed_trim` above for release APK size), and
+        // must keep diagnostic/editor bloat excluded.
+        let csproj_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../managed/Unbound.AndroidHost/Unbound.AndroidHost.csproj");
+        let csproj = fs::read_to_string(&csproj_path).unwrap_or_else(|err| {
+            panic!("failed to read {}: {err}", csproj_path.display());
+        });
+        assert!(
+            csproj.contains("<PublishTrimmed>false</PublishTrimmed>"),
+            "Unbound.AndroidHost.csproj must declare <PublishTrimmed>false</PublishTrimmed>"
+        );
+        for required_flag in [
+            "<DebuggerSupport>false</DebuggerSupport>",
+            "<EventSourceSupport>false</EventSourceSupport>",
+            "<MetricsSupport>false</MetricsSupport>",
+        ] {
+            assert!(
+                csproj.contains(required_flag),
+                "Unbound.AndroidHost.csproj must keep {required_flag} to prevent runtime bloat"
+            );
+        }
+        assert!(
+            !csproj.contains("UnityEditor.csproj") && !csproj.contains("Unbound.Mcp.csproj"),
+            "Unbound.AndroidHost.csproj must never reference Editor or MCP assemblies"
+        );
+    }
+
+    #[test]
+    fn minimal_game_prunes_unreferenced_heavy_bcl_assemblies() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_minimal_guard_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let game = dir.join("Assembly-CSharp.dll");
+        fs::write(
+            &game,
+            build_synthetic_dll(
+                3,
+                &["System.Runtime", "UnityEngine.CoreModule"],
+                &[],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+
+        let corelib = dir.join("System.Private.CoreLib.dll");
+        fs::write(&corelib, build_synthetic_dll(50, &[], &[], &[], true)).unwrap();
+        let runtime = dir.join("System.Runtime.dll");
+        fs::write(
+            &runtime,
+            build_synthetic_dll(1, &["System.Private.CoreLib"], &[], &[], false),
+        )
+        .unwrap();
+
+        let unused_names = [
+            "System.Data.Common.dll",
+            "System.Private.Xml.dll",
+            "System.Drawing.Common.dll",
+        ];
+        let mut managed = vec![
+            ("System.Private.CoreLib.dll".into(), corelib),
+            ("System.Runtime.dll".into(), runtime),
+        ];
+        for name in unused_names {
+            let p = dir.join(name);
+            fs::write(&p, build_synthetic_dll(20, &[], &[], &[], true)).unwrap();
+            managed.push((name.into(), p));
+        }
+
+        let sel = compute_reachable_managed_assemblies(
+            &[game],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        assert!(sel.fallback_reason.is_none());
+        let kept: BTreeSet<&str> = sel.kept_managed.iter().map(|(n, _)| n.as_str()).collect();
+        let pruned: BTreeSet<&str> = sel.pruned_managed.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(kept.contains("System.Private.CoreLib.dll"));
+        assert!(kept.contains("System.Runtime.dll"));
+        for name in unused_names {
+            assert!(
+                pruned.contains(name),
+                "minimal game should prune unreferenced heavy BCL assembly {name}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

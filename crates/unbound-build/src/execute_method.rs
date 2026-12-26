@@ -455,11 +455,9 @@ fn handle_native_build_player_request(
                     .texture_compression
                     .clone()
                     .unwrap_or_else(|| "etc2".into()),
-                managed_trim: ctx
-                    .overrides
-                    .managed_trim
-                    .clone()
-                    .unwrap_or_else(|| "auto".into()),
+                managed_trim: ctx.overrides.managed_trim.clone().unwrap_or_else(|| {
+                    crate::managed_trim::DEFAULT_ANDROID_MANAGED_TRIM_MODE.into()
+                }),
                 keystore: ctx.overrides.keystore.clone(),
                 keystore_pass: ctx.overrides.keystore_pass.clone(),
                 key_alias: ctx.overrides.key_alias.clone(),
