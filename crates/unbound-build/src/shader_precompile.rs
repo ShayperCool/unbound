@@ -15,7 +15,7 @@ use std::{
 use unbound_graphics::GraphicsDevice;
 use unbound_project::Project;
 use unbound_shaders::{
-    Program, Settings, ShaderCompiler,
+    Program, Settings, ShaderCompiler, SharedShaderCache,
     bundle::{
         BUNDLE_FORMAT_VERSION, PackedShaderEntry, PrecompiledComputeKernel,
         PrecompiledShaderBundle, PrecompiledVariant, program_key, qualify_program_key,
@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 33;
+const PRECOMPILE_CACHE_VERSION: u32 = 34;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";
@@ -1031,35 +1031,19 @@ pub fn precompile_project_shaders(
         rules,
     );
 
-    // 6. Compile all graphics pass variants and compute shader kernels in parallel using rayon +
-    //    thread-local `ShaderCompiler` backed by the shared on-disk shader cache.
-    let compiled_variants: Vec<PrecompiledVariant> = compile_jobs
-        .par_iter()
-        .map_init(
-            || ShaderCompiler::new(settings.clone()).ok(),
-            |compiler_opt, job| {
-                let Some(compiler) = compiler_opt.as_mut() else {
-                    return Vec::new();
-                };
-                compile_job_variants(compiler, job, &project.assets, &generated)
-            },
-        )
-        .flatten()
-        .collect();
-
-    let compiled_compute_kernels: Vec<PrecompiledComputeKernel> = compute_files
-        .par_iter()
-        .map_init(
-            || ShaderCompiler::new(settings.clone()).ok(),
-            |compiler_opt, (rel_key, path, bytes)| {
-                let Some(compiler) = compiler_opt.as_mut() else {
-                    return Vec::new();
-                };
-                compile_compute_file_kernels(compiler, rel_key, path, bytes)
-            },
-        )
-        .flatten()
-        .collect();
+    // 6. Compile all graphics pass variants and compute shader kernels in parallel across CPU
+    //    cores, sharing one `SharedShaderCache` (parsed `#include`s, discovered pragmas, stage
+    //    SPIR-V, and content-addressed compiled variants) while preserving deterministic order.
+    let shared_cache = SharedShaderCache::new();
+    let compiled_variants = compile_jobs_parallel(
+        &compile_jobs,
+        &settings,
+        &shared_cache,
+        &project.assets,
+        &generated,
+    );
+    let compiled_compute_kernels =
+        compile_compute_files_parallel(&compute_files, &settings, &shared_cache);
 
     let bundle = PrecompiledShaderBundle {
         device: format!("{:?}", target.device),
@@ -2496,17 +2480,11 @@ fn is_project_or_generated_shader(
             && path.starts_with(generated_shaders_root))
 }
 
-fn compile_job_variants(
+fn resolve_job_selected_variants(
     compiler: &mut ShaderCompiler,
     job: &PassCompileJob,
-    project_assets_root: &Path,
-    generated_shaders_root: &Path,
-) -> Vec<PrecompiledVariant> {
-    let is_project_shader = is_project_or_generated_shader(
-        &job.program.file,
-        project_assets_root,
-        generated_shaders_root,
-    );
+    is_project_shader: bool,
+) -> Vec<Vec<String>> {
     let pragmas = match compiler.pragmas(&job.program, job.linear) {
         Ok(p) => p,
         Err(err) => {
@@ -2573,80 +2551,209 @@ fn compile_job_variants(
             unique_selected.push(selected);
         }
     }
+    unique_selected
+}
 
+fn compile_single_job_variant(
+    compiler: &mut ShaderCompiler,
+    job: &PassCompileJob,
+    selected: Vec<String>,
+    is_project_shader: bool,
+) -> std::result::Result<Vec<PrecompiledVariant>, (Vec<String>, String)> {
+    match compiler.compile(&job.program, &selected, job.linear) {
+        Ok(compiled) => {
+            let mut out = Vec::with_capacity(2);
+            let declared_uavs: Vec<(u32, String)> = compiled
+                .storage_textures
+                .iter()
+                .map(|st| (st.register, st.format.clone()))
+                .collect();
+            out.push(PrecompiledVariant {
+                shader_name: job.shader_name.clone(),
+                program_key: job.program_key.clone(),
+                keywords: selected.clone(),
+                linear: job.linear,
+                uav_formats: declared_uavs.clone(),
+                compiled: (*compiled).clone(),
+            });
+            // If the pass declares storage textures (UAVs) defaulting to `Rgba8Unorm`, also
+            // precompile an HDR `Rgba16Float` UAV specialization (`PrecompiledShaderIndex` aliases
+            // the default variant under `uav_formats: []` in memory without duplicating serialized
+            // bytes).
+            if !declared_uavs.is_empty() && declared_uavs.iter().any(|(_, f)| f == "Rgba8Unorm") {
+                let hdr_uavs: Vec<(u32, String)> = declared_uavs
+                    .iter()
+                    .map(|(reg, f)| {
+                        (
+                            *reg,
+                            if f == "Rgba8Unorm" {
+                                "Rgba16Float".to_string()
+                            } else {
+                                f.clone()
+                            },
+                        )
+                    })
+                    .collect();
+                if let Ok(hdr_compiled) = compiler.compile_with_uav_formats(
+                    &job.program,
+                    &selected,
+                    job.linear,
+                    &hdr_uavs,
+                ) {
+                    out.push(PrecompiledVariant {
+                        shader_name: job.shader_name.clone(),
+                        program_key: job.program_key.clone(),
+                        keywords: selected,
+                        linear: job.linear,
+                        uav_formats: hdr_uavs,
+                        compiled: (*hdr_compiled).clone(),
+                    });
+                }
+            }
+            Ok(out)
+        }
+        Err(err) => {
+            if is_project_shader && selected.is_empty() {
+                tracing::warn!(
+                    "precompile: failed compiling project shader `{}` ({}) base variant (linear={}): {err:#}",
+                    job.shader_name,
+                    job.program.file.display(),
+                    job.linear
+                );
+            } else {
+                tracing::debug!(
+                    "precompile skip `{}` (keywords={:?}, linear={}): {err:#}",
+                    job.shader_name,
+                    selected,
+                    job.linear
+                );
+            }
+            Err((selected, format!("{err:#}")))
+        }
+    }
+}
+
+fn compile_jobs_parallel(
+    compile_jobs: &[PassCompileJob],
+    settings: &Settings,
+    shared_cache: &SharedShaderCache,
+    project_assets_root: &Path,
+    generated_shaders_root: &Path,
+) -> Vec<PrecompiledVariant> {
+    if compile_jobs.is_empty() {
+        return Vec::new();
+    }
+    let is_project_flags: Vec<bool> = compile_jobs
+        .iter()
+        .map(|job| {
+            is_project_or_generated_shader(
+                &job.program.file,
+                project_assets_root,
+                generated_shaders_root,
+            )
+        })
+        .collect();
+
+    // Phase 1: discover pragmas and deduplicate candidate keyword sets per pass in parallel.
+    let job_selected: Vec<Vec<Vec<String>>> = compile_jobs
+        .par_iter()
+        .enumerate()
+        .map_init(
+            || ShaderCompiler::with_shared_cache(settings.clone(), shared_cache.clone()).ok(),
+            |compiler_opt, (job_idx, job)| {
+                let Some(compiler) = compiler_opt.as_mut() else {
+                    return Vec::new();
+                };
+                resolve_job_selected_variants(compiler, job, is_project_flags[job_idx])
+            },
+        )
+        .collect();
+
+    // Phase 2: flatten all `(job_idx, selected)` variants across passes so large multi-variant
+    // shaders (e.g. Standard, URP/Lit) saturate all CPU cores instead of straggling on one core,
+    // while keeping deterministic `(job_idx, selected_idx)` ordering via Rayon indexed `collect`.
+    let total_variants: usize = job_selected.iter().map(Vec::len).sum();
+    let mut flat_tasks: Vec<(usize, Vec<String>)> = Vec::with_capacity(total_variants);
+    for (job_idx, selected_sets) in job_selected.iter().enumerate() {
+        for selected in selected_sets {
+            flat_tasks.push((job_idx, selected.clone()));
+        }
+    }
+
+    let results: Vec<Option<std::result::Result<Vec<PrecompiledVariant>, (Vec<String>, String)>>> =
+        flat_tasks
+            .par_iter()
+            .map_init(
+                || ShaderCompiler::with_shared_cache(settings.clone(), shared_cache.clone()).ok(),
+                |compiler_opt, (job_idx, selected)| {
+                    let compiler = compiler_opt.as_mut()?;
+                    Some(compile_single_job_variant(
+                        compiler,
+                        &compile_jobs[*job_idx],
+                        selected.clone(),
+                        is_project_flags[*job_idx],
+                    ))
+                },
+            )
+            .collect();
+
+    let mut out = Vec::with_capacity(total_variants);
+    let mut succeeded_counts = vec![0usize; compile_jobs.len()];
+    let mut first_errors: Vec<Option<(Vec<String>, String)>> = vec![None; compile_jobs.len()];
+    for ((job_idx, _), res) in flat_tasks.iter().zip(results) {
+        match res {
+            Some(Ok(variants)) => {
+                succeeded_counts[*job_idx] += variants.len();
+                out.extend(variants);
+            }
+            Some(Err(err_info)) => {
+                if is_project_flags[*job_idx] && first_errors[*job_idx].is_none() {
+                    first_errors[*job_idx] = Some(err_info);
+                }
+            }
+            None => {}
+        }
+    }
+    for (job_idx, job) in compile_jobs.iter().enumerate() {
+        let attempted = job_selected[job_idx].len();
+        if is_project_flags[job_idx]
+            && succeeded_counts[job_idx] == 0
+            && attempted > 0
+            && let Some((sample_keywords, sample_err)) = first_errors[job_idx].take()
+        {
+            tracing::warn!(
+                "precompile: project shader `{}` ({}) produced 0 compiled variants ({attempted} attempted, linear={}, sample keywords={sample_keywords:?}): {sample_err}",
+                job.shader_name,
+                job.program.file.display(),
+                job.linear
+            );
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn compile_job_variants(
+    compiler: &mut ShaderCompiler,
+    job: &PassCompileJob,
+    project_assets_root: &Path,
+    generated_shaders_root: &Path,
+) -> Vec<PrecompiledVariant> {
+    let is_project_shader = is_project_or_generated_shader(
+        &job.program.file,
+        project_assets_root,
+        generated_shaders_root,
+    );
+    let unique_selected = resolve_job_selected_variants(compiler, job, is_project_shader);
     let attempted_variants = unique_selected.len();
     let mut first_error: Option<(Vec<String>, String)> = None;
     let mut out = Vec::new();
     for selected in unique_selected {
-        match compiler.compile(&job.program, &selected, job.linear) {
-            Ok(compiled) => {
-                let declared_uavs: Vec<(u32, String)> = compiled
-                    .storage_textures
-                    .iter()
-                    .map(|st| (st.register, st.format.clone()))
-                    .collect();
-                out.push(PrecompiledVariant {
-                    shader_name: job.shader_name.clone(),
-                    program_key: job.program_key.clone(),
-                    keywords: selected.clone(),
-                    linear: job.linear,
-                    uav_formats: declared_uavs.clone(),
-                    compiled: (*compiled).clone(),
-                });
-                // If the pass declares storage textures (UAVs) defaulting to `Rgba8Unorm`, also
-                // precompile an HDR `Rgba16Float` UAV specialization (`PrecompiledShaderIndex`
-                // aliases the default variant under `uav_formats: []` in memory without duplicating
-                // serialized bytes).
-                if !declared_uavs.is_empty() && declared_uavs.iter().any(|(_, f)| f == "Rgba8Unorm")
-                {
-                    let hdr_uavs: Vec<(u32, String)> = declared_uavs
-                        .iter()
-                        .map(|(reg, f)| {
-                            (
-                                *reg,
-                                if f == "Rgba8Unorm" {
-                                    "Rgba16Float".to_string()
-                                } else {
-                                    f.clone()
-                                },
-                            )
-                        })
-                        .collect();
-                    if let Ok(hdr_compiled) = compiler.compile_with_uav_formats(
-                        &job.program,
-                        &selected,
-                        job.linear,
-                        &hdr_uavs,
-                    ) {
-                        out.push(PrecompiledVariant {
-                            shader_name: job.shader_name.clone(),
-                            program_key: job.program_key.clone(),
-                            keywords: selected,
-                            linear: job.linear,
-                            uav_formats: hdr_uavs,
-                            compiled: (*hdr_compiled).clone(),
-                        });
-                    }
-                }
-            }
-            Err(err) => {
-                if is_project_shader && selected.is_empty() {
-                    tracing::warn!(
-                        "precompile: failed compiling project shader `{}` ({}) base variant (linear={}): {err:#}",
-                        job.shader_name,
-                        job.program.file.display(),
-                        job.linear
-                    );
-                } else {
-                    tracing::debug!(
-                        "precompile skip `{}` (keywords={:?}, linear={}): {err:#}",
-                        job.shader_name,
-                        selected,
-                        job.linear
-                    );
-                }
+        match compile_single_job_variant(compiler, job, selected, is_project_shader) {
+            Ok(variants) => out.extend(variants),
+            Err(err_info) => {
                 if is_project_shader && first_error.is_none() {
-                    first_error = Some((selected, format!("{err:#}")));
+                    first_error = Some(err_info);
                 }
             }
         }
@@ -2729,12 +2836,12 @@ fn compute_candidate_keyword_sets(
     unique
 }
 
-fn compile_compute_file_kernels(
+fn prepare_compute_file(
     compiler: &mut ShaderCompiler,
     rel_key: &str,
     path: &Path,
     bytes: &[u8],
-) -> Vec<PrecompiledComputeKernel> {
+) -> Option<(ComputeProgram, Vec<String>, Vec<Vec<String>>)> {
     let source = String::from_utf8_lossy(bytes).into_owned();
     let program = ComputeProgram {
         file: path.to_path_buf(),
@@ -2744,31 +2851,112 @@ fn compile_compute_file_kernels(
         Ok(p) => p,
         Err(err) => {
             tracing::warn!("precompile compute `{rel_key}`: pragma scan failed: {err:#}");
-            return Vec::new();
+            return None;
         }
     };
     if pragmas.kernels.is_empty() {
-        return Vec::new();
+        return None;
     }
     let keyword_sets = compute_candidate_keyword_sets(&pragmas);
+    let kernel_names: Vec<String> = pragmas.kernels.into_iter().map(|k| k.name).collect();
+    Some((program, kernel_names, keyword_sets))
+}
+
+fn compile_single_compute_kernel(
+    compiler: &mut ShaderCompiler,
+    rel_key: &str,
+    program: &ComputeProgram,
+    kernel_name: &str,
+    keywords: &[String],
+) -> Option<PrecompiledComputeKernel> {
+    match compiler.compile_kernel(program, kernel_name, keywords, &[]) {
+        Ok(compiled) => Some(PrecompiledComputeKernel {
+            file: rel_key.to_string(),
+            kernel: kernel_name.to_string(),
+            keywords: compiled.keywords.clone(),
+            compiled: (*compiled).clone(),
+        }),
+        Err(err) => {
+            tracing::warn!(
+                "precompile compute `{rel_key}`::{kernel_name} (keywords={keywords:?}) failed: {err:#}"
+            );
+            None
+        }
+    }
+}
+
+fn compile_compute_files_parallel(
+    compute_files: &[(String, PathBuf, Vec<u8>)],
+    settings: &Settings,
+    shared_cache: &SharedShaderCache,
+) -> Vec<PrecompiledComputeKernel> {
+    if compute_files.is_empty() {
+        return Vec::new();
+    }
+    // Phase 1: parse `.compute` pragmas and expand candidate keyword sets in parallel.
+    let prepared: Vec<Option<(ComputeProgram, Vec<String>, Vec<Vec<String>>)>> = compute_files
+        .par_iter()
+        .map_init(
+            || ShaderCompiler::with_shared_cache(settings.clone(), shared_cache.clone()).ok(),
+            |compiler_opt, (rel_key, path, bytes)| {
+                let compiler = compiler_opt.as_mut()?;
+                prepare_compute_file(compiler, rel_key, path, bytes)
+            },
+        )
+        .collect();
+
+    // Phase 2: flatten `(file_idx, kernel_idx, kw_idx)` so multi-kernel compute files saturate
+    // all CPU cores while keeping exact deterministic order.
+    let mut flat_tasks: Vec<(usize, usize, usize)> = Vec::new();
+    for (file_idx, entry) in prepared.iter().enumerate() {
+        if let Some((_, kernels, kw_sets)) = entry {
+            for k_idx in 0..kernels.len() {
+                for kw_idx in 0..kw_sets.len() {
+                    flat_tasks.push((file_idx, k_idx, kw_idx));
+                }
+            }
+        }
+    }
+
+    flat_tasks
+        .par_iter()
+        .map_init(
+            || ShaderCompiler::with_shared_cache(settings.clone(), shared_cache.clone()).ok(),
+            |compiler_opt, &(file_idx, k_idx, kw_idx)| {
+                let compiler = compiler_opt.as_mut()?;
+                let (rel_key, _, _) = &compute_files[file_idx];
+                let (program, kernels, kw_sets) = prepared[file_idx].as_ref()?;
+                compile_single_compute_kernel(
+                    compiler,
+                    rel_key,
+                    program,
+                    &kernels[k_idx],
+                    &kw_sets[kw_idx],
+                )
+            },
+        )
+        .filter_map(|v| v)
+        .collect()
+}
+
+#[cfg(test)]
+fn compile_compute_file_kernels(
+    compiler: &mut ShaderCompiler,
+    rel_key: &str,
+    path: &Path,
+    bytes: &[u8],
+) -> Vec<PrecompiledComputeKernel> {
+    let Some((program, kernels, kw_sets)) = prepare_compute_file(compiler, rel_key, path, bytes)
+    else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for kernel in &pragmas.kernels {
-        for keywords in &keyword_sets {
-            match compiler.compile_kernel(&program, &kernel.name, keywords, &[]) {
-                Ok(compiled) => {
-                    out.push(PrecompiledComputeKernel {
-                        file: rel_key.to_string(),
-                        kernel: kernel.name.clone(),
-                        keywords: compiled.keywords.clone(),
-                        compiled: (*compiled).clone(),
-                    });
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "precompile compute `{rel_key}`::{} (keywords={keywords:?}) failed: {err:#}",
-                        kernel.name
-                    );
-                }
+    for kernel_name in &kernels {
+        for keywords in &kw_sets {
+            if let Some(k) =
+                compile_single_compute_kernel(compiler, rel_key, &program, kernel_name, keywords)
+            {
+                out.push(k);
             }
         }
     }
@@ -5939,5 +6127,287 @@ void CSMain(uint3 id : SV_DispatchThreadID)
             selected.contains(&vec!["SHADOWS_SCREEN".to_string()]),
             "exact `[\"SHADOWS_SCREEN\"]` variant must be selected without injecting DIRECTIONAL/LIGHTPROBE_SH/FOG_LINEAR"
         );
+    }
+
+    #[test]
+    fn parallel_precompile_deduplicates_unused_keywords_preserves_include_control_and_is_deterministic()
+     {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_precompile_parallel_dedup_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let assets = tmp.join("Assets");
+        let shaders_dir = assets.join("Shaders");
+        fs::create_dir_all(&shaders_dir).unwrap();
+
+        // Keyword `_INC_BRANCH` is referenced ONLY inside an `#include`d header so any
+        // optimization MUST still produce distinct WGSL when `_INC_BRANCH` is toggled.
+        fs::write(
+            shaders_dir.join("BranchHelper.hlsl"),
+            "#ifdef _INC_BRANCH\n\
+             float4 EvalBranch(float4 c) { return c * float4(0.2, 0.8, 0.4, 1.0); }\n\
+             #else\n\
+             float4 EvalBranch(float4 c) { return c * float4(0.9, 0.1, 0.2, 1.0); }\n\
+             #endif\n",
+        )
+        .unwrap();
+
+        let shader_path = shaders_dir.join("MultiVariant.shader");
+        let shader_src = r#"Shader "Custom/MultiVariant" {
+            SubShader {
+                Pass {
+                    Tags { "LightMode"="ForwardBase" }
+                    HLSLPROGRAM
+                    #pragma vertex vert
+                    #pragma fragment frag
+                    #pragma multi_compile _ _INC_BRANCH
+                    #pragma multi_compile _ _FRAG_TINT
+                    #pragma multi_compile _ _UNUSED_A _UNUSED_B _UNUSED_C
+                    #pragma multi_compile _ _UNUSED_X _UNUSED_Y
+                    #include "BranchHelper.hlsl"
+                    struct appdata { float4 pos : POSITION; float2 uv : TEXCOORD0; };
+                    struct v2f { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+                    v2f vert(appdata v) {
+                        v2f o;
+                        o.pos = v.pos;
+                        o.uv = v.uv;
+                        return o;
+                    }
+                    float4 frag(v2f i) : SV_Target {
+                        float4 base = float4(i.uv.x, i.uv.y, 0.5, 1.0);
+                    #if defined(SHADER_STAGE_FRAGMENT) && defined(_FRAG_TINT)
+                        base *= float4(0.5, 0.5, 1.0, 1.0);
+                    #endif
+                        return EvalBranch(base);
+                    }
+                    ENDHLSL
+                }
+            }
+        }"#;
+        fs::write(&shader_path, shader_src).unwrap();
+
+        // Build 48 keyword combinations = 2 (_INC_BRANCH) * 2 (_FRAG_TINT) * 4 (_UNUSED_A/B/C) * 3 (_UNUSED_X/Y),
+        // which have only 4 distinct effective compiled programs!
+        let mut candidates = Vec::new();
+        for inc in ["", "_INC_BRANCH"] {
+            for tint in ["", "_FRAG_TINT"] {
+                for ua in ["", "_UNUSED_A", "_UNUSED_B", "_UNUSED_C"] {
+                    for ux in ["", "_UNUSED_X", "_UNUSED_Y"] {
+                        let mut kws = Vec::new();
+                        for k in [inc, tint, ua, ux] {
+                            if !k.is_empty() {
+                                kws.push(k.to_string());
+                            }
+                        }
+                        candidates.push(kws);
+                    }
+                }
+            }
+        }
+        let parsed = ShaderLab::parse_file(shader_src, &shader_path).expect("parse shader");
+        let pass_prog = parsed.passes[0].program.as_ref().expect("pass program");
+        let job = PassCompileJob {
+            shader_name: "Custom/MultiVariant".into(),
+            program_key: qualify_program_key(
+                &program_key(pass_prog.cg, &pass_prog.code),
+                Some("ForwardBase"),
+            ),
+            program: Program {
+                file: shader_path.clone(),
+                source: pass_prog.code.clone(),
+                cg: pass_prog.cg,
+                light_mode: Some("ForwardBase".into()),
+            },
+            linear: true,
+            candidate_keyword_sets: candidates,
+        };
+
+        let settings = Settings {
+            includes: unbound_shaders::Includes {
+                project: tmp.clone(),
+                packages: Vec::new(),
+                cg_includes: None,
+            },
+            unity_version: 6000071,
+            cache_dir: None,
+            platform_defines: Vec::new(),
+            device: GraphicsDevice::Vulkan,
+            opengl_shading_language: false,
+        };
+
+        let cache1 = SharedShaderCache::new();
+        let variants1 = compile_jobs_parallel(
+            std::slice::from_ref(&job),
+            &settings,
+            &cache1,
+            &assets,
+            &tmp,
+        );
+        assert_eq!(
+            variants1.len(),
+            48,
+            "all 48 keyword variants must be emitted"
+        );
+        // With 4 effective programs out of 48 variants across threads, SharedShaderCache must
+        // eliminate the vast majority of redundant naga fits (far below 48 even under parallel
+        // chunk-boundary races).
+        assert!(
+            cache1.fit_runs() < 24,
+            "expected shared content-addressed cache to cut fit_runs well below 48, got {}",
+            cache1.fit_runs()
+        );
+
+        let bundle1 = PrecompiledShaderBundle {
+            device: "Vulkan".into(),
+            unity_version: "6000.0.71f1".into(),
+            shaders: vec![PackedShaderEntry {
+                name: "Custom/MultiVariant".into(),
+                guid: None,
+                virtual_path: "precompiled/MultiVariant.shader".into(),
+                stripped_shaderlab: strip_shaderlab_for_bundle(shader_src),
+            }],
+            variants: variants1,
+            compute_kernels: Vec::new(),
+        };
+        let encoded1 = bundle1.encode().expect("encode bundle 1");
+
+        // Second independent parallel run must produce byte-identical `shaders.ushader`.
+        let cache2 = SharedShaderCache::new();
+        let variants2 = compile_jobs_parallel(
+            std::slice::from_ref(&job),
+            &settings,
+            &cache2,
+            &assets,
+            &tmp,
+        );
+        let bundle2 = PrecompiledShaderBundle {
+            variants: variants2,
+            ..bundle1.clone()
+        };
+        let encoded2 = bundle2.encode().expect("encode bundle 2");
+        assert_eq!(
+            encoded1, encoded2,
+            "parallel shader precompile must produce deterministic byte-identical .ushader output"
+        );
+
+        let decoded = PrecompiledShaderBundle::decode(&encoded1).expect("decode bundle");
+        assert_eq!(decoded.variants.len(), 48);
+        let find_var = |kws: &[&str]| {
+            let mut want: Vec<String> = kws.iter().map(|s| (*s).to_string()).collect();
+            want.sort();
+            decoded
+                .variants
+                .iter()
+                .find(|v| v.keywords == want)
+                .unwrap_or_else(|| panic!("missing variant {want:?}"))
+        };
+        let v_base = find_var(&[]);
+        let v_unused = find_var(&["_UNUSED_A", "_UNUSED_X"]);
+        let v_inc = find_var(&["_INC_BRANCH"]);
+        let v_tint = find_var(&["_FRAG_TINT"]);
+        assert_eq!(v_base.compiled.keywords, Vec::<String>::new());
+        assert_eq!(v_unused.compiled.keywords, vec!["_UNUSED_A", "_UNUSED_X"]);
+        assert_eq!(v_base.compiled.fragment, v_unused.compiled.fragment);
+        assert_ne!(
+            v_base.compiled.fragment, v_inc.compiled.fragment,
+            "keyword referenced only inside #include must produce distinct compiled fragment WGSL"
+        );
+        assert_ne!(
+            v_base.compiled.fragment, v_tint.compiled.fragment,
+            "referenced fragment keyword must produce distinct compiled fragment WGSL"
+        );
+
+        // Verify v6 bundle size is much smaller than the raw sum of variant WGSL strings.
+        let raw_wgsl_bytes: usize = decoded
+            .variants
+            .iter()
+            .map(|v| v.compiled.vertex.len() + v.compiled.fragment.len())
+            .sum();
+        assert!(
+            encoded1.len() * 4 < raw_wgsl_bytes,
+            "expected v6 bundle ({} bytes) to be >4x smaller than raw WGSL ({} bytes)",
+            encoded1.len(),
+            raw_wgsl_bytes
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parallel_compute_precompile_compiles_atomic_vector_kernel_without_naga_panic() {
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_precompile_compute_atomic_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let compute_src = br#"
+#pragma kernel KWaveformGather
+#pragma multi_compile _ GAMMA_MODE
+#pragma multi_compile _ UNUSED_CK_A UNUSED_CK_B
+
+RWStructuredBuffer<uint4> _WaveformBuffer;
+groupshared uint4 gs_waveform[16];
+
+[numthreads(16, 1, 1)]
+void KWaveformGather(uint3 dispatchThreadId : SV_DispatchThreadID, uint groupIndex : SV_GroupIndex)
+{
+    gs_waveform[groupIndex] = uint4(0, 0, 0, 0);
+    GroupMemoryBarrierWithGroupSync();
+    uint c = dispatchThreadId.x & 3u;
+#ifdef GAMMA_MODE
+    InterlockedAdd(gs_waveform[groupIndex].x, 2u);
+#else
+    InterlockedAdd(gs_waveform[groupIndex].x, 1u);
+#endif
+    InterlockedAdd(gs_waveform[groupIndex][c], 1u);
+    GroupMemoryBarrierWithGroupSync();
+    uint4 v = gs_waveform[groupIndex];
+    InterlockedAdd(_WaveformBuffer[dispatchThreadId.x].x, v.x);
+    InterlockedAdd(_WaveformBuffer[dispatchThreadId.x][c], v.y);
+}
+"#;
+        let compute_path = tmp.join("Waveform.compute");
+        fs::write(&compute_path, compute_src).unwrap();
+
+        let settings = Settings {
+            includes: unbound_shaders::Includes {
+                project: tmp.clone(),
+                packages: Vec::new(),
+                cg_includes: None,
+            },
+            unity_version: 6000071,
+            cache_dir: None,
+            platform_defines: Vec::new(),
+            device: GraphicsDevice::Vulkan,
+            opengl_shading_language: false,
+        };
+        let compute_files = vec![(
+            "assets/shaders/waveform.compute".to_string(),
+            compute_path,
+            compute_src.to_vec(),
+        )];
+
+        let cache = SharedShaderCache::new();
+        let kernels = compile_compute_files_parallel(&compute_files, &settings, &cache);
+        assert_eq!(
+            kernels.len(),
+            6,
+            "expected all 6 keyword combinations of KWaveformGather to compile cleanly without panic"
+        );
+        assert!(
+            cache.fit_runs() < 6,
+            "expected unused compute keywords to deduplicate fit runs (got {})",
+            cache.fit_runs()
+        );
+        for k in &kernels {
+            assert!(k.compiled.wgsl.contains("atomicAdd"));
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
