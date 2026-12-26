@@ -1611,9 +1611,6 @@ namespace Unbound.Runtime
         /// <summary>Mirroring a humanoid clip also mirrors the default components of its IK goals.</summary>
         internal static bool HumanClipMirroredGoalDefaults => Family == ReleaseFamily.Unity6000_0;
 
-        /// <summary>Root motion for a mirrored clip in a direct manual humanoid output.</summary>
-        internal static bool HumanPlayableMirroredMotion => Family == ReleaseFamily.Unity6000_0;
-
         /// <summary>A direct controller playable with one sampled generic base clip can move a humanoid.</summary>
         internal static bool HumanPlayableGenericControllerMotion => Family == ReleaseFamily.Unity6000_0;
 
@@ -1625,18 +1622,6 @@ namespace Unbound.Runtime
 
         /// <summary>Humanoid body placement from an additive controller layer over an empty base state.</summary>
         internal static bool HumanAdditiveBodyOverEmptyBase => Family == ReleaseFamily.Unity6000_0;
-
-        /// <summary>Humanoid root motion composed by mixer trees (any input count and nesting, any
-        /// input weight sum blended unnormalized, weights changed between evaluations or while
-        /// culled), measured by animculling humanMixerMotion/humanMixerShape on
-        /// 6000.0.71f1. Other releases keep the unsupported diagnostic.</summary>
-        internal static bool HumanPlayableMixerMotionMeasured => Family == ReleaseFamily.Unity6000_0;
-
-        /// <summary>Humanoid root motion and bodies composed by AnimationLayerMixerPlayables over
-        /// humanoid clips and mixers (override layers by weight through their masks' body parts,
-        /// additive layers leaving the motion), measured by tests/projects/humanoid mixer.* on
-        /// 6000.0.71f1. Other releases keep the unsupported diagnostic.</summary>
-        internal static bool HumanPlayableLayerMixerMotionMeasured => Family == ReleaseFamily.Unity6000_0;
 
         /// <summary>After skipped updates, a visibility return replays the last event intervals of
         /// clips that a mixer or layer mixer combined (at any depth), but not of a clip that is the

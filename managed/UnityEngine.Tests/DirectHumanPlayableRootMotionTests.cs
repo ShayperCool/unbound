@@ -63,11 +63,14 @@ namespace UnityEngine.Tests
         }
 
         [Theory]
-        [InlineData(TestRelease.Measured, DirectorUpdateMode.Manual, true)]
-        [InlineData(TestRelease.Unmeasured, DirectorUpdateMode.Manual, false)]
-        [InlineData(TestRelease.Measured, DirectorUpdateMode.GameTime, true)]
-        public void ADirectMirroredClipAppliesRootMotionInTheMeasuredManualOutput(
-            string release, DirectorUpdateMode updateMode, bool applies)
+        [InlineData(TestRelease.Measured, DirectorUpdateMode.Manual)]
+        [InlineData(TestRelease.Unmeasured, DirectorUpdateMode.Manual)]
+        [InlineData("6000.4.2f1", DirectorUpdateMode.Manual)]
+        [InlineData(TestRelease.Measured, DirectorUpdateMode.GameTime)]
+        [InlineData(TestRelease.Unmeasured, DirectorUpdateMode.GameTime)]
+        [InlineData("6000.4.2f1", DirectorUpdateMode.GameTime)]
+        public void ADirectMirroredClipAppliesRootMotionAcrossReleases(
+            string release, DirectorUpdateMode updateMode)
         {
             using var pin = TestRelease.Pin(release);
             const string diagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
@@ -83,8 +86,15 @@ namespace UnityEngine.Tests
                 int before = Hits();
                 graph.Evaluate(0f);
                 graph.Evaluate(0.25f);
-                Near.Equal(applies ? new Vector3(-.5f, 0f, 0f) : Vector3.zero, root.transform.position, 1e-5f);
-                Assert.Equal(!applies, Hits() > before);
+                Near.Equal(new Vector3(-.5f, 0f, 0f), root.transform.position, 1e-5f);
+                Assert.Equal(before, Hits());
+
+                // Control: disabling applyRootMotion without OnAnimatorMove suppresses root translation.
+                animator.applyRootMotion = false;
+                var beforeOff = root.transform.position;
+                graph.Evaluate(0.25f);
+                Near.Equal(beforeOff, root.transform.position, 1e-5f);
+                Near.Equal(Vector3.zero, animator.deltaPosition, 1e-5f);
             }
             finally
             {
@@ -601,13 +611,15 @@ namespace UnityEngine.Tests
         }
 
         [Theory]
-        [InlineData("release", false)]
-        [InlineData("shared", true)]
-        [InlineData("fractional", true)]
-        public void UnmeasuredHumanMixerContextsStayDiagnostic(string context, bool measured)
+        [InlineData(TestRelease.Unmeasured, "shared", false)]
+        [InlineData(TestRelease.Unmeasured, "fractional", false)]
+        [InlineData("6000.4.2f1", "shared", false)]
+        [InlineData("6000.4.2f1", "fractional", false)]
+        [InlineData(TestRelease.Measured, "shared", true)]
+        [InlineData(TestRelease.Measured, "fractional", true)]
+        public void UnmeasuredHumanMixerContextsStayDiagnostic(string release, string context, bool measured)
         {
-            string version = ProjectInfo.UnityVersion;
-            ProjectInfo.UnityVersion = context == "release" ? "6000.3.0f1" : "6000.0.71f1";
+            using var pin = TestRelease.Pin(release);
             var root = Rig(out var animator, out var avatar);
             var clip = Clip();
             var graph = PlayableGraph.Create("unsupported-human-mixer");
@@ -670,7 +682,145 @@ namespace UnityEngine.Tests
                 Object.DestroyImmediate(root);
                 Object.DestroyImmediate(avatar);
                 Object.DestroyImmediate(clip);
-                ProjectInfo.UnityVersion = version;
+            }
+        }
+
+        sealed class PassthroughBehaviour : PlayableBehaviour { }
+
+        sealed class RootMotionConsumer : MonoBehaviour
+        {
+            internal Vector3 TotalDelta;
+            internal int CallCount;
+            internal bool ApplyToTransform = true;
+
+            void OnAnimatorMove()
+            {
+                var anim = GetComponent<Animator>();
+                TotalDelta += anim.deltaPosition;
+                CallCount++;
+                if (ApplyToTransform)
+                {
+                    transform.position += anim.deltaPosition;
+                    transform.rotation *= anim.deltaRotation;
+                }
+            }
+        }
+
+        /// <summary>Standard Unity 6000.x humanoid PlayableGraph root motion: a Passthrough
+        /// ScriptPlayable above an AnimationLayerMixerPlayable (with unused/empty weight-0 layers)
+        /// above an AnimationMixerPlayable blending mirrored, unmirrored, and nested mixer clips
+        /// delivers deltaPosition and world translation across measured (6000.0) and unmeasured
+        /// (6000.3, 6000.4) releases, while unmeasured-only features such as OverrideLoopTime
+        /// retain their fallback diagnostic.</summary>
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        [InlineData("6000.4.2f1")]
+        public void PassthroughLayerMixerAndMirroredClipsApplyRootMotionAcrossReleases(string release)
+        {
+            using var pin = TestRelease.Pin(release);
+            const string composedDiagnostic = "Animator root motion of composed playable graph outputs on humanoid avatars";
+            int Hits() => Stubs.HitReport().FirstOrDefault(hit => hit.Key == composedDiagnostic).Value;
+
+            var root = Rig(out var animator, out var avatar);
+            var consumer = root.AddComponent<RootMotionConsumer>();
+            var forward = Clip(turn: false);
+            var mirrored = Clip(turn: false);
+            mirrored.m_Mirror = true;
+            var reverse = Clip(turn: false);
+            reverse.m_Curves.Clear();
+            reverse.m_Curves.Add(new ClipCurve { Binding = new CurveBinding { Path = "", Attribute = "RootT.x", ClassId = 95 }, Curve = AnimationCurve.Linear(0f, 0f, 1f, -4f) });
+            reverse.m_Curves.Add(new ClipCurve { Binding = new CurveBinding { Path = "", Attribute = "RootT.y", ClassId = 95 }, Curve = AnimationCurve.Linear(0f, 1f, 1f, 1f) });
+            reverse.m_Curves.Add(new ClipCurve { Binding = new CurveBinding { Path = "", Attribute = "RootQ.w", ClassId = 95 }, Curve = AnimationCurve.Linear(0f, 1f, 1f, 1f) });
+            reverse.m_Version++;
+
+            var noRootMask = new AvatarMask();
+            noRootMask.SetHumanoidBodyPartActive(AvatarMaskBodyPart.Root, false);
+
+            var graph = PlayableGraph.Create("passthrough-human-layer-mixer");
+            graph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
+            try
+            {
+                var passthrough = ScriptPlayable<PassthroughBehaviour>.Create(graph, 1);
+                passthrough.SetTraversalMode(PlayableTraversalMode.Passthrough);
+
+                var layerMixer = AnimationLayerMixerPlayable.Create(graph, 3);
+                var mixer = AnimationMixerPlayable.Create(graph, 6);
+                var nested = AnimationMixerPlayable.Create(graph, 2);
+                var unusedOverlay = AnimationMixerPlayable.Create(graph, 2);
+
+                var clipA = AnimationClipPlayable.Create(graph, forward);
+                var clipMirrored = AnimationClipPlayable.Create(graph, mirrored);
+                var clipNested = AnimationClipPlayable.Create(graph, forward);
+                clipA.SetApplyFootIK(false);
+                clipMirrored.SetApplyFootIK(false);
+                clipNested.SetApplyFootIK(false);
+
+                nested.ConnectInput(0, clipNested, 0, 1f);
+                mixer.ConnectInput(0, clipA, 0, 0.6f);
+                mixer.ConnectInput(1, clipMirrored, 0, 0.2f);
+                mixer.ConnectInput(2, nested, 0, 0.2f);
+                // Ports 3..5 intentionally left disconnected (as in dynamic clip-pool mixers).
+
+                layerMixer.ConnectInput(0, mixer, 0, 1f);
+                layerMixer.ConnectInput(1, unusedOverlay, 0, 0f);
+                // Layer 2 intentionally left disconnected at weight 0.
+
+                passthrough.ConnectInput(0, layerMixer, 0, 1f);
+                AnimationPlayableOutput.Create(graph, "animation", animator).SetSourcePlayable(passthrough);
+
+                int beforeHits = Hits();
+                graph.Evaluate(0f);
+                graph.Evaluate(0.25f);
+                // Expected X delta: (0.6 * +2 + 0.2 * -2 + 0.2 * +2) * 0.25 = +0.30.
+                Assert.Equal(beforeHits, Hits());
+                Assert.True(consumer.CallCount >= 2);
+                Near.Equal(0.3f, root.transform.position.x, 1e-4f);
+                Near.Equal(0.3f, consumer.TotalDelta.x, 1e-4f);
+
+                // Blend 100% onto the mirrored clip: root must translate along -X (-0.5 over 0.25s).
+                mixer.SetInputWeight(0, 0f);
+                mixer.SetInputWeight(1, 1f);
+                mixer.SetInputWeight(2, 0f);
+                var posBeforeMirror = root.transform.position;
+                graph.Evaluate(0.25f);
+                Near.Equal(-0.5f, root.transform.position.x - posBeforeMirror.x, 1e-4f);
+
+                // Control 1: an override layer with AvatarMaskBodyPart.Root disabled leaves layer 0's root motion intact.
+                var overlayClip = AnimationClipPlayable.Create(graph, reverse);
+                overlayClip.SetApplyFootIK(false);
+                unusedOverlay.ConnectInput(0, overlayClip, 0, 1f);
+                layerMixer.SetLayerMaskFromAvatarMask(1, noRootMask);
+                layerMixer.SetInputWeight(1, 1f);
+                var posBeforeMaskedOverlay = root.transform.position;
+                graph.Evaluate(0.25f);
+                Near.Equal(-0.5f, root.transform.position.x - posBeforeMaskedOverlay.x, 1e-4f);
+
+                // Control 2: unmeasured-only OverrideLoopTime retains fallback diagnostic on unmeasured releases.
+                clipMirrored.SetOverrideLoopTime(true);
+                int hitsBeforeOverride = Hits();
+                var posBeforeOverride = root.transform.position;
+                graph.Evaluate(0.25f);
+                if (release == TestRelease.Measured)
+                {
+                    Assert.Equal(hitsBeforeOverride, Hits());
+                    Near.Equal(-0.5f, root.transform.position.x - posBeforeOverride.x, 1e-4f);
+                }
+                else
+                {
+                    Assert.True(Hits() > hitsBeforeOverride);
+                    Near.Equal(0f, root.transform.position.x - posBeforeOverride.x, 1e-5f);
+                }
+            }
+            finally
+            {
+                graph.Destroy();
+                Object.DestroyImmediate(noRootMask);
+                Object.DestroyImmediate(root);
+                Object.DestroyImmediate(avatar);
+                Object.DestroyImmediate(forward);
+                Object.DestroyImmediate(mirrored);
+                Object.DestroyImmediate(reverse);
             }
         }
 
@@ -784,7 +934,7 @@ namespace UnityEngine.Tests
                 if (expectsDiagnostic)
                 {
                     if (before == 0)
-                        Assert.Contains(logs.Messages, message => message.Contains("one full-weight output of a nonmirrored humanoid clip"));
+                        Assert.Contains(logs.Messages, message => message.Contains("one full-weight output of a humanoid clip"));
                     Near.Equal(Vector3.zero, root.transform.position, 1e-5f);
                     Near.Equal(Vector3.zero, animator.deltaPosition, 1e-5f);
                 }

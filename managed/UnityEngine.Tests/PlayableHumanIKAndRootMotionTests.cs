@@ -108,9 +108,13 @@ namespace UnityEngine.Tests
             }
         }
 
-        [Fact]
-        public void AnimationJobAboveHumanoidControllerPlayableReadsRootMotionVelocity()
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        [InlineData("6000.4.2f1")]
+        public void AnimationJobAboveHumanoidControllerPlayableReadsRootMotionVelocity(string release)
         {
+            using var pin = TestRelease.Pin(release);
             var root = Track(AnimationHumanStreamTests.Humanoid(out var animator));
             animator.applyRootMotion = true;
             var clip = MakeHumanoidMoveClip("WalkX", 4f); // +4 units/sec in clip units
@@ -194,6 +198,10 @@ namespace UnityEngine.Tests
         [Fact]
         public void GenericStateUnderScaledHumanoidControllerPlayableMatchesDirectHumanScale()
         {
+            // Direct generic-only controller motion on a humanoid Animator is gated on
+            // Compat.HumanPlayableGenericControllerMotion (6000.0 measured; unmeasured fallback is
+            // covered by DirectHumanPlayableRootMotionTests.ADirectControllerPlayableUsesTheContributingGenericBase).
+            using var pin = TestRelease.Pin(TestRelease.Measured);
             GameObject MakeTallHumanoid(out Animator anim, float boneScale)
             {
                 var r = Track(AnimationHumanStreamTests.Humanoid(out anim));

@@ -1282,18 +1282,22 @@ namespace Unbound.Runtime.Playables
         internal AnimStream PreviousInputs;
 
 
-        /// <summary>One humanoid clip, or one mixer or layer mixer tree of humanoid clips
-        /// (<see cref="MixerKind.HumanMotionTree"/>), through a single full-weight default-values
-        /// output without an attached controller, uses the humanoid sampler. Mixer composition is
-        /// measured on 6000.0.71f1 only (<see cref="Compat.HumanPlayableMixerMotionMeasured"/>).
+        /// <summary>One humanoid clip, or one mixer or layer mixer tree of humanoid clips and
+        /// humanoid controller playables (<see cref="MixerKind.HumanMotionTree"/>), optionally
+        /// behind passthrough/single-input playables or animation jobs passing their input whole,
+        /// through a single full-weight default-values output without an attached controller, uses
+        /// the humanoid sampler across all Unity releases (documented Unity 6000.0/6000.4 Playables
+        /// API: AnimationPlayableOutput, AnimationMixerPlayable, AnimationLayerMixerPlayable,
+        /// PlayableTraversalMode.Passthrough, Animator.applyRootMotion and OnAnimatorMove).
         /// Such an output of clips without humanoid curves, mixers and layer mixers moves a
         /// humanoid by generic root motion (<see cref="GenericClipTree"/>). An
-        /// AnimatorControllerPlayable with humanoid clips as such an output's source moves the
-        /// Animator by its clips' humanoid root motion, as the Animator's own controller does.
-        /// A measured manual controller output whose only contributing layer plays a generic
-        /// base clip uses generic motion even if the asset contains unused humanoid clips.
-        /// A direct explicit manual output of a mirrored clip, optionally with a single job,
-        /// uses the same root-motion sampler in the measured context. Other graph shapes warn.</summary>
+        /// AnimatorControllerPlayable with humanoid clips as such an output's source (directly or
+        /// behind passthrough/job wrappers) moves the Animator by its clips' humanoid root motion,
+        /// as the Animator's own controller does. A measured manual controller output whose only
+        /// contributing layer plays a generic base clip uses generic motion even if the asset
+        /// contains unused humanoid clips. Composed/multi-output, fractional-weight, shared-node,
+        /// loop-override, and extended motion playable shapes remain gated on
+        /// <see cref="Compat.AnimationStreamVelocityWrites"/>; other graph shapes warn.</summary>
         RootMotionMode MotionModeOf(Animator animator, List<(PlayableOutputData Output, double Dt, bool Seek)> outputs)
         {
             GenericMotionController = null;
@@ -1307,28 +1311,32 @@ namespace Unbound.Runtime.Playables
                 if (!o.Destroyed && o.Weight == 1f
                     && (o.Engine as AnimationOutputState)?.StreamSource == AnimationStreamSource.DefaultValues)
                 {
-                    // Animation jobs pass their input's humanoid motion on (6000.0.71f1,
-                    // tests/projects/humanoid stream.*).
-                    var source = BelowJobs(o.Source);
-                    if (HumanMotionClip(source) || requested && CanMoveMirroredClip(animator, o, source, m_ExplicitEvaluation))
+                    // Passthrough / single-input playables and animation jobs pass their input's
+                    // humanoid motion on (Unity 6000.0/6000.4 PlayableTraversalMode.Passthrough and
+                    // AnimationScriptPlayable; 6000.0.71f1 tests/projects/humanoid stream.*).
+                    var source = BelowPassthroughAndJobs(o.Source, o.SourcePort, out int sourcePort);
+                    if (sourcePort == 0 && HumanMotionClip(source, allowMirrored: true))
                         return RootMotionMode.Human;
                     // A controller's current generic base can move the Animator even when the asset
                     // also contains humanoid clips (6000.0.71f1, humanoid genericController.*).
-                    if (o.Source.Kind is ControllerKind controller && !o.Source.HasConnectedOutput())
+                    if (sourcePort == 0 && source != null && source.Kind is ControllerKind controller && !o.Source.HasConnectedOutput())
                     {
-                        if (CanMoveGenericController(animator, o, controller, m_ExplicitEvaluation))
+                        if (source == o.Source)
                         {
-                            GenericMotionController = controller;
-                            return requested ? RootMotionMode.Compute : RootMotionMode.GenericControllerWithoutRootMotion;
+                            if (CanMoveGenericController(animator, o, controller, m_ExplicitEvaluation))
+                            {
+                                GenericMotionController = controller;
+                                return requested ? RootMotionMode.Compute : RootMotionMode.GenericControllerWithoutRootMotion;
+                            }
+                            if (CanBlendGenericCrossfade(animator, o, controller, m_ExplicitEvaluation))
+                                GenericCrossfadeController = controller;
                         }
-                        if (CanBlendGenericCrossfade(animator, o, controller, m_ExplicitEvaluation))
-                            GenericCrossfadeController = controller;
                         if (controller.HasHumanClips) return RootMotionMode.Human;
                     }
                     // Generic root curves alone move a humanoid as a generic Animator's, by its
                     // human scale (6000.0.71f1, tests/projects/humanoid genericOnHuman.graph).
                     if (source == o.Source && GenericClipTree(o.Source)) return requested ? RootMotionMode.Compute : RootMotionMode.Zero;
-                    if (!o.Source.HasConnectedOutput() && MixerKind.HumanMotionTree(source))
+                    if (sourcePort == 0 && !o.Source.HasConnectedOutput() && MixerKind.HumanMotionTree(source))
                         return RootMotionMode.Human;
                 }
             }
@@ -1351,27 +1359,61 @@ namespace Unbound.Runtime.Playables
                 Stubs.Ignored(outputs.Count == 1 && outputs[0].Output.Source?.Kind is MixerKind
                     ? "Animator root motion of unsupported humanoid mixer output"
                     : "Animator root motion of composed playable graph outputs on humanoid avatars",
-                    "is not applied: one full-weight output of a nonmirrored humanoid clip, or on measured 6000.0.71f1 of a mixer or layer mixer tree of such clips "
-                    + "with input weights that are not infinite, or of clips without humanoid curves, mixers and layer mixers, "
+                    "is not applied: one full-weight output of a humanoid clip, a mixer or layer mixer tree of humanoid clips or humanoid controller playables "
+                    + "with input weights that are not infinite (optionally behind passthrough/single-input playables or animation jobs passing their input whole), "
+                    + "or of clips without humanoid curves, mixers and layer mixers, "
                     + "or of an AnimatorControllerPlayable with humanoid clips or a measured manual generic base, "
                     + "is supported, without a playing controller, shared nodes or loop overrides; "
-                    + "a mirrored clip or a single job above it moves a humanoid with measured manual output settings; "
-                    + "controller playables below mixers or jobs, animation jobs other than ones passing such a source on whole, "
-                    + "fractional or multiple outputs remain unsupported");
+                    + "animation jobs other than ones passing such a source on whole, "
+                    + "offset/motion-to-delta/remove-scale/pose playables, fractional or multiple outputs remain unsupported on unmeasured releases");
             return RootMotionMode.Unsupported;
         }
 
         /// <summary>The node below a chain of animation jobs that pass their first input on whole
-        /// (input weight 1; the node itself when it is not such a job).</summary>
-        static PlayableNode BelowJobs(PlayableNode node)
+        /// (input weight 1) and script/plain playables that pass a single input through
+        /// (<see cref="PlayableTraversalMode.Passthrough"/> or single-input
+        /// <see cref="PlayableTraversalMode.Mix"/>, matching <see cref="EvaluateInto"/>).</summary>
+        internal static PlayableNode BelowPassthroughAndJobs(PlayableNode node, int viaPort, out int port)
         {
-            for (int depth = 0; depth < 64 && node != null && !node.Destroyed && node.Kind is JobKind { ProcessInputs: true }; depth++)
+            port = viaPort;
+            for (int depth = 0; depth < 64 && node != null && !node.Destroyed; depth++)
             {
-                if (node.Inputs.Count == 0 || node.Inputs[0].Node == null || node.Inputs[0].Weight != 1f || node.Inputs[0].SourcePort != 0
-                    || MixerKind.ConsumerCount(node.Inputs[0].Node) != 1) return null;
-                node = node.Inputs[0].Node;
+                if (node.Kind is JobKind { ProcessInputs: true })
+                {
+                    if (port != 0 || node.Inputs.Count == 0 || node.Inputs[0].Node == null || node.Inputs[0].Weight != 1f
+                        || node.Inputs[0].SourcePort != 0 || MixerKind.ConsumerCount(node.Inputs[0].Node) != 1)
+                        return null;
+                    node = node.Inputs[0].Node;
+                    port = 0;
+                    continue;
+                }
+                if (node.Kind is not AnimationKind)
+                {
+                    if (node.Traversal == PlayableTraversalMode.Passthrough)
+                    {
+                        if (port < 0 || port >= node.Inputs.Count || node.Inputs[port].Node == null
+                            || MixerKind.ConsumerCount(node.Inputs[port].Node) != 1)
+                            return null;
+                        var next = node.Inputs[port];
+                        node = next.Node;
+                        port = next.SourcePort;
+                        continue;
+                    }
+                    int connected = 0, last = -1;
+                    for (int i = 0; i < node.Inputs.Count; i++)
+                        if (node.Inputs[i].Node != null) { connected++; last = i; }
+                    if (connected == 1)
+                    {
+                        var next = node.Inputs[last];
+                        if (MixerKind.ConsumerCount(next.Node) != 1) return null;
+                        node = next.Node;
+                        port = next.SourcePort;
+                        continue;
+                    }
+                }
+                return node;
             }
-            return node;
+            return null;
         }
 
         /// <summary>Whether a tree is only clips without humanoid curves, mixers and layer mixers.</summary>
@@ -1419,14 +1461,6 @@ namespace Unbound.Runtime.Playables
                 if (input != null) ClassifyHumanOutput(input, ref hasHumanSource, ref hasGenericSource, depth + 1);
             }
         }
-
-        static bool CanMoveMirroredClip(Animator animator, PlayableOutputData output, PlayableNode source,
-            bool explicitEvaluation) =>
-            Compat.HumanPlayableMirroredMotion && explicitEvaluation && output.Graph.UpdateMode == DirectorUpdateMode.Manual
-            && HumanMotionClip(source, allowMirrored: true)
-            && (output.Source == source || output.Source.Inputs.Count == 1 && output.Source.Inputs[0].Node == source)
-            && animator.updateMode == AnimatorUpdateMode.Normal && !MoveCallbacks.Any(animator)
-            && animator.GetComponent<Rigidbody>() == null && animator.GetComponent<CharacterController>() == null;
 
         static bool CanMoveGenericController(Animator animator, PlayableOutputData output, ControllerKind controller,
             bool explicitEvaluation) =>

@@ -95,12 +95,13 @@ namespace UnityEngine.Tests
             return mixer;
         }
 
-        [Fact]
-        public void LayersMoveTheRootAsTheirHumanoidClipsDo()
+        [Theory]
+        [InlineData(TestRelease.Measured)]
+        [InlineData(TestRelease.Unmeasured)]
+        [InlineData("6000.4.2f1")]
+        public void LayersMoveTheRootAsTheirHumanoidClipsDo(string release)
         {
-            // Layer mixer composition is measured on 6000.0.71f1 (Compat.HumanPlayableLayerMixerMotionMeasured).
-            string version = ProjectInfo.UnityVersion;
-            ProjectInfo.UnityVersion = "6000.0.71f1";
+            using var pin = TestRelease.Pin(release);
             var created = new List<Object>();
             var forward = Clip(2f);
             var back = Clip(-2f);
@@ -139,7 +140,6 @@ namespace UnityEngine.Tests
             }
             finally
             {
-                ProjectInfo.UnityVersion = version;
                 foreach (var o in created) Object.DestroyImmediate(o);
             }
         }
