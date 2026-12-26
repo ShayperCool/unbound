@@ -47,11 +47,11 @@ impl AndroidManagedTrimMode {
             "" | "auto" => Ok(Self::Auto),
             "full" | "all" | "on" | "true" => Ok(Self::Full),
             "assemblies" | "prune" => Ok(Self::Assemblies),
-            "r2r" | "il" | "strip-r2r" => Ok(Self::R2r),
+            "r2r" | "il" | "strip-r2r" | "conservative" => Ok(Self::R2r),
             "off" | "none" | "false" => Ok(Self::Off),
             other => bail!(
                 "unsupported Android managed trim mode '{other}' \
-                 (expected auto, full, assemblies, r2r, or off)"
+                 (expected auto, full, assemblies, r2r, conservative, or off)"
             ),
         }
     }
@@ -125,6 +125,12 @@ pub struct ManagedTrimSelection {
 }
 
 /// CoreCLR runtime and common reflection roots always kept when pruning Android BCL DLLs.
+///
+/// Optional higher-layer BCL assemblies (`System.ComponentModel.TypeConverter`,
+/// `System.Diagnostics.Process`, `System.Diagnostics.TraceSource`, `System.IO.MemoryMappedFiles`,
+/// `System.Collections.Specialized`, `System.ObjectModel`, `System.ComponentModel`) are NOT
+/// unconditionally rooted here: they are kept automatically whenever `UnityEngine.CoreModule`,
+/// the host, any game/SDK assembly, `link.xml`, or a triggered root set references them.
 const CORE_RUNTIME_ROOTS: &[&str] = &[
     "system.private.corelib",
     "mscorlib",
@@ -138,7 +144,6 @@ const CORE_RUNTIME_ROOTS: &[&str] = &[
     "system.buffers",
     "system.memory",
     "system.numerics.vectors",
-    "system.objectmodel",
     "system.threading",
     "system.threading.thread",
     "system.threading.threadpool",
@@ -148,7 +153,6 @@ const CORE_RUNTIME_ROOTS: &[&str] = &[
     "system.collections",
     "system.collections.concurrent",
     "system.collections.nongeneric",
-    "system.collections.specialized",
     "system.linq",
     "system.reflection",
     "system.reflection.emit",
@@ -166,31 +170,28 @@ const CORE_RUNTIME_ROOTS: &[&str] = &[
     "system.io.filesystem.primitives",
     "system.io.compression",
     "system.io.compression.brotli",
-    "system.io.memorymappedfiles",
     "system.globalization",
     "system.resources.resourcemanager",
     "system.diagnostics.debug",
     "system.diagnostics.stacktrace",
-    "system.diagnostics.tracesource",
     "system.diagnostics.tracing",
-    "system.diagnostics.process",
-    "system.componentmodel",
     "system.componentmodel.primitives",
-    "system.componentmodel.typeconverter",
     "system.private.uri",
     "microsoft.win32.primitives",
 ];
 
 /// Networking & TLS assemblies dynamically resolved by CoreCLR's `SocketsHttpHandler` / Android
 /// `SslStream` whenever HTTP/socket networking is reachable.
+///
+/// Legacy `System.Net.Requests` (`HttpWebRequest`/`WebRequest`), `System.Net.ServicePoint`, and
+/// `System.Net.WebHeaderCollection` are NOT loaded by modern `SocketsHttpHandler` / `SslStream` /
+/// `UnityWebRequest`; they are kept automatically whenever game/SDK code references them.
 const NETWORKING_TLS_ROOTS: &[&str] = &[
     "system.net.http",
     "system.net.sockets",
     "system.net.security",
     "system.net.nameresolution",
-    "system.net.requests",
     "system.net.networkinformation",
-    "system.net.servicepoint",
     "system.net.primitives",
     "system.security.cryptography",
     "system.security.cryptography.primitives",
@@ -203,17 +204,24 @@ const NETWORKING_TLS_ROOTS: &[&str] = &[
     "system.formats.asn1",
 ];
 
+/// Transport/networking assemblies whose reachability activates [`NETWORKING_TLS_ROOTS`].
+///
+/// Deliberately excludes `system.net.primitives` (value types such as `IPAddress` referenced by
+/// `System.Security.Cryptography` / `System.Text.Json`) so JSON or hashing alone does not pull
+/// in the full HTTP/TLS/Sockets stack.
 const NETWORKING_TRIGGERS: &[&str] = &[
     "system.net.http",
     "system.net.sockets",
-    "system.net.primitives",
     "system.net.security",
+    "system.net.requests",
+    "system.net.websockets.client",
     "unityengine.unitywebrequestmodule",
 ];
 
 /// Reflection targets commonly instantiated dynamically by Newtonsoft.Json when present.
 const NEWTONSOFT_REFLECTION_ROOTS: &[&str] = &[
     "system.linq.expressions",
+    "system.componentmodel.typeconverter",
     "system.runtime.serialization.primitives",
     "system.runtime.serialization.formatters",
     "system.xml.readerwriter",
@@ -480,9 +488,11 @@ pub fn pe_has_ready_to_run(data: &[u8]) -> bool {
         > 0
 }
 
-/// Fast PE/CLI header check directly from an open file without reading the entire assembly body
-/// into memory. Reads only the DOS/PE/section headers and the 72-byte CLI header.
-pub fn file_has_ready_to_run(path: &std::path::Path) -> std::io::Result<bool> {
+/// Reads the PE/COFF/optional/section headers and 72-byte CLI header from `path` without reading
+/// the rest of the assembly body. Returns `Ok(None)` if `path` is not a valid managed PE image.
+fn read_pe_cli_header_from_file(
+    path: &std::path::Path,
+) -> std::io::Result<Option<(fs::File, Vec<u8>, [u8; 72], Vec<(u32, u32, u32)>)>> {
     use std::io::{Read, Seek, SeekFrom};
     const MAX_PE_HEADER_SCAN: usize = 256 * 1024;
     let mut f = fs::File::open(path)?;
@@ -520,28 +530,38 @@ pub fn file_has_ready_to_run(path: &std::path::Path) -> std::io::Result<bool> {
             extend_to(&mut f, &mut hdr, pe_end_needed)?;
         }
     }
-    let Some((cli_off, cli_sz, _)) = parse_pe_cli_header_location_from_headers(&hdr) else {
-        return Ok(false);
+    let Some((cli_off, cli_sz, sections)) = parse_pe_cli_header_location_from_headers(&hdr) else {
+        return Ok(None);
     };
     if cli_sz < 72 {
-        return Ok(false);
+        return Ok(None);
     }
+    let mut cli = [0u8; 72];
     if let Some(end) = cli_off.checked_add(72)
         && end <= hdr.len()
     {
-        return Ok(le_u32(&hdr, cli_off + 68).unwrap_or(0) > 0);
-    }
-    f.seek(SeekFrom::Start(cli_off as u64))?;
-    let mut cli = [0u8; 72];
-    let mut read_cli = 0usize;
-    while read_cli < cli.len() {
-        match f.read(&mut cli[read_cli..]) {
-            Ok(0) => return Ok(false),
-            Ok(k) => read_cli += k,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+        cli.copy_from_slice(&hdr[cli_off..end]);
+    } else {
+        f.seek(SeekFrom::Start(cli_off as u64))?;
+        let mut read_cli = 0usize;
+        while read_cli < cli.len() {
+            match f.read(&mut cli[read_cli..]) {
+                Ok(0) => return Ok(None),
+                Ok(k) => read_cli += k,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
     }
+    Ok(Some((f, hdr, cli, sections)))
+}
+
+/// Fast PE/CLI header check directly from an open file without reading the entire assembly body
+/// into memory. Reads only the DOS/PE/section headers and the 72-byte CLI header.
+pub fn file_has_ready_to_run(path: &std::path::Path) -> std::io::Result<bool> {
+    let Some((_f, _hdr, cli, _sections)) = read_pe_cli_header_from_file(path)? else {
+        return Ok(false);
+    };
     Ok(le_u32(&cli, 68).unwrap_or(0) > 0)
 }
 
@@ -638,6 +658,65 @@ fn read_idx(b: &[u8], off: usize, size: usize) -> Option<u32> {
     }
 }
 
+/// Returns `true` for compile-time, debugger, analyzer, WinForms designer, or .NET 10 optional
+/// late-bound bridge attributes whose string arguments are NOT hard runtime assembly roots.
+fn is_non_runtime_custom_attribute(ns: &str, name: &str) -> bool {
+    matches!(
+        (ns, name),
+        (
+            "System.Runtime.CompilerServices",
+            "UnsafeAccessorTypeAttribute"
+                | "InternalsVisibleToAttribute"
+                | "TypeForwardedFromAttribute"
+                | "IteratorStateMachineAttribute"
+                | "AsyncStateMachineAttribute"
+                | "AsyncIteratorStateMachineAttribute"
+        ) | ("System.Runtime.InteropServices", "LibraryImportAttribute")
+            | (
+                "System.Diagnostics",
+                "DebuggerTypeProxyAttribute"
+                    | "DebuggerVisualizerAttribute"
+                    | "DebuggerDisplayAttribute"
+            )
+            | (
+                "System.Diagnostics.CodeAnalysis",
+                "UnconditionalSuppressMessageAttribute"
+                    | "RequiresUnreferencedCodeAttribute"
+                    | "RequiresDynamicCodeAttribute"
+                    | "StringSyntaxAttribute"
+                    | "FeatureGuardAttribute"
+                    | "FeatureSwitchDefinitionAttribute"
+            )
+            | (
+                "System.ComponentModel",
+                "EditorAttribute" | "DesignerAttribute"
+            )
+            | ("System", "ObsoleteAttribute")
+            | ("System.Reflection", "AssemblyMetadataAttribute")
+    )
+}
+
+#[derive(Debug, Default)]
+struct DeferredTypeConverterRefs {
+    asm_refs: BTreeSet<String>,
+    type_refs: BTreeMap<String, BTreeSet<(String, String)>>,
+}
+
+struct ParsedAssemblyEntry {
+    meta: AssemblyMetadata,
+    /// `TypeConverterAttribute` targets declared on BCL assemblies; only activated when
+    /// `system.componentmodel.typeconverter` (`TypeDescriptor`) itself becomes reachable.
+    deferred_type_converter: DeferredTypeConverterRefs,
+}
+
+fn is_bcl_stem(stem: &str) -> bool {
+    stem == "mscorlib"
+        || stem == "netstandard"
+        || stem == "system"
+        || stem.starts_with("system.")
+        || stem.starts_with("microsoft.")
+}
+
 /// Parses ECMA-335 `AssemblyRef`, `TypeRef`, `CustomAttribute`, and `ExportedType` metadata tables
 /// from raw PE/CLI DLL bytes. Returns `None` if `data` is not a valid managed PE/CLI assembly.
 pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
@@ -650,41 +729,97 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
     };
 
     let meta_rva = le_u32(data, cli_off.checked_add(8)?)?;
-    let meta_sz = le_u32(data, cli_off.checked_add(12)?)?;
+    let meta_sz = le_u32(data, cli_off.checked_add(12)?)? as usize;
     let r2r_sz = le_u32(data, cli_off.checked_add(68)?).unwrap_or(0);
     if meta_rva == 0 || meta_sz < 20 {
         return None;
     }
     let meta_off = rva2off(meta_rva)?;
-    if data.get(meta_off..meta_off.checked_add(4)?)? != b"BSJB" {
+    let meta_end = meta_off.checked_add(meta_sz)?;
+    if meta_end > data.len() {
         return None;
     }
-    let ver_len = le_u32(data, meta_off + 12)? as usize;
-    let mut off = meta_off.checked_add(16)?.checked_add((ver_len + 3) & !3)?;
-    let n_streams = le_u16(data, off + 2)? as usize;
-    off += 4;
+    parse_metadata_root(&data[meta_off..meta_end], r2r_sz > 0, false).map(|e| e.meta)
+}
+
+/// Reads only the PE/CLI headers and CLI metadata root (`BSJB`) slice from `path`, skipping
+/// ReadyToRun native code and IL method bodies (typically 75-85% of BCL DLL bytes).
+fn parse_assembly_metadata_from_file(
+    path: &std::path::Path,
+    defer_bcl_type_converter: bool,
+) -> Option<ParsedAssemblyEntry> {
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_METADATA_READ: usize = 256 * 1024 * 1024;
+    let (mut f, hdr, cli, sections) = read_pe_cli_header_from_file(path).ok()??;
+    let meta_rva = le_u32(&cli, 8)?;
+    let meta_sz = le_u32(&cli, 12)? as usize;
+    let r2r_sz = le_u32(&cli, 68).unwrap_or(0);
+    if meta_rva == 0 || meta_sz < 20 || meta_sz > MAX_METADATA_READ {
+        return None;
+    }
+    let meta_off = sections.iter().find_map(|&(va, rsz, ra)| {
+        let delta = meta_rva.checked_sub(va)?;
+        (delta < rsz).then(|| (ra as usize).checked_add(delta as usize))?
+    })?;
+    if let Some(meta_end) = meta_off.checked_add(meta_sz)
+        && meta_end <= hdr.len()
+    {
+        return parse_metadata_root(
+            &hdr[meta_off..meta_end],
+            r2r_sz > 0,
+            defer_bcl_type_converter,
+        );
+    }
+    f.seek(SeekFrom::Start(meta_off as u64)).ok()?;
+    let mut meta_buf = vec![0u8; meta_sz];
+    let mut n = 0usize;
+    while n < meta_sz {
+        match f.read(&mut meta_buf[n..]) {
+            Ok(0) => return None,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    parse_metadata_root(&meta_buf, r2r_sz > 0, defer_bcl_type_converter)
+}
+
+/// Parses an ECMA-335 metadata root slice (`BSJB` .. `meta_sz`) into dependency metadata.
+fn parse_metadata_root(
+    meta: &[u8],
+    has_r2r: bool,
+    defer_bcl_type_converter: bool,
+) -> Option<ParsedAssemblyEntry> {
+    use std::borrow::Cow;
+
+    if meta.len() < 20 || &meta[..4] != b"BSJB" {
+        return None;
+    }
+    let ver_len = le_u32(meta, 12)? as usize;
+    let mut off = 16usize.checked_add((ver_len + 3) & !3)?;
+    let n_streams = le_u16(meta, off.checked_add(2)?)? as usize;
+    off = off.checked_add(4)?;
 
     let mut tables_stream: Option<(usize, usize)> = None;
     let mut strings_stream: Option<(usize, usize)> = None;
     let mut blob_stream: Option<(usize, usize)> = None;
     for _ in 0..n_streams {
-        let soff = le_u32(data, off)? as usize;
-        let ssz = le_u32(data, off + 4)? as usize;
-        off += 8;
-        let tail = data.get(off..)?;
+        let soff = le_u32(meta, off)? as usize;
+        let ssz = le_u32(meta, off.checked_add(4)?)? as usize;
+        off = off.checked_add(8)?;
+        let tail = meta.get(off..)?;
         let nul = tail.iter().position(|&b| b == 0)?;
         let name = &tail[..nul];
         off = off.checked_add((nul + 4) & !3)?;
-        let abs = meta_off.checked_add(soff)?;
-        if abs.checked_add(ssz)? > data.len() {
+        if soff.checked_add(ssz)? > meta.len() {
             return None;
         }
         if name == b"#~" || name == b"#-" {
-            tables_stream = Some((abs, ssz));
+            tables_stream = Some((soff, ssz));
         } else if name == b"#Strings" {
-            strings_stream = Some((abs, ssz));
+            strings_stream = Some((soff, ssz));
         } else if name == b"#Blob" {
-            blob_stream = Some((abs, ssz));
+            blob_stream = Some((soff, ssz));
         }
     }
 
@@ -696,7 +831,7 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
         if idx == 0 || idx >= blob_sz {
             return None;
         }
-        let slice = &data[blob_off + idx..blob_off + blob_sz];
+        let slice = &meta[blob_off + idx..blob_off + blob_sz];
         let b0 = *slice.first()?;
         let (hdr, len) = if (b0 & 0x80) == 0 {
             (1usize, usize::from(b0))
@@ -720,28 +855,28 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
         let end = hdr.checked_add(len)?;
         slice.get(hdr..end)
     };
-    let get_str = |idx: u32| -> String {
+    let get_str_cow = |idx: u32| -> Cow<'_, str> {
         let idx = idx as usize;
         if idx == 0 || idx >= str_sz {
-            return String::new();
+            return Cow::Borrowed("");
         }
-        let slice = &data[str_off + idx..str_off + str_sz];
+        let slice = &meta[str_off + idx..str_off + str_sz];
         let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-        String::from_utf8_lossy(&slice[..end]).into_owned()
+        String::from_utf8_lossy(&slice[..end])
     };
 
-    let heap_sizes = *data.get(t_off + 6)?;
+    let heap_sizes = *meta.get(t_off.checked_add(6)?)?;
     let str_ix = if (heap_sizes & 1) != 0 { 4 } else { 2 };
     let guid_ix = if (heap_sizes & 2) != 0 { 4 } else { 2 };
     let blob_ix = if (heap_sizes & 4) != 0 { 4 } else { 2 };
-    let valid = le_u64(data, t_off + 8)?;
+    let valid = le_u64(meta, t_off.checked_add(8)?)?;
 
     let mut pos = t_off.checked_add(24)?;
     let mut counts = [0u32; 64];
     for (tid, slot) in counts.iter_mut().enumerate() {
         if ((valid >> tid) & 1) != 0 {
-            *slot = le_u32(data, pos)?;
-            pos += 4;
+            *slot = le_u32(meta, pos)?;
+            pos = pos.checked_add(4)?;
         }
     }
     // Uncompressed `#-` streams may include a 4-byte extra-data word after row counts.
@@ -778,60 +913,68 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
     let cat = coded(3, &[0x06, 0x0a]);
     let rs = coded(2, &[0x00, 0x1a, 0x23, 0x01]);
     let tomd = coded(1, &[0x02, 0x06]);
+    let method_ix = tid_ix(0x06);
+    let field_ix = tid_ix(0x04);
 
     let row_sizes: [usize; 0x2d] = [
-        2 + str_ix + guid_ix * 3,                            // 0x00 Module
-        rs + str_ix * 2,                                     // 0x01 TypeRef
-        4 + str_ix * 2 + tdor + tid_ix(0x04) + tid_ix(0x06), // 0x02 TypeDef
-        tid_ix(0x04),                                        // 0x03 FieldPtr
-        2 + str_ix + blob_ix,                                // 0x04 Field
-        tid_ix(0x06),                                        // 0x05 MethodPtr
-        4 + 2 + 2 + str_ix + blob_ix + tid_ix(0x08),         // 0x06 MethodDef
-        tid_ix(0x08),                                        // 0x07 ParamPtr
-        2 + 2 + str_ix,                                      // 0x08 Param
-        tid_ix(0x02) + tdor,                                 // 0x09 InterfaceImpl
-        mrp + str_ix + blob_ix,                              // 0x0a MemberRef
-        2 + hc + blob_ix,                                    // 0x0b Constant
-        hca + cat + blob_ix,                                 // 0x0c CustomAttribute
-        hfm + blob_ix,                                       // 0x0d FieldMarshal
-        2 + hds + blob_ix,                                   // 0x0e DeclSecurity
-        2 + 4 + tid_ix(0x02),                                // 0x0f ClassLayout
-        4 + tid_ix(0x04),                                    // 0x10 FieldLayout
-        blob_ix,                                             // 0x11 StandAloneSig
-        tid_ix(0x02) + tid_ix(0x14),                         // 0x12 EventMap
-        tid_ix(0x14),                                        // 0x13 EventPtr
-        2 + str_ix + tdor,                                   // 0x14 Event
-        tid_ix(0x02) + tid_ix(0x17),                         // 0x15 PropertyMap
-        tid_ix(0x17),                                        // 0x16 PropertyPtr
-        2 + str_ix + blob_ix,                                // 0x17 Property
-        2 + tid_ix(0x06) + hs,                               // 0x18 MethodSemantics
-        tid_ix(0x02) + mdor + mdor,                          // 0x19 MethodImpl
-        str_ix,                                              // 0x1a ModuleRef
-        blob_ix,                                             // 0x1b TypeSpec
-        2 + mf + str_ix + tid_ix(0x1a),                      // 0x1c ImplMap
-        4 + tid_ix(0x04),                                    // 0x1d FieldRVA
-        8,                                      // 0x1e ENCLog (Token u32 + FuncCode u32)
-        4,                                      // 0x1f ENCMap
-        4 + 8 + 4 + blob_ix + str_ix * 2,       // 0x20 Assembly
-        4,                                      // 0x21 AssemblyProcessor
-        12,                                     // 0x22 AssemblyOS
-        8 + 4 + blob_ix + str_ix * 2 + blob_ix, // 0x23 AssemblyRef
-        4 + tid_ix(0x23),                       // 0x24 AssemblyRefProcessor
-        12 + tid_ix(0x23),                      // 0x25 AssemblyRefOS
-        4 + str_ix + blob_ix,                   // 0x26 File
-        4 + 4 + str_ix * 2 + imp,               // 0x27 ExportedType
-        4 + 4 + str_ix + imp,                   // 0x28 ManifestResource
-        tid_ix(0x02) * 2,                       // 0x29 NestedClass
-        2 + 2 + tomd + str_ix,                  // 0x2a GenericParam
-        mdor + blob_ix,                         // 0x2b MethodSpec
-        tid_ix(0x2a) + tdor,                    // 0x2c GenericParamConstraint
+        2 + str_ix + guid_ix * 3,                     // 0x00 Module
+        rs + str_ix * 2,                              // 0x01 TypeRef
+        4 + str_ix * 2 + tdor + field_ix + method_ix, // 0x02 TypeDef
+        field_ix,                                     // 0x03 FieldPtr
+        2 + str_ix + blob_ix,                         // 0x04 Field
+        method_ix,                                    // 0x05 MethodPtr
+        4 + 2 + 2 + str_ix + blob_ix + tid_ix(0x08),  // 0x06 MethodDef
+        tid_ix(0x08),                                 // 0x07 ParamPtr
+        2 + 2 + str_ix,                               // 0x08 Param
+        tid_ix(0x02) + tdor,                          // 0x09 InterfaceImpl
+        mrp + str_ix + blob_ix,                       // 0x0a MemberRef
+        2 + hc + blob_ix,                             // 0x0b Constant
+        hca + cat + blob_ix,                          // 0x0c CustomAttribute
+        hfm + blob_ix,                                // 0x0d FieldMarshal
+        2 + hds + blob_ix,                            // 0x0e DeclSecurity
+        2 + 4 + tid_ix(0x02),                         // 0x0f ClassLayout
+        4 + field_ix,                                 // 0x10 FieldLayout
+        blob_ix,                                      // 0x11 StandAloneSig
+        tid_ix(0x02) + tid_ix(0x14),                  // 0x12 EventMap
+        tid_ix(0x14),                                 // 0x13 EventPtr
+        2 + str_ix + tdor,                            // 0x14 Event
+        tid_ix(0x02) + tid_ix(0x17),                  // 0x15 PropertyMap
+        tid_ix(0x17),                                 // 0x16 PropertyPtr
+        2 + str_ix + blob_ix,                         // 0x17 Property
+        2 + method_ix + hs,                           // 0x18 MethodSemantics
+        tid_ix(0x02) + mdor + mdor,                   // 0x19 MethodImpl
+        str_ix,                                       // 0x1a ModuleRef
+        blob_ix,                                      // 0x1b TypeSpec
+        2 + mf + str_ix + tid_ix(0x1a),               // 0x1c ImplMap
+        4 + field_ix,                                 // 0x1d FieldRVA
+        8,                                            // 0x1e ENCLog (Token u32 + FuncCode u32)
+        4,                                            // 0x1f ENCMap
+        4 + 8 + 4 + blob_ix + str_ix * 2,             // 0x20 Assembly
+        4,                                            // 0x21 AssemblyProcessor
+        12,                                           // 0x22 AssemblyOS
+        8 + 4 + blob_ix + str_ix * 2 + blob_ix,       // 0x23 AssemblyRef
+        4 + tid_ix(0x23),                             // 0x24 AssemblyRefProcessor
+        12 + tid_ix(0x23),                            // 0x25 AssemblyRefOS
+        4 + str_ix + blob_ix,                         // 0x26 File
+        4 + 4 + str_ix * 2 + imp,                     // 0x27 ExportedType
+        4 + 4 + str_ix + imp,                         // 0x28 ManifestResource
+        tid_ix(0x02) * 2,                             // 0x29 NestedClass
+        2 + 2 + tomd + str_ix,                        // 0x2a GenericParam
+        mdor + blob_ix,                               // 0x2b MethodSpec
+        tid_ix(0x2a) + tdor,                          // 0x2c GenericParamConstraint
     ];
 
-    let mut type_refs_raw: Vec<(u32, u32, String, String)> = Vec::new();
+    let need_ca = counts[0x0c] > 0 && blob_stream.is_some();
+    // Store raw `#Strings` offsets `(tag, rid, ns_idx, name_idx)` so scanning produces zero
+    // per-row heap `String` allocations.
+    let mut type_refs_raw: Vec<(u32, u32, u32, u32)> = Vec::new();
+    let mut td_meta: Vec<(u32, u32, u32)> = Vec::new(); // (ns_idx, name_idx, method_list)
+    let mut mr_parent: Vec<(u32, u32)> = Vec::new(); // (parent_tag, parent_rid)
     let mut asm_refs_vec: Vec<String> = Vec::new();
-    let mut exported_raw: Vec<(u32, u32, String, String)> = Vec::new();
+    let mut exported_types: HashMap<(String, String), String> = HashMap::new();
     let mut custom_attr_asm_refs: BTreeSet<String> = BTreeSet::new();
     let mut custom_attr_type_refs: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    let mut deferred_type_converter = DeferredTypeConverterRefs::default();
 
     for (tid, &rsz) in row_sizes.iter().enumerate() {
         let cnt = counts[tid] as usize;
@@ -839,7 +982,7 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
             continue;
         }
         let table_bytes = cnt.checked_mul(rsz)?;
-        if pos.checked_add(table_bytes)? > data.len() {
+        if pos.checked_add(table_bytes)? > meta.len() {
             return None;
         }
         match tid {
@@ -847,29 +990,104 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
                 type_refs_raw.reserve(cnt);
                 for r in 0..cnt {
                     let row = pos + r * rsz;
-                    let scope = read_idx(data, row, rs)?;
-                    let tname = get_str(read_idx(data, row + rs, str_ix)?);
-                    let tns = get_str(read_idx(data, row + rs + str_ix, str_ix)?);
-                    type_refs_raw.push((scope & 3, scope >> 2, tns, tname));
+                    let scope = read_idx(meta, row, rs)?;
+                    let name_idx = read_idx(meta, row + rs, str_ix)?;
+                    let ns_idx = read_idx(meta, row + rs + str_ix, str_ix)?;
+                    type_refs_raw.push((scope & 3, scope >> 2, ns_idx, name_idx));
                 }
             }
-            0x0c => {
-                if blob_stream.is_some() {
-                    let val_off = hca + cat;
-                    for r in 0..cnt {
-                        let row = pos + r * rsz;
-                        let blob_idx = read_idx(data, row + val_off, blob_ix)?;
-                        if let Some(blob) = get_blob(blob_idx)
-                            && blob.len() >= 4
-                            && blob[0] == 0x01
-                            && blob[1] == 0x00
-                        {
-                            extract_custom_attr_type_refs(
-                                &blob[2..],
-                                &mut custom_attr_asm_refs,
-                                &mut custom_attr_type_refs,
-                            );
+            0x02 if need_ca => {
+                td_meta.reserve(cnt);
+                let ml_off = 4 + str_ix * 2 + tdor + field_ix;
+                for r in 0..cnt {
+                    let row = pos + r * rsz;
+                    let name_idx = read_idx(meta, row + 4, str_ix)?;
+                    let ns_idx = read_idx(meta, row + 4 + str_ix, str_ix)?;
+                    let method_list = read_idx(meta, row + ml_off, method_ix)?;
+                    td_meta.push((ns_idx, name_idx, method_list));
+                }
+            }
+            0x0a if need_ca => {
+                mr_parent.reserve(cnt);
+                for r in 0..cnt {
+                    let row = pos + r * rsz;
+                    let parent = read_idx(meta, row, mrp)?;
+                    mr_parent.push((parent & 7, parent >> 3));
+                }
+            }
+            0x0c if need_ca => {
+                let val_off = hca + cat;
+                for r in 0..cnt {
+                    let row = pos + r * rsz;
+                    let blob_idx = read_idx(meta, row + val_off, blob_ix)?;
+                    let Some(blob) = get_blob(blob_idx) else {
+                        continue;
+                    };
+                    // Fast reject: >95% of CustomAttribute blobs have no comma or are empty
+                    // parameterless attributes (`01 00 00 00`), so skip them before decoding.
+                    if blob.len() < 7
+                        || blob[0] != 0x01
+                        || blob[1] != 0x00
+                        || !blob[2..].contains(&b',')
+                    {
+                        continue;
+                    }
+                    let cat_val = read_idx(meta, row + hca, cat)?;
+                    let cat_tag = cat_val & 7;
+                    let cat_rid = cat_val >> 3;
+                    let attr_ns_name: Option<(u32, u32)> = match cat_tag {
+                        // CustomAttributeType::MethodDef (1-based)
+                        2 if cat_rid >= 1 && !td_meta.is_empty() => {
+                            let idx = td_meta.partition_point(|&(_, _, ml)| ml <= cat_rid);
+                            (idx > 0).then(|| {
+                                let (ns, nm, _) = td_meta[idx - 1];
+                                (ns, nm)
+                            })
                         }
+                        // CustomAttributeType::MemberRef (1-based)
+                        3 if cat_rid >= 1 => {
+                            mr_parent.get(cat_rid as usize - 1).and_then(|&(pt, pr)| {
+                                match pt {
+                                    // MemberRefParent::TypeDef
+                                    0 if pr >= 1 => {
+                                        td_meta.get(pr as usize - 1).map(|&(ns, nm, _)| (ns, nm))
+                                    }
+                                    // MemberRefParent::TypeRef
+                                    1 if pr >= 1 => type_refs_raw
+                                        .get(pr as usize - 1)
+                                        .map(|&(_, _, ns, nm)| (ns, nm)),
+                                    _ => None,
+                                }
+                            })
+                        }
+                        _ => None,
+                    };
+                    let mut is_deferred_tc = false;
+                    if let Some((attr_ns_idx, attr_nm_idx)) = attr_ns_name {
+                        let attr_ns = get_str_cow(attr_ns_idx);
+                        let attr_nm = get_str_cow(attr_nm_idx);
+                        if is_non_runtime_custom_attribute(&attr_ns, &attr_nm) {
+                            continue;
+                        }
+                        if defer_bcl_type_converter
+                            && attr_ns == "System.ComponentModel"
+                            && attr_nm == "TypeConverterAttribute"
+                        {
+                            is_deferred_tc = true;
+                        }
+                    }
+                    if is_deferred_tc {
+                        extract_custom_attr_type_refs(
+                            &blob[2..],
+                            &mut deferred_type_converter.asm_refs,
+                            &mut deferred_type_converter.type_refs,
+                        );
+                    } else {
+                        extract_custom_attr_type_refs(
+                            &blob[2..],
+                            &mut custom_attr_asm_refs,
+                            &mut custom_attr_type_refs,
+                        );
                     }
                 }
             }
@@ -877,18 +1095,32 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
                 asm_refs_vec.reserve(cnt);
                 for r in 0..cnt {
                     let row = pos + r * rsz;
-                    let name_idx = read_idx(data, row + 8 + 4 + blob_ix, str_ix)?;
-                    asm_refs_vec.push(get_str(name_idx).to_ascii_lowercase());
+                    let name_idx = read_idx(meta, row + 8 + 4 + blob_ix, str_ix)?;
+                    asm_refs_vec.push(get_str_cow(name_idx).to_ascii_lowercase());
                 }
             }
             0x27 => {
-                exported_raw.reserve(cnt);
+                // Record top-level ExportedType rows (`Implementation::AssemblyRef`, tag == 1)
+                // directly (`0x23 AssemblyRef` is always parsed before `0x27 ExportedType`).
+                // Nested ExportedType rows (`Implementation::ExportedType`, tag == 2) carry an
+                // empty namespace and must NOT be inserted under `("", nested_name)` where they
+                // could clobber a top-level global-namespace type; nested `TypeRef`s already
+                // resolve up to their enclosing top-level `TypeRef` before querying
+                // `exported_types`.
+                exported_types.reserve(cnt);
                 for r in 0..cnt {
                     let row = pos + r * rsz;
-                    let tname = get_str(read_idx(data, row + 8, str_ix)?);
-                    let tns = get_str(read_idx(data, row + 8 + str_ix, str_ix)?);
-                    let impv = read_idx(data, row + 8 + str_ix * 2, imp)?;
-                    exported_raw.push((impv & 3, impv >> 2, tns, tname));
+                    let impv = read_idx(meta, row + 8 + str_ix * 2, imp)?;
+                    if (impv & 3) != 1 {
+                        continue;
+                    }
+                    let ri = (impv >> 2) as usize;
+                    if ri >= 1 && ri <= asm_refs_vec.len() {
+                        let tname = get_str_cow(read_idx(meta, row + 8, str_ix)?).into_owned();
+                        let tns =
+                            get_str_cow(read_idx(meta, row + 8 + str_ix, str_ix)?).into_owned();
+                        exported_types.insert((tns, tname), asm_refs_vec[ri - 1].clone());
+                    }
                 }
             }
             _ => {}
@@ -896,23 +1128,26 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
         pos += table_bytes;
     }
 
-    // Resolve TypeRef chains (including nested TypeRefs) to their top-level AssemblyRef scope.
+    // Resolve TypeRef chains (including nested TypeRefs) on raw integer indices before decoding
+    // strings so nested rows never allocate intermediate Strings.
     let mut type_refs: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     for start_idx in 0..type_refs_raw.len() {
         let mut idx = start_idx;
         let mut steps = 0usize;
         while steps < 32 {
             steps += 1;
-            let (tag, rid, ref tns, ref tname) = type_refs_raw[idx];
+            let (tag, rid, ns_idx, name_idx) = type_refs_raw[idx];
             match tag {
                 // ResolutionScope::AssemblyRef (1-based)
                 2 => {
                     let ri = rid as usize;
                     if ri >= 1 && ri <= asm_refs_vec.len() {
+                        let tns = get_str_cow(ns_idx).into_owned();
+                        let tname = get_str_cow(name_idx).into_owned();
                         type_refs
                             .entry(asm_refs_vec[ri - 1].clone())
                             .or_default()
-                            .insert((tns.clone(), tname.clone()));
+                            .insert((tns, tname));
                     }
                     break;
                 }
@@ -930,22 +1165,6 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
         }
     }
 
-    // Record top-level ExportedType rows (`Implementation::AssemblyRef`, tag == 1).
-    // Nested ExportedType rows (`Implementation::ExportedType`, tag == 2) carry an empty
-    // namespace and must NOT be inserted under `("", nested_name)` where they could clobber a
-    // top-level global-namespace type; nested `TypeRef`s already resolve up to their enclosing
-    // top-level `TypeRef` before querying `exported_types`.
-    let mut exported_types: HashMap<(String, String), String> =
-        HashMap::with_capacity(exported_raw.len());
-    for (tag, rid, tns, tname) in &exported_raw {
-        if *tag == 1 {
-            let ri = *rid as usize;
-            if ri >= 1 && ri <= asm_refs_vec.len() {
-                exported_types.insert((tns.clone(), tname.clone()), asm_refs_vec[ri - 1].clone());
-            }
-        }
-    }
-
     let type_def_count = counts[0x02];
     // Pure type-forwarder facades (`netstandard.dll`, `mscorlib.dll`, `System.dll`,
     // `UnityEngine.*Module.dll`) define only `<Module>` (`type_def_count <= 1`) and forward types
@@ -953,15 +1172,18 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
     let is_pure_facade = type_def_count <= 1 && !exported_types.is_empty();
     let asm_refs: BTreeSet<String> = asm_refs_vec.into_iter().filter(|s| !s.is_empty()).collect();
 
-    Some(AssemblyMetadata {
-        has_r2r: r2r_sz > 0,
-        type_def_count,
-        is_pure_facade,
-        asm_refs,
-        type_refs,
-        exported_types,
-        custom_attr_asm_refs,
-        custom_attr_type_refs,
+    Some(ParsedAssemblyEntry {
+        meta: AssemblyMetadata {
+            has_r2r,
+            type_def_count,
+            is_pure_facade,
+            asm_refs,
+            type_refs,
+            exported_types,
+            custom_attr_asm_refs,
+            custom_attr_type_refs,
+        },
+        deferred_type_converter,
     })
 }
 
@@ -1132,8 +1354,9 @@ fn extract_type_refs_from_slice(
         if asm_end == asm_start {
             continue;
         }
-        // Skip key=value assembly-identity attributes (`Version=`, `Culture=`, `PublicKeyToken=`).
-        if asm_end < len && bytes[asm_end] == b'=' {
+        // Skip key=value assembly-identity attributes (`Version=`, `Culture=`, `PublicKeyToken=`)
+        // and non-assembly tokens inside generic display names such as `<System.String,System.Object>`.
+        if asm_end < len && !matches!(bytes[asm_end], b',' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
             continue;
         }
         let token = &bytes[asm_start..asm_end];
@@ -1329,268 +1552,570 @@ pub fn compute_reachable_managed_assemblies_with_roots(
         fallback_reason: Some(reason),
     };
 
-    // Parse all candidate assemblies in parallel.
-    let mut to_parse: Vec<(String, PathBuf, bool)> =
-        Vec::with_capacity(game_dll_paths.len() + managed_dlls.len() + facade_dlls.len());
+    // Index all candidate assemblies by lowercased stem without reading any file yet; lazy
+    // wave-based parsing below opens and parses ONLY reachable assemblies (skipping 60-75% of
+    // unreferenced BCL DLLs and unused UnityEngine.*Module facades completely).
+    let mut stem_candidates: HashMap<String, (Vec<PathBuf>, bool)> =
+        HashMap::with_capacity(game_dll_paths.len() + managed_dlls.len() + facade_dlls.len());
+    let mut game_stems: Vec<String> = Vec::with_capacity(game_dll_paths.len());
     for p in game_dll_paths {
         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-            to_parse.push((stem_lower(name), p.clone(), true));
-        }
-    }
-    for (name, p) in managed_dlls {
-        to_parse.push((stem_lower(name), p.clone(), false));
-    }
-    for (name, p) in facade_dlls {
-        to_parse.push((stem_lower(name), p.clone(), false));
-    }
-
-    let parsed: Vec<(String, PathBuf, bool, Option<AssemblyMetadata>)> = to_parse
-        .into_par_iter()
-        .map(|(stem, path, is_game)| {
-            let meta = fs::read(&path)
-                .ok()
-                .and_then(|bytes| parse_assembly_metadata(&bytes));
-            (stem, path, is_game, meta)
-        })
-        .collect();
-
-    let mut by_stem: HashMap<String, AssemblyMetadata> = HashMap::with_capacity(parsed.len());
-    let mut game_stems: HashSet<String> = HashSet::with_capacity(game_dll_paths.len());
-    for (stem, path, is_game, meta_opt) in parsed {
-        if is_game {
-            game_stems.insert(stem.clone());
-        }
-        match meta_opt {
-            Some(meta) => {
-                // Prefer game or non-facade implementation metadata if a stem appears twice
-                // (e.g. a facade copy of netstandard alongside the BCL copy).
-                by_stem
-                    .entry(stem)
-                    .and_modify(|existing| {
-                        if existing.is_pure_facade && !meta.is_pure_facade {
-                            *existing = meta.clone();
-                        }
-                    })
-                    .or_insert(meta);
+            let stem = stem_lower(name);
+            let entry = stem_candidates
+                .entry(stem.clone())
+                .or_insert_with(|| (Vec::new(), false));
+            if !entry.1 {
+                entry.1 = true;
+                game_stems.push(stem);
             }
-            None if is_game
-                || is_unbound_host_assembly(&stem)
-                || is_core_facade_assembly(&stem) =>
+            if !entry.0.contains(p) {
+                entry.0.push(p.clone());
+            }
+        }
+    }
+    for (name, p) in managed_dlls.iter().chain(facade_dlls.iter()) {
+        let stem = stem_lower(name);
+        let entry = stem_candidates
+            .entry(stem)
+            .or_insert_with(|| (Vec::new(), false));
+        if !entry.0.contains(p) {
+            entry.0.push(p.clone());
+        }
+    }
+
+    let mut stem_to_id: HashMap<String, usize> = HashMap::with_capacity(stem_candidates.len());
+    let mut entries: Vec<ParsedAssemblyEntry> = Vec::with_capacity(64);
+    let mut processed_non_facade: Vec<bool> = Vec::with_capacity(64);
+    let mut is_game_id: Vec<bool> = Vec::with_capacity(64);
+    let mut preserve_all_id: Vec<bool> = Vec::with_capacity(64);
+    let mut needed_stems: HashSet<String> = HashSet::with_capacity(128);
+    let mut queued_for_parse: HashSet<String> = HashSet::with_capacity(128);
+    let mut parse_queue: Vec<String> = Vec::with_capacity(96);
+    let mut asm_worklist: Vec<usize> = Vec::with_capacity(96);
+    let mut processed_types: HashSet<(usize, String, String)> = HashSet::new();
+    let mut type_worklist: Vec<(usize, String, String)> = Vec::new();
+    let mut pending_type_lookups: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+    let enqueue_type = |id: usize,
+                        ns: String,
+                        name: String,
+                        processed: &mut HashSet<(usize, String, String)>,
+                        queue: &mut Vec<(usize, String, String)>| {
+        if processed.insert((id, ns.clone(), name.clone())) {
+            queue.push((id, ns, name));
+        }
+    };
+
+    let mark_needed = |stem: &str,
+                       stem_candidates: &HashMap<String, (Vec<PathBuf>, bool)>,
+                       stem_to_id: &HashMap<String, usize>,
+                       needed_stems: &mut HashSet<String>,
+                       queued_for_parse: &mut HashSet<String>,
+                       parse_queue: &mut Vec<String>,
+                       asm_worklist: &mut Vec<usize>| {
+        if needed_stems.insert(stem.to_string()) {
+            if let Some(&id) = stem_to_id.get(stem) {
+                asm_worklist.push(id);
+            } else if stem_candidates.contains_key(stem)
+                && queued_for_parse.insert(stem.to_string())
             {
-                return keep_all(format!(
-                    "could not parse ECMA-335 metadata of required assembly {}",
-                    path.display()
-                ));
+                parse_queue.push(stem.to_string());
             }
-            None => {}
         }
-    }
+    };
 
-    let mut needed_assemblies: HashSet<String> = HashSet::new();
-    let mut preserve_all_facades: HashSet<String> = HashSet::new();
+    let enqueue_type_for_stem =
+        |ref_asm: &str,
+         ns: String,
+         nm: String,
+         stem_to_id: &HashMap<String, usize>,
+         processed_types: &mut HashSet<(usize, String, String)>,
+         type_worklist: &mut Vec<(usize, String, String)>,
+         pending_type_lookups: &mut HashMap<String, Vec<(String, String)>>| {
+            if let Some(&ref_id) = stem_to_id.get(ref_asm) {
+                enqueue_type(ref_id, ns, nm, processed_types, type_worklist);
+            } else {
+                pending_type_lookups
+                    .entry(ref_asm.to_string())
+                    .or_default()
+                    .push((ns, nm));
+            }
+        };
 
     // 1. All game assemblies are roots.
     for stem in &game_stems {
-        needed_assemblies.insert(stem.clone());
+        mark_needed(
+            stem,
+            &stem_candidates,
+            &stem_to_id,
+            &mut needed_stems,
+            &mut queued_for_parse,
+            &mut parse_queue,
+            &mut asm_worklist,
+        );
     }
     // 2. All Unbound host / core engine assemblies in `managed_dlls` and all protected Unity
     //    facades (including non-allow-listed `UnityEngine.*` modules) in `facade_dlls` are
-    //    unconditional roots so their own dependencies are also traversed in the fixpoint loop.
+    //    unconditional roots so their own dependencies are also traversed in the closure.
     for (name, _) in managed_dlls {
         let stem = stem_lower(name);
         if is_unbound_host_assembly(&stem) || is_core_unity_module(&stem) {
-            needed_assemblies.insert(stem);
+            mark_needed(
+                &stem,
+                &stem_candidates,
+                &stem_to_id,
+                &mut needed_stems,
+                &mut queued_for_parse,
+                &mut parse_queue,
+                &mut asm_worklist,
+            );
         }
     }
     for (name, _) in facade_dlls {
         let stem = stem_lower(name);
         if is_protected_unity_facade(&stem) {
-            needed_assemblies.insert(stem);
+            mark_needed(
+                &stem,
+                &stem_candidates,
+                &stem_to_id,
+                &mut needed_stems,
+                &mut queued_for_parse,
+                &mut parse_queue,
+                &mut asm_worklist,
+            );
         }
     }
     // 2b. Serialized scene/prefab/ScriptableObject component class IDs & explicit extra roots
     //     keep their owning `UnityEngine.*Module.dll` facade even with zero C# AssemblyRefs.
     for &class_id in &extra_roots.serialized_class_ids {
         if let Some(module_stem) = unity_module_for_class_id(class_id) {
-            needed_assemblies.insert(module_stem.to_string());
+            mark_needed(
+                module_stem,
+                &stem_candidates,
+                &stem_to_id,
+                &mut needed_stems,
+                &mut queued_for_parse,
+                &mut parse_queue,
+                &mut asm_worklist,
+            );
         }
     }
     for root in &extra_roots.extra_assembly_roots {
-        needed_assemblies.insert(stem_lower(root));
+        let stem = stem_lower(root);
+        mark_needed(
+            &stem,
+            &stem_candidates,
+            &stem_to_id,
+            &mut needed_stems,
+            &mut queued_for_parse,
+            &mut parse_queue,
+            &mut asm_worklist,
+        );
     }
     // 3. Curated CoreCLR runtime & reflection roots.
     for &root in CORE_RUNTIME_ROOTS {
-        needed_assemblies.insert(root.to_string());
+        mark_needed(
+            root,
+            &stem_candidates,
+            &stem_to_id,
+            &mut needed_stems,
+            &mut queued_for_parse,
+            &mut parse_queue,
+            &mut asm_worklist,
+        );
     }
-    // 4. Unity `link.xml` preserved assemblies & specific type/namespace rules.
-    let mut needed_types: HashSet<(String, (String, String))> = HashSet::new();
-    for (asm_lower, rule) in &link_rules.assemblies {
-        needed_assemblies.insert(asm_lower.clone());
-        if rule.preserve_all {
-            preserve_all_facades.insert(asm_lower.clone());
-        }
-        for (type_full, mode) in &rule.types {
-            if mode == "nothing" {
-                continue;
-            }
-            if type_full == "*" {
-                preserve_all_facades.insert(asm_lower.clone());
-            } else if let Some(prefix) = type_full.strip_suffix(".*") {
-                if let Some(meta) = by_stem.get(asm_lower) {
-                    for (ns, name) in meta.exported_types.keys() {
-                        if ns == prefix || ns.starts_with(&format!("{prefix}.")) {
-                            needed_types.insert((asm_lower.clone(), (ns.clone(), name.clone())));
-                        }
-                    }
-                }
-            } else if type_full.contains('*') {
-                if let Some(meta) = by_stem.get(asm_lower) {
-                    for (ns, name) in meta.exported_types.keys() {
-                        let full = if ns.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{ns}.{name}")
-                        };
-                        if wildcard_match(type_full, &full) {
-                            needed_types.insert((asm_lower.clone(), (ns.clone(), name.clone())));
-                        }
-                    }
-                }
-            } else {
-                // Strip nested type suffix (`Outer/Inner` or `Outer+Inner`) to top-level type.
-                let top = type_full
-                    .split(['/', '+'])
-                    .next()
-                    .unwrap_or(type_full)
-                    .trim();
-                let (ns, name) = match top.rsplit_once('.') {
-                    Some((ns, n)) => (ns.to_string(), n.to_string()),
-                    None => (String::new(), top.to_string()),
-                };
-                if !name.is_empty() {
-                    needed_types.insert((asm_lower.clone(), (ns, name)));
-                }
-            }
-        }
+    // 4. Unity `link.xml` preserved assemblies (their specific type/namespace rules are applied as
+    //    soon as each assembly is parsed in Wave 0).
+    for asm_lower in link_rules.assemblies.keys() {
+        mark_needed(
+            asm_lower,
+            &stem_candidates,
+            &stem_to_id,
+            &mut needed_stems,
+            &mut queued_for_parse,
+            &mut parse_queue,
+            &mut asm_worklist,
+        );
     }
-    let mut processed_non_facade: HashSet<String> = HashSet::new();
-    let mut processed_types: HashSet<(String, (String, String))> = HashSet::new();
+
     let mut networking_roots_added = false;
     let mut newtonsoft_roots_added = false;
+    let mut typeconverter_deferred_activated = false;
 
+    // Lazy parallel wave-parse + O(V + E) worklist closure over dense assembly IDs and forwarded
+    // `(asm_id, ns, name)` types.
     loop {
-        let mut changed = false;
+        if !parse_queue.is_empty() {
+            let wave_stems: Vec<String> = parse_queue.drain(..).collect();
+            let wave_results: Vec<(String, PathBuf, bool, Option<ParsedAssemblyEntry>)> =
+                wave_stems
+                    .into_par_iter()
+                    .filter_map(|stem| {
+                        let (paths, is_game) = stem_candidates.get(&stem)?;
+                        let defer_bcl_tc = !is_game && is_bcl_stem(&stem);
+                        let mut best: Option<ParsedAssemblyEntry> = None;
+                        let mut first_failed: Option<PathBuf> = None;
+                        for p in paths {
+                            match parse_assembly_metadata_from_file(p, defer_bcl_tc) {
+                                Some(entry) => {
+                                    // Prefer non-facade implementation metadata if a stem appears
+                                    // twice (e.g. a facade copy of netstandard alongside the BCL copy).
+                                    if best.as_ref().is_none_or(|b| {
+                                        b.meta.is_pure_facade && !entry.meta.is_pure_facade
+                                    }) {
+                                        best = Some(entry);
+                                    }
+                                }
+                                None => {
+                                    if first_failed.is_none() {
+                                        first_failed = Some(p.clone());
+                                    }
+                                }
+                            }
+                        }
+                        let err_path = first_failed.unwrap_or_else(|| paths[0].clone());
+                        Some((stem, err_path, *is_game, best))
+                    })
+                    .collect();
 
-        // Conditional subsystem roots triggered by reachability.
+            for (stem, err_path, is_game, entry_opt) in wave_results {
+                match entry_opt {
+                    Some(entry) => {
+                        let id = entries.len();
+                        let mut preserve_all = false;
+                        if let Some(rule) = link_rules.assemblies.get(&stem) {
+                            if rule.preserve_all {
+                                preserve_all = true;
+                            }
+                            for (type_full, mode) in &rule.types {
+                                if mode == "nothing" {
+                                    continue;
+                                }
+                                if type_full == "*" {
+                                    preserve_all = true;
+                                } else if let Some(prefix) = type_full.strip_suffix(".*") {
+                                    for (ns, name) in entry.meta.exported_types.keys() {
+                                        if ns == prefix
+                                            || (ns.len() > prefix.len()
+                                                && ns.starts_with(prefix)
+                                                && ns.as_bytes()[prefix.len()] == b'.')
+                                        {
+                                            enqueue_type(
+                                                id,
+                                                ns.clone(),
+                                                name.clone(),
+                                                &mut processed_types,
+                                                &mut type_worklist,
+                                            );
+                                        }
+                                    }
+                                } else if type_full.contains('*') {
+                                    for (ns, name) in entry.meta.exported_types.keys() {
+                                        let full = if ns.is_empty() {
+                                            name.clone()
+                                        } else {
+                                            format!("{ns}.{name}")
+                                        };
+                                        if wildcard_match(type_full, &full) {
+                                            enqueue_type(
+                                                id,
+                                                ns.clone(),
+                                                name.clone(),
+                                                &mut processed_types,
+                                                &mut type_worklist,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    // Strip nested type suffix (`Outer/Inner` or `Outer+Inner`) to top-level type.
+                                    let top = type_full
+                                        .split(['/', '+'])
+                                        .next()
+                                        .unwrap_or(type_full)
+                                        .trim();
+                                    let (ns, name) = match top.rsplit_once('.') {
+                                        Some((ns, n)) => (ns.to_string(), n.to_string()),
+                                        None => (String::new(), top.to_string()),
+                                    };
+                                    if !name.is_empty() {
+                                        enqueue_type(
+                                            id,
+                                            ns,
+                                            name,
+                                            &mut processed_types,
+                                            &mut type_worklist,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(pending) = pending_type_lookups.remove(&stem) {
+                            for (ns, nm) in pending {
+                                enqueue_type(id, ns, nm, &mut processed_types, &mut type_worklist);
+                            }
+                        }
+
+                        stem_to_id.insert(stem, id);
+                        entries.push(entry);
+                        processed_non_facade.push(false);
+                        is_game_id.push(is_game);
+                        preserve_all_id.push(preserve_all);
+                        asm_worklist.push(id);
+                    }
+                    None if is_game
+                        || is_unbound_host_assembly(&stem)
+                        || is_core_facade_assembly(&stem) =>
+                    {
+                        return keep_all(format!(
+                            "could not parse ECMA-335 metadata of required assembly {}",
+                            err_path.display()
+                        ));
+                    }
+                    None => {}
+                }
+            }
+        }
+
         if !networking_roots_added
             && NETWORKING_TRIGGERS
                 .iter()
-                .any(|&t| needed_assemblies.contains(t))
+                .any(|&t| needed_stems.contains(t))
         {
             networking_roots_added = true;
             for &r in NETWORKING_TLS_ROOTS {
-                if needed_assemblies.insert(r.to_string()) {
-                    changed = true;
-                }
+                mark_needed(
+                    r,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
             }
         }
-        if !newtonsoft_roots_added && needed_assemblies.contains("newtonsoft.json") {
+        if !newtonsoft_roots_added && needed_stems.contains("newtonsoft.json") {
             newtonsoft_roots_added = true;
             for &r in NEWTONSOFT_REFLECTION_ROOTS {
-                if needed_assemblies.insert(r.to_string()) {
-                    changed = true;
+                mark_needed(
+                    r,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
+            }
+        }
+        if !typeconverter_deferred_activated
+            && needed_stems.contains("system.componentmodel.typeconverter")
+        {
+            typeconverter_deferred_activated = true;
+            // Activate deferred BCL `TypeConverterAttribute` references on every already-processed
+            // implementation assembly.
+            for (id, entry) in entries.iter().enumerate() {
+                if !processed_non_facade[id] {
+                    continue;
+                }
+                for ref_asm in &entry.deferred_type_converter.asm_refs {
+                    mark_needed(
+                        ref_asm,
+                        &stem_candidates,
+                        &stem_to_id,
+                        &mut needed_stems,
+                        &mut queued_for_parse,
+                        &mut parse_queue,
+                        &mut asm_worklist,
+                    );
+                }
+                for (ref_asm, tns) in &entry.deferred_type_converter.type_refs {
+                    mark_needed(
+                        ref_asm,
+                        &stem_candidates,
+                        &stem_to_id,
+                        &mut needed_stems,
+                        &mut queued_for_parse,
+                        &mut parse_queue,
+                        &mut asm_worklist,
+                    );
+                    for (ns, nm) in tns {
+                        enqueue_type_for_stem(
+                            ref_asm,
+                            ns.clone(),
+                            nm.clone(),
+                            &stem_to_id,
+                            &mut processed_types,
+                            &mut type_worklist,
+                            &mut pending_type_lookups,
+                        );
+                    }
                 }
             }
         }
 
-        let current_asms: Vec<String> = needed_assemblies.iter().cloned().collect();
-        for asm in current_asms {
-            if processed_non_facade.contains(&asm) {
+        if parse_queue.is_empty() && asm_worklist.is_empty() && type_worklist.is_empty() {
+            break;
+        }
+
+        while let Some(id) = asm_worklist.pop() {
+            if processed_non_facade[id] {
                 continue;
             }
-            let Some(meta) = by_stem.get(&asm) else {
-                continue;
-            };
-            let expand_as_impl = !meta.is_pure_facade
-                || game_stems.contains(&asm)
-                || preserve_all_facades.contains(&asm);
+            let entry = &entries[id];
+            let expand_as_impl =
+                !entry.meta.is_pure_facade || is_game_id[id] || preserve_all_id[id];
             if !expand_as_impl {
                 continue;
             }
-            processed_non_facade.insert(asm.clone());
-            changed = true;
+            processed_non_facade[id] = true;
 
-            for ref_asm in &meta.asm_refs {
-                if by_stem.contains_key(ref_asm) && needed_assemblies.insert(ref_asm.clone()) {
-                    changed = true;
+            for ref_asm in &entry.meta.asm_refs {
+                mark_needed(
+                    ref_asm,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
+            }
+            for (ref_asm, tns) in &entry.meta.type_refs {
+                mark_needed(
+                    ref_asm,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
+                for (ns, nm) in tns {
+                    enqueue_type_for_stem(
+                        ref_asm,
+                        ns.clone(),
+                        nm.clone(),
+                        &stem_to_id,
+                        &mut processed_types,
+                        &mut type_worklist,
+                        &mut pending_type_lookups,
+                    );
                 }
             }
-            for (ref_asm, tns) in &meta.type_refs {
-                for tn in tns {
-                    if needed_types.insert((ref_asm.clone(), tn.clone())) {
-                        changed = true;
-                    }
+            for ref_asm in &entry.meta.custom_attr_asm_refs {
+                mark_needed(
+                    ref_asm,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
+            }
+            for (ref_asm, tns) in &entry.meta.custom_attr_type_refs {
+                mark_needed(
+                    ref_asm,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
+                for (ns, nm) in tns {
+                    enqueue_type_for_stem(
+                        ref_asm,
+                        ns.clone(),
+                        nm.clone(),
+                        &stem_to_id,
+                        &mut processed_types,
+                        &mut type_worklist,
+                        &mut pending_type_lookups,
+                    );
                 }
             }
-            for ref_asm in &meta.custom_attr_asm_refs {
-                if by_stem.contains_key(ref_asm) && needed_assemblies.insert(ref_asm.clone()) {
-                    changed = true;
+            if typeconverter_deferred_activated {
+                for ref_asm in &entry.deferred_type_converter.asm_refs {
+                    mark_needed(
+                        ref_asm,
+                        &stem_candidates,
+                        &stem_to_id,
+                        &mut needed_stems,
+                        &mut queued_for_parse,
+                        &mut parse_queue,
+                        &mut asm_worklist,
+                    );
                 }
-            }
-            for (ref_asm, tns) in &meta.custom_attr_type_refs {
-                if by_stem.contains_key(ref_asm) {
-                    if needed_assemblies.insert(ref_asm.clone()) {
-                        changed = true;
-                    }
-                    for tn in tns {
-                        if needed_types.insert((ref_asm.clone(), tn.clone())) {
-                            changed = true;
-                        }
+                for (ref_asm, tns) in &entry.deferred_type_converter.type_refs {
+                    mark_needed(
+                        ref_asm,
+                        &stem_candidates,
+                        &stem_to_id,
+                        &mut needed_stems,
+                        &mut queued_for_parse,
+                        &mut parse_queue,
+                        &mut asm_worklist,
+                    );
+                    for (ns, nm) in tns {
+                        enqueue_type_for_stem(
+                            ref_asm,
+                            ns.clone(),
+                            nm.clone(),
+                            &stem_to_id,
+                            &mut processed_types,
+                            &mut type_worklist,
+                            &mut pending_type_lookups,
+                        );
                     }
                 }
             }
             // If a facade was explicitly marked preserve="all" in link.xml, keep all its
             // forwarded targets too.
-            if preserve_all_facades.contains(&asm) {
-                for target_asm in meta.exported_types.values() {
-                    if by_stem.contains_key(target_asm)
-                        && needed_assemblies.insert(target_asm.clone())
-                    {
-                        changed = true;
-                    }
+            if preserve_all_id[id] {
+                for target_asm in entry.meta.exported_types.values() {
+                    mark_needed(
+                        target_asm,
+                        &stem_candidates,
+                        &stem_to_id,
+                        &mut needed_stems,
+                        &mut queued_for_parse,
+                        &mut parse_queue,
+                        &mut asm_worklist,
+                    );
                 }
             }
         }
 
-        let pending_types: Vec<(String, (String, String))> =
-            needed_types.difference(&processed_types).cloned().collect();
-        for req in pending_types {
-            processed_types.insert(req.clone());
-            let (ref_asm, tn) = req;
-            let Some(meta) = by_stem.get(&ref_asm) else {
-                continue;
-            };
-            if needed_assemblies.insert(ref_asm.clone()) {
-                changed = true;
-            }
-            if let Some(target_asm) = meta.exported_types.get(&tn)
-                && by_stem.contains_key(target_asm)
+        while let Some((ref_id, ns, nm)) = type_worklist.pop() {
+            if let Some(target_asm) = entries[ref_id]
+                .meta
+                .exported_types
+                .get(&(ns.clone(), nm.clone()))
+                .cloned()
             {
-                if needed_assemblies.insert(target_asm.clone()) {
-                    changed = true;
-                }
-                if by_stem
-                    .get(target_asm)
-                    .is_some_and(|m| !m.exported_types.is_empty())
-                    && needed_types.insert((target_asm.clone(), tn))
-                {
-                    changed = true;
+                mark_needed(
+                    &target_asm,
+                    &stem_candidates,
+                    &stem_to_id,
+                    &mut needed_stems,
+                    &mut queued_for_parse,
+                    &mut parse_queue,
+                    &mut asm_worklist,
+                );
+                if let Some(&target_id) = stem_to_id.get(&target_asm) {
+                    if !entries[target_id].meta.exported_types.is_empty() {
+                        enqueue_type(target_id, ns, nm, &mut processed_types, &mut type_worklist);
+                    }
+                } else {
+                    pending_type_lookups
+                        .entry(target_asm)
+                        .or_default()
+                        .push((ns, nm));
                 }
             }
-        }
-
-        if !changed {
-            break;
         }
     }
 
@@ -1598,7 +2123,7 @@ pub fn compute_reachable_managed_assemblies_with_roots(
     let mut pruned_managed = Vec::new();
     for (name, path) in managed_dlls {
         let stem = stem_lower(name);
-        if needed_assemblies.contains(&stem) || !by_stem.contains_key(&stem) {
+        if needed_stems.contains(&stem) {
             kept_managed.push((name.clone(), path.clone()));
         } else {
             pruned_managed.push((name.clone(), path.clone()));
@@ -1609,10 +2134,7 @@ pub fn compute_reachable_managed_assemblies_with_roots(
     let mut pruned_facades = Vec::new();
     for (name, path) in facade_dlls {
         let stem = stem_lower(name);
-        if is_protected_unity_facade(&stem)
-            || needed_assemblies.contains(&stem)
-            || !by_stem.contains_key(&stem)
-        {
+        if is_protected_unity_facade(&stem) || needed_stems.contains(&stem) {
             kept_facades.push((name.clone(), path.clone()));
         } else {
             pruned_facades.push((name.clone(), path.clone()));
@@ -3134,6 +3656,698 @@ mod tests {
             "non-allow-listed protected UnityEngine.* facade must traverse its AssemblyRefs"
         );
         assert!(!kept_m.contains("UnusedHelper.dll"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a synthetic PE32+ ECMA-335 `.dll` with typed `CustomAttribute` rows whose
+    /// constructor `MemberRef` resolves to `(attr_ns, attr_name)` via `TypeRef`, allowing tests to
+    /// exercise non-runtime attribute filtering and deferred BCL `TypeConverterAttribute` handling.
+    fn build_synthetic_dll_with_named_custom_attrs(
+        type_def_count: u32,
+        asm_refs: &[&str],
+        named_attrs: &[(&str, &str, &str)], // (attr_ns, attr_name, ser_string_payload)
+        meta_gap_bytes: usize,
+        has_r2r: bool,
+    ) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut add_str = |s: &str| -> u16 {
+            if s.is_empty() {
+                return 0;
+            }
+            let off = strings.len() as u16;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let mut blobs = vec![0u8];
+        let mut add_blob = |payload: &[u8]| -> u16 {
+            let off = blobs.len() as u16;
+            let len = payload.len();
+            if len < 0x80 {
+                blobs.push(len as u8);
+            } else {
+                blobs.push(0x80 | ((len >> 8) as u8));
+                blobs.push((len & 0xFF) as u8);
+            }
+            blobs.extend_from_slice(payload);
+            off
+        };
+
+        let asm_ref_offs: Vec<u16> = asm_refs.iter().map(|s| add_str(s)).collect();
+        let ctor_name_off = add_str(".ctor");
+        let mut tr_rows: Vec<(u16, u16)> = Vec::new();
+        let mut blob_offs: Vec<u16> = Vec::new();
+        for &(attr_ns, attr_name, text) in named_attrs {
+            let ns_off = add_str(attr_ns);
+            let nm_off = add_str(attr_name);
+            tr_rows.push((ns_off, nm_off));
+
+            let tb = text.as_bytes();
+            let mut ca_payload = vec![0x01, 0x00];
+            if tb.len() < 0x80 {
+                ca_payload.push(tb.len() as u8);
+            } else {
+                ca_payload.push(0x80 | ((tb.len() >> 8) as u8));
+                ca_payload.push((tb.len() & 0xFF) as u8);
+            }
+            ca_payload.extend_from_slice(tb);
+            ca_payload.extend_from_slice(&[0x00, 0x00]); // NumNamed = 0
+            blob_offs.push(add_blob(&ca_payload));
+        }
+
+        let mut valid: u64 = 0;
+        let mut row_counts: Vec<u32> = Vec::new();
+        if !tr_rows.is_empty() {
+            valid |= 1u64 << 0x01; // TypeRef
+            row_counts.push(tr_rows.len() as u32);
+        }
+        if type_def_count > 0 {
+            valid |= 1u64 << 0x02; // TypeDef
+            row_counts.push(type_def_count);
+        }
+        if !tr_rows.is_empty() {
+            valid |= 1u64 << 0x0a; // MemberRef
+            row_counts.push(tr_rows.len() as u32);
+            valid |= 1u64 << 0x0c; // CustomAttribute
+            row_counts.push(blob_offs.len() as u32);
+        }
+        if !asm_ref_offs.is_empty() {
+            valid |= 1u64 << 0x23; // AssemblyRef
+            row_counts.push(asm_ref_offs.len() as u32);
+        }
+
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.extend_from_slice(&[2, 0, 0, 1]);
+        tables.extend_from_slice(&valid.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes());
+        for rc in &row_counts {
+            tables.extend_from_slice(&rc.to_le_bytes());
+        }
+        // 0x01 TypeRef: rs(2) + name(2) + ns(2) (use Module scope 0 so TypeRef doesn't add an AssemblyRef)
+        for &(ns_off, nm_off) in &tr_rows {
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&nm_off.to_le_bytes());
+            tables.extend_from_slice(&ns_off.to_le_bytes());
+        }
+        // 0x02 TypeDef
+        for _ in 0..type_def_count {
+            tables.extend_from_slice(&[0u8; 14]);
+        }
+        // 0x0a MemberRef: class(MemberRefParent: TypeRef=1)(2) + name(2) + sig(2)
+        for i in 0..tr_rows.len() {
+            let parent = (((i as u16) + 1) << 3) | 1; // MemberRefParent::TypeRef
+            tables.extend_from_slice(&parent.to_le_bytes());
+            tables.extend_from_slice(&ctor_name_off.to_le_bytes());
+            tables.extend_from_slice(&0u16.to_le_bytes());
+        }
+        // 0x0c CustomAttribute: parent(2) + type(CustomAttributeType: MemberRef=3)(2) + value(2)
+        for (i, &boff) in blob_offs.iter().enumerate() {
+            let ca_type = (((i as u16) + 1) << 3) | 3; // CustomAttributeType::MemberRef
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&ca_type.to_le_bytes());
+            tables.extend_from_slice(&boff.to_le_bytes());
+        }
+        // 0x23 AssemblyRef
+        for &nm_off in &asm_ref_offs {
+            tables.extend_from_slice(&[0u8; 14]);
+            tables.extend_from_slice(&nm_off.to_le_bytes());
+            tables.extend_from_slice(&[0u8; 4]);
+        }
+        while !tables.len().is_multiple_of(4) {
+            tables.push(0);
+        }
+        while !strings.len().is_multiple_of(4) {
+            strings.push(0);
+        }
+        while !blobs.len().is_multiple_of(4) {
+            blobs.push(0);
+        }
+
+        let ver = b"v4.0.30319\0\0";
+        let mut meta = Vec::new();
+        meta.extend_from_slice(b"BSJB");
+        meta.extend_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&0u32.to_le_bytes());
+        meta.extend_from_slice(&(ver.len() as u32).to_le_bytes());
+        meta.extend_from_slice(ver);
+        meta.extend_from_slice(&0u16.to_le_bytes());
+        meta.extend_from_slice(&3u16.to_le_bytes()); // #~, #Strings, #Blob
+
+        let header_end = meta.len() + (8 + 4) + (8 + 12) + (8 + 8);
+        let tables_off = header_end as u32;
+        let strings_off = tables_off + tables.len() as u32;
+        let blobs_off = strings_off + strings.len() as u32;
+        meta.extend_from_slice(&tables_off.to_le_bytes());
+        meta.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b"#~\0\0");
+        meta.extend_from_slice(&strings_off.to_le_bytes());
+        meta.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b"#Strings\0\0\0\0");
+        meta.extend_from_slice(&blobs_off.to_le_bytes());
+        meta.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b"#Blob\0\0\0");
+        meta.extend_from_slice(&tables);
+        meta.extend_from_slice(&strings);
+        meta.extend_from_slice(&blobs);
+
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let cli_rva: u32 = 0x2000;
+        let dirs = opt + 112;
+        pe[dirs - 4..dirs].copy_from_slice(&16u32.to_le_bytes());
+        pe[dirs + 14 * 8..dirs + 14 * 8 + 4].copy_from_slice(&cli_rva.to_le_bytes());
+        pe[dirs + 14 * 8 + 4..dirs + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
+
+        let sec = opt + 240;
+        let sec_size = (72 + meta_gap_bytes + meta.len()) as u32;
+        pe[sec..sec + 5].copy_from_slice(b".text");
+        pe[sec + 8..sec + 12].copy_from_slice(&sec_size.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&cli_rva.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&sec_size.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+
+        let mut cli = [0u8; 72];
+        cli[0..4].copy_from_slice(&72u32.to_le_bytes());
+        cli[8..12].copy_from_slice(&(cli_rva + 72 + meta_gap_bytes as u32).to_le_bytes());
+        cli[12..16].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        if has_r2r {
+            cli[64..68].copy_from_slice(&(cli_rva + 72).to_le_bytes());
+            cli[68..72].copy_from_slice(&16u32.to_le_bytes());
+        }
+        pe.extend_from_slice(&cli);
+        pe.resize(pe.len() + meta_gap_bytes, 0xCC);
+        pe.extend_from_slice(&meta);
+        pe
+    }
+
+    #[test]
+    fn managed_trim_mode_parse_supports_conservative_alias_and_deterministic_resolve() {
+        assert_eq!(
+            AndroidManagedTrimMode::parse("conservative").unwrap(),
+            AndroidManagedTrimMode::R2r
+        );
+        assert_eq!(
+            AndroidManagedTrimMode::parse("none").unwrap(),
+            AndroidManagedTrimMode::Off
+        );
+        assert_eq!(
+            AndroidManagedTrimMode::parse("auto").unwrap(),
+            AndroidManagedTrimMode::Auto
+        );
+        assert_eq!(
+            AndroidManagedTrimMode::Auto.resolve(true),
+            ResolvedManagedTrim {
+                prune_assemblies: true,
+                strip_r2r: true,
+            }
+        );
+        assert_eq!(
+            AndroidManagedTrimMode::Auto.resolve(false),
+            ResolvedManagedTrim {
+                prune_assemblies: false,
+                strip_r2r: false,
+            }
+        );
+        assert_eq!(
+            AndroidManagedTrimMode::R2r.resolve(true),
+            ResolvedManagedTrim {
+                prune_assemblies: false,
+                strip_r2r: true,
+            }
+        );
+        assert_eq!(
+            AndroidManagedTrimMode::Off.resolve(true),
+            ResolvedManagedTrim {
+                prune_assemblies: false,
+                strip_r2r: false,
+            }
+        );
+        assert!(AndroidManagedTrimMode::parse("invalid-mode").is_err());
+    }
+
+    #[test]
+    fn safe_bcl_trimming_prunes_unreferenced_heavy_bcl_and_prevents_net_primitives_cascade() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_safe_bcl_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_dll = |name: &str, refs: &[&str]| -> (String, PathBuf) {
+            let p = dir.join(name);
+            fs::write(&p, build_synthetic_dll(4, refs, &[], &[], false)).unwrap();
+            (name.to_string(), p)
+        };
+
+        // Simulate System.Text.Json -> System.Security.Cryptography -> System.Net.Primitives
+        // (IPAddress) without any HTTP/Sockets usage.
+        let managed = vec![
+            write_dll("System.Private.CoreLib.dll", &[]),
+            write_dll("System.Runtime.dll", &["System.Private.CoreLib"]),
+            write_dll("System.Text.Json.dll", &["System.Security.Cryptography"]),
+            write_dll(
+                "System.Security.Cryptography.dll",
+                &["System.Net.Primitives"],
+            ),
+            write_dll("System.Net.Primitives.dll", &[]),
+            write_dll(
+                "System.Net.Http.dll",
+                &["System.Net.Security", "System.Net.Sockets"],
+            ),
+            write_dll("System.Net.Sockets.dll", &["System.Net.Primitives"]),
+            write_dll("System.Net.Security.dll", &["System.Security.Cryptography"]),
+            write_dll("System.Net.Requests.dll", &["System.Net.ServicePoint"]),
+            write_dll("System.Net.ServicePoint.dll", &[]),
+            write_dll("System.Formats.Asn1.dll", &[]),
+            write_dll(
+                "System.ComponentModel.TypeConverter.dll",
+                &["System.Private.Xml.Linq"],
+            ),
+            write_dll("System.Private.Xml.Linq.dll", &["System.Private.Xml"]),
+            write_dll("System.Private.Xml.dll", &[]),
+            write_dll("System.Linq.Expressions.dll", &[]),
+            write_dll("System.Runtime.Serialization.Formatters.dll", &[]),
+            write_dll("System.Data.Common.dll", &[]),
+            write_dll("System.Private.DataContractSerialization.dll", &[]),
+            write_dll("System.Diagnostics.Process.dll", &[]),
+            write_dll("System.Diagnostics.TraceSource.dll", &[]),
+            write_dll("System.IO.MemoryMappedFiles.dll", &[]),
+            write_dll("System.Reflection.Metadata.dll", &[]),
+            write_dll("Microsoft.VisualBasic.Core.dll", &[]),
+            write_dll("Microsoft.CSharp.dll", &[]),
+        ];
+
+        // 1. Minimal game with NO networking and NO Newtonsoft.Json:
+        //    `System.Net.Primitives` (pulled via Cryptography) MUST NOT cascade into HTTP/TLS,
+        //    and all unreferenced heavy BCL assemblies MUST be pruned.
+        let game_min = dir.join("GameMinimal.dll");
+        fs::write(
+            &game_min,
+            build_synthetic_dll(4, &["System.Runtime"], &[], &[], false),
+        )
+        .unwrap();
+        let sel_min = compute_reachable_managed_assemblies(
+            &[game_min],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        assert!(sel_min.fallback_reason.is_none());
+        let kept_min: BTreeSet<&str> = sel_min
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let pruned_min: BTreeSet<&str> = sel_min
+            .pruned_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+
+        for must_keep in [
+            "System.Private.CoreLib.dll",
+            "System.Runtime.dll",
+            "System.Text.Json.dll",
+            "System.Security.Cryptography.dll",
+            "System.Net.Primitives.dll",
+        ] {
+            assert!(
+                kept_min.contains(must_keep),
+                "expected core/referenced {must_keep} kept"
+            );
+        }
+        for must_prune in [
+            "System.Net.Http.dll",
+            "System.Net.Sockets.dll",
+            "System.Net.Security.dll",
+            "System.Net.Requests.dll",
+            "System.Net.ServicePoint.dll",
+            "System.Formats.Asn1.dll",
+            "System.ComponentModel.TypeConverter.dll",
+            "System.Private.Xml.Linq.dll",
+            "System.Private.Xml.dll",
+            "System.Linq.Expressions.dll",
+            "System.Data.Common.dll",
+            "System.Private.DataContractSerialization.dll",
+            "System.Diagnostics.Process.dll",
+            "System.Diagnostics.TraceSource.dll",
+            "System.IO.MemoryMappedFiles.dll",
+            "System.Reflection.Metadata.dll",
+            "Microsoft.VisualBasic.Core.dll",
+            "Microsoft.CSharp.dll",
+        ] {
+            assert!(
+                pruned_min.contains(must_prune),
+                "expected unreferenced heavy BCL {must_prune} to be pruned"
+            );
+        }
+
+        // 2. Negative control A: referencing `UnityEngine.UnityWebRequestModule` activates
+        //    modern `NETWORKING_TLS_ROOTS` (Http/Sockets/Security/Asn1) while STILL pruning
+        //    legacy `System.Net.Requests` & `System.Net.ServicePoint`.
+        let game_net = dir.join("GameNet.dll");
+        fs::write(
+            &game_net,
+            build_synthetic_dll(4, &["UnityEngine.UnityWebRequestModule"], &[], &[], false),
+        )
+        .unwrap();
+        let sel_net = compute_reachable_managed_assemblies(
+            &[game_net],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_net: BTreeSet<&str> = sel_net
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        for must_keep in [
+            "System.Net.Http.dll",
+            "System.Net.Sockets.dll",
+            "System.Net.Security.dll",
+            "System.Formats.Asn1.dll",
+        ] {
+            assert!(
+                kept_net.contains(must_keep),
+                "UnityWebRequestModule must activate TLS/HTTP root {must_keep}"
+            );
+        }
+        assert!(
+            !kept_net.contains("System.Net.Requests.dll")
+                && !kept_net.contains("System.Net.ServicePoint.dll"),
+            "legacy WebRequest assemblies must remain pruned unless directly referenced"
+        );
+
+        // 3. Negative control B: direct `AssemblyRef` to `System.Net.Requests` preserves it and
+        //    activates networking roots; direct ref to `System.Data.Common` preserves it.
+        let game_req = dir.join("GameLegacyReq.dll");
+        fs::write(
+            &game_req,
+            build_synthetic_dll(
+                4,
+                &["System.Net.Requests", "System.Data.Common"],
+                &[],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let sel_req = compute_reachable_managed_assemblies(
+            &[game_req],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_req: BTreeSet<&str> = sel_req
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(kept_req.contains("System.Net.Requests.dll"));
+        assert!(kept_req.contains("System.Net.ServicePoint.dll"));
+        assert!(kept_req.contains("System.Net.Security.dll"));
+        assert!(kept_req.contains("System.Data.Common.dll"));
+
+        // 4. Negative control C: `Newtonsoft.Json` activates `NEWTONSOFT_REFLECTION_ROOTS`
+        //    including `System.ComponentModel.TypeConverter`, `System.Linq.Expressions`,
+        //    `System.Runtime.Serialization.Formatters`, and `System.Private.Xml`.
+        let game_ns = dir.join("GameNewtonsoft.dll");
+        fs::write(
+            &game_ns,
+            build_synthetic_dll(4, &["Newtonsoft.Json"], &[], &[], false),
+        )
+        .unwrap();
+        let newtonsoft = dir.join("Newtonsoft.Json.dll");
+        fs::write(
+            &newtonsoft,
+            build_synthetic_dll(10, &["System.Runtime"], &[], &[], false),
+        )
+        .unwrap();
+        let sel_ns = compute_reachable_managed_assemblies(
+            &[game_ns, newtonsoft],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_ns: BTreeSet<&str> = sel_ns
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        for must_keep in [
+            "System.ComponentModel.TypeConverter.dll",
+            "System.Linq.Expressions.dll",
+            "System.Runtime.Serialization.Formatters.dll",
+            "System.Private.Xml.dll",
+        ] {
+            assert!(
+                kept_ns.contains(must_keep),
+                "Newtonsoft.Json must activate reflection root {must_keep}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_runtime_custom_attributes_ignored_while_runtime_and_deferred_type_converter_preserved() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_named_cattrs_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // BCL assembly carries non-runtime attributes (`UnsafeAccessorTypeAttribute`,
+        // `DesignerAttribute`, `EditorAttribute`, `DebuggerTypeProxyAttribute`,
+        // `InternalsVisibleToAttribute`), a generic display string `<System.String,System.Bogus>`,
+        // plus a BCL `TypeConverterAttribute` pointing to `System.Private.Xml.Linq`.
+        let bcl_prim = dir.join("System.ComponentModel.Primitives.dll");
+        fs::write(
+            &bcl_prim,
+            build_synthetic_dll_with_named_custom_attrs(
+                4,
+                &[],
+                &[
+                    (
+                        "System.Runtime.CompilerServices",
+                        "UnsafeAccessorTypeAttribute",
+                        "System.Diagnostics.StackTrace, System.Reflection.Metadata",
+                    ),
+                    (
+                        "System.ComponentModel",
+                        "DesignerAttribute",
+                        "System.Windows.Forms.Design.ControlDesigner, System.Drawing",
+                    ),
+                    (
+                        "System.ComponentModel",
+                        "EditorAttribute",
+                        "System.Drawing.Design.UITypeEditor, System.Drawing",
+                    ),
+                    (
+                        "System.Diagnostics",
+                        "DebuggerTypeProxyAttribute",
+                        "System.DebugProxy, System.Data.Common",
+                    ),
+                    (
+                        "System.Runtime.CompilerServices",
+                        "InternalsVisibleToAttribute",
+                        "Foo.Bar, System.Transactions.Local",
+                    ),
+                    (
+                        "System",
+                        "DescriptionAttribute",
+                        "Generic<System.String,System.Bogus>",
+                    ),
+                    (
+                        "System.ComponentModel",
+                        "TypeConverterAttribute",
+                        "System.Xml.Linq.XConverter, System.Private.Xml.Linq",
+                    ),
+                ],
+                0,
+                false,
+            ),
+        )
+        .unwrap();
+
+        let mk = |name: &str| -> (String, PathBuf) {
+            let p = dir.join(name);
+            fs::write(&p, build_synthetic_dll(4, &[], &[], &[], false)).unwrap();
+            (name.to_string(), p)
+        };
+        let managed = vec![
+            ("System.ComponentModel.Primitives.dll".into(), bcl_prim),
+            mk("System.ComponentModel.TypeConverter.dll"),
+            mk("System.Reflection.Metadata.dll"),
+            mk("System.Drawing.dll"),
+            mk("System.Data.Common.dll"),
+            mk("System.Transactions.Local.dll"),
+            mk("System.Bogus.dll"),
+            mk("System.Private.Xml.Linq.dll"),
+            mk("System.UserConverterTarget.dll"),
+        ];
+        let terrain = mk("UnityEngine.TerrainModule.dll");
+        let wind = mk("UnityEngine.WindModule.dll");
+
+        // Game carries runtime `[RequireComponent(typeof(Terrain))]` and user `[TypeConverter]`.
+        let game_no_tc = dir.join("GameNoTc.dll");
+        fs::write(
+            &game_no_tc,
+            build_synthetic_dll_with_named_custom_attrs(
+                4,
+                &[],
+                &[
+                    (
+                        "UnityEngine",
+                        "RequireComponent",
+                        "UnityEngine.Terrain, UnityEngine.TerrainModule",
+                    ),
+                    (
+                        "System.ComponentModel",
+                        "TypeConverterAttribute",
+                        "Game.MyConv, System.UserConverterTarget",
+                    ),
+                ],
+                0,
+                false,
+            ),
+        )
+        .unwrap();
+
+        let sel = compute_reachable_managed_assemblies_with_roots(
+            &[game_no_tc],
+            &managed,
+            &[terrain.clone(), wind.clone()],
+            &UnityLinkRules::default(),
+            &ManagedTrimExtraRoots::default(),
+        );
+        let kept_m: BTreeSet<&str> = sel.kept_managed.iter().map(|(n, _)| n.as_str()).collect();
+        let kept_f: BTreeSet<&str> = sel.kept_facades.iter().map(|(n, _)| n.as_str()).collect();
+
+        // Runtime game attributes MUST keep targets.
+        assert!(kept_f.contains("UnityEngine.TerrainModule.dll"));
+        assert!(!kept_f.contains("UnityEngine.WindModule.dll"));
+        assert!(
+            kept_m.contains("System.UserConverterTarget.dll"),
+            "user TypeConverterAttribute on game assembly must always be preserved"
+        );
+        // Non-runtime attributes & generic angle-bracket display names MUST NOT keep targets.
+        for pruned in [
+            "System.Reflection.Metadata.dll",
+            "System.Drawing.dll",
+            "System.Data.Common.dll",
+            "System.Transactions.Local.dll",
+            "System.Bogus.dll",
+            "System.Private.Xml.Linq.dll",
+        ] {
+            assert!(
+                !kept_m.contains(pruned),
+                "non-runtime attribute or deferred BCL TypeConverter must NOT pull {pruned}"
+            );
+        }
+
+        // Negative control: once a game assembly references `System.ComponentModel.TypeConverter`,
+        // deferred BCL `TypeConverterAttribute` on `System.ComponentModel.Primitives` activates
+        // and preserves `System.Private.Xml.Linq.dll`!
+        let game_with_tc = dir.join("GameWithTc.dll");
+        fs::write(
+            &game_with_tc,
+            build_synthetic_dll(4, &["System.ComponentModel.TypeConverter"], &[], &[], false),
+        )
+        .unwrap();
+        let sel_tc = compute_reachable_managed_assemblies_with_roots(
+            &[game_with_tc],
+            &managed,
+            &[terrain, wind],
+            &UnityLinkRules::default(),
+            &ManagedTrimExtraRoots::default(),
+        );
+        let kept_tc: BTreeSet<&str> = sel_tc
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(
+            kept_tc.contains("System.Private.Xml.Linq.dll"),
+            "activating System.ComponentModel.TypeConverter must activate deferred BCL TypeConverterAttribute targets"
+        );
+        assert!(
+            !kept_tc.contains("System.Drawing.dll"),
+            "non-runtime Designer/Editor attributes must remain ignored even when TypeConverter is active"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_file_metadata_reader_matches_full_buffer_parser_with_large_r2r_gap() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_partial_read_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Large R2R gap (192 KiB > 4 KiB initial header read) forces seek + partial metadata read.
+        let large_bytes = build_synthetic_dll_with_named_custom_attrs(
+            12,
+            &["System.Runtime", "System.Collections"],
+            &[(
+                "UnityEngine",
+                "RequireComponent",
+                "UnityEngine.AudioSource, UnityEngine.AudioModule",
+            )],
+            192 * 1024,
+            true,
+        );
+        let large_path = dir.join("LargeR2r.dll");
+        fs::write(&large_path, &large_bytes).unwrap();
+        let from_buf = parse_assembly_metadata(&large_bytes).expect("full buffer parse");
+        let from_file = parse_assembly_metadata_from_file(&large_path, false)
+            .expect("partial file parse")
+            .meta;
+        assert_eq!(from_buf.has_r2r, from_file.has_r2r);
+        assert!(from_file.has_r2r);
+        assert_eq!(from_buf.type_def_count, from_file.type_def_count);
+        assert_eq!(from_buf.is_pure_facade, from_file.is_pure_facade);
+        assert_eq!(from_buf.asm_refs, from_file.asm_refs);
+        assert_eq!(from_buf.type_refs, from_file.type_refs);
+        assert_eq!(from_buf.exported_types, from_file.exported_types);
+        assert_eq!(
+            from_buf.custom_attr_asm_refs,
+            from_file.custom_attr_asm_refs
+        );
+        assert_eq!(
+            from_buf.custom_attr_type_refs,
+            from_file.custom_attr_type_refs
+        );
+
+        // Small pure facade (< 4 KiB) exercises the single-read fast path.
+        let facade_bytes = build_synthetic_dll(
+            1,
+            &["System.Runtime"],
+            &[],
+            &[(1, "System", "Object"), (1, "System", "String")],
+            false,
+        );
+        let facade_path = dir.join("SmallFacade.dll");
+        fs::write(&facade_path, &facade_bytes).unwrap();
+        let fac_buf = parse_assembly_metadata(&facade_bytes).expect("facade buffer parse");
+        let fac_file = parse_assembly_metadata_from_file(&facade_path, false)
+            .expect("facade file parse")
+            .meta;
+        assert!(fac_file.is_pure_facade);
+        assert_eq!(fac_buf.exported_types, fac_file.exported_types);
+        assert_eq!(fac_buf.asm_refs, fac_file.asm_refs);
 
         let _ = fs::remove_dir_all(&dir);
     }
