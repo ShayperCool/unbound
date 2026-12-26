@@ -3304,6 +3304,30 @@ mod tests {
         )
         .unwrap();
 
+        let fbx_dir = pkg_cache.join("com.unity.formats.fbx@5.1.4");
+        std::fs::create_dir_all(fbx_dir.join("Editor")).unwrap();
+        std::fs::create_dir_all(fbx_dir.join("Runtime")).unwrap();
+        std::fs::write(
+            fbx_dir.join("package.json"),
+            r#"{"name":"com.unity.formats.fbx","version":"5.1.4"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_dir.join("Editor/Unity.Formats.Fbx.Editor.asmdef"),
+            r#"{"name":"Unity.Formats.Fbx.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_dir.join("Runtime/Unity.Formats.Fbx.Runtime.asmdef"),
+            r#"{"name":"Unity.Formats.Fbx.Runtime","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_dir.join("Runtime/FbxPrefab.cs"),
+            "using UnityEngine;\ninternal class FbxPrefab : MonoBehaviour {}\n",
+        )
+        .unwrap();
+
         std::fs::write(
             proj.join("Packages/manifest.json"),
             r#"{
@@ -3313,6 +3337,7 @@ mod tests {
     "com.unity.settings-manager": "2.1.0",
     "com.unity.test-framework": "1.6.0",
     "com.unity.test-framework.performance": "3.2.0",
+    "com.unity.formats.fbx": "5.1.4",
     "com.unity.custom.testonly": "1.0.0"
   }
 }"#,
@@ -3327,6 +3352,7 @@ mod tests {
     "com.unity.settings-manager": { "version": "2.1.0", "source": "registry" },
     "com.unity.test-framework": { "version": "1.6.0", "source": "registry" },
     "com.unity.test-framework.performance": { "version": "3.2.0", "source": "registry" },
+    "com.unity.formats.fbx": { "version": "5.1.4", "source": "registry" },
     "com.unity.custom.testonly": { "version": "1.0.0", "source": "registry" }
   }
 }"#,
@@ -3359,12 +3385,13 @@ mod tests {
         );
         assert!(
             default_err.contains("com.unity.memoryprofiler")
-                && default_err.contains("com.unity.test-framework"),
+                && default_err.contains("com.unity.test-framework")
+                && default_err.contains("com.unity.formats.fbx"),
             "{default_err}"
         );
 
         // 2. Player-style open (`skip_non_player_unreplaced_unity: true`) succeeds cleanly and
-        //    excludes ALL 6 non-player `com.unity.*` packages from `packages`, `script_graph`,
+        //    excludes ALL 7 non-player `com.unity.*` packages from `packages`, `script_graph`,
         //    and `asset_db`.
         let opened = Project::open_with_options(
             &proj,

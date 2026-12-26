@@ -62,6 +62,7 @@ pub fn is_well_known_non_player_unity_package(name: &str) -> bool {
             | "com.unity.editorcoroutines"
             | "com.unity.searcher"
             | "com.unity.recorder"
+            | "com.unity.formats.fbx"
             | "com.unity.bindings.openimageio"
             | "com.unity.performance.profile-analyzer"
             | "com.unity.mobile.android-logcat"
@@ -1097,6 +1098,7 @@ PluginImporter:
             "com.unity.collab-proxy",
             "com.unity.multiplayer.center",
             "com.unity.recorder",
+            "com.unity.formats.fbx",
             "com.unity.bindings.openimageio",
             "com.unity.feature.development",
             "com.unity.searcher",
@@ -1138,6 +1140,8 @@ PluginImporter:
             "com.unity.render-pipelines.universal",
             "com.unity.services.economy",
             "com.unity.visualscripting",
+            "com.unity.formats.alembic",
+            "com.unity.probuilder",
             "com.unity.nonexistent.runtime",
         ] {
             assert!(
@@ -1158,5 +1162,52 @@ PluginImporter:
                 "expected unreplaced {runtime_pkg} to fail closed to Runtime"
             );
         }
+
+        // `com.unity.formats.fbx` is non-player when unreplaced (even when its on-disk `Runtime/`
+        // asmdef exists for Editor prefab-sync metadata), but MUST NOT be treated as pure IDE
+        // tooling for default opens and MUST still fail closed structurally when active.
+        assert!(!is_pure_editor_tooling_unity_package(
+            "com.unity.formats.fbx"
+        ));
+        let dir = scratch_dir("fbx-exporter-role");
+        let fbx_root = dir.join("com.unity.formats.fbx@5.1.4");
+        std::fs::create_dir_all(fbx_root.join("Editor")).unwrap();
+        std::fs::create_dir_all(fbx_root.join("Runtime")).unwrap();
+        std::fs::write(
+            fbx_root.join("package.json"),
+            r#"{"name":"com.unity.formats.fbx","version":"5.1.4"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_root.join("Editor/Unity.Formats.Fbx.Editor.asmdef"),
+            r#"{"name":"Unity.Formats.Fbx.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_root.join("Runtime/Unity.Formats.Fbx.Runtime.asmdef"),
+            r#"{"name":"Unity.Formats.Fbx.Runtime","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_root.join("Runtime/FbxPrefab.cs"),
+            "using UnityEngine;\ninternal class FbxPrefab : MonoBehaviour {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            classify_unreplaced_unity_package(&UnreplacedUnityPackage {
+                name: "com.unity.formats.fbx".to_string(),
+                requested_version: "5.1.4".to_string(),
+                requested_major_minor: "5.1".to_string(),
+                reason: "no replacement".to_string(),
+                explicit_override: false,
+                inspected_unity_root: Some(fbx_root.clone()),
+            }),
+            PackageBuildRole::EditorOnly
+        );
+        assert_eq!(
+            classify_active_package_role(&fbx_root, false),
+            PackageBuildRole::Runtime
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

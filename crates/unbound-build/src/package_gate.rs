@@ -919,6 +919,14 @@ mod tests {
                 explicit_override: false,
                 inspected_unity_root: None,
             },
+            UnreplacedUnityPackage {
+                name: "com.unity.formats.fbx".into(),
+                requested_version: "5.1.4".into(),
+                requested_major_minor: "5.1".into(),
+                reason: "no replacement".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            },
         ];
         let project = make_project(&dir, policy.clone(), Vec::new(), unreplaced.clone());
         enforce_strict_package_gate(&project).unwrap();
@@ -929,7 +937,7 @@ mod tests {
             "{:?}",
             audit.missing_runtime
         );
-        assert_eq!(audit.missing_editor_only.len(), 10);
+        assert_eq!(audit.missing_editor_only.len(), 11);
 
         // 2. Adding a runtime package without replacement (even one whose name sounds profiler-
         //    adjacent, such as com.unity.profiling.core) MUST still fail loudly.
@@ -1046,7 +1054,7 @@ mod tests {
         .unwrap();
         let active_recorder_leak = make_project(
             &dir,
-            policy,
+            policy.clone(),
             vec![Package {
                 name: "com.unity.recorder".into(),
                 version: "5.1.7".into(),
@@ -1069,6 +1077,124 @@ mod tests {
         assert_eq!(
             active_recorder_audit.missing_runtime[0].name,
             "com.unity.recorder"
+        );
+
+        // 6b. Security invariant: `com.unity.formats.fbx` is skipped when excluded (even with its
+        //     on-disk `Runtime/Unity.Formats.Fbx.Runtime.asmdef` present), STILL fails on explicit
+        //     `=unbound` override, and when ACTIVE via `--package-override com.unity.formats.fbx=unity`
+        //     is STILL rejected structurally by both strict gate and readiness audit. Meanwhile, a
+        //     genuine runtime format package (`com.unity.formats.alembic`) is still rejected even
+        //     when excluded.
+        let fbx_root = dir.join("com.unity.formats.fbx@5.1.4");
+        std::fs::create_dir_all(fbx_root.join("Editor")).unwrap();
+        std::fs::create_dir_all(fbx_root.join("Runtime")).unwrap();
+        std::fs::write(
+            fbx_root.join("package.json"),
+            r#"{"name":"com.unity.formats.fbx","version":"5.1.4"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_root.join("Editor/Unity.Formats.Fbx.Editor.asmdef"),
+            r#"{"name":"Unity.Formats.Fbx.Editor","includePlatforms":["Editor"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_root.join("Runtime/Unity.Formats.Fbx.Runtime.asmdef"),
+            r#"{"name":"Unity.Formats.Fbx.Runtime","includePlatforms":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            fbx_root.join("Runtime/FbxPrefab.cs"),
+            "using UnityEngine;\ninternal class FbxPrefab : MonoBehaviour {}\n",
+        )
+        .unwrap();
+
+        let excluded_fbx_with_root = make_project(
+            &dir,
+            policy.clone(),
+            Vec::new(),
+            vec![UnreplacedUnityPackage {
+                name: "com.unity.formats.fbx".into(),
+                requested_version: "5.1.4".into(),
+                requested_major_minor: "5.1".into(),
+                reason: "no com.unbound.* replacement found for com.unity.formats.fbx".into(),
+                explicit_override: false,
+                inspected_unity_root: Some(fbx_root.clone()),
+            }],
+        );
+        enforce_strict_package_gate(&excluded_fbx_with_root).unwrap();
+        let excluded_fbx_audit = audit_unbound_readiness(&excluded_fbx_with_root);
+        assert!(excluded_fbx_audit.missing_runtime.is_empty());
+        assert_eq!(excluded_fbx_audit.missing_editor_only.len(), 1);
+        assert_eq!(
+            excluded_fbx_audit.missing_editor_only[0].name,
+            "com.unity.formats.fbx"
+        );
+
+        let explicit_fbx_override = make_project(
+            &dir,
+            policy.clone(),
+            Vec::new(),
+            vec![UnreplacedUnityPackage {
+                name: "com.unity.formats.fbx".into(),
+                requested_version: "5.1.4".into(),
+                requested_major_minor: "5.1".into(),
+                reason: "no com.unbound.* replacement found for com.unity.formats.fbx".into(),
+                explicit_override: true,
+                inspected_unity_root: Some(fbx_root.clone()),
+            }],
+        );
+        assert!(enforce_strict_package_gate(&explicit_fbx_override).is_err());
+
+        let active_fbx_leak = make_project(
+            &dir,
+            policy.clone(),
+            vec![Package {
+                name: "com.unity.formats.fbx".into(),
+                version: "5.1.4".into(),
+                source: PackageSource::Registry,
+                root: fbx_root,
+                testable: false,
+                replaces: None,
+                replaced_requested_version: None,
+                compat_version: None,
+                compat: None,
+            }],
+            Vec::new(),
+        );
+        let err = enforce_strict_package_gate(&active_fbx_leak)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("com.unity.formats.fbx"), "{err}");
+        let active_fbx_audit = audit_unbound_readiness(&active_fbx_leak);
+        assert_eq!(active_fbx_audit.missing_runtime.len(), 1);
+        assert_eq!(
+            active_fbx_audit.missing_runtime[0].name,
+            "com.unity.formats.fbx"
+        );
+
+        let alembic_runtime = make_project(
+            &dir,
+            policy,
+            Vec::new(),
+            vec![UnreplacedUnityPackage {
+                name: "com.unity.formats.alembic".into(),
+                requested_version: "2.3.4".into(),
+                requested_major_minor: "2.3".into(),
+                reason: "no com.unbound.* replacement found for com.unity.formats.alembic".into(),
+                explicit_override: false,
+                inspected_unity_root: None,
+            }],
+        );
+        let err = enforce_strict_package_gate(&alembic_runtime)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("com.unity.formats.alembic"), "{err}");
+        let alembic_audit = audit_unbound_readiness(&alembic_runtime);
+        assert_eq!(alembic_audit.missing_runtime.len(), 1);
+        assert_eq!(
+            alembic_audit.missing_runtime[0].name,
+            "com.unity.formats.alembic"
         );
 
         // 7. `collect_graph_source_paths` includes Roslyn analyzers, additional files, and
