@@ -1,4 +1,5 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
@@ -28,6 +29,10 @@ namespace UnityEngine.Events
 
         public abstract void Invoke(object[] args);
 
+        /// <summary>True when <see cref="Invoke(object[])"/> ignores its argument array (fixed-argument
+        /// persistent calls), allowing typed UnityEvent.Invoke overloads to dispatch without boxing.</summary>
+        internal virtual bool IgnoresArgs => false;
+
         protected static void ThrowOnInvalidArg<T>(object arg)
         {
             if (arg != null && !(arg is T))
@@ -35,12 +40,12 @@ namespace UnityEngine.Events
         }
 
         /// <summary>Whether the delegate may run: not when its target is a destroyed UnityEngine.Object.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         protected static bool AllowInvoke(Delegate @delegate)
         {
             object target = @delegate.Target;
             if (target == null) return true;
-            var unityObject = target as Object;
-            if (!ReferenceEquals(unityObject, null)) return unityObject != null;
+            if (target is Object unityObject) return !unityObject.m_Destroyed || unityObject != null;
             return true;
         }
 
@@ -57,12 +62,12 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall : BaseInvokableCall
     {
-        event UnityAction Delegate;
+        UnityAction Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
-            Delegate += (UnityAction)System.Delegate.CreateDelegate(typeof(UnityAction), target, theFunction);
+            Delegate = (UnityAction)System.Delegate.CreateDelegate(typeof(UnityAction), target, theFunction);
 
-        public InvokableCall(UnityAction action) => Delegate += action;
+        public InvokableCall(UnityAction action) => Delegate = action;
 
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(object[] args)
@@ -84,12 +89,12 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1> : BaseInvokableCall
     {
-        protected event UnityAction<T1> Delegate;
+        protected UnityAction<T1> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
-            Delegate += (UnityAction<T1>)System.Delegate.CreateDelegate(typeof(UnityAction<T1>), target, theFunction);
+            Delegate = (UnityAction<T1>)System.Delegate.CreateDelegate(typeof(UnityAction<T1>), target, theFunction);
 
-        public InvokableCall(UnityAction<T1> action) => Delegate += action;
+        public InvokableCall(UnityAction<T1> action) => Delegate = action;
 
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(object[] args)
@@ -113,12 +118,12 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1, T2> : BaseInvokableCall
     {
-        protected event UnityAction<T1, T2> Delegate;
+        protected UnityAction<T1, T2> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
-            Delegate += (UnityAction<T1, T2>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2>), target, theFunction);
+            Delegate = (UnityAction<T1, T2>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2>), target, theFunction);
 
-        public InvokableCall(UnityAction<T1, T2> action) => Delegate += action;
+        public InvokableCall(UnityAction<T1, T2> action) => Delegate = action;
 
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(object[] args)
@@ -143,12 +148,12 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1, T2, T3> : BaseInvokableCall
     {
-        protected event UnityAction<T1, T2, T3> Delegate;
+        protected UnityAction<T1, T2, T3> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
-            Delegate += (UnityAction<T1, T2, T3>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2, T3>), target, theFunction);
+            Delegate = (UnityAction<T1, T2, T3>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2, T3>), target, theFunction);
 
-        public InvokableCall(UnityAction<T1, T2, T3> action) => Delegate += action;
+        public InvokableCall(UnityAction<T1, T2, T3> action) => Delegate = action;
 
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(object[] args)
@@ -174,12 +179,12 @@ namespace UnityEngine.Events
 
     internal partial class InvokableCall<T1, T2, T3, T4> : BaseInvokableCall
     {
-        protected event UnityAction<T1, T2, T3, T4> Delegate;
+        protected UnityAction<T1, T2, T3, T4> Delegate;
 
         public InvokableCall(object target, MethodInfo theFunction) : base(target, theFunction) =>
-            Delegate += (UnityAction<T1, T2, T3, T4>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2, T3, T4>), target, theFunction);
+            Delegate = (UnityAction<T1, T2, T3, T4>)System.Delegate.CreateDelegate(typeof(UnityAction<T1, T2, T3, T4>), target, theFunction);
 
-        public InvokableCall(UnityAction<T1, T2, T3, T4> action) => Delegate += action;
+        public InvokableCall(UnityAction<T1, T2, T3, T4> action) => Delegate = action;
 
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(object[] args)
@@ -212,6 +217,8 @@ namespace UnityEngine.Events
 
         public CachedInvokableCall(Object target, MethodInfo theFunction, T argument) : base(target, theFunction) => m_Arg1 = argument;
 
+        internal override bool IgnoresArgs => true;
+
         [Unbound.UnityFrame("Invoke", Inlined = true), MethodImpl(MethodImplOptions.NoInlining)]
         public override void Invoke(object[] args) => base.Invoke(m_Arg1);
 
@@ -230,44 +237,114 @@ namespace UnityEngine.Events
     /// Editor, tests/projects/eventstacks changes.*).</summary>
     internal partial class InvokableCallList
     {
-        readonly List<BaseInvokableCall> m_PersistentCalls = new List<BaseInvokableCall>();
-        readonly List<BaseInvokableCall> m_RuntimeCalls = new List<BaseInvokableCall>();
-        List<BaseInvokableCall> m_ExecutingCalls = new List<BaseInvokableCall>();
-        bool m_NeedsUpdate = true;
+        static readonly List<BaseInvokableCall> s_EmptyCalls = new List<BaseInvokableCall>(0);
+
+        List<BaseInvokableCall> m_PersistentCalls;
+        List<BaseInvokableCall> m_RuntimeCalls;
+        List<BaseInvokableCall> m_ExecutingCalls = s_EmptyCalls;
+        int m_ActiveInvokes;
+        bool m_NeedsUpdate;
 
         public InvokableCallList() { }
 
-        public int Count => m_PersistentCalls.Count + m_RuntimeCalls.Count;
+        public int Count => (m_PersistentCalls?.Count ?? 0) + (m_RuntimeCalls?.Count ?? 0);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void EnterInvoke() => m_ActiveInvokes++;
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ExitInvoke() => m_ActiveInvokes--;
 
         public void AddPersistentInvokableCall(BaseInvokableCall call)
         {
-            m_PersistentCalls.Add(call);
+            (m_PersistentCalls ??= new List<BaseInvokableCall>(2)).Add(call);
             m_NeedsUpdate = true;
         }
 
         public void AddListener(BaseInvokableCall call)
         {
-            m_RuntimeCalls.Add(call);
+            (m_RuntimeCalls ??= new List<BaseInvokableCall>(2)).Add(call);
             m_NeedsUpdate = true;
         }
 
         public void RemoveListener(object targetObj, MethodInfo method)
         {
-            var toRemove = new List<BaseInvokableCall>();
-            foreach (var call in m_RuntimeCalls)
-                if (call.Find(targetObj, method)) toRemove.Add(call);
-            m_RuntimeCalls.RemoveAll(toRemove.Contains);
+            var runtime = m_RuntimeCalls;
+            if (runtime != null && runtime.Count > 0)
+            {
+                int count = runtime.Count;
+                if (count <= 64)
+                {
+                    // Evaluate every Find() before mutating so a null-delegate listener throws
+                    // identically without partially removing earlier matches.
+                    ulong removeMask = 0;
+                    for (int i = 0; i < count; i++)
+                        if (runtime[i].Find(targetObj, method))
+                            removeMask |= 1UL << i;
+                    if (removeMask != 0)
+                    {
+                        int write = 0;
+                        for (int i = 0; i < count; i++)
+                        {
+                            if ((removeMask & (1UL << i)) == 0)
+                            {
+                                if (write != i) runtime[write] = runtime[i];
+                                write++;
+                            }
+                        }
+                        runtime.RemoveRange(write, count - write);
+                    }
+                }
+                else
+                {
+                    var flags = ArrayPool<bool>.Shared.Rent(count);
+                    try
+                    {
+                        bool any = false;
+                        for (int i = 0; i < count; i++)
+                        {
+                            bool match = runtime[i].Find(targetObj, method);
+                            flags[i] = match;
+                            any |= match;
+                        }
+                        if (any)
+                        {
+                            int write = 0;
+                            for (int i = 0; i < count; i++)
+                            {
+                                if (!flags[i])
+                                {
+                                    if (write != i) runtime[write] = runtime[i];
+                                    write++;
+                                }
+                            }
+                            runtime.RemoveRange(write, count - write);
+                        }
+                    }
+                    finally
+                    {
+                        ArrayPool<bool>.Shared.Return(flags);
+                    }
+                }
+            }
             Replace();
         }
 
         public void Clear()
         {
-            m_RuntimeCalls.Clear();
+            if (m_RuntimeCalls != null && m_RuntimeCalls.Count > 0)
+                m_RuntimeCalls.Clear();
             Replace();
         }
 
         public void ClearPersistent()
         {
+            if (m_PersistentCalls == null || m_PersistentCalls.Count == 0)
+            {
+                if (m_ActiveInvokes == 0) return;
+                Replace();
+                return;
+            }
             m_PersistentCalls.Clear();
             Replace();
         }
@@ -278,45 +355,78 @@ namespace UnityEngine.Events
             int runtimeRemoved = 0;
             if (oldContext == null)
             {
-                changed = m_PersistentCalls.Count > 0 || m_RuntimeCalls.Count > 0;
-                runtimeRemoved = m_RuntimeCalls.Count;
+                int persistentCount = m_PersistentCalls?.Count ?? 0;
+                int runtimeCount = m_RuntimeCalls?.Count ?? 0;
+                changed = persistentCount > 0 || runtimeCount > 0;
+                runtimeRemoved = runtimeCount;
                 if (changed)
                 {
-                    m_PersistentCalls.Clear();
-                    m_RuntimeCalls.Clear();
+                    m_PersistentCalls?.Clear();
+                    m_RuntimeCalls?.Clear();
                     Replace();
                 }
                 return runtimeRemoved;
             }
-            for (int i = m_PersistentCalls.Count - 1; i >= 0; i--)
+            if (m_PersistentCalls != null)
             {
-                if (m_PersistentCalls[i].BelongsTo(oldContext))
+                for (int i = m_PersistentCalls.Count - 1; i >= 0; i--)
                 {
-                    m_PersistentCalls.RemoveAt(i);
-                    changed = true;
+                    if (m_PersistentCalls[i].BelongsTo(oldContext))
+                    {
+                        m_PersistentCalls.RemoveAt(i);
+                        changed = true;
+                    }
                 }
             }
-            for (int i = m_RuntimeCalls.Count - 1; i >= 0; i--)
+            if (m_RuntimeCalls != null)
             {
-                if (m_RuntimeCalls[i].BelongsTo(oldContext))
+                for (int i = m_RuntimeCalls.Count - 1; i >= 0; i--)
                 {
-                    m_RuntimeCalls.RemoveAt(i);
-                    runtimeRemoved++;
-                    changed = true;
+                    if (m_RuntimeCalls[i].BelongsTo(oldContext))
+                    {
+                        m_RuntimeCalls.RemoveAt(i);
+                        runtimeRemoved++;
+                        changed = true;
+                    }
                 }
             }
             if (changed) Replace();
             return runtimeRemoved;
         }
 
-        /// <summary>A removal makes the executing list anew at once: an Invoke under way goes on
-        /// over the list it took (tests/projects/eventstacks changes.nested_invoke_after_remove*,
-        /// nested_invoke_after_persistent_off).</summary>
+        /// <summary>A removal makes the executing list anew at once while an Invoke is under way so
+        /// the outer Invoke goes on over the list it took (tests/projects/eventstacks
+        /// changes.nested_invoke_after_remove*, nested_invoke_after_persistent_off). Outside an
+        /// active Invoke, no caller holds <see cref="m_ExecutingCalls"/> so it is updated lazily in
+        /// place on the next <see cref="PrepareInvoke"/> with zero allocation.</summary>
         void Replace()
         {
-            var executing = new List<BaseInvokableCall>(m_PersistentCalls.Count + m_RuntimeCalls.Count);
-            executing.AddRange(m_PersistentCalls);
-            executing.AddRange(m_RuntimeCalls);
+            int total = Count;
+            if (m_ActiveInvokes == 0)
+            {
+                if (total == 0)
+                {
+                    if (!ReferenceEquals(m_ExecutingCalls, s_EmptyCalls))
+                        m_ExecutingCalls.Clear();
+                    m_NeedsUpdate = false;
+                }
+                else
+                {
+                    m_NeedsUpdate = true;
+                }
+                return;
+            }
+            if (total == 0)
+            {
+                m_ExecutingCalls = s_EmptyCalls;
+                m_NeedsUpdate = false;
+                return;
+            }
+            var executing = new List<BaseInvokableCall>(total);
+            if (m_PersistentCalls != null && m_PersistentCalls.Count > 0)
+                executing.AddRange(m_PersistentCalls);
+            if (m_RuntimeCalls != null && m_RuntimeCalls.Count > 0)
+                executing.AddRange(m_RuntimeCalls);
             m_ExecutingCalls = executing;
             m_NeedsUpdate = false;
         }
@@ -325,9 +435,23 @@ namespace UnityEngine.Events
         {
             if (m_NeedsUpdate)
             {
-                m_ExecutingCalls.Clear();
-                m_ExecutingCalls.AddRange(m_PersistentCalls);
-                m_ExecutingCalls.AddRange(m_RuntimeCalls);
+                int total = Count;
+                if (total == 0)
+                {
+                    if (!ReferenceEquals(m_ExecutingCalls, s_EmptyCalls))
+                        m_ExecutingCalls.Clear();
+                }
+                else
+                {
+                    if (ReferenceEquals(m_ExecutingCalls, s_EmptyCalls))
+                        m_ExecutingCalls = new List<BaseInvokableCall>(total);
+                    else
+                        m_ExecutingCalls.Clear();
+                    if (m_PersistentCalls != null && m_PersistentCalls.Count > 0)
+                        m_ExecutingCalls.AddRange(m_PersistentCalls);
+                    if (m_RuntimeCalls != null && m_RuntimeCalls.Count > 0)
+                        m_ExecutingCalls.AddRange(m_RuntimeCalls);
+                }
                 m_NeedsUpdate = false;
             }
             return m_ExecutingCalls;

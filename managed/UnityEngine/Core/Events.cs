@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEngine.Serialization;
 
 namespace UnityEngine.Events
@@ -151,6 +152,8 @@ namespace UnityEngine.Events
                         : typeof(Object);
                     var arg = m_Arguments.unityObjectArgument;
                     if (arg != null && !type.IsInstanceOfType(arg)) arg = null;
+                    if (type == typeof(Object))
+                        return new CachedInvokableCall<Object>(target, method, arg);
                     return (BaseInvokableCall)Activator.CreateInstance(typeof(CachedInvokableCall<>).MakeGenericType(type), target, method, arg);
                 }
                 case PersistentListenerMode.Int: return new CachedInvokableCall<int>(target, method, m_Arguments.intArgument);
@@ -260,8 +263,9 @@ namespace UnityEngine.Events
         /// <summary>Puts the invokable calls of the valid entries into the event's list, in order.</summary>
         public void Initialize(InvokableCallList invokableList, UnityEventBase unityEventBase)
         {
-            foreach (var persistentCall in m_Calls)
+            for (int i = 0; i < m_Calls.Count; i++)
             {
+                var persistentCall = m_Calls[i];
                 if (!persistentCall.IsValid()) continue;
                 var call = persistentCall.GetRuntimeCall(unityEventBase);
                 if (call != null) invokableList.AddPersistentInvokableCall(call);
@@ -272,6 +276,39 @@ namespace UnityEngine.Events
     [Serializable]
     public abstract partial class UnityEventBase : ISerializationCallbackReceiver
     {
+        static readonly Type[] s_FloatArg = { typeof(float) };
+        static readonly Type[] s_IntArg = { typeof(int) };
+        static readonly Type[] s_BoolArg = { typeof(bool) };
+        static readonly Type[] s_StringArg = { typeof(string) };
+        static readonly Type[] s_ObjectArg = { typeof(Object) };
+
+        readonly struct CachedMethodEntry
+        {
+            internal readonly MethodInfo Method;
+            internal readonly ParameterInfo[] Parameters;
+
+            internal CachedMethodEntry(MethodInfo method)
+            {
+                Method = method;
+                Parameters = method.GetParameters();
+            }
+        }
+
+        // Ephemeron cache so collectible game AssemblyLoadContexts unload without strong static roots.
+        static readonly ConditionalWeakTable<Type, CachedMethodEntry[]> s_DeclaredMethods =
+            new ConditionalWeakTable<Type, CachedMethodEntry[]>();
+
+        static CachedMethodEntry[] DeclaredMethodsOf(Type type)
+        {
+            if (s_DeclaredMethods.TryGetValue(type, out var cached)) return cached;
+            var methods = type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+            var entries = methods.Length == 0 ? Array.Empty<CachedMethodEntry>() : new CachedMethodEntry[methods.Length];
+            for (int i = 0; i < methods.Length; i++)
+                entries[i] = new CachedMethodEntry(methods[i]);
+            s_DeclaredMethods.AddOrUpdate(type, entries);
+            return entries;
+        }
+
         [FormerlySerializedAs("m_PersistentListeners")] [SerializeField] PersistentCallGroup m_PersistentCalls = new PersistentCallGroup();
 
         readonly InvokableCallList m_Calls = new InvokableCallList();
@@ -292,7 +329,8 @@ namespace UnityEngine.Events
         void RebuildPersistentCallsIfNeeded()
         {
             if (!m_CallsDirty) return;
-            m_PersistentCalls.Initialize(m_Calls, this);
+            if (m_PersistentCalls.Count > 0)
+                m_PersistentCalls.Initialize(m_Calls, this);
             m_CallsDirty = false;
         }
 
@@ -303,6 +341,12 @@ namespace UnityEngine.Events
             RebuildPersistentCallsIfNeeded();
             return m_Calls.PrepareInvoke();
         }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void EnterInvoke() => m_Calls.EnterInvoke();
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ExitInvoke() => m_Calls.ExitInvoke();
 
         internal int GetCallsCount() => m_Calls.Count;
 
@@ -340,11 +384,12 @@ namespace UnityEngine.Events
             {
                 case PersistentListenerMode.EventDefined: return FindMethod_Impl(name, listenerType);
                 case PersistentListenerMode.Void: return GetValidMethodInfo(listenerType, name, Type.EmptyTypes);
-                case PersistentListenerMode.Float: return GetValidMethodInfo(listenerType, name, new[] { typeof(float) });
-                case PersistentListenerMode.Int: return GetValidMethodInfo(listenerType, name, new[] { typeof(int) });
-                case PersistentListenerMode.Bool: return GetValidMethodInfo(listenerType, name, new[] { typeof(bool) });
-                case PersistentListenerMode.String: return GetValidMethodInfo(listenerType, name, new[] { typeof(string) });
-                case PersistentListenerMode.Object: return GetValidMethodInfo(listenerType, name, new[] { argumentType ?? typeof(Object) });
+                case PersistentListenerMode.Float: return GetValidMethodInfo(listenerType, name, s_FloatArg);
+                case PersistentListenerMode.Int: return GetValidMethodInfo(listenerType, name, s_IntArg);
+                case PersistentListenerMode.Bool: return GetValidMethodInfo(listenerType, name, s_BoolArg);
+                case PersistentListenerMode.String: return GetValidMethodInfo(listenerType, name, s_StringArg);
+                case PersistentListenerMode.Object:
+                    return GetValidMethodInfo(listenerType, name, argumentType == null || argumentType == typeof(Object) ? s_ObjectArg : new[] { argumentType });
                 default: return null;
             }
         }
@@ -546,8 +591,14 @@ namespace UnityEngine.Events
         protected void Invoke(object[] parameters)
         {
             List<BaseInvokableCall> calls = PrepareInvoke();
-            for (var i = 0; i < calls.Count; i++)
-                calls[i].Invoke(parameters);
+            if (calls.Count == 0) return;
+            EnterInvoke();
+            try
+            {
+                for (var i = 0; i < calls.Count; i++)
+                    calls[i].Invoke(parameters);
+            }
+            finally { ExitInvoke(); }
         }
 
         public override string ToString() => base.ToString() + " " + GetType().FullName;
@@ -561,10 +612,12 @@ namespace UnityEngine.Events
         {
             for (var type = objectType; type != null && type != typeof(object); type = type.BaseType)
             {
-                foreach (var method in type.GetMethods(BindingFlags.Instance | BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                var methods = DeclaredMethodsOf(type);
+                for (int m = 0; m < methods.Length; m++)
                 {
-                    if (method.Name != functionName) continue;
-                    var parameters = method.GetParameters();
+                    var method = methods[m].Method;
+                    if (!string.Equals(method.Name, functionName, StringComparison.Ordinal)) continue;
+                    var parameters = methods[m].Parameters;
                     if (parameters.Length != argumentTypes.Length) continue;
                     bool match = true;
                     for (int i = 0; i < parameters.Length && match; i++)
@@ -585,8 +638,6 @@ namespace UnityEngine.Events
     {
         public UnityEvent() { }
 
-        object[] m_InvokeArray;
-
         public void AddListener(UnityAction call) => AddCall(GetDelegate(call));
         public void RemoveListener(UnityAction call) => RemoveCall(call);
 
@@ -600,15 +651,17 @@ namespace UnityEngine.Events
         public void Invoke()
         {
             List<BaseInvokableCall> calls = PrepareInvoke();
-            for (var i = 0; i < calls.Count; i++)
+            if (calls.Count == 0) return;
+            EnterInvoke();
+            try
             {
-                if (calls[i] is InvokableCall call) call.Invoke();
-                else
+                for (var i = 0; i < calls.Count; i++)
                 {
-                    m_InvokeArray ??= new object[0];
-                    calls[i].Invoke(m_InvokeArray);
+                    if (calls[i] is InvokableCall call) call.Invoke();
+                    else calls[i].Invoke(Array.Empty<object>());
                 }
             }
+            finally { ExitInvoke(); }
         }
 
         internal void AddPersistentListener(UnityAction call) => AddPersistentListener(call, UnityEventCallState.RuntimeOnly);
@@ -662,23 +715,33 @@ namespace UnityEngine.Events
         }
         public void RemoveListener(UnityAction<T0> call) => RemoveCall(call);
 
-        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0) });
+        static readonly Type[] s_ArgTypes = { typeof(T0) };
+
+        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, s_ArgTypes);
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0)
         {
             List<BaseInvokableCall> calls = PrepareInvoke();
-            for (var i = 0; i < calls.Count; i++)
+            if (calls.Count == 0) return;
+            EnterInvoke();
+            try
             {
-                if (calls[i] is InvokableCall<T0> call) call.Invoke(arg0);
-                else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
-                else
+                for (var i = 0; i < calls.Count; i++)
                 {
-                    m_InvokeArray ??= new object[1];
-                    m_InvokeArray[0] = arg0;
-                    calls[i].Invoke(m_InvokeArray);
+                    if (calls[i] is InvokableCall<T0> call) call.Invoke(arg0);
+                    else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
+                    else if (calls[i].IgnoresArgs) calls[i].Invoke(Array.Empty<object>());
+                    else
+                    {
+                        m_InvokeArray ??= new object[1];
+                        m_InvokeArray[0] = arg0;
+                        try { calls[i].Invoke(m_InvokeArray); }
+                        finally { m_InvokeArray[0] = null; }
+                    }
                 }
             }
+            finally { ExitInvoke(); }
         }
     }
 
@@ -714,24 +777,34 @@ namespace UnityEngine.Events
         }
         public void RemoveListener(UnityAction<T0, T1> call) => RemoveCall(call);
 
-        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1) });
+        static readonly Type[] s_ArgTypes = { typeof(T0), typeof(T1) };
+
+        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, s_ArgTypes);
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0, T1 arg1)
         {
             List<BaseInvokableCall> calls = PrepareInvoke();
-            for (var i = 0; i < calls.Count; i++)
+            if (calls.Count == 0) return;
+            EnterInvoke();
+            try
             {
-                if (calls[i] is InvokableCall<T0, T1> call) call.Invoke(arg0, arg1);
-                else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
-                else
+                for (var i = 0; i < calls.Count; i++)
                 {
-                    m_InvokeArray ??= new object[2];
-                    m_InvokeArray[0] = arg0;
-                    m_InvokeArray[1] = arg1;
-                    calls[i].Invoke(m_InvokeArray);
+                    if (calls[i] is InvokableCall<T0, T1> call) call.Invoke(arg0, arg1);
+                    else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
+                    else if (calls[i].IgnoresArgs) calls[i].Invoke(Array.Empty<object>());
+                    else
+                    {
+                        m_InvokeArray ??= new object[2];
+                        m_InvokeArray[0] = arg0;
+                        m_InvokeArray[1] = arg1;
+                        try { calls[i].Invoke(m_InvokeArray); }
+                        finally { m_InvokeArray[0] = null; m_InvokeArray[1] = null; }
+                    }
                 }
             }
+            finally { ExitInvoke(); }
         }
     }
 
@@ -767,25 +840,35 @@ namespace UnityEngine.Events
         }
         public void RemoveListener(UnityAction<T0, T1, T2> call) => RemoveCall(call);
 
-        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1), typeof(T2) });
+        static readonly Type[] s_ArgTypes = { typeof(T0), typeof(T1), typeof(T2) };
+
+        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, s_ArgTypes);
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0, T1 arg1, T2 arg2)
         {
             List<BaseInvokableCall> calls = PrepareInvoke();
-            for (var i = 0; i < calls.Count; i++)
+            if (calls.Count == 0) return;
+            EnterInvoke();
+            try
             {
-                if (calls[i] is InvokableCall<T0, T1, T2> call) call.Invoke(arg0, arg1, arg2);
-                else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
-                else
+                for (var i = 0; i < calls.Count; i++)
                 {
-                    m_InvokeArray ??= new object[3];
-                    m_InvokeArray[0] = arg0;
-                    m_InvokeArray[1] = arg1;
-                    m_InvokeArray[2] = arg2;
-                    calls[i].Invoke(m_InvokeArray);
+                    if (calls[i] is InvokableCall<T0, T1, T2> call) call.Invoke(arg0, arg1, arg2);
+                    else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
+                    else if (calls[i].IgnoresArgs) calls[i].Invoke(Array.Empty<object>());
+                    else
+                    {
+                        m_InvokeArray ??= new object[3];
+                        m_InvokeArray[0] = arg0;
+                        m_InvokeArray[1] = arg1;
+                        m_InvokeArray[2] = arg2;
+                        try { calls[i].Invoke(m_InvokeArray); }
+                        finally { m_InvokeArray[0] = null; m_InvokeArray[1] = null; m_InvokeArray[2] = null; }
+                    }
                 }
             }
+            finally { ExitInvoke(); }
         }
     }
 
@@ -821,26 +904,36 @@ namespace UnityEngine.Events
         }
         public void RemoveListener(UnityAction<T0, T1, T2, T3> call) => RemoveCall(call);
 
-        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, new[] { typeof(T0), typeof(T1), typeof(T2), typeof(T3) });
+        static readonly Type[] s_ArgTypes = { typeof(T0), typeof(T1), typeof(T2), typeof(T3) };
+
+        protected override MethodInfo FindMethod_Impl(string name, Type targetObjType) => GetValidMethodInfo(targetObjType, name, s_ArgTypes);
 
         [Unbound.UnityFrame("Invoke"), System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
         public void Invoke(T0 arg0, T1 arg1, T2 arg2, T3 arg3)
         {
             List<BaseInvokableCall> calls = PrepareInvoke();
-            for (var i = 0; i < calls.Count; i++)
+            if (calls.Count == 0) return;
+            EnterInvoke();
+            try
             {
-                if (calls[i] is InvokableCall<T0, T1, T2, T3> call) call.Invoke(arg0, arg1, arg2, arg3);
-                else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
-                else
+                for (var i = 0; i < calls.Count; i++)
                 {
-                    m_InvokeArray ??= new object[4];
-                    m_InvokeArray[0] = arg0;
-                    m_InvokeArray[1] = arg1;
-                    m_InvokeArray[2] = arg2;
-                    m_InvokeArray[3] = arg3;
-                    calls[i].Invoke(m_InvokeArray);
+                    if (calls[i] is InvokableCall<T0, T1, T2, T3> call) call.Invoke(arg0, arg1, arg2, arg3);
+                    else if (calls[i] is InvokableCall staticCall) staticCall.Invoke();
+                    else if (calls[i].IgnoresArgs) calls[i].Invoke(Array.Empty<object>());
+                    else
+                    {
+                        m_InvokeArray ??= new object[4];
+                        m_InvokeArray[0] = arg0;
+                        m_InvokeArray[1] = arg1;
+                        m_InvokeArray[2] = arg2;
+                        m_InvokeArray[3] = arg3;
+                        try { calls[i].Invoke(m_InvokeArray); }
+                        finally { m_InvokeArray[0] = null; m_InvokeArray[1] = null; m_InvokeArray[2] = null; m_InvokeArray[3] = null; }
+                    }
                 }
             }
+            finally { ExitInvoke(); }
         }
     }
 }
