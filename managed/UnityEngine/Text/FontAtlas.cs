@@ -119,6 +119,8 @@ namespace Unbound.Runtime
                 s_OsFallback = null;
                 s_OsFallbackOpened = false;
             }
+            Scratch.ClearCache();
+            RichText.ClearCache();
         }
 
         static FontSettingsJson CloneSettings(FontSettingsJson s)
@@ -854,9 +856,10 @@ namespace Unbound.Runtime
         readonly Dictionary<GlyphKey, AtlasGlyph> m_Glyphs = new Dictionary<GlyphKey, AtlasGlyph>();
         /// <summary>The glyphs in the texture, in the order they were placed.</summary>
         readonly List<AtlasGlyph> m_Placed = new List<AtlasGlyph>();
-        /// <summary>The current block: its candidate corners, where the search goes on from (null: past
-        /// the last corner) and the cells taken, in block coordinates.</summary>
-        readonly SortedSet<(int X, int Y)> m_Corners = new SortedSet<(int X, int Y)>(CornerOrder.Instance);
+        /// <summary>The current block: its candidate corners (sorted in <see cref="CornerOrder"/>
+        /// order), where the search goes on from (null: past the last corner) and the cells taken,
+        /// in block coordinates.</summary>
+        readonly List<(int X, int Y)> m_Corners = new List<(int X, int Y)>(64);
         (int X, int Y)? m_Search;
         readonly List<RectInt> m_Cells = new List<RectInt>();
         /// <summary>The cells overlapping each square of <see cref="GridSide"/> texels of the block, so
@@ -897,9 +900,8 @@ namespace Unbound.Runtime
             if (m_Glyphs.TryGetValue(key, out var glyph)) return glyph;
             if (m_Glyphs.Count >= MaxCachedGlyphs) Trim();
             glyph = new AtlasGlyph { Key = key };
-            foreach (var source in m_Font.Sources())
+            if (m_Font.TryRenderGlyph(key.Codepoint, key.Size, key.Style, out var rendered))
             {
-                if (!source.Render(key.Codepoint, key.Size, key.Style, m_Font.m_RenderingMode, out var rendered)) continue;
                 glyph.Found = true;
                 glyph.Advance = m_Font.m_ShouldRoundAdvanceValue
                     ? (float)Math.Round(rendered.Advance, MidpointRounding.AwayFromZero)
@@ -910,7 +912,6 @@ namespace Unbound.Runtime
                 glyph.Height = rendered.Height;
                 glyph.Coverage = rendered.Coverage;
                 glyph.Flipped = rendered.Height < rendered.Width;
-                break;
             }
             m_Glyphs[key] = glyph;
             return glyph;
@@ -922,6 +923,39 @@ namespace Unbound.Runtime
             foreach (var pair in m_Glyphs)
                 if (!pair.Value.Placed) drop.Add(pair.Key);
             foreach (var key in drop) m_Glyphs.Remove(key);
+        }
+
+        /// <summary>Zero-allocation fast path for <see cref="Font.RequestCharactersInTexture"/>:
+        /// when every character is already placed in the texture, only refreshes frame stamps.</summary>
+        internal bool Request(string characters, int pixelSize, FontStyle style)
+        {
+            int frame = Time.frameCount;
+            bool allPlaced = true;
+            for (int i = 0; i < characters.Length; i++)
+            {
+                int c = characters[i];
+                if (char.IsHighSurrogate(characters, i) && i + 1 < characters.Length && char.IsLowSurrogate(characters[i + 1]))
+                    c = char.ConvertToUtf32(characters[i], characters[++i]);
+                if (c < FirstCachedCodepoint) continue;
+                if (m_Glyphs.TryGetValue(new GlyphKey(c, pixelSize, style), out var glyph) && glyph.Placed)
+                    glyph.Frame = frame;
+                else
+                    allPlaced = false;
+            }
+            if (allPlaced) return false;
+            var keys = Scratch.RentKeys();
+            try
+            {
+                for (int i = 0; i < characters.Length; i++)
+                {
+                    int c = characters[i];
+                    if (char.IsHighSurrogate(characters, i) && i + 1 < characters.Length && char.IsLowSurrogate(characters[i + 1]))
+                        c = char.ConvertToUtf32(characters[i], characters[++i]);
+                    keys.Add(new GlyphKey(c, pixelSize, style));
+                }
+                return Request(keys);
+            }
+            finally { Scratch.Return(keys); }
         }
 
         /// <summary>Puts the characters of a text in the texture: every one above U+001F, with or
@@ -1083,7 +1117,11 @@ namespace Unbound.Runtime
             Texture.m_Height = Math.Min(Texture.m_Height, MaxSize);
             foreach (var g in m_Placed) g.Placed = false;
             m_Placed.Clear();
-            Texture.m_Pixels = new Color32[Texture.m_Width * Texture.m_Height];
+            int needed = Texture.m_Width * Texture.m_Height;
+            if (Texture.m_Pixels != null && Texture.m_Pixels.Length == needed)
+                Array.Clear(Texture.m_Pixels, 0, needed);
+            else
+                Texture.m_Pixels = new Color32[needed];
             int block = NextPowerOfTwo(ResetBlockScale * Math.Max(1, (int)m_Font.m_FontSize));
             m_Block = Math.Min(Math.Max(block, m_Block), Texture.m_Width);
             m_BlockIndex = 0;
@@ -1199,12 +1237,15 @@ namespace Unbound.Runtime
             {
                 // From where the last search stopped to the last corner, then once more from the
                 // first; a block whose corners all miss is left for the next.
-                var first = m_Corners.Min;
-                if (m_Search is { } from && TryCorners(g, from, w, h)) return true;
-                if (!(m_Search is { } started && CornerOrder.Instance.Compare(started, first) == 0))
+                if (m_Corners.Count > 0)
                 {
-                    m_Search = first;
-                    if (TryCorners(g, first, w, h)) return true;
+                    var first = m_Corners[0];
+                    if (m_Search is { } from && TryCorners(g, from, w, h)) return true;
+                    if (!(m_Search is { } started && CornerOrder.Instance.Compare(started, first) == 0))
+                    {
+                        m_Search = first;
+                        if (TryCorners(g, first, w, h)) return true;
+                    }
                 }
                 if ((long)(Texture.m_Width / m_Block) * (Texture.m_Height / m_Block) <= m_BlockIndex + 1) return false;
                 m_BlockIndex++;
@@ -1216,37 +1257,38 @@ namespace Unbound.Runtime
         /// then down while it stays free.</summary>
         bool TryCorners(AtlasGlyph g, (int X, int Y) from, int w, int h)
         {
-            foreach (var corner in m_Corners.GetViewBetween(from, LastCorner))
+            int start = m_Corners.BinarySearch(from, CornerOrder.Instance);
+            if (start < 0) start = ~start;
+            for (int i = start; i < m_Corners.Count; i++)
             {
+                var corner = m_Corners[i];
                 var (x, y) = corner;
                 if (x < 0 || y < 0 || x + w > m_Block || y + h > m_Block || !Free(x, y, w, h)) continue;
                 x = SlideLeft(x, y, w, h);
                 y = SlideDown(x, y, w, h);
-                Take(corner, x, y, w, h);
+                Take(i, x, y, w, h);
                 Store(g, x, y);
                 return true;
             }
             return false;
         }
 
-        /// <summary>Beyond every corner a block can have.</summary>
-        static readonly (int X, int Y) LastCorner = (int.MaxValue / 2, int.MaxValue / 2);
-
-        /// <summary>Takes a cell found at <paramref name="corner"/> (slid to x, y): the search goes on
-        /// after that corner, and the cell's right and top corners in the block become candidates.</summary>
-        void Take((int X, int Y) corner, int x, int y, int w, int h)
+        /// <summary>Takes a cell found at <paramref name="cornerIndex"/> (slid to x, y): the search
+        /// goes on after that corner, and the cell's right and top corners in the block become
+        /// candidates.</summary>
+        void Take(int cornerIndex, int x, int y, int w, int h)
         {
-            m_Search = null;
-            foreach (var next in m_Corners.GetViewBetween(corner, LastCorner))
-            {
-                if (CornerOrder.Instance.Compare(next, corner) == 0) continue;
-                m_Search = next;
-                break;
-            }
-            m_Corners.Remove(corner);
+            m_Search = cornerIndex + 1 < m_Corners.Count ? m_Corners[cornerIndex + 1] : ((int, int)?)null;
+            m_Corners.RemoveAt(cornerIndex);
             AddCell(new RectInt(x, y, w, h));
-            if (x + w < m_Block) m_Corners.Add((x + w, y));
-            if (y + h < m_Block) m_Corners.Add((x, y + h));
+            if (x + w < m_Block) InsertCorner((x + w, y));
+            if (y + h < m_Block) InsertCorner((x, y + h));
+        }
+
+        void InsertCorner((int X, int Y) corner)
+        {
+            int idx = m_Corners.BinarySearch(corner, CornerOrder.Instance);
+            if (idx < 0) m_Corners.Insert(~idx, corner);
         }
 
         /// <summary>Puts the glyph's cell at (x, y) of the current block and copies its bitmap in.</summary>

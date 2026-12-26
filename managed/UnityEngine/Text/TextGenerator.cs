@@ -382,7 +382,7 @@ namespace Unbound.Runtime
             }
             finally
             {
-                Scratch.Return(buffer);
+                Scratch.Return(buffer, r.Text.Length);
                 Scratch.Return(trial);
                 Scratch.Return(layout);
             }
@@ -548,7 +548,7 @@ namespace Unbound.Runtime
             {
                 GenerateTextMeshCore(text, buffer.AsSpan(0, text.Length), font, color, fontSize, style, lineSpacing, richText, anchor, alignment, tabSize, verts, out rect);
             }
-            finally { Scratch.Return(buffer); }
+            finally { Scratch.Return(buffer, text.Length); }
         }
 
         static void GenerateTextMeshCore(string text, Span<Item> items, Font font, Color color, int fontSize, FontStyle style, float lineSpacing,
@@ -944,6 +944,10 @@ namespace Unbound.Runtime
     /// generation nested in another (a font texture rebuilt meanwhile) takes its own.</summary>
     static class Scratch
     {
+        const int MaxPooledItems = 16384;
+        const int MaxPooledListCapacity = 16384;
+        const int MaxPoolDepth = 8;
+
         [ThreadStatic] static Stack<TextLayout.Item[]> s_Items;
         [ThreadStatic] static Stack<List<TextLayout.Line>> s_Lines;
         [ThreadStatic] static Stack<List<GlyphKey>> s_Keys;
@@ -953,21 +957,46 @@ namespace Unbound.Runtime
         {
             var free = s_Items ??= new Stack<TextLayout.Item[]>();
             var buffer = free.Count > 0 ? free.Pop() : null;
-            if (buffer == null || buffer.Length < length) buffer = new TextLayout.Item[Math.Max(length, (buffer?.Length ?? 0) * 2)];
-            else Array.Clear(buffer, 0, length);
+            if (buffer == null || buffer.Length < length)
+                buffer = new TextLayout.Item[Math.Max(length, (buffer?.Length ?? 0) * 2)];
             return buffer;
         }
 
-        internal static void Return(TextLayout.Item[] buffer)
+        internal static void Return(TextLayout.Item[] buffer, int usedLength)
         {
-            // The glyphs it refers to stay alive until it is used again.
-            s_Items.Push(buffer);
+            if (buffer == null) return;
+            // Release AtlasGlyph references immediately and avoid pinning oversized buffers on the thread.
+            int clearLen = Math.Min(usedLength, buffer.Length);
+            if (clearLen > 0) Array.Clear(buffer, 0, clearLen);
+            if (buffer.Length <= MaxPooledItems && s_Items != null && s_Items.Count < MaxPoolDepth)
+                s_Items.Push(buffer);
         }
 
         internal static List<TextLayout.Line> RentLines() => Rent(ref s_Lines);
         internal static List<GlyphKey> RentKeys() => Rent(ref s_Keys);
-        internal static void Return(List<TextLayout.Line> list) { list.Clear(); s_Lines.Push(list); }
-        internal static void Return(List<GlyphKey> list) { list.Clear(); s_Keys.Push(list); }
+
+        internal static void Return(List<TextLayout.Line> list)
+        {
+            if (list == null) return;
+            list.Clear();
+            if (list.Capacity <= MaxPooledListCapacity && s_Lines != null && s_Lines.Count < MaxPoolDepth)
+                s_Lines.Push(list);
+        }
+
+        internal static void Return(List<GlyphKey> list)
+        {
+            if (list == null) return;
+            list.Clear();
+            if (list.Capacity <= MaxPooledListCapacity && s_Keys != null && s_Keys.Count < MaxPoolDepth)
+                s_Keys.Push(list);
+        }
+
+        internal static void ClearCache()
+        {
+            s_Items?.Clear();
+            s_Lines?.Clear();
+            s_Keys?.Clear();
+        }
 
         static List<T> Rent<T>(ref Stack<List<T>> free)
         {
@@ -983,15 +1012,31 @@ namespace Unbound.Runtime
     /// </summary>
     internal static class RichText
     {
+        enum TagKind : byte
+        {
+            None,
+            Bold,
+            Italic,
+            Size,
+            Color,
+            Material,
+            Quad,
+        }
+
         struct Tag
         {
             internal int Start;
             internal int End;
-            internal string Name;
+            internal int ValueStart;
+            internal int ValueLength;
+            internal TagKind Kind;
             internal bool Closing;
-            internal string Value;
             internal bool Valid;
+            internal float SizeValue;
+            internal Color32 ColorValue;
         }
+
+        const int MaxRetainedTagCapacity = 2048;
 
         // Parsing calls nothing that could parse again: one set of scratch per thread.
         [ThreadStatic] static List<Tag> s_Tags;
@@ -999,19 +1044,63 @@ namespace Unbound.Runtime
         [ThreadStatic] static Stack<float> s_Sizes;
         [ThreadStatic] static Stack<Color32> s_ColorStack;
 
+        internal static void ClearCache()
+        {
+            s_Tags = null;
+            s_Open = null;
+            s_Sizes = null;
+            s_ColorStack = null;
+        }
+
         /// <summary>The items of <paramref name="text"/> into <paramref name="items"/> (one per
         /// UTF-16 unit, cleared by the caller).</summary>
         internal static void Parse(string text, bool rich, FontStyle style, Color32 color, Span<TextLayout.Item> items)
         {
+            // Fast path for plain text or rich text without any '<' delimiter: zero tag/stack work.
+            if (!rich || text.IndexOf('<') < 0)
+            {
+                for (int i = 0; i < text.Length; i++)
+                {
+                    ref var item = ref items[i];
+                    item.Style = style;
+                    item.Color = color;
+                    item.TagSize = 0f;
+                    char c = text[i];
+                    if (c == '\n')
+                    {
+                        item.Kind = TextLayout.Kind.Newline;
+                    }
+                    else if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+                    {
+                        item.Kind = TextLayout.Kind.Glyph;
+                        item.Codepoint = char.ConvertToUtf32(c, text[i + 1]);
+                        items[i + 1] = item;
+                        items[i + 1].Kind = TextLayout.Kind.Hidden;
+                        i++;
+                    }
+                    else if (c == '\r' || char.IsSurrogate(c))
+                    {
+                        item.Kind = TextLayout.Kind.Hidden;
+                    }
+                    else
+                    {
+                        item.Kind = TextLayout.Kind.Glyph;
+                        item.Codepoint = c;
+                    }
+                }
+                return;
+            }
+
             var tags = s_Tags ??= new List<Tag>();
             tags.Clear();
-            if (rich) FindTags(text, tags);
+            FindTags(text, tags);
             int tagIndex = 0;
             int bold = 0, italic = 0;
             var sizes = s_Sizes ??= new Stack<float>();
             var colors = s_ColorStack ??= new Stack<Color32>();
             sizes.Clear();
             colors.Clear();
+            ReadOnlySpan<char> textSpan = text.AsSpan();
             for (int i = 0; i < text.Length; i++)
             {
                 while (tagIndex < tags.Count && (!tags[tagIndex].Valid || tags[tagIndex].End < i)) tagIndex++;
@@ -1022,38 +1111,44 @@ namespace Unbound.Runtime
                     var current = CurrentStyle(style, bold, italic);
                     var currentColor = colors.Count > 0 ? colors.Peek() : color;
                     float currentSize = sizes.Count > 0 ? sizes.Peek() : 0f;
-                    switch (tag.Name)
+                    switch (tag.Kind)
                     {
-                        case "b": bold += tag.Closing ? -1 : 1; break;
-                        case "i": italic += tag.Closing ? -1 : 1; break;
-                        case "size":
+                        case TagKind.Bold: bold += tag.Closing ? -1 : 1; break;
+                        case TagKind.Italic: italic += tag.Closing ? -1 : 1; break;
+                        case TagKind.Size:
                             if (tag.Closing) sizes.Pop();
-                            else sizes.Push(ParseSize(tag.Value));
+                            else sizes.Push(tag.SizeValue);
                             break;
-                        case "color":
+                        case TagKind.Color:
                             if (tag.Closing) colors.Pop();
-                            else colors.Push(ParseColor(tag.Value).Value);
+                            else colors.Push(tag.ColorValue);
                             break;
-                        case "quad":
+                        case TagKind.Quad:
                         {
                             // The quad takes the tag's first character; the rest of the tag is hidden.
-                            var attributes = Attributes(tag.Value);
+                            ReadOnlySpan<char> valueSpan = tag.ValueLength > 0
+                                ? textSpan.Slice(tag.ValueStart, tag.ValueLength)
+                                : ReadOnlySpan<char>.Empty;
+                            ParseQuadAttributes(valueSpan, currentSize, out float quadSize, out Rect quadUV);
                             ref var q = ref items[tag.Start];
                             q.Kind = TextLayout.Kind.Quad;
                             q.Style = current;
                             q.Color = currentColor;
                             q.TagSize = currentSize;
-                            q.QuadSize = Attr(attributes, "size", currentSize);
-                            q.QuadUV = new Rect(Attr(attributes, "x", 0f), Attr(attributes, "y", 0f), Attr(attributes, "width", 1f), Attr(attributes, "height", 1f));
+                            q.QuadSize = quadSize;
+                            q.QuadUV = quadUV;
                             break;
                         }
                     }
+                    var nextStyle = CurrentStyle(style, bold, italic);
+                    var nextColor = colors.Count > 0 ? colors.Peek() : color;
+                    float nextSize = sizes.Count > 0 ? sizes.Peek() : 0f;
                     for (int k = tag.Start; k <= tag.End; k++)
                     {
                         if (items[k].Kind == TextLayout.Kind.Quad) continue;
-                        items[k].Style = CurrentStyle(style, bold, italic);
-                        items[k].Color = colors.Count > 0 ? colors.Peek() : color;
-                        items[k].TagSize = sizes.Count > 0 ? sizes.Peek() : 0f;
+                        items[k].Style = nextStyle;
+                        items[k].Color = nextColor;
+                        items[k].TagSize = nextSize;
                     }
                     i = tag.End;
                     tagIndex++;
@@ -1086,6 +1181,8 @@ namespace Unbound.Runtime
                     item.Codepoint = c;
                 }
             }
+            if (tags.Capacity > MaxRetainedTagCapacity) s_Tags = null;
+            if (s_Open != null && s_Open.Capacity > MaxRetainedTagCapacity) s_Open = null;
         }
 
         static FontStyle CurrentStyle(FontStyle style, int bold, int italic)
@@ -1098,29 +1195,47 @@ namespace Unbound.Runtime
         /// <summary>The tags of a text, with matched pairs (and quads) marked valid.</summary>
         static void FindTags(string text, List<Tag> tags)
         {
+            ReadOnlySpan<char> span = text.AsSpan();
             for (int i = 0; i < text.Length; i++)
             {
                 if (text[i] != '<') continue;
                 int end = text.IndexOf('>', i + 1);
                 if (end < 0) break;
-                int nested = text.IndexOf('<', i + 1, end - i - 1);
+                int contentStart = i + 1;
+                int contentLen = end - contentStart;
+                int nested = text.IndexOf('<', contentStart, contentLen);
                 if (nested >= 0) continue;
-                var content = text.Substring(i + 1, end - i - 1);
-                var tag = new Tag { Start = i, End = end };
-                if (content.StartsWith("/"))
+                ReadOnlySpan<char> content = span.Slice(contentStart, contentLen);
+                var tag = new Tag { Start = i, End = end, ValueStart = -1 };
+                ReadOnlySpan<char> nameSpan;
+                ReadOnlySpan<char> valueSpan = default;
+                bool hasValue = false;
+                if (content.Length > 0 && content[0] == '/')
                 {
                     tag.Closing = true;
-                    tag.Name = content.Substring(1).ToLowerInvariant();
+                    nameSpan = content.Slice(1);
                 }
                 else
                 {
                     int eq = content.IndexOf('=');
                     int sp = content.IndexOf(' ');
                     int cut = eq >= 0 && (sp < 0 || eq < sp) ? eq : sp;
-                    tag.Name = (cut >= 0 ? content.Substring(0, cut) : content).ToLowerInvariant();
-                    tag.Value = cut >= 0 ? content.Substring(cut + (cut == eq ? 1 : 0)) : null;
+                    if (cut >= 0)
+                    {
+                        nameSpan = content.Slice(0, cut);
+                        int valOffset = cut + (cut == eq ? 1 : 0);
+                        tag.ValueStart = contentStart + valOffset;
+                        tag.ValueLength = contentLen - valOffset;
+                        valueSpan = content.Slice(valOffset);
+                        hasValue = true;
+                    }
+                    else
+                    {
+                        nameSpan = content;
+                    }
                 }
-                if (!IsKnown(tag))
+                tag.Kind = MatchTagName(nameSpan);
+                if (!ValidateAndParse(ref tag, hasValue, valueSpan))
                     continue;
                 tags.Add(tag);
                 i = end;
@@ -1130,7 +1245,7 @@ namespace Unbound.Runtime
             for (int t = 0; t < tags.Count; t++)
             {
                 var tag = tags[t];
-                if (tag.Name == "quad")
+                if (tag.Kind == TagKind.Quad)
                 {
                     if (!tag.Closing) MarkValid(tags, t);
                     continue;
@@ -1140,7 +1255,7 @@ namespace Unbound.Runtime
                     open.Add(t);
                     continue;
                 }
-                if (open.Count > 0 && tags[open[open.Count - 1]].Name == tag.Name)
+                if (open.Count > 0 && tags[open[open.Count - 1]].Kind == tag.Kind)
                 {
                     MarkValid(tags, open[open.Count - 1]);
                     MarkValid(tags, t);
@@ -1156,97 +1271,205 @@ namespace Unbound.Runtime
             tags[index] = tag;
         }
 
-        static bool IsKnown(Tag tag)
+        static TagKind MatchTagName(ReadOnlySpan<char> name)
         {
-            switch (tag.Name)
+            switch (name.Length)
             {
-                case "b":
-                case "i":
-                    return tag.Closing || tag.Value == null;
-                case "size":
-                    return tag.Closing || ParseSize(tag.Value) > 0f;
-                case "color":
-                    return tag.Closing || ParseColor(tag.Value).HasValue;
-                case "material":
-                    return tag.Closing || int.TryParse(Unquote(tag.Value), out _);
-                case "quad":
+                case 1:
+                    char c = name[0];
+                    if (c == 'b' || c == 'B') return TagKind.Bold;
+                    if (c == 'i' || c == 'I') return TagKind.Italic;
+                    return TagKind.None;
+                case 4:
+                    if (EqualsAsciiIgnoreCase(name, "size")) return TagKind.Size;
+                    if (EqualsAsciiIgnoreCase(name, "quad")) return TagKind.Quad;
+                    return TagKind.None;
+                case 5:
+                    return EqualsAsciiIgnoreCase(name, "color") ? TagKind.Color : TagKind.None;
+                case 8:
+                    return EqualsAsciiIgnoreCase(name, "material") ? TagKind.Material : TagKind.None;
+                default:
+                    return TagKind.None;
+            }
+        }
+
+        static bool ValidateAndParse(ref Tag tag, bool hasValue, ReadOnlySpan<char> value)
+        {
+            switch (tag.Kind)
+            {
+                case TagKind.Bold:
+                case TagKind.Italic:
+                    return tag.Closing || !hasValue;
+                case TagKind.Size:
+                    if (tag.Closing) return true;
+                    if (!hasValue) return false;
+                    float size = ParseSize(value);
+                    if (size > 0f)
+                    {
+                        tag.SizeValue = size;
+                        return true;
+                    }
+                    return false;
+                case TagKind.Color:
+                    if (tag.Closing) return true;
+                    if (!hasValue) return false;
+                    var parsedColor = ParseColor(value);
+                    if (parsedColor.HasValue)
+                    {
+                        tag.ColorValue = parsedColor.Value;
+                        return true;
+                    }
+                    return false;
+                case TagKind.Material:
+                    return tag.Closing || (hasValue && int.TryParse(Unquote(value), out _));
+                case TagKind.Quad:
                     return !tag.Closing;
                 default:
                     return false;
             }
         }
 
-        static string Unquote(string value)
+        static bool EqualsAsciiIgnoreCase(ReadOnlySpan<char> a, string lowerAscii)
         {
-            if (value == null) return null;
+            if (a.Length != lowerAscii.Length) return false;
+            for (int i = 0; i < a.Length; i++)
+            {
+                char c = a[i];
+                if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+                if (c != lowerAscii[i]) return false;
+            }
+            return true;
+        }
+
+        static ReadOnlySpan<char> Unquote(ReadOnlySpan<char> value)
+        {
             value = value.Trim();
             if (value.Length >= 2 && (value[0] == '"' || value[0] == '\'') && value[value.Length - 1] == value[0])
-                value = value.Substring(1, value.Length - 2);
+                value = value.Slice(1, value.Length - 2);
             return value;
         }
 
-        static float ParseSize(string value)
+        static float ParseSize(ReadOnlySpan<char> value)
         {
             var v = Unquote(value);
             return float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var size) ? size : -1f;
         }
 
-        static readonly Dictionary<string, Color32> s_Colors = new Dictionary<string, Color32>
+        static int HexNibble(char c)
         {
-            ["aqua"] = new Color32(0, 255, 255, 255),
-            ["black"] = new Color32(0, 0, 0, 255),
-            ["blue"] = new Color32(0, 0, 255, 255),
-            ["brown"] = new Color32(165, 42, 42, 255),
-            ["cyan"] = new Color32(0, 255, 255, 255),
-            ["darkblue"] = new Color32(0, 0, 160, 255),
-            ["fuchsia"] = new Color32(255, 0, 255, 255),
-            ["green"] = new Color32(0, 128, 0, 255),
-            ["grey"] = new Color32(128, 128, 128, 255),
-            ["lightblue"] = new Color32(173, 216, 230, 255),
-            ["lime"] = new Color32(0, 255, 0, 255),
-            ["magenta"] = new Color32(255, 0, 255, 255),
-            ["maroon"] = new Color32(128, 0, 0, 255),
-            ["navy"] = new Color32(0, 0, 128, 255),
-            ["olive"] = new Color32(128, 128, 0, 255),
-            ["orange"] = new Color32(255, 165, 0, 255),
-            ["purple"] = new Color32(128, 0, 128, 255),
-            ["red"] = new Color32(255, 0, 0, 255),
-            ["silver"] = new Color32(192, 192, 192, 255),
-            ["teal"] = new Color32(0, 128, 128, 255),
-            ["white"] = new Color32(255, 255, 255, 255),
-            ["yellow"] = new Color32(255, 255, 0, 255),
-        };
+            if ((uint)(c - '0') <= 9u) return c - '0';
+            if ((uint)(c - 'a') <= 5u) return c - 'a' + 10;
+            if ((uint)(c - 'A') <= 5u) return c - 'A' + 10;
+            return -1;
+        }
 
-        internal static Color32? ParseColor(string value)
+        static bool TryParseHexByte(char hi, char lo, out byte value)
+        {
+            int h = HexNibble(hi), l = HexNibble(lo);
+            if ((h | l) < 0)
+            {
+                value = 0;
+                return false;
+            }
+            value = (byte)((h << 4) | l);
+            return true;
+        }
+
+        static Color32? TryParseNamedColor(ReadOnlySpan<char> v)
+        {
+            switch (v.Length)
+            {
+                case 3:
+                    if (EqualsAsciiIgnoreCase(v, "red")) return new Color32(255, 0, 0, 255);
+                    return null;
+                case 4:
+                    if (EqualsAsciiIgnoreCase(v, "aqua")) return new Color32(0, 255, 255, 255);
+                    if (EqualsAsciiIgnoreCase(v, "blue")) return new Color32(0, 0, 255, 255);
+                    if (EqualsAsciiIgnoreCase(v, "cyan")) return new Color32(0, 255, 255, 255);
+                    if (EqualsAsciiIgnoreCase(v, "grey")) return new Color32(128, 128, 128, 255);
+                    if (EqualsAsciiIgnoreCase(v, "lime")) return new Color32(0, 255, 0, 255);
+                    if (EqualsAsciiIgnoreCase(v, "navy")) return new Color32(0, 0, 128, 255);
+                    if (EqualsAsciiIgnoreCase(v, "teal")) return new Color32(0, 128, 128, 255);
+                    return null;
+                case 5:
+                    if (EqualsAsciiIgnoreCase(v, "black")) return new Color32(0, 0, 0, 255);
+                    if (EqualsAsciiIgnoreCase(v, "brown")) return new Color32(165, 42, 42, 255);
+                    if (EqualsAsciiIgnoreCase(v, "green")) return new Color32(0, 128, 0, 255);
+                    if (EqualsAsciiIgnoreCase(v, "olive")) return new Color32(128, 128, 0, 255);
+                    if (EqualsAsciiIgnoreCase(v, "white")) return new Color32(255, 255, 255, 255);
+                    return null;
+                case 6:
+                    if (EqualsAsciiIgnoreCase(v, "maroon")) return new Color32(128, 0, 0, 255);
+                    if (EqualsAsciiIgnoreCase(v, "orange")) return new Color32(255, 165, 0, 255);
+                    if (EqualsAsciiIgnoreCase(v, "purple")) return new Color32(128, 0, 128, 255);
+                    if (EqualsAsciiIgnoreCase(v, "silver")) return new Color32(192, 192, 192, 255);
+                    if (EqualsAsciiIgnoreCase(v, "yellow")) return new Color32(255, 255, 0, 255);
+                    return null;
+                case 7:
+                    if (EqualsAsciiIgnoreCase(v, "fuchsia")) return new Color32(255, 0, 255, 255);
+                    if (EqualsAsciiIgnoreCase(v, "magenta")) return new Color32(255, 0, 255, 255);
+                    return null;
+                case 8:
+                    if (EqualsAsciiIgnoreCase(v, "darkblue")) return new Color32(0, 0, 160, 255);
+                    return null;
+                case 9:
+                    if (EqualsAsciiIgnoreCase(v, "lightblue")) return new Color32(173, 216, 230, 255);
+                    return null;
+                default:
+                    return null;
+            }
+        }
+
+        internal static Color32? ParseColor(string value) =>
+            value == null ? null : ParseColor(value.AsSpan());
+
+        internal static Color32? ParseColor(ReadOnlySpan<char> value)
         {
             var v = Unquote(value);
-            if (string.IsNullOrEmpty(v)) return null;
-            if (v[0] != '#') return s_Colors.TryGetValue(v.ToLowerInvariant(), out var named) ? named : (Color32?)null;
+            if (v.IsEmpty) return null;
+            if (v[0] != '#') return TryParseNamedColor(v);
             if (v.Length != 7 && v.Length != 9) return null;
-            var bytes = new byte[4];
-            bytes[3] = 255;
-            for (int k = 0; k < (v.Length - 1) / 2; k++)
-            {
-                if (!byte.TryParse(v.Substring(1 + k * 2, 2), System.Globalization.NumberStyles.HexNumber, null, out bytes[k])) return null;
-            }
-            return new Color32(bytes[0], bytes[1], bytes[2], bytes[3]);
+            if (!TryParseHexByte(v[1], v[2], out byte r)
+                || !TryParseHexByte(v[3], v[4], out byte g)
+                || !TryParseHexByte(v[5], v[6], out byte b))
+                return null;
+            byte a = 255;
+            if (v.Length == 9 && !TryParseHexByte(v[7], v[8], out a))
+                return null;
+            return new Color32(r, g, b, a);
         }
 
-        static Dictionary<string, string> Attributes(string value)
+        static void ParseQuadAttributes(ReadOnlySpan<char> value, float defaultSize, out float quadSize, out Rect quadUV)
         {
-            var result = new Dictionary<string, string>();
-            if (value == null) return result;
-            foreach (var part in value.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries))
+            quadSize = defaultSize;
+            float x = 0f, y = 0f, width = 1f, height = 1f;
+            int pos = 0;
+            while (pos < value.Length)
             {
+                while (pos < value.Length && value[pos] == ' ') pos++;
+                if (pos >= value.Length) break;
+                int start = pos;
+                while (pos < value.Length && value[pos] != ' ') pos++;
+                ReadOnlySpan<char> part = value.Slice(start, pos - start);
                 int eq = part.IndexOf('=');
                 if (eq <= 0) continue;
-                result[part.Substring(0, eq).ToLowerInvariant()] = Unquote(part.Substring(eq + 1).TrimEnd('/'));
+                ReadOnlySpan<char> attrName = part.Slice(0, eq);
+                ReadOnlySpan<char> attrVal = Unquote(part.Slice(eq + 1).TrimEnd('/'));
+                if (EqualsAsciiIgnoreCase(attrName, "size"))
+                    quadSize = TryParseFloat(attrVal, defaultSize);
+                else if (EqualsAsciiIgnoreCase(attrName, "x"))
+                    x = TryParseFloat(attrVal, 0f);
+                else if (EqualsAsciiIgnoreCase(attrName, "y"))
+                    y = TryParseFloat(attrVal, 0f);
+                else if (EqualsAsciiIgnoreCase(attrName, "width"))
+                    width = TryParseFloat(attrVal, 1f);
+                else if (EqualsAsciiIgnoreCase(attrName, "height"))
+                    height = TryParseFloat(attrVal, 1f);
             }
-            return result;
+            quadUV = new Rect(x, y, width, height);
         }
 
-        static float Attr(Dictionary<string, string> attributes, string name, float fallback) =>
-            attributes.TryGetValue(name, out var v) &&
+        static float TryParseFloat(ReadOnlySpan<char> v, float fallback) =>
             float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var f) ? f : fallback;
     }
 }

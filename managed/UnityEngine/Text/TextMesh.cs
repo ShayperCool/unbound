@@ -72,8 +72,12 @@ namespace UnityEngine
         int m_BuiltAtRebuild = -1;
         bool m_Attached;
         Mesh m_Mesh;
-        /// <summary>The layout's vertices, reused between regenerations.</summary>
+        /// <summary>The layout's vertices and mesh upload scratch buffers, reused between regenerations.</summary>
         List<UIVertex> m_Verts;
+        List<Vector3> m_Positions;
+        List<Color32> m_Colors;
+        List<Vector2> m_Uvs;
+        List<int> m_Triangles;
 
         /// <summary>Font texture rebuilds so far: uvs generated before one are stale.</summary>
         static int s_FontRebuilds;
@@ -180,35 +184,44 @@ namespace UnityEngine
 
             float scale = m_CharacterSize / PixelsPerUnit;
             int count = m_Verts.Count;
-            var positions = new Vector3[count];
-            var colors = new Color32[count];
-            var uvs = new Vector2[count];
+            var positions = m_Positions ??= new List<Vector3>(count);
+            var colors = m_Colors ??= new List<Color32>(count);
+            var uvs = m_Uvs ??= new List<Vector2>(count);
+            positions.Clear();
+            colors.Clear();
+            uvs.Clear();
+            if (positions.Capacity < count) positions.Capacity = count;
+            if (colors.Capacity < count) colors.Capacity = count;
+            if (uvs.Capacity < count) uvs.Capacity = count;
             for (int i = 0; i < count; i++)
             {
                 var v = m_Verts[i];
-                positions[i] = new Vector3(v.position.x * scale, v.position.y * scale, m_OffsetZ);
-                colors[i] = v.color;
-                uvs[i] = new Vector2(v.uv0.x, v.uv0.y);
+                positions.Add(new Vector3(v.position.x * scale, v.position.y * scale, m_OffsetZ));
+                colors.Add(v.color);
+                uvs.Add(new Vector2(v.uv0.x, v.uv0.y));
             }
-            var triangles = new int[count / 4 * 6];
-            for (int q = 0, t = 0; q < count; q += 4)
+            int indexCount = count / 4 * 6;
+            var triangles = m_Triangles ??= new List<int>(indexCount);
+            triangles.Clear();
+            if (triangles.Capacity < indexCount) triangles.Capacity = indexCount;
+            for (int q = 0; q < count; q += 4)
             {
-                triangles[t++] = q + 1;
-                triangles[t++] = q + 2;
-                triangles[t++] = q;
-                triangles[t++] = q + 2;
-                triangles[t++] = q + 3;
-                triangles[t++] = q;
+                triangles.Add(q + 1);
+                triangles.Add(q + 2);
+                triangles.Add(q);
+                triangles.Add(q + 2);
+                triangles.Add(q + 3);
+                triangles.Add(q);
             }
             if (m_Mesh == null)
                 using (ObjectRegistry.AsAssets())
                     m_Mesh = new Mesh { name = "", hideFlags = HideFlags.HideAndDontSave };
             m_Mesh.Clear();
             m_Mesh.indexFormat = count > 65535 ? IndexFormat.UInt32 : IndexFormat.UInt16;
-            m_Mesh.vertices = positions;
-            m_Mesh.colors32 = colors;
-            m_Mesh.uv = uvs;
-            m_Mesh.triangles = triangles;
+            m_Mesh.SetVertices(positions);
+            m_Mesh.SetColors(colors);
+            m_Mesh.SetUVs(0, uvs);
+            m_Mesh.SetTriangles(triangles, 0, calculateBounds: false);
             // The bounds are the text block, not the quads' extent.
             var center = new Vector3((block.x + block.width * 0.5f) * scale, (block.y + block.height * 0.5f) * scale, m_OffsetZ);
             m_Mesh.bounds = new Bounds(center, new Vector3(Math.Abs(block.width * scale), Math.Abs(block.height * scale), 0f));

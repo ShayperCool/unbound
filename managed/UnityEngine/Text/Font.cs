@@ -369,18 +369,9 @@ namespace UnityEngine
         public void RequestCharactersInTexture(string characters, int size, FontStyle style)
         {
             if (m_Source == null || string.IsNullOrEmpty(characters)) return;
-            var keys = new List<GlyphKey>(characters.Length);
-            int pixelSize = TextureRequestPixelSize(size);
-            for (int i = 0; i < characters.Length; i++)
-            {
-                int c = characters[i];
-                if (char.IsHighSurrogate(characters, i) && i + 1 < characters.Length && char.IsLowSurrogate(characters[i + 1]))
-                    c = char.ConvertToUtf32(characters[i], characters[++i]);
-                keys.Add(new GlyphKey(c, pixelSize, style));
-            }
             // Characters without pixels (a space) get a cell of padding too (measured: their
             // CharacterInfo has the padding's uvs, tests/projects/textmesh).
-            Atlas.Request(keys);
+            Atlas.Request(characters, TextureRequestPixelSize(size), style);
         }
 
         public void RequestCharactersInTexture(string characters, int size) => RequestCharactersInTexture(characters, size, FontStyle.Normal);
@@ -400,6 +391,46 @@ namespace UnityEngine
         internal float AscentAt(int size) => m_Dynamic ? m_Ascent * size / Math.Max(1f, m_FontSize) : m_Ascent;
         internal float DescentAt(int size) => m_Dynamic ? m_Descent * size / Math.Max(1f, m_FontSize) : m_Descent;
         internal float LineSpacingAt(int size) => m_Dynamic ? m_LineSpacing * size / Math.Max(1f, m_FontSize) : m_LineSpacing;
+
+        /// <summary>Renders a glyph from the first matching source in <see cref="Sources"/> order
+        /// without allocating an iterator state machine.</summary>
+        internal bool TryRenderGlyph(int codepoint, int size, FontStyle style, out RenderedGlyph rendered)
+        {
+            var own = m_Source as NativeGlyphSource;
+            bool ownGlyphs = m_Source != null && (own == null || own.HasGlyphData);
+            if (ownGlyphs && m_Source.Render(codepoint, size, style, m_RenderingMode, out rendered))
+                return true;
+            ResolveFallbacks();
+            for (int i = 0; i < m_FallbackFonts.Count; i++)
+            {
+                var fallback = m_FallbackFonts[i];
+                if (fallback != null && fallback != this && fallback.m_Source != null
+                    && fallback.m_Source.Render(codepoint, size, style, m_RenderingMode, out rendered))
+                    return true;
+            }
+            if (!Compat.LegacyGlyphRasterMeasured)
+            {
+                var os = NativeGlyphSource.OsFallback;
+                if (os != null && os.Render(codepoint, size, style, m_RenderingMode, out rendered))
+                    return true;
+                rendered = default;
+                return false;
+            }
+            // The font's own face answers to its family name before an installed face of that name.
+            for (int i = 0; i < m_FontNames.Length; i++)
+            {
+                var name = m_FontNames[i];
+                if (ownGlyphs && string.Equals(name, m_Source.Family, StringComparison.OrdinalIgnoreCase)) continue;
+                var face = NativeGlyphSource.OsFace(name);
+                if (face != null && face != m_Source && face.Render(codepoint, size, style, m_RenderingMode, out rendered))
+                    return true;
+            }
+            var fallbacks = NativeGlyphSource.LegacyOsFallback;
+            if (fallbacks != null && fallbacks.Render(codepoint, size, style, m_RenderingMode, out rendered))
+                return true;
+            rendered = default;
+            return false;
+        }
 
         /// <summary>The glyph sources to try for a character, first one having it: the face, the
         /// fallback fonts, then OS faces of the font names and the OS fallback families.</summary>
