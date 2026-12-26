@@ -356,9 +356,10 @@ namespace UnityEngine.Playables
             }
             if (go != null)
             {
+                go.EnsurePrefabHydrated();
                 var comps = go.m_Components;
                 for (int i = 0; i < comps.Count; i++)
-                    if (comps[i] is INotificationReceiver r && !o.Receivers.Contains(r)) o.Receivers.Add(r);
+                    if (!comps[i].m_Destroyed && comps[i] is INotificationReceiver r && !o.Receivers.Contains(r)) o.Receivers.Add(r);
             }
         }
 

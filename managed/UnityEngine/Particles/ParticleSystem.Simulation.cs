@@ -1888,7 +1888,9 @@ namespace UnityEngine
             else if (S.randomPositionAmount > 0f)
                 pos += RandomUnitVector() * (S.randomPositionAmount * Mathf.Pow(ShapeValue(), 1f / 3f));
 
-            if (S.position != Vector3.zero || S.rotation != Vector3.zero || S.scale != Vector3.one)
+            if (S.position.x != 0f || S.position.y != 0f || S.position.z != 0f
+                || S.rotation.x != 0f || S.rotation.y != 0f || S.rotation.z != 0f
+                || S.scale.x != 1f || S.scale.y != 1f || S.scale.z != 1f)
             {
                 var rot = Quaternion.Euler(S.rotation);
                 var shapeMatrix = Matrix4x4.TRS(S.position, rot, S.scale);

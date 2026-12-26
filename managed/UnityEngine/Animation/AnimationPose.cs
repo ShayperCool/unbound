@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using UnityEngine;
 using Object = UnityEngine.Object;
 
@@ -2075,7 +2076,9 @@ namespace Unbound.Runtime
                     object result = null;
                     try
                     {
-                        result = cached.Invoker(mb, e.m_FloatParameter, e.m_IntParameter, e.m_StringParameter, e.m_ObjectReferenceParameter, evArg);
+                        // Normalize destroyed UnityEngine.Object fake-null wrappers to CLR null before dispatch.
+                        Object objArg = e.m_ObjectReferenceParameter != null ? e.m_ObjectReferenceParameter : null;
+                        result = cached.Invoker(mb, e.m_FloatParameter, e.m_IntParameter, e.m_StringParameter, objArg, evArg);
                     }
                     catch (Exception ex)
                     {
@@ -2120,6 +2123,9 @@ namespace Unbound.Runtime
 
         static CachedEventMethod CompileInvoker(MethodInfo method, Type paramType)
         {
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+                return BuildReflectionInvoker(method, paramType);
+
             var dm = new DynamicMethod(
                 "AnimEvent_" + method.Name,
                 typeof(object),
@@ -2181,6 +2187,11 @@ namespace Unbound.Runtime
             {
                 if (retType.IsValueType) il.Emit(OpCodes.Box, retType);
             }
+            else if (!retType.IsValueType && !retType.IsByRef && !retType.IsPointer && !retType.IsSealed)
+            {
+                // Reference type that could return an IEnumerator at runtime (e.g. object, interface,
+                // or non-sealed base class): leave it on the stack for `result is IEnumerator`.
+            }
             else
             {
                 il.Emit(OpCodes.Pop);
@@ -2189,6 +2200,52 @@ namespace Unbound.Runtime
             il.Emit(OpCodes.Ret);
 
             return new CachedEventMethod((EventInvoker)dm.CreateDelegate(typeof(EventInvoker)), needsEventCopy);
+        }
+
+        static CachedEventMethod BuildReflectionInvoker(MethodInfo method, Type paramType)
+        {
+            bool needsEventCopy = paramType == typeof(AnimationEvent);
+            EventInvoker invoker = (target, f, i, s, obj, ev) =>
+            {
+                object[] args;
+                if (paramType == null)
+                {
+                    args = Array.Empty<object>();
+                }
+                else
+                {
+                    object arg;
+                    if (paramType == typeof(float)) arg = f;
+                    else if (paramType == typeof(int)) arg = i;
+                    else if (paramType == typeof(string)) arg = s;
+                    else if (paramType == typeof(AnimationEvent)) arg = ev;
+                    else if (paramType.IsEnum)
+                    {
+                        var underlying = Enum.GetUnderlyingType(paramType);
+                        if (underlying == typeof(sbyte)) arg = Enum.ToObject(paramType, unchecked((sbyte)i));
+                        else if (underlying == typeof(byte)) arg = Enum.ToObject(paramType, unchecked((byte)i));
+                        else if (underlying == typeof(short)) arg = Enum.ToObject(paramType, unchecked((short)i));
+                        else if (underlying == typeof(ushort)) arg = Enum.ToObject(paramType, unchecked((ushort)i));
+                        else if (underlying == typeof(uint)) arg = Enum.ToObject(paramType, unchecked((uint)i));
+                        else if (underlying == typeof(long)) arg = Enum.ToObject(paramType, (long)i);
+                        else if (underlying == typeof(ulong)) arg = Enum.ToObject(paramType, unchecked((ulong)(long)i));
+                        else arg = Enum.ToObject(paramType, i);
+                    }
+                    else if (paramType == typeof(object)) arg = obj;
+                    else arg = obj != null && paramType.IsInstanceOfType(obj) ? obj : null;
+                    args = new[] { arg };
+                }
+                try
+                {
+                    return method.Invoke(target, args);
+                }
+                catch (TargetInvocationException tie) when (tie.InnerException != null)
+                {
+                    ExceptionDispatchInfo.Capture(tie.InnerException).Throw();
+                    throw;
+                }
+            };
+            return new CachedEventMethod(invoker, needsEventCopy);
         }
 
         static bool Supported(Type p) =>

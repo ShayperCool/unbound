@@ -174,6 +174,7 @@ namespace Unbound.Runtime
         readonly Stack<StateRun> m_StateRunPool = new Stack<StateRun>(4);
         readonly List<StateRun> m_RetiredRuns = new List<StateRun>(4);
         readonly Stack<TransitionRun> m_TransitionPool = new Stack<TransitionRun>(2);
+        int m_ActiveDispatchDepth;
 
         StateRun RentStateRun(StateDef def, double normalized)
         {
@@ -195,7 +196,7 @@ namespace Unbound.Runtime
 
         void RecycleRetiredRuns()
         {
-            if (m_RetiredRuns.Count == 0 || m_PendingWrite || m_Callbacks.Count > 0 || m_Left.Count > 0) return;
+            if (m_RetiredRuns.Count == 0 || m_PendingWrite || m_ActiveDispatchDepth > 0 || m_Callbacks.Count > 0 || m_Left.Count > 0) return;
             for (int i = m_RetiredRuns.Count - 1; i >= 0; i--)
             {
                 var run = m_RetiredRuns[i];
@@ -211,6 +212,8 @@ namespace Unbound.Runtime
 
         bool IsRunReferenced(StateRun run)
         {
+            if (m_Animator != null && m_Animator.m_Match != null && ReferenceEquals(m_Animator.m_Match.Run, run))
+                return true;
             for (int i = 0; i < Layers.Length; i++)
             {
                 var l = Layers[i];
@@ -2273,6 +2276,7 @@ namespace Unbound.Runtime
             m_LeftSpare = null;
             var contributions = m_ContributionsSpare ?? new List<(LayerRun, int, StateRun, AnimationClip, float, int)>();
             m_ContributionsSpare = null;
+            m_ActiveDispatchDepth++;
             try
             {
                 for (int i = 0; i < left.Count; i++)
@@ -2296,6 +2300,7 @@ namespace Unbound.Runtime
             }
             finally
             {
+                m_ActiveDispatchDepth--;
                 left.Clear();
                 m_LeftSpare = left;
                 contributions.Clear();
@@ -2655,6 +2660,7 @@ namespace Unbound.Runtime
             if (m_Callbacks.Count == 0) return;
             var calls = m_Callbacks;
             m_Callbacks = s_CallbackLists.Count > 0 ? s_CallbackLists.Pop() : new List<StateCallback>();
+            m_ActiveDispatchDepth++;
             try
             {
                 for (int i = 0; i < calls.Count; i++)
@@ -2665,6 +2671,7 @@ namespace Unbound.Runtime
             }
             finally
             {
+                m_ActiveDispatchDepth--;
                 calls.Clear();
                 s_CallbackLists.Push(calls);
             }
