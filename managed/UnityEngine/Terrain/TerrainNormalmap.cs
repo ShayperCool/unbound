@@ -39,9 +39,9 @@ namespace UnityEngine
         internal int m_NormalmapVersion;
 
         /// <summary>Optional test-only observer invoked per uploaded normalmap row band
-        /// (terrain, yStart, rowCount, stripColors). Null in normal execution so no CPU
-        /// normalmap texels are retained.</summary>
-        internal static Action<Terrain, int, int, Color[]> s_OnFillNormalmapStripForTests;
+        /// (terrain, yStart, rowCount, stripColors, stagingTexture). Null in normal execution
+        /// so no CPU normalmap texels are retained.</summary>
+        internal static Action<Terrain, int, int, Color[], Texture2D> s_OnFillNormalmapStripForTests;
 
         /// <summary>An enabled terrain loaded with instancing on has its map from then on.</summary>
         void EnableNormalmap()
@@ -137,7 +137,7 @@ namespace UnityEngine
                     strip.SetPixelData(stripColors, 0);
                     strip.ApplyQuietly(false);
                     Graphics.Blit(strip, m_Normalmap);
-                    s_OnFillNormalmapStripForTests?.Invoke(this, 0, resolution, stripColors);
+                    s_OnFillNormalmapStripForTests?.Invoke(this, 0, resolution, stripColors, strip);
                 }
                 else
                 {
@@ -150,7 +150,7 @@ namespace UnityEngine
                             strip.SetPixelData(stripColors, 0);
                             strip.ApplyQuietly(false);
                             Immediate.BlitInto(strip, m_Normalmap, new Rect(0, y, resolution, rows));
-                            s_OnFillNormalmapStripForTests?.Invoke(this, y, rows, stripColors);
+                            s_OnFillNormalmapStripForTests?.Invoke(this, y, rows, stripColors, strip);
                         }
                         else
                         {
@@ -162,7 +162,7 @@ namespace UnityEngine
                                 rem.SetPixelData(remColors, 0);
                                 rem.ApplyQuietly(false);
                                 Immediate.BlitInto(rem, m_Normalmap, new Rect(0, y, resolution, rows));
-                                s_OnFillNormalmapStripForTests?.Invoke(this, y, rows, remColors);
+                                s_OnFillNormalmapStripForTests?.Invoke(this, y, rows, remColors, rem);
                             }
                             finally
                             {

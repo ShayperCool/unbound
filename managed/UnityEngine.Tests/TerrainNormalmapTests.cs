@@ -9,6 +9,7 @@ namespace UnityEngine.Tests
 {
     /// <summary>Terrain.normalmapTexture as the Unity 6000.0.71f1 Editor makes it
     /// (tests/projects/terrainnormalmap): an instanced terrain's normal map of its heights.</summary>
+    [Collection("Frames")]
     public class TerrainNormalmapTests
     {
         static (GameObject, Terrain, TerrainData) Make(float[,] heights)
@@ -93,15 +94,17 @@ namespace UnityEngine.Tests
             }
         }
 
-        /// <summary>Captures texels uploaded during FillNormalmap for a specific terrain without
-        /// Terrain retaining any CPU Color[] array in normal execution.</summary>
+        /// <summary>Captures texels and staging textures uploaded during FillNormalmap for a
+        /// specific terrain without Terrain retaining any CPU Color[] array in normal execution.</summary>
         sealed class NormalmapCapture : IDisposable
         {
             readonly Terrain m_Terrain;
-            readonly Action<Terrain, int, int, Color[]> m_Previous;
+            readonly Action<Terrain, int, int, Color[], Texture2D> m_Previous;
             public Color32[] Texels { get; private set; }
             public int StripCount { get; private set; }
             public int TotalRows { get; private set; }
+            public List<Texture2D> StagingTextures { get; } = new List<Texture2D>();
+            public List<Texture2D> AllStagingTextures { get; } = new List<Texture2D>();
 
             public NormalmapCapture(Terrain terrain)
             {
@@ -110,19 +113,24 @@ namespace UnityEngine.Tests
                 Terrain.s_OnFillNormalmapStripForTests = OnStrip;
             }
 
-            void OnStrip(Terrain terrain, int yStart, int rowCount, Color[] stripColors)
+            void OnStrip(Terrain terrain, int yStart, int rowCount, Color[] stripColors, Texture2D stagingTexture)
             {
-                m_Previous?.Invoke(terrain, yStart, rowCount, stripColors);
+                m_Previous?.Invoke(terrain, yStart, rowCount, stripColors, stagingTexture);
                 if (!ReferenceEquals(terrain, m_Terrain)) return;
+                Assert.NotNull((object)stagingTexture);
+                Assert.False(stagingTexture.m_Destroyed);
                 int resolution = terrain.NormalmapIfMade.width;
                 if (yStart == 0 || Texels == null || Texels.Length != resolution * resolution)
                 {
                     Texels = new Color32[resolution * resolution];
                     StripCount = 0;
                     TotalRows = 0;
+                    StagingTextures.Clear();
                 }
                 StripCount++;
                 TotalRows += rowCount;
+                StagingTextures.Add(stagingTexture);
+                AllStagingTextures.Add(stagingTexture);
                 int rowOffset = yStart * resolution;
                 for (int i = 0; i < stripColors.Length; i++)
                 {
@@ -149,6 +157,8 @@ namespace UnityEngine.Tests
                 terrain.drawInstanced = true;
                 var map = terrain.normalmapTexture;
                 Assert.Same(target, RenderTexture.active);
+                Assert.Single(capture.StagingTextures);
+                AssertAllDestroyed(capture.StagingTextures);
                 var before = (Color32[])capture.Texels.Clone();
                 int made = data.m_HeightsVersion;
                 data.SetHeights(10, 12, new float[,] { { 0.25f } });
@@ -158,6 +168,8 @@ namespace UnityEngine.Tests
                 Assert.Same(map, terrain.normalmapTexture);
                 Assert.Equal(data.m_HeightsVersion, terrain.m_NormalmapVersion);
                 Assert.Same(target, RenderTexture.active);
+                Assert.Single(capture.StagingTextures);
+                AssertAllDestroyed(capture.AllStagingTextures);
                 // Beside the raised sample (its own Sobel gradient is zero).
                 Assert.NotEqual(before[12 * 33 + 11], capture.Texels[12 * 33 + 11]);
             }
@@ -215,15 +227,21 @@ namespace UnityEngine.Tests
             try
             {
                 RenderTexture.active = target;
-                int tex2dBefore = LiveTexture2DCount();
                 terrain.drawInstanced = true;
                 var map = terrain.normalmapTexture;
                 Assert.NotNull(map);
+                Assert.False(map.m_Destroyed);
                 Assert.Same(target, RenderTexture.active);
                 Assert.Equal(3, capture.StripCount);
                 Assert.Equal(res, capture.TotalRows);
                 Assert.Equal(Terrain.NormalmapTexels(data, res), capture.Texels);
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(3, capture.StagingTextures.Count);
+                Assert.Same(capture.StagingTextures[0], capture.StagingTextures[1]);
+                Assert.NotSame(capture.StagingTextures[0], capture.StagingTextures[2]);
+                AssertAllDestroyed(capture.StagingTextures);
+
+                var firstPassStrip = capture.StagingTextures[0];
+                var firstPassRemainder = capture.StagingTextures[2];
 
                 // Terrain must not retain any Color[] or Texture2D staging copy.
                 foreach (var field in typeof(Terrain).GetFields(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public))
@@ -232,16 +250,23 @@ namespace UnityEngine.Tests
                         Assert.Null(field.GetValue(terrain));
                 }
 
-                // Mutation across strip boundary + remainder row refreshes cleanly and leaks no Texture2D.
+                // Mutation across strip boundary + remainder row refreshes cleanly and destroys staging textures.
                 var beforeRow64 = capture.Texels[64 * res + 11];
                 var beforeRow128 = capture.Texels[128 * res + 11];
                 data.SetHeights(10, 64, new float[,] { { 1.0f } });
                 data.SetHeights(10, 128, new float[,] { { 1.0f } });
                 terrain.UpdateNormalmap();
+                Assert.Equal(3, capture.StripCount);
+                Assert.Equal(res, capture.TotalRows);
                 Assert.Equal(Terrain.NormalmapTexels(data, res), capture.Texels);
                 Assert.NotEqual(beforeRow64, capture.Texels[64 * res + 11]);
                 Assert.NotEqual(beforeRow128, capture.Texels[128 * res + 11]);
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(3, capture.StagingTextures.Count);
+                Assert.Same(capture.StagingTextures[0], capture.StagingTextures[1]);
+                Assert.NotSame(capture.StagingTextures[0], capture.StagingTextures[2]);
+                Assert.NotSame(firstPassStrip, capture.StagingTextures[0]);
+                Assert.NotSame(firstPassRemainder, capture.StagingTextures[2]);
+                AssertAllDestroyed(capture.AllStagingTextures);
             }
             finally
             {
@@ -252,12 +277,16 @@ namespace UnityEngine.Tests
             }
         }
 
-        static int LiveTexture2DCount()
+        static void AssertAllDestroyed(List<Texture2D> textures)
         {
-            int count = 0;
-            foreach (var obj in ObjectRegistry.All(typeof(Texture2D)))
-                if (obj is Texture2D t && !t.m_Destroyed) count++;
-            return count;
+            Assert.NotEmpty(textures);
+            foreach (var texture in textures)
+            {
+                Assert.NotNull((object)texture);
+                Assert.True(texture.m_Destroyed);
+                Assert.True(texture == null);
+                Assert.Null(ObjectRegistry.FindById(texture.m_InstanceID));
+            }
         }
 
         /// <summary>Reading the map of a destroyed terrain throws, as for any member of a
