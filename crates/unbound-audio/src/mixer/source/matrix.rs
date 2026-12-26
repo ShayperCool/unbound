@@ -535,13 +535,23 @@ impl Inputs {
     }
 }
 
+/// Two-input gain matrix (up to 8 output channels × 2 inputs = 16 floats).
+pub(in crate::mixer) type TwoInputMatrix = [f32; spatial::MATRIX_ENTRIES];
+
+#[inline]
+fn stereo_two_input_matrix(values: &[f32; 4]) -> TwoInputMatrix {
+    let mut matrix = [0.0; spatial::MATRIX_ENTRIES];
+    matrix[..4].copy_from_slice(values);
+    matrix
+}
+
 /// A source's output gains for this block, before each voice picks its clip's matrix.
 #[derive(Clone, Copy)]
 pub(in crate::mixer) struct VoiceGains {
     /// Stereo clips.
-    pub(in crate::mixer) target: Matrix,
+    pub(in crate::mixer) target: TwoInputMatrix,
     /// Mono clips, when the release's spatial profile measured them separately.
-    pub(in crate::mixer) mono_target: Option<Matrix>,
+    pub(in crate::mixer) mono_target: Option<TwoInputMatrix>,
     /// A 2D source's pan, applied with the equal-power law to mono clips without `mono_target`.
     pub(in crate::mixer) mono_pan: Option<f32>,
     /// The matrix entries in use: the front pair's four, then two per extra output channel.
@@ -560,8 +570,8 @@ impl VoiceGains {
         mono_pan: Option<f32>,
     ) -> Self {
         Self {
-            target: two_input_matrix(&target),
-            mono_target: mono_target.map(|matrix| two_input_matrix(&matrix)),
+            target: stereo_two_input_matrix(&target),
+            mono_target: mono_target.map(|matrix| stereo_two_input_matrix(&matrix)),
             mono_pan,
             entries: 4,
             input_mode: InputMode::Legacy,
@@ -575,8 +585,8 @@ impl VoiceGains {
         channels: usize,
     ) -> Self {
         Self {
-            target: two_input_matrix(&gains.stereo.map(|g| g * volume)),
-            mono_target: Some(two_input_matrix(&gains.mono.map(|g| g * volume))),
+            target: gains.stereo.map(|g| g * volume),
+            mono_target: Some(gains.mono.map(|g| g * volume)),
             mono_pan: None,
             entries: channels * 2,
             input_mode: InputMode::Legacy,
@@ -595,8 +605,9 @@ impl VoiceGains {
             None,
         )
     }
-    /// The matrix of a clip with `channels` channels (a mono clip feeds both inputs).
-    pub(in crate::mixer) fn matrix(&self, channels: usize) -> Matrix {
+    /// The two-input matrix of a clip with `channels` channels (a mono clip feeds both inputs).
+    #[inline]
+    pub(in crate::mixer) fn two_input_matrix(&self, channels: usize) -> TwoInputMatrix {
         let mono = channels == 1;
         let mut target = match self.mono_target {
             Some(matrix) if mono => matrix,
@@ -621,6 +632,10 @@ impl VoiceGains {
             }
         }
         target
+    }
+    /// The matrix of a clip with `channels` channels (a mono clip feeds both inputs).
+    pub(in crate::mixer) fn matrix(&self, channels: usize) -> Matrix {
+        two_input_matrix(&self.two_input_matrix(channels))
     }
 }
 

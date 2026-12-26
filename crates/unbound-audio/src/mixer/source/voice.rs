@@ -212,7 +212,7 @@ pub(in crate::mixer) fn render_voice_locked(
     t0: u64,
     pitch: PlaybackPitch,
     out_rate: u32,
-    target: Matrix,
+    target: &[f32],
     entries: usize,
     inputs: usize,
     looping: bool,
@@ -251,10 +251,15 @@ pub(in crate::mixer) fn render_voice_locked(
         );
     }
     let store = read_clip_store_guard(clip_store, nonblocking)?;
+    let pcm16 = if store.clip_pcm16.is_empty() {
+        None
+    } else {
+        store.clip_pcm16.get(&voice.clip).map(Vec::as_slice)
+    };
     render_voice(
         voice,
         store.clips.get(&voice.clip),
-        store.clip_pcm16.get(&voice.clip).map(Vec::as_slice),
+        pcm16,
         n,
         t0,
         pitch,
@@ -322,6 +327,274 @@ pub(in crate::mixer) fn decoded_voice_frame<const CHANNELS: usize>(
     })
 }
 
+/// Steady-gain stereo/mono decoded mixing fast path (in-bounds, positive step, 2-input stereo out).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn mix_steady_stereo_fast(
+    clip: &Clip,
+    pcm16: Option<&[i16]>,
+    out_slice: &mut [f32],
+    pos_inout: &mut f64,
+    step: f64,
+    m0: f32,
+    m1: f32,
+    m2: f32,
+    m3: f32,
+    v: f32,
+    measured_lerp: bool,
+) {
+    let count = out_slice.len() / 2;
+    if count == 0 {
+        return;
+    }
+    let mut pos = *pos_inout;
+    if (m0 == 0.0 && m1 == 0.0 && m2 == 0.0 && m3 == 0.0) || v == 0.0 {
+        for _ in 0..count {
+            pos += step;
+        }
+        *pos_inout = pos;
+        return;
+    }
+    let unity_aligned = step == 1.0 && pos == pos.floor();
+    if unity_aligned {
+        let start = pos as usize;
+        if let Some(samples) = pcm16 {
+            if clip.channels == 1 {
+                for (&raw, dst) in samples[start..start + count]
+                    .iter()
+                    .zip(out_slice.chunks_exact_mut(2))
+                {
+                    let s = raw as f32 * PCM16_INV_SCALE;
+                    dst[0] += (m0 * s + m1 * s) * v;
+                    dst[1] += (m2 * s + m3 * s) * v;
+                }
+            } else {
+                for (src, dst) in samples[start * 2..(start + count) * 2]
+                    .chunks_exact(2)
+                    .zip(out_slice.chunks_exact_mut(2))
+                {
+                    let s0 = src[0] as f32 * PCM16_INV_SCALE;
+                    let s1 = src[1] as f32 * PCM16_INV_SCALE;
+                    dst[0] += (m0 * s0 + m1 * s1) * v;
+                    dst[1] += (m2 * s0 + m3 * s1) * v;
+                }
+            }
+        } else if clip.channels == 1 {
+            for (&s, dst) in clip.samples[start..start + count]
+                .iter()
+                .zip(out_slice.chunks_exact_mut(2))
+            {
+                dst[0] += (m0 * s + m1 * s) * v;
+                dst[1] += (m2 * s + m3 * s) * v;
+            }
+        } else {
+            for (src, dst) in clip.samples[start * 2..(start + count) * 2]
+                .chunks_exact(2)
+                .zip(out_slice.chunks_exact_mut(2))
+            {
+                let s0 = src[0];
+                let s1 = src[1];
+                dst[0] += (m0 * s0 + m1 * s1) * v;
+                dst[1] += (m2 * s0 + m3 * s1) * v;
+            }
+        }
+        *pos_inout = pos + count as f64;
+        return;
+    }
+    if let Some(samples) = pcm16 {
+        if clip.channels == 1 {
+            if measured_lerp {
+                for dst in out_slice.chunks_exact_mut(2) {
+                    let idx = pos as usize;
+                    let fraction = (pos - idx as f64) as f32;
+                    let a = samples[idx] as f32 * PCM16_INV_SCALE;
+                    let b = samples[idx + 1] as f32 * PCM16_INV_SCALE;
+                    let s = a * (1.0 - fraction) + b * fraction;
+                    dst[0] += (m0 * s + m1 * s) * v;
+                    dst[1] += (m2 * s + m3 * s) * v;
+                    pos += step;
+                }
+            } else {
+                for dst in out_slice.chunks_exact_mut(2) {
+                    let idx = pos as usize;
+                    let fraction = (pos - idx as f64) as f32;
+                    let a = samples[idx] as f32 * PCM16_INV_SCALE;
+                    let b = samples[idx + 1] as f32 * PCM16_INV_SCALE;
+                    let s = a + (b - a) * fraction;
+                    dst[0] += (m0 * s + m1 * s) * v;
+                    dst[1] += (m2 * s + m3 * s) * v;
+                    pos += step;
+                }
+            }
+        } else if measured_lerp {
+            for dst in out_slice.chunks_exact_mut(2) {
+                let idx = pos as usize;
+                let fraction = (pos - idx as f64) as f32;
+                let base = idx * 2;
+                let one_minus = 1.0 - fraction;
+                let s0 = (samples[base] as f32 * PCM16_INV_SCALE) * one_minus
+                    + (samples[base + 2] as f32 * PCM16_INV_SCALE) * fraction;
+                let s1 = (samples[base + 1] as f32 * PCM16_INV_SCALE) * one_minus
+                    + (samples[base + 3] as f32 * PCM16_INV_SCALE) * fraction;
+                dst[0] += (m0 * s0 + m1 * s1) * v;
+                dst[1] += (m2 * s0 + m3 * s1) * v;
+                pos += step;
+            }
+        } else {
+            for dst in out_slice.chunks_exact_mut(2) {
+                let idx = pos as usize;
+                let fraction = (pos - idx as f64) as f32;
+                let base = idx * 2;
+                let a0 = samples[base] as f32 * PCM16_INV_SCALE;
+                let a1 = samples[base + 1] as f32 * PCM16_INV_SCALE;
+                let b0 = samples[base + 2] as f32 * PCM16_INV_SCALE;
+                let b1 = samples[base + 3] as f32 * PCM16_INV_SCALE;
+                let s0 = a0 + (b0 - a0) * fraction;
+                let s1 = a1 + (b1 - a1) * fraction;
+                dst[0] += (m0 * s0 + m1 * s1) * v;
+                dst[1] += (m2 * s0 + m3 * s1) * v;
+                pos += step;
+            }
+        }
+    } else if clip.channels == 1 {
+        let samples = &clip.samples;
+        if measured_lerp {
+            for dst in out_slice.chunks_exact_mut(2) {
+                let idx = pos as usize;
+                let fraction = (pos - idx as f64) as f32;
+                let s = samples[idx] * (1.0 - fraction) + samples[idx + 1] * fraction;
+                dst[0] += (m0 * s + m1 * s) * v;
+                dst[1] += (m2 * s + m3 * s) * v;
+                pos += step;
+            }
+        } else {
+            for dst in out_slice.chunks_exact_mut(2) {
+                let idx = pos as usize;
+                let fraction = (pos - idx as f64) as f32;
+                let a = samples[idx];
+                let s = a + (samples[idx + 1] - a) * fraction;
+                dst[0] += (m0 * s + m1 * s) * v;
+                dst[1] += (m2 * s + m3 * s) * v;
+                pos += step;
+            }
+        }
+    } else {
+        let samples = &clip.samples;
+        if measured_lerp {
+            for dst in out_slice.chunks_exact_mut(2) {
+                let idx = pos as usize;
+                let fraction = (pos - idx as f64) as f32;
+                let base = idx * 2;
+                let one_minus = 1.0 - fraction;
+                let s0 = samples[base] * one_minus + samples[base + 2] * fraction;
+                let s1 = samples[base + 1] * one_minus + samples[base + 3] * fraction;
+                dst[0] += (m0 * s0 + m1 * s1) * v;
+                dst[1] += (m2 * s0 + m3 * s1) * v;
+                pos += step;
+            }
+        } else {
+            for dst in out_slice.chunks_exact_mut(2) {
+                let idx = pos as usize;
+                let fraction = (pos - idx as f64) as f32;
+                let base = idx * 2;
+                let a0 = samples[base];
+                let a1 = samples[base + 1];
+                let s0 = a0 + (samples[base + 2] - a0) * fraction;
+                let s1 = a1 + (samples[base + 3] - a1) * fraction;
+                dst[0] += (m0 * s0 + m1 * s1) * v;
+                dst[1] += (m2 * s0 + m3 * s1) * v;
+                pos += step;
+            }
+        }
+    }
+    *pos_inout = pos;
+}
+
+/// Fetch one in-bounds decoded mono or stereo sample pair at `pos >= 0.0`.
+#[inline(always)]
+fn sample_stereo_inbounds(
+    clip: &Clip,
+    pcm16: Option<&[i16]>,
+    pos: f64,
+    unity_aligned: bool,
+    measured_lerp: bool,
+) -> (f32, f32) {
+    let idx = pos as usize;
+    if unity_aligned {
+        if let Some(samples) = pcm16 {
+            if clip.channels == 1 {
+                let s = samples[idx] as f32 * PCM16_INV_SCALE;
+                (s, s)
+            } else {
+                let base = idx * 2;
+                (
+                    samples[base] as f32 * PCM16_INV_SCALE,
+                    samples[base + 1] as f32 * PCM16_INV_SCALE,
+                )
+            }
+        } else if clip.channels == 1 {
+            let s = clip.samples[idx];
+            (s, s)
+        } else {
+            let base = idx * 2;
+            (clip.samples[base], clip.samples[base + 1])
+        }
+    } else {
+        let fraction = (pos - idx as f64) as f32;
+        if let Some(samples) = pcm16 {
+            if clip.channels == 1 {
+                let a = samples[idx] as f32 * PCM16_INV_SCALE;
+                let b = samples[idx + 1] as f32 * PCM16_INV_SCALE;
+                let s = if measured_lerp {
+                    a * (1.0 - fraction) + b * fraction
+                } else {
+                    a + (b - a) * fraction
+                };
+                (s, s)
+            } else {
+                let base = idx * 2;
+                let a0 = samples[base] as f32 * PCM16_INV_SCALE;
+                let a1 = samples[base + 1] as f32 * PCM16_INV_SCALE;
+                let b0 = samples[base + 2] as f32 * PCM16_INV_SCALE;
+                let b1 = samples[base + 3] as f32 * PCM16_INV_SCALE;
+                if measured_lerp {
+                    let one_minus = 1.0 - fraction;
+                    (
+                        a0 * one_minus + b0 * fraction,
+                        a1 * one_minus + b1 * fraction,
+                    )
+                } else {
+                    (a0 + (b0 - a0) * fraction, a1 + (b1 - a1) * fraction)
+                }
+            }
+        } else if clip.channels == 1 {
+            let a = clip.samples[idx];
+            let b = clip.samples[idx + 1];
+            let s = if measured_lerp {
+                a * (1.0 - fraction) + b * fraction
+            } else {
+                a + (b - a) * fraction
+            };
+            (s, s)
+        } else {
+            let base = idx * 2;
+            let a0 = clip.samples[base];
+            let a1 = clip.samples[base + 1];
+            let b0 = clip.samples[base + 2];
+            let b1 = clip.samples[base + 3];
+            if measured_lerp {
+                let one_minus = 1.0 - fraction;
+                (
+                    a0 * one_minus + b0 * fraction,
+                    a1 * one_minus + b1 * fraction,
+                )
+            } else {
+                (a0 + (b0 - a0) * fraction, a1 + (b1 - a1) * fraction)
+            }
+        }
+    }
+}
+
 /// Mixes `n` frames of a voice into `out` (stereo) when given, and advances it either way.
 /// Returns the absolute frame just after the voice ends, or None while it still runs.
 #[allow(clippy::too_many_arguments)]
@@ -333,7 +606,7 @@ pub(in crate::mixer) fn render_voice(
     t0: u64,
     pitch: PlaybackPitch,
     out_rate: u32,
-    target: Matrix,
+    target: &[f32],
     entries: usize,
     inputs: usize,
     looping: bool,
@@ -354,19 +627,30 @@ pub(in crate::mixer) fn render_voice(
     if clip.frames == 0 {
         return Some(t0);
     }
+    debug_assert_eq!(target.len(), entries);
     if voice.fresh {
-        voice.matrix = target;
-        voice.fade_delta = target;
+        voice.matrix[..entries].copy_from_slice(target);
+        voice.fade_delta[..entries].copy_from_slice(target);
         voice.fresh = false;
     }
-    if measured_matrix && voice.matrix != target {
+    if measured_matrix && &voice.matrix[..entries] != target {
         for i in 0..entries {
             voice.fade_delta[i] = target[i] - voice.fade_matrix[i];
         }
         voice.fade_frames = 0;
     }
-    let from = voice.matrix;
-    voice.matrix = target;
+    let mut from_small = [0.0f32; spatial::MATRIX_ENTRIES];
+    let mut from_wide: Option<Matrix> = None;
+    if !measured_matrix {
+        if entries <= spatial::MATRIX_ENTRIES {
+            from_small[..entries].copy_from_slice(&voice.matrix[..entries]);
+        } else {
+            let mut w = [0.0f32; MATRIX_ENTRIES];
+            w[..entries].copy_from_slice(&voice.matrix[..entries]);
+            from_wide = Some(w);
+        }
+    }
+    voice.matrix[..entries].copy_from_slice(target);
     let clamped_negative = stream_completion && clip.disallows_negative_pitch && pitch.source < 0.0;
     let voice_pitch = pitch.for_clip(clip, stream_completion);
     if clamped_negative {
@@ -392,14 +676,12 @@ pub(in crate::mixer) fn render_voice(
     if out.is_none() && voice.stream.is_none() && zone_send.is_none() {
         return move_unheard_voice(voice, clip, n, t0, step, looping, measured_matrix, entries);
     }
-    if measured_matrix
-        && n > 0
+    if n > 0
         && voice.stream.is_none()
         && zone_send.is_none()
         && extra.is_none()
         && inputs == 2
         && entries == 4
-        && voice.fade_frames >= VOICE_GAIN_RAMP_FRAMES
         && t0 >= voice.start_at
         && t0.saturating_add(n as u64) <= voice.end_at
         && step > 0.0
@@ -412,75 +694,174 @@ pub(in crate::mixer) fn render_voice(
         && let Some(out_buf) = out.as_deref_mut()
         && out_buf.len() >= n * 2
     {
-        let m0 = voice.fade_matrix[0];
-        let m1 = voice.fade_matrix[1];
-        let m2 = voice.fade_matrix[2];
-        let m3 = voice.fade_matrix[3];
         let v = voice.volume_scale;
         let mut pos = voice.position;
-        if (m0 == 0.0 && m1 == 0.0 && m2 == 0.0 && m3 == 0.0) || v == 0.0 {
-            for _ in 0..n {
-                pos += step;
-            }
-        } else if let Some(samples) = pcm16 {
-            if clip.channels == 1 {
-                for f in 0..n {
-                    let integer = pos.floor();
-                    let fraction = (pos - integer) as f32;
-                    let idx = integer as usize;
-                    let a = samples[idx] as f32 * PCM16_INV_SCALE;
-                    let b = samples[idx + 1] as f32 * PCM16_INV_SCALE;
-                    let s = a * (1.0 - fraction) + b * fraction;
-                    let left = (m0 * s + m1 * s) * v;
-                    let right = (m2 * s + m3 * s) * v;
-                    out_buf[f * 2] += left;
-                    out_buf[f * 2 + 1] += right;
-                    pos += step;
-                }
+        let unity_aligned = step == 1.0 && pos == pos.floor();
+        if measured_matrix {
+            let ramp_n = if voice.fade_frames < VOICE_GAIN_RAMP_FRAMES {
+                n.min((VOICE_GAIN_RAMP_FRAMES - voice.fade_frames) as usize)
             } else {
-                for f in 0..n {
-                    let integer = pos.floor();
-                    let fraction = (pos - integer) as f32;
-                    let base = (integer as usize) * 2;
-                    let one_minus = 1.0 - fraction;
-                    let s0 = (samples[base] as f32 * PCM16_INV_SCALE) * one_minus
-                        + (samples[base + 2] as f32 * PCM16_INV_SCALE) * fraction;
-                    let s1 = (samples[base + 1] as f32 * PCM16_INV_SCALE) * one_minus
-                        + (samples[base + 3] as f32 * PCM16_INV_SCALE) * fraction;
-                    let left = (m0 * s0 + m1 * s1) * v;
-                    let right = (m2 * s0 + m3 * s1) * v;
-                    out_buf[f * 2] += left;
-                    out_buf[f * 2 + 1] += right;
+                0
+            };
+            if ramp_n > 0 {
+                let mut m0 = voice.fade_matrix[0];
+                let mut m1 = voice.fade_matrix[1];
+                let mut m2 = voice.fade_matrix[2];
+                let mut m3 = voice.fade_matrix[3];
+                let d0 = voice.fade_delta[0] / VOICE_GAIN_RAMP_FRAMES as f32;
+                let d1 = voice.fade_delta[1] / VOICE_GAIN_RAMP_FRAMES as f32;
+                let d2 = voice.fade_delta[2] / VOICE_GAIN_RAMP_FRAMES as f32;
+                let d3 = voice.fade_delta[3] / VOICE_GAIN_RAMP_FRAMES as f32;
+                for dst in out_buf[..ramp_n * 2].chunks_exact_mut(2) {
+                    let (s0, s1) = sample_stereo_inbounds(clip, pcm16, pos, unity_aligned, true);
+                    dst[0] += (m0 * s0 + m1 * s1) * v;
+                    dst[1] += (m2 * s0 + m3 * s1) * v;
+                    m0 += d0;
+                    m1 += d1;
+                    m2 += d2;
+                    m3 += d3;
                     pos += step;
                 }
+                voice.fade_frames += ramp_n as u32;
+                if voice.fade_frames == VOICE_GAIN_RAMP_FRAMES {
+                    voice.fade_matrix[..4].copy_from_slice(&target[..4]);
+                } else {
+                    voice.fade_matrix[0] = m0;
+                    voice.fade_matrix[1] = m1;
+                    voice.fade_matrix[2] = m2;
+                    voice.fade_matrix[3] = m3;
+                }
             }
-        } else if clip.channels == 1 {
-            let samples = &clip.samples;
-            for f in 0..n {
-                let integer = pos.floor();
-                let fraction = (pos - integer) as f32;
-                let idx = integer as usize;
-                let s = samples[idx] * (1.0 - fraction) + samples[idx + 1] * fraction;
-                let left = (m0 * s + m1 * s) * v;
-                let right = (m2 * s + m3 * s) * v;
-                out_buf[f * 2] += left;
-                out_buf[f * 2 + 1] += right;
-                pos += step;
+            if ramp_n < n {
+                mix_steady_stereo_fast(
+                    clip,
+                    pcm16,
+                    &mut out_buf[ramp_n * 2..n * 2],
+                    &mut pos,
+                    step,
+                    voice.fade_matrix[0],
+                    voice.fade_matrix[1],
+                    voice.fade_matrix[2],
+                    voice.fade_matrix[3],
+                    v,
+                    true,
+                );
             }
         } else {
-            let samples = &clip.samples;
-            for f in 0..n {
-                let integer = pos.floor();
-                let fraction = (pos - integer) as f32;
-                let base = (integer as usize) * 2;
-                let one_minus = 1.0 - fraction;
-                let s0 = samples[base] * one_minus + samples[base + 2] * fraction;
-                let s1 = samples[base + 1] * one_minus + samples[base + 3] * fraction;
-                let left = (m0 * s0 + m1 * s1) * v;
-                let right = (m2 * s0 + m3 * s1) * v;
-                out_buf[f * 2] += left;
-                out_buf[f * 2 + 1] += right;
-                pos += step;
+            let f0 = from_small[0];
+            let f1 = from_small[1];
+            let f2 = from_small[2];
+            let f3 = from_small[3];
+            let t0_g = target[0];
+            let t1_g = target[1];
+            let t2_g = target[2];
+            let t3_g = target[3];
+            let steady = f0 == t0_g && f1 == t1_g && f2 == t2_g && f3 == t3_g;
+            let inv_n = 1.0 / n as f32;
+            let dt0 = t0_g - f0;
+            let dt1 = t1_g - f1;
+            let dt2 = t2_g - f2;
+            let dt3 = t3_g - f3;
+            let ramp_n = if voice.fade_frames < VOICE_GAIN_RAMP_FRAMES {
+                n.min((VOICE_GAIN_RAMP_FRAMES - voice.fade_frames) as usize)
+            } else {
+                0
+            };
+            if ramp_n > 0 {
+                let fd0 = voice.fade_delta[0];
+                let fd1 = voice.fade_delta[1];
+                let fd2 = voice.fade_delta[2];
+                let fd3 = voice.fade_delta[3];
+                let d0 = fd0 / VOICE_GAIN_RAMP_FRAMES as f32;
+                let d1 = fd1 / VOICE_GAIN_RAMP_FRAMES as f32;
+                let d2 = fd2 / VOICE_GAIN_RAMP_FRAMES as f32;
+                let d3 = fd3 / VOICE_GAIN_RAMP_FRAMES as f32;
+                let mut fm0 = voice.fade_matrix[0];
+                let mut fm1 = voice.fade_matrix[1];
+                let mut fm2 = voice.fade_matrix[2];
+                let mut fm3 = voice.fade_matrix[3];
+                let mut ff = voice.fade_frames;
+                for (f, dst) in out_buf[..ramp_n * 2].chunks_exact_mut(2).enumerate() {
+                    let (s0, s1) = sample_stereo_inbounds(clip, pcm16, pos, unity_aligned, false);
+                    let t = (f + 1) as f32 * inv_n;
+                    let r0 = f0 + dt0 * t;
+                    let r1 = f1 + dt1 * t;
+                    let r2 = f2 + dt2 * t;
+                    let r3 = f3 + dt3 * t;
+                    let ff_ratio = ff as f32 / VOICE_GAIN_RAMP_FRAMES as f32;
+                    let g0 = if r0 == fd0 {
+                        fm0
+                    } else if fd0 != 0.0 {
+                        (r0 / fd0) * fm0
+                    } else {
+                        r0 * ff_ratio
+                    };
+                    let g1 = if r1 == fd1 {
+                        fm1
+                    } else if fd1 != 0.0 {
+                        (r1 / fd1) * fm1
+                    } else {
+                        r1 * ff_ratio
+                    };
+                    let g2 = if r2 == fd2 {
+                        fm2
+                    } else if fd2 != 0.0 {
+                        (r2 / fd2) * fm2
+                    } else {
+                        r2 * ff_ratio
+                    };
+                    let g3 = if r3 == fd3 {
+                        fm3
+                    } else if fd3 != 0.0 {
+                        (r3 / fd3) * fm3
+                    } else {
+                        r3 * ff_ratio
+                    };
+                    dst[0] += (g0 * s0 + g1 * s1) * v;
+                    dst[1] += (g2 * s0 + g3 * s1) * v;
+                    fm0 += d0;
+                    fm1 += d1;
+                    fm2 += d2;
+                    fm3 += d3;
+                    ff += 1;
+                    pos += step;
+                }
+                voice.fade_frames = ff;
+                voice.fade_matrix[0] = fm0;
+                voice.fade_matrix[1] = fm1;
+                voice.fade_matrix[2] = fm2;
+                voice.fade_matrix[3] = fm3;
+            }
+            if ramp_n < n {
+                if steady {
+                    mix_steady_stereo_fast(
+                        clip,
+                        pcm16,
+                        &mut out_buf[ramp_n * 2..n * 2],
+                        &mut pos,
+                        step,
+                        t0_g,
+                        t1_g,
+                        t2_g,
+                        t3_g,
+                        v,
+                        false,
+                    );
+                } else {
+                    for (idx_f, dst) in out_buf[ramp_n * 2..n * 2].chunks_exact_mut(2).enumerate() {
+                        let f = ramp_n + idx_f;
+                        let (s0, s1) =
+                            sample_stereo_inbounds(clip, pcm16, pos, unity_aligned, false);
+                        let t = (f + 1) as f32 * inv_n;
+                        let g0 = f0 + dt0 * t;
+                        let g1 = f1 + dt1 * t;
+                        let g2 = f2 + dt2 * t;
+                        let g3 = f3 + dt3 * t;
+                        dst[0] += (g0 * s0 + g1 * s1) * v;
+                        dst[1] += (g2 * s0 + g3 * s1) * v;
+                        pos += step;
+                    }
+                }
             }
         }
         voice.position = pos;
@@ -489,6 +870,10 @@ pub(in crate::mixer) fn render_voice(
         voice.zone_send.next_position = voice.position;
         return None;
     }
+    let from: &[f32] = match &from_wide {
+        Some(w) => &w[..entries],
+        None => &from_small[..entries.min(from_small.len())],
+    };
     let inv_n = 1.0 / n as f32;
     // The ramped gains of a voice without the measured matrix ramp, frame by frame.
     let mut ramp = [0.0; MATRIX_ENTRIES];

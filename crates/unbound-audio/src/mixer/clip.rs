@@ -269,9 +269,25 @@ pub struct ClipStore {
     /// Backing asset GUID for project clips whose PCM can be loaded lazily
     /// and freed on `UnloadAudioData()` or stream completion.
     pub(crate) clip_backings: HashMap<u64, String>,
+    /// Number of stored clips with more than 2 channels (lets `update_source` skip clip-store
+    /// scans when every loaded clip is mono or stereo).
+    pub(crate) multichannel_clips: usize,
 }
 
 impl ClipStore {
+    #[inline]
+    fn insert_clip_tracked(&mut self, handle: u64, clip: Clip) -> Option<Clip> {
+        let new_multi = clip.channels > 2;
+        let old_clip = self.clips.insert(handle, clip);
+        let old_multi = old_clip.as_ref().is_some_and(|c| c.channels > 2);
+        if new_multi && !old_multi {
+            self.multichannel_clips += 1;
+        } else if !new_multi && old_multi {
+            self.multichannel_clips = self.multichannel_clips.saturating_sub(1);
+        }
+        old_clip
+    }
+
     pub fn add_clip(&mut self, handle: u64, clip: Clip) {
         let _ = self.add_clip_replacing(handle, clip);
     }
@@ -284,7 +300,7 @@ impl ClipStore {
     ) -> (Option<Clip>, Option<Vec<i16>>) {
         self.clip_backings.remove(&handle);
         let old_pcm16 = self.clip_pcm16.remove(&handle);
-        let old_clip = self.clips.insert(handle, clip);
+        let old_clip = self.insert_clip_tracked(handle, clip);
         (old_clip, old_pcm16)
     }
 
@@ -315,7 +331,7 @@ impl ClipStore {
                 self.clip_pcm16.insert(handle, samples)
             }
         };
-        let old_clip = self.clips.insert(handle, clip);
+        let old_clip = self.insert_clip_tracked(handle, clip);
         (old_clip, old_pcm16)
     }
 
@@ -331,7 +347,7 @@ impl ClipStore {
     ) -> (Option<Clip>, Option<Vec<i16>>) {
         let old_pcm16 = self.clip_pcm16.remove(&handle);
         self.clip_backings.insert(handle, backing);
-        let old_clip = self.clips.insert(handle, clip);
+        let old_clip = self.insert_clip_tracked(handle, clip);
         (old_clip, old_pcm16)
     }
 
@@ -378,6 +394,9 @@ impl ClipStore {
         let backing = self.clip_backings.remove(&handle);
         let pcm16 = self.clip_pcm16.remove(&handle);
         let clip = self.clips.remove(&handle);
+        if clip.as_ref().is_some_and(|c| c.channels > 2) {
+            self.multichannel_clips = self.multichannel_clips.saturating_sub(1);
+        }
         (clip, pcm16, backing)
     }
 

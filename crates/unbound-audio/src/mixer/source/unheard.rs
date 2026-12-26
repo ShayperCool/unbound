@@ -88,7 +88,7 @@ pub(in crate::mixer) fn advance_unheard_source_voices(
             t0,
             pitch,
             out_rate,
-            target,
+            &target[..entries],
             entries,
             looping,
             measured_resampling,
@@ -140,7 +140,7 @@ pub(in crate::mixer) fn advance_unheard_source_voices(
             t0,
             pitch,
             out_rate,
-            target,
+            &target[..entries],
             entries,
             false,
             measured_resampling,
@@ -170,7 +170,7 @@ pub(in crate::mixer) fn advance_unheard_voice(
     t0: u64,
     pitch: PlaybackPitch,
     out_rate: u32,
-    target: Matrix,
+    target: &[f32],
     entries: usize,
     looping: bool,
     measured_resampling: bool,
@@ -187,17 +187,17 @@ pub(in crate::mixer) fn advance_unheard_voice(
         return Some((t0, t0));
     }
     if voice.fresh {
-        voice.matrix = target;
-        voice.fade_delta = target;
+        voice.matrix[..entries].copy_from_slice(target);
+        voice.fade_delta[..entries].copy_from_slice(target);
         voice.fresh = false;
     }
-    if measured_matrix && voice.matrix != target {
+    if measured_matrix && &voice.matrix[..entries] != target {
         for i in 0..entries {
             voice.fade_delta[i] = target[i] - voice.fade_matrix[i];
         }
         voice.fade_frames = 0;
     }
-    voice.matrix = target;
+    voice.matrix[..entries].copy_from_slice(target);
     let voice_pitch = pitch.for_clip(clip, stream_completion);
     let step = voice_pitch.step(
         clip.rate,

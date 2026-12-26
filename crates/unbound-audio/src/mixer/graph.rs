@@ -543,7 +543,7 @@ impl Mixer {
                             t0,
                             saved.pitch,
                             out_rate,
-                            saved.target,
+                            &saved.target[..saved.entries],
                             saved.entries,
                             saved.looping,
                             saved.measured_resampling,
@@ -1263,7 +1263,7 @@ impl Mixer {
                 }),
             };
             let s = source.spatial;
-            let routed = group_nodes.contains_key(&source.params.group);
+            let routed = !group_nodes.is_empty() && group_nodes.contains_key(&source.params.group);
             let mut volume = source.params.volume.max(0.0) * if routed { 1.0 } else { group.gain };
             if flags & source_flags::MUTE != 0 || !has_listener {
                 volume = 0.0;
@@ -1314,6 +1314,69 @@ impl Mixer {
                 }
                 continue;
             }
+            let generator = filter_only;
+            // Fast path: simple decoded stereo source with no filters, plugins, output ring,
+            // surround lanes, or post-buffer zone send mixes directly into the target bus,
+            // avoiding `source_buffer.fill(0.0)` and a second accumulation pass.
+            let measured_send = zone_on && flags & source_flags::ZONE_VOICE_SEND != 0;
+            let needs_post_zone_send =
+                zone_on && !measured_send && source.params.reverb_zone_mix > 0.0;
+            if !generator
+                && !filter
+                && !has_spat
+                && !has_ambi
+                && !has_queued
+                && !tail
+                && source.chain.filters.is_empty()
+                && source.output.is_none()
+                && pairs == 0
+                && !needs_post_zone_send
+                && need_mix
+            {
+                let bypass_listener =
+                    listener_effects && flags & source_flags::BYPASS_LISTENER_EFFECTS != 0;
+                let dst_base = dst_offset * 2;
+                let dst_end = dst_base + n * 2;
+                let node = if group_nodes.is_empty() {
+                    None
+                } else {
+                    group_nodes.get_mut(&source.params.group)
+                };
+                listener_bypass_used |= bypass_listener && node.is_none();
+                let target_buf = if let Some(node) = node {
+                    &mut node.buffer[dst_base..dst_end]
+                } else if bypass_listener {
+                    &mut listener_bypass[dst_base..dst_end]
+                } else {
+                    &mut mix[dst_base..dst_end]
+                };
+                let mut zone_send = ZoneSend {
+                    return_id: zone_id,
+                    samples: &mut zone_input[dst_base..dst_end],
+                    extra: None,
+                    gain: source.params.reverb_zone_mix,
+                    buffer_size: dsp_frames,
+                };
+                let _ = render_source_voices(
+                    source,
+                    clip_store,
+                    rt_nonblocking,
+                    target_buf,
+                    n,
+                    t0,
+                    pitch,
+                    out_rate,
+                    &gains,
+                    looping,
+                    audible,
+                    stream_completion,
+                    callback,
+                    measured_send.then_some(&mut zone_send),
+                    None,
+                    retire,
+                );
+                continue;
+            }
             let buffer = &mut source_buffer[..n * 2];
             buffer.fill(0.0);
             // The layout's channels beyond the front pair, beside `buffer`.
@@ -1326,7 +1389,6 @@ impl Mixer {
                 offset: 0,
                 channels: config.output_channels().saturating_sub(2),
             });
-            let generator = filter_only;
             // `AudioSource.bypassEffects`: "Applied from filter components or global listener
             // filters". A paused or not yet submitted source does not advance its components.
             let bypass = flags & source_flags::BYPASS_EFFECTS != 0;
@@ -1379,7 +1441,7 @@ impl Mixer {
                     t0,
                     pitch,
                     out_rate,
-                    gains,
+                    &gains,
                     looping,
                     audible,
                     stream_completion,
@@ -1670,7 +1732,7 @@ impl Mixer {
                                             block_t0 + (block * BLOCK) as u64,
                                             pitch,
                                             out_rate,
-                                            gains,
+                                            &gains,
                                             audible,
                                             stream_completion,
                                             callback,
@@ -1728,7 +1790,7 @@ impl Mixer {
                                         block_t0 + (block * BLOCK) as u64,
                                         pitch,
                                         out_rate,
-                                        render_gains,
+                                        &render_gains,
                                         looping,
                                         audible,
                                         stream_completion,
@@ -1948,7 +2010,7 @@ impl Mixer {
                     rem_t0,
                     pitch,
                     out_rate,
-                    gains,
+                    &gains,
                     looping,
                     audible,
                     stream_completion,

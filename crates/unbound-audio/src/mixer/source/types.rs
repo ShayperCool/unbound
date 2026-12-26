@@ -222,7 +222,7 @@ impl Voice {
             }
             self.fade_frames += 1;
             if measured && self.fade_frames == VOICE_GAIN_RAMP_FRAMES {
-                self.fade_matrix = self.matrix;
+                self.fade_matrix[..entries].copy_from_slice(&self.matrix[..entries]);
             }
         }
     }
@@ -236,7 +236,7 @@ impl Voice {
         let remaining = (VOICE_GAIN_RAMP_FRAMES - self.fade_frames) as u64;
         if measured && count >= remaining {
             self.fade_frames = VOICE_GAIN_RAMP_FRAMES;
-            self.fade_matrix = self.matrix;
+            self.fade_matrix[..entries].copy_from_slice(&self.matrix[..entries]);
             return;
         }
         for _ in 0..count.min(remaining) {

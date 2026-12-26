@@ -25,7 +25,6 @@ impl Mixer {
         mut prepared: Option<Box<PreparedSourceResources>>,
         retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
     ) -> (i32, Option<SourceParams>) {
-        self.prepare_source(handle);
         let rate = self.config.sample_rate;
         let buffer = self.config.buffer_size;
         let pairs = self.config.extra_pairs();
@@ -34,7 +33,15 @@ impl Mixer {
         let active_spat_id = active_spat_def
             .as_ref()
             .map(|def| std::sync::Arc::as_ptr(def) as usize);
-        let source = self.sources.entry(handle).or_default();
+        let len_before = self.sources.len();
+        let source = match self.sources.entry(handle) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let additional = (len_before + 1).saturating_sub(self.voice_priority.len());
+                self.voice_priority.reserve(additional);
+                entry.insert(Source::default())
+            }
+        };
         source.state_may_have_changed = true;
         if let Some(prep) = prepared.as_deref_mut() {
             source.install_prepared_buffers(prep, &config, retire);
@@ -254,7 +261,11 @@ impl Mixer {
         if !self.defer_stream_completion_callbacks {
             self.completed_stream_tokens.clear();
         }
-        if let Some(store) = read_clip_store_guard(&self.clip_store, self.rt_nonblocking) {
+        if mode != InputMode::Legacy
+            && (source.main.is_some() || !source.one_shots.is_empty())
+            && let Some(store) = read_clip_store_guard(&self.clip_store, self.rt_nonblocking)
+            && store.multichannel_clips > 0
+        {
             if source
                 .main
                 .as_ref()

@@ -1,4 +1,5 @@
 use super::super::*;
+use super::voice::render_voice;
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::mixer) fn render_ambisonic_voice_locked(
@@ -142,6 +143,162 @@ pub(in crate::mixer) fn voice_target(
     }
 }
 
+/// Resolves `gains` for `clip` and renders a non-streamed voice with a single clip lookup and
+/// without zeroing a 64-float matrix for mono/stereo/surround clips. Returns `Err(())` when
+/// `gains.input_mode` rejects `clip`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn render_decoded_voice_with_gains(
+    voice: &mut Voice,
+    clip: Option<&Clip>,
+    pcm16: Option<&[i16]>,
+    gains: &VoiceGains,
+    n: usize,
+    t0: u64,
+    pitch: PlaybackPitch,
+    rate: u32,
+    looping: bool,
+    measured_resampling: bool,
+    measured_matrix: bool,
+    stream_completion: bool,
+    out: Option<&mut [f32]>,
+    callback: Option<Callback>,
+    zone_send: Option<&mut ZoneSend<'_>>,
+    extra: Option<&mut Lanes<'_>>,
+) -> Result<Option<u64>, ()> {
+    if gains.input_mode.rejects(clip) {
+        return Err(());
+    }
+    if let Some(width) = clip
+        .map(|c| c.channels)
+        .filter(|&w| w > 2 && gains.input_mode == InputMode::Measured)
+    {
+        let (target, entries) = gains.inputs.matrix(width);
+        Ok(render_voice(
+            voice,
+            clip,
+            pcm16,
+            n,
+            t0,
+            pitch,
+            rate,
+            &target[..entries],
+            entries,
+            width,
+            looping,
+            measured_resampling,
+            measured_matrix,
+            stream_completion,
+            out,
+            callback,
+            zone_send,
+            extra,
+        ))
+    } else {
+        let target = gains.two_input_matrix(clip.map_or(2, |c| c.channels));
+        Ok(render_voice(
+            voice,
+            clip,
+            pcm16,
+            n,
+            t0,
+            pitch,
+            rate,
+            &target[..gains.entries],
+            gains.entries,
+            2,
+            looping,
+            measured_resampling,
+            measured_matrix,
+            stream_completion,
+            out,
+            callback,
+            zone_send,
+            extra,
+        ))
+    }
+}
+
+/// Mixes and advances a source's one-shot voices while `store` is already held (all voices
+/// non-streamed).
+#[allow(clippy::too_many_arguments)]
+fn render_one_shot_voices_with_store(
+    source: &mut Source,
+    store: &ClipStore,
+    out: &mut [f32],
+    n: usize,
+    t0: u64,
+    pitch: PlaybackPitch,
+    rate: u32,
+    gains: &VoiceGains,
+    audible: bool,
+    stream_completion: bool,
+    callback: Option<Callback>,
+    mut zone_send: Option<&mut ZoneSend<'_>>,
+    mut extra: Option<&mut Lanes<'_>>,
+    retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
+) -> Option<u64> {
+    if source.one_shots.is_empty() {
+        return None;
+    }
+    let mut finished_at: Option<u64> = None;
+    let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
+    let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+    let has_pcm16 = !store.clip_pcm16.is_empty();
+    source.one_shots.retain_mut(|voice| {
+        let clip = store.clips.get(&voice.clip);
+        let pcm16 = if has_pcm16 {
+            store.clip_pcm16.get(&voice.clip).map(Vec::as_slice)
+        } else {
+            None
+        };
+        let Ok(finished) = render_decoded_voice_with_gains(
+            voice,
+            clip,
+            pcm16,
+            gains,
+            n,
+            t0,
+            pitch,
+            rate,
+            false,
+            measured_resampling,
+            measured_matrix,
+            stream_completion,
+            audible.then_some(&mut *out),
+            callback,
+            zone_send.as_deref_mut(),
+            extra.as_deref_mut().filter(|_| audible),
+        ) else {
+            source.input_rejected = true;
+            if voice.stream_token != 0 {
+                source.completed_shots.push(CompletedVoice {
+                    end: 0,
+                    stream_token: voice.stream_token,
+                    stream_released: false,
+                    rejected: true,
+                });
+            }
+            retire_voice_stream(voice, retire);
+            return false;
+        };
+        if let Some(end) = finished {
+            finished_at = Some(finished_at.map_or(end, |previous| previous.max(end)));
+            if source.component_playback {
+                source.completed_shots.push(CompletedVoice {
+                    end: source.completion_frontier,
+                    stream_token: voice.stream_token,
+                    stream_released: false,
+                    rejected: false,
+                });
+            }
+            retire_voice_stream(voice, retire);
+        }
+        finished.is_none()
+    });
+    finished_at
+}
+
 /// Mixes and advances a source's one-shot voices; returns the latest frame one ended at.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::mixer) fn render_one_shot_voices(
@@ -153,7 +310,7 @@ pub(in crate::mixer) fn render_one_shot_voices(
     t0: u64,
     pitch: PlaybackPitch,
     rate: u32,
-    gains: VoiceGains,
+    gains: &VoiceGains,
     audible: bool,
     stream_completion: bool,
     callback: Option<Callback>,
@@ -161,6 +318,30 @@ pub(in crate::mixer) fn render_one_shot_voices(
     mut extra: Option<&mut Lanes<'_>>,
     retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
 ) -> Option<u64> {
+    if source.one_shots.is_empty() {
+        return None;
+    }
+    if source.one_shots.iter().all(|v| v.stream.is_none()) {
+        let Some(store) = read_clip_store_guard(clip_store, nonblocking) else {
+            return None;
+        };
+        return render_one_shot_voices_with_store(
+            source,
+            &store,
+            out,
+            n,
+            t0,
+            pitch,
+            rate,
+            gains,
+            audible,
+            stream_completion,
+            callback,
+            zone_send,
+            extra,
+            retire,
+        );
+    }
     let mut finished_at: Option<u64> = None;
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
@@ -170,7 +351,7 @@ pub(in crate::mixer) fn render_one_shot_voices(
                 // Contended clip store on the RT thread: keep voice intact and retry next block.
                 return true;
             };
-            voice_target(&gains, store.clips.get(&voice.clip))
+            voice_target(gains, store.clips.get(&voice.clip))
         };
         let Some((target, entries, inputs)) = target_info else {
             source.input_rejected = true;
@@ -193,7 +374,7 @@ pub(in crate::mixer) fn render_one_shot_voices(
             t0,
             pitch,
             rate,
-            target,
+            &target[..entries],
             entries,
             inputs,
             false,
@@ -233,7 +414,7 @@ pub(in crate::mixer) fn render_source_voices(
     t0: u64,
     pitch: PlaybackPitch,
     rate: u32,
-    gains: VoiceGains,
+    gains: &VoiceGains,
     looping: bool,
     audible: bool,
     stream_completion: bool,
@@ -242,6 +423,105 @@ pub(in crate::mixer) fn render_source_voices(
     mut extra: Option<&mut Lanes<'_>>,
     retire: Option<&crate::queue::LockFreeQueue<crate::queue::RetiredPayload>>,
 ) -> Option<u64> {
+    if source.main.is_none() && source.one_shots.is_empty() {
+        return None;
+    }
+    let any_stream = source.main.as_ref().is_some_and(|v| v.stream.is_some())
+        || source.one_shots.iter().any(|v| v.stream.is_some());
+    if !any_stream {
+        let Some(store) = read_clip_store_guard(clip_store, nonblocking) else {
+            return None;
+        };
+        let mut finished_at: Option<u64> = None;
+        let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
+        let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
+        let has_pcm16 = !store.clip_pcm16.is_empty();
+        let mut reject_main = false;
+        if let Some(main) = &mut source.main {
+            let clip = store.clips.get(&main.clip);
+            if gains.input_mode.rejects(clip) {
+                reject_main = true;
+            } else if main.clip != 0 {
+                let pcm16 = if has_pcm16 {
+                    store.clip_pcm16.get(&main.clip).map(Vec::as_slice)
+                } else {
+                    None
+                };
+                if let Ok(Some(end)) = render_decoded_voice_with_gains(
+                    main,
+                    clip,
+                    pcm16,
+                    gains,
+                    n,
+                    t0,
+                    pitch,
+                    rate,
+                    looping,
+                    measured_resampling,
+                    measured_matrix,
+                    stream_completion,
+                    audible.then_some(&mut *out),
+                    callback,
+                    zone_send.as_deref_mut(),
+                    extra.as_deref_mut().filter(|_| audible),
+                ) {
+                    finished_at = Some(end);
+                    let end_position = if stream_completion {
+                        main.completion_position(clip)
+                    } else {
+                        main.position
+                    };
+                    source.pending_position = if source.component_playback {
+                        end_position
+                    } else {
+                        0.0
+                    };
+                    if source.component_playback {
+                        source.completed_main = Some(CompletedVoice {
+                            end: source.completion_frontier,
+                            stream_token: main.stream_token,
+                            stream_released: false,
+                            rejected: false,
+                        });
+                    }
+                    retire_voice_stream(main, retire);
+                    source.main = None;
+                }
+            }
+        }
+        if reject_main {
+            let rejected_token = source.main.take().map_or(0, |mut v| {
+                retire_voice_stream(&mut v, retire);
+                v.stream_token
+            });
+            source.pending_position = 0.0;
+            source.saved_seek_position = 0.0;
+            source.completed_main = (rejected_token != 0).then_some(CompletedVoice {
+                end: 0,
+                stream_token: rejected_token,
+                stream_released: false,
+                rejected: true,
+            });
+            source.input_rejected = true;
+        }
+        let shots_end = render_one_shot_voices_with_store(
+            source,
+            &store,
+            out,
+            n,
+            t0,
+            pitch,
+            rate,
+            gains,
+            audible,
+            stream_completion,
+            callback,
+            zone_send,
+            extra,
+            retire,
+        );
+        return finished_at.max(shots_end);
+    }
     let mut finished_at: Option<u64> = None;
     let measured_resampling = source.params.has(source_flags::DECODED_RESAMPLING);
     let measured_matrix = source.params.has(source_flags::SPATIAL_STEREO);
@@ -251,7 +531,7 @@ pub(in crate::mixer) fn render_source_voices(
             store_contended = true;
             return None;
         };
-        voice_target(&gains, store.clips.get(&voice.clip))
+        voice_target(gains, store.clips.get(&voice.clip))
     });
     if source.main.is_some() && main_target.is_none() && !store_contended {
         let rejected_token = source.main.take().map_or(0, |mut v| {
@@ -280,7 +560,7 @@ pub(in crate::mixer) fn render_source_voices(
             t0,
             pitch,
             rate,
-            target,
+            &target[..entries],
             entries,
             inputs,
             looping,
