@@ -397,7 +397,7 @@ pub(crate) fn build_render_pipeline_for_program(
                 None,
             ));
         }
-        let pipeline = create_pipeline_native_stages(
+        let pipeline = match create_pipeline_native_stages(
             device,
             layout,
             (vertex, "vs"),
@@ -407,14 +407,22 @@ pub(crate) fn build_render_pipeline_for_program(
             program.native_fragment_outputs,
             native,
             pipeline_cache,
-        )
-        .ok_or_else(|| {
-            (
-                "the active graphics backend does not support native geometry/tessellation pipelines"
-                    .to_string(),
-                None,
-            )
-        })?;
+        ) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                return Err((
+                    "the active graphics backend does not support native geometry/tessellation pipelines"
+                        .to_string(),
+                    None,
+                ));
+            }
+            Err(err) => {
+                tracing::error!(
+                    "shader `{shader}` native multi-stage render pipeline creation failed: {err}"
+                );
+                return Err((err, None));
+            }
+        };
         return Ok((pipeline, None));
     }
     let mut new_depthless: Option<Result<Depthless, String>> = None;
@@ -482,7 +490,7 @@ pub(crate) fn build_render_pipeline_for_program(
             new_depthless,
         ));
     }
-    let pipeline = create_pipeline(
+    let pipeline = match create_pipeline(
         device,
         layout,
         (vertex, &program.vertex_entry),
@@ -492,7 +500,16 @@ pub(crate) fn build_render_pipeline_for_program(
         active_meta.outputs,
         active_meta.can_omit_for_depth_only,
         pipeline_cache,
-    );
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::error!(
+                "shader `{shader}` render pipeline creation failed (vs=`{}`, fs=`{entry}`): {err}",
+                program.vertex_entry,
+            );
+            return Err((err, new_depthless));
+        }
+    };
     Ok((pipeline, new_depthless))
 }
 

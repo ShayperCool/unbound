@@ -486,6 +486,11 @@ pub fn vertex_stream_mask(wgsl: &str, vertex_inputs: bool, extra_vertex_inputs: 
 /// A pipeline drawing with Unity render state `key.state` (blend, depth, stencil, culling, color
 /// mask) through the given layout and entry points, reading the vertex streams named in
 /// `vertex_stream_mask` (`0` for a program that reads no vertex inputs).
+///
+/// Guards `Device::create_render_pipeline` with thread-local `wgpu` validation and internal error
+/// scopes so a backend shader translation or driver compilation failure returns `Err(...)` instead
+/// of tripping the uncaptured error handler and aborting the process.
+#[allow(clippy::too_many_arguments)]
 pub fn create_pipeline(
     device: &wgpu::Device,
     layout: &wgpu::PipelineLayout,
@@ -496,7 +501,7 @@ pub fn create_pipeline(
     outputs: u8,
     omit_fragment_depth_only: bool,
     pipeline_cache: Option<&VulkanPipelineCache>,
-) -> wgpu::RenderPipeline {
+) -> Result<wgpu::RenderPipeline, String> {
     create_pipeline_inner(
         device,
         layout,
@@ -508,13 +513,14 @@ pub fn create_pipeline(
         omit_fragment_depth_only,
         None,
         pipeline_cache,
-    )
-    .expect("ordinary pipeline creation always produces a pipeline")
+    )?
+    .ok_or_else(|| "ordinary pipeline creation did not produce a pipeline".to_string())
 }
 
 /// Like [`create_pipeline`], but builds a multi-stage native SPIR-V pipeline (geometry and/or
-/// hull+domain tessellation stages) on OpenGL Core and Vulkan. Returns `None` if the active
-/// backend does not support native multi-stage pipelines.
+/// hull+domain tessellation stages) on OpenGL Core and Vulkan. Returns `Ok(None)` if the active
+/// backend does not support native multi-stage pipelines, or `Err(...)` if pipeline creation
+/// raised a `wgpu` validation or internal error.
 #[allow(clippy::too_many_arguments)]
 pub fn create_pipeline_native_stages(
     device: &wgpu::Device,
@@ -526,7 +532,7 @@ pub fn create_pipeline_native_stages(
     outputs: u8,
     native: &wgpu::NativeGraphicsStages,
     pipeline_cache: Option<&VulkanPipelineCache>,
-) -> Option<wgpu::RenderPipeline> {
+) -> Result<Option<wgpu::RenderPipeline>, String> {
     create_pipeline_inner(
         device,
         layout,
@@ -553,7 +559,7 @@ fn create_pipeline_inner(
     omit_fragment_depth_only: bool,
     native: Option<&wgpu::NativeGraphicsStages>,
     pipeline_cache: Option<&VulkanPipelineCache>,
-) -> Option<wgpu::RenderPipeline> {
+) -> Result<Option<wgpu::RenderPipeline>, String> {
     let s = key.state;
     let is_patch = native.is_some_and(|n| n.patch_control_points > 0);
     let has_geometry = native.is_some_and(|n| n.geometry.is_some());
@@ -762,7 +768,9 @@ fn create_pipeline_inner(
         cache: pipeline_cache.map(VulkanPipelineCache::wgpu_cache_for_create),
     };
     let _pso_scope = crate::stage_profile::scope_pso();
-    if let Some(native) = native {
+    let internal_scope = device.push_error_scope(wgpu::ErrorFilter::Internal);
+    let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+    let pipeline = if let Some(native) = native {
         device.create_render_pipeline_native_stages(&desc, native)
     } else if key
         .packed
@@ -776,7 +784,13 @@ fn create_pipeline_inner(
         )
     } else {
         Some(device.create_render_pipeline(&desc))
+    };
+    let validation_err = super::device::block_on(validation_scope.pop());
+    let internal_err = super::device::block_on(internal_scope.pop());
+    if let Some(err) = validation_err.or(internal_err) {
+        return Err(format!("wgpu render pipeline creation failed: {err}"));
     }
+    Ok(pipeline)
 }
 
 /// The color outputs a compiled fragment program writes, as a mask of locations: the members of
@@ -1178,5 +1192,95 @@ mod tests {
         assert!(!can_omit_fragment_for_depth_only(
             "@fragment fn fs() { atomicAdd(&counter, 1u); }"
         ));
+    }
+
+    #[test]
+    fn create_pipeline_catches_wgpu_validation_error_without_panicking() {
+        let backends = wgpu::Backends::VULKAN | wgpu::Backends::METAL | wgpu::Backends::GL;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle_from_env()
+        });
+        let Some(adapter) = crate::device::block_on(instance.enumerate_adapters(backends))
+            .into_iter()
+            .next()
+        else {
+            return;
+        };
+        let Ok((device, _queue)) =
+            crate::device::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("create_pipeline error scope test"),
+                required_features: wgpu::Features::empty(),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("test empty layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("test shader"),
+            source: wgpu::ShaderSource::Wgsl(
+                r#"
+@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+@fragment fn fs() -> @location(0) vec4<f32> { return vec4<f32>(1.0, 0.0, 0.0, 1.0); }
+"#
+                .into(),
+            ),
+        });
+
+        let key = super::PipelineKey {
+            state: super::RenderState::default(),
+            topology: super::Topology::Triangles,
+            strip_index: None,
+            format: Some(wgpu::TextureFormat::Rgba8Unorm),
+            depth: None,
+            samples: 1,
+            depth_bias: [0; 2],
+            extra: Default::default(),
+            packed: Default::default(),
+            color_unorm8: false,
+        };
+
+        // Control: a valid shader + entry points succeeds cleanly.
+        assert!(
+            super::create_pipeline(
+                &device,
+                &layout,
+                (&shader, "vs"),
+                (&shader, "fs"),
+                key,
+                0,
+                1,
+                false,
+                None,
+            )
+            .is_ok(),
+            "valid render pipeline must succeed"
+        );
+
+        // Regression: a wgpu validation error (missing fragment entry point) must return Err(...)
+        // instead of panicking in the uncaptured error handler.
+        let err = super::create_pipeline(
+            &device,
+            &layout,
+            (&shader, "vs"),
+            (&shader, "nonexistent_fragment_entry"),
+            key,
+            0,
+            1,
+            false,
+            None,
+        )
+        .expect_err("invalid entry point must return Err instead of panicking");
+        assert!(
+            err.contains("wgpu render pipeline creation failed"),
+            "unexpected error message: {err}"
+        );
     }
 }
