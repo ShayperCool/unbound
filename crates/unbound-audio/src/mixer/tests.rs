@@ -7060,3 +7060,168 @@ fn compressed_and_streaming_clips_cut_ram_and_preserve_playback_parity() {
     assert!(reinstalled);
     assert_eq!(m_comp.clip_memory(), (2, raw_bytes));
 }
+
+#[test]
+fn compressed_loop_toggle_off_after_wrap_finishes_current_loop_identically_to_reference() {
+    let frames = 4096usize;
+    let channels = 2usize;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let t = i as f32 / 48_000.0;
+        samples.push((t * 440.0 * std::f32::consts::TAU).sin() * 0.65);
+        samples.push((t * 660.0 * std::f32::consts::TAU).cos() * 0.55);
+    }
+    let source: Arc<dyn CompressedClipSource> = Arc::new(SyntheticCompressedSource {
+        samples: samples.clone().into(),
+        channels,
+        reported_resident_bytes: 2_048,
+    });
+
+    let mut m_comp = Mixer::new(MixerConfig::default());
+    let mut m_ref = Mixer::new(MixerConfig::default());
+    m_comp.output_rules.stream_completion = true;
+    m_ref.output_rules.stream_completion = true;
+
+    m_comp.add_clip_compressed(1, Clip::unloaded(channels, 48_000, frames), source);
+    m_ref.add_clip(1, Clip::new(channels, 48_000, samples));
+
+    for m in [&mut m_comp, &mut m_ref] {
+        source_with(m, 10, 1, |p| {
+            p.volume = 1.0;
+            p.pitch = 1.0;
+            p.flags = source_flags::LOOP;
+        });
+        play(m, 10, command::PLAY, 0.0);
+    }
+
+    let mut out_c = vec![0.0f32; 1024 * 2];
+    let mut out_r = vec![0.0f32; 1024 * 2];
+    // Render 5 blocks (5120 frames = 1.25 loops) so the voice has wrapped past `frames`.
+    for step in 0..5 {
+        m_comp.render(&mut out_c, 2);
+        m_ref.render(&mut out_r, 2);
+        let diff = out_c
+            .iter()
+            .zip(&out_r)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-5,
+            "pre-toggle wrap mismatch at block {step}: diff={diff}"
+        );
+    }
+    assert_eq!(m_comp.source_state(10).main, voice_state::PLAYING);
+    assert_eq!(m_ref.source_state(10).main, voice_state::PLAYING);
+
+    // Disable LOOP after wrapping: voice must finish the current loop iteration (frames 5120..8192)
+    // instead of cutting off immediately.
+    for m in [&mut m_comp, &mut m_ref] {
+        source_with(m, 10, 1, |p| {
+            p.volume = 1.0;
+            p.pitch = 1.0;
+            p.flags = 0;
+        });
+    }
+
+    let mut post_toggle_peak = 0.0f32;
+    for step in 0..5 {
+        m_comp.render(&mut out_c, 2);
+        m_ref.render(&mut out_r, 2);
+        let diff = out_c
+            .iter()
+            .zip(&out_r)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-5,
+            "post-toggle mismatch at block {step}: diff={diff}"
+        );
+        if step < 3 {
+            for &s in &out_c {
+                post_toggle_peak = post_toggle_peak.max(s.abs());
+            }
+            assert_eq!(
+                m_comp.source_state(10).main,
+                m_ref.source_state(10).main,
+                "voice state diverged at post-toggle block {step}"
+            );
+        }
+    }
+    assert!(
+        post_toggle_peak > 0.2,
+        "voice must continue playing through end of current loop (peak={post_toggle_peak})"
+    );
+    assert_eq!(m_comp.source_state(10).main, voice_state::NONE);
+    assert_eq!(m_ref.source_state(10).main, voice_state::NONE);
+    assert_eq!(
+        m_comp.source_state(10).position,
+        m_ref.source_state(10).position
+    );
+}
+
+#[test]
+fn compressed_multichannel_6ch_playback_and_getdata_match_reference() {
+    let frames = 4096usize;
+    let channels = 6usize;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let t = i as f32 / 48_000.0;
+        for ch in 0..channels {
+            let freq = 220.0 + ch as f32 * 110.0;
+            let amp = 0.25 + ch as f32 * 0.08;
+            samples.push((t * freq * std::f32::consts::TAU).sin() * amp);
+        }
+    }
+    let source: Arc<dyn CompressedClipSource> = Arc::new(SyntheticCompressedSource {
+        samples: samples.clone().into(),
+        channels,
+        reported_resident_bytes: 4_096,
+    });
+
+    let mut m_comp = Mixer::new(MixerConfig::default());
+    let mut m_ref = Mixer::new(MixerConfig::default());
+    m_comp.add_clip_compressed(1, Clip::unloaded(channels, 48_000, frames), source);
+    m_ref.add_clip(1, Clip::new(channels, 48_000, samples.clone()));
+
+    // Empty GetData returns true without failing on compressed clips.
+    assert!(m_comp.clip_data(1, 0, &mut [], false));
+
+    // Multi-channel GetData wrapping past EOF matches exact interleaved 6-channel samples.
+    let mut got = vec![0.0f32; 256 * channels];
+    assert!(m_comp.clip_data(1, frames - 100, &mut got, false));
+    for f in 0..256 {
+        let src_frame = (frames - 100 + f) % frames;
+        for ch in 0..channels {
+            assert!(
+                (got[f * channels + ch] - samples[src_frame * channels + ch]).abs() < 1e-6,
+                "6ch GetData mismatch at frame {f} ch {ch}"
+            );
+        }
+    }
+
+    for m in [&mut m_comp, &mut m_ref] {
+        source_with(m, 12, 1, |p| {
+            p.volume = 0.9;
+            p.pitch = 1.15;
+            p.flags = source_flags::LOOP;
+        });
+        play(m, 12, command::PLAY, 0.0);
+    }
+
+    let mut out_c = vec![0.0f32; 1024 * 2];
+    let mut out_r = vec![0.0f32; 1024 * 2];
+    for step in 0..4 {
+        m_comp.render(&mut out_c, 2);
+        m_ref.render(&mut out_r, 2);
+        let diff = out_c
+            .iter()
+            .zip(&out_r)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            diff < 1e-5,
+            "6ch compressed render mismatch at step {step}: diff={diff}"
+        );
+    }
+    assert!(out_c.iter().any(|&v| v.abs() > 0.05));
+}

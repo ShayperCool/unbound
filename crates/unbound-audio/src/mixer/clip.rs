@@ -190,6 +190,9 @@ pub(crate) struct StreamState {
     /// The clip frame the next read starts at.
     pub(super) cursor: usize,
     pub(super) origin: usize,
+    /// Set when a compressed voice reaches the end of its current loop iteration naturally
+    /// (distinct from a scheduled `end_at` cutoff mid-loop).
+    pub(super) completed_naturally: bool,
     /// Native compressed / file-streaming backend (None for callback/provider streams).
     compressed: Option<CompressedStream>,
 }
@@ -246,6 +249,7 @@ impl StreamState {
         self.base = 0;
         self.cursor = origin;
         self.origin = origin;
+        self.completed_naturally = false;
         if let Some(compressed) = &mut self.compressed {
             compressed.seek_to(origin);
         }
@@ -591,7 +595,23 @@ impl ClipStore {
         (true, None)
     }
 
-    /// Read-only `GetData` under a shared read lock (concurrent with the audio render thread).
+    /// Clones a compressed/streaming clip's source and dimensions so `GetData` can decode
+    /// outside the `ClipStore` read lock without blocking clip writes or RT audio callbacks.
+    pub(crate) fn compressed_read_info(
+        &self,
+        handle: u64,
+    ) -> Option<(Arc<dyn CompressedClipSource>, usize, usize)> {
+        let clip = self.clips.get(&handle)?;
+        if clip.stream {
+            return None;
+        }
+        let source = self.clip_compressed.get(&handle)?.clone();
+        Some((source, clip.frames, clip.channels))
+    }
+
+    /// Read-only `GetData` for in-memory PCM (`f32`/`i16`) under a shared read lock.
+    /// Callers should check [`Self::compressed_read_info`] first and decode compressed clips
+    /// outside the lock via [`decode_compressed_clip_data`].
     pub fn clip_data_read(&self, handle: u64, offset: usize, data: &mut [f32]) -> bool {
         let Some(clip) = self.clips.get(&handle) else {
             return false;
@@ -612,52 +632,13 @@ impl ClipStore {
             return true;
         }
         if let Some(source) = self.clip_compressed.get(&handle) {
-            if clip.frames == 0 || data.is_empty() {
-                return false;
-            }
-            let Ok(mut decoder) = source.open_decoder() else {
-                return false;
-            };
-            let ch = clip.channels.max(1);
-            let mut frame = offset % clip.frames;
-            if frame > 0 && decoder.seek(frame).is_err() {
-                return false;
-            }
-            let mut written = 0usize;
-            let mut tmp = vec![0.0f32; 2048 * ch];
-            while written < data.len() {
-                let rem_frames = clip.frames - frame;
-                let want_frames = ((data.len() - written).div_ceil(ch))
-                    .min(2048)
-                    .min(rem_frames);
-                if want_frames == 0 {
-                    frame = 0;
-                    if decoder.seek(0).is_err() {
-                        data[written..].fill(0.0);
-                        break;
-                    }
-                    continue;
-                }
-                let got = decoder.read_frames(&mut tmp[..want_frames * ch]);
-                let usable = if got == 0 {
-                    tmp[..want_frames * ch].fill(0.0);
-                    want_frames
-                } else {
-                    got.min(want_frames)
-                };
-                let copy = (usable * ch).min(data.len() - written);
-                data[written..written + copy].copy_from_slice(&tmp[..copy]);
-                written += copy;
-                frame += usable;
-                if frame >= clip.frames && written < data.len() {
-                    frame = 0;
-                    if decoder.seek(0).is_err() {
-                        data[written..].fill(0.0);
-                        break;
-                    }
-                }
-            }
-            return true;
+            return decode_compressed_clip_data(
+                source.as_ref(),
+                clip.frames,
+                clip.channels,
+                offset,
+                data,
+            );
         }
         let total = clip.samples.len();
         if total == 0 {
@@ -1042,10 +1023,77 @@ impl Mixer {
                 .unwrap_or_else(|e| e.into_inner())
                 .clip_data_write(handle, offset, data)
         } else {
-            self.clip_store
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clip_data_read(handle, offset, data)
+            let compressed = {
+                let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+                match store.compressed_read_info(handle) {
+                    Some(info) => Some(info),
+                    None => return store.clip_data_read(handle, offset, data),
+                }
+            };
+            if let Some((source, frames, channels)) = compressed {
+                decode_compressed_clip_data(source.as_ref(), frames, channels, offset, data)
+            } else {
+                false
+            }
         }
     }
+}
+
+/// Decodes `GetData` samples from a compressed or disk-streaming clip outside any `ClipStore` lock.
+pub(crate) fn decode_compressed_clip_data(
+    source: &dyn CompressedClipSource,
+    frames: usize,
+    channels: usize,
+    offset: usize,
+    data: &mut [f32],
+) -> bool {
+    if frames == 0 {
+        return false;
+    }
+    if data.is_empty() {
+        return true;
+    }
+    let Ok(mut decoder) = source.open_decoder() else {
+        return false;
+    };
+    let ch = channels.max(1);
+    let mut frame = offset % frames;
+    if frame > 0 && decoder.seek(frame).is_err() {
+        return false;
+    }
+    let mut written = 0usize;
+    let mut tmp = vec![0.0f32; 2048 * ch];
+    while written < data.len() {
+        let rem_frames = frames - frame;
+        let want_frames = ((data.len() - written).div_ceil(ch))
+            .min(2048)
+            .min(rem_frames);
+        if want_frames == 0 {
+            frame = 0;
+            if decoder.seek(0).is_err() {
+                data[written..].fill(0.0);
+                break;
+            }
+            continue;
+        }
+        let got = decoder.read_frames(&mut tmp[..want_frames * ch]);
+        let usable = if got == 0 {
+            tmp[..want_frames * ch].fill(0.0);
+            want_frames
+        } else {
+            got.min(want_frames)
+        };
+        let copy = (usable * ch).min(data.len() - written);
+        data[written..written + copy].copy_from_slice(&tmp[..copy]);
+        written += copy;
+        frame += usable;
+        if frame >= frames && written < data.len() {
+            frame = 0;
+            if decoder.seek(0).is_err() {
+                data[written..].fill(0.0);
+                break;
+            }
+        }
+    }
+    true
 }

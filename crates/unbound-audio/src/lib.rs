@@ -1717,10 +1717,20 @@ impl Engine {
                 .unwrap_or_else(|e| e.into_inner())
                 .clip_data_write(handle, offset, data)
         } else {
-            self.clip_store
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .clip_data_read(handle, offset, data)
+            // Release the ClipStore read lock before decoding compressed/streaming clips so
+            // slow disk I/O or seeking never queues clip writers ahead of the RT audio callback.
+            let compressed = {
+                let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
+                match store.compressed_read_info(handle) {
+                    Some(info) => Some(info),
+                    None => return store.clip_data_read(handle, offset, data),
+                }
+            };
+            if let Some((source, frames, channels)) = compressed {
+                mixer::decode_compressed_clip_data(source.as_ref(), frames, channels, offset, data)
+            } else {
+                false
+            }
         }
     }
 
@@ -2138,6 +2148,7 @@ impl Engine {
                 main_clip,
                 active_main_clip,
                 optimistic_origin,
+                main_paused_settled,
                 prev_spat_id,
                 prev_ambi_id,
                 prev_buf_epoch,
@@ -2155,13 +2166,25 @@ impl Engine {
                         } else {
                             0
                         },
+                        entry.state.main == voice_state::PAUSED && entry.in_flight == 0,
                         entry.spatializer_def_id,
                         entry.ambisonic_def_id,
                         entry.buffers_epoch,
                         entry.has_spatializer_buffers,
                         entry.has_ambisonic_buffers,
                     ),
-                    _ => (SourceParams::default(), 0, 0, 0, 0, 0, 0, false, false),
+                    _ => (
+                        SourceParams::default(),
+                        0,
+                        0,
+                        0,
+                        false,
+                        0,
+                        0,
+                        0,
+                        false,
+                        false,
+                    ),
                 }
             };
             let target_clip = match cmd.kind {
@@ -2189,7 +2212,9 @@ impl Engine {
                 let store = self.clip_store.read().unwrap_or_else(|e| e.into_inner());
                 let clip = store.clip(target_clip);
                 let compressed_source =
-                    if matches!(cmd.kind, command::PLAY | command::PLAY_ONE_SHOT) {
+                    if matches!(cmd.kind, command::PLAY | command::PLAY_ONE_SHOT)
+                        && !(cmd.kind == command::PLAY && main_paused_settled)
+                    {
                         store.clip_compressed.get(&target_clip).cloned()
                     } else {
                         None

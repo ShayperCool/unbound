@@ -66,7 +66,9 @@ impl DecodeWake {
     /// Wait-free, zero-allocation wakeup safe to call on the real-time audio thread.
     #[inline]
     pub(crate) fn wake(&self) {
-        if !self.needs_work.swap(true, Ordering::AcqRel)
+        // SeqCst forms a Dekker pair with `DecodeWorker`'s `needs_work.swap(false, SeqCst)` so
+        // the worker cannot miss a wakeup due to store-load reordering on ARM64 or x86_64.
+        if !self.needs_work.swap(true, Ordering::SeqCst)
             && let Some(thread) = self.thread.get()
         {
             thread.unpark();
@@ -365,7 +367,7 @@ impl DecodeWorker {
                 let _ = w_wake.thread.set(std::thread::current());
                 let mut active: Vec<WorkerEntry> = Vec::new();
                 while !w_shutdown.load(Ordering::Acquire) {
-                    w_wake.needs_work.store(false, Ordering::Release);
+                    w_wake.needs_work.swap(false, Ordering::SeqCst);
                     {
                         let mut queue = w_incoming.lock().unwrap_or_else(|e| e.into_inner());
                         while let Some(entry) = queue.pop_front() {
@@ -382,7 +384,7 @@ impl DecodeWorker {
                         }
                         !entry.ring.closed.load(Ordering::Acquire)
                     });
-                    if !any_work && !w_wake.needs_work.load(Ordering::Acquire) {
+                    if !any_work && !w_wake.needs_work.load(Ordering::SeqCst) {
                         std::thread::park_timeout(Duration::from_millis(2));
                     }
                 }
@@ -534,10 +536,35 @@ impl CompressedStream {
         }
     }
 
+    /// Waits deterministically (off the RT thread) for `DecodeWorker` to satisfy `ready`, using a
+    /// brief yield spin followed by short sleeps so slow disk reads or ADPCM/VBR seeks complete
+    /// reliably during offline `AudioRenderer` capture or virtual-clock fallback.
+    fn wait_for_worker_non_rt(&self, mut ready: impl FnMut(&CompressedRing) -> bool) {
+        const SPIN_ITERS: usize = 256;
+        const DEADLINE: Duration = Duration::from_secs(2);
+        for _ in 0..SPIN_ITERS {
+            if ready(&self.ring) {
+                return;
+            }
+            if let Some(wake) = &self.wake {
+                wake.wake();
+            }
+            std::thread::yield_now();
+        }
+        let start = std::time::Instant::now();
+        while !ready(&self.ring) && start.elapsed() < DEADLINE {
+            if let Some(wake) = &self.wake {
+                wake.wake();
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
     /// Ensures frame `upto` is ready if possible.
     ///
     /// - When `rt_nonblocking` is `true`: strictly lock-free and wait-free; wakes the worker if
-    ///   fill drops below [`WAKE_LOW_WATER_FRAMES`] or a seek is in flight, never decodes inline.
+    ///   fill drops below [`WAKE_LOW_WATER_FRAMES`] (and not at non-looping EOF) or a seek is in
+    ///   flight, never decodes inline.
     /// - When `rt_nonblocking` is `false`: decodes inline (or waits for the worker) so virtual
     ///   clocks, offline `AudioRenderer` captures, and tests are 100% deterministic.
     #[inline]
@@ -576,45 +603,36 @@ impl CompressedStream {
             if let Some(wake) = &self.wake {
                 wake.wake();
             }
-            if !rt_nonblocking {
-                // Offline capture / non-RT deterministic wait for the worker to finish seek + prefill.
-                for _ in 0..5_000 {
-                    if self.ring.ack_gen.load(Ordering::Acquire) == self.local_gen
-                        || self.ring.closed.load(Ordering::Acquire)
-                    {
-                        break;
-                    }
-                    if let Some(wake) = &self.wake {
-                        wake.wake();
-                    }
-                    std::thread::yield_now();
-                }
-                self.cached_write = self.ring.write_pos.load(Ordering::Acquire);
+            if rt_nonblocking {
+                return;
             }
-            return;
+            let local_gen = self.local_gen;
+            self.wait_for_worker_non_rt(|ring| {
+                ring.ack_gen.load(Ordering::Acquire) == local_gen
+                    || ring.closed.load(Ordering::Acquire)
+            });
+            if self.ring.ack_gen.load(Ordering::Acquire) != self.local_gen {
+                self.cached_write = 0;
+                return;
+            }
         }
         let write = self.ring.write_pos.load(Ordering::Acquire);
         self.cached_write = write;
         if !rt_nonblocking && write <= upto {
-            for _ in 0..5_000 {
-                if let Some(wake) = &self.wake {
-                    wake.wake();
-                }
-                let w = self.ring.write_pos.load(Ordering::Acquire);
-                self.cached_write = w;
-                if w > upto
-                    || (!looping && self.ring.at_eof.load(Ordering::Acquire))
-                    || self.ring.closed.load(Ordering::Acquire)
-                {
-                    break;
-                }
-                std::thread::yield_now();
-            }
+            self.wait_for_worker_non_rt(|ring| {
+                ring.write_pos.load(Ordering::Acquire) > upto
+                    || (!looping && ring.at_eof.load(Ordering::Acquire))
+                    || ring.closed.load(Ordering::Acquire)
+            });
+            self.cached_write = self.ring.write_pos.load(Ordering::Acquire);
             return;
         }
         let read = self.ring.read_pos.load(Ordering::Relaxed);
         let buffered = write.saturating_sub(read) as usize;
+        // Suppress low-water wakes once a non-looping clip has finished decoding to EOF so the
+        // last ~170ms (or short clips) never spam wake/unpark syscalls from the RT audio thread.
         if buffered < WAKE_LOW_WATER_FRAMES
+            && (looping || !self.ring.at_eof.load(Ordering::Acquire))
             && let Some(wake) = &self.wake
         {
             wake.wake();
@@ -660,6 +678,8 @@ impl CompressedStream {
             self.ring.read_pos.store(clamped, Ordering::Release);
             let buffered = self.cached_write.saturating_sub(clamped) as usize;
             if buffered < WAKE_LOW_WATER_FRAMES
+                && (self.ring.looping.load(Ordering::Relaxed)
+                    || !self.ring.at_eof.load(Ordering::Acquire))
                 && let Some(wake) = &self.wake
             {
                 wake.wake();

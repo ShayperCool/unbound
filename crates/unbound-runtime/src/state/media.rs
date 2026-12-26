@@ -1356,11 +1356,21 @@ mod tests {
         std::fs::create_dir_all(&assets).unwrap();
 
         let guid_decomp = "11111111111111111111111111111111";
+        let guid_decomp_no_preload = "15151515151515151515151515151515";
         let guid_comp = "22222222222222222222222222222222";
         let guid_stream = "33333333333333333333333333333333";
         let guid_stream_pcm = "44444444444444444444444444444444";
 
         write_audio_asset(&assets, "decomp.ogg", guid_decomp, &fixture, 0, 1, 1);
+        write_audio_asset(
+            &assets,
+            "decomp_no_preload.ogg",
+            guid_decomp_no_preload,
+            &fixture,
+            0,
+            1,
+            0,
+        );
         write_audio_asset(&assets, "comp.ogg", guid_comp, &fixture, 1, 1, 1);
         write_audio_asset(&assets, "stream.ogg", guid_stream, &fixture, 2, 1, 1);
         write_audio_asset(
@@ -1520,6 +1530,7 @@ mod tests {
             .begin_generation_with_token();
         for (name, expect_prefetched) in [
             ("decomp.ogg", true),
+            ("decomp_no_preload.ogg", false),
             ("comp.ogg", false),
             ("stream.ogg", false),
         ] {

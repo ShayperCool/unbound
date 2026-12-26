@@ -84,6 +84,33 @@ pub(in crate::mixer) struct ZoneSend<'a> {
     pub(in crate::mixer) buffer_size: u64,
 }
 
+/// Returns true when a non-looping stream voice reaches the end of its current clip iteration.
+///
+/// Compressed streams retain a monotonic cumulative `position` across loops, so disabling `loop`
+/// mid-iteration after >=1 wrap must finish the current loop cleanly instead of terminating early.
+#[inline]
+fn stream_reached_end(
+    prev_pos: f64,
+    next_pos: f64,
+    origin: f64,
+    frames: f64,
+    is_compressed: bool,
+) -> bool {
+    if !is_compressed {
+        return next_pos + origin >= frames;
+    }
+    if frames <= 0.0 || (prev_pos == 0.0 && origin >= frames) {
+        return true;
+    }
+    if next_pos <= prev_pos {
+        return false;
+    }
+    let prev_total = prev_pos + origin;
+    let next_total = next_pos + origin;
+    let loop_end = ((prev_total / frames).floor() + 1.0) * frames;
+    next_total >= loop_end
+}
+
 /// A naturally completing voice omits its entire last DSP buffer from the zone send.
 /// Predict with the same additions as playback, including partial device periods, so a
 /// fractional cursor near an endpoint cannot select a different buffer.
@@ -99,10 +126,9 @@ pub(in crate::mixer) fn voice_finishes_before(
         return false;
     }
     let mut position = voice.position;
-    let origin = voice
-        .stream
-        .as_ref()
-        .map_or(0.0, |stream| stream.origin as f64);
+    let (origin, is_compressed) = voice.stream.as_ref().map_or((0.0, false), |stream| {
+        (stream.origin as f64, stream.is_compressed())
+    });
     for dsp in start..end {
         if dsp < voice.start_at {
             continue;
@@ -110,13 +136,20 @@ pub(in crate::mixer) fn voice_finishes_before(
         if dsp >= voice.end_at {
             return true;
         }
+        let prev = position;
         position += if voice.stream.is_some() {
             step.abs()
         } else {
             step
         };
-        if !looping && (position + origin >= clip.frames as f64 || position < 0.0) {
-            return true;
+        if !looping {
+            if voice.stream.is_some() {
+                if stream_reached_end(prev, position, origin, clip.frames as f64, is_compressed) {
+                    return true;
+                }
+            } else if position >= clip.frames as f64 || position < 0.0 {
+                return true;
+            }
         }
     }
     false
@@ -188,10 +221,23 @@ pub(in crate::mixer) fn advance_voice(
 ) -> bool {
     let frames = clip.frames as f64;
     if let Some(stream) = &mut voice.stream {
+        let prev = voice.position;
         voice.position += step.abs();
         stream.trim(voice.position, clip.channels);
-        // A non-looping stream ends at the end of the clip.
-        !looping && voice.position + stream.origin as f64 >= frames
+        if !looping
+            && stream_reached_end(
+                prev,
+                voice.position,
+                stream.origin as f64,
+                frames,
+                stream.is_compressed(),
+            )
+        {
+            stream.completed_naturally = true;
+            true
+        } else {
+            false
+        }
     } else {
         voice.position += step;
         if voice.position >= frames || voice.position < 0.0 {
@@ -668,8 +714,8 @@ pub(in crate::mixer) fn render_voice(
     let step = voice_pitch.step(
         clip.rate,
         out_rate,
-        measured_matrix && voice.stream.is_none(),
-        measured_resampling && voice.stream.is_none(),
+        measured_matrix && !clip.stream,
+        measured_resampling && !clip.stream,
     );
     if zone_send.is_some()
         && (voice.zone_send.next_at != t0

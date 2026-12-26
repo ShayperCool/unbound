@@ -319,6 +319,11 @@ impl Mixer {
 
     pub(crate) fn release_source_returning(&mut self, handle: u64) -> Option<Source> {
         let source = self.sources.remove(&handle)?;
+        for voice in source.main.iter().chain(&source.one_shots) {
+            if let Some(stream) = &voice.stream {
+                stream.mark_closed();
+            }
+        }
         self.tracked_stream_tokens = self
             .tracked_stream_tokens
             .saturating_sub(source.tracked_stream_tokens());

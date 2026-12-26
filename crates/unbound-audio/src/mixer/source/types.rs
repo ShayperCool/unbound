@@ -207,7 +207,11 @@ impl Voice {
     pub(in crate::mixer) fn completion_position(&self, clip: Option<&Clip>) -> f64 {
         match (&self.stream, clip) {
             (Some(stream), Some(clip)) if clip.frames > 0 => {
-                (stream.origin as f64 + self.position).min(clip.frames as f64)
+                if stream.is_compressed() && !stream.completed_naturally {
+                    (stream.origin as f64 + self.position) % clip.frames as f64
+                } else {
+                    (stream.origin as f64 + self.position).min(clip.frames as f64)
+                }
             }
             (Some(stream), _) => stream.origin as f64 + self.position,
             _ => self.position,

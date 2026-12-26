@@ -2657,3 +2657,136 @@ fn compressed_voice_rt_render_seek_loop_and_completion_allocate_nothing() {
     assert_eq!(engine.source_state(1).main, voice_state::NONE);
     let _ = engine.frame(&frame_pkt);
 }
+
+#[test]
+fn compressed_clip_data_releases_clip_store_lock_before_decoding() {
+    use std::sync::{Condvar, Mutex};
+
+    struct BlockingCompressedSource {
+        samples: Arc<[f32]>,
+        channels: usize,
+        entered: Arc<(Mutex<bool>, Condvar)>,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl mixer::CompressedClipSource for BlockingCompressedSource {
+        fn resident_bytes(&self) -> usize {
+            1024
+        }
+
+        fn open_decoder(&self) -> anyhow::Result<Box<dyn mixer::CompressedDecoder>> {
+            {
+                let (lock, cv) = &*self.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            {
+                let (lock, cv) = &*self.release;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }
+            Ok(Box::new(RtTestCompressedDecoder {
+                samples: self.samples.clone(),
+                channels: self.channels,
+                cursor: 0,
+            }))
+        }
+    }
+
+    let frames = 2048usize;
+    let channels = 2usize;
+    let mut samples = Vec::with_capacity(frames * channels);
+    for i in 0..frames {
+        let v = (i as f32 / frames as f32) * 0.5;
+        samples.push(v);
+        samples.push(-v);
+    }
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let source: Arc<dyn mixer::CompressedClipSource> = Arc::new(BlockingCompressedSource {
+        samples: samples.clone().into(),
+        channels,
+        entered: entered.clone(),
+        release: release.clone(),
+    });
+
+    let engine = Arc::new(Engine::new(ProjectAudioSettings::default(), false));
+    engine.mixer().discard_output = false;
+    engine.has_device_flag.store(true, Ordering::Release);
+    engine.add_clip_compressed(1, Clip::unloaded(channels, 48_000, frames), source);
+    engine.add_clip(2, Clip::new(1, 48_000, vec![0.4; 48_000]));
+
+    // Empty GetData succeeds immediately without even opening the decoder.
+    assert!(engine.clip_data(1, 0, &mut [], false));
+
+    // Start clip 2 playing so RT render must acquire `clip_store.try_read()`.
+    engine.update_source(
+        5,
+        SourceParams {
+            clip: 2,
+            volume: 1.0,
+            pitch: 1.0,
+            flags: source_flags::LOOP,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        engine.source_command(
+            5,
+            AudioSourceCommand {
+                kind: command::PLAY,
+                ..Default::default()
+            },
+        ),
+        1
+    );
+    let _ = engine.frame(&AudioFramePacket {
+        listener_volume: 1.0,
+        flags: frame_flags::HAS_LISTENER,
+        ..Default::default()
+    });
+    let mut render = engine.build_render_fn();
+
+    // Spawn a thread blocked inside `Engine::clip_data` decoding clip 1.
+    let engine_bg = engine.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = vec![0.0f32; 128 * channels];
+        let ok = engine_bg.clip_data(1, 64, &mut buf, false);
+        (ok, buf)
+    });
+
+    // Wait until the decoder is actively executing inside `clip_data`.
+    {
+        let (lock, cv) = &*entered;
+        let mut guard = lock.lock().unwrap();
+        while !*guard {
+            guard = cv.wait(guard).unwrap();
+        }
+    }
+
+    // While `clip_data` is blocked decoding, both `clip_store.write()` (via `add_clip`) and RT
+    // `render()` (via `clip_store.try_read()`) must succeed immediately without blocking.
+    engine.add_clip(3, Clip::new(1, 48_000, vec![0.1; 1024]));
+    let mut out = vec![0.0f32; 512 * 2];
+    render(&mut out, 2);
+    let peak = out.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
+    assert!(
+        peak > 0.1,
+        "RT render must not stall while another thread decodes clip_data (peak={peak})"
+    );
+
+    // Unblock `clip_data` and verify exact decoded samples.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    let (ok, buf) = reader.join().unwrap();
+    assert!(ok);
+    for f in 0..128 {
+        assert!((buf[f * 2] - samples[(64 + f) * 2]).abs() < 1e-6);
+        assert!((buf[f * 2 + 1] - samples[(64 + f) * 2 + 1]).abs() < 1e-6);
+    }
+}

@@ -37,11 +37,11 @@ mod source;
 mod tests;
 mod voice_dsp;
 
-pub(crate) use clip::StreamState;
 pub use clip::{
     Clip, ClipStore, PreparedClipPcm, STREAM_CHUNK, StreamProvider, UnloadedClipData,
     prepare_clip_pcm, prepare_clip_pcm_compact,
 };
+pub(crate) use clip::{StreamState, decode_compressed_clip_data};
 pub use compressed::{CompressedClipSource, CompressedDecoder};
 pub(crate) use compressed::{CompressedStream, DecodeWorker};
 pub use routing::Group;

@@ -86,8 +86,8 @@ pub(in crate::mixer) fn render_ambisonic_voice(
     let step = pitch.step(
         clip.rate,
         out_rate,
-        measured_matrix && voice.stream.is_none(),
-        measured_resampling && voice.stream.is_none(),
+        measured_matrix && !clip.stream,
+        measured_resampling && !clip.stream,
     );
     for f in 0..n {
         let dsp = t0 + f as u64;
