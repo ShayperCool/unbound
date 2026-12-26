@@ -366,7 +366,10 @@ fn read_file_into(path: &Path, buf: &mut Vec<u8>) -> bool {
 /// `.meta` reads during BFS because all their dependencies live in the asset body itself.
 #[inline]
 fn meta_may_have_external_guids(asset: &unbound_project::assetdb::Asset) -> bool {
-    if asset.info.has_importer_override || asset.info.scripted_importer.is_some() {
+    if asset.info.has_external_objects
+        || asset.info.has_importer_override
+        || asset.info.scripted_importer.is_some()
+    {
         return true;
     }
     !matches!(
@@ -466,7 +469,7 @@ pub fn discover_mobile_assets_with_scenes(
         !builtin_pkg_names.is_empty()
             && unity_path
                 .strip_prefix("Packages/")
-                .and_then(|rest| rest.split('/').next())
+                .and_then(|rest| rest.split_once('/').map(|(pkg, _)| pkg))
                 .is_some_and(|pkg| builtin_pkg_names.contains(pkg))
     };
 
@@ -1950,6 +1953,125 @@ mod tests {
             assert_eq!(first.all_reachable_files, next.all_reachable_files);
             assert_eq!(first.reachable_guids, next.reachable_guids);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefab_and_native_format_importer_external_objects_remaps_are_discovered() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_asset_discovery_prefab_ext_remap_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let assets = dir.join("Assets");
+        let settings = dir.join("ProjectSettings");
+        let packages = dir.join("Packages");
+        fs::create_dir_all(&assets).unwrap();
+        fs::create_dir_all(&settings).unwrap();
+        fs::create_dir_all(&packages).unwrap();
+        fs::write(packages.join("manifest.json"), r#"{"dependencies":{}}"#).unwrap();
+
+        let g_scene = "22000000000000000000000000000001";
+        let g_prefab = "22000000000000000000000000000002";
+        let g_remap_mat = "22000000000000000000000000000003";
+        let g_remap_tex = "22000000000000000000000000000004";
+        let g_unused_tex = "22000000000000000000000000000005";
+
+        let write_with_meta = |rel: &str, body: &[u8], meta: &str| {
+            let p = assets.join(rel);
+            fs::write(&p, body).unwrap();
+            fs::write(PathBuf::from(format!("{}.meta", p.display())), meta).unwrap();
+        };
+
+        write_with_meta(
+            "Main.unity",
+            format!("m_Prefab: {{guid: {g_prefab}}}\n").as_bytes(),
+            &format!("fileFormatVersion: 2\nguid: {g_scene}\nDefaultImporter:\n"),
+        );
+        // PrefabImporter with non-empty externalObjects remap (e.g. AssetImporter.AddRemap)
+        // referencing a Material whose NativeFormatImporter .meta also carries an externalObjects
+        // remap to a Texture.
+        write_with_meta(
+            "Unit.prefab",
+            b"%YAML 1.1\n--- !u!1 &1\nGameObject: {}\n",
+            &format!(
+                "fileFormatVersion: 2\nguid: {g_prefab}\nPrefabImporter:\n  externalObjects:\n  - first: {{type: Material}}\n    second: {{fileID: 2100000, guid: {g_remap_mat}, type: 2}}\n"
+            ),
+        );
+        write_with_meta(
+            "Remapped.mat",
+            b"%YAML 1.1\n--- !u!21 &2100000\nMaterial: {}\n",
+            &format!(
+                "fileFormatVersion: 2\nguid: {g_remap_mat}\nNativeFormatImporter:\n  externalObjects:\n  - first: {{type: Texture2D}}\n    second: {{fileID: 2800000, guid: {g_remap_tex}, type: 3}}\n"
+            ),
+        );
+        write_with_meta(
+            "RemappedTex.png",
+            b"png",
+            &format!(
+                "fileFormatVersion: 2\nguid: {g_remap_tex}\nTextureImporter:\n  externalObjects: {{}}\n"
+            ),
+        );
+        write_with_meta(
+            "Unused.png",
+            b"png",
+            &format!(
+                "fileFormatVersion: 2\nguid: {g_unused_tex}\nTextureImporter:\n  externalObjects: {{}}\n"
+            ),
+        );
+        fs::write(
+            settings.join("ProjectVersion.txt"),
+            "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            settings.join("EditorBuildSettings.asset"),
+            format!(
+                "%YAML 1.1\n--- !u!1045 &1\nEditorBuildSettings:\n  m_Scenes:\n  - enabled: 1\n    path: Assets/Main.unity\n    guid: {g_scene}\n"
+            ),
+        )
+        .unwrap();
+
+        let project = Project::open_with_options(
+            &dir,
+            &unbound_project::OpenOptions {
+                allow_unreplaced_unity: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let db = project.asset_db();
+        let discovered = discover_mobile_assets(
+            &project,
+            &db,
+            AssetDiscoveryOptions {
+                exclude_builtin_packages: true,
+                exclude_samples: true,
+                seed_shaders: true,
+                seed_streaming_assets: true,
+                seed_project_settings: true,
+            },
+        );
+        let assets_canon = project.root.join("Assets");
+        assert!(
+            discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("Remapped.mat")),
+            "PrefabImporter externalObjects remap target must be discovered"
+        );
+        assert!(
+            discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("RemappedTex.png")),
+            "NativeFormatImporter externalObjects remap target must be discovered"
+        );
+        assert!(
+            !discovered
+                .all_reachable_files
+                .contains(&assets_canon.join("Unused.png")),
+            "control: unreferenced texture must remain pruned"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -39,6 +39,9 @@ pub struct MetaInfoFields {
     pub importer_override_hash: Option<String>,
     /// `NativeFormatImporter.mainObjectFileID` when present and neither `0` nor `-1`.
     pub main_object_file_id: Option<i64>,
+    /// Whether the `.meta` declares a non-empty `externalObjects:` remap map
+    /// (e.g. `AssetImporter.AddRemap`).
+    pub has_external_objects: bool,
 }
 
 /// An asset's AssetBundle name and variant, in lower case as the Editor holds them ("" for none).
@@ -105,8 +108,8 @@ pub const RACY_MTIME_MARGIN_NS: u128 = 2_000_000_000;
 
 const ASSET_META_CACHE_MAGIC: &[u8; 4] = b"UAMC";
 /// Bump whenever [`MetaHeader`] or [`authored_meta_guid_from_text`] parsing semantics change.
-const ASSET_META_CACHE_VERSION: u32 = 3;
-const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v3.bin";
+const ASSET_META_CACHE_VERSION: u32 = 4;
+const ASSET_META_CACHE_FILE: &str = "asset-meta-cache-v4.bin";
 
 #[derive(Debug, Clone)]
 pub(crate) struct CachedMetaHeader {
@@ -257,6 +260,7 @@ fn encode_meta_cache(recorded_at_ns: u128, entries: &HashMap<String, CachedMetaH
             }
             None => out.push(0),
         }
+        out.push(u8::from(entry.header.info.has_external_objects));
         push_opt_guid(&mut out, entry.authored_guid);
     }
     out
@@ -354,6 +358,11 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
             1 => Some(read_i64(&mut bytes)?),
             _ => return None,
         };
+        let has_external_objects = match read_u8(&mut bytes)? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
         let authored_guid = read_opt_guid(&mut bytes)?;
         entries.insert(
             key,
@@ -375,6 +384,7 @@ fn decode_meta_cache(mut bytes: &[u8]) -> Option<(u128, HashMap<String, CachedMe
                         has_importer_override,
                         importer_override_hash,
                         main_object_file_id,
+                        has_external_objects,
                     },
                 },
                 authored_guid,
@@ -645,7 +655,7 @@ impl AssetDb {
         Self::scan_with_cache(roots, None)
     }
 
-    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v3.bin`
+    /// Scans `roots` in parallel, optionally reusing and updating `<unbound_dir>/asset-meta-cache-v4.bin`
     /// to skip re-reading unchanged `.meta` files across warm launches.
     pub fn scan_with_cache(roots: &[Root<'_>], unbound_dir: Option<&Path>) -> Self {
         let recorded_at_ns = now_unix_ns();
@@ -1595,6 +1605,14 @@ fn parse_meta_info_fields(meta: &str) -> MetaInfoFields {
             }
             continue;
         }
+        if !info.has_external_objects
+            && let Some(rest) = line.trim_start().strip_prefix("externalObjects:")
+        {
+            let val = rest.trim();
+            if val != "{}" && val != "[]" {
+                info.has_external_objects = true;
+            }
+        }
         match section {
             1 => {
                 if info.scripted_importer.is_none()
@@ -2394,10 +2412,15 @@ mod db_tests {
         );
         assert_eq!(fields.main_object_file_id, None);
 
-        let yaml_meta = "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nNativeFormatImporter:\n  mainObjectFileID: 2100000\n";
+        let yaml_meta = "fileFormatVersion: 2\nguid: 22222222222222222222222222222222\nNativeFormatImporter:\n  externalObjects: {}\n  mainObjectFileID: 2100000\n";
         let yaml_fields = parse_meta_info_fields(yaml_meta);
         assert!(!yaml_fields.has_importer_override);
+        assert!(!yaml_fields.has_external_objects);
         assert_eq!(yaml_fields.main_object_file_id, Some(2100000));
+
+        let remap_meta = "fileFormatVersion: 2\nguid: 22222222222222222222222222222223\nPrefabImporter:\n  externalObjects:\n  - first: {type: Material}\n    second: {fileID: 2100000, guid: aabbccddeeff00112233445566778899, type: 2}\n";
+        let remap_fields = parse_meta_info_fields(remap_meta);
+        assert!(remap_fields.has_external_objects);
 
         // Zero / -1 mainObjectFileID stays None so asset-info falls back to YAML inspection.
         let zero_meta = "fileFormatVersion: 2\nguid: 33333333333333333333333333333333\nNativeFormatImporter:\n  mainObjectFileID: 0\n";

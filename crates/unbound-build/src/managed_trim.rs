@@ -216,6 +216,25 @@ const NETWORKING_TRIGGERS: &[&str] = &[
     "system.net.requests",
     "system.net.websockets.client",
     "unityengine.unitywebrequestmodule",
+    "unityengine.unitywebrequestwwwmodule",
+    "unityengine.unitywebrequestassetbundlemodule",
+    "unityengine.unitywebrequestaudiomodule",
+    "unityengine.unitywebrequesttexturemodule",
+];
+
+/// Asymmetric cryptography types whose `.NET` `FromXmlString` methods resolve
+/// `System.Xml.Linq.XDocument` dynamically via `[UnsafeAccessorType(..., "System.Private.Xml.Linq")]`
+/// inside `System.Security.Cryptography.dll` without a direct `AssemblyRef`.
+const CRYPTO_XML_KEY_TYPES: &[&str] = &[
+    "RSA",
+    "RSACryptoServiceProvider",
+    "RSAOpenSsl",
+    "RSACng",
+    "DSA",
+    "DSACryptoServiceProvider",
+    "DSAOpenSsl",
+    "DSACng",
+    "AsymmetricAlgorithm",
 ];
 
 /// Reflection targets commonly instantiated dynamically by Newtonsoft.Json when present.
@@ -807,7 +826,7 @@ fn parse_metadata_root(
         return None;
     }
     let ver_len = le_u32(meta, 12)? as usize;
-    let mut off = 16usize.checked_add((ver_len + 3) & !3)?;
+    let mut off = 16usize.checked_add(ver_len.checked_add(3)? & !3)?;
     let n_streams = le_u16(meta, off.checked_add(2)?)? as usize;
     off = off.checked_add(4)?;
 
@@ -821,7 +840,7 @@ fn parse_metadata_root(
         let tail = meta.get(off..)?;
         let nul = tail.iter().position(|&b| b == 0)?;
         let name = &tail[..nul];
-        off = off.checked_add((nul + 4) & !3)?;
+        off = off.checked_add(nul.checked_add(4)? & !3)?;
         if soff.checked_add(ssz)? > meta.len() {
             return None;
         }
@@ -1491,6 +1510,36 @@ fn is_core_facade_assembly(stem: &str) -> bool {
     )
 }
 
+fn assembly_references_crypto_xml_keys(meta: &AssemblyMetadata) -> bool {
+    if meta
+        .asm_refs
+        .contains("system.security.cryptography.algorithms")
+        || meta.asm_refs.contains("system.security.cryptography.csp")
+    {
+        return true;
+    }
+    meta.type_refs
+        .values()
+        .chain(meta.custom_attr_type_refs.values())
+        .any(|types| {
+            types.iter().any(|(ns, name)| {
+                ns == "System.Security.Cryptography"
+                    && CRYPTO_XML_KEY_TYPES.contains(&name.as_str())
+            })
+        })
+}
+
+fn assembly_references_x509_chain(meta: &AssemblyMetadata) -> bool {
+    meta.type_refs
+        .values()
+        .chain(meta.custom_attr_type_refs.values())
+        .any(|types| {
+            types.iter().any(|(ns, name)| {
+                ns == "System.Security.Cryptography.X509Certificates" && name == "X509Chain"
+            })
+        })
+}
+
 /// Simple `*` glob matcher for Unity `link.xml` `<type fullname="...">` wildcard patterns.
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
@@ -1753,6 +1802,7 @@ pub fn compute_reachable_managed_assemblies_with_roots(
     let mut networking_roots_added = false;
     let mut newtonsoft_roots_added = false;
     let mut typeconverter_deferred_activated = false;
+    let mut crypto_xml_linq_roots_added = false;
 
     // Lazy parallel wave-parse + O(V + E) worklist closure over dense assembly IDs and forwarded
     // `(asm_id, ns, name)` types.
@@ -1988,6 +2038,36 @@ pub fn compute_reachable_managed_assemblies_with_roots(
                 continue;
             }
             processed_non_facade[id] = true;
+
+            if is_game_id[id] {
+                if !crypto_xml_linq_roots_added && assembly_references_crypto_xml_keys(&entry.meta)
+                {
+                    crypto_xml_linq_roots_added = true;
+                    mark_needed(
+                        "system.private.xml.linq",
+                        &stem_candidates,
+                        &stem_to_id,
+                        &mut needed_stems,
+                        &mut queued_for_parse,
+                        &mut parse_queue,
+                        &mut asm_worklist,
+                    );
+                }
+                if !networking_roots_added && assembly_references_x509_chain(&entry.meta) {
+                    networking_roots_added = true;
+                    for &r in NETWORKING_TLS_ROOTS {
+                        mark_needed(
+                            r,
+                            &stem_candidates,
+                            &stem_to_id,
+                            &mut needed_stems,
+                            &mut queued_for_parse,
+                            &mut parse_queue,
+                            &mut asm_worklist,
+                        );
+                    }
+                }
+            }
 
             for ref_asm in &entry.meta.asm_refs {
                 mark_needed(
@@ -4416,6 +4496,416 @@ mod tests {
         );
         assert_eq!(sel.kept_managed.len(), 2);
         assert!(sel.pruned_managed.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rsa_and_x509_chain_game_refs_preserve_xml_linq_and_tls_without_bloating_minimal_games() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_rsa_xml_linq_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let write_dll = |name: &str, refs: &[&str]| -> (String, PathBuf) {
+            let p = dir.join(name);
+            fs::write(&p, build_synthetic_dll(4, refs, &[], &[], false)).unwrap();
+            (name.to_string(), p)
+        };
+
+        let managed = vec![
+            write_dll("System.Private.CoreLib.dll", &[]),
+            write_dll("System.Runtime.dll", &["System.Private.CoreLib"]),
+            write_dll("System.Text.Json.dll", &["System.Security.Cryptography"]),
+            write_dll(
+                "System.Security.Cryptography.dll",
+                &["System.Net.Primitives"],
+            ),
+            write_dll("System.Net.Primitives.dll", &[]),
+            write_dll("System.Net.Http.dll", &["System.Net.Security"]),
+            write_dll("System.Net.Security.dll", &["System.Security.Cryptography"]),
+            write_dll("System.Private.Xml.Linq.dll", &["System.Private.Xml"]),
+            write_dll("System.Private.Xml.dll", &[]),
+        ];
+
+        // Control: minimal game referencing only System.Runtime (with System.Text.Json rooted)
+        // must STILL prune System.Private.Xml.Linq, System.Private.Xml, and System.Net.Http.
+        let game_min = dir.join("GameMin.dll");
+        fs::write(
+            &game_min,
+            build_synthetic_dll(4, &["System.Runtime"], &[], &[], false),
+        )
+        .unwrap();
+        let sel_min = compute_reachable_managed_assemblies(
+            &[game_min],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_min: BTreeSet<&str> = sel_min
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(!kept_min.contains("System.Private.Xml.Linq.dll"));
+        assert!(!kept_min.contains("System.Private.Xml.dll"));
+        assert!(!kept_min.contains("System.Net.Http.dll"));
+
+        // Game referencing System.Security.Cryptography.RSA (e.g. RSA.FromXmlString for IAP
+        // receipt validation) must keep System.Private.Xml.Linq and its transitive System.Private.Xml.
+        let game_rsa = dir.join("GameRsa.dll");
+        fs::write(
+            &game_rsa,
+            build_synthetic_dll(
+                4,
+                &["netstandard"],
+                &[(
+                    1,
+                    "System.Security.Cryptography",
+                    "RSACryptoServiceProvider",
+                )],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let sel_rsa = compute_reachable_managed_assemblies(
+            &[game_rsa],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_rsa: BTreeSet<&str> = sel_rsa
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(
+            kept_rsa.contains("System.Private.Xml.Linq.dll"),
+            "RSA/DSA game reference must keep System.Private.Xml.Linq for FromXmlString"
+        );
+        assert!(
+            kept_rsa.contains("System.Private.Xml.dll"),
+            "System.Private.Xml.Linq must transitively pull System.Private.Xml"
+        );
+        assert!(
+            !kept_rsa.contains("System.Net.Http.dll"),
+            "RSA alone should not pull System.Net.Http"
+        );
+
+        // Game referencing X509Chain without HttpClient must keep System.Net.Http for OCSP/CRL.
+        let game_x509 = dir.join("GameX509.dll");
+        fs::write(
+            &game_x509,
+            build_synthetic_dll(
+                4,
+                &["System.Security.Cryptography"],
+                &[(
+                    1,
+                    "System.Security.Cryptography.X509Certificates",
+                    "X509Chain",
+                )],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let sel_x509 = compute_reachable_managed_assemblies(
+            &[game_x509],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_x509: BTreeSet<&str> = sel_x509
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(
+            kept_x509.contains("System.Net.Http.dll"),
+            "X509Chain game reference must activate NETWORKING_TLS_ROOTS including System.Net.Http"
+        );
+
+        // Legacy WWW facade reference must also activate NETWORKING_TLS_ROOTS.
+        let game_www = dir.join("GameWww.dll");
+        fs::write(
+            &game_www,
+            build_synthetic_dll(
+                4,
+                &["UnityEngine.UnityWebRequestWWWModule"],
+                &[],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+        let sel_www = compute_reachable_managed_assemblies(
+            &[game_www],
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        let kept_www: BTreeSet<&str> = sel_www
+            .kept_managed
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert!(kept_www.contains("System.Net.Http.dll"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_attribute_methoddef_resolution_handles_empty_typedefs_and_methodptr_guard() {
+        /// Builds a synthetic PE32+ DLL where CustomAttribute rows use `CustomAttributeType::MethodDef`
+        /// (`cat_tag == 2`) with explicit `TypeDef` rows `(ns, name, method_list)` and optional
+        /// `MethodPtr` (`0x05`) rows.
+        fn build_methoddef_ca_dll(
+            typedefs: &[(&str, &str, u16)],
+            method_count: u32,
+            include_method_ptr: bool,
+            ca_rows: &[(u16, &str)], // (method_rid_1based, ser_string_payload)
+        ) -> Vec<u8> {
+            let mut strings = vec![0u8];
+            let mut add_str = |s: &str| -> u16 {
+                if s.is_empty() {
+                    return 0;
+                }
+                let off = strings.len() as u16;
+                strings.extend_from_slice(s.as_bytes());
+                strings.push(0);
+                off
+            };
+            let mut blobs = vec![0u8];
+            let mut add_blob = |payload: &[u8]| -> u16 {
+                let off = blobs.len() as u16;
+                let len = payload.len();
+                assert!(len < 0x80);
+                blobs.push(len as u8);
+                blobs.extend_from_slice(payload);
+                off
+            };
+
+            let td_offs: Vec<(u16, u16, u16)> = typedefs
+                .iter()
+                .map(|&(ns, nm, ml)| (add_str(ns), add_str(nm), ml))
+                .collect();
+            let ca_offs: Vec<(u16, u16)> = ca_rows
+                .iter()
+                .map(|&(mrid, text)| {
+                    let tb = text.as_bytes();
+                    let mut p = vec![0x01, 0x00, tb.len() as u8];
+                    p.extend_from_slice(tb);
+                    p.extend_from_slice(&[0x00, 0x00]);
+                    (mrid, add_blob(&p))
+                })
+                .collect();
+
+            let mut valid: u64 = 0;
+            let mut row_counts: Vec<u32> = Vec::new();
+            valid |= 1u64 << 0x02; // TypeDef
+            row_counts.push(td_offs.len() as u32);
+            if include_method_ptr {
+                valid |= 1u64 << 0x05; // MethodPtr
+                row_counts.push(method_count);
+            }
+            valid |= 1u64 << 0x06; // MethodDef
+            row_counts.push(method_count);
+            valid |= 1u64 << 0x0c; // CustomAttribute
+            row_counts.push(ca_offs.len() as u32);
+
+            let mut tables = Vec::new();
+            tables.extend_from_slice(&0u32.to_le_bytes());
+            tables.extend_from_slice(&[2, 0, 0, 1]);
+            tables.extend_from_slice(&valid.to_le_bytes());
+            tables.extend_from_slice(&0u64.to_le_bytes());
+            for rc in &row_counts {
+                tables.extend_from_slice(&rc.to_le_bytes());
+            }
+            // 0x02 TypeDef: flags(4) + name(2) + ns(2) + extends(2) + field(2) + method(2)
+            for &(ns_off, nm_off, ml) in &td_offs {
+                tables.extend_from_slice(&0u32.to_le_bytes());
+                tables.extend_from_slice(&nm_off.to_le_bytes());
+                tables.extend_from_slice(&ns_off.to_le_bytes());
+                tables.extend_from_slice(&0u16.to_le_bytes());
+                tables.extend_from_slice(&1u16.to_le_bytes());
+                tables.extend_from_slice(&ml.to_le_bytes());
+            }
+            if include_method_ptr {
+                for r in 1..=(method_count as u16) {
+                    tables.extend_from_slice(&r.to_le_bytes());
+                }
+            }
+            // 0x06 MethodDef: rva(4) + implflags(2) + flags(2) + name(2) + sig(2) + paramlist(2) = 14 bytes
+            for _ in 0..method_count {
+                tables.extend_from_slice(&[0u8; 14]);
+            }
+            // 0x0c CustomAttribute: parent(2) + type(CustomAttributeType: MethodDef=2)(2) + value(2)
+            for &(mrid, boff) in &ca_offs {
+                let ca_type = (mrid << 3) | 2;
+                tables.extend_from_slice(&0u16.to_le_bytes());
+                tables.extend_from_slice(&ca_type.to_le_bytes());
+                tables.extend_from_slice(&boff.to_le_bytes());
+            }
+            while !tables.len().is_multiple_of(4) {
+                tables.push(0);
+            }
+            while !strings.len().is_multiple_of(4) {
+                strings.push(0);
+            }
+            while !blobs.len().is_multiple_of(4) {
+                blobs.push(0);
+            }
+
+            let ver = b"v4.0.30319\0\0";
+            let mut meta = Vec::new();
+            meta.extend_from_slice(b"BSJB");
+            meta.extend_from_slice(&1u16.to_le_bytes());
+            meta.extend_from_slice(&1u16.to_le_bytes());
+            meta.extend_from_slice(&0u32.to_le_bytes());
+            meta.extend_from_slice(&(ver.len() as u32).to_le_bytes());
+            meta.extend_from_slice(ver);
+            meta.extend_from_slice(&0u16.to_le_bytes());
+            meta.extend_from_slice(&3u16.to_le_bytes());
+
+            let header_end = meta.len() + (8 + 4) + (8 + 12) + (8 + 8);
+            let tables_off = header_end as u32;
+            let strings_off = tables_off + tables.len() as u32;
+            let blobs_off = strings_off + strings.len() as u32;
+            meta.extend_from_slice(&tables_off.to_le_bytes());
+            meta.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+            meta.extend_from_slice(b"#~\0\0");
+            meta.extend_from_slice(&strings_off.to_le_bytes());
+            meta.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            meta.extend_from_slice(b"#Strings\0\0\0\0");
+            meta.extend_from_slice(&blobs_off.to_le_bytes());
+            meta.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+            meta.extend_from_slice(b"#Blob\0\0\0");
+            meta.extend_from_slice(&tables);
+            meta.extend_from_slice(&strings);
+            meta.extend_from_slice(&blobs);
+
+            let mut pe = vec![0u8; 0x200];
+            pe[0..2].copy_from_slice(b"MZ");
+            pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+            pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+            pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+            pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+            let opt = 0x98;
+            pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+            let cli_rva: u32 = 0x2000;
+            let dirs = opt + 112;
+            pe[dirs - 4..dirs].copy_from_slice(&16u32.to_le_bytes());
+            pe[dirs + 14 * 8..dirs + 14 * 8 + 4].copy_from_slice(&cli_rva.to_le_bytes());
+            pe[dirs + 14 * 8 + 4..dirs + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
+
+            let sec = opt + 240;
+            let sec_size = (72 + meta.len()) as u32;
+            pe[sec..sec + 5].copy_from_slice(b".text");
+            pe[sec + 8..sec + 12].copy_from_slice(&sec_size.to_le_bytes());
+            pe[sec + 12..sec + 16].copy_from_slice(&cli_rva.to_le_bytes());
+            pe[sec + 16..sec + 20].copy_from_slice(&sec_size.to_le_bytes());
+            pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+
+            let mut cli = [0u8; 72];
+            cli[0..4].copy_from_slice(&72u32.to_le_bytes());
+            cli[8..12].copy_from_slice(&(cli_rva + 72).to_le_bytes());
+            cli[12..16].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+            pe.extend_from_slice(&cli);
+            pe.extend_from_slice(&meta);
+            pe
+        }
+
+        // Empty `<Module>` and `EmptyBefore` both share MethodList=1 with `TypeConverterAttribute`
+        // (owns MethodDef 1), `EmptyMid` shares MethodList=2 with `DebuggerTypeProxyAttribute`
+        // (owns MethodDef 2), and `RuntimeAttr` owns MethodDef 3 followed by `EmptyAfter` (MethodList=4).
+        let typedefs = [
+            ("", "<Module>", 1),
+            ("System", "EmptyBefore", 1),
+            ("System.ComponentModel", "TypeConverterAttribute", 1),
+            ("System", "EmptyMid", 2),
+            ("System.Diagnostics", "DebuggerTypeProxyAttribute", 2),
+            ("UnityEngine", "RequireComponent", 3),
+            ("System", "EmptyAfter", 4),
+        ];
+        let ca_rows = [
+            (1, "System.Xml.XConv, System.DeferredTarget"),
+            (2, "System.DbgProxy, System.NonRuntimeTarget"),
+            (3, "UnityEngine.AudioSource, System.RuntimeTarget"),
+        ];
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_methoddef_ca_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. Without MethodPtr: MethodDef binary search classifies all 3 attributes accurately.
+        let p_normal = dir.join("System.ComponentModel.Primitives.dll");
+        fs::write(
+            &p_normal,
+            build_methoddef_ca_dll(&typedefs, 3, false, &ca_rows),
+        )
+        .unwrap();
+        let parsed = parse_assembly_metadata_from_file(&p_normal, true).expect("parse normal");
+        assert!(
+            parsed
+                .meta
+                .custom_attr_asm_refs
+                .contains("system.runtimetarget"),
+            "runtime MethodDef attribute target must be recorded immediately"
+        );
+        assert!(
+            !parsed
+                .meta
+                .custom_attr_asm_refs
+                .contains("system.nonruntimetarget"),
+            "DebuggerTypeProxyAttribute via MethodDef must be skipped even with empty preceding TypeDefs"
+        );
+        assert!(
+            !parsed
+                .meta
+                .custom_attr_asm_refs
+                .contains("system.deferredtarget"),
+            "BCL TypeConverterAttribute via MethodDef must be deferred"
+        );
+        assert!(
+            parsed
+                .deferred_type_converter
+                .asm_refs
+                .contains("system.deferredtarget"),
+            "deferred TypeConverterAttribute target must be recorded for later activation"
+        );
+
+        // 2. With MethodPtr (`0x05`) present: binary search is bypassed conservatively so all
+        //    attributes are treated as runtime (never falsely skipped).
+        let p_mptr = dir.join("System.MethodPtrTest.dll");
+        fs::write(
+            &p_mptr,
+            build_methoddef_ca_dll(&typedefs, 3, true, &ca_rows),
+        )
+        .unwrap();
+        let parsed_mptr =
+            parse_assembly_metadata_from_file(&p_mptr, true).expect("parse with MethodPtr");
+        assert!(
+            parsed_mptr
+                .meta
+                .custom_attr_asm_refs
+                .contains("system.deferredtarget")
+        );
+        assert!(
+            parsed_mptr
+                .meta
+                .custom_attr_asm_refs
+                .contains("system.nonruntimetarget")
+        );
+        assert!(
+            parsed_mptr
+                .meta
+                .custom_attr_asm_refs
+                .contains("system.runtimetarget")
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
