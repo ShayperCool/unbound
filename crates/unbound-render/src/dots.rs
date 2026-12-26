@@ -91,6 +91,18 @@ impl DotsLayout {
         overrides: &[(PropName, PropertyValue)],
         out: &mut [u8],
     ) {
+        self.write_metadata_in_binding_to(binding_offset, binding_size, overrides, out);
+    }
+
+    /// Like [`Self::write_metadata_in_binding`], writing into any [`ByteWriter`] (CPU slice or
+    /// mapped GPU staging buffer).
+    pub(crate) fn write_metadata_in_binding_to<W: ByteWriter + ?Sized>(
+        &self,
+        binding_offset: u32,
+        binding_size: u32,
+        overrides: &[(PropName, PropertyValue)],
+        out: &mut W,
+    ) {
         if self.metadata.is_empty() {
             return;
         }
@@ -98,9 +110,7 @@ impl DotsLayout {
         for &(offset, _) in &self.metadata {
             if offset >= binding_offset && offset + 4 <= end {
                 let local = (offset - binding_offset) as usize;
-                if let Some(slot) = out.get_mut(local..local + 4) {
-                    slot.copy_from_slice(&[0u8; 4]);
-                }
+                out.write_at(local, &[0u8; 4]);
             }
         }
         for (name, value) in overrides {
@@ -111,9 +121,7 @@ impl DotsLayout {
                 for &offset in offsets {
                     if offset >= binding_offset && offset + 4 <= end {
                         let local = (offset - binding_offset) as usize;
-                        if let Some(slot) = out.get_mut(local..local + 4) {
-                            slot.copy_from_slice(&bytes);
-                        }
+                        out.write_at(local, &bytes);
                     }
                 }
             }

@@ -1029,6 +1029,11 @@ impl UnityRenderer {
         if overrides.is_empty() {
             return DrawPropertySummary::default();
         }
+        // Small MPBs (1-2 properties, e.g. a per-object _BaseColor or _MainTex override) are
+        // cheaper to scan inline than to hash, insert, and later clear in `prop_summaries`.
+        if overrides.len() <= 2 {
+            return scan_draw_properties(overrides);
+        }
         if let Some(prop_key) = props_range {
             if let Some((k, summary)) = self.batch.last_prop_summary
                 && k == prop_key

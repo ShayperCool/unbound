@@ -537,43 +537,119 @@ pub(super) fn write_dynamic_list<W: ByteWriter + ?Sized>(
     out: &mut W,
 ) {
     let needs_strip = strip_overrides && !values.overrides.is_empty();
+    let out_len = out.byte_len();
+    let mut cached_mv: Option<Mat> = None;
     for entry in dynamics {
         let i = entry.index as usize;
         let u = &program.uniforms[i];
-        let u_name = layout.uniform_names[i];
-        let tex_base = layout.uniform_tex_base[i];
         let local = entry.local_offset as usize;
         let val = match entry.shared {
-            Shared::Builtin(which) => builtin_value(
-                which,
-                u_name,
-                tex_base,
-                values,
-                &layout.texture_names,
-                Some(cam),
-            ),
-            Shared::Global => global_value(entry.global_slot.find(
-                values.globals,
-                values.globals_index,
-                u_name,
-            ))
-            .or_else(|| {
-                if needs_strip {
-                    let shared = DrawValues {
-                        overrides: &[],
-                        ..*values
-                    };
-                    derived_value(u_name.as_str(), tex_base, &shared, &layout.texture_names)
-                } else {
-                    derived_value(u_name.as_str(), tex_base, values, &layout.texture_names)
+            Shared::Builtin(which) => {
+                // Fast inline path for hot per-draw float 4x4 matrices and RenderingLayer: avoids
+                // 28-arm `builtin_value()` + 68-byte `Option<Value>` + `write_value_at` dispatch
+                // and shares `mul(view, model)` across ModelView / TransposeModelView /
+                // InvTransModelView within the same binding.
+                if u.scalar == Scalar::Float
+                    && u.rows == 4
+                    && u.columns == 4
+                    && local + 64 <= out_len
+                {
+                    match which {
+                        Builtin::ObjectToWorld => {
+                            out.write_at(local, bytemuck::cast_slice(values.model));
+                            continue;
+                        }
+                        Builtin::WorldToObject => {
+                            let m = if values.instance_empty {
+                                [0.0; 16]
+                            } else if values.gizmo_draw {
+                                transpose(values.model)
+                            } else {
+                                inverse(values.model)
+                            };
+                            out.write_at(local, bytemuck::cast_slice(&m));
+                            continue;
+                        }
+                        Builtin::ModelView => {
+                            let mv =
+                                *cached_mv.get_or_insert_with(|| mul(values.view, values.model));
+                            out.write_at(local, bytemuck::cast_slice(&mv));
+                            continue;
+                        }
+                        Builtin::TransposeModelView => {
+                            let mv =
+                                *cached_mv.get_or_insert_with(|| mul(values.view, values.model));
+                            let t = transpose(&mv);
+                            out.write_at(local, bytemuck::cast_slice(&t));
+                            continue;
+                        }
+                        Builtin::InvTransModelView => {
+                            let m = if values.gizmo_draw {
+                                mul(&cam.view_inv_t, values.model)
+                            } else {
+                                let mv = *cached_mv
+                                    .get_or_insert_with(|| mul(values.view, values.model));
+                                transpose(&inverse(&mv))
+                            };
+                            out.write_at(local, bytemuck::cast_slice(&m));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                } else if which == Builtin::RenderingLayer
+                    && u.scalar == Scalar::Float
+                    && u.columns == 1
+                    && (1..=4).contains(&u.rows)
+                {
+                    let n = u.rows as usize;
+                    if local + n * 4 <= out_len {
+                        let v = [
+                            f32::from_bits(values.default_rendering_layer),
+                            0.0,
+                            0.0,
+                            0.0,
+                        ];
+                        out.write_at(local, bytemuck::cast_slice(&v[..n]));
+                        continue;
+                    }
                 }
-            }),
+                builtin_value(
+                    which,
+                    layout.uniform_names[i],
+                    layout.uniform_tex_base[i],
+                    values,
+                    &layout.texture_names,
+                    Some(cam),
+                )
+            }
+            Shared::Global => {
+                let u_name = layout.uniform_names[i];
+                let tex_base = layout.uniform_tex_base[i];
+                global_value(
+                    entry
+                        .global_slot
+                        .find(values.globals, values.globals_index, u_name),
+                )
+                .or_else(|| {
+                    if needs_strip {
+                        let shared = DrawValues {
+                            overrides: &[],
+                            ..*values
+                        };
+                        derived_value(u_name.as_str(), tex_base, &shared, &layout.texture_names)
+                    } else {
+                        derived_value(u_name.as_str(), tex_base, values, &layout.texture_names)
+                    }
+                })
+            }
             Shared::GlobalOnly => global_value(entry.global_slot.find(
                 values.globals,
                 values.globals_index,
-                u_name,
+                layout.uniform_names[i],
             )),
             Shared::Draw => {
+                let u_name = layout.uniform_names[i];
+                let tex_base = layout.uniform_tex_base[i];
                 if needs_strip {
                     let shared = DrawValues {
                         overrides: &[],
@@ -793,7 +869,6 @@ pub(super) fn push_program_uniforms_with_hints(
     let mut offsets = [0u32; MAX_UNIFORM_BINDINGS];
     let mut sink = UniformSink::new(
         caches.mapped_active.as_mut(),
-        &mut caches.draw_scratch,
         &mut caches.data,
         caches.fallback_dst_offset,
     );
@@ -1058,8 +1133,8 @@ pub(super) fn push_program_uniforms_with_hints(
             }
             let at = sink.append_zeroes(alloc);
             {
-                let out = sink.binding_mut(at, bp.size as usize);
-                dots.write_metadata_in_binding(bp.offset, bp.size, values.overrides, out);
+                let mut out = sink.binding_mut(at, bp.size as usize);
+                dots.write_metadata_in_binding_to(bp.offset, bp.size, values.overrides, &mut out);
             }
             caches.shared_dots_metadata.insert(mkey, at);
             caches.last_dots_metadata = Some((mkey, at));
@@ -1430,7 +1505,7 @@ pub(super) fn push_program_uniforms_with_hints(
         if (shared_mask | templated_mask) & bit != 0 || bp.arrays.is_empty() {
             continue;
         }
-        let out = sink.binding_mut(offsets[k], bp.size as usize);
+        let mut out = sink.binding_mut(offsets[k], bp.size as usize);
         for &i in &bp.arrays {
             let u = &program.uniforms[i as usize];
             let u_name = layout.uniform_names[i as usize];
@@ -1447,7 +1522,7 @@ pub(super) fn push_program_uniforms_with_hints(
                     layout.uniform_local_offset[i as usize] as usize,
                     *components,
                     data,
-                    out,
+                    &mut out,
                 );
             }
         }
@@ -1467,18 +1542,27 @@ pub(super) fn push_program_uniforms_with_hints(
                 if shared_mask & bit != 0 {
                     continue;
                 }
-                let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                let mut out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                 if templated_mask & bit == 0 {
                     let shared_dyn = &block.binding_shared_dynamic[k];
                     if !shared_dyn.is_empty() {
                         write_dynamic_list(
-                            program, plan, layout, shared_dyn, values, true, cam, out,
+                            program, plan, layout, shared_dyn, values, true, cam, &mut out,
                         );
                     }
                 }
                 let per_draw_dyn = &block.binding_per_draw_dynamic[k];
                 if !per_draw_dyn.is_empty() {
-                    write_dynamic_list(program, plan, layout, per_draw_dyn, values, true, cam, out);
+                    write_dynamic_list(
+                        program,
+                        plan,
+                        layout,
+                        per_draw_dyn,
+                        values,
+                        true,
+                        cam,
+                        &mut out,
+                    );
                     if templated_mask & bit != 0 && cb_present_mask & bit != 0 {
                         templated_cb_dirty |= bit;
                     }
@@ -1499,7 +1583,8 @@ pub(super) fn push_program_uniforms_with_hints(
                     };
                     if shared_mask & bit == 0 {
                         let local = layout.uniform_local_offset[i as usize] as usize;
-                        let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                        let mut out =
+                            sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                         write_uniform_at(
                             program,
                             plan,
@@ -1509,7 +1594,7 @@ pub(super) fn push_program_uniforms_with_hints(
                             i as usize,
                             local,
                             values,
-                            out,
+                            &mut out,
                         );
                         return bit;
                     }
@@ -1547,8 +1632,8 @@ pub(super) fn push_program_uniforms_with_hints(
                     {
                         continue;
                     }
-                    let out = sink.binding_mut(offsets[k], bp.size as usize);
-                    write_binding_blocks(program, &layout.block_names, bp, values, out);
+                    let mut out = sink.binding_mut(offsets[k], bp.size as usize);
+                    write_binding_blocks(program, &layout.block_names, bp, values, &mut out);
                 }
             }
             if !caches.override_scratch.is_empty() {
@@ -1567,7 +1652,8 @@ pub(super) fn push_program_uniforms_with_hints(
                         }
                         let u = &program.uniforms[i];
                         let local = layout.uniform_local_offset[i] as usize;
-                        let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                        let mut out =
+                            sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                         let value = &values.overrides[idx as usize].1;
                         let direct = match (plan[i], value) {
                             (Source::Named, PropertyValue::Float(f)) => {
@@ -1602,7 +1688,7 @@ pub(super) fn push_program_uniforms_with_hints(
                             _ => None,
                         };
                         if let Some(val) = direct {
-                            write_value_at(u, local, &val, out);
+                            write_value_at(u, local, &val, &mut out);
                         } else {
                             write_uniform_at(
                                 program,
@@ -1613,7 +1699,7 @@ pub(super) fn push_program_uniforms_with_hints(
                                 i,
                                 local,
                                 values,
-                                out,
+                                &mut out,
                             );
                         }
                     }
@@ -1624,7 +1710,7 @@ pub(super) fn push_program_uniforms_with_hints(
                             let k = layout.uniform_binding[i] as usize;
                             if shared_mask & (1 << k) == 0 {
                                 let local = layout.uniform_local_offset[i] as usize;
-                                let out =
+                                let mut out =
                                     sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                                 write_uniform_at(
                                     program,
@@ -1635,7 +1721,7 @@ pub(super) fn push_program_uniforms_with_hints(
                                     i,
                                     local,
                                     values,
-                                    out,
+                                    &mut out,
                                 );
                             }
                         }
@@ -1659,7 +1745,7 @@ pub(super) fn push_program_uniforms_with_hints(
                     continue;
                 }
                 let local = layout.uniform_local_offset[i] as usize;
-                let out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
+                let mut out = sink.binding_mut(offsets[k], layout.bindings[k].size as usize);
                 write_uniform_at(
                     program,
                     plan,
@@ -1669,7 +1755,7 @@ pub(super) fn push_program_uniforms_with_hints(
                     i,
                     local,
                     values,
-                    out,
+                    &mut out,
                 );
             }
             if has_constant_buffers {
@@ -1677,8 +1763,8 @@ pub(super) fn push_program_uniforms_with_hints(
                     if shared_mask & (1 << k) != 0 {
                         continue;
                     }
-                    let out = sink.binding_mut(offsets[k], bp.size as usize);
-                    write_binding_blocks(program, &layout.block_names, bp, values, out);
+                    let mut out = sink.binding_mut(offsets[k], bp.size as usize);
+                    write_binding_blocks(program, &layout.block_names, bp, values, &mut out);
                 }
             }
         }
@@ -1708,8 +1794,8 @@ pub(super) fn push_program_uniforms_with_hints(
         let bk = key.binding as usize;
         let bp = &layout.bindings[bk];
         {
-            let out = sink.binding_mut(at, bp.size as usize);
-            dots.write_metadata_in_binding(bp.offset, bp.size, values.overrides, out);
+            let mut out = sink.binding_mut(at, bp.size as usize);
+            dots.write_metadata_in_binding_to(bp.offset, bp.size, values.overrides, &mut out);
         }
         let dkey = (key, p_start, p_len);
         caches.shared_dots_identity_bindings.insert(dkey, at);

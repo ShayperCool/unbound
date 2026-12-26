@@ -215,13 +215,42 @@ pub struct CompiledUpload {
     pub has_fallback: bool,
 }
 
-/// Write cursor over a per-draw L1-cached staging buffer (flushed once via a single sequential
-/// copy into mapped write-combined GPU staging memory on drop) or directly over the fallback CPU
-/// `Vec<u8>`.
+/// Borrowed write slice into either a mapped GPU staging chunk or the fallback CPU uniform `Vec`.
+enum SinkSlice<'a> {
+    Mapped(wgpu::WriteOnly<'a, [u8]>),
+    Fallback(&'a mut [u8]),
+}
+
+impl crate::dots::ByteWriter for SinkSlice<'_> {
+    #[inline]
+    fn byte_len(&self) -> usize {
+        match self {
+            SinkSlice::Mapped(w) => w.len(),
+            SinkSlice::Fallback(s) => s.len(),
+        }
+    }
+
+    #[inline]
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) {
+        match self {
+            SinkSlice::Mapped(w) => w.write_at(offset, bytes),
+            SinkSlice::Fallback(s) => s.write_at(offset, bytes),
+        }
+    }
+
+    #[inline]
+    fn fill_zero(&mut self, offset: usize, len: usize) {
+        match self {
+            SinkSlice::Mapped(w) => w.fill_zero(offset, len),
+            SinkSlice::Fallback(s) => s.fill_zero(offset, len),
+        }
+    }
+}
+
+/// Write cursor directly over the active mapped GPU staging chunk (zero intermediate scratch copy)
+/// or the fallback CPU `Vec<u8>`.
 struct UniformSink<'a> {
     mapped: Option<&'a mut ActiveMappedChunk>,
-    scratch: &'a mut Vec<u8>,
-    scratch_base: u64,
     data: &'a mut Vec<u8>,
     fallback_dst_offset: u64,
 }
@@ -230,18 +259,11 @@ impl<'a> UniformSink<'a> {
     #[inline]
     fn new(
         mapped: Option<&'a mut ActiveMappedChunk>,
-        scratch: &'a mut Vec<u8>,
         data: &'a mut Vec<u8>,
         fallback_dst_offset: u64,
     ) -> Self {
-        scratch.clear();
-        let scratch_base = mapped
-            .as_ref()
-            .map_or(0, |active| active.dst_offset + active.written as u64);
         Self {
             mapped,
-            scratch,
-            scratch_base,
             data,
             fallback_dst_offset,
         }
@@ -249,10 +271,17 @@ impl<'a> UniformSink<'a> {
 
     #[inline]
     fn append_zeroes(&mut self, alloc: usize) -> u32 {
-        if self.mapped.is_some() {
-            let at = self.scratch_base + self.scratch.len() as u64;
-            self.scratch.resize(self.scratch.len() + alloc, 0);
-            return at as u32;
+        if let Some(active) = self.mapped.as_mut() {
+            let start = active.written;
+            let at = (active.dst_offset + start as u64) as u32;
+            active
+                .view
+                .as_mut()
+                .expect("active mapped view")
+                .slice(start..start + alloc)
+                .fill(0);
+            active.written = start + alloc;
+            return at;
         }
         let at = self.fallback_dst_offset + self.data.len() as u64;
         self.data.resize(self.data.len() + alloc, 0);
@@ -261,10 +290,18 @@ impl<'a> UniformSink<'a> {
 
     #[inline]
     fn append_slice(&mut self, src: &[u8]) -> u32 {
-        if self.mapped.is_some() {
-            let at = self.scratch_base + self.scratch.len() as u64;
-            self.scratch.extend_from_slice(src);
-            return at as u32;
+        if let Some(active) = self.mapped.as_mut() {
+            let start = active.written;
+            let len = src.len();
+            let at = (active.dst_offset + start as u64) as u32;
+            active
+                .view
+                .as_mut()
+                .expect("active mapped view")
+                .slice(start..start + len)
+                .copy_from_slice(src);
+            active.written = start + len;
+            return at;
         }
         let at = self.fallback_dst_offset + self.data.len() as u64;
         self.data.extend_from_slice(src);
@@ -273,14 +310,17 @@ impl<'a> UniformSink<'a> {
 
     #[inline]
     fn append_slice_padded(&mut self, src: &[u8], alloc: usize) -> u32 {
-        if self.mapped.is_some() {
-            let at = self.scratch_base + self.scratch.len() as u64;
-            let start = self.scratch.len();
-            self.scratch.extend_from_slice(src);
-            if alloc > src.len() {
-                self.scratch.resize(start + alloc, 0);
+        if let Some(active) = self.mapped.as_mut() {
+            let start = active.written;
+            let len = src.len();
+            let at = (active.dst_offset + start as u64) as u32;
+            let view = active.view.as_mut().expect("active mapped view");
+            view.slice(start..start + len).copy_from_slice(src);
+            if alloc > len {
+                view.slice(start + len..start + alloc).fill(0);
             }
-            return at as u32;
+            active.written = start + alloc;
+            return at;
         }
         let at = self.fallback_dst_offset + self.data.len() as u64;
         let start = self.data.len();
@@ -292,32 +332,19 @@ impl<'a> UniformSink<'a> {
     }
 
     #[inline]
-    fn binding_mut(&mut self, global_offset: u32, len: usize) -> &mut [u8] {
-        if self.mapped.is_some() {
-            let local = (u64::from(global_offset) - self.scratch_base) as usize;
-            &mut self.scratch[local..local + len]
+    fn binding_mut(&mut self, global_offset: u32, len: usize) -> SinkSlice<'_> {
+        if let Some(active) = self.mapped.as_mut() {
+            let local = (u64::from(global_offset) - active.dst_offset) as usize;
+            SinkSlice::Mapped(
+                active
+                    .view
+                    .as_mut()
+                    .expect("active mapped view")
+                    .slice(local..local + len),
+            )
         } else {
             let local = (u64::from(global_offset) - self.fallback_dst_offset) as usize;
-            &mut self.data[local..local + len]
-        }
-    }
-}
-
-impl Drop for UniformSink<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if let Some(active) = self.mapped.as_mut()
-            && !self.scratch.is_empty()
-        {
-            let start = active.written;
-            let len = self.scratch.len();
-            active
-                .view
-                .as_mut()
-                .expect("active mapped view")
-                .slice(start..start + len)
-                .copy_from_slice(self.scratch);
-            active.written += len;
+            SinkSlice::Fallback(&mut self.data[local..local + len])
         }
     }
 }
@@ -363,9 +390,6 @@ pub(super) struct DotsFastDrawEntry {
 struct UniformCaches {
     /// Fallback/test CPU uniform bytes for the current submission.
     data: Vec<u8>,
-    /// Reusable L1-cached staging buffer for one draw's uniforms before a single sequential copy
-    /// into write-combined mapped GPU staging memory.
-    draw_scratch: Vec<u8>,
     /// Active mapped GPU staging chunk when streaming uniforms directly to staging memory.
     mapped_active: Option<ActiveMappedChunk>,
     /// Completed mapped staging chunks from rollovers in the current submission.
