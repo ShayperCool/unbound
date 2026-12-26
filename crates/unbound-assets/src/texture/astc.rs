@@ -165,6 +165,10 @@ const FAST_STRIP_BLOCK_ROWS: usize = 8;
 pub(super) fn compress(rgba: &[u8], width: u32, height: u32, format: BlockFormat) -> Vec<u8> {
     let (w, h) = (width.max(1) as usize, height.max(1) as usize);
     let side = format.footprint() as usize;
+    assert!(
+        side <= 8,
+        "fast ISPC ASTC supports block footprints up to 8x8, got {side}x{side}"
+    );
     let bw = w.div_ceil(side);
     let bh = h.div_ceil(side);
     let pw = bw * side;

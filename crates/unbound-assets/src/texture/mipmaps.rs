@@ -539,6 +539,7 @@ fn linear_to_srgb_u8_with_lut(v: f32, lut: &[(u8, u32); SRGB_LUT_LEN]) -> u8 {
     base + u8::from(bits >= thresh)
 }
 
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn linear_to_srgb_u8(v: f32) -> u8 {
     linear_to_srgb_u8_with_lut(v, linear_to_srgb_u8_lut())
@@ -1364,6 +1365,391 @@ mod tests {
             }
             for (g, e) in got.iter().zip(&expected) {
                 assert_eq!(g.map(f32::to_bits), e.map(f32::to_bits), "top={top:?}");
+            }
+        }
+    }
+
+    fn pattern_rgba8(w: usize, h: usize) -> Vec<u8> {
+        (0..w * h)
+            .flat_map(|i| {
+                let x = i % w;
+                let y = i / w;
+                [
+                    ((x * 17 + y * 31 + 5) & 255) as u8,
+                    ((x * 29 ^ y * 13 + 11) & 255) as u8,
+                    ((x * 7 + y * 53 + 19) & 255) as u8,
+                    ((x * 3 + y * 41 + 7) & 255) as u8,
+                ]
+            })
+            .collect()
+    }
+
+    fn pattern_floats(w: usize, h: usize) -> Vec<[f32; 4]> {
+        pattern_rgba8(w, h)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| p.map(|v| v as f32 * INV_255))
+            .collect()
+    }
+
+    fn assert_levels_bit_exact(got: &[[f32; 4]], expected: &[[f32; 4]], label: &str) {
+        assert_eq!(got.len(), expected.len(), "{label}: length mismatch");
+        for (i, (g, e)) in got.iter().zip(expected).enumerate() {
+            assert_eq!(
+                g.map(f32::to_bits),
+                e.map(f32::to_bits),
+                "{label}: mismatch at texel {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn parallel_halve_box_is_bit_exact_with_scalar_reference() {
+        // 260x260 -> 130x130 = 16_900 >= PAR_TEXEL_THRESHOLD (16_384).
+        let (w, h) = (260usize, 260usize);
+        let (dw, dh) = (w / 2, h / 2);
+        let data = pattern_rgba8(w, h);
+        let mut cases: Vec<(&str, Level)> = vec![
+            (
+                "Bytes",
+                Level::from_bytes(
+                    w as u32,
+                    h as u32,
+                    data.clone(),
+                    TextureFormat::Rgba8,
+                    Top::Bytes,
+                ),
+            ),
+            (
+                "Srgb",
+                Level::from_bytes(
+                    w as u32,
+                    h as u32,
+                    data.clone(),
+                    TextureFormat::Rgba8,
+                    Top::Srgb,
+                ),
+            ),
+            (
+                "Unorm",
+                Level::from_bytes(w as u32, h as u32, data, TextureFormat::Rgba8, Top::Unorm),
+            ),
+            (
+                "Float",
+                Level::from_floats(w as u32, h as u32, pattern_floats(w, h)),
+            ),
+        ];
+        for (label, level) in cases.drain(..) {
+            let fast = halve_box(&level);
+            let LevelData::Float(got) = fast.data else {
+                panic!("expected float level");
+            };
+            let scale = 0.25 * level.scale;
+            let mut expected = Vec::with_capacity(dw * dh);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let at = |dx: usize, dy: usize| level.texel((2 * y + dy) * w + 2 * x + dx);
+                    let (p00, p10, p01, p11) = (at(0, 0), at(1, 0), at(0, 1), at(1, 1));
+                    expected.push(std::array::from_fn(|c| {
+                        (((p00[c] + p10[c]) + p01[c]) + p11[c]) * scale
+                    }));
+                }
+            }
+            assert_levels_bit_exact(&got, &expected, &format!("halve_box {label}"));
+        }
+    }
+
+    #[test]
+    fn parallel_and_edge_kaiser_are_bit_exact_with_scalar_reference() {
+        let weights = kaiser_weights();
+        let scalar_kaiser = |src: &Level| -> Vec<[f32; 4]> {
+            let (w, h) = (src.width as usize, src.height as usize);
+            let (dw, dh) = half_size(src);
+            let scale = src.scale;
+            let mut horiz = vec![[0f32; 4]; dw * h];
+            for j in 0..h {
+                for x in 0..dw {
+                    let mut acc = [0f32; 4];
+                    for k in 0..8 {
+                        let i = mirror(2 * x as isize - 3 + k as isize, w);
+                        let v = src.texel(j * w + i);
+                        for c in 0..4 {
+                            acc[c] += weights[k] * v[c] * scale;
+                        }
+                    }
+                    horiz[j * dw + x] = acc;
+                }
+            }
+            let mut out = vec![[0f32; 4]; dw * dh];
+            for y in 0..dh {
+                for x in 0..dw {
+                    let mut acc = [0f32; 4];
+                    for k in 0..8 {
+                        let j = mirror(2 * y as isize - 3 + k as isize, h);
+                        let v = horiz[j * dw + x];
+                        for c in 0..4 {
+                            acc[c] += weights[k] * v[c];
+                        }
+                    }
+                    out[y * dw + x] = acc;
+                }
+            }
+            out
+        };
+
+        // Edge widths exercising kaiser_horiz_row w < 8, w == 8, w == 10, plus parallel band path
+        // (260x260 -> 130x130 = 16_900 >= PAR_TEXEL_THRESHOLD and dh = 130 > BAND_ROWS = 32).
+        for &(w, h) in &[(6usize, 6usize), (8, 8), (10, 10), (260, 260)] {
+            let data = pattern_rgba8(w, h);
+            for top in [Top::Bytes, Top::Srgb, Top::Unorm] {
+                let src =
+                    Level::from_bytes(w as u32, h as u32, data.clone(), TextureFormat::Rgba8, top);
+                let LevelData::Float(got) = kaiser(&src).data else {
+                    panic!("expected float level");
+                };
+                let expected = scalar_kaiser(&src);
+                assert_levels_bit_exact(&got, &expected, &format!("kaiser {w}x{h} {top:?}"));
+            }
+            let fsrc = Level::from_floats(w as u32, h as u32, pattern_floats(w, h));
+            let LevelData::Float(got) = kaiser(&fsrc).data else {
+                panic!("expected float level");
+            };
+            let expected = scalar_kaiser(&fsrc);
+            assert_levels_bit_exact(&got, &expected, &format!("kaiser {w}x{h} Float"));
+        }
+    }
+
+    #[test]
+    fn parallel_bilinear_is_bit_exact_with_scalar_reference() {
+        // 257x259 -> 128x129 = 16_512 >= PAR_TEXEL_THRESHOLD (16_384).
+        let (w, h) = (257usize, 259usize);
+        let scalar_bilinear = |src: &Level| -> Vec<[f32; 4]> {
+            let (w, h) = (src.width as usize, src.height as usize);
+            let (dw, dh) = half_size(src);
+            let (x0, x_step) = fixed_steps(w, dw);
+            let (y0, y_step) = fixed_steps(h, dh);
+            const FRACTION: f32 = 1.0 / 65536.0;
+            let mut out = Vec::with_capacity(dw * dh);
+            for y in 0..dh {
+                let y_pos = y0.wrapping_add(y_step.wrapping_mul(y as u32));
+                let row = (y_pos >> 16) as usize;
+                let next_row = if row == h - 1 { row } else { row + 1 };
+                let ty = (y_pos & 0xffff) as f32 * FRACTION;
+                let one_minus_ty = 1.0 - ty;
+                for x in 0..dw {
+                    let x_pos = x0.wrapping_add(x_step.wrapping_mul(x as u32));
+                    let i = (x_pos >> 16) as usize;
+                    let j = if w <= 1 {
+                        i
+                    } else if x + 1 < dw || i + 1 < w {
+                        i + 1
+                    } else {
+                        i
+                    };
+                    let tx = (x_pos & 0xffff) as f32 * FRACTION;
+                    let one_minus_tx = 1.0 - tx;
+                    let sample = |r: usize, c: usize| {
+                        let t = src.texel(r * w + c);
+                        if src.bytes() {
+                            t.map(|v| v * src.scale)
+                        } else {
+                            t
+                        }
+                    };
+                    let (a0, b0) = (sample(row, i), sample(row, j));
+                    let (a1, b1) = (sample(next_row, i), sample(next_row, j));
+                    out.push(std::array::from_fn(|c| {
+                        let top = a0[c] * one_minus_tx + b0[c] * tx;
+                        let bot = a1[c] * one_minus_tx + b1[c] * tx;
+                        top * one_minus_ty + bot * ty
+                    }));
+                }
+            }
+            out
+        };
+
+        let data = pattern_rgba8(w, h);
+        for top in [Top::Bytes, Top::Srgb, Top::Unorm] {
+            let src =
+                Level::from_bytes(w as u32, h as u32, data.clone(), TextureFormat::Rgba8, top);
+            let LevelData::Float(got) = bilinear(&src).data else {
+                panic!("expected float level");
+            };
+            let expected = scalar_bilinear(&src);
+            assert_levels_bit_exact(&got, &expected, &format!("bilinear {top:?}"));
+        }
+        let fsrc = Level::from_floats(w as u32, h as u32, pattern_floats(w, h));
+        let LevelData::Float(got) = bilinear(&fsrc).data else {
+            panic!("expected float level");
+        };
+        let expected = scalar_bilinear(&fsrc);
+        assert_levels_bit_exact(&got, &expected, "bilinear Float");
+    }
+
+    #[test]
+    fn parallel_and_edge_normals_from_height_are_bit_exact_with_scalar_reference() {
+        let scalar_normals =
+            |level: &Level, height_scale: f32, sobel: bool, dxt5nm: bool| -> Vec<[f32; 4]> {
+                let (w, h) = (level.width as usize, level.height as usize);
+                let k = (w + h) as f32 * (10f32.powf(height_scale) * 0.01 + -0.01) / 3.0;
+                let heights: Vec<f32> = (0..w * h)
+                    .map(|i| {
+                        let t = level.texel(i);
+                        if level.bytes() {
+                            ((t[0] * level.scale + t[1] * level.scale) + t[2] * level.scale) * k
+                        } else {
+                            ((t[0] + t[1]) + t[2]) * k
+                        }
+                    })
+                    .collect();
+                let at = |x: isize, y: isize| {
+                    heights
+                        [y.rem_euclid(h as isize) as usize * w + x.rem_euclid(w as isize) as usize]
+                };
+                let mut out = Vec::with_capacity(w * h);
+                for y in 0..h as isize {
+                    for x in 0..w as isize {
+                        let (dx, dy) = if sobel {
+                            let (a, c) = (at(x - 1, y - 1), at(x - 1, y + 1));
+                            let (d, e) = (at(x + 1, y - 1), at(x + 1, y + 1));
+                            let left = ((at(x - 1, y) * -2.0 - a) - c) + d;
+                            let dx = ((at(x + 1, y) + at(x + 1, y)) + left) + e;
+                            let below = ((at(x, y - 1) * -2.0 - a) - d) + c;
+                            let dy = ((at(x, y + 1) + at(x, y + 1)) + below) + e;
+                            (dx, dy)
+                        } else {
+                            (
+                                at(x + 1, y) * 4.0 - at(x - 1, y) * 4.0,
+                                at(x, y + 1) * 4.0 - at(x, y - 1) * 4.0,
+                            )
+                        };
+                        let length = ((dy * dy + dx * dx) + 1.0).sqrt();
+                        let (nx, ny) = (-dx / length, -dy / length);
+                        let enc = |v: f32| (v + 1.0) * 0.5;
+                        out.push(if dxt5nm {
+                            [1.0, enc(ny), enc(ny), enc(nx)]
+                        } else {
+                            [enc(nx), enc(ny), enc(1.0 / length), 1.0]
+                        });
+                    }
+                }
+                out
+            };
+
+        // Edge widths w=1, w=2 plus parallel threshold 128x128 (16_384 texels).
+        for &(w, h) in &[(1usize, 5usize), (2, 5), (128, 128)] {
+            let data = pattern_rgba8(w, h);
+            for (sobel, dxt5nm) in [(true, false), (true, true), (false, false), (false, true)] {
+                let src = Level::from_bytes(
+                    w as u32,
+                    h as u32,
+                    data.clone(),
+                    TextureFormat::Rgba8,
+                    Top::Unorm,
+                );
+                let got = normals_from_height(&src, 0.25, sobel, dxt5nm);
+                let expected = scalar_normals(&src, 0.25, sobel, dxt5nm);
+                assert_levels_bit_exact(
+                    &got,
+                    &expected,
+                    &format!("normals {w}x{h} sobel={sobel} dxt5nm={dxt5nm}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_into_encode_is_bit_exact_with_scalar_reference() {
+        let (w, h) = (128usize, 128usize); // 16_384 == PAR_TEXEL_THRESHOLD
+        let data = pattern_rgba8(w, h);
+        let floats = pattern_floats(w, h);
+
+        let scalar_encode =
+            |texels: &[[f32; 4]], index: usize, format: TextureFormat, enc: &Encoding| -> Vec<u8> {
+                let fade_params = enc
+                    .fade
+                    .filter(|_| index > 0)
+                    .filter(|&(start, _)| index as i32 >= start)
+                    .map(|(start, end)| fade_factors(index as i32, start, end, enc));
+                let flip_green = enc.normal_map && enc.flip_green;
+                let dxt5nm = enc.normal_map && enc.dxt5nm;
+                let mut out = Vec::new();
+                for &t0 in texels {
+                    let mut t = t0;
+                    if flip_green {
+                        t[1] = 1.0 - t[1];
+                    }
+                    if enc.srgb {
+                        for c in 0..3 {
+                            t[c] = linear_to_gamma(t[c]);
+                        }
+                    }
+                    if dxt5nm {
+                        t = [1.0, t[1], t[1], t[0]];
+                    }
+                    if let Some((is_dxt5nm, keep, half, blue, alpha)) = fade_params {
+                        apply_fade_texel(&mut t, is_dxt5nm, keep, half, blue, alpha);
+                    }
+                    match format {
+                        TextureFormat::Rgba8 => out.extend(t.map(|v| quantize((v * 255.0) as f64))),
+                        TextureFormat::Rgba32F => {
+                            for c in 0..4 {
+                                out.extend(t[c].to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                out
+            };
+
+        let encodings = [
+            Encoding {
+                srgb: true,
+                ..Encoding::default()
+            },
+            Encoding {
+                srgb: false,
+                normal_map: true,
+                flip_green: true,
+                dxt5nm: true,
+                fade: Some((1, 4)),
+                ..Encoding::default()
+            },
+            Encoding {
+                srgb: true,
+                fade: Some((1, 4)),
+                ..Encoding::default()
+            },
+        ];
+
+        for (ci, enc) in encodings.iter().enumerate() {
+            // Rgba8 input -> Rgba8 output (parallel in-place chunk path).
+            let top = if enc.srgb { Top::Srgb } else { Top::Unorm };
+            let decoded: Vec<[f32; 4]> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| decode_rgba8_texel(p, top))
+                .collect();
+            let got_u8 =
+                Level::from_bytes(w as u32, h as u32, data.clone(), TextureFormat::Rgba8, top)
+                    .into_encode(2, TextureFormat::Rgba8, enc);
+            assert_eq!(
+                got_u8,
+                scalar_encode(&decoded, 2, TextureFormat::Rgba8, enc),
+                "Rgba8 into_encode case {ci}"
+            );
+
+            // Float input -> Rgba8 & Rgba32F output (parallel zip-chunk path).
+            for fmt in [TextureFormat::Rgba8, TextureFormat::Rgba32F] {
+                let got_f =
+                    Level::from_floats(w as u32, h as u32, floats.clone()).into_encode(2, fmt, enc);
+                assert_eq!(
+                    got_f,
+                    scalar_encode(&floats, 2, fmt, enc),
+                    "Float into_encode case {ci} fmt={fmt:?}"
+                );
             }
         }
     }

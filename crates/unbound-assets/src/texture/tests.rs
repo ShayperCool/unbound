@@ -4514,6 +4514,26 @@ fn astc_fast_strip_encoder_is_deterministic_and_preserves_fidelity_and_controls(
     solid[corner..corner + 4].copy_from_slice(&[250, 10, 10, 255]);
     let perturbed = astc::compress(&solid, 128, 128, BlockFormat::Astc4x4);
     assert_ne!(solid_blocks, perturbed);
+    // An unperturbed block inside the non-uniform bottom strip (encoded by the full ISPC path)
+    // must decode to the exact same RGBA pixels as the uniform-strip single-block shortcut.
+    let bw = 128usize / 4;
+    let unperturbed_block_in_bottom_strip = (31 * bw) * 16;
+    assert_eq!(
+        astc::decode(
+            &perturbed[unperturbed_block_in_bottom_strip..unperturbed_block_in_bottom_strip + 16],
+            4,
+            4,
+            BlockFormat::Astc4x4,
+        ),
+        astc::decode(
+            &solid_blocks
+                [unperturbed_block_in_bottom_strip..unperturbed_block_in_bottom_strip + 16],
+            4,
+            4,
+            BlockFormat::Astc4x4,
+        ),
+        "uniform-strip single-block shortcut must decode identically to the full ISPC strip path"
+    );
     let perturbed_dec = astc::decode(&perturbed, 128, 128, BlockFormat::Astc4x4);
     assert!(perturbed_dec[corner] > 200);
     assert!(perturbed_dec[corner + 2] < 80);

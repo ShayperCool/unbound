@@ -92,7 +92,7 @@ fn contributors(
 ) -> Contributors {
     if upsampling(scale) {
         let radius = SUPPORT * scale;
-        let max_taps = (radius * 2.0).ceil() as usize + 2;
+        let max_taps = (SUPPORT * 2.0).ceil() as usize + 1;
         let mut spans = Vec::with_capacity(output);
         let mut weights = Vec::with_capacity(output * max_taps);
         for n in 0..output {
@@ -650,5 +650,29 @@ mod tests {
         // Degenerate 1x1 target.
         let one = mitchell(&src, 1, 1);
         assert_eq!(one.data.len(), 4);
+    }
+
+    #[test]
+    fn contributors_upsampling_capacity_is_linear_in_output() {
+        for &(input, output) in &[(1usize, 4096usize), (1, 16384), (3, 4096)] {
+            let scale = output as f32 / input as f32;
+            let got = contributors(Kernel::CubicBSpline, scale, 0.0, input, output);
+            assert!(
+                got.weights.capacity() <= output * 8,
+                "upsampling ({input}->{output}) over-allocated weights capacity {} (expected O(output))",
+                got.weights.capacity()
+            );
+            assert_eq!(got.spans.len(), output);
+            for (n, &(n0, n1, offset)) in got.spans.iter().enumerate() {
+                let count = (n1 - n0 + 1).max(0) as usize;
+                let sum: f32 = got.weights[offset as usize..offset as usize + count]
+                    .iter()
+                    .sum();
+                assert!(
+                    (sum - 1.0).abs() < 1e-5,
+                    "({input}->{output}) n={n} sum={sum}"
+                );
+            }
+        }
     }
 }
