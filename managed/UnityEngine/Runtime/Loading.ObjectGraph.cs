@@ -44,7 +44,7 @@ namespace Unbound.Runtime
             bool hasAnimator = false;
             bool hasRigidbody = false;
             YDocument sceneRoots = null;
-            var deleted = new Dictionary<long, Type>();
+            Dictionary<long, Type> deleted = null;
             Dictionary<long, List<long>> orderedComponents = null;
             // A built bundle keeps no prefab instances; nor do the scenes Play mode loads, whose
             // objects are plain objects (measured: tests/projects/editorcallbacks).
@@ -132,7 +132,7 @@ namespace Unbound.Runtime
                         }
                         if (kind == Kind.Scene && Application.IsPlayingRuntime && DisabledModules.Contains(type))
                         {
-                            deleted[doc.FileId] = type;
+                            (deleted ??= new Dictionary<long, Type>())[doc.FileId] = type;
                             continue;
                         }
                         Component c;
@@ -183,11 +183,19 @@ namespace Unbound.Runtime
             if (!ReferenceEquals(creation, documents)) RestoreDocumentOrder(documents, gameObjects, components, assets);
 
             // Components of disabled modules, reported in the order each GameObject lists them.
-            if (deleted.Count != 0)
+            if (deleted != null && deleted.Count != 0)
             {
                 foreach (var (_, doc) in gameObjects.Values)
-                    foreach (var reference in ComponentReferences(doc.Body))
-                        if (deleted.Remove(reference.FileId, out var type)) LogDeleted(type);
+                {
+                    if (doc.Body.Get("m_Component") is { Kind: YKind.Seq, Items: var compItems })
+                    {
+                        for (int i = 0; i < compItems.Length; i++)
+                        {
+                            var reference = compItems[i].Ref("component");
+                            if (deleted.Remove(reference.FileId, out var type)) LogDeleted(type);
+                        }
+                    }
+                }
                 foreach (var type in deleted.Values) LogDeleted(type);
             }
 
@@ -330,16 +338,22 @@ namespace Unbound.Runtime
                     if (components[i].Component is Rigidbody rb) rb.CaptureInactivePose();
 
             SetMainObject(file, kind, assets);
-            if (!deferScriptableCallbacks)
+            if (!deferScriptableCallbacks && assets.Count > 0)
             {
-                void Created()
+                bool hasSo = false;
+                for (int i = 0; i < assets.Count; i++)
+                    if (assets[i].Asset is ScriptableObject so && !so.m_Destroyed) { hasSo = true; break; }
+                if (hasSo)
                 {
-                    foreach (var (asset, _) in assets)
-                        if (asset is ScriptableObject so && !so.m_Destroyed) so.RunCreationCallbacks();
+                    void Created()
+                    {
+                        for (int i = 0; i < assets.Count; i++)
+                            if (assets[i].Asset is ScriptableObject so && !so.m_Destroyed) so.RunCreationCallbacks();
+                    }
+                    // An asset's own load: what its Awake and OnEnable mark dirty in it is no change.
+                    if (isAsset) EditorHooks.Current.RunAssetLoadCallbacks(file.Objects.Values, Created);
+                    else Created();
                 }
-                // An asset's own load: what its Awake and OnEnable mark dirty in it is no change.
-                if (isAsset) EditorHooks.Current.RunAssetLoadCallbacks(file.Objects.Values, Created);
-                else Created();
             }
             return file;
         }
@@ -430,8 +444,14 @@ namespace Unbound.Runtime
             long InstanceOf(long fileId) => byId.TryGetValue(fileId, out var d) && instanceOf.TryGetValue(d, out long i) ? i : 0;
             YDocument TransformOf(YDocument go)
             {
-                foreach (var reference in ComponentReferences(go.Body))
-                    if (byId.TryGetValue(reference.FileId, out var c) && (c.ClassId == 4 || c.ClassId == 224)) return c;
+                if (go.Body.Get("m_Component") is { Kind: YKind.Seq, Items: var compItems })
+                {
+                    for (int k = 0; k < compItems.Length; k++)
+                    {
+                        var reference = compItems[k].Ref("component");
+                        if (byId.TryGetValue(reference.FileId, out var c) && (c.ClassId == 4 || c.ClassId == 224)) return c;
+                    }
+                }
                 return null;
             }
 
@@ -454,15 +474,27 @@ namespace Unbound.Runtime
             {
                 if (!copied.Add(go)) return;
                 made.Add(go);
-                foreach (var reference in ComponentReferences(go.Body))
-                    if (byId.TryGetValue(reference.FileId, out var c) && instanceOf.TryGetValue(c, out long i) && i == instance && copied.Add(c))
-                        made.Add(c);
+                if (go.Body.Get("m_Component") is { Kind: YKind.Seq, Items: var compItems })
+                {
+                    for (int k = 0; k < compItems.Length; k++)
+                    {
+                        var reference = compItems[k].Ref("component");
+                        if (byId.TryGetValue(reference.FileId, out var c) && instanceOf.TryGetValue(c, out long i) && i == instance && copied.Add(c))
+                            made.Add(c);
+                    }
+                }
                 var transform = TransformOf(go);
                 if (transform == null) return;
-                foreach (var child in ChildReferences(transform.Body))
-                    if (byId.TryGetValue(child.FileId, out var ct) && byId.TryGetValue(OwnerOf(ct.Body).FileId, out var childGo)
-                        && instanceOf.TryGetValue(childGo, out long i) && i == instance)
-                        Visit(childGo, instance);
+                if (transform.Body.Get("m_Children") is { Kind: YKind.Seq, Items: var childItems })
+                {
+                    for (int k = 0; k < childItems.Length; k++)
+                    {
+                        var child = childItems[k].AsRef();
+                        if (byId.TryGetValue(child.FileId, out var ct) && byId.TryGetValue(OwnerOf(ct.Body).FileId, out var childGo)
+                            && instanceOf.TryGetValue(childGo, out long i) && i == instance)
+                            Visit(childGo, instance);
+                    }
+                }
             }
             foreach (var root in roots) Visit(root.Go, root.Instance);
             // An instance's objects the walk did not reach keep document order after it.
@@ -939,14 +971,18 @@ namespace Unbound.Runtime
                         instances[instance] = transform.m_GameObject;
                 }
                 var ordered = new List<GameObject>(roots.Count);
-                var seen = new HashSet<GameObject>();
-                foreach (var reference in RootReferences(sceneRoots.Body))
+                var seen = new HashSet<GameObject>(roots.Count, ReferenceEqualityComparer.Instance);
+                if (sceneRoots.Body.Get("m_Roots") is { Kind: YKind.Seq, Items: var srItems })
                 {
-                    GameObject root = null;
-                    if (file.Objects.TryGetValue(reference.FileId, out var obj) && obj is Transform transform && transform.m_Parent == null)
-                        root = transform.m_GameObject;
-                    else instances.TryGetValue(reference.FileId, out root);
-                    if (root != null && seen.Add(root)) ordered.Add(root);
+                    for (int i = 0; i < srItems.Length; i++)
+                    {
+                        var reference = srItems[i].AsRef();
+                        GameObject root = null;
+                        if (file.Objects.TryGetValue(reference.FileId, out var obj) && obj is Transform transform && transform.m_Parent == null)
+                            root = transform.m_GameObject;
+                        else instances.TryGetValue(reference.FileId, out root);
+                        if (root != null && seen.Add(root)) ordered.Add(root);
+                    }
                 }
                 foreach (var root in file.Roots)
                     if (seen.Add(root)) ordered.Add(root);

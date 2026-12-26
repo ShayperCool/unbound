@@ -118,10 +118,31 @@ namespace Unbound.Runtime
         /// tests/projects/scenesave; a fresh instance's order in memory is unmeasured).</summary>
         internal void OrderByTarget()
         {
-            var ordered = new List<(ObjectRef, string, string, ObjectRef)>(Stored.Count);
-            ordered.AddRange(System.Linq.Enumerable.OrderBy(Stored, m => m.Target.FileId));
-            Stored.Clear();
-            Stored.AddRange(ordered);
+            int count = Stored.Count;
+            if (count <= 1) return;
+            bool sorted = true;
+            for (int i = 1; i < count; i++)
+            {
+                if (Stored[i].Target.FileId < Stored[i - 1].Target.FileId)
+                {
+                    sorted = false;
+                    break;
+                }
+            }
+            if (sorted) return;
+            // Stable insertion sort (modification lists are typically small and nearly sorted).
+            for (int i = 1; i < count; i++)
+            {
+                var item = Stored[i];
+                long key = item.Target.FileId;
+                int j = i - 1;
+                while (j >= 0 && Stored[j].Target.FileId > key)
+                {
+                    Stored[j + 1] = Stored[j];
+                    j--;
+                }
+                Stored[j + 1] = item;
+            }
         }
 
         internal bool Modifies(string guid, long fileId, string path)

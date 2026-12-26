@@ -79,32 +79,40 @@ namespace Unbound.Runtime
             }
             AssetDatabaseRuntime.EnterPrefetchScope();
             bool inScope = true;
+            LoadedFile file;
             try
             {
-                var documents = ReadDocuments(scene);
-                if (EditorSession.InteractiveEditMode
-                    && EditorSession.PlayModeRamCacheEnabled
-                    && !string.IsNullOrEmpty(key)
-                    && !key.StartsWith("bundle:", StringComparison.Ordinal)
-                    && !key.StartsWith("meta:", StringComparison.Ordinal)
-                    && !key.StartsWith("raw:", StringComparison.Ordinal))
-                {
-                    EditorSession.SeedPlayModeRamCache(key, documents);
-                }
-                LoadPrepared(scene, documents, beforeAwake, onBuilt: () =>
-                {
-                    if (inScope)
-                    {
-                        AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
-                        prefetchGen = 0;
-                        inScope = false;
-                    }
-                });
+                // Keep the parsed YDocument tree scoped strictly to ReadAndBuildInto so it is
+                // dead on the stack and eligible for GC before ActivateRoots (Awake/OnEnable)
+                // allocates game runtime state.
+                file = ReadAndBuildInto(scene, key);
+                if (file == null) return;
+                AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
+                prefetchGen = 0;
+                inScope = false;
             }
             finally
             {
                 if (inScope) AssetDatabaseRuntime.ExitPrefetchScope(prefetchGen);
             }
+            FinishLoadPrepared(scene, file, beforeAwake);
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+        static LoadedFile ReadAndBuildInto(SceneData scene, string key)
+        {
+            var documents = ReadDocuments(scene);
+            if (documents == null) return null;
+            if (EditorSession.InteractiveEditMode
+                && EditorSession.PlayModeRamCacheEnabled
+                && !string.IsNullOrEmpty(key)
+                && !key.StartsWith("bundle:", StringComparison.Ordinal)
+                && !key.StartsWith("meta:", StringComparison.Ordinal)
+                && !key.StartsWith("raw:", StringComparison.Ordinal))
+            {
+                EditorSession.SeedPlayModeRamCache(key, documents);
+            }
+            return BuildPrepared(scene, documents);
         }
 
         internal static void LoadPrepared(SceneData scene, List<YDocument> documents, Action beforeAwake = null, Action onBuilt = null)
@@ -120,8 +128,15 @@ namespace Unbound.Runtime
             {
                 AssetDatabaseRuntime.ExitPrefetchScope(0);
             }
+            // Drop reference to the transient YAML document tree before onBuilt/Awake/OnEnable
+            // allocate runtime objects, lowering peak managed heap during scene boot.
+            documents = null;
             onBuilt?.Invoke();
+            FinishLoadPrepared(scene, file, beforeAwake);
+        }
 
+        static void FinishLoadPrepared(SceneData scene, LoadedFile file, Action beforeAwake)
+        {
             // 6000.0 RuntimeInitializeOnLoadMethod: the initial scene is loaded before
             // BeforeSceneLoad, but its scripts have not awakened. Runtime-created objects
             // now belong to that scene rather than an outgoing bootstrap scene.
@@ -200,8 +215,8 @@ namespace Unbound.Runtime
                 try { beforeAwake(); }
                 finally { foreach (var root in roots) root.m_AwaitingSceneAwake = false; }
             }
-            var active = new List<Component>();
-            foreach (var root in roots) CollectActive(root.m_Transform, active);
+            var active = new List<Component>(roots.Count * 2);
+            for (int i = 0; i < roots.Count; i++) CollectActive(roots[i].m_Transform, active);
             // Measured for Play-mode loads, whose prefab instances are copies (CreationOrder); an
             // Edit-mode open keeps its instances linked, with ids after the file's own, and keeps
             // the hierarchy order (unmeasured).

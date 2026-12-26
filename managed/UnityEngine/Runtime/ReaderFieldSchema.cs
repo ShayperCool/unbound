@@ -25,6 +25,7 @@ namespace Unbound.Runtime
         {
             s_Tables.Clear();
             s_Fields.Clear();
+            s_Tries.Clear();
         }
         static readonly ConcurrentDictionary<string, Regex> s_Patterns = new(StringComparer.Ordinal);
 
