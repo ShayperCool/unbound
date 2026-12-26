@@ -212,6 +212,7 @@ fn encode_fsb5_container(
     rate: u32,
     frames: usize,
     codec_id: u32,
+    extra_chunks: &[(u32, Vec<u8>)],
     data: &[u8],
 ) -> Vec<u8> {
     let rate_idx = RATES.iter().position(|&r| r == rate);
@@ -231,6 +232,7 @@ fn encode_fsb5_container(
     if rate_idx.is_none() {
         chunk_list.push((2, rate.to_le_bytes().to_vec()));
     }
+    chunk_list.extend_from_slice(extra_chunks);
     for (idx, (tag, body)) in chunk_list.iter().enumerate() {
         let has_next = u32::from(idx + 1 < chunk_list.len());
         let header = (tag << 25) | (((body.len() as u32) & 0xFF_FFFF) << 1) | has_next;
@@ -272,7 +274,7 @@ pub fn encode_pcm16(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> {
         let q = (clamped * 32767.0).round() as i16;
         data.extend_from_slice(&q.to_le_bytes());
     }
-    encode_fsb5_container(channels, rate, frames, 2, &data)
+    encode_fsb5_container(channels, rate, frames, 2, &[], &data)
 }
 
 /// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 IMA ADPCM bank
@@ -282,7 +284,7 @@ pub fn encode_ima_adpcm(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> 
     let channels = channels.clamp(1, 255);
     let frames = samples.len() / channels;
     if frames == 0 {
-        return encode_fsb5_container(channels, rate, 0, 7, &[]);
+        return encode_fsb5_container(channels, rate, 0, 7, &[], &[]);
     }
     let blocks = frames.div_ceil(64);
     let block_bytes = 36 * channels;
@@ -374,7 +376,106 @@ pub fn encode_ima_adpcm(channels: usize, rate: u32, samples: &[f32]) -> Vec<u8> 
         }
     }
 
-    encode_fsb5_container(channels, rate, frames, 7, &data)
+    encode_fsb5_container(channels, rate, frames, 7, &[], &data)
+}
+
+/// Encodes interleaved float samples (`[-1, 1]`) as a single-sound FSB5 v1 Vorbis bank (FMOD
+/// codec 15, setup header CRC32 in chunk 11, 16-bit length-prefixed raw libvorbis 1.3.7 packets),
+/// readable by [`parse`] and [`decode`]. Requires `rate >= 32_000` Hz (the range where
+/// [`find_headers`] matches libvorbis 1.3.7 setup CRCs).
+pub fn encode_vorbis(
+    channels: usize,
+    rate: u32,
+    unity_quality: f32,
+    samples: &[f32],
+) -> Result<Vec<u8>> {
+    if channels == 0 || channels > 8 {
+        bail!("unsupported FSB5 Vorbis channel count {channels}");
+    }
+    if !(32_000..=192_000).contains(&rate) {
+        bail!("FSB5 Vorbis encoding requires 32..=192 kHz sample rate (got {rate} Hz)");
+    }
+    let frames = samples.len() / channels;
+    if frames == 0 {
+        bail!("cannot encode empty FSB5 Vorbis clip");
+    }
+    // Quantize to hundredths so `find_headers` locates the matching libvorbis 1.3.7 setup CRC on
+    // its fast tenths/hundredths pass and caches it once per (channels, rate, crc).
+    let raw_q = crate::vorbis::unity_quality_to_libvorbis(unity_quality);
+    let quality = ((raw_q * 100.0).round() / 100.0).clamp(-0.1, 0.7);
+
+    let mut sanitized: Option<Vec<f32>> = None;
+    let slice = &samples[..frames * channels];
+    let ptr = if slice.iter().any(|s| !s.is_finite()) {
+        let clean: Vec<f32> = slice
+            .iter()
+            .map(|&s| {
+                if s.is_finite() {
+                    s.clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        sanitized = Some(clean);
+        sanitized.as_ref().unwrap().as_ptr()
+    } else {
+        slice.as_ptr()
+    };
+
+    let mut setup_ptr: *mut u8 = std::ptr::null_mut();
+    let mut setup_len: usize = 0;
+    let mut packets_ptr: *mut u8 = std::ptr::null_mut();
+    let mut packets_len: usize = 0;
+    let rc = unsafe {
+        uav_encode_fsb5_vorbis(
+            channels as std::ffi::c_int,
+            rate as std::ffi::c_long,
+            quality,
+            ptr,
+            frames,
+            &mut setup_ptr,
+            &mut setup_len,
+            &mut packets_ptr,
+            &mut packets_len,
+        )
+    };
+    drop(sanitized);
+    if rc != 0 || setup_ptr.is_null() || setup_len == 0 {
+        if !setup_ptr.is_null() {
+            unsafe { uav_free(setup_ptr.cast()) };
+        }
+        if !packets_ptr.is_null() {
+            unsafe { uav_free(packets_ptr.cast()) };
+        }
+        bail!("libvorbisenc FSB5 Vorbis failed for {channels} ch @ {rate} Hz (q={quality})");
+    }
+    let setup_bytes = unsafe { std::slice::from_raw_parts(setup_ptr, setup_len) };
+    let setup_crc = crc32fast::hash(setup_bytes);
+    let packet_bytes = if packets_ptr.is_null() || packets_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(packets_ptr, packets_len) }.to_vec()
+    };
+    unsafe {
+        uav_free(setup_ptr.cast());
+        if !packets_ptr.is_null() {
+            uav_free(packets_ptr.cast());
+        }
+    }
+
+    // FSB5 VORBISDATA chunk (type 11): 4-byte setup CRC32 + 4-byte seek table size (0).
+    let mut vorbis_chunk = Vec::with_capacity(8);
+    vorbis_chunk.extend_from_slice(&setup_crc.to_le_bytes());
+    vorbis_chunk.extend_from_slice(&0u32.to_le_bytes());
+    Ok(encode_fsb5_container(
+        channels,
+        rate,
+        frames,
+        15,
+        &[(11, vorbis_chunk)],
+        &packet_bytes,
+    ))
 }
 
 const IMA_STEPS: [i32; 89] = [
@@ -437,6 +538,18 @@ fn ima_adpcm(data: &[u8], channels: usize) -> Vec<f32> {
 }
 
 unsafe extern "C" {
+    fn uav_free(ptr: *mut std::ffi::c_void);
+    fn uav_encode_fsb5_vorbis(
+        channels: std::ffi::c_int,
+        rate: std::ffi::c_long,
+        quality: f32,
+        interleaved_pcm: *const f32,
+        frames: usize,
+        out_setup: *mut *mut u8,
+        out_setup_len: *mut usize,
+        out_packets: *mut *mut u8,
+        out_packets_len: *mut usize,
+    ) -> std::ffi::c_int;
     fn uav_headers(
         channels: i32,
         rate: std::ffi::c_long,
@@ -799,5 +912,79 @@ mod tests {
         assert_eq!(dec_empty.channels, 1);
         assert_eq!(dec_empty.rate, 22_050);
         assert!(dec_empty.samples.is_empty());
+    }
+
+    #[test]
+    fn encode_vorbis_compresses_and_round_trips_stereo_and_mono() {
+        for (channels, rate) in [(1usize, 44_100u32), (2, 48_000)] {
+            let frames = rate as usize; // 1.0s
+            let mut pcm = Vec::with_capacity(frames * channels);
+            for i in 0..frames {
+                let t = i as f32 / rate as f32;
+                let s = 0.35 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 880.0 * t).sin();
+                for c in 0..channels {
+                    pcm.push(if c == 0 { s } else { -s * 0.8 });
+                }
+            }
+            let adpcm = encode_ima_adpcm(channels, rate, &pcm);
+            let low_q = encode_vorbis(channels, rate, 0.15, &pcm).unwrap();
+            let high_q = encode_vorbis(channels, rate, 1.0, &pcm).unwrap();
+            assert!(
+                low_q.len() * 2 < adpcm.len(),
+                "expected FSB5 Vorbis q=0.15 ({}) to be >2x smaller than IMA ADPCM ({}) for {channels}ch @ {rate}Hz",
+                low_q.len(),
+                adpcm.len()
+            );
+            assert!(
+                low_q.len() < high_q.len(),
+                "expected Vorbis q=0.15 ({}) < q=1.0 ({})",
+                low_q.len(),
+                high_q.len()
+            );
+
+            for bank in [&low_q, &high_q] {
+                let sound = parse(bank, 0).unwrap();
+                assert_eq!(sound.codec, Codec::Vorbis);
+                assert_eq!(sound.channels, channels);
+                assert_eq!(sound.rate, rate);
+                assert_eq!(sound.frames, frames);
+                assert!(sound.vorbis_crc.is_some());
+
+                let dec = decode(bank, 0).unwrap();
+                assert_eq!(dec.channels, channels);
+                assert_eq!(dec.rate, rate);
+                assert_eq!(dec.samples.len(), pcm.len());
+                let mse: f64 = pcm
+                    .iter()
+                    .zip(&dec.samples)
+                    .map(|(&a, &b)| {
+                        let d = f64::from(a - b);
+                        d * d
+                    })
+                    .sum::<f64>()
+                    / pcm.len() as f64;
+                let rms = mse.sqrt();
+                assert!(
+                    rms < 0.04,
+                    "high FSB5 Vorbis round-trip RMS error for {channels}ch @ {rate}Hz: {rms}"
+                );
+            }
+        }
+
+        // NaN/Inf samples are sanitized cleanly.
+        let mut dirty = vec![0.25f32; 4096];
+        dirty[12] = f32::NAN;
+        dirty[13] = f32::INFINITY;
+        let sanitized_bank = encode_vorbis(1, 44_100, 0.5, &dirty).unwrap();
+        let dec = decode(&sanitized_bank, 0).unwrap();
+        assert_eq!(dec.samples.len(), 4096);
+        assert!(dec.samples.iter().all(|s| s.is_finite()));
+
+        // Rates below 32 kHz, invalid channels, and empty clips are rejected cleanly so callers
+        // can fall back to IMA ADPCM / PCM16.
+        assert!(encode_vorbis(1, 22_050, 0.5, &dirty).is_err());
+        assert!(encode_vorbis(0, 44_100, 0.5, &dirty).is_err());
+        assert!(encode_vorbis(1, 44_100, 0.5, &[]).is_err());
     }
 }

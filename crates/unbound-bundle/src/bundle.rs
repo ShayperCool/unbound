@@ -32,7 +32,7 @@ pub use self::cache::{
     CACHE_REWRITTEN_FLAGS_LZ4, CACHE_REWRITTEN_FLAGS_LZ4HC, CacheCompression, CacheForm,
     cache_form, cache_form_with,
 };
-pub(crate) use self::compression::compress_lz4_chunk;
+pub(crate) use self::compression::{compress_lz4_chunk, compress_lzma};
 pub use self::documents::TextureInlineMode;
 pub use self::layout::{Block, CrcMismatch, Layout, Node};
 pub use self::texture::{
@@ -165,13 +165,8 @@ impl Bundle {
                 if stream.is_empty() {
                     blocks.push((0u32, 0u32, COMP_NONE));
                 } else {
-                    let mut lzma_out = Vec::new();
-                    lzma_rs::lzma_compress(&mut std::io::Cursor::new(&stream), &mut lzma_out)
-                        .map_err(|e| anyhow::anyhow!("LZMA bundle compression failed: {e}"))?;
-                    if lzma_out.len() >= 13 && (lzma_out.len() - 8) < stream.len() {
-                        let mut unity_lzma = Vec::with_capacity(lzma_out.len() - 8);
-                        unity_lzma.extend_from_slice(&lzma_out[..5]);
-                        unity_lzma.extend_from_slice(&lzma_out[13..]);
+                    let unity_lzma = compress_lzma(&stream)?;
+                    if unity_lzma.len() < stream.len() {
                         blocks.push((stream.len() as u32, unity_lzma.len() as u32, COMP_LZMA));
                         body.extend_from_slice(&unity_lzma);
                     } else {

@@ -533,3 +533,71 @@ fn an_editor_lzma_bundle_is_read_in_one_go() {
     assert!(matches!(arch.storage, ArchiveStorage::Eager(_)));
     assert!(!arch.nodes.is_empty());
 }
+
+#[test]
+fn lzma_bundle_achieves_real_lz77_compression_and_decodes_in_both_backends() {
+    // Repetitive serialized-object-like payload: LZ77 match finding shrinks this far below LZ4HC.
+    let mut payload = Vec::with_capacity(512 * 1024);
+    for i in 0..4096u32 {
+        payload.extend_from_slice(
+            b"ParticleSystem\0m_ObjectHideFlags\0m_LengthInSec\0m_Looping\x001.5\x000.33333334\x00",
+        );
+        payload.extend_from_slice(&i.to_le_bytes());
+        payload
+            .extend_from_slice(b"m_StartLifetime\0m_StartSpeed\0m_StartSize\0m_GravityModifier\0");
+    }
+    let bundle = Bundle {
+        unity_version: "6000.0.71f1".to_string(),
+        files: vec![BundleFile {
+            path: "CAB-lzma-bench".to_string(),
+            flags: NODE_SERIALIZED,
+            data: payload.clone(),
+        }],
+    };
+    let (lzma_bytes, lzma_crc) = bundle.write_with_compression(1, false).unwrap();
+    let (lz4hc_bytes, lz4hc_crc) = bundle.write_with_compression(3, false).unwrap();
+    assert_eq!(lzma_crc, lz4hc_crc);
+
+    #[cfg(feature = "native-lzma")]
+    {
+        assert!(
+            lzma_bytes.len() < lz4hc_bytes.len(),
+            "LZMA ({}) should beat LZ4HC ({}) on repetitive CAB payload",
+            lzma_bytes.len(),
+            lz4hc_bytes.len()
+        );
+        assert!(
+            lzma_bytes.len() * 10 < payload.len(),
+            "LZMA ({}) should achieve >10x ratio on repetitive CAB payload ({})",
+            lzma_bytes.len(),
+            payload.len()
+        );
+    }
+
+    // Round-trip through active Bundle::parse_with_crc (liblzma when native-lzma is enabled).
+    let parsed = Bundle::parse_with_crc(&lzma_bytes, lzma_crc).unwrap();
+    assert_eq!(parsed.files.len(), 1);
+    assert_eq!(parsed.files[0].data, payload);
+
+    // Also verify the raw UnityFS LZMA1 block decodes cleanly via pure-Rust `lzma-rs` (used on
+    // mobile runtimes built without `native-lzma`).
+    let layout = crate::bundle::Layout::read(&lzma_bytes).unwrap();
+    assert_eq!(layout.blocks.len(), 1);
+    assert_eq!(layout.blocks[0].flags & 0x3f, 1);
+    let block_data =
+        &lzma_bytes[layout.data_start..layout.data_start + layout.blocks[0].stored as usize];
+    let mut pure_rust_out = Vec::with_capacity(payload.len());
+    let options = lzma_rs::decompress::Options {
+        unpacked_size: lzma_rs::decompress::UnpackedSize::UseProvided(Some(
+            layout.blocks[0].size as u64,
+        )),
+        ..Default::default()
+    };
+    lzma_rs::lzma_decompress_with_options(
+        &mut std::io::Cursor::new(block_data),
+        &mut pure_rust_out,
+        &options,
+    )
+    .expect("pure-Rust lzma-rs decoder must decode UnityFS LZMA1 block produced by liblzma");
+    assert_eq!(pure_rust_out, payload);
+}

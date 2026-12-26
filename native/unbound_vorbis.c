@@ -270,6 +270,108 @@ cleanup:
     return rc;
 }
 
+/* Encodes interleaved float PCM (`frames * channels` samples) into raw FSB5 Vorbis packets
+ * (`[u16 LE packet_len][packet_bytes]...`) and returns the libvorbis setup header packet so the
+ * caller can compute its CRC32 for the FSB5 `VORBISDATA` chunk. Free both outputs with `uav_free`. */
+int uav_encode_fsb5_vorbis(int channels, long rate, float quality, const float *interleaved_pcm,
+                           size_t frames, unsigned char **out_setup, size_t *out_setup_len,
+                           unsigned char **out_packets, size_t *out_packets_len) {
+    vorbis_info vi;
+    vorbis_comment vc;
+    vorbis_dsp_state vd;
+    vorbis_block vb;
+    ogg_packet hdr_id, hdr_comm, hdr_code, op;
+    uav_byte_buf packets = { NULL, 0, 0 };
+    unsigned char *setup_copy = NULL;
+    size_t setup_len = 0;
+    int dsp_init = 0, block_init = 0;
+    int rc = -1;
+
+    if (!out_setup || !out_setup_len || !out_packets || !out_packets_len || channels <= 0 || rate <= 0) {
+        return -1;
+    }
+    if (frames > 0 && !interleaved_pcm) return -1;
+    *out_setup = NULL;
+    *out_setup_len = 0;
+    *out_packets = NULL;
+    *out_packets_len = 0;
+
+    if (quality < -0.1f) quality = -0.1f;
+    if (quality > 1.0f) quality = 1.0f;
+
+    vorbis_info_init(&vi);
+    vorbis_comment_init(&vc);
+    if (vorbis_encode_init_vbr(&vi, channels, rate, quality) != 0) goto cleanup;
+    if (vorbis_analysis_init(&vd, &vi) != 0) goto cleanup;
+    dsp_init = 1;
+    if (vorbis_block_init(&vd, &vb) != 0) goto cleanup;
+    block_init = 1;
+
+    if (vorbis_analysis_headerout(&vd, &vc, &hdr_id, &hdr_comm, &hdr_code) != 0) goto cleanup;
+    if (hdr_code.bytes <= 0) goto cleanup;
+    setup_len = (size_t)hdr_code.bytes;
+    setup_copy = malloc(setup_len);
+    if (!setup_copy) goto cleanup;
+    memcpy(setup_copy, hdr_code.packet, setup_len);
+
+    size_t pos = 0;
+    int eos = 0;
+    while (!eos) {
+        size_t chunk = frames - pos;
+        if (chunk > 4096) chunk = 4096;
+        if (chunk > 0) {
+            float **buf = vorbis_analysis_buffer(&vd, (int)chunk);
+            if (!buf) goto cleanup;
+            for (size_t i = 0; i < chunk; i++) {
+                const float *frame = interleaved_pcm + (pos + i) * (size_t)channels;
+                for (int c = 0; c < channels; c++) {
+                    buf[c][i] = frame[c];
+                }
+            }
+            vorbis_analysis_wrote(&vd, (int)chunk);
+            pos += chunk;
+        } else {
+            vorbis_analysis_wrote(&vd, 0);
+        }
+
+        while (vorbis_analysis_blockout(&vd, &vb) == 1) {
+            vorbis_analysis(&vb, NULL);
+            vorbis_bitrate_addblock(&vb);
+            while (vorbis_bitrate_flushpacket(&vd, &op)) {
+                if (op.bytes < 0 || op.bytes > 65535) goto cleanup;
+                if (op.bytes > 0) {
+                    unsigned char len_le[2];
+                    len_le[0] = (unsigned char)(op.bytes & 0xFF);
+                    len_le[1] = (unsigned char)((op.bytes >> 8) & 0xFF);
+                    if (uav_buf_append(&packets, len_le, 2) != 0) goto cleanup;
+                    if (uav_buf_append(&packets, op.packet, (size_t)op.bytes) != 0) goto cleanup;
+                }
+                if (op.e_o_s) eos = 1;
+            }
+        }
+        if (chunk == 0 && !eos) {
+            eos = 1;
+        }
+    }
+
+    *out_setup = setup_copy;
+    *out_setup_len = setup_len;
+    *out_packets = packets.data;
+    *out_packets_len = packets.len;
+    setup_copy = NULL;
+    packets.data = NULL;
+    rc = 0;
+
+cleanup:
+    free(setup_copy);
+    free(packets.data);
+    if (block_init) vorbis_block_clear(&vb);
+    if (dsp_init) vorbis_dsp_clear(&vd);
+    vorbis_comment_clear(&vc);
+    vorbis_info_clear(&vi);
+    return rc;
+}
+
 /* Decodes a complete in-memory Ogg Vorbis stream into interleaved float PCM.
  * On success returns 0 and writes a malloc'd float buffer to `*out_pcm` (free with `uav_free`). */
 int uav_decode_ogg(const unsigned char *ogg_bytes, size_t ogg_len,

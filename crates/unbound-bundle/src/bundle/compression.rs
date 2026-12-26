@@ -160,6 +160,76 @@ pub(super) fn decompress(data: &[u8], compression: u32, size: usize) -> Result<V
     Ok(out)
 }
 
+/// Compresses `data` as a UnityFS LZMA1 block (`[5-byte props][raw LZMA1 stream]`, without the
+/// 8-byte LZMA_ALONE size header). Uses C `liblzma` (preset 5, 4 MiB dictionary) when
+/// `native-lzma` is enabled, falling back to `lzma-rs` otherwise.
+#[cfg(feature = "native-lzma")]
+pub(crate) fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {
+    use liblzma::stream::{Action, LzmaOptions, Status, Stream};
+
+    // 4 MiB dictionary preserves high LZMA ratio across AssetBundle serialized files while keeping
+    // mobile decompression memory bounded.
+    const DICT_BYTES: u32 = 4 * 1024 * 1024;
+    let mut opts = LzmaOptions::new_preset(5)
+        .map_err(|e| anyhow::anyhow!("LZMA preset initialization failed: {e}"))?;
+    opts.dict_size(DICT_BYTES);
+    let mut stream = Stream::new_lzma_encoder(&opts)
+        .map_err(|e| anyhow::anyhow!("LZMA encoder initialization failed: {e}"))?;
+
+    let mut alone = Vec::with_capacity(data.len().min(64 * 1024) + 64);
+    let mut buf = [0u8; 64 * 1024];
+    let mut in_pos = 0usize;
+    loop {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let action = if in_pos >= data.len() {
+            Action::Finish
+        } else {
+            Action::Run
+        };
+        let status = stream
+            .process(&data[in_pos..], &mut buf, action)
+            .map_err(|e| anyhow::anyhow!("LZMA bundle compression failed: {e}"))?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        in_pos += consumed;
+        alone.extend_from_slice(&buf[..produced]);
+        if status == Status::StreamEnd {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            bail!("LZMA bundle compression stalled");
+        }
+    }
+    if alone.len() < 13 {
+        bail!(
+            "LZMA bundle compression produced truncated header ({} bytes)",
+            alone.len()
+        );
+    }
+    let mut unity_lzma = Vec::with_capacity(alone.len() - 8);
+    unity_lzma.extend_from_slice(&alone[..5]);
+    unity_lzma.extend_from_slice(&alone[13..]);
+    Ok(unity_lzma)
+}
+
+#[cfg(not(feature = "native-lzma"))]
+pub(crate) fn compress_lzma(data: &[u8]) -> Result<Vec<u8>> {
+    let mut alone = Vec::new();
+    lzma_rs::lzma_compress(&mut std::io::Cursor::new(data), &mut alone)
+        .map_err(|e| anyhow::anyhow!("LZMA bundle compression failed: {e}"))?;
+    if alone.len() < 13 {
+        bail!(
+            "LZMA bundle compression produced truncated header ({} bytes)",
+            alone.len()
+        );
+    }
+    let mut unity_lzma = Vec::with_capacity(alone.len() - 8);
+    unity_lzma.extend_from_slice(&alone[..5]);
+    unity_lzma.extend_from_slice(&alone[13..]);
+    Ok(unity_lzma)
+}
+
 pub(crate) fn compress_lz4_chunk(chunk: &[u8], hc: bool) -> Vec<u8> {
     #[cfg(feature = "lz4-hc")]
     if hc && let Ok(len) = i32::try_from(chunk.len()) {

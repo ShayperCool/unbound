@@ -593,7 +593,12 @@ pub fn inspect_asset(s: &RuntimeState, request: &str) -> Result<String> {
                 if is_main {
                     has_main = true;
                 }
-                let is_rep = is_main || matches!(doc.class_id, 43 | 74 | 21 | 90);
+                // Model importers emit hidden Editor-only `__preview__<take>` AnimationClips
+                // (`HideInHierarchy`). Do not mark them as top-level representations so SBP does
+                // not pack unreferenced preview clips into AssetBundles (referenced additive-pose
+                // preview clips are still discovered through `extract_pptr_refs`).
+                let is_rep = is_main
+                    || (matches!(doc.class_id, 43 | 74 | 21 | 90) && !is_hidden_preview_clip(doc));
                 objects.push(InspectedObject {
                     local_id: doc.file_id,
                     class_id: doc.class_id,
@@ -1535,6 +1540,49 @@ fn audio_importer_for_target(
     importer
 }
 
+fn is_hidden_preview_clip(doc: &Document) -> bool {
+    if doc.class_id != 74 {
+        return false;
+    }
+    let Some(map) = doc.body.as_map() else {
+        return false;
+    };
+    let hide_flags = map
+        .get("m_ObjectHideFlags")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let name = map.get("m_Name").and_then(Value::as_str).unwrap_or("");
+    (hide_flags & 1) != 0 && name.starts_with("__preview__")
+}
+
+fn encode_bundle_audio_fsb5(imported: &unbound_assets::audio::ImportedAudio) -> (Vec<u8>, i32) {
+    let channels = imported.channels as usize;
+    let rate = imported.sample_rate;
+    let req_format = imported.settings.sample.compression_format;
+    if req_format == 0 || imported.samples.is_empty() {
+        return (
+            unbound_assets::fsb5::encode_pcm16(channels, rate, &imported.samples),
+            0, // AudioCompressionFormat.PCM
+        );
+    }
+    if req_format == 1
+        && rate >= 32_000
+        && (1..=8).contains(&channels)
+        && let Ok(vorbis) = unbound_assets::fsb5::encode_vorbis(
+            channels,
+            rate,
+            imported.settings.sample.quality,
+            &imported.samples,
+        )
+    {
+        return (vorbis, 1); // AudioCompressionFormat.Vorbis
+    }
+    (
+        unbound_assets::fsb5::encode_ima_adpcm(channels, rate, &imported.samples),
+        2, // AudioCompressionFormat.ADPCM
+    )
+}
+
 fn synthesize_audio_doc(
     s: &RuntimeState,
     target_platform: i32,
@@ -1545,27 +1593,7 @@ fn synthesize_audio_doc(
     let meta = PathBuf::from(format!("{}.meta", file.display()));
     let importer = audio_importer_for_target(s, target_platform);
     let imported = s.imports.get_or_import(&importer, file, &meta)?;
-    let use_adpcm =
-        imported.settings.sample.compression_format != 0 && !imported.samples.is_empty();
-    let (fsb5, compression_format) = if use_adpcm {
-        (
-            unbound_assets::fsb5::encode_ima_adpcm(
-                imported.channels as usize,
-                imported.sample_rate,
-                &imported.samples,
-            ),
-            2, // AudioCompressionFormat.ADPCM
-        )
-    } else {
-        (
-            unbound_assets::fsb5::encode_pcm16(
-                imported.channels as usize,
-                imported.sample_rate,
-                &imported.samples,
-            ),
-            0, // AudioCompressionFormat.PCM
-        )
-    };
+    let (fsb5, compression_format) = encode_bundle_audio_fsb5(&imported);
     let offset = resource_buf.len();
     let size = fsb5.len();
     resource_buf.extend_from_slice(&fsb5);
@@ -4833,5 +4861,109 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_audio_prefers_fsb5_vorbis_and_falls_back_below_32khz() {
+        use unbound_assets::audio::{AudioSettings, ImportedAudio};
+
+        let make_clip = |rate: u32, compression_format: i32, quality: f32| {
+            let frames = rate as usize / 2;
+            let samples: Vec<f32> = (0..frames)
+                .map(|i| {
+                    let t = i as f32 / rate as f32;
+                    0.4 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+                })
+                .collect();
+            let mut settings = AudioSettings::read(&Value::Scalar(String::new()), "Android");
+            settings.sample.compression_format = compression_format;
+            settings.sample.quality = quality;
+            ImportedAudio {
+                name: "sfx".into(),
+                channels: 1,
+                sample_rate: rate,
+                samples,
+                is_tracker: false,
+                settings,
+            }
+        };
+
+        // 44.1 kHz Vorbis -> FSB5 Vorbis (compression_format=1) and significantly smaller than ADPCM.
+        let clip_vorbis = make_clip(44_100, 1, 0.15);
+        let (vorbis_fsb5, vorbis_fmt) = encode_bundle_audio_fsb5(&clip_vorbis);
+        assert_eq!(vorbis_fmt, 1);
+        assert_eq!(
+            unbound_assets::fsb5::parse(&vorbis_fsb5, 0).unwrap().codec,
+            unbound_assets::fsb5::Codec::Vorbis
+        );
+        let dec = unbound_assets::fsb5::decode(&vorbis_fsb5, 0).unwrap();
+        assert_eq!(dec.samples.len(), clip_vorbis.samples.len());
+
+        // Control: explicit ADPCM (compression_format=2) stays IMA ADPCM and is larger than Vorbis.
+        let clip_adpcm = make_clip(44_100, 2, 0.15);
+        let (adpcm_fsb5, adpcm_fmt) = encode_bundle_audio_fsb5(&clip_adpcm);
+        assert_eq!(adpcm_fmt, 2);
+        assert_eq!(
+            unbound_assets::fsb5::parse(&adpcm_fsb5, 0).unwrap().codec,
+            unbound_assets::fsb5::Codec::ImaAdpcm
+        );
+        assert!(vorbis_fsb5.len() * 2 < adpcm_fsb5.len());
+
+        // Control: <32 kHz Vorbis falls back to IMA ADPCM cleanly (fsb5::decode rejects <32 kHz Vorbis).
+        let clip_low_rate = make_clip(22_050, 1, 0.5);
+        let (fallback_fsb5, fallback_fmt) = encode_bundle_audio_fsb5(&clip_low_rate);
+        assert_eq!(fallback_fmt, 2);
+        assert_eq!(
+            unbound_assets::fsb5::parse(&fallback_fsb5, 0)
+                .unwrap()
+                .codec,
+            unbound_assets::fsb5::Codec::ImaAdpcm
+        );
+
+        // Control: PCM (compression_format=0) stays PCM16.
+        let clip_pcm = make_clip(44_100, 0, 1.0);
+        let (pcm_fsb5, pcm_fmt) = encode_bundle_audio_fsb5(&clip_pcm);
+        assert_eq!(pcm_fmt, 0);
+        assert_eq!(
+            unbound_assets::fsb5::parse(&pcm_fsb5, 0).unwrap().codec,
+            unbound_assets::fsb5::Codec::Pcm16
+        );
+    }
+
+    #[test]
+    fn hidden_preview_clip_excluded_from_bundle_representations() {
+        let preview = Document {
+            class_id: 74,
+            file_id: -1,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_ObjectHideFlags".into(), scalar(1)),
+                ("m_Name".into(), scalar("__preview__Take 001")),
+            ])),
+        };
+        let real_clip = Document {
+            class_id: 74,
+            file_id: 2,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_ObjectHideFlags".into(), scalar(0)),
+                ("m_Name".into(), scalar("Idle")),
+            ])),
+        };
+        let visible_preview_name = Document {
+            class_id: 74,
+            file_id: 3,
+            stripped: false,
+            type_name: "AnimationClip".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_ObjectHideFlags".into(), scalar(0)),
+                ("m_Name".into(), scalar("__preview__UserClip")),
+            ])),
+        };
+        assert!(is_hidden_preview_clip(&preview));
+        assert!(!is_hidden_preview_clip(&real_clip));
+        assert!(!is_hidden_preview_clip(&visible_preview_name));
     }
 }
