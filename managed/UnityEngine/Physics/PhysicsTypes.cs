@@ -280,18 +280,47 @@ namespace UnityEngine
 
         public Collision() { }
 
-        internal void CopyFrom(Collision source, bool copyContacts = false)
+        internal void Reset()
+        {
+            m_Collider = null;
+            m_Body = null;
+            m_Self = null;
+            m_RelativeVelocity = Vector3.zero;
+            m_Impulse = Vector3.zero;
+            m_Contacts = Array.Empty<ContactPoint>();
+            m_ContactCount = 0;
+        }
+
+        internal void EnsureContactCapacity(int count)
+        {
+            if (m_Contacts.Length < count)
+                m_Contacts = new ContactPoint[Math.Max(16, count * 2)];
+        }
+
+        internal void CopyFrom(Collision source, bool copyContacts = false, bool exactContactCopy = false)
         {
             m_Collider = source.m_Collider;
             m_Body = source.m_Body;
             m_Self = source.m_Self;
             m_RelativeVelocity = source.m_RelativeVelocity;
             m_Impulse = source.m_Impulse;
-            if (copyContacts)
+            if (exactContactCopy)
             {
-                if (m_Contacts.Length < source.m_ContactCount)
-                    m_Contacts = new ContactPoint[Math.Max(4, source.m_ContactCount * 2)];
-                Array.Copy(source.m_Contacts, m_Contacts, source.m_ContactCount);
+                if (source.m_ContactCount == 0)
+                {
+                    m_Contacts = Array.Empty<ContactPoint>();
+                }
+                else
+                {
+                    m_Contacts = new ContactPoint[source.m_ContactCount];
+                    Array.Copy(source.m_Contacts, m_Contacts, source.m_ContactCount);
+                }
+            }
+            else if (copyContacts)
+            {
+                EnsureContactCapacity(source.m_ContactCount);
+                if (source.m_ContactCount > 0)
+                    Array.Copy(source.m_Contacts, m_Contacts, source.m_ContactCount);
             }
             else m_Contacts = source.m_Contacts;
             m_ContactCount = source.m_ContactCount;

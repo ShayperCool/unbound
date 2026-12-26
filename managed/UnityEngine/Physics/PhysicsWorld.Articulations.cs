@@ -374,9 +374,14 @@ namespace Unbound.Runtime
             int survivors = 0;
             for (int index = 0; index < s_PairOrder.Count; index++)
             {
-                var pair = s_PairOrder[index];
-                if (Retiring(pair.A) || Retiring(pair.B)) s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger));
-                else s_PairOrder[survivors++] = pair;
+                int slotIdx = s_PairOrder[index];
+                var pair = s_Space.PairSlots[slotIdx];
+                if (Retiring(pair.A) || Retiring(pair.B))
+                {
+                    if (s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger)))
+                        ReleasePair(slotIdx);
+                }
+                else s_PairOrder[survivors++] = slotIdx;
             }
             s_PairOrder.RemoveRange(survivors, s_PairOrder.Count - survivors);
             s_PublicContactPairs.RemoveWhere(static pair =>

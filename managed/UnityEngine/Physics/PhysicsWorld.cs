@@ -1,5 +1,7 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
+using System.Linq.Expressions;
 using System.Runtime.InteropServices;
 using Unbound.Box3D;
 using UnityEngine;
@@ -95,8 +97,13 @@ namespace Unbound.Runtime
             internal bool LastSelectiveContactReports;
             internal long LastLayerSyncVersion = -1;
             internal long LastMaterialSyncVersion = -1;
-            internal readonly Dictionary<(PairKey Colliders, bool Trigger), Pair> Pairs = new Dictionary<(PairKey, bool), Pair>();
-            internal readonly List<Pair> PairOrder = new List<Pair>();
+            internal readonly Dictionary<EventPairKey, int> Pairs = new Dictionary<EventPairKey, int>();
+            internal readonly List<int> PairOrder = new List<int>();
+            internal Pair[] PairSlots = Array.Empty<Pair>();
+            internal int PairSlotCount;
+            internal readonly Stack<int> FreePairSlots = new Stack<int>();
+            internal readonly List<int> RetiredPairSlots = new List<int>();
+            internal int ActivePairSnapshots;
             internal readonly HashSet<(ulong, ulong)> PublicContactPairs = new HashSet<(ulong, ulong)>();
             internal readonly HashSet<(ulong, ulong)> RetiredPublicContactPairs = new HashSet<(ulong, ulong)>();
             /// <summary>The handle of the scene that owns it; 0 for the default physics scene.</summary>
@@ -152,8 +159,8 @@ namespace Unbound.Runtime
         internal static void NotifyWheelTopologyChanged() => s_WheelTopologyVersion++;
         internal static void NotifyLayerChanged() => s_LayerVersion++;
         internal static void NotifyMaterialChanged() => s_MaterialVersion++;
-        static Dictionary<(PairKey Colliders, bool Trigger), Pair> s_Pairs => s_Space.Pairs;
-        static List<Pair> s_PairOrder => s_Space.PairOrder;
+        static Dictionary<EventPairKey, int> s_Pairs => s_Space.Pairs;
+        static List<int> s_PairOrder => s_Space.PairOrder;
         static HashSet<(ulong, ulong)> s_PublicContactPairs => s_Space.PublicContactPairs;
         static HashSet<(ulong, ulong)> s_RetiredPublicContactPairs => s_Space.RetiredPublicContactPairs;
 
@@ -239,8 +246,7 @@ namespace Unbound.Runtime
                 }
                 s_World = 0;
                 s_InitiallyKinematic.Clear();
-                s_Pairs.Clear();
-                s_PairOrder.Clear();
+                ReleaseAllSpacePairs();
                 s_PublicContactPairs.Clear();
                 s_RetiredPublicContactPairs.Clear();
                 s_StructureDirty = false;
@@ -497,27 +503,55 @@ namespace Unbound.Runtime
             s_WriteBackChildren.Clear();
             s_ByShape.Clear();
             s_ByActor.Clear();
-            s_CollisionRequestTypes.Clear();
-            s_ContactDeliveries.Clear();
-            s_CollisionSnapshots.Clear();
-            s_CollisionPoints.Clear();
-            s_SelectedContactPairs.Clear();
-            s_ContactHeaderIndices.Clear();
-            s_ContactHeaderStarts.Clear();
-            s_PairSnapshotPool.Clear();
-            s_ReusedCollision.CopyFrom(new Collision());
-            s_Pairs.Clear();
-            s_PairOrder.Clear();
+            s_DirtyJoints.Clear();
+            s_Joints.Clear();
+            ClearSpacePairs(s_Default);
             s_IgnoredPairs.Clear();
             s_PublicContactPairs.Clear();
             s_RetiredPublicContactPairs.Clear();
+            ClearCallbackAndPoolCaches();
             s_StructureDirty = false;
             s_AttachmentDirty = false;
         }
 
+        static void ClearSpacePairs(Space space)
+        {
+            space.Pairs.Clear();
+            space.PairOrder.Clear();
+            space.PairSlots = Array.Empty<Pair>();
+            space.PairSlotCount = 0;
+            space.FreePairSlots.Clear();
+            space.RetiredPairSlots.Clear();
+            space.ActivePairSnapshots = 0;
+        }
+
+        static void ClearCallbackAndPoolCaches()
+        {
+            s_CallbackTables.Clear();
+            s_DeliverBatchPool.Clear();
+            s_ContactDeliveries.Clear();
+            s_BufferedCollisions.Clear();
+            s_BufferedContacts.Clear();
+            s_CollisionPoints.Clear();
+            s_SelectedContactPairs.Clear();
+            s_ContactHeaderIndices.Clear();
+            s_ContactHeaderStarts.Clear();
+            s_ContactEventHeaders = Array.Empty<ContactPairHeader>();
+            s_ContactEventPairs = Array.Empty<ContactPair>();
+            s_PairSnapshotPool.Clear();
+            if (s_Default.PairOrder.Count == 0 && s_Default.ActivePairSnapshots == 0)
+                ClearSpacePairs(s_Default);
+            for (int i = 0; i < s_Locals.Count; i++)
+                if (s_Locals[i].PairOrder.Count == 0 && s_Locals[i].ActivePairSnapshots == 0)
+                    ClearSpacePairs(s_Locals[i]);
+            s_InterpolationOrder.Clear();
+            s_WriteBackChildren.Clear();
+            s_ReusedCollision.Reset();
+        }
+
         internal static void ClearDomainCaches()
         {
-            s_CollisionRequestTypes.Clear();
+            ClearCallbackAndPoolCaches();
             Vehicles.ClearDomainCaches();
         }
 
@@ -1679,20 +1713,72 @@ namespace Unbound.Runtime
         static readonly List<int> s_SelectedContactPairs = new List<int>();
         static readonly List<int> s_ContactHeaderIndices = new List<int>();
         static readonly List<int> s_ContactHeaderStarts = new List<int>();
-        static readonly Stack<List<Pair>> s_PairSnapshotPool = new Stack<List<Pair>>();
+        static ContactPairHeader[] s_ContactEventHeaders = Array.Empty<ContactPairHeader>();
+        static ContactPair[] s_ContactEventPairs = Array.Empty<ContactPair>();
+        static readonly Stack<List<int>> s_PairSnapshotPool = new Stack<List<int>>();
 
-        static List<Pair> CheckoutPairSnapshot()
+        static List<int> CheckoutPairSnapshot()
         {
-            var list = s_PairSnapshotPool.Count > 0 ? s_PairSnapshotPool.Pop() : new List<Pair>(s_PairOrder.Count);
+            s_Space.ActivePairSnapshots++;
+            var list = s_PairSnapshotPool.Count > 0 ? s_PairSnapshotPool.Pop() : new List<int>(s_PairOrder.Count);
             list.Clear();
             list.AddRange(s_PairOrder);
             return list;
         }
 
-        static void ReturnPairSnapshot(List<Pair> list)
+        static void ReturnPairSnapshot(List<int> list)
         {
             list.Clear();
             s_PairSnapshotPool.Push(list);
+            var space = s_Space;
+            if (space.ActivePairSnapshots > 0 && --space.ActivePairSnapshots == 0 && space.RetiredPairSlots.Count > 0)
+            {
+                for (int i = 0; i < space.RetiredPairSlots.Count; i++)
+                    RecyclePair(space, space.RetiredPairSlots[i]);
+                space.RetiredPairSlots.Clear();
+            }
+        }
+
+        static int RentPair(Collider a, Collider b)
+        {
+            var space = s_Space;
+            int idx;
+            if (space.FreePairSlots.Count > 0)
+            {
+                idx = space.FreePairSlots.Pop();
+            }
+            else
+            {
+                idx = space.PairSlotCount++;
+                if (idx == space.PairSlots.Length)
+                {
+                    int newLength = space.PairSlots.Length == 0 ? 64 : space.PairSlots.Length * 2;
+                    Array.Resize(ref space.PairSlots, newLength);
+                }
+            }
+            ref var pair = ref space.PairSlots[idx];
+            pair = default;
+            pair.A = a;
+            pair.B = b;
+            return idx;
+        }
+
+        static void RecyclePair(Space space, int idx)
+        {
+            space.PairSlots[idx] = default;
+            space.FreePairSlots.Push(idx);
+        }
+
+        static void ReleasePair(int idx)
+        {
+            var space = s_Space;
+            if (space.ActivePairSnapshots > 0) space.RetiredPairSlots.Add(idx);
+            else RecyclePair(space, idx);
+        }
+
+        static void ReleaseAllSpacePairs()
+        {
+            ClearSpacePairs(s_Space);
         }
 
         // The arrays borrow SDK reports, never overlaps or the legacy contact map.
@@ -1742,28 +1828,34 @@ namespace Unbound.Runtime
             }
             if (s_RetiredPublicContactPairs.Count > 0) s_RetiredPublicContactPairs.Clear();
             if (!Physics.HasContactEventSubscribers || headerIndices.Count==0) { Dispatch(); return; }
-            var headers = new ContactPairHeader[headerIndices.Count];
-            var pairs = new ContactPair[selected.Count];
+            int headerCount = headerIndices.Count;
+            int pairCountTotal = selected.Count;
+            if (s_ContactEventHeaders.Length < headerCount)
+                s_ContactEventHeaders = new ContactPairHeader[Math.Max(16, headerCount * 2)];
+            if (s_ContactEventPairs.Length < pairCountTotal)
+                s_ContactEventPairs = new ContactPair[Math.Max(32, pairCountTotal * 2)];
+            var headers = s_ContactEventHeaders;
+            var pairs = s_ContactEventPairs;
             fixed (ContactPairHeader* headerPtr = headers)
             fixed (ContactPair* pairPtr = pairs)
             {
-                for (int i=0; i<headers.Length; i++)
+                for (int i = 0; i < headerCount; i++)
                 {
                     var h = reports[headerIndices[i]];
-                    uint pairCount=(uint)((i+1<headers.Length ? starts[i+1] : pairs.Length)-starts[i]);
+                    uint pairCount = (uint)((i + 1 < headerCount ? starts[i + 1] : pairCountTotal) - starts[i]);
                     headers[i] = new ContactPairHeader(BodyInstanceId(h.Actor0, (h.Flags & 1) != 0),
-                        BodyInstanceId(h.Actor1, (h.Flags & 2) != 0), (IntPtr)(pairPtr+starts[i]), pairCount,
+                        BodyInstanceId(h.Actor1, (h.Flags & 2) != 0), (IntPtr)(pairPtr + starts[i]), pairCount,
                         (CollisionPairHeaderFlags)h.Flags);
                 }
-                for (int i=0; i<pairs.Length; i++)
+                for (int i = 0; i < pairCountTotal; i++)
                 {
                     var p = pairReports[selected[i]];
                     pairs[i] = new ContactPair(ShapeInstanceId(p.Shape0, (p.Flags & 1) != 0),
-                        ShapeInstanceId(p.Shape1, (p.Flags & 2) != 0), (IntPtr)(points+p.Start), p.Count,
+                        ShapeInstanceId(p.Shape1, (p.Flags & 2) != 0), (IntPtr)(points + p.Start), p.Count,
                         (CollisionPairFlags)p.Flags, (CollisionPairEventFlags)p.Events, p.ImpulseSum);
                 }
                 var safety = Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Create();
-                var view = new Unity.Collections.NativeArray<ContactPairHeader>.ReadOnly(headerPtr, headers.Length, ref safety);
+                var view = new Unity.Collections.NativeArray<ContactPairHeader>.ReadOnly(headerPtr, headerCount, ref safety);
                 if (s_PairOrder.Count > 0)
                 {
                     var triggerSnapshot = CheckoutPairSnapshot();
@@ -1775,18 +1867,18 @@ namespace Unbound.Runtime
                 {
                     s_Stepping = true;
                     Physics.SendContactEvent(SceneOf(s_Space), view);
-                    foreach (var delivery in deliveries)
-                        if (Physics.s_InvokeCollisionCallbacks)
-                            DeliverCollision(delivery.Receiver, delivery.Name, delivery.Collision, delivery.Reusable);
+                    for (int i = 0; i < deliveries.Count; i++)
+                    {
+                        if (!Physics.s_InvokeCollisionCallbacks) continue;
+                        var delivery = deliveries[i];
+                        DeliverBufferedCollision(delivery.Receiver, delivery.Phase, delivery.BufferIndex);
+                    }
                 }
                 finally
                 {
                     deliveries.Clear();
-                    for (int i = 0; i < s_CollisionSnapshotsUsed; i++)
-                    {
-                        var collision = s_CollisionSnapshots[i];
-                        collision.m_Collider = null; collision.m_Body = null; collision.m_Self = null;
-                    }
+                    s_BufferedCollisions.Clear();
+                    s_BufferedContacts.Clear();
                     s_Stepping = false;
                     Unity.Collections.LowLevel.Unsafe.AtomicSafetyHandle.Release(safety);
                 }
@@ -1795,9 +1887,76 @@ namespace Unbound.Runtime
         // The request cache is rebuilt once per step, so compound children share their body's
         // component scan and receiver changes take effect without scanning other colliders.
         const int ContactEnterExit = 1, ContactStay = 2;
-        static readonly Dictionary<Type, int> s_CollisionRequestTypes = new Dictionary<Type, int>();
-        static ulong s_ContactRequestStamp;
         static readonly Type[] s_CollisionArguments = { typeof(Collision) };
+        static readonly Type[] s_TriggerArguments = { typeof(Collider) };
+        static ulong s_ContactRequestStamp;
+
+        sealed class CallbackTable
+        {
+            internal static readonly CallbackTable Empty = new CallbackTable();
+            // Bits 0..2 = OnCollisionEnter/Stay/Exit, Bits 3..5 = OnTriggerEnter/Stay/Exit.
+            internal int PhaseMask;
+            internal int ContactRequestFlags;
+            internal readonly Func<MonoBehaviour, object, object>[] Calls = new Func<MonoBehaviour, object, object>[6];
+        }
+
+        static readonly Dictionary<Type, CallbackTable> s_CallbackTables = new Dictionary<Type, CallbackTable>();
+        static readonly Stack<List<(MonoBehaviour Target, Func<MonoBehaviour, object, object> Call)>> s_DeliverBatchPool =
+            new Stack<List<(MonoBehaviour, Func<MonoBehaviour, object, object>)>>();
+
+        static CallbackTable CallbackTableOf(Type type)
+        {
+            if (s_CallbackTables.TryGetValue(type, out var table)) return table;
+            table = BuildCallbackTable(type);
+            s_CallbackTables[type] = table;
+            return table;
+        }
+
+        static CallbackTable BuildCallbackTable(Type type)
+        {
+            CallbackTable table = null;
+            for (int m = 0; m < 3; m++)
+            {
+                var call = CompileCallback(type, s_CollisionMessages[m], typeof(Collision), s_CollisionArguments);
+                if (call == null) continue;
+                table ??= new CallbackTable();
+                table.Calls[m] = call;
+                table.PhaseMask |= 1 << m;
+                table.ContactRequestFlags |= m == 1 ? ContactStay : ContactEnterExit;
+            }
+            for (int m = 0; m < 3; m++)
+            {
+                var call = CompileCallback(type, s_TriggerMessages[m], typeof(Collider), s_TriggerArguments);
+                if (call == null) continue;
+                table ??= new CallbackTable();
+                table.Calls[3 + m] = call;
+                table.PhaseMask |= 1 << (3 + m);
+            }
+            return table ?? CallbackTable.Empty;
+        }
+
+        static Func<MonoBehaviour, object, object> CompileCallback(Type type, string name, Type argumentType, Type[] argumentTypes)
+        {
+            var method = ScriptMessages.Find(type, name, argumentTypes) ?? ScriptMessages.Find(type, name, Type.EmptyTypes);
+            if (method == null) return null;
+            if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            {
+                var invoker = System.Reflection.MethodInvoker.Create(method);
+                return method.GetParameters().Length == 1
+                    ? (mb, arg) => invoker.Invoke(mb, arg)
+                    : (mb, _) => invoker.Invoke(mb);
+            }
+            var target = Expression.Parameter(typeof(MonoBehaviour));
+            var argument = Expression.Parameter(typeof(object));
+            var instance = Expression.Convert(target, method.DeclaringType);
+            Expression call = method.GetParameters().Length == 1
+                ? Expression.Call(instance, method, Expression.Convert(argument, argumentType))
+                : Expression.Call(instance, method);
+            Expression body = call.Type == typeof(void)
+                ? Expression.Block(call, Expression.Constant(null, typeof(object)))
+                : Expression.Convert(call, typeof(object));
+            return Expression.Lambda<Func<MonoBehaviour, object, object>>(body, target, argument).Compile();
+        }
 
         static void UpdateContactRequests()
         {
@@ -1865,8 +2024,6 @@ namespace Unbound.Runtime
                 !(collider.m_Space ?? s_Space).SelectiveContactReports;
         }
 
-        static int ReceiverRequest(GameObject go) => ScanReceiverRequest(go);
-
         static int ScanReceiverRequest(GameObject go)
         {
             if (go == null) return 0;
@@ -1877,18 +2034,24 @@ namespace Unbound.Runtime
             {
                 var component = components[i];
                 if (!(component is MonoBehaviour) || component.m_Destroyed) continue;
-                var type = component.GetType();
-                if (!s_CollisionRequestTypes.TryGetValue(type, out int flags))
-                {
-                    for (int m = 0; m < s_CollisionMessages.Length; m++)
-                        if (ScriptMessages.Find(type, s_CollisionMessages[m], s_CollisionArguments) != null ||
-                            ScriptMessages.Find(type, s_CollisionMessages[m], Type.EmptyTypes) != null)
-                            flags |= m == 1 ? ContactStay : ContactEnterExit;
-                    s_CollisionRequestTypes[type] = flags;
-                }
-                request |= flags;
+                request |= CallbackTableOf(component.GetType()).ContactRequestFlags;
             }
             return request;
+        }
+
+        static bool HasCollisionPhaseReceiver(GameObject go, Phase phase)
+        {
+            if (go == null) return false;
+            int bit = 1 << (int)phase;
+            var components = go.m_Components;
+            int count = components.Count;
+            for (int i = 0; i < count; i++)
+            {
+                var component = components[i];
+                if (!(component is MonoBehaviour) || component.m_Destroyed) continue;
+                if ((CallbackTableOf(component.GetType()).PhaseMask & bit) != 0) return true;
+            }
+            return false;
         }
 
         static bool WantsPublicContacts(Collider collider, ushort events)
@@ -1903,83 +2066,328 @@ namespace Unbound.Runtime
         readonly struct ContactDelivery
         {
             internal readonly GameObject Receiver;
-            internal readonly string Name;
-            internal readonly Collision Collision;
-            internal readonly bool Reusable;
-            internal ContactDelivery(GameObject receiver, string name, Collision collision)
-            { Receiver=receiver; Name=name; Collision=collision; Reusable=Physics.s_ReuseCollisionCallbacks; }
+            internal readonly Phase Phase;
+            internal readonly int BufferIndex;
+            internal ContactDelivery(GameObject receiver, Phase phase, int bufferIndex)
+            {
+                Receiver = receiver;
+                Phase = phase;
+                BufferIndex = bufferIndex;
+            }
         }
-        static readonly List<ContactDelivery> s_ContactDeliveries = new List<ContactDelivery>();
-        static readonly List<Collision> s_CollisionSnapshots = new List<Collision>();
-        static readonly Collision s_ReusedCollision = new Collision();
-        static readonly List<ContactPoint> s_CollisionPoints = new List<ContactPoint>(16);
-        static int s_CollisionSnapshotsUsed;
 
-        static void DeliverCollision(GameObject receiver, string name, Collision collision, bool bufferedReusable = false)
+        readonly struct BufferedCollision
         {
-            if (Physics.s_ReuseCollisionCallbacks && !ReferenceEquals(collision, s_ReusedCollision))
+            internal readonly Collider Collider;
+            internal readonly Component Body;
+            internal readonly Collider Self;
+            internal readonly Vector3 RelativeVelocity;
+            internal readonly Vector3 Impulse;
+            internal readonly int ContactStart;
+            internal readonly int ContactCount;
+            internal readonly Collision Retained;
+            internal BufferedCollision(Collider collider, Component body, Collider self,
+                Vector3 relativeVelocity, Vector3 impulse, int contactStart, int contactCount, Collision retained)
             {
-                // The shared object owns its contact buffer. A preceding callback may have
-                // retained the source while reuse was disabled, then enabled reuse here.
-                s_ReusedCollision.CopyFrom(collision, copyContacts: true);
-                collision = s_ReusedCollision;
+                Collider = collider;
+                Body = body;
+                Self = self;
+                RelativeVelocity = relativeVelocity;
+                Impulse = impulse;
+                ContactStart = contactStart;
+                ContactCount = contactCount;
+                Retained = retained;
             }
-            else if (!Physics.s_ReuseCollisionCallbacks &&
-                (bufferedReusable || ReferenceEquals(collision, s_ReusedCollision)))
+        }
+
+        static readonly List<ContactDelivery> s_ContactDeliveries = new List<ContactDelivery>();
+        static readonly List<BufferedCollision> s_BufferedCollisions = new List<BufferedCollision>();
+        static readonly List<ContactPoint> s_BufferedContacts = new List<ContactPoint>(64);
+        static Collision s_ReusedCollision = new Collision();
+        static readonly List<ContactPoint> s_CollisionPoints = new List<ContactPoint>(16);
+
+        static void InvokePhysicsReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, object argument)
+        {
+            try
             {
-                // A ContactEvent listener can change reuse before these buffered messages run.
+                var result = call(mb, argument);
+                if (result is IEnumerator routine && mb.IsActiveAndEnabledNoThrow) Coroutines.Start(mb, routine, name);
+            }
+            catch (Exception e)
+            {
+                Debug.LogException(e, mb);
+            }
+        }
+
+        static bool CollectReceivers(
+            GameObject receiver,
+            int slot,
+            out MonoBehaviour firstTarget,
+            out Func<MonoBehaviour, object, object> firstCall,
+            out List<(MonoBehaviour Target, Func<MonoBehaviour, object, object> Call)> batch)
+        {
+            firstTarget = null;
+            firstCall = null;
+            batch = null;
+            var components = receiver.m_Components;
+            int count = components.Count;
+            for (int i = 0; i < count; i++)
+            {
+                if (!(components[i] is MonoBehaviour mb) || mb.m_Destroyed) continue;
+                var call = CallbackTableOf(mb.GetType()).Calls[slot];
+                if (call == null) continue;
+                if (firstTarget == null)
+                {
+                    firstTarget = mb;
+                    firstCall = call;
+                }
+                else
+                {
+                    if (batch == null)
+                    {
+                        batch = s_DeliverBatchPool.Count > 0
+                            ? s_DeliverBatchPool.Pop()
+                            : new List<(MonoBehaviour, Func<MonoBehaviour, object, object>)>(4);
+                        batch.Clear();
+                        batch.Add((firstTarget, firstCall));
+                    }
+                    batch.Add((mb, call));
+                }
+            }
+            return firstTarget != null;
+        }
+
+        static void DeliverTrigger(GameObject receiver, Phase phase, Collider other)
+        {
+            if (!CollectReceivers(receiver, 3 + (int)phase, out var firstTarget, out var firstCall, out var batch))
+                return;
+            var name = s_TriggerMessages[(int)phase];
+            if (batch == null)
+            {
+                InvokePhysicsReceiver(firstTarget, firstCall, name, other);
+                return;
+            }
+            try
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var item = batch[i];
+                    if (item.Target.m_Destroyed) continue;
+                    InvokePhysicsReceiver(item.Target, item.Call, name, other);
+                }
+            }
+            finally
+            {
+                batch.Clear();
+                s_DeliverBatchPool.Push(batch);
+            }
+        }
+
+        static void DeliverCollision(GameObject receiver, Phase phase, Collision collision, bool sourceReusable)
+        {
+            int slot = (int)phase;
+            if (!CollectReceivers(receiver, slot, out var firstTarget, out var firstCall, out var batch))
+                return;
+            var name = s_CollisionMessages[slot];
+            if (batch == null)
+            {
+                InvokeCollisionReceiver(firstTarget, firstCall, name, collision, sourceReusable);
+                return;
+            }
+            try
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var item = batch[i];
+                    if (item.Target.m_Destroyed) continue;
+                    InvokeCollisionReceiver(item.Target, item.Call, name, collision, sourceReusable);
+                }
+            }
+            finally
+            {
+                batch.Clear();
+                s_DeliverBatchPool.Push(batch);
+            }
+        }
+
+        static void InvokeCollisionReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, Collision collision, bool sourceReusable)
+        {
+            Collision arg;
+            bool passedShared = false;
+            if (Physics.s_ReuseCollisionCallbacks)
+            {
+                if (!ReferenceEquals(collision, s_ReusedCollision))
+                    s_ReusedCollision.CopyFrom(collision, copyContacts: true);
+                arg = s_ReusedCollision;
+                passedShared = true;
+            }
+            else if (sourceReusable || ReferenceEquals(collision, s_ReusedCollision))
+            {
                 var retained = new Collision();
-                retained.CopyFrom(collision);
-                retained.m_Contacts = collision.contacts;
-                collision = retained;
+                retained.CopyFrom(collision, exactContactCopy: true);
+                arg = retained;
             }
-            Physics2DWorld.Deliver(receiver, name, typeof(Collision), collision);
+            else
+            {
+                arg = collision;
+            }
+            InvokePhysicsReceiver(mb, call, name, arg);
+            // If the callback itself turned reuse off after receiving the shared instance, detach
+            // the singleton so subsequent callbacks cannot overwrite what this callback received.
+            if (passedShared && !Physics.s_ReuseCollisionCallbacks)
+                s_ReusedCollision = new Collision();
+        }
+
+        static void PopulateCollisionFromBuffer(Collision target, in BufferedCollision buffered, bool exactContactCopy)
+        {
+            target.m_Collider = buffered.Collider;
+            target.m_Body = buffered.Body;
+            target.m_Self = buffered.Self;
+            target.m_RelativeVelocity = buffered.RelativeVelocity;
+            target.m_Impulse = buffered.Impulse;
+            int count = buffered.ContactCount;
+            target.m_ContactCount = count;
+            if (count == 0)
+            {
+                if (exactContactCopy) target.m_Contacts = Array.Empty<ContactPoint>();
+                return;
+            }
+            if (exactContactCopy) target.m_Contacts = new ContactPoint[count];
+            else target.EnsureContactCapacity(count);
+            CollectionsMarshal.AsSpan(s_BufferedContacts).Slice(buffered.ContactStart, count).CopyTo(target.m_Contacts);
+        }
+
+        static void DeliverBufferedCollision(GameObject receiver, Phase phase, int bufferIndex)
+        {
+            int slot = (int)phase;
+            if (!CollectReceivers(receiver, slot, out var firstTarget, out var firstCall, out var batch))
+                return;
+            var name = s_CollisionMessages[slot];
+            var buffered = s_BufferedCollisions[bufferIndex];
+            if (batch == null)
+            {
+                InvokeBufferedCollisionReceiver(firstTarget, firstCall, name, in buffered);
+                return;
+            }
+            try
+            {
+                for (int i = 0; i < batch.Count; i++)
+                {
+                    var item = batch[i];
+                    if (item.Target.m_Destroyed) continue;
+                    InvokeBufferedCollisionReceiver(item.Target, item.Call, name, in buffered);
+                }
+            }
+            finally
+            {
+                batch.Clear();
+                s_DeliverBatchPool.Push(batch);
+            }
+        }
+
+        static void InvokeBufferedCollisionReceiver(MonoBehaviour mb, Func<MonoBehaviour, object, object> call, string name, in BufferedCollision buffered)
+        {
+            Collision arg;
+            bool passedShared = false;
+            if (Physics.s_ReuseCollisionCallbacks)
+            {
+                if (buffered.Retained != null) s_ReusedCollision.CopyFrom(buffered.Retained, copyContacts: true);
+                else PopulateCollisionFromBuffer(s_ReusedCollision, in buffered, exactContactCopy: false);
+                arg = s_ReusedCollision;
+                passedShared = true;
+            }
+            else if (buffered.Retained != null)
+            {
+                arg = buffered.Retained;
+            }
+            else
+            {
+                var retained = new Collision();
+                PopulateCollisionFromBuffer(retained, in buffered, exactContactCopy: true);
+                arg = retained;
+            }
+            InvokePhysicsReceiver(mb, call, name, arg);
+            if (passedShared && !Physics.s_ReuseCollisionCallbacks)
+                s_ReusedCollision = new Collision();
+        }
+
+        static int BufferCollision(in Pair pair, Collider self, Collider other, Phase phase, bool flip)
+        {
+            int index = s_BufferedCollisions.Count;
+            if (!Physics.s_ReuseCollisionCallbacks)
+            {
+                var retained = MakeCollision(in pair, self, other, phase, flip);
+                s_BufferedCollisions.Add(new BufferedCollision(null, null, null, default, default, 0, 0, retained));
+                return index;
+            }
+            var relVel = phase == Phase.Enter
+                ? (flip ? -pair.EnterRelativeVelocity : pair.EnterRelativeVelocity)
+                : PreStepVelocity(other) - PreStepVelocity(self);
+            var impulse = Vector3.zero;
+            int start = s_BufferedContacts.Count;
+            int count = 0;
+            if (phase != Phase.Exit)
+            {
+                CollectContacts(self, other, s_BufferedContacts);
+                count = s_BufferedContacts.Count - start;
+                var span = CollectionsMarshal.AsSpan(s_BufferedContacts);
+                for (int i = start; i < start + count; i++)
+                    impulse += span[i].m_Impulse;
+            }
+            s_BufferedCollisions.Add(new BufferedCollision(other, other.AttachedBody, self, relVel, impulse, start, count, null));
+            return index;
         }
 
         static List<ContactDelivery> PrepareCollisionMessages()
         {
             var deliveries = s_ContactDeliveries;
             deliveries.Clear();
-            s_CollisionSnapshotsUsed = 0;
+            s_BufferedCollisions.Clear();
+            s_BufferedContacts.Clear();
             if (s_PairOrder.Count == 0) return deliveries;
             var pairs = CheckoutPairSnapshot();
             try
             {
                 for (int i = 0; i < pairs.Count; i++)
                 {
-                    var pair = pairs[i];
-                    if (pair.IsTrigger) continue;
-                    bool enter=pair.EnterPending, exit=pair.ExitPending;
-                    bool stay=!exit && pair.Touching>0 && !enter && (IsAwake(pair.A) || IsAwake(pair.B) ||
-                        (!IsDynamic(pair.A) && !IsDynamic(pair.B) && pair.ContactStayReported));
-                    pair.EnterPending=false; pair.ExitPending=false;
-                    if (enter) Prepare(pair, Phase.Enter);
-                    if (stay) Prepare(pair, Phase.Stay);
+                    int idx = pairs[i];
+                    ref var slot = ref s_Space.PairSlots[idx];
+                    if (slot.IsTrigger) continue;
+                    bool enter = slot.EnterPending, exit = slot.ExitPending;
+                    bool stay = !exit && slot.Touching > 0 && !enter && (IsAwake(slot.A) || IsAwake(slot.B) ||
+                        (!IsDynamic(slot.A) && !IsDynamic(slot.B) && slot.ContactStayReported));
+                    slot.EnterPending = false;
+                    slot.ExitPending = false;
+                    if (!enter && !stay && !exit) continue;
+                    var pair = slot;
+                    if (enter) Prepare(in pair, Phase.Enter);
+                    if (stay) Prepare(in pair, Phase.Stay);
                     if (exit)
                     {
-                        Prepare(pair, Phase.Exit);
-                        if (pair.Touching==0 && !pair.EnterPending)
-                        { s_Pairs.Remove(EventKey(pair.A,pair.B,false)); s_PairOrder.Remove(pair); }
+                        Prepare(in pair, Phase.Exit);
+                        ref var after = ref s_Space.PairSlots[idx];
+                        if (after.Touching == 0 && !after.EnterPending)
+                            RemoveExitedPair(idx);
                     }
                 }
             }
             finally { ReturnPairSnapshot(pairs); }
             return deliveries;
-            void Prepare(Pair pair, Phase phase)
+            void Prepare(in Pair pair, Phase phase)
             {
-                Side(pair.A,pair.B,false); Side(pair.B,pair.A,true);
-                void Side(Collider self, Collider other, bool flip)
+                Side(in pair, pair.A, pair.B, false);
+                Side(in pair, pair.B, pair.A, true);
+                void Side(in Pair p, Collider self, Collider other, bool flip)
                 {
-                    var go=self.m_GameObject;
-                    if (go==null || go.m_Destroyed || !go.activeInHierarchy) return;
+                    var go = self.m_GameObject;
+                    if (go == null || go.m_Destroyed || !go.activeInHierarchy) return;
                     var bodyGo = self.AttachedBody?.m_GameObject;
-                    bool ownReceiver = ReceivesColliderMessages(self) && ReceiverRequest(go) != 0;
-                    bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && ReceiverRequest(bodyGo) != 0;
+                    bool ownReceiver = ReceivesColliderMessages(self) && HasCollisionPhaseReceiver(go, phase);
+                    bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && HasCollisionPhaseReceiver(bodyGo, phase);
                     if (!ownReceiver && !bodyReceiver) return;
-                    var collision=MakeCollision(pair,self,other,phase,flip, snapshot: true);
-                    var name=s_CollisionMessages[(int)phase];
-                    if (ownReceiver) deliveries.Add(new ContactDelivery(go,name,collision));
-                    if (bodyReceiver) deliveries.Add(new ContactDelivery(bodyGo,name,collision));
+                    int bufferIndex = BufferCollision(in p, self, other, phase, flip);
+                    if (ownReceiver) deliveries.Add(new ContactDelivery(go, phase, bufferIndex));
+                    if (bodyReceiver) deliveries.Add(new ContactDelivery(bodyGo, phase, bufferIndex));
                 }
             }
         }
@@ -2237,7 +2645,7 @@ namespace Unbound.Runtime
         // ------------------------------------------------------------------ contacts and callbacks
 
         /// <summary>The touch state of two colliders: Unity reports contacts per collider pair.</summary>
-        internal sealed class Pair
+        internal struct Pair
         {
             internal Collider A, B;
             internal int Touching;
@@ -2248,20 +2656,48 @@ namespace Unbound.Runtime
             internal Vector3 EnterRelativeVelocity;
         }
 
+        internal readonly struct EventPairKey : IEquatable<EventPairKey>
+        {
+            internal readonly PairKey Colliders;
+            internal readonly bool Trigger;
+
+            internal EventPairKey(Collider a, Collider b, bool trigger)
+            {
+                Colliders = new PairKey(a, b);
+                Trigger = trigger;
+            }
+
+            public bool Equals(EventPairKey other) => Trigger == other.Trigger && Colliders.Equals(other.Colliders);
+
+            public override bool Equals(object obj) => obj is EventPairKey other && Equals(other);
+
+            public override int GetHashCode() => (Colliders.GetHashCode() * 397) ^ (Trigger ? 1 : 0);
+        }
+
         static B3.Pair[] s_EventBuffer = new B3.Pair[64];
 
-        static (PairKey, bool) EventKey(Collider a, Collider b, bool trigger) => (new PairKey(a, b), trigger);
+        static EventPairKey EventKey(Collider a, Collider b, bool trigger) => new EventPairKey(a, b, trigger);
 
-        internal static Pair FindPair(Collider a, Collider b) => s_Pairs.TryGetValue(EventKey(a, b, false), out var pair) ? pair : null;
+        static void RemoveExitedPair(int idx)
+        {
+            var pair = s_Space.PairSlots[idx];
+            if (s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger)))
+            {
+                s_PairOrder.Remove(idx);
+                ReleasePair(idx);
+            }
+        }
 
         static void ForgetPairs(Collider c)
         {
             for (int i = s_PairOrder.Count - 1; i >= 0; i--)
             {
-                var p = s_PairOrder[i];
+                int idx = s_PairOrder[i];
+                var p = s_Space.PairSlots[idx];
                 if (!ReferenceEquals(p.A, c) && !ReferenceEquals(p.B, c)) continue;
-                s_Pairs.Remove(EventKey(p.A, p.B, p.IsTrigger));
+                bool removed = s_Pairs.Remove(EventKey(p.A, p.B, p.IsTrigger));
                 s_PairOrder.RemoveAt(i);
+                if (removed) ReleasePair(idx);
             }
         }
 
@@ -2279,7 +2715,8 @@ namespace Unbound.Runtime
 
         static void CollectEvents()
         {
-            foreach (var pair in s_PairOrder) pair.ContactStayReported = false;
+            for (int i = 0; i < s_PairOrder.Count; i++)
+                s_Space.PairSlots[s_PairOrder[i]].ContactStayReported = false;
             Collect(B3.Events.ContactBegin, begin: true, trigger: false);
             Collect(B3.Events.SensorBegin, begin: true, trigger: true);
             Collect(B3.Events.ContactEnd, begin: false, trigger: false);
@@ -2289,8 +2726,8 @@ namespace Unbound.Runtime
             {
                 var e = s_EventBuffer[i];
                 var a = ColliderOf(e.A); var b = ColliderOf(e.B);
-                if (a != null && b != null && s_Pairs.TryGetValue(EventKey(a, b, false), out var pair))
-                    pair.ContactStayReported = true;
+                if (a != null && b != null && s_Pairs.TryGetValue(EventKey(a, b, false), out int idx))
+                    s_Space.PairSlots[idx].ContactStayReported = true;
             }
         }
 
@@ -2322,12 +2759,13 @@ namespace Unbound.Runtime
             if (trigger && a.AttachedBody == null && b.AttachedBody == null &&
                 !(a is CharacterController) && !(b is CharacterController)) return;
             var key = EventKey(a, b, trigger);
-            if (!s_Pairs.TryGetValue(key, out var pair))
+            if (!s_Pairs.TryGetValue(key, out int idx))
             {
-                pair = new Pair { A = a, B = b };
-                s_Pairs[key] = pair;
-                s_PairOrder.Add(pair);
+                idx = RentPair(a, b);
+                s_Pairs[key] = idx;
+                s_PairOrder.Add(idx);
             }
+            ref var pair = ref s_Space.PairSlots[idx];
             pair.IsTrigger = trigger;
             pair.Touching++;
             if (pair.Touching != 1) return;
@@ -2343,7 +2781,8 @@ namespace Unbound.Runtime
 
         static void End(Collider a, Collider b, bool trigger)
         {
-            if (!s_Pairs.TryGetValue(EventKey(a, b, trigger), out var pair)) return;
+            if (!s_Pairs.TryGetValue(EventKey(a, b, trigger), out int idx)) return;
+            ref var pair = ref s_Space.PairSlots[idx];
             pair.Touching = Math.Max(0, pair.Touching - 1);
             if (pair.Touching > 0) return;
             pair.ExitPending = true;
@@ -2382,45 +2821,46 @@ namespace Unbound.Runtime
             finally { ReturnPairSnapshot(pairs); }
         }
 
-        static void Dispatch(List<Pair> pairs, bool triggers)
+        static void Dispatch(List<int> pairs, bool triggers)
         {
             for (int i = 0; i < pairs.Count; i++)
             {
-                var pair = pairs[i];
-                if (pair.IsTrigger != triggers) continue;
-                bool enter = pair.EnterPending, exit = pair.ExitPending;
+                int idx = pairs[i];
+                ref var slot = ref s_Space.PairSlots[idx];
+                if (slot.IsTrigger != triggers) continue;
+                bool enter = slot.EnterPending, exit = slot.ExitPending;
                 // Unity sends trigger Stay for every overlapping simulation, including Enter
                 // and sleeping pairs. Snapshot before callbacks: disabling a collider during
                 // Enter does not retract this simulation's already recorded Stay.
-                bool stay = !exit && pair.Touching > 0 && (pair.IsTrigger || (!enter &&
-                    (IsAwake(pair.A) || IsAwake(pair.B) ||
-                     (!IsDynamic(pair.A) && !IsDynamic(pair.B) && pair.ContactStayReported))));
-                pair.EnterPending = false;
-                pair.ExitPending = false;
-                if (enter) Send(pair, Phase.Enter);
-                if (stay) Send(pair, Phase.Stay);
+                bool stay = !exit && slot.Touching > 0 && (slot.IsTrigger || (!enter &&
+                    (IsAwake(slot.A) || IsAwake(slot.B) ||
+                     (!IsDynamic(slot.A) && !IsDynamic(slot.B) && slot.ContactStayReported))));
+                slot.EnterPending = false;
+                slot.ExitPending = false;
+                if (!enter && !stay && !exit) continue;
+                var pair = slot;
+                if (enter) Send(in pair, Phase.Enter);
+                if (stay) Send(in pair, Phase.Stay);
                 if (exit)
                 {
-                    Send(pair, Phase.Exit);
-                    if (pair.Touching == 0 && !pair.EnterPending)
-                    {
-                        s_Pairs.Remove(EventKey(pair.A, pair.B, pair.IsTrigger));
-                        s_PairOrder.Remove(pair);
-                    }
+                    Send(in pair, Phase.Exit);
+                    ref var after = ref s_Space.PairSlots[idx];
+                    if (after.Touching == 0 && !after.EnterPending)
+                        RemoveExitedPair(idx);
                 }
             }
         }
 
-        static void Send(Pair pair, Phase phase)
+        static void Send(in Pair pair, Phase phase)
         {
             if (!pair.IsTrigger && !Physics.s_InvokeCollisionCallbacks) return;
-            SendSide(pair, pair.A, pair.B, phase, flip: false);
-            SendSide(pair, pair.B, pair.A, phase, flip: true);
+            SendSide(in pair, pair.A, pair.B, phase, flip: false);
+            SendSide(in pair, pair.B, pair.A, phase, flip: true);
         }
 
         /// <summary>The messages <paramref name="self"/>'s objects get about <paramref name="other"/>:
         /// its own GameObject's scripts and its rigidbody's, when that is another GameObject.</summary>
-        static void SendSide(Pair pair, Collider self, Collider other, Phase phase, bool flip)
+        static void SendSide(in Pair pair, Collider self, Collider other, Phase phase, bool flip)
         {
             if (self.m_Destroyed && phase != Phase.Exit) return;
             var go = self.m_GameObject;
@@ -2429,32 +2869,25 @@ namespace Unbound.Runtime
             var bodyGo = body != null && !body.m_Destroyed ? body.m_GameObject : null;
             if (pair.IsTrigger)
             {
-                var name = s_TriggerMessages[(int)phase];
-                Physics2DWorld.Deliver(go, name, typeof(Collider), other);
-                if (bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy) Physics2DWorld.Deliver(bodyGo, name, typeof(Collider), other);
+                DeliverTrigger(go, phase, other);
+                if (bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy) DeliverTrigger(bodyGo, phase, other);
             }
             else
             {
-                var name = s_CollisionMessages[(int)phase];
-                bool ownReceiver = ReceivesColliderMessages(self) && ReceiverRequest(go) != 0;
-                bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && ReceiverRequest(bodyGo) != 0;
+                bool ownReceiver = ReceivesColliderMessages(self) && HasCollisionPhaseReceiver(go, phase);
+                bool bodyReceiver = bodyGo != null && bodyGo != go && bodyGo.activeInHierarchy && HasCollisionPhaseReceiver(bodyGo, phase);
                 if (!ownReceiver && !bodyReceiver) return;
-                var collision = MakeCollision(pair, self, other, phase, flip);
-                if (ownReceiver) DeliverCollision(go, name, collision);
-                if (bodyReceiver) DeliverCollision(bodyGo, name, collision);
+                bool reusable = Physics.s_ReuseCollisionCallbacks;
+                var collision = MakeCollision(in pair, self, other, phase, flip);
+                if (ownReceiver) DeliverCollision(go, phase, collision, reusable);
+                if (bodyReceiver) DeliverCollision(bodyGo, phase, collision, reusable);
             }
         }
 
-        static Collision MakeCollision(Pair pair, Collider self, Collider other, Phase phase, bool flip, bool snapshot = false)
+        static Collision MakeCollision(in Pair pair, Collider self, Collider other, Phase phase, bool flip)
         {
-            Collision collision;
-            if (!Physics.s_ReuseCollisionCallbacks) collision = new Collision();
-            else if (!snapshot) collision = s_ReusedCollision;
-            else
-            {
-                if (s_CollisionSnapshotsUsed == s_CollisionSnapshots.Count) s_CollisionSnapshots.Add(new Collision());
-                collision = s_CollisionSnapshots[s_CollisionSnapshotsUsed++];
-            }
+            bool reuse = Physics.s_ReuseCollisionCallbacks;
+            Collision collision = reuse ? s_ReusedCollision : new Collision();
             collision.m_Collider = other;
             collision.m_Body = other.AttachedBody;
             collision.m_Self = self;
@@ -2467,11 +2900,15 @@ namespace Unbound.Runtime
             var points = s_CollisionPoints;
             points.Clear();
             CollectContacts(self, other, points);
-            if (collision.m_Contacts.Length < points.Count)
-                collision.m_Contacts = new ContactPoint[Math.Max(4, points.Count * 2)];
-            points.CopyTo(collision.m_Contacts);
-            collision.m_ContactCount = points.Count;
-            foreach (var point in points) collision.m_Impulse += point.m_Impulse;
+            int pointCount = points.Count;
+            if (pointCount > 0)
+            {
+                if (reuse) collision.EnsureContactCapacity(pointCount);
+                else collision.m_Contacts = new ContactPoint[pointCount];
+                points.CopyTo(collision.m_Contacts);
+                collision.m_ContactCount = pointCount;
+                for (int i = 0; i < pointCount; i++) collision.m_Impulse += points[i].m_Impulse;
+            }
             return collision;
         }
 
