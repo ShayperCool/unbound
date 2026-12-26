@@ -51,6 +51,17 @@ fn gamma_to_linear(c: f32) -> f32 {
 #[cfg(feature = "desktop")]
 use unbound_assets::color::gamma_to_linear;
 
+/// Precomputed fragment-output reflection extracted from WGSL once at [`ProgramGpu`] creation
+/// so the renderer never needs to retain raw WGSL source strings after `wgpu::ShaderModule`
+/// creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FragmentWgslMeta {
+    pub(crate) writes_depth: bool,
+    pub(crate) output_kinds: [Option<OutputKind>; 8],
+    pub(crate) outputs: u8,
+    pub(crate) can_omit_for_depth_only: bool,
+}
+
 pub(crate) struct ProgramGpu {
     pub(crate) shader: String,
     pub(crate) program: Arc<Compiled>,
@@ -62,6 +73,8 @@ pub(crate) struct ProgramGpu {
     buffer_names: Vec<PropName>,
     pub(crate) vertex: wgpu::ShaderModule,
     pub(crate) fragment: wgpu::ShaderModule,
+    /// Precomputed fragment output metadata extracted before stripping raw WGSL strings.
+    pub(crate) fragment_meta: FragmentWgslMeta,
     /// Native SPIR-V graphics stages for geometry/tessellation shaders (`None` for WGSL passes).
     pub(crate) native_stages: Option<wgpu::NativeGraphicsStages>,
     /// The fragment program without its depth output ([`Depthless`]), made the first time a
@@ -95,12 +108,12 @@ pub(crate) struct ProgramGpu {
     has_instancing_keyword: bool,
 }
 
-/// A fragment program without its depth output: its module, entry point and WGSL.
+/// A fragment program without its depth output: its module, entry point and precomputed metadata.
 #[derive(Clone)]
 pub(crate) struct Depthless {
     module: wgpu::ShaderModule,
     entry: String,
-    wgsl: String,
+    meta: FragmentWgslMeta,
 }
 
 /// The most uniform bindings of a program's cbuffers the renderer binds ([`Compiled::uniform_bindings`]):
@@ -1037,13 +1050,8 @@ impl CompiledPrograms {
         first: Option<wgpu::TextureFormat>,
         extra: &[Option<wgpu::TextureFormat>; 7],
     ) -> bool {
-        let program = &self.programs[id as usize].program;
-        crate::pipelines::output_mismatch(
-            first,
-            extra,
-            program_output_kinds(program, &program.fragment),
-        )
-        .is_none()
+        let meta = self.programs[id as usize].fragment_meta;
+        crate::pipelines::output_mismatch(first, extra, meta.output_kinds).is_none()
     }
     pub fn begin_frame(&mut self) {
         self.caches.clear();

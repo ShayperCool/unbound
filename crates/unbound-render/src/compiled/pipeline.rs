@@ -28,6 +28,58 @@ pub(super) fn program_output_kinds(program: &Compiled, wgsl: &str) -> [Option<Ou
     crate::pipelines::fragment_output_kinds(wgsl)
 }
 
+impl FragmentWgslMeta {
+    pub(super) fn from_program(program: &Compiled) -> Self {
+        let wgsl = program.fragment.as_str();
+        Self {
+            writes_depth: program.native_stages.is_none() && crate::pipelines::writes_depth(wgsl),
+            output_kinds: program_output_kinds(program, wgsl),
+            outputs: if program.native_stages.is_some() {
+                program.native_fragment_outputs
+            } else {
+                crate::pipelines::fragment_outputs(wgsl)
+            },
+            can_omit_for_depth_only: program.native_stages.is_none()
+                && crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
+        }
+    }
+
+    pub(super) fn from_wgsl(wgsl: &str) -> Self {
+        Self {
+            writes_depth: crate::pipelines::writes_depth(wgsl),
+            output_kinds: crate::pipelines::fragment_output_kinds(wgsl),
+            outputs: crate::pipelines::fragment_outputs(wgsl),
+            can_omit_for_depth_only: crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
+        }
+    }
+}
+
+/// Drops bulky WGSL source strings from an unshared `Arc<Compiled>` (such as variants lazily
+/// decoded from a file-backed `shaders.ushader` bundle) once `wgpu::ShaderModule`s and
+/// [`FragmentWgslMeta`] have been built. Preserves `fragment` only on runtime-compile builds
+/// when a depth-writing shader lacks a precompiled `fragment_without_depth` fallback.
+pub(super) fn strip_compiled_wgsl(
+    program: Arc<Compiled>,
+    fragment_meta: FragmentWgslMeta,
+) -> Arc<Compiled> {
+    let keep_fragment_for_runtime_depth_strip = cfg!(feature = "runtime-shader-compile")
+        && fragment_meta.writes_depth
+        && program.fragment_without_depth.is_none();
+    match Arc::try_unwrap(program) {
+        Ok(mut owned) => {
+            owned.vertex = String::new();
+            if !keep_fragment_for_runtime_depth_strip {
+                owned.fragment = String::new();
+            }
+            if !fragment_meta.writes_depth {
+                owned.fragment_without_depth = None;
+            }
+            Arc::new(owned)
+        }
+        Err(shared) => shared,
+    }
+}
+
 pub(super) fn dynamic_uniform() -> wgpu::BindingType {
     wgpu::BindingType::Buffer {
         ty: wgpu::BufferBindingType::Uniform,
@@ -260,24 +312,32 @@ pub(crate) fn build_program_gpu(
         program.vertex_inputs,
         program.extra_vertex_inputs,
     );
+    let fragment_meta = FragmentWgslMeta::from_program(&program);
     let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
+    let buffer_names = program
+        .buffers
+        .iter()
+        .map(|b| PropName::intern(&b.name))
+        .collect();
+    let vertex_inputs = program.vertex_inputs;
+    let sprite_color = program.uniforms.iter().any(|u| u.name == SPRITE_COLOR);
+    let dots = crate::dots::DotsLayout::of(&program);
+    let gpu_instancing = GpuInstancingLayout::of(&program);
+    let program = strip_compiled_wgsl(program, fragment_meta);
     Ok(ProgramGpu {
         shader: shader.into(),
         plan,
         bindings,
-        buffer_names: program
-            .buffers
-            .iter()
-            .map(|b| PropName::intern(&b.name))
-            .collect(),
-        vertex_inputs: program.vertex_inputs,
+        buffer_names,
+        vertex_inputs,
         vertex_stream_mask,
-        sprite_color: program.uniforms.iter().any(|u| u.name == SPRITE_COLOR),
-        dots: crate::dots::DotsLayout::of(&program),
-        gpu_instancing: GpuInstancingLayout::of(&program),
+        sprite_color,
+        dots,
+        gpu_instancing,
         has_instancing_keyword,
         vertex,
         fragment,
+        fragment_meta,
         native_stages,
         depthless: None,
         program,
@@ -297,6 +357,7 @@ pub(crate) struct PsoBuildInputs {
     pub(crate) layout: wgpu::PipelineLayout,
     pub(crate) vertex: wgpu::ShaderModule,
     pub(crate) fragment: wgpu::ShaderModule,
+    pub(crate) fragment_meta: FragmentWgslMeta,
     pub(crate) program: Arc<Compiled>,
     pub(crate) vertex_stream_mask: u8,
     pub(crate) native_stages: Option<wgpu::NativeGraphicsStages>,
@@ -313,6 +374,7 @@ pub(crate) fn build_render_pipeline_for_program(
     layout: &wgpu::PipelineLayout,
     vertex: &wgpu::ShaderModule,
     fragment_module: &wgpu::ShaderModule,
+    fragment_meta: FragmentWgslMeta,
     program: &Compiled,
     vertex_stream_mask: u8,
     native_stages: Option<&wgpu::NativeGraphicsStages>,
@@ -324,7 +386,7 @@ pub(crate) fn build_render_pipeline_for_program(
     (String, Option<Result<Depthless, String>>),
 > {
     if let Some(native) = native_stages {
-        let kinds = program_output_kinds(program, &program.fragment);
+        let kinds = fragment_meta.output_kinds;
         if let Some((location, kind, format)) =
             crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
         {
@@ -356,10 +418,7 @@ pub(crate) fn build_render_pipeline_for_program(
         return Ok((pipeline, None));
     }
     let mut new_depthless: Option<Result<Depthless, String>> = None;
-    if key.depth.is_none()
-        && existing_depthless.is_none()
-        && crate::pipelines::writes_depth(&program.fragment)
-    {
+    if key.depth.is_none() && existing_depthless.is_none() && fragment_meta.writes_depth {
         let device_type = unbound_graphics::current_device();
         new_depthless = Some(if device_type.draws_depth_output_without_depth_buffer() {
             let stripped = if let Some((wgsl, entry)) = &program.fragment_without_depth {
@@ -376,23 +435,26 @@ pub(crate) fn build_render_pipeline_for_program(
                     Err("depth-stripped fragment variant was not precompiled".to_string())
                 }
             };
-            stripped.map(|(wgsl, entry)| Depthless {
-                // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
-                // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
-                module: {
-                    let _pso_scope = crate::stage_profile::scope_pso();
-                    unsafe {
-                        device.create_shader_module_trusted(
-                            wgpu::ShaderModuleDescriptor {
-                                label: Some(&format!("{shader} (fragment, no depth)")),
-                                source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
-                            },
-                            shader_runtime_checks(),
-                        )
-                    }
-                },
-                entry,
-                wgsl,
+            stripped.map(|(wgsl, entry)| {
+                let meta = FragmentWgslMeta::from_wgsl(&wgsl);
+                Depthless {
+                    // SAFETY: `wgsl` is derived from the program's trusted compiled fragment
+                    // shader; see `shader_runtime_checks()` for per-backend bounds semantics.
+                    module: {
+                        let _pso_scope = crate::stage_profile::scope_pso();
+                        unsafe {
+                            device.create_shader_module_trusted(
+                                wgpu::ShaderModuleDescriptor {
+                                    label: Some(&format!("{shader} (fragment, no depth)")),
+                                    source: wgpu::ShaderSource::Wgsl(wgsl.as_str().into()),
+                                },
+                                shader_runtime_checks(),
+                            )
+                        }
+                    },
+                    entry,
+                    meta,
+                }
             })
         } else {
             Err(format!(
@@ -401,20 +463,19 @@ pub(crate) fn build_render_pipeline_for_program(
         });
     }
     let active_depthless = existing_depthless.or(new_depthless.as_ref());
-    let (fragment, entry, wgsl) = match (active_depthless, key.depth) {
+    let (fragment, entry, active_meta) = match (active_depthless, key.depth) {
         (Some(depthless), None) => match depthless {
-            Ok(d) => (&d.module, d.entry.as_str(), d.wgsl.as_str()),
+            Ok(d) => (&d.module, d.entry.as_str(), d.meta),
             Err(why) => return Err((why.clone(), new_depthless)),
         },
         _ => (
             fragment_module,
             program.fragment_entry.as_str(),
-            program.fragment.as_str(),
+            fragment_meta,
         ),
     };
-    let kinds = crate::pipelines::fragment_output_kinds(wgsl);
     if let Some((location, kind, format)) =
-        crate::pipelines::output_mismatch(key.format, &key.extra, kinds)
+        crate::pipelines::output_mismatch(key.format, &key.extra, active_meta.output_kinds)
     {
         return Err((
             format!("its output {location} ({kind:?}) cannot be written into a {format:?} target"),
@@ -428,8 +489,8 @@ pub(crate) fn build_render_pipeline_for_program(
         (fragment, entry),
         key,
         vertex_stream_mask,
-        crate::pipelines::fragment_outputs(wgsl),
-        crate::pipelines::can_omit_fragment_for_depth_only(wgsl),
+        active_meta.outputs,
+        active_meta.can_omit_for_depth_only,
         pipeline_cache,
     );
     Ok((pipeline, new_depthless))
@@ -603,8 +664,7 @@ impl CompiledPrograms {
                 return None;
             }
         };
-        let id =
-            self.install_program_gpu(Some(ptr_key), Some(variant_key), Some(canonical_key), gpu);
+        let id = self.install_program_gpu(true, Some(variant_key), Some(canonical_key), gpu);
         Some(id)
     }
 
@@ -793,12 +853,7 @@ impl CompiledPrograms {
                         &mut self.native_placeholder,
                     ) {
                         Ok(gpu) => {
-                            self.install_program_gpu(
-                                Some(ptr_key),
-                                Some(key),
-                                Some(canonical_key),
-                                gpu,
-                            );
+                            self.install_program_gpu(true, Some(key), Some(canonical_key), gpu);
                         }
                         Err(why) => {
                             tracing::warn!(
@@ -874,6 +929,7 @@ impl CompiledPrograms {
             layout: gpu.layout.clone(),
             vertex: gpu.vertex.clone(),
             fragment: gpu.fragment.clone(),
+            fragment_meta: gpu.fragment_meta,
             program: Arc::clone(&gpu.program),
             vertex_stream_mask: gpu.vertex_stream_mask,
             native_stages: gpu.native_stages.clone(),
@@ -917,8 +973,7 @@ impl CompiledPrograms {
             }
             return existing_id;
         }
-        let ptr_key = Arc::as_ptr(&gpu.program) as usize;
-        self.install_program_gpu(Some(ptr_key), Some(key), Some(canonical_key), gpu)
+        self.install_program_gpu(true, Some(key), Some(canonical_key), gpu)
     }
 
     /// Installs a variant compilation outcome produced by scoped parallel batch pre-compilation.
@@ -989,12 +1044,13 @@ impl CompiledPrograms {
 
     pub(super) fn install_program_gpu(
         &mut self,
-        ptr_key: Option<usize>,
+        record_ptr: bool,
         variant_key: Option<crate::async_shader::VariantKey>,
         canonical_key: Option<crate::async_shader::VariantKey>,
         gpu: ProgramGpu,
     ) -> u32 {
         let id = self.programs.len() as u32;
+        let ptr_key = record_ptr.then(|| Arc::as_ptr(&gpu.program) as usize);
         self.programs.push(gpu);
         self.used_mask.push(false);
         if let Some(ptr) = ptr_key {
@@ -1035,7 +1091,7 @@ impl CompiledPrograms {
             &mut self.native_placeholder,
         )
         .expect("built-in cyan async placeholder shader must always build");
-        let id = self.install_program_gpu(None, None, None, gpu);
+        let id = self.install_program_gpu(false, None, None, gpu);
         self.cyan_placeholder = Some((clip_depth_zero_to_one, id));
         id
     }
@@ -1089,6 +1145,7 @@ impl CompiledPrograms {
             label: Some("test module"),
             source: wgpu::ShaderSource::Wgsl(shader_src.into()),
         });
+        let fragment_meta = FragmentWgslMeta::from_program(&program);
         let has_instancing_keyword = program.keywords.iter().any(|k| k == "INSTANCING_ON");
         let gpu = ProgramGpu {
             shader: "Test/Dummy".into(),
@@ -1103,6 +1160,7 @@ impl CompiledPrograms {
             has_instancing_keyword,
             vertex: module.clone(),
             fragment: module,
+            fragment_meta,
             native_stages: None,
             depthless: None,
             program,
@@ -1155,6 +1213,7 @@ impl CompiledPrograms {
             &gpu.layout,
             &gpu.vertex,
             &gpu.fragment,
+            gpu.fragment_meta,
             &gpu.program,
             gpu.vertex_stream_mask,
             gpu.native_stages.as_ref(),
@@ -1234,6 +1293,7 @@ impl CompiledPrograms {
             layout: gpu.layout.clone(),
             vertex: gpu.vertex.clone(),
             fragment: gpu.fragment.clone(),
+            fragment_meta: gpu.fragment_meta,
             program: Arc::clone(&gpu.program),
             vertex_stream_mask: gpu.vertex_stream_mask,
             native_stages: gpu.native_stages.clone(),
@@ -1241,5 +1301,111 @@ impl CompiledPrograms {
             pipeline_cache: self.pipeline_cache.clone(),
         });
         PipelineLookup::Pending
+    }
+}
+
+#[cfg(test)]
+mod strip_wgsl_tests {
+    use super::*;
+
+    fn sample_compiled(
+        vertex_pad: usize,
+        fragment_pad: usize,
+        writes_depth: bool,
+        with_depthless: bool,
+    ) -> Compiled {
+        let mut vertex = format!(
+            "@vertex fn vs() -> @builtin(position) vec4<f32> {{ return vec4<f32>(0.0); }}\n// {}\n",
+            "v".repeat(vertex_pad)
+        );
+        let mut fragment = if writes_depth {
+            format!(
+                "struct Out {{ @location(0) c: vec4<f32>, @builtin(frag_depth) d: f32 }}\n\
+                 @fragment fn fs() -> Out {{ return Out(vec4<f32>(1.0), 0.5); }}\n// {}\n",
+                "f".repeat(fragment_pad)
+            )
+        } else {
+            format!(
+                "@fragment fn fs() -> @location(0) vec4<f32> {{ return vec4<f32>(1.0); }}\n// {}\n",
+                "f".repeat(fragment_pad)
+            )
+        };
+        vertex.shrink_to_fit();
+        fragment.shrink_to_fit();
+        Compiled {
+            vertex,
+            fragment,
+            vertex_entry: "vs".into(),
+            fragment_entry: "fs".into(),
+            uniforms: Vec::new(),
+            instanced_properties: Vec::new(),
+            mesh_instance_stride: None,
+            mesh_instance_uniform_scaling: false,
+            mesh_instance_max_count: None,
+            uniform_size: 0,
+            uniform_bindings: Vec::new(),
+            textures: Vec::new(),
+            texture_dims: Vec::new(),
+            main_texture: false,
+            keywords: Vec::new(),
+            texture_slots: Vec::new(),
+            texture_aliases: Vec::new(),
+            blocks: Vec::new(),
+            buffers: Vec::new(),
+            storage_textures: Vec::new(),
+            extra_vertex_inputs: false,
+            vertex_inputs: false,
+            framebuffer_fetch: 0,
+            native_stages: None,
+            native_fragment_outputs: 0,
+            native_fragment_output_kinds: Vec::new(),
+            fragment_without_depth: with_depthless.then(|| {
+                (
+                    "@fragment fn fs_nd() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }"
+                        .into(),
+                    "fs_nd".into(),
+                )
+            }),
+        }
+    }
+
+    #[test]
+    fn strip_compiled_wgsl_releases_wgsl_strings_and_preserves_metadata() {
+        // Non-depth-writing lazy variant (unshared Arc): both vertex & fragment WGSL are freed.
+        let orig = Arc::new(sample_compiled(64 * 1024, 96 * 1024, false, true));
+        let before_bytes = orig.vertex.capacity() + orig.fragment.capacity();
+        assert!(before_bytes >= 160 * 1024);
+        let meta = FragmentWgslMeta::from_program(&orig);
+        assert!(!meta.writes_depth);
+        assert_eq!(meta.outputs, 1);
+
+        let stripped = strip_compiled_wgsl(orig, meta);
+        let after_bytes = stripped.vertex.capacity() + stripped.fragment.capacity();
+        assert_eq!(after_bytes, 0, "expected 100% of WGSL strings released");
+        assert!(stripped.fragment_without_depth.is_none());
+        assert_eq!(stripped.vertex_entry, "vs");
+        assert_eq!(stripped.fragment_entry, "fs");
+
+        // Depth-writing variant WITH precompiled fragment_without_depth: vertex & fragment freed,
+        // fragment_without_depth preserved for lazy depthless target PSO creation.
+        let depth_precompiled = Arc::new(sample_compiled(32 * 1024, 48 * 1024, true, true));
+        let depth_meta = FragmentWgslMeta::from_program(&depth_precompiled);
+        assert!(depth_meta.writes_depth);
+        let stripped_depth = strip_compiled_wgsl(depth_precompiled, depth_meta);
+        assert_eq!(stripped_depth.vertex.capacity(), 0);
+        assert_eq!(stripped_depth.fragment.capacity(), 0);
+        assert!(stripped_depth.fragment_without_depth.is_some());
+
+        // Control: depth-writing variant WITHOUT precompiled fragment_without_depth preserves
+        // fragment WGSL on runtime-shader-compile builds (and drops it on mobile precompiled builds).
+        let depth_runtime = Arc::new(sample_compiled(32 * 1024, 48 * 1024, true, false));
+        let rt_meta = FragmentWgslMeta::from_program(&depth_runtime);
+        let stripped_rt = strip_compiled_wgsl(depth_runtime, rt_meta);
+        assert_eq!(stripped_rt.vertex.capacity(), 0);
+        if cfg!(feature = "runtime-shader-compile") {
+            assert!(!stripped_rt.fragment.is_empty());
+        } else {
+            assert_eq!(stripped_rt.fragment.capacity(), 0);
+        }
     }
 }

@@ -13,9 +13,15 @@ const MIN_CHUNK_BYTES: u64 = 256 * 1024;
 /// and are released after [`IDLE_CHUNK_FRAMES`] idle frames.
 const HIGH_WATER_CHUNK_BYTES: u64 = 1024 * 1024;
 /// Idle frames before releasing an oversized staging chunk.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const IDLE_CHUNK_FRAMES: u64 = 8;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const IDLE_CHUNK_FRAMES: u64 = 16;
 /// Maximum number of free staging chunks retained in the pool to bound steady-state VRAM/RSS
 /// while covering multi-frame in-flight uniform + upload staging across asynchronous GPU frames.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_RETAINED_CHUNKS: usize = 8;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_RETAINED_CHUNKS: usize = 24;
 
 /// Smooth GPU buffer sizing: power-of-two up to 1 MiB, then 1 MiB steps with ~6.25% headroom so

@@ -245,8 +245,12 @@ impl PendingState {
 
 /// Cumulative staged texture/mesh upload byte budget before committing pending `wgpu::Queue`
 /// staging writes and reclaiming staging buffers. Without periodic flushes during bulk startup or
-/// scene-load uploads, `wgpu::Queue::write_texture` accumulates gigabytes of host-visible Vulkan
-/// staging buffers before the first `EndFrame` submit.
+/// scene-load uploads, `wgpu::Queue::write_texture` accumulates host-visible Vulkan staging
+/// buffers before the first `EndFrame` submit. Mobile uses a tighter 16 MiB cap to keep peak PSS
+/// low during scene loads.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const UPLOAD_STAGING_FLUSH_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const UPLOAD_STAGING_FLUSH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Estimates the host-visible GPU staging bytes queued by one [`Upload`], accounting for RGBA8
@@ -367,6 +371,10 @@ impl Rendering for UnityRenderer {
         UnityRenderer::flush_deferred(self);
     }
 
+    fn flush_upload_staging(&mut self) {
+        UnityRenderer::flush_upload_staging(self);
+    }
+
     fn shader_warmup(&mut self, request: ShaderWarmupRequest) -> Result<String, String> {
         UnityRenderer::shader_warmup(self, request)
     }
@@ -405,7 +413,14 @@ impl Rendering for UnityRenderer {
     }
 }
 
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_RAW_COMMAND_POOL: usize = 4;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_RAW_COMMAND_POOL: usize = 8;
+
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_RAW_COMMAND_POOL_CAP: usize = 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_RAW_COMMAND_POOL_CAP: usize = 4 * 1024 * 1024;
 
 fn raw_command_pool() -> &'static Mutex<Vec<Vec<u8>>> {
@@ -1322,7 +1337,9 @@ struct Backend<R: Rendering> {
     direct_staged_bytes: std::sync::atomic::AtomicUsize,
     /// Optional GPU staging flusher (`queue.submit([])` + `device.poll(Wait)`) installed from
     /// [`crate::device::RenderResources`] for explicit-staging backends (Vulkan/Metal/DX12).
-    staging_flusher: std::sync::OnceLock<Arc<dyn Fn() + Send + Sync>>,
+    /// Stored behind a `Mutex` so recreating the GPU device on mobile Activity resume replaces
+    /// the previous device/queue handles instead of retaining a destroyed device forever.
+    staging_flusher: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// Lock-free Metal GPU frame timing ring shared with `UnityRenderer` on macOS.
     #[cfg(target_os = "macos")]
     metal_timing: std::sync::OnceLock<Arc<crate::executor::metal_timing::MetalGpuTimingRing>>,
@@ -1372,7 +1389,7 @@ impl<R: Rendering> Default for Backend<R> {
             multithreaded: std::sync::OnceLock::new(),
             submitted_gpu_frames: std::sync::atomic::AtomicU64::new(0),
             direct_staged_bytes: std::sync::atomic::AtomicUsize::new(0),
-            staging_flusher: std::sync::OnceLock::new(),
+            staging_flusher: Mutex::new(None),
             #[cfg(target_os = "macos")]
             metal_timing: std::sync::OnceLock::new(),
             vulkan_timing: std::sync::OnceLock::new(),
@@ -1495,10 +1512,16 @@ impl GpuBackend {
         queue: wgpu::Queue,
         backend: wgpu::Backend,
     ) {
+        let mut slot = self
+            .0
+            .staging_flusher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if backend == wgpu::Backend::Gl {
+            *slot = None;
             return;
         }
-        let _ = self.0.staging_flusher.set(Arc::new(move || {
+        *slot = Some(Arc::new(move || {
             let idx = queue.submit(std::iter::empty());
             let _ = device.poll(wgpu::PollType::Wait {
                 submission_index: Some(idx),
@@ -1549,7 +1572,11 @@ impl<R: Rendering> Backend<R> {
             let _ = self.material_stream_masks.set(masks);
         }
         let _switching = self.going_direct.lock().unwrap_or_else(|e| e.into_inner());
-        let staging_flusher = self.staging_flusher.get().cloned();
+        let staging_flusher = self
+            .staging_flusher
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut inner = self.inner.lock().unwrap();
         let mut staged_bytes: usize = 0;
         let (folded_pre_uploads, folded_post_uploads) = inner.pending_state.take_replay_batches();
@@ -1698,7 +1725,12 @@ impl<R: Rendering> Backend<R> {
                 .fetch_add(bytes, std::sync::atomic::Ordering::AcqRel);
             if prev.saturating_add(bytes) >= UPLOAD_STAGING_FLUSH_BYTES {
                 r.flush_upload_staging();
-                if let Some(flush) = self.staging_flusher.get() {
+                let flusher = self
+                    .staging_flusher
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(flush) = flusher {
                     flush();
                 }
                 self.direct_staged_bytes

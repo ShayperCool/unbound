@@ -32,6 +32,9 @@ pub(super) const GRAB_TEXTURE_IDLE_FRAMES: u64 = 120;
 /// Maximum detached dynamic mesh buffers retained in the cross-frame reuse pool.
 const MAX_POOLED_MESH_BUFFERS: usize = 32;
 /// Maximum total VRAM bytes held in the detached dynamic mesh buffer pool.
+#[cfg(any(target_os = "android", target_os = "ios"))]
+const MAX_POOLED_MESH_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 const MAX_POOLED_MESH_BUFFER_BYTES: u64 = 16 * 1024 * 1024;
 
 const MESH_VERTEX_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::VERTEX
@@ -959,7 +962,16 @@ impl UnityRenderer {
         self.reset_pending_batch();
     }
 
+    /// Drains queued GLES uploads so bulk startup/scene texture loads release CPU pixel buffers
+    /// promptly without waiting for `EndFrame`.
+    pub(crate) fn flush_upload_staging(&mut self) {
+        self.drain_pending_gles_uploads();
+    }
+
     /// Maximum queued bytes of deferred GLES uploads before auto-draining under one EGL pin.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    const MAX_PENDING_GLES_UPLOAD_BYTES: usize = 12 * 1024 * 1024;
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     const MAX_PENDING_GLES_UPLOAD_BYTES: usize = 32 * 1024 * 1024;
     /// Maximum count of deferred GLES uploads before auto-draining under one EGL pin.
     const MAX_PENDING_GLES_UPLOADS: usize = 256;
