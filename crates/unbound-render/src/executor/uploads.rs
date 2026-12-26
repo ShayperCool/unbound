@@ -1302,6 +1302,151 @@ impl UnityRenderer {
         true
     }
 
+    /// Streams two sections (`data_a` at `dst_a` and `data_b` at `dst_b`) of `buffer` into a
+    /// single mapped [`staging::StagingRing`] range so deformed mesh uploads (positions +
+    /// normals/tangents) perform one `get_mapped_range_mut` lock/validation instead of two, and
+    /// coalesce into a single GPU copy when `dst_b == dst_a + data_a.len()`.
+    pub(super) fn stage_direct_write_pair(
+        &mut self,
+        buffer: &wgpu::Buffer,
+        dst_a: u64,
+        data_a: &[u8],
+        dst_b: u64,
+        data_b: &[u8],
+    ) -> bool {
+        let len_a = data_a.len();
+        let len_b = data_b.len();
+        if len_a == 0 {
+            return self.stage_direct_write(buffer, dst_b, data_b);
+        }
+        if len_b == 0 {
+            return self.stage_direct_write(buffer, dst_a, data_a);
+        }
+        let aligned_a = len_a.next_multiple_of(4);
+        let aligned_b = len_b.next_multiple_of(4);
+        let contiguous =
+            len_a == aligned_a && len_b == aligned_b && dst_b == dst_a.saturating_add(len_a as u64);
+        let (b_src_rel, map_bytes, total_slot) = if contiguous {
+            let total = len_a + len_b;
+            (
+                len_a,
+                total,
+                total.next_multiple_of(wgpu::MAP_ALIGNMENT as usize),
+            )
+        } else {
+            let slot_a = aligned_a.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
+            let slot_b = aligned_b.next_multiple_of(wgpu::MAP_ALIGNMENT as usize);
+            (slot_a, slot_a + aligned_b, slot_a + slot_b)
+        };
+        let staged_bytes = self.batch.pre_stage_uploads.len()
+            + self.batch.pre_stage_direct_bytes
+            + self.batch.staging_uploads.len();
+        if total_slot > MAX_COALESCED_UPLOAD_BYTES
+            || staged_bytes.saturating_add(total_slot) > MAX_STAGING_BATCH_BYTES
+        {
+            return false;
+        }
+        let end_a = dst_a + aligned_a as u64;
+        let end_b = dst_b + aligned_b as u64;
+        let already_direct_targeted = self.batch.pre_stage_direct_targets.contains(buffer);
+        if already_direct_targeted {
+            self.batch.pre_stage_direct_copies.retain(|c| {
+                !(c.destination == *buffer
+                    && ((c.dst_offset >= dst_a && c.dst_offset + c.size <= end_a)
+                        || (c.dst_offset >= dst_b && c.dst_offset + c.size <= end_b)))
+            });
+        }
+        if !self.batch.pre_stage_copies.is_empty() {
+            self.batch.pre_stage_copies.retain(|c| {
+                !(c.destination == *buffer
+                    && ((c.destination_offset >= dst_a && c.destination_offset + c.size <= end_a)
+                        || (c.destination_offset >= dst_b
+                            && c.destination_offset + c.size <= end_b)))
+            });
+        }
+        if !self.batch.pre_stage_mesh_copies.is_empty() {
+            self.batch.pre_stage_mesh_copies.retain(|c| {
+                !(c.destination == *buffer
+                    && ((c.dst_offset < end_a && c.dst_offset + c.size > dst_a)
+                        || (c.dst_offset < end_b && c.dst_offset + c.size > dst_b)))
+            });
+        }
+        let total_slot_u64 = total_slot as u64;
+        let need_new_chunk = self
+            .batch
+            .pre_stage_direct_chunks
+            .last()
+            .is_none_or(|c| c.chunk.buffer.size().saturating_sub(c.written) < total_slot_u64);
+        if need_new_chunk {
+            let min_chunk = (256 * 1024u64) << self.batch.pre_stage_direct_chunks.len().min(3);
+            let req = total_slot_u64.max(min_chunk);
+            let Some(chunk) =
+                self.batch
+                    .staging_ring
+                    .acquire(&self.gpu.device, req, self.frame.frame_number)
+            else {
+                return false;
+            };
+            self.batch
+                .pre_stage_direct_chunks
+                .push(DirectPreStageChunk { chunk, written: 0 });
+        }
+        let chunk_idx = self.batch.pre_stage_direct_chunks.len() - 1;
+        let dc = &mut self.batch.pre_stage_direct_chunks[chunk_idx];
+        let src_offset = dc.written;
+        let Ok(mut mapped) = dc
+            .chunk
+            .buffer
+            .slice(src_offset..src_offset + map_bytes as u64)
+            .get_mapped_range_mut()
+        else {
+            return false;
+        };
+        mapped.slice(..len_a).copy_from_slice(data_a);
+        if aligned_a > len_a {
+            mapped.slice(len_a..aligned_a).fill(0);
+        }
+        mapped
+            .slice(b_src_rel..b_src_rel + len_b)
+            .copy_from_slice(data_b);
+        if aligned_b > len_b {
+            mapped
+                .slice(b_src_rel + len_b..b_src_rel + aligned_b)
+                .fill(0);
+        }
+        drop(mapped);
+        dc.written += total_slot_u64;
+        self.batch.pre_stage_direct_bytes += total_slot;
+        if !already_direct_targeted {
+            self.batch.pre_stage_direct_targets.insert(buffer.clone());
+        }
+        if contiguous {
+            self.batch.pre_stage_direct_copies.push(DirectPreStageCopy {
+                chunk_idx,
+                src_offset,
+                destination: buffer.clone(),
+                dst_offset: dst_a,
+                size: (len_a + len_b) as u64,
+            });
+        } else {
+            self.batch.pre_stage_direct_copies.push(DirectPreStageCopy {
+                chunk_idx,
+                src_offset,
+                destination: buffer.clone(),
+                dst_offset: dst_a,
+                size: aligned_a as u64,
+            });
+            self.batch.pre_stage_direct_copies.push(DirectPreStageCopy {
+                chunk_idx,
+                src_offset: src_offset + b_src_rel as u64,
+                destination: buffer.clone(),
+                dst_offset: dst_b,
+                size: aligned_b as u64,
+            });
+        }
+        true
+    }
+
     pub(super) fn write_mesh_buffer(
         &mut self,
         existing: Option<wgpu::Buffer>,
@@ -2228,13 +2373,10 @@ impl UnityRenderer {
                     sections = target_sections;
                 }
                 let pos_slice: &[u8] = bytemuck::cast_slice(positions);
-                if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
-                    self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
-                }
                 if sections.has_nt() {
-                    // Pack normals+tangents in L1-cached scratch first so the write into
-                    // write-combined mapped GPU staging memory is a single sequential vectorized
-                    // `memcpy`.
+                    // Pack normals+tangents in L1-cached scratch first, then stream both positions
+                    // and normals+tangents through a single mapped staging range (and a single GPU
+                    // copy when UV0 is absent and NT immediately follows Pos).
                     let nt_bytes = n * size_of::<resources::NormalTangentVertex>();
                     let mut scratch = std::mem::take(&mut self.resources.mesh_build_scratch);
                     scratch.resize(nt_bytes, 0);
@@ -2244,21 +2386,34 @@ impl UnityRenderer {
                         tangents,
                         &mut scratch[..nt_bytes],
                     );
-                    if !self.stage_direct_write(
+                    if !self.stage_direct_write_pair(
                         &vertex_buf,
+                        0,
+                        pos_slice,
                         sections.nt_offset,
                         &scratch[..nt_bytes],
                     ) {
-                        self.fallback_write_partial_mesh_buffer(
+                        if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
+                            self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
+                        }
+                        if !self.stage_direct_write(
                             &vertex_buf,
                             sections.nt_offset,
                             &scratch[..nt_bytes],
-                        );
+                        ) {
+                            self.fallback_write_partial_mesh_buffer(
+                                &vertex_buf,
+                                sections.nt_offset,
+                                &scratch[..nt_bytes],
+                            );
+                        }
                     }
                     if scratch.capacity() > MAX_COALESCED_UPLOAD_BYTES {
                         scratch = Vec::new();
                     }
                     self.resources.mesh_build_scratch = scratch;
+                } else if !self.stage_direct_write(&vertex_buf, 0, pos_slice) {
+                    self.fallback_write_partial_mesh_buffer(&vertex_buf, 0, pos_slice);
                 }
             }
             self.invalidate_mesh_buffers(handle, true);
