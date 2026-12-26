@@ -164,5 +164,35 @@ namespace UnityEngine.Tests
             Frame(-1.0);
             Assert.Equal(start + Step, AudioSettings.dspTime, 12);
         }
+
+        [Fact]
+        public void ReplacingAudioBackendResetsGraphDspClockSoDspDeltaAdvancesImmediately()
+        {
+            // Advance the first backend + graph DSP clock well past zero.
+            Sample(0.0);
+            for (int i = 0; i < 60; i++)
+                Sample(1.0 / 60.0);
+            Assert.True(PlayableSystem.GraphDspTime > 0.5);
+
+            // Swapping to a fresh VirtualAudioBackend starting at dspTime=0 must reset PlayableSystem's
+            // latched DSP cursor so subsequent DSP-clock graphs do not stall at DspDelta == 0.
+            var fresh = new VirtualAudioBackend();
+            AudioBackend.Use(fresh);
+            try
+            {
+                Sample(0.0);
+                double advanced = 0.0;
+                for (int i = 0; i < 15; i++)
+                {
+                    Sample(1.0 / 60.0);
+                    advanced += PlayableSystem.DspDelta;
+                }
+                Assert.True(advanced > 0.2, $"Expected DSP-clock graphs to advance after backend replacement, got {advanced}");
+            }
+            finally
+            {
+                AudioBackend.Use(m_Backend);
+            }
+        }
     }
 }

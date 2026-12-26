@@ -60,7 +60,11 @@ namespace Unbound.Runtime
         internal static AudioBackend Current => s_Current ??= Native.HasAudio ? new NativeAudioBackend() : new VirtualAudioBackend();
 
         /// <summary>Replaces the backend (tests).</summary>
-        internal static void Use(AudioBackend backend) => s_Current = backend;
+        internal static void Use(AudioBackend backend)
+        {
+            s_Current = backend;
+            Unbound.Runtime.Playables.PlayableSystem.ResetClockForTests();
+        }
 
         internal static ulong NextHandle() => (ulong)Interlocked.Increment(ref s_NextHandle);
 

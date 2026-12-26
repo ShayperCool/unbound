@@ -923,6 +923,7 @@ namespace Unbound.Runtime
             AudioFilterChain.ResetForTests();
             AudioFilters.ResetListenerPlansForTests();
             AudioClip.ResetStreamTokensForTests();
+            Unbound.Runtime.Playables.PlayableSystem.ResetClockForTests();
         }
     }
 

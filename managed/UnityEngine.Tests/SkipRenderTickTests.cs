@@ -425,6 +425,7 @@ namespace UnityEngine.Tests
             var prevLoop = PlayerLoopDriver.CurrentLoop;
             bool prevPlaying = EditorSession.IsPlaying;
             var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
             GameObject camGo = null;
             GameObject visGo = null;
             GameObject animInGo = null;
@@ -438,6 +439,7 @@ namespace UnityEngine.Tests
             CullingGroup group = null;
             try
             {
+                QualitySettings.renderPipeline = null;
                 GraphicsSettings.defaultRenderPipeline = null;
                 FrameBuilder.EnsureRegistered();
                 CanvasSystem.EnsureRegistered();
@@ -577,6 +579,7 @@ namespace UnityEngine.Tests
                 if (cube != null) Object.DestroyImmediate(cube);
                 if (clip != null) Object.DestroyImmediate(clip);
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
                 EditorSession.IsPlaying = prevPlaying;
                 bootedField.SetValue(null, prevBooted);
                 PlayerLoopDriver.CurrentLoop = prevLoop;
@@ -591,6 +594,7 @@ namespace UnityEngine.Tests
             var prevLoop = PlayerLoopDriver.CurrentLoop;
             bool prevPlaying = EditorSession.IsPlaying;
             var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
             CountingPipelineAsset asset = null;
             GameObject camGo = null;
             GameObject inGo = null;
@@ -599,6 +603,7 @@ namespace UnityEngine.Tests
             Mesh cube = null;
             try
             {
+                QualitySettings.renderPipeline = null;
                 asset = ScriptableObject.CreateInstance<CountingPipelineAsset>();
                 GraphicsSettings.defaultRenderPipeline = asset;
                 FrameBuilder.EnsureRegistered();
@@ -664,6 +669,7 @@ namespace UnityEngine.Tests
                 if (camGo != null) Object.DestroyImmediate(camGo);
                 if (cube != null) Object.DestroyImmediate(cube);
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
                 RenderPipelineManager.CleanupRenderPipeline();
                 if (asset != null) Object.DestroyImmediate(asset);
                 EditorSession.IsPlaying = prevPlaying;
@@ -682,6 +688,7 @@ namespace UnityEngine.Tests
             var prevLoop = PlayerLoopDriver.CurrentLoop;
             bool prevPlaying = EditorSession.IsPlaying;
             var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
             var prevShadows = QualitySettings.shadows;
             float prevShadowDist = QualitySettings.shadowDistance;
             CountingPipelineAsset asset = null;
@@ -695,6 +702,7 @@ namespace UnityEngine.Tests
             PlayableGraph noCastGraph = default;
             try
             {
+                QualitySettings.renderPipeline = null;
                 QualitySettings.shadows = ShadowQuality.All;
                 QualitySettings.shadowDistance = 30f;
                 if (useSrp)
@@ -746,6 +754,7 @@ namespace UnityEngine.Tests
                 var casterAnim = casterGo.AddComponent<Animator>();
                 casterAnim.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
                 casterGraph = PlayableGraph.Create("SkipShadowCasterAnim");
+                casterGraph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
                 AnimationPlayableOutput.Create(casterGraph, "Anim", casterAnim)
                     .SetSourcePlayable(AnimationClipPlayable.Create(casterGraph, clip));
                 casterGraph.Play();
@@ -761,6 +770,7 @@ namespace UnityEngine.Tests
                 var noCastAnim = noCastGo.AddComponent<Animator>();
                 noCastAnim.cullingMode = AnimatorCullingMode.CullUpdateTransforms;
                 noCastGraph = PlayableGraph.Create("SkipNonCasterAnim");
+                noCastGraph.SetTimeUpdateMode(DirectorUpdateMode.GameTime);
                 AnimationPlayableOutput.Create(noCastGraph, "Anim", noCastAnim)
                     .SetSourcePlayable(AnimationClipPlayable.Create(noCastGraph, clip));
                 noCastGraph.Play();
@@ -797,6 +807,7 @@ namespace UnityEngine.Tests
                 QualitySettings.shadows = prevShadows;
                 QualitySettings.shadowDistance = prevShadowDist;
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
                 RenderPipelineManager.CleanupRenderPipeline();
                 if (asset != null) Object.DestroyImmediate(asset);
                 EditorSession.IsPlaying = prevPlaying;
@@ -837,6 +848,7 @@ namespace UnityEngine.Tests
             var prevLoop = PlayerLoopDriver.CurrentLoop;
             bool prevPlaying = EditorSession.IsPlaying;
             var prevPipeline = GraphicsSettings.defaultRenderPipeline;
+            var prevQualityPipeline = QualitySettings.renderPipeline;
             var prevShadows = QualitySettings.shadows;
             float prevShadowDist = QualitySettings.shadowDistance;
             CountingPipelineAsset asset = null;
@@ -848,6 +860,7 @@ namespace UnityEngine.Tests
             Mesh cube = null;
             try
             {
+                QualitySettings.renderPipeline = null;
                 QualitySettings.shadows = ShadowQuality.All;
                 QualitySettings.shadowDistance = 30f;
                 // Simulate switching back from SRP to Built-In without invoking RenderPipelineManager.Render().
@@ -928,6 +941,7 @@ namespace UnityEngine.Tests
                 QualitySettings.shadows = prevShadows;
                 QualitySettings.shadowDistance = prevShadowDist;
                 GraphicsSettings.defaultRenderPipeline = prevPipeline;
+                QualitySettings.renderPipeline = prevQualityPipeline;
                 RenderPipelineManager.CleanupRenderPipeline();
                 if (asset != null) Object.DestroyImmediate(asset);
                 EditorSession.IsPlaying = prevPlaying;
