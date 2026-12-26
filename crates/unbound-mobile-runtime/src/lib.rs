@@ -7,8 +7,10 @@
 pub mod assets;
 pub mod audio;
 pub mod bundles;
+pub mod editor_resources;
 pub mod fonts;
 pub mod input;
 pub mod lifecycle;
 pub mod lighting;
 pub mod rpc;
+pub mod sprite_geometry;

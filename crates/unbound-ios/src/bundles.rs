@@ -3,164 +3,9 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::SystemTime;
 
 pub use unbound_mobile_runtime::bundles::{close, decode_base64, open, read_stream_slice};
-
-/// Built-in GUID for `unity editor resources`, matching `unbound_runtime::editor_resources::EDITOR_GUID`.
-const EDITOR_GUID: &str = "0000000000000000d000000000000000";
-/// Relative path under `<Data>/` where standalone builds stage the baked UI Toolkit default theme.
-const BAKED_UI_THEME_REL_PATH: &str = "Resources/ui_default_theme.bin";
-const BAKED_EDITOR_RESOURCES_MAGIC: &[u8; 4] = b"UER1";
-const MAX_BAKED_EDITOR_RESOURCES_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Deserialize)]
-struct BakedEditorResourcesData {
-    paths: BTreeMap<String, (i64, i32)>,
-    objects: BTreeMap<i64, Value>,
-}
-
-struct BakedEditorResources {
-    paths: HashMap<String, (i64, i32)>,
-    names: HashMap<String, (i64, i32)>,
-    objects: HashMap<i64, Value>,
-}
-
-struct CachedBakedEditorResources {
-    path: PathBuf,
-    len: u64,
-    modified: Option<SystemTime>,
-    data: Arc<BakedEditorResources>,
-}
-
-static BAKED_EDITOR_RESOURCES_CACHE: OnceLock<Mutex<Option<CachedBakedEditorResources>>> =
-    OnceLock::new();
-
-fn baked_editor_resources_path(data_dir: &Path) -> Option<PathBuf> {
-    let primary = data_dir.join(BAKED_UI_THEME_REL_PATH);
-    if primary.is_file() {
-        return Some(primary);
-    }
-    let under_unbound = data_dir.join("unbound").join(BAKED_UI_THEME_REL_PATH);
-    if under_unbound.is_file() {
-        return Some(under_unbound);
-    }
-    None
-}
-
-fn load_baked_editor_resources(data_dir: &Path) -> Result<Option<Arc<BakedEditorResources>>> {
-    let Some(baked_path) = baked_editor_resources_path(data_dir) else {
-        return Ok(None);
-    };
-    let meta = std::fs::metadata(&baked_path)
-        .with_context(|| format!("reading metadata of {}", baked_path.display()))?;
-    let len = meta.len();
-    let modified = meta.modified().ok();
-
-    let cache = BAKED_EDITOR_RESOURCES_CACHE.get_or_init(|| Mutex::new(None));
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.path == baked_path
-            && cached.len == len
-            && cached.modified == modified
-        {
-            return Ok(Some(Arc::clone(&cached.data)));
-        }
-    }
-
-    let bytes =
-        std::fs::read(&baked_path).with_context(|| format!("reading {}", baked_path.display()))?;
-    let raw = unbound_bundle::udoc::decompress_lz4_envelope(
-        BAKED_EDITOR_RESOURCES_MAGIC,
-        &bytes,
-        MAX_BAKED_EDITOR_RESOURCES_BYTES,
-    )
-    .with_context(|| format!("decoding {}", baked_path.display()))?;
-    let parsed: BakedEditorResourcesData = serde_json::from_slice(&raw)
-        .with_context(|| format!("parsing {}", baked_path.display()))?;
-
-    let mut names = HashMap::new();
-    for (path, &pair) in &parsed.paths {
-        let file = path.rsplit('/').next().unwrap_or(path);
-        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-        names.entry(stem.to_string()).or_insert(pair);
-    }
-
-    let data = Arc::new(BakedEditorResources {
-        paths: parsed.paths.into_iter().collect(),
-        names,
-        objects: parsed.objects.into_iter().collect(),
-    });
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedBakedEditorResources {
-        path: baked_path,
-        len,
-        modified,
-        data: Arc::clone(&data),
-    });
-    Ok(Some(data))
-}
-
-fn handle_editor_resource(data_dir: &Path, request: &str) -> Result<String> {
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Request {
-        path: Option<String>,
-        path_id: Option<i64>,
-        name: Option<String>,
-        guid: Option<String>,
-        file_id: Option<i64>,
-    }
-
-    let r: Request = serde_json::from_str(request)?;
-    let baked = load_baked_editor_resources(data_dir)?;
-
-    if let Some(guid) = r.guid {
-        anyhow::ensure!(
-            r.path.is_none() && r.path_id.is_none(),
-            "an editor resource request by guid takes a fileId, not a path or a path id"
-        );
-        let file_id = r
-            .file_id
-            .context("an editor resource request by guid needs a fileId")?;
-        if !guid.eq_ignore_ascii_case(EDITOR_GUID) {
-            bail!("built-in editor resource guid `{guid}` is not bundled on iOS");
-        }
-        let obj = baked
-            .as_deref()
-            .and_then(|b| b.objects.get(&file_id))
-            .with_context(|| format!("baked editor resource object {file_id} not found"))?;
-        return Ok(obj.to_string());
-    }
-    if let Some(path) = r.path {
-        let key = path.replace('\\', "/").to_lowercase();
-        let reply = match baked.as_deref().and_then(|b| b.paths.get(&key)) {
-            Some(&(id, class_id)) => json!({ "pathId": id, "classId": class_id }),
-            None => Value::Null,
-        };
-        return Ok(reply.to_string());
-    }
-    if let Some(name) = r.name {
-        let key = name.to_lowercase();
-        let reply = match baked.as_deref().and_then(|b| b.names.get(&key)) {
-            Some(&(id, class_id)) => json!({ "pathId": id, "classId": class_id }),
-            None => Value::Null,
-        };
-        return Ok(reply.to_string());
-    }
-    let id = r
-        .path_id
-        .context("an editor resource request needs a path or a path id")?;
-    let obj = baked
-        .as_deref()
-        .and_then(|b| b.objects.get(&id))
-        .with_context(|| format!("baked editor resource object {id} not found"))?;
-    Ok(obj.to_string())
-}
+use unbound_mobile_runtime::editor_resources::handle_editor_resource;
 
 fn handle_ime_state() -> String {
     json!({
@@ -197,7 +42,23 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
     }
     let data_dir = crate::resources::bundle_data_dir();
     match method {
-        "editor-resource" => handle_editor_resource(&data_dir, request),
+        "editor-resource" => handle_editor_resource(&data_dir, request, "iOS", |_, _| None),
+        "sprite-geometry" => {
+            unbound_mobile_runtime::sprite_geometry::handle_sprite_geometry(request, |guid| {
+                let path = crate::resources::resolve_asset_raw_guid(guid)
+                    .with_context(|| format!("sprite-geometry: texture guid `{guid}` not found"))?;
+                let bytes = std::fs::read(&path)
+                    .with_context(|| format!("sprite-geometry: reading {}", path.display()))?;
+                if unbound_bundle::utex::is_utex(&bytes) {
+                    unbound_mobile_runtime::sprite_geometry::decode_utex_sprite_texels(&bytes)
+                } else {
+                    unbound_mobile_runtime::sprite_geometry::decode_png_or_jpeg_sprite_texels(
+                        &bytes,
+                    )
+                    .with_context(|| format!("sprite-geometry: decoding {}", path.display()))
+                }
+            })
+        }
         "ime-state" => Ok(handle_ime_state()),
         "ime-request" => handle_ime_request(request),
         "bundle-open" => unbound_mobile_runtime::bundles::open_request(request, Some(&data_dir)),
@@ -419,10 +280,13 @@ mod tests {
             }
         });
         let raw = serde_json::to_vec(&payload).unwrap();
-        let encoded =
-            unbound_bundle::udoc::compress_lz4_envelope(BAKED_EDITOR_RESOURCES_MAGIC, &raw)
-                .unwrap();
-        let baked_file = dir.join(BAKED_UI_THEME_REL_PATH);
+        let encoded = unbound_bundle::udoc::compress_lz4_envelope(
+            unbound_mobile_runtime::editor_resources::BAKED_EDITOR_RESOURCES_MAGIC,
+            &raw,
+        )
+        .unwrap();
+        let baked_file =
+            dir.join(unbound_mobile_runtime::editor_resources::BAKED_UI_THEME_REL_PATH);
         std::fs::create_dir_all(baked_file.parent().unwrap()).unwrap();
         std::fs::write(&baked_file, encoded).unwrap();
 
@@ -467,7 +331,11 @@ mod tests {
         let by_guid: serde_json::Value = serde_json::from_str(
             &handle_native_call(
                 "editor-resource",
-                &serde_json::json!({ "guid": EDITOR_GUID, "fileId": 202 }).to_string(),
+                &serde_json::json!({
+                    "guid": unbound_mobile_runtime::editor_resources::EDITOR_GUID,
+                    "fileId": 202
+                })
+                .to_string(),
             )
             .unwrap(),
         )
@@ -479,7 +347,12 @@ mod tests {
         assert!(
             handle_native_call(
                 "editor-resource",
-                &serde_json::json!({ "guid": EDITOR_GUID, "fileId": 202, "path": "a" }).to_string(),
+                &serde_json::json!({
+                    "guid": unbound_mobile_runtime::editor_resources::EDITOR_GUID,
+                    "fileId": 202,
+                    "path": "a"
+                })
+                .to_string(),
             )
             .is_err()
         );

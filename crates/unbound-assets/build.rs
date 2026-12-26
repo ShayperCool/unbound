@@ -3,12 +3,37 @@
 //! `native/unbound_vorbis.c`. Also libtess2 (`native/libtess2`), which triangulates Tight sprite
 //! meshes as the Editor does (see `src/sprite_mesh.rs`), and the GLU polygon tessellator for
 //! model n-gons (`native/glu_tess`, `src/model/triangulation.rs`).
-#[cfg(not(feature = "full"))]
+#[cfg(not(any(feature = "full", feature = "sprite-mesh")))]
 fn main() {}
 
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "sprite-mesh"))]
 fn main() {
+    build_libtess2();
+    #[cfg(feature = "full")]
     full_build::run();
+}
+
+#[cfg(any(feature = "full", feature = "sprite-mesh"))]
+fn build_libtess2() {
+    use std::path::{Path, PathBuf};
+
+    let tess = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/libtess2");
+    println!("cargo:rerun-if-changed={}", tess.display());
+    let mut tess_sources: Vec<PathBuf> = std::fs::read_dir(tess.join("Source"))
+        .expect("reading native/libtess2/Source")
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "c"))
+        .collect();
+    tess_sources.sort();
+    // The Editor's libtess2 has no fused multiply-adds: keep every product rounded.
+    cc::Build::new()
+        .files(&tess_sources)
+        .include(tess.join("Include"))
+        .define("NDEBUG", None)
+        .opt_level(2)
+        .flag_if_supported("-ffp-contract=off")
+        .warnings(false)
+        .compile("unbound_tess2");
 }
 
 #[cfg(feature = "full")]
@@ -103,23 +128,6 @@ mod full_build {
             .flag_if_supported("-ffp-contract=off")
             .warnings(false)
             .compile("unbound_bc7e");
-        let tess = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/libtess2");
-        println!("cargo:rerun-if-changed={}", tess.display());
-        let mut tess_sources: Vec<PathBuf> = std::fs::read_dir(tess.join("Source"))
-            .expect("reading native/libtess2/Source")
-            .map(|e| e.unwrap().path())
-            .filter(|p| p.extension().is_some_and(|e| e == "c"))
-            .collect();
-        tess_sources.sort();
-        // The Editor's libtess2 has no fused multiply-adds: keep every product rounded.
-        cc::Build::new()
-            .files(&tess_sources)
-            .include(tess.join("Include"))
-            .define("NDEBUG", None)
-            .opt_level(2)
-            .flag_if_supported("-ffp-contract=off")
-            .warnings(false)
-            .compile("unbound_tess2");
         let glu = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../native/glu_tess");
         let adapter = glu.join("../unbound_model_tess.c");
         println!("cargo:rerun-if-changed={}", glu.display());

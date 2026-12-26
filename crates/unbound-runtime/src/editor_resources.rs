@@ -27,17 +27,24 @@ pub const BAKED_UI_THEME_REL_PATH: &str = "Resources/ui_default_theme.bin";
 const BAKED_EDITOR_RESOURCES_MAGIC: &[u8; 4] = b"UER1";
 const MAX_BAKED_EDITOR_RESOURCES_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Default, Serialize, Deserialize)]
 struct BakedEditorResourcesData {
     /// Lower-case container path -> `(path_id, class_id)`.
+    #[serde(default)]
     paths: BTreeMap<String, (i64, i32)>,
     /// `path_id` -> `{ "classId": i32, "fields": { ... } }`.
+    #[serde(default)]
     objects: BTreeMap<i64, Json>,
+    /// Additional built-in resource records keyed by lowercase built-in GUID (`DEFAULT_GUID`,
+    /// `EXTRA_GUID`) -> `file_id` -> `{ "classId": i32, "fields": { ... } }`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    builtins: BTreeMap<String, BTreeMap<i64, Json>>,
 }
 
 struct BakedEditorResources {
     paths: HashMap<String, (i64, i32)>,
     objects: HashMap<i64, Json>,
+    builtins: HashMap<String, HashMap<i64, Json>>,
     names: OnceLock<HashMap<String, (i64, i32)>>,
 }
 
@@ -90,9 +97,15 @@ fn load_source(unity_data: &Path) -> Result<ResourceSource> {
         .with_context(|| format!("decoding {}", baked_path.display()))?;
         let parsed: BakedEditorResourcesData = serde_json::from_slice(&raw)
             .with_context(|| format!("parsing {}", baked_path.display()))?;
+        let builtins = parsed
+            .builtins
+            .into_iter()
+            .map(|(guid, objs)| (guid.to_ascii_lowercase(), objs.into_iter().collect()))
+            .collect();
         return Ok(ResourceSource::Baked(BakedEditorResources {
             paths: parsed.paths.into_iter().collect(),
             objects: parsed.objects.into_iter().collect(),
+            builtins,
             names: OnceLock::new(),
         }));
     }
@@ -229,6 +242,12 @@ pub fn builtin_object(db: &AssetDb, unity_data: &Path, guid: &str, file_id: i64)
         );
     };
     let path = crate::lighting::serialized_file(db, unity_data, self_guid)?;
+    if !path.is_file()
+        && let Ok(ResourceSource::Baked(b)) = resources(unity_data)
+        && let Some(obj) = b.builtins.get(self_guid).and_then(|m| m.get(&file_id))
+    {
+        return Ok(obj.clone());
+    }
     let file = builtin_file(&path)?;
     object_of(file, file_id, self_guid)
         .with_context(|| format!("built-in object {file_id} of {}", path.display()))
@@ -347,47 +366,93 @@ pub fn font_names(unity_data: &Path, path_id: i64) -> Result<Vec<String>> {
 
 /// Extracts a compact LZ4-compressed `UER1` subset of `unity editor resources` containing the
 /// transitive closure of `root_paths` (including internal `EDITOR_GUID` object references and
-/// UI Toolkit StyleSheet `ResourcePath` + `@2x` assets) so standalone players can resolve
-/// `unity-theme://default` without an installed Unity Editor.
+/// UI Toolkit StyleSheet `ResourcePath` + `@2x` assets), plus `GameSkin` from `unity default
+/// resources` when available, so standalone players can resolve `unity-theme://default` and
+/// `GUI.skin` without an installed Unity Editor.
 pub fn export_baked_subset(unity_data: &Path, root_paths: &[&str]) -> Result<Vec<u8>> {
+    export_baked_builtin_resources(unity_data, root_paths, true)
+}
+
+/// Extracts a compact LZ4-compressed `UER1` bundle of baked built-in resources for standalone
+/// players: the transitive closure of `root_paths` from `unity editor resources` (skipped when
+/// `root_paths` is empty) and optionally `GameSkin` (`MonoBehaviour`, class 114) from
+/// `unity default resources` under `builtins[DEFAULT_GUID]`.
+pub fn export_baked_builtin_resources(
+    unity_data: &Path,
+    root_paths: &[&str],
+    include_game_skin: bool,
+) -> Result<Vec<u8>> {
     let mut paths: BTreeMap<String, (i64, i32)> = BTreeMap::new();
     let mut objects: BTreeMap<i64, Json> = BTreeMap::new();
-    let mut path_queue: VecDeque<String> = VecDeque::new();
-    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
-    let mut id_queue: VecDeque<i64> = VecDeque::new();
-    let mut seen_ids: BTreeSet<i64> = BTreeSet::new();
+    let mut builtins: BTreeMap<String, BTreeMap<i64, Json>> = BTreeMap::new();
 
-    for &p in root_paths {
-        let key = p.replace('\\', "/").to_lowercase();
-        if seen_paths.insert(key.clone()) {
-            path_queue.push_back(key);
-        }
-    }
+    if !root_paths.is_empty() {
+        let mut path_queue: VecDeque<String> = VecDeque::new();
+        let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+        let mut id_queue: VecDeque<i64> = VecDeque::new();
+        let mut seen_ids: BTreeSet<i64> = BTreeSet::new();
 
-    loop {
-        while let Some(path_key) = path_queue.pop_front() {
-            let found = find(unity_data, &path_key)?;
-            let Some(id) = found.get("pathId").and_then(Json::as_i64) else {
-                continue;
-            };
-            let class_id = found.get("classId").and_then(Json::as_i64).unwrap_or(0) as i32;
-            paths.insert(path_key, (id, class_id));
-            if id != 0 && seen_ids.insert(id) {
-                id_queue.push_back(id);
+        for &p in root_paths {
+            let key = p.replace('\\', "/").to_lowercase();
+            if seen_paths.insert(key.clone()) {
+                path_queue.push_back(key);
             }
         }
-        let Some(id) = id_queue.pop_front() else {
-            break;
-        };
-        let Ok(obj) = object(unity_data, id) else {
-            continue;
-        };
-        collect_editor_refs_from_json(&obj, &mut seen_ids, &mut id_queue);
-        collect_stylesheet_resource_paths(&obj, &mut seen_paths, &mut path_queue);
-        objects.insert(id, obj);
+
+        loop {
+            while let Some(path_key) = path_queue.pop_front() {
+                let found = find(unity_data, &path_key)?;
+                let Some(id) = found.get("pathId").and_then(Json::as_i64) else {
+                    continue;
+                };
+                let class_id = found.get("classId").and_then(Json::as_i64).unwrap_or(0) as i32;
+                paths.insert(path_key, (id, class_id));
+                if id != 0 && seen_ids.insert(id) {
+                    id_queue.push_back(id);
+                }
+            }
+            let Some(id) = id_queue.pop_front() else {
+                break;
+            };
+            let Ok(obj) = object(unity_data, id) else {
+                continue;
+            };
+            collect_editor_refs_from_json(&obj, &mut seen_ids, &mut id_queue);
+            collect_stylesheet_resource_paths(&obj, &mut seen_paths, &mut path_queue);
+            objects.insert(id, obj);
+        }
     }
 
-    let payload = serde_json::to_vec(&BakedEditorResourcesData { paths, objects })?;
+    if include_game_skin {
+        let default_res_path = unity_data.join("Resources/unity default resources");
+        if default_res_path.is_file() {
+            let file = builtin_file(&default_res_path)?;
+            let mut default_objs = BTreeMap::new();
+            for obj_info in &file.objects {
+                if obj_info.class_id != 114 {
+                    continue;
+                }
+                let Ok(val) = file.read(obj_info.path_id) else {
+                    continue;
+                };
+                if val.get("m_Name").and_then(Value::as_str) == Some("GameSkin") {
+                    default_objs.insert(
+                        obj_info.path_id,
+                        object_of(file, obj_info.path_id, DEFAULT_GUID)?,
+                    );
+                }
+            }
+            if !default_objs.is_empty() {
+                builtins.insert(DEFAULT_GUID.to_string(), default_objs);
+            }
+        }
+    }
+
+    let payload = serde_json::to_vec(&BakedEditorResourcesData {
+        paths,
+        objects,
+        builtins,
+    })?;
     unbound_bundle::udoc::compress_lz4_envelope(BAKED_EDITOR_RESOURCES_MAGIC, &payload)
 }
 
@@ -829,6 +894,33 @@ mod tests {
             builtin_object(&AssetDb::default(), &dir, EDITOR_GUID, id).unwrap(),
             ref_obj
         );
+        // GameSkin from unity default resources is also included and resolves via DEFAULT_GUID.
+        let ref_skin = builtin_object(&AssetDb::default(), &data, DEFAULT_GUID, 11000).unwrap();
+        let cand_skin = builtin_object(&AssetDb::default(), &dir, DEFAULT_GUID, 11000).unwrap();
+        assert_eq!(cand_skin, ref_skin);
+        assert_eq!(cand_skin["fields"]["m_Name"], "GameSkin");
         let _ = std::fs::remove_dir_all(&dir);
+
+        // Standalone games without UI Toolkit can bake GameSkin alone in a tiny bundle.
+        let skin_only = export_baked_builtin_resources(&data, &[], true)
+            .expect("export GameSkin-only baked resources");
+        assert!(
+            skin_only.len() < 64 * 1024,
+            "GameSkin-only baked bundle should be tiny: {} bytes",
+            skin_only.len()
+        );
+        let dir2 = std::env::temp_dir().join(format!(
+            "unbound-editor-res-skin-only-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        let out2 = dir2.join(BAKED_UI_THEME_REL_PATH);
+        std::fs::create_dir_all(out2.parent().unwrap()).unwrap();
+        std::fs::write(&out2, &skin_only).unwrap();
+        assert_eq!(
+            builtin_object(&AssetDb::default(), &dir2, DEFAULT_GUID, 11000).unwrap(),
+            ref_skin
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

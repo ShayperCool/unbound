@@ -126,14 +126,34 @@ pub(crate) fn find_editor_resources_for_ui_theme(
     Some(editor_res)
 }
 
-/// Exports the baked UI Toolkit default theme subset (`StyleSheets/Generated/Default.tss.asset`)
-/// from the Unity installation's editor resources.
-pub(crate) fn export_baked_ui_default_theme(project: &Project) -> Result<Vec<u8>> {
-    unbound_runtime::editor_resources::export_baked_subset(
+/// Returns the Unity installation's `Resources/unity default resources` path when present.
+pub(crate) fn find_default_resources_file(project: &Project) -> Option<PathBuf> {
+    let default_res = project
+        .install
+        .data
+        .join("Resources/unity default resources");
+    default_res.is_file().then_some(default_res)
+}
+
+/// Exports the baked standalone built-in resources bundle (`Resources/ui_default_theme.bin`):
+/// `GameSkin` from `unity default resources`, plus the UI Toolkit default theme subset
+/// (`StyleSheets/Generated/Default.tss.asset`) when `include_ui_theme` is true and
+/// `unity editor resources` is present.
+pub(crate) fn export_baked_standalone_resources(
+    project: &Project,
+    include_ui_theme: bool,
+) -> Result<Vec<u8>> {
+    let roots: &[&str] = if include_ui_theme {
+        &[DEFAULT_UI_THEME_PATH]
+    } else {
+        &[]
+    };
+    unbound_runtime::editor_resources::export_baked_builtin_resources(
         &project.install.data,
-        &[DEFAULT_UI_THEME_PATH],
+        roots,
+        true,
     )
-    .context("exporting baked UI Toolkit default theme subset")
+    .context("exporting baked standalone built-in resources subset")
 }
 
 #[cfg(test)]

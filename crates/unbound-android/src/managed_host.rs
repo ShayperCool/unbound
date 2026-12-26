@@ -693,6 +693,11 @@ fn yaml_first_file_id(local_file: &std::path::Path) -> i64 {
 }
 
 pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManifest) {
+    if let Some(cache) = TRACED_SPRITE_TEXELS.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        *guard = None;
+    }
     if let Ok(mut table) = extracted_assets().lock() {
         table.data_dir = data_dir.clone();
         table.unity_to_local.clear();
@@ -2008,7 +2013,12 @@ pub unsafe extern "C" fn unbound_android_call(
                 .ok()
                 .map(|t| t.data_dir.clone())
                 .unwrap_or_default();
-            match handle_editor_resource(&data_dir, &req_str) {
+            match unbound_mobile_runtime::editor_resources::handle_editor_resource(
+                &data_dir,
+                &req_str,
+                "Android",
+                read_asset_bytes,
+            ) {
                 Ok(json) => {
                     unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
                     0
@@ -2020,6 +2030,17 @@ pub unsafe extern "C" fn unbound_android_call(
                 }
             }
         }
+        "sprite-geometry" => match handle_android_sprite_geometry(&req_str) {
+            Ok(json) => {
+                unsafe { *out_buf = NativeBuffer::from_vec(json.into_bytes()) };
+                0
+            }
+            Err(err) => {
+                let msg = format!("sprite-geometry failed: {err:#}");
+                unsafe { *out_buf = NativeBuffer::from_vec(msg.into_bytes()) };
+                1
+            }
+        },
         "ime-state" => {
             let reply = handle_ime_state();
             unsafe { *out_buf = NativeBuffer::from_vec(reply.into_bytes()) };
@@ -2083,197 +2104,67 @@ pub unsafe extern "C" fn unbound_android_call(
     }
 }
 
-/// Built-in GUID for `unity editor resources`, matching `unbound_runtime::editor_resources::EDITOR_GUID`.
-const EDITOR_GUID: &str = "0000000000000000d000000000000000";
-/// Relative path under `<data_dir>/` (or APK `assets/unbound/`) for the baked UI Toolkit default theme.
-const BAKED_UI_THEME_REL_PATH: &str = "Resources/ui_default_theme.bin";
-const BAKED_EDITOR_RESOURCES_MAGIC: &[u8; 4] = b"UER1";
-const MAX_BAKED_EDITOR_RESOURCES_BYTES: usize = 64 * 1024 * 1024;
+static TRACED_SPRITE_TEXELS: OnceLock<
+    Mutex<
+        Option<(
+            String,
+            unbound_mobile_runtime::sprite_geometry::DecodedSpriteTexels,
+        )>,
+    >,
+> = OnceLock::new();
 
-#[derive(serde::Deserialize)]
-struct BakedEditorResourcesData {
-    paths: std::collections::BTreeMap<String, (i64, i32)>,
-    objects: std::collections::BTreeMap<i64, serde_json::Value>,
-}
-
-struct BakedEditorResources {
-    paths: HashMap<String, (i64, i32)>,
-    names: HashMap<String, (i64, i32)>,
-    objects: HashMap<i64, serde_json::Value>,
-}
-
-struct CachedBakedEditorResources {
-    data_dir: PathBuf,
-    source_path: Option<PathBuf>,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    data: std::sync::Arc<BakedEditorResources>,
-}
-
-static BAKED_EDITOR_RESOURCES_CACHE: OnceLock<Mutex<Option<CachedBakedEditorResources>>> =
-    OnceLock::new();
-
-fn baked_editor_resources_disk_path(data_dir: &std::path::Path) -> Option<PathBuf> {
-    if data_dir.as_os_str().is_empty() {
-        return None;
-    }
-    let primary = data_dir.join(BAKED_UI_THEME_REL_PATH);
-    if primary.is_file() {
-        return Some(primary);
-    }
-    let under_unbound = data_dir.join("unbound").join(BAKED_UI_THEME_REL_PATH);
-    if under_unbound.is_file() {
-        return Some(under_unbound);
-    }
-    None
-}
-
-fn load_baked_editor_resources(
-    data_dir: &std::path::Path,
-) -> anyhow::Result<Option<std::sync::Arc<BakedEditorResources>>> {
+fn resolve_android_sprite_texels(
+    guid_lower: &str,
+) -> anyhow::Result<unbound_mobile_runtime::sprite_geometry::DecodedSpriteTexels> {
     use anyhow::Context as _;
-    let cache = BAKED_EDITOR_RESOURCES_CACHE.get_or_init(|| Mutex::new(None));
-
-    if let Some(baked_path) = baked_editor_resources_disk_path(data_dir) {
-        let meta = std::fs::metadata(&baked_path)
-            .with_context(|| format!("reading metadata of {}", baked_path.display()))?;
-        let len = meta.len();
-        let modified = meta.modified().ok();
-        {
-            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = guard.as_ref()
-                && cached.data_dir == data_dir
-                && cached.source_path.as_deref() == Some(baked_path.as_path())
-                && cached.len == len
-                && cached.modified == modified
-            {
-                return Ok(Some(std::sync::Arc::clone(&cached.data)));
-            }
-        }
-        let bytes = std::fs::read(&baked_path)
-            .with_context(|| format!("reading {}", baked_path.display()))?;
-        let data = decode_baked_editor_resources(&bytes, &baked_path.display().to_string())?;
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(CachedBakedEditorResources {
-            data_dir: data_dir.to_path_buf(),
-            source_path: Some(baked_path),
-            len,
-            modified,
-            data: std::sync::Arc::clone(&data),
-        });
-        return Ok(Some(data));
-    }
-
-    // Fallback: read directly from APK `assets/unbound/Resources/ui_default_theme.bin` without
-    // extracting onto `/data`.
+    let cache = TRACED_SPRITE_TEXELS.get_or_init(|| Mutex::new(None));
     {
         let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(cached) = guard.as_ref()
-            && cached.data_dir == data_dir
-            && cached.source_path.is_none()
+        if let Some((cached_guid, texels)) = guard.as_ref()
+            && cached_guid == guid_lower
         {
-            return Ok(Some(std::sync::Arc::clone(&cached.data)));
+            return Ok(texels.clone());
         }
     }
-    let primary = data_dir.join(BAKED_UI_THEME_REL_PATH);
-    let Some(bytes) = read_asset_bytes(BAKED_UI_THEME_REL_PATH, &primary) else {
-        return Ok(None);
+
+    let indexed = extracted_assets()
+        .lock()
+        .ok()
+        .and_then(|t| t.by_guid.get(guid_lower).cloned())
+        .with_context(|| format!("sprite-geometry: texture guid `{guid_lower}` not found"))?;
+    let file_bytes = read_asset_bytes(&indexed.pack_path, &indexed.local_file)
+        .with_context(|| format!("sprite-geometry: failed to read `{}`", indexed.pack_path))?;
+
+    let decoded = if unbound_bundle::utex::is_utex(&file_bytes) {
+        unbound_mobile_runtime::sprite_geometry::decode_utex_sprite_texels(&file_bytes)?
+    } else {
+        let (w, h, _, rgba) = decode_image_bytes_bottom_up(Some(&indexed.local_file), &file_bytes)
+            .with_context(|| {
+                format!("sprite-geometry: failed to decode `{}`", indexed.pack_path)
+            })?;
+        unbound_mobile_runtime::sprite_geometry::DecodedSpriteTexels {
+            width: w,
+            height: h,
+            rgba: Some(std::sync::Arc::<[u8]>::from(rgba)),
+        }
     };
-    let len = bytes.len() as u64;
-    let data = decode_baked_editor_resources(&bytes, BAKED_UI_THEME_REL_PATH)?;
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    *guard = Some(CachedBakedEditorResources {
-        data_dir: data_dir.to_path_buf(),
-        source_path: None,
-        len,
-        modified: None,
-        data: std::sync::Arc::clone(&data),
-    });
-    Ok(Some(data))
+
+    if let Ok(mut table) = extracted_assets().lock() {
+        table
+            .texture_dimensions
+            .insert(guid_lower.to_string(), (decoded.width, decoded.height));
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((guid_lower.to_string(), decoded.clone()));
+    }
+    Ok(decoded)
 }
 
-fn decode_baked_editor_resources(
-    bytes: &[u8],
-    label: &str,
-) -> anyhow::Result<std::sync::Arc<BakedEditorResources>> {
-    use anyhow::Context as _;
-    let raw = unbound_bundle::udoc::decompress_lz4_envelope(
-        BAKED_EDITOR_RESOURCES_MAGIC,
-        bytes,
-        MAX_BAKED_EDITOR_RESOURCES_BYTES,
+fn handle_android_sprite_geometry(request: &str) -> anyhow::Result<String> {
+    unbound_mobile_runtime::sprite_geometry::handle_sprite_geometry(
+        request,
+        resolve_android_sprite_texels,
     )
-    .with_context(|| format!("decoding {label}"))?;
-    let parsed: BakedEditorResourcesData =
-        serde_json::from_slice(&raw).with_context(|| format!("parsing {label}"))?;
-    let mut names = HashMap::new();
-    for (path, &pair) in &parsed.paths {
-        let file = path.rsplit('/').next().unwrap_or(path);
-        let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
-        names.entry(stem.to_string()).or_insert(pair);
-    }
-    Ok(std::sync::Arc::new(BakedEditorResources {
-        paths: parsed.paths.into_iter().collect(),
-        names,
-        objects: parsed.objects.into_iter().collect(),
-    }))
-}
-
-fn handle_editor_resource(data_dir: &std::path::Path, request: &str) -> anyhow::Result<String> {
-    use anyhow::{Context as _, bail};
-    #[derive(serde::Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct Request {
-        path: Option<String>,
-        path_id: Option<i64>,
-        name: Option<String>,
-        guid: Option<String>,
-        file_id: Option<i64>,
-    }
-
-    let r: Request = serde_json::from_str(request)?;
-    let baked = load_baked_editor_resources(data_dir)?;
-
-    if let Some(guid) = r.guid {
-        anyhow::ensure!(
-            r.path.is_none() && r.path_id.is_none(),
-            "an editor resource request by guid takes a fileId, not a path or a path id"
-        );
-        let file_id = r
-            .file_id
-            .context("an editor resource request by guid needs a fileId")?;
-        if !guid.eq_ignore_ascii_case(EDITOR_GUID) {
-            bail!("built-in editor resource guid `{guid}` is not bundled on Android");
-        }
-        let obj = baked
-            .as_deref()
-            .and_then(|b| b.objects.get(&file_id))
-            .with_context(|| format!("baked editor resource object {file_id} not found"))?;
-        return Ok(obj.to_string());
-    }
-    if let Some(path) = r.path {
-        let key = path.replace('\\', "/").to_lowercase();
-        let reply = match baked.as_deref().and_then(|b| b.paths.get(&key)) {
-            Some(&(id, class_id)) => serde_json::json!({ "pathId": id, "classId": class_id }),
-            None => serde_json::Value::Null,
-        };
-        return Ok(reply.to_string());
-    }
-    if let Some(name) = r.name {
-        let key = name.to_lowercase();
-        let reply = match baked.as_deref().and_then(|b| b.names.get(&key)) {
-            Some(&(id, class_id)) => serde_json::json!({ "pathId": id, "classId": class_id }),
-            None => serde_json::Value::Null,
-        };
-        return Ok(reply.to_string());
-    }
-    let id = r
-        .path_id
-        .context("an editor resource request needs a path or a path id")?;
-    let obj = baked
-        .as_deref()
-        .and_then(|b| b.objects.get(&id))
-        .with_context(|| format!("baked editor resource object {id} not found"))?;
-    Ok(obj.to_string())
 }
 
 fn handle_ime_state() -> String {
@@ -5972,12 +5863,28 @@ InputManager:
             },
             "objects": {
                 "42": { "m_Name": "DefaultTheme", "m_Script": { "fileID": 11500000 } }
+            },
+            "builtins": {
+                unbound_mobile_runtime::editor_resources::DEFAULT_GUID: {
+                    "11000": {
+                        "classId": 114,
+                        "fields": {
+                            "m_Name": "GameSkin",
+                            "m_Font": {
+                                "fileID": 10102,
+                                "guid": unbound_mobile_runtime::editor_resources::DEFAULT_GUID
+                            }
+                        }
+                    }
+                }
             }
         });
         let raw = serde_json::to_vec(&payload).unwrap();
-        let envelope =
-            unbound_bundle::udoc::compress_lz4_envelope(BAKED_EDITOR_RESOURCES_MAGIC, &raw)
-                .unwrap();
+        let envelope = unbound_bundle::udoc::compress_lz4_envelope(
+            unbound_mobile_runtime::editor_resources::BAKED_EDITOR_RESOURCES_MAGIC,
+            &raw,
+        )
+        .unwrap();
         std::fs::write(&theme_file, &envelope).unwrap();
 
         register_extracted_assets(tmp.clone(), &AndroidPackManifest::default());
@@ -6034,6 +5941,16 @@ InputManager:
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["m_Name"], "DefaultTheme");
 
+        // Built-in GameSkin from unity default resources resolves via DEFAULT_GUID.
+        let (code, body) = call_rpc(
+            "editor-resource",
+            r#"{"guid":"0000000000000000e000000000000000","fileId":11000}"#,
+        );
+        assert_eq!(code, 0, "editor-resource GameSkin guid failed: {body}");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["classId"], 114);
+        assert_eq!(v["fields"]["m_Name"], "GameSkin");
+
         let (code, _) = call_rpc(
             "editor-resource",
             r#"{"guid":"11111111111111111111111111111111","fileId":42}"#,
@@ -6064,6 +5981,209 @@ InputManager:
             r#"{"enabled":true,"position":[0.0,0.0],"extra":1}"#,
         );
         assert_ne!(code, 0, "ime-request unknown field must be rejected");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn android_rpc_sprite_geometry_traces_packed_utex_png_and_inline_rgba() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!(
+            "unbound_android_sprite_geometry_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("assets")).unwrap();
+
+        // Build a 32x32 diamond image (bottom-up RGBA8 for .utex, top-down for PNG).
+        let size = 32u32;
+        let mut rgba_bottom_up = vec![0u8; (size * size * 4) as usize];
+        let mut img_top_down = image::RgbaImage::new(size, size);
+        for y in 0..size as i32 {
+            for x in 0..size as i32 {
+                if (x - 16).abs() + (y - 16).abs() <= 10 {
+                    let i = ((y as u32 * size + x as u32) * 4) as usize;
+                    rgba_bottom_up[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                    img_top_down.put_pixel(
+                        x as u32,
+                        size - 1 - y as u32,
+                        image::Rgba([255, 255, 255, 255]),
+                    );
+                }
+            }
+        }
+
+        let png_rel = "assets/diamond.png";
+        let png_path = tmp.join(png_rel);
+        img_top_down.save(&png_path).unwrap();
+
+        let utex_rel = "assets/diamond.utex";
+        let utex_path = tmp.join(utex_rel);
+        let utex_bytes = unbound_bundle::utex::encode(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            size,
+            size,
+            &rgba_bottom_up,
+        )
+        .unwrap();
+        std::fs::write(&utex_path, utex_bytes).unwrap();
+
+        let png_guid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let utex_guid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let manifest = AndroidPackManifest {
+            asset_index: vec![
+                crate::asset_pack::PackedAssetEntry {
+                    guid: png_guid.clone(),
+                    unity_path: "Assets/Sprites/diamond.png".to_string(),
+                    pack_path: png_rel.to_string(),
+                    kind: "texture".to_string(),
+                    main_file_id: 2800000,
+                    main_name: Some("diamond".to_string()),
+                    shader_name: None,
+                    texture: None,
+                },
+                crate::asset_pack::PackedAssetEntry {
+                    guid: utex_guid.clone(),
+                    unity_path: "Assets/Sprites/diamond_utex.png".to_string(),
+                    pack_path: utex_rel.to_string(),
+                    kind: "texture".to_string(),
+                    main_file_id: 2800000,
+                    main_name: Some("diamond_utex".to_string()),
+                    shader_name: None,
+                    texture: None,
+                },
+            ],
+            ..AndroidPackManifest::default()
+        };
+        register_extracted_assets(tmp.clone(), &manifest);
+
+        let call_rpc = |method: &str, req: &str| -> (i32, String) {
+            let mut out = NativeBuffer {
+                data: std::ptr::null_mut(),
+                length: 0,
+            };
+            let code = unsafe {
+                unbound_android_call(
+                    method.as_ptr(),
+                    method.len() as i32,
+                    req.as_ptr(),
+                    req.len() as i32,
+                    &mut out,
+                )
+            };
+            let text = if !out.data.is_null() && out.length > 0 {
+                let slice = unsafe { std::slice::from_raw_parts(out.data, out.length as usize) };
+                String::from_utf8_lossy(slice).into_owned()
+            } else {
+                String::new()
+            };
+            unsafe { unbound_android_free_buffer(out) };
+            (code, text)
+        };
+
+        // 1. Packed PNG texture GUID -> tight mesh + cropped textureRect + physics outline.
+        let png_req = serde_json::json!({
+            "guid": png_guid,
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": true,
+        })
+        .to_string();
+        let (code, png_body) = call_rpc("sprite-geometry", &png_req);
+        assert_eq!(code, 0, "sprite-geometry PNG guid failed: {png_body}");
+        let png_geom: serde_json::Value = serde_json::from_str(&png_body).unwrap();
+        assert!(
+            png_geom["mesh"]["vertices"].as_array().unwrap().len() >= 4,
+            "expected tight mesh vertices: {png_geom}"
+        );
+        assert!(
+            png_geom["mesh"]["triangles"].as_array().unwrap().len() >= 6,
+            "expected tight mesh triangles: {png_geom}"
+        );
+        assert!(
+            !png_geom["physics"].as_array().unwrap().is_empty(),
+            "expected fallback physics shape: {png_geom}"
+        );
+
+        // 2. Packed .utex texture GUID produces identical geometry to the PNG source.
+        let utex_req = serde_json::json!({
+            "guid": utex_guid,
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": true,
+        })
+        .to_string();
+        let (code, utex_body) = call_rpc("sprite-geometry", &utex_req);
+        assert_eq!(code, 0, "sprite-geometry .utex guid failed: {utex_body}");
+        let utex_geom: serde_json::Value = serde_json::from_str(&utex_body).unwrap();
+        assert_eq!(utex_geom, png_geom);
+
+        // 3. Inline base64 RGBA + window (Sprite.Create) also succeeds and matches.
+        let encode_b64 = |bytes: &[u8]| -> String {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+            for chunk in bytes.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+                let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+                out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+                out.push(if chunk.len() > 1 {
+                    TABLE[((n >> 6) & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+                out.push(if chunk.len() > 2 {
+                    TABLE[(n & 0x3F) as usize] as char
+                } else {
+                    '='
+                });
+            }
+            out
+        };
+        let inline_req = serde_json::json!({
+            "rgba": encode_b64(&rgba_bottom_up),
+            "width": 32,
+            "height": 32,
+            "window": [0, 0, 32, 32],
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": true,
+        })
+        .to_string();
+        let (code, inline_body) = call_rpc("sprite-geometry", &inline_req);
+        assert_eq!(code, 0, "sprite-geometry inline rgba failed: {inline_body}");
+        let inline_geom: serde_json::Value = serde_json::from_str(&inline_body).unwrap();
+        assert_eq!(inline_geom, png_geom);
+
+        // 4. Unknown GUID fails cleanly instead of reporting unsupported RPC.
+        let missing_req = serde_json::json!({
+            "guid": "cccccccccccccccccccccccccccccccc",
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": false,
+        })
+        .to_string();
+        let (code, err_body) = call_rpc("sprite-geometry", &missing_req);
+        assert_ne!(code, 0);
+        assert!(!err_body.contains("unsupported Android native RPC method"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

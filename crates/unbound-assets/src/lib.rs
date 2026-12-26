@@ -77,7 +77,7 @@ mod speedtree_tables;
 pub mod sprite;
 #[cfg(feature = "full")]
 pub mod sprite_atlas;
-#[cfg(feature = "full")]
+#[cfg(any(feature = "full", feature = "sprite-mesh"))]
 pub mod sprite_mesh;
 #[cfg(feature = "full")]
 pub mod sprite_slice;

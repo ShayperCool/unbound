@@ -67,8 +67,10 @@ cc = { version = "1", features = ["parallel"] }
 default = ["full"]
 bundle = []
 fsb5 = []
+sprite-mesh = []
 full = [
     "fsb5",
+    "sprite-mesh",
     "dep:blake3",
     "dep:unbound-source-identity",
     "dep:tracing",

@@ -58,7 +58,7 @@ pub(crate) const DESKTOP_PLAYER_BIN_CACHE_VERSION: u32 = 1;
 pub(crate) const DESKTOP_ICON_CACHE_VERSION: u32 = 1;
 
 /// Cache format version for extracted built-in resources (`LegacyRuntime.ttf`, `ui_default_theme.bin`).
-pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 2;
+pub(crate) const DESKTOP_RESOURCE_CACHE_VERSION: u32 = 3;
 
 /// Cache format version for Editor `RenderPipelineGlobalSettings` baking.
 pub(crate) const DESKTOP_RP_GLOBAL_CACHE_VERSION: u32 = 2;

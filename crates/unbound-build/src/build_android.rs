@@ -25,8 +25,8 @@ use crate::pack::shaders::{
 };
 use crate::pack::streaming::{
     DEFAULT_UI_THEME_PATH, collect_additional_streaming_assets_rel,
-    collect_addressables_files_from_root, export_baked_ui_default_theme,
-    find_editor_resources_for_ui_theme,
+    collect_addressables_files_from_root, export_baked_standalone_resources,
+    find_default_resources_file, find_editor_resources_for_ui_theme,
 };
 use crate::pack::textures::{
     ANDROID_TEXTURE_META_POLICY, encode_hdr_subresources_rgba16f, flatten_imported_subresources,
@@ -1530,13 +1530,14 @@ pub(crate) fn build_android_with_runtime(
         &mut staged_asset_sources,
     )?;
 
-    // 4a3b. Stage baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) when the
-    //       project uses UI Toolkit assets (`.tss`/`.uss`/`.uxml`/`PanelSettings`).
+    // 4a3b. Stage baked standalone built-in resources (`Resources/ui_default_theme.bin`):
+    //       always includes `GameSkin` from `unity default resources`, plus the UI Toolkit
+    //       default theme subset when the project uses UI Toolkit assets.
     let has_ui_toolkit_assets = asset_index
         .iter()
         .any(|a| crate::desktop_pack_helpers::is_ui_toolkit_asset_path(&a.unity_path));
-    if has_ui_toolkit_assets
-        && let Some(cached_theme) = stage_android_ui_default_theme_cached(&project, &cache_dir)?
+    if let Some(cached_theme) =
+        stage_android_ui_default_theme_cached(&project, &cache_dir, has_ui_toolkit_assets)?
     {
         stage_sync.add_file(
             &format!(
@@ -4432,24 +4433,42 @@ fn discover_android_scenes_and_assets(
     ))
 }
 
-const ANDROID_UI_THEME_CACHE_VERSION: u32 = 1;
+const ANDROID_UI_THEME_CACHE_VERSION: u32 = 2;
 
-/// Caches and returns the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) for
-/// Android player builds when the Unity install's `unity editor resources` file is present.
+/// Caches and returns baked standalone built-in resources (`Resources/ui_default_theme.bin`:
+/// `GameSkin` from `unity default resources`, plus the UI Toolkit default theme subset when
+/// `include_ui_theme` is true) for Android player builds.
 fn stage_android_ui_default_theme_cached(
     project: &Project,
     cache_dir: &Path,
+    include_ui_theme: bool,
 ) -> Result<Option<PathBuf>> {
-    let Some(editor_res) = find_editor_resources_for_ui_theme(project, "Android") else {
-        return Ok(None);
+    let editor_res = if include_ui_theme {
+        find_editor_resources_for_ui_theme(project, "Android")
+    } else {
+        None
     };
-    let src_hash = android_incremental::hash_file_blake3(&editor_res)?;
+    let default_res = find_default_resources_file(project);
+    let bake_ui_theme = editor_res.is_some();
+    if !bake_ui_theme && default_res.is_none() {
+        return Ok(None);
+    }
+
     let mut h = blake3::Hasher::new();
     h.update(&ANDROID_UI_THEME_CACHE_VERSION.to_le_bytes());
-    hash_len_prefixed(&mut h, b"android_ui_default_theme");
+    hash_len_prefixed(&mut h, b"android_builtin_and_ui_theme");
     hash_len_prefixed(&mut h, project.version.to_string().as_bytes());
-    hash_len_prefixed(&mut h, DEFAULT_UI_THEME_PATH.as_bytes());
-    hash_len_prefixed(&mut h, src_hash.as_bytes());
+    h.update(&[u8::from(bake_ui_theme)]);
+    if let Some(ref editor_path) = editor_res {
+        let src_hash = android_incremental::hash_file_blake3(editor_path)?;
+        hash_len_prefixed(&mut h, DEFAULT_UI_THEME_PATH.as_bytes());
+        hash_len_prefixed(&mut h, src_hash.as_bytes());
+    }
+    if let Some(ref default_path) = default_res {
+        let default_hash = android_incremental::hash_file_blake3(default_path)?;
+        hash_len_prefixed(&mut h, b"unity default resources");
+        hash_len_prefixed(&mut h, default_hash.as_bytes());
+    }
     let key = h.finalize().to_hex().to_string();
 
     let cache_file = cache_dir.join(format!("uitheme-{key}.bin"));
@@ -4457,11 +4476,11 @@ fn stage_android_ui_default_theme_cached(
         return Ok(Some(cache_file));
     }
 
-    let bytes = export_baked_ui_default_theme(project)
-        .context("exporting baked UI Toolkit default theme subset for Android")?;
+    let bytes = export_baked_standalone_resources(project, bake_ui_theme)
+        .context("exporting baked standalone built-in resources for Android")?;
     android_incremental::atomic_write_bytes(&cache_file, &bytes)?;
     println!(
-        "Baked Android UI Toolkit default theme subset ({:.1} KB)",
+        "Baked Android built-in resources ({:.1} KB)",
         bytes.len() as f64 / 1024.0
     );
     Ok(Some(cache_file))
@@ -10288,27 +10307,47 @@ mod tests {
             .install
             .data
             .join("Resources/unity editor resources");
-        let first = stage_android_ui_default_theme_cached(&project, &cache_dir).unwrap();
-        if editor_res.is_file() {
-            let p1 =
-                first.expect("expected cached ui_default_theme.bin when editor resources exist");
+        let default_res = project
+            .install
+            .data
+            .join("Resources/unity default resources");
+        let first = stage_android_ui_default_theme_cached(&project, &cache_dir, true).unwrap();
+        if editor_res.is_file() || default_res.is_file() {
+            let p1 = first.as_ref().expect(
+                "expected cached ui_default_theme.bin when editor or default resources exist",
+            );
             assert!(p1.is_file());
-            let bytes = fs::read(&p1).unwrap();
+            let bytes = fs::read(p1).unwrap();
             assert!(
                 bytes.starts_with(b"UER1"),
                 "baked UI theme must have UER1 header"
             );
-            let mtime_1 = android_incremental::mtime_nanos(&fs::metadata(&p1).unwrap());
-            let p2 = stage_android_ui_default_theme_cached(&project, &cache_dir)
+            let mtime_1 = android_incremental::mtime_nanos(&fs::metadata(p1).unwrap());
+            let p2 = stage_android_ui_default_theme_cached(&project, &cache_dir, true)
                 .unwrap()
                 .expect("second call must hit cached theme");
-            assert_eq!(p1, p2);
+            assert_eq!(p1, &p2);
             assert_eq!(
                 android_incremental::mtime_nanos(&fs::metadata(&p2).unwrap()),
                 mtime_1
             );
         } else {
             assert!(first.is_none());
+        }
+
+        // Control: non-UI-Toolkit builds still stage GameSkin when unity default resources exist,
+        // under a distinct cache key.
+        let skin_only = stage_android_ui_default_theme_cached(&project, &cache_dir, false).unwrap();
+        if default_res.is_file() {
+            let p_skin =
+                skin_only.expect("expected GameSkin-only ui_default_theme.bin without UI Toolkit");
+            assert!(p_skin.is_file());
+            assert!(fs::read(&p_skin).unwrap().starts_with(b"UER1"));
+            if editor_res.is_file() {
+                assert_ne!(&p_skin, first.as_ref().unwrap());
+            }
+        } else {
+            assert!(skin_only.is_none());
         }
 
         let _ = fs::remove_dir_all(&root);

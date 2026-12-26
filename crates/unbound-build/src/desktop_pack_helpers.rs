@@ -18,7 +18,8 @@ use crate::build_desktop::{
 };
 use crate::pack::docs::scan_yaml_guid_references;
 use crate::pack::streaming::{
-    DEFAULT_UI_THEME_PATH, export_baked_ui_default_theme, find_editor_resources_for_ui_theme,
+    DEFAULT_UI_THEME_PATH, export_baked_standalone_resources, find_default_resources_file,
+    find_editor_resources_for_ui_theme,
 };
 use anyhow::{Context, Result};
 use serde::Deserialize;
@@ -466,22 +467,32 @@ pub(crate) fn stage_ui_default_theme_incremental(
     let uses_uitk = assets
         .iter()
         .any(|a| is_ui_toolkit_asset_path(&a.unity_path));
-    if !uses_uitk {
+    let editor_res = if uses_uitk {
+        find_editor_resources_for_ui_theme(project, "Desktop")
+    } else {
+        None
+    };
+    let default_res = find_default_resources_file(project);
+    let include_ui_theme = editor_res.is_some();
+    if !include_ui_theme && default_res.is_none() {
         return Ok(false);
     }
-    let Some(editor_res) = find_editor_resources_for_ui_theme(project, "Desktop") else {
-        return Ok(false);
-    };
     let dest = data_dir.join(unbound_runtime::editor_resources::BAKED_UI_THEME_REL_PATH);
-    let src_hash = hash_file_blake3(&editor_res)?;
     let mut h = blake3::Hasher::new();
     h.update(&DESKTOP_RESOURCE_CACHE_VERSION.to_le_bytes());
-    h.update(b"ui_default_theme\0");
+    h.update(b"ui_default_theme_and_gameskin\0");
     h.update(project.version.to_string().as_bytes());
     h.update(b"\0");
-    h.update(DEFAULT_UI_THEME_PATH.as_bytes());
-    h.update(b"\0");
-    h.update(src_hash.as_bytes());
+    h.update(&[u8::from(include_ui_theme)]);
+    if let Some(ref editor_path) = editor_res {
+        h.update(DEFAULT_UI_THEME_PATH.as_bytes());
+        h.update(b"\0");
+        h.update(hash_file_blake3(editor_path)?.as_bytes());
+    }
+    if let Some(ref default_path) = default_res {
+        h.update(b"default_res\0");
+        h.update(hash_file_blake3(default_path)?.as_bytes());
+    }
     let input_key = h.finalize().to_hex().to_string();
 
     if sync.is_dest_up_to_date_for_input_key(&dest, &input_key, false) {
@@ -495,37 +506,37 @@ pub(crate) fn stage_ui_default_theme_incremental(
         return Ok(true);
     }
 
-    let bytes = export_baked_ui_default_theme(project)?;
+    let bytes = export_baked_standalone_resources(project, include_ui_theme)?;
     let _ = write_cache_bytes_atomic(&cache_file, &bytes);
     sync.sync_file_from_bytes(&dest, &bytes, Some(input_key), false)?;
     println!(
-        "Baked UI Toolkit default theme subset ({:.1} KB)",
+        "Baked standalone built-in resources ({:.1} KB)",
         bytes.len() as f64 / 1024.0
     );
     Ok(true)
 }
 
-/// Stages the baked UI Toolkit default theme (`Resources/ui_default_theme.bin`) under `data_dir`
-/// when `uses_uitk` is true and the Unity installation's `unity editor resources` file is present.
+/// Stages baked standalone built-in resources (`Resources/ui_default_theme.bin`: `GameSkin` from
+/// `unity default resources`, plus the UI Toolkit default theme when `uses_uitk` is true) under
+/// `data_dir`.
 pub(crate) fn stage_ui_default_theme_if_needed(
     project: &Project,
     uses_uitk: bool,
     data_dir: &Path,
 ) -> Result<bool> {
-    if !uses_uitk {
+    let include_ui_theme =
+        uses_uitk && find_editor_resources_for_ui_theme(project, "standalone").is_some();
+    if !include_ui_theme && find_default_resources_file(project).is_none() {
         return Ok(false);
     }
-    if find_editor_resources_for_ui_theme(project, "standalone").is_none() {
-        return Ok(false);
-    }
-    let bytes = export_baked_ui_default_theme(project)?;
+    let bytes = export_baked_standalone_resources(project, include_ui_theme)?;
     let dest = data_dir.join(unbound_runtime::editor_resources::BAKED_UI_THEME_REL_PATH);
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(&dest, &bytes).with_context(|| format!("writing {}", dest.display()))?;
     println!(
-        "Baked UI Toolkit default theme subset ({:.1} KB)",
+        "Baked standalone built-in resources ({:.1} KB)",
         bytes.len() as f64 / 1024.0
     );
     Ok(true)
