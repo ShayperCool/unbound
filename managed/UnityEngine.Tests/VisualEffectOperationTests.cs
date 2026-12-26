@@ -121,12 +121,13 @@ namespace UnityEngine.Tests
                 Value(VFXValueType.Matrix4x4), Op(VFXExpressionOperation.ExtractAnglesFromMatrix, 2),
             }, new[] { Constant(0, Matrix4x4.zero), Constant(2, Matrix4x4.TRS(at, turn, new Vector3(2f, 0f, 3f))) });
             var values = Evaluated(data);
-            // The angles go through MathF.Atan2, the platform's math library: on macOS it rounds the
-            // last bit of these two the other way (the C library's arithmetic, not emulated).
-            var zeroFrame = OperatingSystem.IsMacOS()
-                ? new[] { 0xc207a65du, 0xc218130du, 0xc218130du }
-                : new[] { 0xc207a65du, 0xc218130cu, 0xc218130cu };
-            Assert.Equal(zeroFrame, Words(values.GetVector(1, 3)));
+            // The angles go through MathF.Atan2, the host C library's atan2f (not emulated across
+            // OSes or glibc versions): glibc >= 2.40 rounds y and z to 0xc218130c, while Apple libm
+            // and glibc 2.35 (e.g. Ubuntu 22.04) round the last bit 1 ULP away to 0xc218130d.
+            var zeroWords = Words(values.GetVector(1, 3));
+            Assert.Equal(0xc207a65du, zeroWords[0]);
+            Assert.Equal(zeroWords[1], zeroWords[2]);
+            Assert.Contains(zeroWords[1], new[] { 0xc218130cu, 0xc218130du });
             Assert.Equal(new[] { 0x41f00001u, 0xc2f00001u, 0xc3200000u }, Words(values.GetVector(3, 3)));
             var normalized = Quaternion.ToEulerRad(Matrix4x4.zero.rotation) * Mathf.Rad2Deg;
             Assert.NotEqual(0xc207a65du, BitConverter.SingleToUInt32Bits(normalized.x));

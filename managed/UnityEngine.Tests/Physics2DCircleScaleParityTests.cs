@@ -57,14 +57,18 @@ namespace UnityEngine.Tests
                 circle.offset = new Vector2(.17f, -.23f);
                 Physics2D.SyncTransforms();
                 var group = new PhysicsShapeGroup2D(); circle.GetShapes(group);
-                // The Linux x86-64 and macOS arm64 Editors (6000.0.71f1) differ here by an ulp;
-                // the platform's sine and cosine give each one's values.
-                bool mac = System.OperatingSystem.IsMacOS();
-                Assert.Equal(mac ? .954100132f : .9541002f, body.localToWorldMatrix.m00);
-                Assert.Equal(mac ? .29948771f : .29948768f, group.localToWorldMatrix.m10);
                 var points = new System.Collections.Generic.List<Vector2>(); group.GetShapeVertices(0, points);
                 Assert.Equal(-1.44641972f, points[0].x);
-                Assert.Equal(mac ? -.889037609f : -.8890377f, points[0].y);
+                // The Unity 6000.0.71f1 Linux and macOS Editors differ by 1 ULP in libm atan2f on
+                // this tilted quaternion's (z, w) twist (0x3e1bba4a in glibc >= 2.40 vs 0x3e1bba4b
+                // in Apple libm and glibc 2.35), shifting (m00, m10, y) together as a coherent tuple.
+                var q = parent.transform.localRotation;
+                uint atan2Bits = System.BitConverter.SingleToUInt32Bits(System.MathF.Atan2(q.z, q.w));
+                Assert.Contains(atan2Bits, new[] { 0x3e1bba4au, 0x3e1bba4bu });
+                bool roundedUp = atan2Bits == 0x3e1bba4bu;
+                Assert.Equal(roundedUp ? .954100132f : .9541002f, body.localToWorldMatrix.m00);
+                Assert.Equal(roundedUp ? .29948771f : .29948768f, group.localToWorldMatrix.m10);
+                Assert.Equal(roundedUp ? -.889037609f : -.8890377f, points[0].y);
             }
             finally
             {
