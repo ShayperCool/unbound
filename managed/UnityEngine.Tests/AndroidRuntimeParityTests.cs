@@ -6,6 +6,7 @@ using System.Reflection;
 using System.Xml.Linq;
 using Unbound.Runtime;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 using Xunit;
 
 namespace UnityEngine.Tests
@@ -890,6 +891,81 @@ public static class HashShimProbe
             finally
             {
                 Application.InternetReachabilityProvider = prev;
+            }
+        }
+
+        [Fact]
+        public void SceneManager_InitialSceneLoaded_ReportsMode2InStandaloneAndMode4InEditor()
+        {
+            bool prevAndroid = ProjectInfo.IsAndroidPlayer;
+            bool prevIos = ProjectInfo.IsIosPlayer;
+            bool prevDesktop = ProjectInfo.IsDesktopPlayer;
+            var modes = new System.Collections.Generic.List<int>();
+            void OnLoaded(Scene scene, LoadSceneMode mode) => modes.Add((int)mode);
+            SceneManager.sceneLoaded += OnLoaded;
+            try
+            {
+                var emptyDocs = new System.Collections.Generic.List<YDocument>();
+
+                // Control: Editor Play Mode reports PlayModeEntry (4).
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = false;
+                SceneRegistry.ResetToUntitled();
+                modes.Clear();
+                SceneManagerInternal.LoadPath(
+                    "Assets/Scenes/Boot.unity",
+                    playModeEntry: true,
+                    documents: emptyDocs,
+                    hasDocuments: true,
+                    playModeInitializers: false);
+                Assert.Equal(new[] { 4 }, modes);
+
+                // Standalone Android Player reports StandaloneEntry (2).
+                ProjectInfo.IsAndroidPlayer = true;
+                SceneRegistry.ResetToUntitled();
+                modes.Clear();
+                SceneManagerInternal.LoadPath(
+                    "Assets/Scenes/Boot.unity",
+                    playModeEntry: true,
+                    documents: emptyDocs,
+                    hasDocuments: true,
+                    playModeInitializers: false);
+                Assert.Equal(new[] { 2 }, modes);
+
+                // Standalone iOS Player reports StandaloneEntry (2).
+                ProjectInfo.IsAndroidPlayer = false;
+                ProjectInfo.IsIosPlayer = true;
+                SceneRegistry.ResetToUntitled();
+                modes.Clear();
+                SceneManagerInternal.LoadPath(
+                    "Assets/Scenes/Boot.unity",
+                    playModeEntry: true,
+                    documents: emptyDocs,
+                    hasDocuments: true,
+                    playModeInitializers: false);
+                Assert.Equal(new[] { 2 }, modes);
+
+                // Standalone Desktop Player reports StandaloneEntry (2).
+                ProjectInfo.IsIosPlayer = false;
+                ProjectInfo.IsDesktopPlayer = true;
+                SceneRegistry.ResetToUntitled();
+                modes.Clear();
+                SceneManagerInternal.LoadPath(
+                    "Assets/Scenes/Boot.unity",
+                    playModeEntry: true,
+                    documents: emptyDocs,
+                    hasDocuments: true,
+                    playModeInitializers: false);
+                Assert.Equal(new[] { 2 }, modes);
+            }
+            finally
+            {
+                SceneManager.sceneLoaded -= OnLoaded;
+                ProjectInfo.IsAndroidPlayer = prevAndroid;
+                ProjectInfo.IsIosPlayer = prevIos;
+                ProjectInfo.IsDesktopPlayer = prevDesktop;
+                SceneRegistry.ResetToUntitled();
             }
         }
 

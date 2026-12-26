@@ -837,13 +837,20 @@ namespace UnityEngine.SceneManagement
         internal static void PreparePending() => s_Operations.Prepare(Time.frameCount);
         internal static void ProcessPending() => s_Operations.Process(Time.frameCount);
 
-        /// <summary>The mode sceneLoaded reports for the scenes Play mode starts with (measured:
-        /// tests/projects/editorcallbacks, 4: a value LoadSceneMode does not name).</summary>
+        /// <summary>The mode sceneLoaded reports for the scenes Play mode starts with in the Editor
+        /// (measured: tests/projects/editorcallbacks, 4: a value LoadSceneMode does not name).</summary>
         internal const LoadSceneMode PlayModeEntry = (LoadSceneMode)4;
+
+        /// <summary>The mode sceneLoaded reports for the initial boot scene in a Standalone Player
+        /// (desktop, Android, iOS: 2, matching Unity 6000.0.71f1 standalone players).</summary>
+        internal const LoadSceneMode StandaloneEntry = (LoadSceneMode)2;
+
+        internal static LoadSceneMode InitialSceneLoadedMode =>
+            ProjectInfo.IsStandalonePlayer ? StandaloneEntry : PlayModeEntry;
 
         static void Perform(SceneData data, LoadSceneParameters parameters, LoadSceneMode? reported = null, bool sceneManagerLoad = false, List<YDocument> documents = null, bool prepared = false, bool? playModeInitializers = null, Action beforeSceneLoad = null)
         {
-            bool runPlayInitializers = playModeInitializers ?? (reported == PlayModeEntry);
+            bool runPlayInitializers = playModeInitializers ?? (reported == PlayModeEntry || reported == StandaloneEntry);
             // Initial integration keeps the Editor's unsaved singleton roots outside the scene,
             // as a later Single load does for its outgoing scene's unsaved roots.
             if (runPlayInitializers)
@@ -1062,7 +1069,7 @@ namespace UnityEngine.SceneManagement
                 ? prepared : SceneRegistry.Create(Path.GetFileNameWithoutExtension(path), path, buildIndex);
             data.OpenedInEditor = true;
             Perform(data, new LoadSceneParameters(additive ? LoadSceneMode.Additive : LoadSceneMode.Single),
-                reportedMode ?? (playModeEntry ? PlayModeEntry : (LoadSceneMode?)null),
+                reportedMode ?? (playModeEntry ? InitialSceneLoadedMode : (LoadSceneMode?)null),
                 documents: documents, prepared: hasDocuments,
                 playModeInitializers: playModeInitializers ?? playModeEntry,
                 beforeSceneLoad: beforeSceneLoad);
