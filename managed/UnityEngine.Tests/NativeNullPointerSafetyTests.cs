@@ -207,6 +207,7 @@ namespace UnityEngine.Tests
                     SourceDescSize = (uint)Unsafe.SizeOf<NativeSkinSourceDesc>(),
                     SourceBlendFrameSize = (uint)Unsafe.SizeOf<NativeSkinSourceBlendFrame>(),
                     OutputInfoSize = (uint)Unsafe.SizeOf<NativeSkinOutputInfo>(),
+                    BoneAssemblyJobSize = (uint)Unsafe.SizeOf<NativeBoneAssemblyJob>(),
                 };
                 SkinningNative.Install(&partial);
                 var identity = Matrix4x4.identity;

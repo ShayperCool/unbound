@@ -149,11 +149,29 @@ namespace Unbound.Runtime
         internal NativeSkinBounds Bounds;
     }
 
+    /// <summary>One transform-based bone-matrix assembly job for parallel batch dispatch.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct NativeBoneAssemblyJob
+    {
+        internal NativeBoneTransform* Bones;
+        internal Matrix4x4* Bindposes;
+        internal Matrix4x4* OutMatrices;
+        internal Matrix4x4* OutNormalMatrices;
+        internal Matrix4x4* OutFallback;
+        internal Matrix4x4* OutNormalFallback;
+        internal NativeBoneTransform RendererTransform;
+        internal Matrix4x4 RendererToWorld;
+        internal Matrix4x4 ToRoot;
+        internal Matrix4x4 NormalToRoot;
+        internal uint BoneCount;
+        internal uint Flags;
+    }
+
     /// <summary>Native skinning C function table (<c>crates/unbound-world/src/skinning.rs</c>).</summary>
     [StructLayout(LayoutKind.Sequential)]
     internal unsafe struct SkinningApi
     {
-        internal const uint CurrentVersion = 2;
+        internal const uint CurrentVersion = 3;
 
         internal uint Version;
         internal uint BoneWeightSize;
@@ -166,7 +184,7 @@ namespace Unbound.Runtime
         internal uint SourceDescSize;
         internal uint SourceBlendFrameSize;
         internal uint OutputInfoSize;
-        internal uint Pad;
+        internal uint BoneAssemblyJobSize;
 
         internal delegate* unmanaged[Cdecl]<
             NativeBoneTransform*, Matrix4x4*, uint, Matrix4x4*, Matrix4x4*, Matrix4x4*,
@@ -189,6 +207,7 @@ namespace Unbound.Runtime
         internal delegate* unmanaged[Cdecl]<NativeRetainedSkinJob*, uint, int> SkinBatchRetained;
         internal delegate* unmanaged[Cdecl]<ulong, Vector3*, Vector3*, Vector4*, uint, NativeSkinOutputInfo*, int> OutputReadback;
         internal delegate* unmanaged[Cdecl]<void> ResetRetained;
+        internal delegate* unmanaged[Cdecl]<NativeBoneAssemblyJob*, uint, int, int, int> AssembleBoneMatricesBatch;
     }
 
     /// <summary>Managed representation of one resolved active blend-shape contribution prior to pinning.</summary>
@@ -212,6 +231,8 @@ namespace Unbound.Runtime
         internal const uint FlagForceSingleThread = 1u << 4;
         internal const uint FlagClampBlendWeights = 1u << 5;
         internal const uint SourceFlagVariableWeights = 1u << 0;
+        internal const uint BoneAssemblyFlagRooted = 1u << 0;
+        internal const uint BoneAssemblyFlagResolveRenderer = 1u << 1;
 
         static SkinningApi* s_Api;
         static long s_RetainedResetEpoch;
@@ -238,6 +259,7 @@ namespace Unbound.Runtime
             && s_Api->SkinBatchRetained != null
             && s_Api->OutputReadback != null;
         internal static bool HasTransformVertices => Enabled && s_Api->TransformVertices != null;
+        internal static bool HasBoneAssemblyBatch => Enabled && s_Api->AssembleBoneMatricesBatch != null;
 
         internal static void Install(void* table)
         {
@@ -275,7 +297,27 @@ namespace Unbound.Runtime
             int outputInfoSize = Unsafe.SizeOf<NativeSkinOutputInfo>();
             if (api->OutputInfoSize != (uint)outputInfoSize)
                 throw new InvalidOperationException($"native skin output info size {api->OutputInfoSize}, managed size is {outputInfoSize}");
+            int boneAssemblyJobSize = Unsafe.SizeOf<NativeBoneAssemblyJob>();
+            if (api->BoneAssemblyJobSize != (uint)boneAssemblyJobSize)
+                throw new InvalidOperationException($"native bone assembly job size {api->BoneAssemblyJobSize}, managed size is {boneAssemblyJobSize}");
             s_Api = api;
+        }
+
+        internal static bool TryAssembleBoneMatricesBatch(
+            NativeBoneAssemblyJob[] jobs, int jobCount, bool measuredTransform)
+        {
+            var api = s_Api;
+            if (!Enabled || api == null || api->AssembleBoneMatricesBatch == null)
+                return false;
+            if (jobCount <= 0)
+                return true;
+            if (jobs == null || jobs.Length < jobCount)
+                return false;
+            fixed (NativeBoneAssemblyJob* pJobs = jobs)
+            {
+                return api->AssembleBoneMatricesBatch(
+                    pJobs, (uint)jobCount, measuredTransform ? 1 : 0, ForceSingleThread ? 1 : 0) != 0;
+            }
         }
 
         internal static ManagedBlendShapeTerm[] EnsureManagedTerms(int required)

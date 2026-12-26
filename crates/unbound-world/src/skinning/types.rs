@@ -1,7 +1,7 @@
 use crate::hierarchy::TransformHierarchyHeader;
 
 /// Version of [`SkinningApi`]; both Rust and managed sides verify this before installing.
-pub const SKINNING_API_VERSION: u32 = 2;
+pub const SKINNING_API_VERSION: u32 = 3;
 
 /// Vertex chunk size sized to keep positions + normals + tangents (~20 KiB) resident in L1d cache.
 pub(super) const CHUNK_VERTS: usize = 512;
@@ -56,6 +56,33 @@ pub struct NativeBoneTransform {
     pub slot: u32,
     pub _pad: u32,
 }
+
+/// One transform-based bone-matrix assembly job for parallel batch dispatch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct NativeBoneAssemblyJob {
+    pub bones: *const NativeBoneTransform,
+    pub bindposes: *const [f32; 16],
+    pub out_matrices: *mut [f32; 16],
+    pub out_normal_matrices: *mut [f32; 16],
+    pub out_fallback: *mut [f32; 16],
+    pub out_normal_fallback: *mut [f32; 16],
+    pub renderer_transform: NativeBoneTransform,
+    pub renderer_to_world: [f32; 16],
+    pub to_root: [f32; 16],
+    pub normal_to_root: [f32; 16],
+    pub bone_count: u32,
+    pub flags: u32,
+}
+
+/// Flags for [`NativeBoneAssemblyJob::flags`].
+pub const BONE_ASSEMBLY_FLAG_ROOTED: u32 = 1 << 0;
+pub const BONE_ASSEMBLY_FLAG_RESOLVE_RENDERER: u32 = 1 << 1;
+
+// SAFETY: Every pointer inside `NativeBoneAssemblyJob` is pinned by the caller for the synchronous
+// duration of `assemble_bone_matrices_batch`, and each job writes disjoint output slices.
+unsafe impl Send for NativeBoneAssemblyJob {}
+unsafe impl Sync for NativeBoneAssemblyJob {}
 
 /// One resolved active blend-shape contribution (single frame or linear interpolation of two).
 #[repr(C)]
@@ -211,7 +238,7 @@ pub struct SkinningApi {
     pub source_desc_size: u32,
     pub source_blend_frame_size: u32,
     pub output_info_size: u32,
-    pub _pad: u32,
+    pub bone_assembly_job_size: u32,
 
     /// Assembles bone skin matrices directly from `TransformWorld` headers/slots + bindposes.
     /// Returns 1 if any matrix differed bit-for-bit (or `check_changed == 0`), else 0.
@@ -308,4 +335,13 @@ pub struct SkinningApi {
 
     /// Drops all retained skin source and output buffers (clean teardown/reset).
     pub reset_retained: extern "C" fn(),
+
+    /// Assembles bone skin matrices (and optional renderer fallback matrices) for a batch of
+    /// transform-skinned renderers in parallel across `unbound-jobs`.
+    pub assemble_bone_matrices_batch: extern "C" fn(
+        jobs: *const NativeBoneAssemblyJob,
+        job_count: u32,
+        measured_transform: i32,
+        force_single_thread: i32,
+    ) -> i32,
 }

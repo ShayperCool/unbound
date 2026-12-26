@@ -29,13 +29,15 @@ mod types;
 mod tests;
 
 pub use bones::{
-    assemble_bone_matrices_from_skeleton, assemble_bone_matrices_from_transforms, mat4_mul,
+    assemble_bone_matrices_batch, assemble_bone_matrices_from_skeleton,
+    assemble_bone_matrices_from_transforms, mat4_mul,
 };
 pub use dispatch::{skin_batch, skin_mesh, transform_vertices};
 pub use ffi::api;
 pub use retained::{reset_retained_store, with_deformed_output};
 pub use types::{
-    NativeBlendShapeTerm, NativeBoneTransform, NativeBoneWeight, NativeBoneWeight1,
+    BONE_ASSEMBLY_FLAG_RESOLVE_RENDERER, BONE_ASSEMBLY_FLAG_ROOTED, NativeBlendShapeTerm,
+    NativeBoneAssemblyJob, NativeBoneTransform, NativeBoneWeight, NativeBoneWeight1,
     NativeRetainedSkinJob, NativeSkinBounds, NativeSkinJob, NativeSkinOutputInfo,
     NativeSkinSourceBlendFrame, NativeSkinSourceDesc, PARALLEL_VERTEX_THRESHOLD,
     SKIN_FLAG_CLAMP_BLEND_WEIGHTS, SKIN_FLAG_COMPUTE_BOUNDS, SKIN_FLAG_FORCE_SINGLE_THREAD,

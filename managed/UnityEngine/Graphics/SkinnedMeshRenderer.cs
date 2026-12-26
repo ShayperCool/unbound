@@ -133,11 +133,74 @@ namespace UnityEngine
             internal int WeightOffset;
         }
 
+        struct PendingBoneAssemblyItem
+        {
+            internal int SkinJobIndex;
+            internal int BoneRefOffset;
+            internal int BindposeOffset;
+            internal int MatOffset;
+            internal int NormMatOffset;
+            internal int BoneCount;
+            internal bool Rooted;
+            internal bool ResolveRenderer;
+            internal NativeBoneTransform RendererTransform;
+            internal Matrix4x4 RendererToWorld;
+            internal Matrix4x4 ToRoot;
+            internal Matrix4x4 NormalToRoot;
+        }
+
         [ThreadStatic] static PendingSkinBatchItem[] t_BatchItems;
         [ThreadStatic] static NativeRetainedSkinJob[] t_BatchJobs;
         [ThreadStatic] static NativeSkinBounds[] t_BatchBounds;
         [ThreadStatic] static Matrix4x4[] t_BatchMatrices;
         [ThreadStatic] static float[] t_BatchBlendWeights;
+        [ThreadStatic] static PendingBoneAssemblyItem[] t_BatchBoneItems;
+        [ThreadStatic] static NativeBoneAssemblyJob[] t_BatchBoneJobs;
+        [ThreadStatic] static NativeBoneTransform[] t_BatchBoneRefs;
+        [ThreadStatic] static Matrix4x4[] t_BatchBindposes;
+        [ThreadStatic] static List<(Mesh Mesh, int Offset)> t_BatchBindposeMap;
+
+        static unsafe bool CheckStaticBoneVersions(SkinnedMeshRenderer r, int boneCount, bool rooted, long topo)
+        {
+            ref var cache = ref r.m_SkinCache;
+            if (!cache.Valid || cache.MatricesStale || cache.BoneCount != boneCount
+                || cache.BoneVersionTopology != topo)
+                return false;
+            var cachedVers = cache.BoneTransformVersions;
+            if (cachedVers == null || cachedVers.Length < boneCount)
+                return false;
+            if (r.transform.SyncedVersion != cache.RendererTransformVersion)
+                return false;
+            if (rooted && r.SkinRoot.SyncedVersion != cache.RootTransformVersion)
+                return false;
+            var refs = r.m_NativeBoneRefs;
+            for (int b = 0; b < boneCount; b++)
+            {
+                var h = refs[b].Header;
+                int ver = h != null && refs[b].Slot < h->Count ? h->Versions[refs[b].Slot] : -1;
+                if (ver != cachedVers[b]) return false;
+            }
+            return true;
+        }
+
+        static unsafe void RecordBoneVersions(SkinnedMeshRenderer r, int boneCount, bool rooted, long topo)
+        {
+            ref var cache = ref r.m_SkinCache;
+            if (cache.BoneTransformVersions == null || cache.BoneTransformVersions.Length < boneCount)
+                cache.BoneTransformVersions = new int[boneCount];
+            var dst = cache.BoneTransformVersions;
+            var refs = r.m_NativeBoneRefs;
+            for (int b = 0; b < boneCount; b++)
+            {
+                var h = refs[b].Header;
+                dst[b] = h != null && refs[b].Slot < h->Count ? h->Versions[refs[b].Slot] : -1;
+            }
+            cache.RendererTransformVersion = r.transform.SyncedVersion;
+            cache.RootTransformVersion = rooted ? r.SkinRoot.SyncedVersion : 0;
+            cache.BoneVersionTopology = topo;
+            cache.BoneCount = boneCount;
+            cache.MatricesStale = true;
+        }
 
         static unsafe void SkinBatchCore(ReadOnlySpan<SkinnedMeshRenderer> renderers, bool filterSkinning)
         {
@@ -153,10 +216,33 @@ namespace UnityEngine
             var weightsScratch = t_BatchBlendWeights;
             if (weightsScratch == null) t_BatchBlendWeights = weightsScratch = new float[64];
 
+            bool useBoneBatch = SkinningNative.HasBoneAssemblyBatch && n >= 2;
+            PendingBoneAssemblyItem[] boneItems = null;
+            NativeBoneAssemblyJob[] boneJobs = null;
+            NativeBoneTransform[] boneRefsScratch = null;
+            Matrix4x4[] bindposesScratch = null;
+            List<(Mesh Mesh, int Offset)> bindposeMap = null;
+            if (useBoneBatch)
+            {
+                Transform.SyncJobs();
+                if (t_BatchBoneItems == null || t_BatchBoneItems.Length < n) t_BatchBoneItems = new PendingBoneAssemblyItem[Math.Max(n, 32)];
+                if (t_BatchBoneJobs == null || t_BatchBoneJobs.Length < n) t_BatchBoneJobs = new NativeBoneAssemblyJob[Math.Max(n, 32)];
+                boneItems = t_BatchBoneItems;
+                boneJobs = t_BatchBoneJobs;
+                boneRefsScratch = t_BatchBoneRefs ??= new NativeBoneTransform[128];
+                bindposesScratch = t_BatchBindposes ??= new Matrix4x4[128];
+                bindposeMap = t_BatchBindposeMap ??= new List<(Mesh, int)>(8);
+                bindposeMap.Clear();
+            }
+
             int totalMatrices = 0;
             int totalWeights = 0;
+            int totalBoneRefs = 0;
+            int totalBindposes = 0;
+            int boneAssemblyCount = 0;
             int jobCount = 0;
             int pass = SkinPass;
+            long topo = useBoneBatch ? TransformWorldNative.TopologyVersion : 0;
             bool batchExecuted = false;
 
             try
@@ -171,7 +257,224 @@ namespace UnityEngine
                     int prevEpoch = r.m_SkinnedEpoch;
                     r.PreparePassTransition();
                     bool rooted = r.m_GraphicsOutputRequested;
-                    if (!r.PrepareSkinPass(rooted, out var mesh, out bool isSkinned, out bool clampWeights, out int maxBones))
+
+                    Mesh mesh;
+                    bool isSkinned;
+                    bool clampWeights;
+                    int maxBones;
+                    bool batchedBones = false;
+                    int clampedBoneCount = 0;
+                    int matOffset = -1;
+                    int normMatOffset = -1;
+
+                    if (useBoneBatch && r.m_Bones.Length > 0)
+                    {
+                        mesh = r.m_Mesh;
+                        mesh.EnsureModelLoaded();
+                        bool freshMesh = r.m_Skinned == null || r.m_SkinnedSource != mesh;
+                        if (freshMesh)
+                        {
+                            if (r.m_Skinned != null) DestroyImmediate(r.m_Skinned);
+                            r.m_Skinned = (Mesh)mesh.CloneObject();
+                            r.m_Skinned.m_UsedByMeshFilter = false;
+                            r.m_Skinned.ClearBlendShapes();
+                            r.m_Skinned.m_BoneWeights = null;
+                            r.m_Skinned.DropRuntimeBoneWeights();
+                            r.m_Skinned.ResetBindposes();
+                            r.m_Skinned.SetSkinOutputLayout();
+                            r.m_Skinned.vertexBufferTarget = r.m_VertexBufferTarget;
+                            r.m_Skinned.name = mesh.name + " (Skinned)";
+                            r.m_SkinnedSource = mesh;
+                            r.m_SkinCache.Valid = false;
+                        }
+                        r.FitWeights();
+                        var bwSpan = CollectionsMarshal.AsSpan(r.m_BlendShapeWeights);
+                        isSkinned = r.IsSkinned;
+                        clampWeights = mesh.blendShapeCount > 0 && Compat.BlendShapeBuffersMeasured && EditorHooks.Current.LegacyClampBlendShapeWeightsFast;
+                        maxBones = isSkinned ? r.MaxBones : 0;
+                        var bindposes = mesh.BindposeData.AsSpan();
+                        int boneCount = isSkinned ? Math.Min(r.m_Bones.Length, bindposes.Length) : 0;
+
+                        if (isSkinned && boneCount > 0 && r.EnsureNativeBoneRefs(boneCount) && !r.m_HasRectBones)
+                        {
+                            bool changed = freshMesh
+                                || !r.m_SkinCache.Valid
+                                || r.m_SkinCache.DeformVersion != mesh.m_DeformVersion
+                                || r.m_SkinCache.BindposeVersion != mesh.BindposeVersion
+                                || r.m_SkinCache.OutputPositionsVersion != r.m_Skinned.m_PositionsVersion
+                                || r.m_SkinCache.Rooted != rooted
+                                || r.m_SkinCache.IsSkinned != isSkinned
+                                || r.m_SkinCache.MaxBones != maxBones
+                                || r.m_SkinCache.ClampWeights != clampWeights;
+
+                            if (UpdateBlendWeightsCache(ref r.m_SkinCache, bwSpan))
+                                changed = true;
+
+                            if (!changed && CheckStaticBoneVersions(r, boneCount, rooted, topo))
+                            {
+                                if (r.m_SkinCache.IndicesVersion != mesh.m_IndicesVersion)
+                                {
+                                    r.m_Skinned.ShareDrawIndices(mesh);
+                                    r.m_Skinned.MarkIndicesDirtyForFullUpload();
+                                    r.m_SkinCache.IndicesVersion = mesh.m_IndicesVersion;
+                                }
+                                if (r.m_SkinCache.StaticAttributesVersion != mesh.m_StaticAttributesVersion)
+                                {
+                                    r.m_Skinned.SyncStaticAttributesFrom(mesh);
+                                    r.m_Skinned.SetSkinOutputLayout();
+                                    r.m_SkinCache.StaticAttributesVersion = mesh.m_StaticAttributesVersion;
+                                }
+                                if (rooted) r.m_Skinned.MarkGraphicsVerticesDirty();
+                                r.m_SkinnedEpoch = pass;
+                                continue;
+                            }
+
+                            ulong srcId = mesh.SyncNativeSkinSource();
+                            ulong outId = r.EnsureNativeSkinOutput();
+                            if (srcId == 0 || outId == 0)
+                            {
+                                r.m_SkinnedEpoch = prevEpoch;
+                                r.m_SkinCache.Valid = false;
+                                continue;
+                            }
+
+                            RecordBoneVersions(r, boneCount, rooted, topo);
+                            clampedBoneCount = boneCount;
+                            batchedBones = true;
+
+                            // Append bone refs
+                            if (totalBoneRefs + boneCount > boneRefsScratch.Length)
+                            {
+                                Array.Resize(ref boneRefsScratch, Math.Max(totalBoneRefs + boneCount, boneRefsScratch.Length * 2));
+                                t_BatchBoneRefs = boneRefsScratch;
+                            }
+                            int boneRefOffset = totalBoneRefs;
+                            Array.Copy(r.m_NativeBoneRefs, 0, boneRefsScratch, boneRefOffset, boneCount);
+                            totalBoneRefs += boneCount;
+
+                            // Deduplicate bindposes by shared Mesh
+                            int bindposeOffset = -1;
+                            for (int mIdx = 0; mIdx < bindposeMap.Count; mIdx++)
+                            {
+                                if (ReferenceEquals(bindposeMap[mIdx].Mesh, mesh))
+                                {
+                                    bindposeOffset = bindposeMap[mIdx].Offset;
+                                    break;
+                                }
+                            }
+                            if (bindposeOffset < 0)
+                            {
+                                int bpLen = bindposes.Length;
+                                if (totalBindposes + bpLen > bindposesScratch.Length)
+                                {
+                                    Array.Resize(ref bindposesScratch, Math.Max(totalBindposes + bpLen, bindposesScratch.Length * 2));
+                                    t_BatchBindposes = bindposesScratch;
+                                }
+                                bindposeOffset = totalBindposes;
+                                bindposes.CopyTo(bindposesScratch.AsSpan(bindposeOffset, bpLen));
+                                totalBindposes += bpLen;
+                                bindposeMap.Add((mesh, bindposeOffset));
+                            }
+
+                            // Reserve output matrices directly in matricesScratch
+                            int needed = rooted ? boneCount * 2 : boneCount;
+                            if (totalMatrices + needed > matricesScratch.Length)
+                            {
+                                Array.Resize(ref matricesScratch, Math.Max(totalMatrices + needed, matricesScratch.Length * 2));
+                                t_BatchMatrices = matricesScratch;
+                            }
+                            matOffset = totalMatrices;
+                            totalMatrices += boneCount;
+                            if (rooted)
+                            {
+                                normMatOffset = totalMatrices;
+                                totalMatrices += boneCount;
+                            }
+                            else
+                            {
+                                normMatOffset = matOffset;
+                            }
+
+                            Matrix4x4 toRoot = default, normalToRoot = default;
+                            if (rooted)
+                            {
+                                var root = r.SkinRoot;
+                                toRoot = root.worldToLocalMatrix;
+                                normalToRoot = root.localToWorldMatrix.transpose;
+                            }
+
+                            var rt = r.transform;
+                            var rh = rt.m_Header;
+                            bool resolveRenderer = rh != null
+                                && (rh->Flags & (TransformHierarchyHeader.HierarchyFlagManagedFallback | TransformHierarchyHeader.HierarchyFlagHasRect)) == 0;
+                            boneItems[boneAssemblyCount++] = new PendingBoneAssemblyItem
+                            {
+                                SkinJobIndex = jobCount,
+                                BoneRefOffset = boneRefOffset,
+                                BindposeOffset = bindposeOffset,
+                                MatOffset = matOffset,
+                                NormMatOffset = normMatOffset,
+                                BoneCount = boneCount,
+                                Rooted = rooted,
+                                ResolveRenderer = resolveRenderer,
+                                RendererTransform = resolveRenderer ? new NativeBoneTransform { Header = rh, Slot = (uint)rt.m_Slot } : default,
+                                RendererToWorld = resolveRenderer ? default : rt.localToWorldMatrix,
+                                ToRoot = toRoot,
+                                NormalToRoot = normalToRoot,
+                            };
+
+                            r.m_SkinnedEpoch = pass;
+                            int vc = mesh.m_Vertices.Length;
+                            bool hn = vc > 0 && mesh.m_Normals != null && mesh.m_Normals.Length == vc;
+                            bool ht = vc > 0 && mesh.m_Tangents != null && mesh.m_Tangents.Length == vc;
+                            int wc = mesh.blendShapeCount > 0 ? Math.Min(mesh.blendShapeCount, bwSpan.Length) : 0;
+                            int wOff = totalWeights;
+                            if (wc > 0)
+                            {
+                                if (totalWeights + wc > weightsScratch.Length)
+                                {
+                                    Array.Resize(ref weightsScratch, Math.Max(totalWeights + wc, weightsScratch.Length * 2));
+                                    t_BatchBlendWeights = weightsScratch;
+                                }
+                                bwSpan.Slice(0, wc).CopyTo(weightsScratch.AsSpan(wOff, wc));
+                                totalWeights += wc;
+                            }
+                            uint jFlags = SkinningNative.FlagComputeBounds | SkinningNative.FlagIsSkinned;
+                            if (!rooted) jFlags |= SkinningNative.FlagSameNormalMat;
+                            if (clampWeights) jFlags |= SkinningNative.FlagClampBlendWeights;
+                            if (SkinningNative.ForceSingleThread) jFlags |= SkinningNative.FlagForceSingleThread;
+                            jobs[jobCount] = new NativeRetainedSkinJob
+                            {
+                                SourceId = srcId,
+                                OutputId = outId,
+                                Flags = jFlags,
+                                MaxBones = (uint)Math.Max(0, maxBones),
+                                BoneCount = (uint)clampedBoneCount,
+                                BlendWeightCount = (uint)wc,
+                            };
+                            items[jobCount] = new PendingSkinBatchItem
+                            {
+                                Renderer = r,
+                                SourceMesh = mesh,
+                                OutputId = outId,
+                                VertexCount = vc,
+                                HasNormals = hn,
+                                HasTangents = ht,
+                                Rooted = rooted,
+                                IsSkinned = true,
+                                ClampWeights = clampWeights,
+                                MaxBones = maxBones,
+                                PrevEpoch = prevEpoch,
+                                MatOffset = matOffset,
+                                NormMatOffset = normMatOffset,
+                                WeightOffset = wc > 0 ? wOff : -1,
+                            };
+                            jobCount++;
+                            continue;
+                        }
+                    }
+
+                    if (!r.PrepareSkinPass(rooted, out mesh, out isSkinned, out clampWeights, out maxBones))
                     {
                         r.m_SkinnedEpoch = pass;
                         continue;
@@ -211,7 +514,6 @@ namespace UnityEngine
                     var normalMatrices = rooted ? r.m_SkinCache.NormalMatrices : r.m_SkinCache.Matrices;
                     bool sameNormMat = !rooted;
 
-                    int clampedBoneCount = 0;
                     if (isSkinned)
                     {
                         clampedBoneCount = Math.Max(0, r.m_SkinCache.BoneCount);
@@ -221,8 +523,6 @@ namespace UnityEngine
                             clampedBoneCount = normalMatrices != null ? normalMatrices.Length : 0;
                     }
 
-                    int matOffset = -1;
-                    int normMatOffset = -1;
                     if (isSkinned && clampedBoneCount > 0)
                     {
                         int needed = sameNormMat ? clampedBoneCount : clampedBoneCount * 2;
@@ -288,20 +588,67 @@ namespace UnityEngine
                     fixed (NativeSkinBounds* pBounds = boundsArr)
                     fixed (Matrix4x4* pMats = matricesScratch)
                     fixed (float* pWeights = weightsScratch)
+                    fixed (NativeRetainedSkinJob* pJobs = jobs)
                     {
-                        for (int j = 0; j < jobCount; j++)
+                        bool bonesOk = true;
+                        if (boneAssemblyCount > 0)
                         {
-                            ref readonly var it = ref items[j];
-                            jobs[j].OutBounds = pBounds + j;
-                            if (it.MatOffset >= 0)
+                            fixed (NativeBoneTransform* pBoneRefs = boneRefsScratch)
+                            fixed (Matrix4x4* pBindposes = bindposesScratch)
                             {
-                                jobs[j].Matrices = pMats + it.MatOffset;
-                                jobs[j].NormalMatrices = pMats + it.NormMatOffset;
+                                for (int b = 0; b < boneAssemblyCount; b++)
+                                {
+                                    ref readonly var bi = ref boneItems[b];
+                                    uint bFlags = 0;
+                                    if (bi.Rooted) bFlags |= SkinningNative.BoneAssemblyFlagRooted;
+                                    if (bi.ResolveRenderer) bFlags |= SkinningNative.BoneAssemblyFlagResolveRenderer;
+                                    boneJobs[b] = new NativeBoneAssemblyJob
+                                    {
+                                        Bones = pBoneRefs + bi.BoneRefOffset,
+                                        Bindposes = pBindposes + bi.BindposeOffset,
+                                        OutMatrices = pMats + bi.MatOffset,
+                                        OutNormalMatrices = bi.Rooted ? pMats + bi.NormMatOffset : null,
+                                        OutFallback = &pJobs[bi.SkinJobIndex].Fallback,
+                                        OutNormalFallback = &pJobs[bi.SkinJobIndex].NormalFallback,
+                                        RendererTransform = bi.RendererTransform,
+                                        RendererToWorld = bi.RendererToWorld,
+                                        ToRoot = bi.ToRoot,
+                                        NormalToRoot = bi.NormalToRoot,
+                                        BoneCount = (uint)bi.BoneCount,
+                                        Flags = bFlags,
+                                    };
+                                }
+                                bonesOk = SkinningNative.TryAssembleBoneMatricesBatch(
+                                    boneJobs, boneAssemblyCount, Compat.TransformLocalPoseMatrixMeasured);
                             }
-                            if (it.WeightOffset >= 0)
-                                jobs[j].BlendWeights = pWeights + it.WeightOffset;
+                            if (bonesOk)
+                            {
+                                for (int b = 0; b < boneAssemblyCount; b++)
+                                {
+                                    int ji = boneItems[b].SkinJobIndex;
+                                    var rr = items[ji].Renderer;
+                                    rr.m_SkinCache.Fallback = jobs[ji].Fallback;
+                                    rr.m_SkinCache.NormalFallback = jobs[ji].NormalFallback;
+                                }
+                            }
                         }
-                        batchExecuted = SkinningNative.TrySkinBatchRetained(jobs, jobCount);
+
+                        if (bonesOk)
+                        {
+                            for (int j = 0; j < jobCount; j++)
+                            {
+                                ref readonly var it = ref items[j];
+                                jobs[j].OutBounds = pBounds + j;
+                                if (it.MatOffset >= 0)
+                                {
+                                    jobs[j].Matrices = pMats + it.MatOffset;
+                                    jobs[j].NormalMatrices = pMats + it.NormMatOffset;
+                                }
+                                if (it.WeightOffset >= 0)
+                                    jobs[j].BlendWeights = pWeights + it.WeightOffset;
+                            }
+                            batchExecuted = SkinningNative.TrySkinBatchRetained(jobs, jobCount);
+                        }
                     }
                 }
                 else
@@ -311,6 +658,7 @@ namespace UnityEngine
             }
             finally
             {
+                if (bindposeMap != null) bindposeMap.Clear();
                 if (!batchExecuted)
                 {
                     for (int j = 0; j < jobCount; j++)
@@ -423,6 +771,11 @@ namespace UnityEngine
             internal Matrix4x4[] NormalMatrices;
             internal float[] BlendWeights;
             internal int BlendWeightCount;
+            internal bool MatricesStale;
+            internal long BoneVersionTopology;
+            internal int RendererTransformVersion;
+            internal int RootTransformVersion;
+            internal int[] BoneTransformVersions;
         }
 
         SkinCacheState m_SkinCache;
@@ -897,7 +1250,8 @@ namespace UnityEngine
             var bindposes = mesh.BindposeData.AsSpan();
             var skeleton = m_Bones.Length == 0 ? SkeletonSkin() : null;
             int boneCount = Math.Min(skeleton != null ? m_SkinNodes.Length : m_Bones.Length, bindposes.Length);
-            bool changed = !cache.Valid || cache.BoneCount != boneCount;
+            bool changed = !cache.Valid || cache.MatricesStale || cache.BoneCount != boneCount;
+            cache.MatricesStale = false;
             if (cache.Matrices == null || cache.Matrices.Length < boneCount)
             {
                 cache.Matrices = boneCount == 0 ? Array.Empty<Matrix4x4>() : new Matrix4x4[boneCount];

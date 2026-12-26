@@ -1,16 +1,19 @@
 use crate::ffi::ffi_guard;
 
 use super::blend::apply_blend_terms_range;
-use super::bones::{assemble_bone_matrices_from_skeleton, assemble_bone_matrices_from_transforms};
+use super::bones::{
+    assemble_bone_matrices_batch, assemble_bone_matrices_from_skeleton,
+    assemble_bone_matrices_from_transforms,
+};
 use super::dispatch::{cpu_has_avx2, skin_batch, skin_mesh, transform_vertices};
 use super::retained::{
     NativeSkinOutput, execute_retained_batch, reset_retained_store, skin_store, upsert_source_inner,
 };
 use super::types::{
-    CHUNK_VERTS, NativeBlendShapeTerm, NativeBoneTransform, NativeBoneWeight, NativeBoneWeight1,
-    NativeRetainedSkinJob, NativeSkinBounds, NativeSkinJob, NativeSkinOutputInfo,
-    NativeSkinSourceBlendFrame, NativeSkinSourceDesc, PARALLEL_VERTEX_THRESHOLD,
-    SKINNING_API_VERSION, SkinningApi,
+    CHUNK_VERTS, NativeBlendShapeTerm, NativeBoneAssemblyJob, NativeBoneTransform,
+    NativeBoneWeight, NativeBoneWeight1, NativeRetainedSkinJob, NativeSkinBounds, NativeSkinJob,
+    NativeSkinOutputInfo, NativeSkinSourceBlendFrame, NativeSkinSourceDesc,
+    PARALLEL_VERTEX_THRESHOLD, SKINNING_API_VERSION, SkinningApi,
 };
 
 static SKINNING_API: SkinningApi = SkinningApi {
@@ -25,7 +28,7 @@ static SKINNING_API: SkinningApi = SkinningApi {
     source_desc_size: size_of::<NativeSkinSourceDesc>() as u32,
     source_blend_frame_size: size_of::<NativeSkinSourceBlendFrame>() as u32,
     output_info_size: size_of::<NativeSkinOutputInfo>() as u32,
-    _pad: 0,
+    bone_assembly_job_size: size_of::<NativeBoneAssemblyJob>() as u32,
     assemble_bone_matrices_from_transforms: ffi_assemble_bone_matrices_from_transforms,
     assemble_bone_matrices_from_skeleton: ffi_assemble_bone_matrices_from_skeleton,
     skin_mesh: ffi_skin_mesh,
@@ -40,6 +43,7 @@ static SKINNING_API: SkinningApi = SkinningApi {
     skin_batch_retained: ffi_skin_batch_retained,
     output_readback: ffi_output_readback,
     reset_retained: ffi_reset_retained,
+    assemble_bone_matrices_batch: ffi_assemble_bone_matrices_batch,
 };
 
 pub fn api() -> &'static SkinningApi {
@@ -366,5 +370,26 @@ extern "C" fn ffi_output_readback(
 extern "C" fn ffi_reset_retained() {
     ffi_guard!("skin_reset_retained", (), {
         reset_retained_store();
+    })
+}
+
+extern "C" fn ffi_assemble_bone_matrices_batch(
+    jobs: *const NativeBoneAssemblyJob,
+    job_count: u32,
+    measured_transform: i32,
+    force_single_thread: i32,
+) -> i32 {
+    ffi_guard!("skin_assemble_bone_matrices_batch", 0, {
+        if job_count == 0 {
+            return 1;
+        }
+        if jobs.is_null() {
+            return 0;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(jobs, job_count as usize) };
+        unsafe {
+            assemble_bone_matrices_batch(slice, measured_transform != 0, force_single_thread != 0);
+        }
+        1
     })
 }

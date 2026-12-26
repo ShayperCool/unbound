@@ -64,7 +64,61 @@ pub fn trs(
     scale: [f32; 3],
     positive_off_diagonal_zero: bool,
 ) -> [f32; 16] {
-    let mut m = rotate_matrix(q);
+    trs_and_rot_delta(pos, q, scale, positive_off_diagonal_zero).0
+}
+
+/// Computes both the column-major TRS matrix and the 3x3 rotation delta matrix used by
+/// [`transform_local_point_with_delta`] in a single quaternion-to-matrix pass.
+#[inline]
+pub fn trs_and_rot_delta(
+    pos: [f32; 3],
+    q: [f32; 4],
+    scale: [f32; 3],
+    positive_off_diagonal_zero: bool,
+) -> ([f32; 16], [f32; 9]) {
+    let x2 = q[0] * 2.0;
+    let y2 = q[1] * 2.0;
+    let z2 = q[2] * 2.0;
+    let xx = q[0] * x2;
+    let yy = q[1] * y2;
+    let zz = q[2] * z2;
+    let xy = q[0] * y2;
+    let xz = q[0] * z2;
+    let yz = q[1] * z2;
+    let wx = q[3] * x2;
+    let wy = q[3] * y2;
+    let wz = q[3] * z2;
+
+    let d00 = -(yy + zz);
+    let d10 = xy + wz;
+    let d20 = xz - wy;
+    let d01 = xy - wz;
+    let d11 = -(xx + zz);
+    let d21 = yz + wx;
+    let d02 = xz + wy;
+    let d12 = yz - wx;
+    let d22 = -(xx + yy);
+
+    let delta = [d00, d10, d20, d01, d11, d21, d02, d12, d22];
+
+    let mut m = [
+        1.0 + d00,
+        d10,
+        d20,
+        0.0,
+        d01,
+        1.0 + d11,
+        d21,
+        0.0,
+        d02,
+        d12,
+        1.0 + d22,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    ];
     if positive_off_diagonal_zero {
         m[1] += 0.0;
         m[2] += 0.0;
@@ -85,57 +139,131 @@ pub fn trs(
     m[12] = pos[0];
     m[13] = pos[1];
     m[14] = pos[2];
-    m
+    (m, delta)
+}
+
+/// Computes the 3x3 rotation delta matrix for [`transform_local_point_with_delta`].
+#[inline]
+pub fn rotate_hierarchy_delta(q: [f32; 4]) -> [f32; 9] {
+    let x2 = q[0] * 2.0;
+    let y2 = q[1] * 2.0;
+    let z2 = q[2] * 2.0;
+    let xx = q[0] * x2;
+    let yy = q[1] * y2;
+    let zz = q[2] * z2;
+    let xy = q[0] * y2;
+    let xz = q[0] * z2;
+    let yz = q[1] * z2;
+    let wx = q[3] * x2;
+    let wy = q[3] * y2;
+    let wz = q[3] * z2;
+    [
+        -(yy + zz),
+        xy + wz,
+        xz - wy,
+        xy - wz,
+        -(xx + zz),
+        yz + wx,
+        xz + wy,
+        yz - wx,
+        -(xx + yy),
+    ]
 }
 
 /// Affine 4x4 matrix product `a * b` in the exact summation order measured for Unity 6000.0.
 #[inline]
 pub fn multiply_affine(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
-    // Column-major index: m_{row,col} = m[col * 4 + row]
-    let a00 = a[0];
-    let a10 = a[1];
-    let a20 = a[2];
-    let a01 = a[4];
-    let a11 = a[5];
-    let a21 = a[6];
-    let a02 = a[8];
-    let a12 = a[9];
-    let a22 = a[10];
-    let a03 = a[12];
-    let a13 = a[13];
-    let a23 = a[14];
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is baseline on all aarch64 targets. Uses separate vmulq + vaddq (no FMA)
+        // in the exact `((a_col1 * b1 + a_col2 * b2) + a_col0 * b0)` order for bit-exact parity.
+        unsafe {
+            use std::arch::aarch64::{vaddq_f32, vld1q_f32, vmulq_n_f32, vst1q_f32};
+            let a0 = vld1q_f32(a.as_ptr());
+            let a1 = vld1q_f32(a.as_ptr().add(4));
+            let a2 = vld1q_f32(a.as_ptr().add(8));
+            let a3 = vld1q_f32(a.as_ptr().add(12));
 
-    let b00 = b[0];
-    let b10 = b[1];
-    let b20 = b[2];
-    let b01 = b[4];
-    let b11 = b[5];
-    let b21 = b[6];
-    let b02 = b[8];
-    let b12 = b[9];
-    let b22 = b[10];
-    let b03 = b[12];
-    let b13 = b[13];
-    let b23 = b[14];
+            let mut out = [0.0f32; 16];
+            let c0 = vaddq_f32(
+                vaddq_f32(vmulq_n_f32(a1, b[1]), vmulq_n_f32(a2, b[2])),
+                vmulq_n_f32(a0, b[0]),
+            );
+            let c1 = vaddq_f32(
+                vaddq_f32(vmulq_n_f32(a1, b[5]), vmulq_n_f32(a2, b[6])),
+                vmulq_n_f32(a0, b[4]),
+            );
+            let c2 = vaddq_f32(
+                vaddq_f32(vmulq_n_f32(a1, b[9]), vmulq_n_f32(a2, b[10])),
+                vmulq_n_f32(a0, b[8]),
+            );
+            let c3 = vaddq_f32(
+                vaddq_f32(
+                    vaddq_f32(vmulq_n_f32(a1, b[13]), vmulq_n_f32(a2, b[14])),
+                    vmulq_n_f32(a0, b[12]),
+                ),
+                a3,
+            );
+            vst1q_f32(out.as_mut_ptr(), c0);
+            vst1q_f32(out.as_mut_ptr().add(4), c1);
+            vst1q_f32(out.as_mut_ptr().add(8), c2);
+            vst1q_f32(out.as_mut_ptr().add(12), c3);
+            out[3] = 0.0;
+            out[7] = 0.0;
+            out[11] = 0.0;
+            out[15] = 1.0;
+            return out;
+        }
+    }
 
-    [
-        (a01 * b10 + a02 * b20) + a00 * b00,
-        (a11 * b10 + a12 * b20) + a10 * b00,
-        (a21 * b10 + a22 * b20) + a20 * b00,
-        0.0,
-        (a01 * b11 + a02 * b21) + a00 * b01,
-        (a11 * b11 + a12 * b21) + a10 * b01,
-        (a21 * b11 + a22 * b21) + a20 * b01,
-        0.0,
-        (a01 * b12 + a02 * b22) + a00 * b02,
-        (a11 * b12 + a12 * b22) + a10 * b02,
-        (a21 * b12 + a22 * b22) + a20 * b02,
-        0.0,
-        ((a01 * b13 + a02 * b23) + a00 * b03) + a03,
-        ((a11 * b13 + a12 * b23) + a10 * b03) + a13,
-        ((a21 * b13 + a22 * b23) + a20 * b03) + a23,
-        1.0,
-    ]
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // Column-major index: m_{row,col} = m[col * 4 + row]
+        let a00 = a[0];
+        let a10 = a[1];
+        let a20 = a[2];
+        let a01 = a[4];
+        let a11 = a[5];
+        let a21 = a[6];
+        let a02 = a[8];
+        let a12 = a[9];
+        let a22 = a[10];
+        let a03 = a[12];
+        let a13 = a[13];
+        let a23 = a[14];
+
+        let b00 = b[0];
+        let b10 = b[1];
+        let b20 = b[2];
+        let b01 = b[4];
+        let b11 = b[5];
+        let b21 = b[6];
+        let b02 = b[8];
+        let b12 = b[9];
+        let b22 = b[10];
+        let b03 = b[12];
+        let b13 = b[13];
+        let b23 = b[14];
+
+        [
+            (a01 * b10 + a02 * b20) + a00 * b00,
+            (a11 * b10 + a12 * b20) + a10 * b00,
+            (a21 * b10 + a22 * b20) + a20 * b00,
+            0.0,
+            (a01 * b11 + a02 * b21) + a00 * b01,
+            (a11 * b11 + a12 * b21) + a10 * b01,
+            (a21 * b11 + a22 * b21) + a20 * b01,
+            0.0,
+            (a01 * b12 + a02 * b22) + a00 * b02,
+            (a11 * b12 + a12 * b22) + a10 * b02,
+            (a21 * b12 + a22 * b22) + a20 * b02,
+            0.0,
+            ((a01 * b13 + a02 * b23) + a00 * b03) + a03,
+            ((a11 * b13 + a12 * b23) + a10 * b03) + a13,
+            ((a21 * b13 + a22 * b23) + a20 * b03) + a23,
+            1.0,
+        ]
+    }
 }
 
 /// Diagonal of `Rotate(Inverse(world_rot)) * local_to_world` in the measured accumulation order.
@@ -239,6 +367,25 @@ pub fn rotate_hierarchy_point(q: [f32; 4], point: [f32; 3]) -> [f32; 3] {
         (delta[8] * point[2] + delta[4] * point[1]) + (delta[0] * point[0] + point[0]),
         (delta[9] * point[2] + delta[5] * point[1]) + (delta[1] * point[0] + point[1]),
         (delta[10] * point[2] + delta[6] * point[1]) + (delta[2] * point[0] + point[2]),
+    ]
+}
+
+/// Transforms a point from a node's local space into its parent's local space using a precomputed
+/// 3x3 rotation delta matrix from [`trs_and_rot_delta`] or [`rotate_hierarchy_delta`].
+#[inline]
+pub fn transform_local_point_with_delta(
+    local_pos: [f32; 3],
+    delta: &[f32; 9],
+    local_scale: [f32; 3],
+    point: [f32; 3],
+) -> [f32; 3] {
+    let sx = point[0] * local_scale[0];
+    let sy = point[1] * local_scale[1];
+    let sz = point[2] * local_scale[2];
+    [
+        ((delta[6] * sz + delta[3] * sy) + (delta[0] * sx + sx)) + local_pos[0],
+        ((delta[7] * sz + delta[4] * sy) + (delta[1] * sx + sy)) + local_pos[1],
+        ((delta[8] * sz + delta[5] * sy) + (delta[2] * sx + sz)) + local_pos[2],
     ]
 }
 
