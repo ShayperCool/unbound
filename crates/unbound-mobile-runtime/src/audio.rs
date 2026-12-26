@@ -234,8 +234,8 @@ fn probe_with_symphonia_source(
     let (Some(channels), Some(sample_rate)) = (channels, sample_rate) else {
         bail!("probed audio clip missing channels or sample rate");
     };
-    if channels == 0 {
-        bail!("probed audio clip has zero channels");
+    if channels == 0 || sample_rate == 0 {
+        bail!("probed audio clip has zero channels or sample rate");
     }
     Ok(DecodedClip {
         frames,
@@ -358,7 +358,7 @@ fn parse_bundle_clip_key(key: &str) -> Result<(u64, &str, usize, usize, usize)> 
 fn probe_bundle_clip(key: &str) -> Result<DecodedClip> {
     let (bundle_id, stream_name, offset, size, subsound) = parse_bundle_clip_key(key)?;
     let fsb_bytes = crate::bundles::read_stream_slice(bundle_id, stream_name, offset, size)?;
-    let sound = unbound_bundle::fsb5::parse(&fsb_bytes, subsound)
+    let sound = unbound_bundle::fsb5::probe(&fsb_bytes, subsound)
         .with_context(|| format!("probing FSB5 clip from {stream_name}@{offset}+{size}"))?;
     Ok(DecodedClip {
         frames: sound.frames,
@@ -426,7 +426,7 @@ fn probe_project_clip_by_guid(guid: &str) -> Result<DecodedClip> {
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .with_context(|| format!("reading packed FSB5 audio file {}", path.display()))?;
-        let sound = unbound_bundle::fsb5::parse(&bytes, 0)
+        let sound = unbound_bundle::fsb5::probe(&bytes, 0)
             .with_context(|| format!("probing packed FSB5 audio {}", path.display()))?;
         DecodedClip {
             frames: sound.frames,
@@ -478,7 +478,7 @@ fn ensure_clip_decoded(handle: u64) -> bool {
         .get(&handle)
         .cloned();
     let Some(source) = source else {
-        return true;
+        return false;
     };
     let decoded = match &source {
         LazyClipSource::Fsb5 { bytes, subsound } => decode_fsb5_bytes(bytes, *subsound),
@@ -625,7 +625,32 @@ pub unsafe fn ffi_import_clip(
     let ambisonic = key.ends_with("#ambisonic");
     let clean_key = key.strip_suffix("#ambisonic").unwrap_or(key);
     let decoded = if clean_key.starts_with("bundle:") {
-        probe_bundle_clip(key)
+        match probe_bundle_clip(key) {
+            Ok(clip) => Ok(clip),
+            Err(bundle_err) => {
+                // Reload (e.g., AudioSettings.Reset) after AssetBundle.Unload(false): reuse
+                // the compact FSB5 bytes retained for this clip handle if available.
+                let retained = runtime()
+                    .lazy_sources
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&handle)
+                    .cloned();
+                if let Some(LazyClipSource::Fsb5 { bytes, subsound }) = retained {
+                    let meta = unbound_bundle::fsb5::probe(&bytes, subsound)
+                        .map(|s| (s.frames, s.channels, s.rate));
+                    meta.map(|(frames, channels, frequency)| DecodedClip {
+                        frames,
+                        channels,
+                        frequency,
+                        samples: Vec::new(),
+                        lazy_source: Some(LazyClipSource::Fsb5 { bytes, subsound }),
+                    })
+                } else {
+                    Err(bundle_err)
+                }
+            }
+        }
     } else {
         probe_project_clip_by_guid(&clean_key.to_ascii_lowercase())
     };
@@ -693,7 +718,7 @@ pub unsafe fn ffi_decode_clip(
     let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
     let decoded = if slice.len() >= 4 && &slice[..4] == b"FSB5" {
         if header_only != 0 {
-            unbound_bundle::fsb5::parse(slice, 0).map(|s| DecodedClip {
+            unbound_bundle::fsb5::probe(slice, 0).map(|s| DecodedClip {
                 frames: s.frames,
                 channels: s.channels,
                 frequency: s.rate,
@@ -1432,6 +1457,59 @@ mod tests {
         ffi_release_source(source_handle);
         ffi_release_clip(handle);
         ffi_release_clip(header_handle);
+
+        // Positive control 6: repeated ensure_clip_decoded after a missing/corrupt source
+        // consistently returns false (never flipping to true with 0 PCM samples on retry).
+        let broken_handle = 910_004u64;
+        let broken_info_rc =
+            unsafe { ffi_import_clip(broken_handle, guid.as_ptr(), guid.len() as i32, &mut info) };
+        assert_eq!(broken_info_rc, 0);
+        std::fs::remove_file(&wav_path).unwrap();
+        assert!(
+            !ensure_clip_decoded(broken_handle),
+            "first hydration attempt on missing file must fail"
+        );
+        assert!(
+            !ensure_clip_decoded(broken_handle),
+            "second hydration attempt must still return false instead of reporting Loaded"
+        );
+        ffi_release_clip(broken_handle);
+
+        // Positive control 7: unsupported FSB5 encoding fails loudly at header_only probe time.
+        let unsupported_fsb = {
+            // Minimal valid FSB5 header with mode = 14 (OPUS, unsupported by fsb5::probe).
+            let mut b = Vec::new();
+            b.extend_from_slice(b"FSB5");
+            b.extend_from_slice(&1u32.to_le_bytes()); // version 1
+            b.extend_from_slice(&1u32.to_le_bytes()); // 1 subsound
+            b.extend_from_slice(&8u32.to_le_bytes()); // sample headers size
+            b.extend_from_slice(&0u32.to_le_bytes()); // name table size
+            b.extend_from_slice(&4u32.to_le_bytes()); // data size
+            b.extend_from_slice(&14u32.to_le_bytes()); // mode = OPUS (unsupported)
+            b.extend_from_slice(&[0u8; 32]); // zero/hash/padding to 60-byte v1 header
+            // 8-byte sample header: freq_idx=8 (44100 Hz) at bits 1..=4, channels_idx=0 (mono) at bit 5,
+            // data_offset=0, samples=16 at bits 34..64.
+            let sample_hdr: u64 = (8u64 << 1) | (16u64 << 34);
+            b.extend_from_slice(&sample_hdr.to_le_bytes());
+            b.extend_from_slice(&[0u8; 4]);
+            b
+        };
+        let mut unsupported_info = AudioClipInfo::default();
+        let unsupported_rc = unsafe {
+            ffi_decode_clip(
+                910_005u64,
+                unsupported_fsb.as_ptr(),
+                unsupported_fsb.len() as i32,
+                0,
+                1, // header_only
+                &mut unsupported_info,
+            )
+        };
+        assert_eq!(
+            unsupported_rc, -1,
+            "unsupported FSB5 codec must fail loudly at probe time"
+        );
+
         set_platform_hooks(prev_hooks);
         let _ = std::fs::remove_dir_all(&dir);
     }

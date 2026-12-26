@@ -63,11 +63,7 @@ pub fn load_documents(key: &str) -> Result<Vec<u8>> {
         return load_importer_settings(guid);
     }
     if let Some(bundle) = key.strip_prefix("bundle:") {
-        return if s.standalone_pack.is_some() {
-            crate::bundles::documents_standalone(bundle)
-        } else {
-            crate::bundles::documents(bundle)
-        };
+        return crate::bundles::documents(bundle);
     }
     // A model or prefab as its postprocessors get it: expanded, without their changes.
     if let Some(guid) = key.strip_prefix("raw:") {
