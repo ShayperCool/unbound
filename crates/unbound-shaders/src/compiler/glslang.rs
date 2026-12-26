@@ -28,6 +28,7 @@ impl ShaderCompiler {
         file: &Path,
         opengl_spv: bool,
     ) -> Result<Arc<Vec<u32>>> {
+        let source = source.trim_start_matches('\u{feff}');
         let stage_key = StageSpvKey::new(kind, opengl_spv, entry, source);
         if let Some(cached) = self.shared.get_stage_spv(&stage_key) {
             return Ok(cached);
@@ -240,6 +241,10 @@ pub(crate) fn needs_shaderc_preprocess(source: &str) -> bool {
         if line_start {
             if b.is_ascii_whitespace() {
                 i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(b"\xEF\xBB\xBF") {
+                i += 3;
                 continue;
             }
             line_start = false;

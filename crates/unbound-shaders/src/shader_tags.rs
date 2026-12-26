@@ -121,11 +121,7 @@ pub fn declared_shader_name(text: &str) -> Option<&str> {
         pos
     };
 
-    let mut i = if text.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
+    let mut i = text.len() - text.trim_start_matches('\u{feff}').len();
     while i < bytes.len() {
         i = skip_ws_and_comments(i);
         if i >= bytes.len() {

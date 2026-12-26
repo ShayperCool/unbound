@@ -187,7 +187,7 @@ const ESSENTIAL_POSTPROCESSING_SHADERS: &[&str] = &[
 ];
 
 /// Cache version for host-side mobile/standalone shader precompilation selection, compute kernels & UAV rules.
-const PRECOMPILE_CACHE_VERSION: u32 = 34;
+const PRECOMPILE_CACHE_VERSION: u32 = 35;
 
 /// Script GUID of `ScreenSpaceAmbientOcclusion.cs` in Unity's `com.unity.render-pipelines.universal` package.
 const UNITY_URP_SSAO_SCRIPT_GUID: &str = "f62c9c65cf3354c93be831c8bc075510";

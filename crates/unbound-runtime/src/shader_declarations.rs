@@ -120,7 +120,7 @@ pub fn shader_settings(
 }
 
 /// Bumped whenever the serialized declaration/pass cache schema or extraction logic changes.
-pub const DECLARATIONS_CACHE_VERSION: u32 = 11;
+pub const DECLARATIONS_CACHE_VERSION: u32 = 12;
 
 /// Unity's built-in shader sources (`builtin_shaders-<release>.zip`): their includes and the
 /// directories of their `.shader` files.
@@ -232,13 +232,15 @@ const PROCEDURAL_INSTANCING_KEYWORD: &str = "PROCEDURAL_INSTANCING_ON";
 /// The keyword of a GPU instancing variant (`#pragma multi_compile_instancing`).
 const INSTANCING_KEYWORD: &str = "INSTANCING_ON";
 
+use unbound_shaders::strip_directive_hash;
+
 /// Whether a program declares procedural instancing: `#pragma instancing_options` with a
 /// `procedural:<function>` option, what particle instancing needs (the built-in particle
 /// Standard shaders declare it). An `#include_with_pragmas` is not followed: unknown.
 fn procedural_instancing(code: &str) -> Option<bool> {
     let mut found = false;
     for line in code.lines() {
-        let Some(rest) = line.trim_start().strip_prefix('#') else {
+        let Some(rest) = strip_directive_hash(line) else {
             continue;
         };
         let mut words = rest.split_whitespace();
@@ -317,7 +319,7 @@ fn instancing(code: &str, surface: bool) -> Option<bool> {
     let stripped = blank_comments(code);
     let mut saw_include_with_pragmas = false;
     for line in stripped.lines() {
-        let Some(rest) = line.trim_start().strip_prefix('#') else {
+        let Some(rest) = strip_directive_hash(line) else {
             continue;
         };
         let mut words = rest.split_whitespace();
@@ -1117,9 +1119,7 @@ fn builtin_subshaders(builtin: &Builtin) -> Result<Vec<Value>, Unknown> {
 /// devices the program runs on ([`State::included_limits`] reads them).
 fn unread_pragmas(code: &str) -> bool {
     code.lines().any(|line| {
-        line.trim_start()
-            .strip_prefix('#')
-            .map(str::trim_start)
+        strip_directive_hash(line)
             .and_then(|rest| rest.strip_prefix("include_with_pragmas"))
             .is_some_and(|r| r.starts_with(char::is_whitespace))
     })
@@ -2637,9 +2637,7 @@ impl State {
             .code
             .lines()
             .filter(|line| {
-                line.trim_start()
-                    .strip_prefix('#')
-                    .map(str::trim_start)
+                strip_directive_hash(line)
                     .and_then(|rest| rest.strip_prefix("pragma"))
                     .filter(|rest| rest.starts_with(char::is_whitespace))
                     .is_some_and(|rest| limits(rest.split_whitespace().next()))
@@ -3112,7 +3110,7 @@ fn pass_effective_light_mode(pass: &PassInfo) -> Option<String> {
 /// ignoring `//` and `/* ... */` comments).
 fn surface_model(code: &str) -> Option<String> {
     blank_comments(code).lines().find_map(|line| {
-        let rest = line.trim().strip_prefix('#')?.trim_start();
+        let rest = strip_directive_hash(line)?;
         let mut words = rest.split_whitespace();
         if words.next()? != "pragma" || words.next()? != "surface" {
             return None;
@@ -3132,7 +3130,7 @@ fn surface_options_stripped(stripped: &str) -> Vec<String> {
     stripped
         .lines()
         .find_map(|line| {
-            let rest = line.trim().strip_prefix('#')?.trim_start();
+            let rest = strip_directive_hash(line)?;
             let mut words = rest.split_whitespace();
             if words.next()? != "pragma" || words.next()? != "surface" {
                 return None;

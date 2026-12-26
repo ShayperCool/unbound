@@ -4017,3 +4017,153 @@ fn shader_declarations_cache_compresses_evicts_and_trims_with_parity() {
     assert!(!with_comments.contains("noinstancing"));
     assert!(!with_comments.contains("/*"));
 }
+
+#[test]
+fn utf8_bom_compute_and_graphics_shaders_resolve_pragmas_kernels_and_includes() {
+    let scratch = Scratch::new("bom-compute-and-graphics");
+    scratch.write("CGIncludes/UnityCG.cginc", "");
+    scratch.write("CGIncludes/HLSLSupport.cginc", "");
+    scratch.write("CGIncludes/UnityShaderVariables.cginc", "");
+    scratch.write("CGIncludes/UnityShaderUtilities.cginc", "");
+    scratch.write(
+        "Assets/BomHelper.cginc",
+        "\u{feff}#define BOM_THREADS 4\nunsigned int bom_helper(unsigned int x) { return x + 1u; }\n",
+    );
+    let comp_file = scratch.write(
+        "Assets/BomCompute.compute",
+        concat!(
+            "\u{feff}#pragma kernel K1\n",
+            "#pragma kernel K2\n",
+            "#pragma multi_compile _ BOM_COMPUTE_KW\n",
+            "#include \"BomHelper.cginc\"\n",
+            "RWStructuredBuffer<uint> _Out;\n",
+            "[numthreads(BOM_THREADS, 2, 1)]\n",
+            "void K1(uint3 id : SV_DispatchThreadID) {\n",
+            "    unsigned int i = id.x;\n",
+            "    _Out[i] = bom_helper(i);\n",
+            "}\n",
+            "[numthreads(8, 1, 1)]\n",
+            "void K2(uint3 id : SV_DispatchThreadID) { _Out[id.x] = id.x; }\n",
+        ),
+    );
+    let comp_str = comp_file.to_str().unwrap();
+
+    // Also test a `.compute` file whose line 1 is `\u{FEFF}#include "BomHelper.cginc"`.
+    let inc_first_file = scratch.write(
+        "Assets/BomIncFirst.compute",
+        concat!(
+            "\u{feff}#include \"BomHelper.cginc\"\n",
+            "#pragma kernel RunInc\n",
+            "RWStructuredBuffer<uint> _Out;\n",
+            "[numthreads(BOM_THREADS, 1, 1)]\n",
+            "void RunInc(uint3 id : SV_DispatchThreadID) { _Out[id.x] = bom_helper(id.x); }\n",
+        ),
+    );
+    let inc_first_str = inc_first_file.to_str().unwrap();
+
+    // Direct directive scanners in shader_declarations must also accept leading UTF-8 BOM.
+    assert_eq!(
+        procedural_instancing("\u{feff}#pragma instancing_options procedural:setup\n"),
+        Some(true)
+    );
+    assert_eq!(
+        instancing("\u{feff}#pragma multi_compile_instancing\n", false),
+        Some(true)
+    );
+    assert!(unread_pragmas(
+        "\u{feff}#include_with_pragmas \"Extras.hlsl\"\n"
+    ));
+    assert_eq!(
+        surface_model("\u{feff}#pragma surface surf Standard fullforwardshadows\n").as_deref(),
+        Some("Standard")
+    );
+    assert_eq!(
+        surface_options("\u{feff}#pragma surface surf Standard noinstancing\n"),
+        vec!["noinstancing".to_string()]
+    );
+
+    // Also write a BOM-prefixed `.shader` file whose CGPROGRAM starts with `\u{FEFF}#include`.
+    scratch.write(
+        "Assets/BomGraphics.shader",
+        concat!(
+            "\u{feff}Shader \"Test/BomGraphics\" {\n",
+            "    SubShader {\n",
+            "        Pass {\n",
+            "            CGPROGRAM\n",
+            "\u{feff}#include \"BomHelper.cginc\"\n",
+            "            #pragma vertex vert\n",
+            "            #pragma fragment frag\n",
+            "            #pragma multi_compile _ BOM_GFX_KW\n",
+            "            float4 vert(float4 p : POSITION) : SV_POSITION { return p; }\n",
+            "            float4 frag() : SV_Target { return float4(1, 0, 0, 1); }\n",
+            "            ENDCG\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        ),
+    );
+
+    let p = Provider::new(inputs(
+        &scratch,
+        scratch.0.join("CGIncludes"),
+        scratch.0.join("Data"),
+        Some(ShaderKeywordRules::Unity6000_0),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(AtomicBool::new(false)),
+    ));
+
+    // Graphics shader starting with UTF-8 BOM resolves shader name, keywords, and clean diagnostics.
+    let gfx_json: Value = serde_json::from_str(&p.shader("Test/BomGraphics")).unwrap();
+    assert_eq!(gfx_json["found"], true, "{gfx_json}");
+    assert_eq!(gfx_json["keywords_known"], true, "{gfx_json}");
+    let gfx_kws: Vec<&str> = gfx_json["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|k| k["name"].as_str())
+        .collect();
+    assert!(gfx_kws.contains(&"BOM_GFX_KW"), "{gfx_json}");
+    let gfx_msgs: Value = serde_json::from_str(&p.shader_messages("Test/BomGraphics")).unwrap();
+    assert_eq!(
+        gfx_msgs.as_array().unwrap().len(),
+        0,
+        "unexpected diagnostics for BOM graphics shader: {gfx_msgs}"
+    );
+
+    // Compute keywords, kernel thread group sizes for BOTH K1 and K2, and diagnostics must succeed.
+    let kw_json: Value = serde_json::from_str(&p.compute(comp_str)).unwrap();
+    assert_eq!(kw_json["keywords_known"], true, "{kw_json}");
+    let kw_names: Vec<&str> = kw_json["keywords"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|k| k["name"].as_str())
+        .collect();
+    assert!(kw_names.contains(&"BOM_COMPUTE_KW"), "{kw_json}");
+
+    assert_eq!(
+        p.compute_kernel_threads(comp_str, "K1", &[]),
+        Some(Ok([4, 2, 1]))
+    );
+    assert_eq!(
+        p.compute_kernel_threads(comp_str, "K2", &[]),
+        Some(Ok([8, 1, 1]))
+    );
+    let msgs: Value = serde_json::from_str(&p.compute_messages(comp_str)).unwrap();
+    assert_eq!(
+        msgs.as_array().unwrap().len(),
+        0,
+        "unexpected diagnostics: {msgs}"
+    );
+
+    assert_eq!(
+        p.compute_kernel_threads(inc_first_str, "RunInc", &[]),
+        Some(Ok([4, 1, 1]))
+    );
+    let inc_msgs: Value = serde_json::from_str(&p.compute_messages(inc_first_str)).unwrap();
+    assert_eq!(
+        inc_msgs.as_array().unwrap().len(),
+        0,
+        "unexpected diagnostics for BOM #include-first compute shader: {inc_msgs}"
+    );
+}

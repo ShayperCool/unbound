@@ -302,10 +302,10 @@ impl PassInfo {
             return true;
         };
         program.code.lines().all(|line| {
-            let Some(rest) = line.trim_start().strip_prefix('#') else {
+            let Some(rest) = crate::strip_directive_hash(line) else {
                 return true;
             };
-            let Some(rest) = rest.trim_start().strip_prefix("pragma") else {
+            let Some(rest) = rest.strip_prefix("pragma") else {
                 return true;
             };
             if !rest.starts_with(char::is_whitespace) {
@@ -341,10 +341,10 @@ impl PassInfo {
             return stages;
         };
         for line in program.code.lines() {
-            let Some(rest) = line.trim_start().strip_prefix('#') else {
+            let Some(rest) = crate::strip_directive_hash(line) else {
                 continue;
             };
-            let Some(rest) = rest.trim_start().strip_prefix("pragma") else {
+            let Some(rest) = rest.strip_prefix("pragma") else {
                 continue;
             };
             if !rest.starts_with(char::is_whitespace) {

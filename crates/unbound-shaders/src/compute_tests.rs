@@ -805,3 +805,135 @@ void UpdateEntries(uint3 id : SV_DispatchThreadID) {
     assert!(compiled.wgsl.contains("atomic<u32>"));
     assert!(compiled.wgsl.contains("vec4<u32>"));
 }
+
+#[test]
+fn compute_shader_with_leading_utf8_bom_compiles_all_kernels_and_bom_includes() {
+    let dir = std::env::temp_dir().join(format!(
+        "unbound-shaders-compute-bom-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Included header ALSO starts with UTF-8 BOM before a preprocessor directive.
+    std::fs::write(dir.join("Leaf.hlsl"), "\u{feff}#define LEAF_BIAS 5u\n").unwrap();
+    std::fs::write(
+        dir.join("Helper.cginc"),
+        "\u{feff}#include \"Leaf.hlsl\"\nuint helper_offset(uint x) { return x + LEAF_BIAS; }\n",
+    )
+    .unwrap();
+
+    // Case 1: `.compute` file starts directly with `\u{FEFF}#pragma kernel K1\n#pragma kernel K2`.
+    let multi_kernel = ComputeProgram {
+        file: dir.join("BomKernels.compute"),
+        source: concat!(
+            "\u{feff}#pragma kernel K1\n",
+            "#pragma kernel K2\n",
+            "RWStructuredBuffer<uint> _Out;\n",
+            "[numthreads(4, 1, 1)]\n",
+            "void K1(uint3 id : SV_DispatchThreadID) { _Out[id.x] = id.x + 1u; }\n",
+            "[numthreads(8, 1, 1)]\n",
+            "void K2(uint3 id : SV_DispatchThreadID) { _Out[id.x] = id.x + 2u; }\n",
+        )
+        .into(),
+    };
+
+    // Case 2: `.compute` file starts directly with `\u{FEFF}#include "Helper.cginc"`.
+    let bom_include = ComputeProgram {
+        file: dir.join("BomInclude.compute"),
+        source: concat!(
+            "\u{feff}#include \"Helper.cginc\"\n",
+            "#pragma kernel RunWithHelper\n",
+            "RWStructuredBuffer<uint> _Out;\n",
+            "[numthreads(4, 1, 1)]\n",
+            "void RunWithHelper(uint3 id : SV_DispatchThreadID) {\n",
+            "    _Out[id.x] = helper_offset(id.x);\n",
+            "}\n",
+        )
+        .into(),
+    };
+
+    let mut settings = Settings::default();
+    settings.cache_dir = None;
+    settings.includes.project = dir.clone();
+    let mut compiler = ShaderCompiler::new(settings).unwrap();
+
+    let pragmas = compiler
+        .compute_pragmas(&multi_kernel)
+        .expect("BOM compute pragmas");
+    let kernel_names: Vec<&str> = pragmas.kernels.iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(kernel_names, vec!["K1", "K2"]);
+
+    let k1 = compiler
+        .compile_kernel(&multi_kernel, "K1", &[], &[])
+        .expect("K1 on line 1 after UTF-8 BOM must compile");
+    let k2 = compiler
+        .compile_kernel(&multi_kernel, "K2", &[], &[])
+        .expect("K2 on line 2 must compile");
+    assert_eq!(k1.workgroup_size, [4, 1, 1]);
+    assert_eq!(k2.workgroup_size, [8, 1, 1]);
+
+    let helper_compiled = compiler
+        .compile_kernel(&bom_include, "RunWithHelper", &[], &[])
+        .expect("compute shader starting with BOM #include -> BOM Helper.cginc must compile");
+    assert_eq!(helper_compiled.workgroup_size, [4, 1, 1]);
+    assert!(helper_compiled.wgsl.contains("5u"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compute_shader_unsigned_int_and_signed_int_syntax_compiles_cleanly() {
+    let program = ComputeProgram {
+        file: PathBuf::from("UnsignedInt.compute"),
+        source: r#"#pragma kernel CSMain
+struct CounterItem {
+    unsigned int idx;
+    unsigned int2 pair;
+    unsigned flags;
+    signed int delta;
+};
+
+RWStructuredBuffer<CounterItem> _Items;
+RWBuffer<unsigned int> _TypedOut;
+unsigned int _BaseCount;
+
+// Comment mentioning unsigned int and signed int must stay harmless.
+/* Block comment: unsigned int foo = 0; */
+unsigned int add_values(unsigned int a, inout unsigned int accum, signed int delta) {
+    const unsigned int n = 4u;
+    unsigned int unsigned_flag = 1u;
+    uint my_unsigned = 2u;
+    int unsigned alt = 3u;
+    accum += a + n + unsigned_flag + my_unsigned + alt + (unsigned int)delta;
+    return accum;
+}
+
+[numthreads(8, 1, 1)]
+void CSMain(uint3 id : SV_DispatchThreadID) {
+    unsigned int i = id.x;
+    unsigned int count = _BaseCount;
+    unsigned int total = add_values(i, count, (signed int)1);
+    CounterItem item;
+    item.idx = total;
+    item.pair = unsigned int2(i, count);
+    item.flags = (unsigned)i;
+    item.delta = (signed int)i - 1;
+    _Items[i] = item;
+    _TypedOut[i] = total;
+}
+"#
+        .into(),
+    };
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let compiled = compiler
+        .compile_kernel(&program, "CSMain", &[], &[])
+        .expect("compute shader using unsigned int / signed int constructs must compile");
+    assert_eq!(compiled.workgroup_size, [8, 1, 1]);
+    assert!(compiled.wgsl.contains("u32"));
+    assert!(compiled.wgsl.contains("vec2<u32>"));
+    assert!(
+        compiled.resources.iter().any(|r| r.name == "_TypedOut"
+            && matches!(r.kind, ResourceKind::Buffer { read_only: false })),
+        "RWBuffer<unsigned int> must lower to RWStructuredBuffer<uint>"
+    );
+}

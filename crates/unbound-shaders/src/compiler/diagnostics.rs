@@ -272,7 +272,7 @@ fn extract_source_line(err_text: &str, source: &str) -> u32 {
         }
     }
     for (idx, line) in source.lines().enumerate() {
-        let t = line.trim_start();
+        let t = line.trim_start_matches(crate::is_ws_or_bom);
         if t.starts_with("#error") || t.starts_with("#include") {
             return (idx + 1) as u32;
         }

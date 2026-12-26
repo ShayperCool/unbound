@@ -33,8 +33,8 @@ pub(super) fn surface_pragma_words(code: &str) -> Option<Vec<String>> {
             clean.push(ch);
             i += ch.len_utf8();
         }
-        if let Some(rest) = clean.trim().strip_prefix('#') {
-            let mut words = rest.trim_start().split_whitespace();
+        if let Some(rest) = crate::strip_directive_hash(&clean) {
+            let mut words = rest.split_whitespace();
             if words.next() == Some("pragma") && words.next() == Some("surface") {
                 return Some(words.map(String::from).collect());
             }

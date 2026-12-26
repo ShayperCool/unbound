@@ -462,6 +462,26 @@ impl ShaderCompiler {
 /// holds as they are (an `R32_UINT`/`R32_SINT`/`R32_FLOAT` view of it).
 const TYPED_SCALARS: [&str; 7] = ["uint", "int", "float", "dword", "uint1", "int1", "float1"];
 
+/// Normalizes a typed buffer's scalar element spelling (`uint`, `unsigned int`, `signed int`,
+/// etc.) to one of [`TYPED_SCALARS`] when it denotes a supported 32-bit scalar element type.
+fn normalize_typed_scalar(element: &str) -> Option<&'static str> {
+    if let Some(&scalar) = TYPED_SCALARS.iter().find(|&&s| s == element) {
+        return Some(scalar);
+    }
+    let mut words = element.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("unsigned"), None, None)
+        | (Some("unsigned"), Some("int"), None)
+        | (Some("int"), Some("unsigned"), None) => Some("uint"),
+        (Some("unsigned"), Some("int1"), None) | (Some("int1"), Some("unsigned"), None) => {
+            Some("uint1")
+        }
+        (Some("signed"), Some("int"), None) | (Some("int"), Some("signed"), None) => Some("int"),
+        (Some("signed"), Some("int1"), None) | (Some("int1"), Some("signed"), None) => Some("int1"),
+        _ => None,
+    }
+}
+
 /// A kernel's typed buffers of one 32-bit scalar per element as structured buffers of it:
 /// the shader translator takes no buffer-dimensioned images, and such a buffer's elements are
 /// the words of the GraphicsBuffer bound to it either way (the Visual Effect Graph package's
@@ -495,16 +515,16 @@ fn typed_scalar_buffers_as_structured(source: &str) -> String {
             continue;
         };
         let element = rest[open + 1..open + close].trim();
-        if !TYPED_SCALARS.contains(&element) {
+        let Some(scalar) = normalize_typed_scalar(element) else {
             continue;
-        }
+        };
         out.push_str(&source[copied..word]);
         out.push_str(if word == start {
             "StructuredBuffer<"
         } else {
             "RWStructuredBuffer<"
         });
-        out.push_str(element);
+        out.push_str(scalar);
         out.push('>');
         at += open + close + 1;
         copied = at;

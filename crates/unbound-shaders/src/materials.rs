@@ -974,7 +974,7 @@ fn resolve_include_for_scan(inc: &str, cur_file: &Path, roots: &[PathBuf]) -> Op
 }
 
 fn extract_include_path(line: &str) -> Option<&str> {
-    let rest = line.trim_start().strip_prefix('#')?.trim_start();
+    let rest = crate::strip_directive_hash(line)?;
     let after_kw = rest
         .strip_prefix("include_with_pragmas")
         .or_else(|| rest.strip_prefix("include"))?;

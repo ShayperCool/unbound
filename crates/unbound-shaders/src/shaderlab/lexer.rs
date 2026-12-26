@@ -73,6 +73,7 @@ pub(super) fn find_word<'w>(
 }
 
 pub(super) fn strip_blocks(source: &str) -> (String, Vec<Block>) {
+    let source = source.trim_start_matches('\u{feff}');
     let mut out = String::with_capacity(source.len());
     let mut blocks: Vec<Block> = Vec::new();
     let mut in_program = false;
@@ -206,6 +207,7 @@ pub(super) fn strip_blocks(source: &str) -> (String, Vec<Block>) {
 /// preserve `#pragma surface`, `#pragma only_renderers`, `#pragma exclude_renderers`, and
 /// stage pragmas without carrying full HLSL bodies on mobile.
 fn pragma_lines_only(code: &str) -> String {
+    let is_ws_or_bom = crate::is_ws_or_bom;
     let mut kept = String::new();
     let mut in_block_comment = false;
     for line in code.lines() {
@@ -228,18 +230,18 @@ fn pragma_lines_only(code: &str) -> String {
             s = &s[..lc];
         } else if let Some(start) = block_start {
             if let Some(end) = s[start + 2..].find("*/") {
-                let before = s[..start].trim();
+                let before = s[..start].trim_matches(is_ws_or_bom);
                 let after = s[start + 2 + end + 2..]
                     .split("//")
                     .next()
                     .unwrap_or("")
-                    .trim();
+                    .trim_matches(is_ws_or_bom);
                 if before.starts_with('#') || after.starts_with('#') {
                     let combined = format!("{before} {after}");
-                    if let Some(rest) = combined.trim_start().strip_prefix('#')
-                        && rest.trim_start().starts_with("pragma")
+                    if let Some(rest) = combined.trim_start_matches(is_ws_or_bom).strip_prefix('#')
+                        && rest.trim_start_matches(is_ws_or_bom).starts_with("pragma")
                     {
-                        kept.push_str(combined.trim());
+                        kept.push_str(combined.trim_matches(is_ws_or_bom));
                         kept.push('\n');
                     }
                 }
@@ -250,9 +252,9 @@ fn pragma_lines_only(code: &str) -> String {
             }
         }
         let code_part = s.split("//").next().unwrap_or("");
-        let trimmed = code_part.trim();
+        let trimmed = code_part.trim_matches(is_ws_or_bom);
         if let Some(rest) = trimmed.strip_prefix('#')
-            && rest.trim_start().starts_with("pragma")
+            && rest.trim_start_matches(is_ws_or_bom).starts_with("pragma")
         {
             kept.push_str(trimmed);
             kept.push('\n');
@@ -468,7 +470,7 @@ fn scan_word_end(text: &str, mut j: usize) -> usize {
             j += 1;
         } else {
             let ch = text[j..].chars().next().unwrap();
-            if ch.is_whitespace() {
+            if crate::is_ws_or_bom(ch) {
                 break;
             }
             j += ch.len_utf8();

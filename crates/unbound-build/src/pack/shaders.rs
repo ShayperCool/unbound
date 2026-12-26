@@ -15,7 +15,7 @@ pub(crate) fn compact_shaderlab_header(source: &str) -> String {
     let mut out = String::with_capacity(512);
     let mut in_program = false;
     let mut in_block_comment = false;
-    for line in source.lines() {
+    for line in source.trim_start_matches('\u{feff}').lines() {
         // Strip `/* ... */` and `// ...` comments while tracking multiline block comments so
         // commented-out `#pragma surface` or `CGPROGRAM` lines never trigger false positives.
         let mut active = String::with_capacity(line.len());
@@ -40,7 +40,7 @@ pub(crate) fn compact_shaderlab_header(source: &str) -> String {
                 i += ch.len_utf8();
             }
         }
-        let trimmed = active.trim();
+        let trimmed = active.trim_matches(unbound_shaders::is_ws_or_bom);
         if trimmed.is_empty() {
             continue;
         }
@@ -180,6 +180,24 @@ pub(crate) fn extract_packed_shader_metadata(
     Some(name)
 }
 
+/// Extracts `#pragma kernel ...` declarations from a `.compute` source string, stripping any
+/// leading UTF-8 BOM (`\u{FEFF}`) or surrounding whitespace so line-1 `#pragma kernel` directives
+/// are never missed.
+pub(crate) fn extract_compute_kernel_pragmas_from_source(source: &str) -> String {
+    let mut out = String::new();
+    for line in source.lines() {
+        if let Some(after_hash) = unbound_shaders::strip_directive_hash(line)
+            && let Some(rest) = after_hash.strip_prefix("pragma")
+            && rest.starts_with(char::is_whitespace)
+            && rest.split_whitespace().next() == Some("kernel")
+        {
+            out.push_str(line.trim_matches(unbound_shaders::is_ws_or_bom));
+            out.push('\n');
+        }
+    }
+    out
+}
+
 /// Extracts `#pragma kernel ...` declarations from a `.compute` source file so standalone hosts'
 /// `ImportPackedComputeShader` can resolve kernel indices via `ComputeShader.FindKernel` without
 /// shipping raw HLSL source files.
@@ -187,17 +205,7 @@ pub(crate) fn extract_compute_kernel_pragmas(path: &Path) -> String {
     let Ok(text) = fs::read_to_string(path) else {
         return String::new();
     };
-    let mut out = String::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("#pragma")
-            && rest.trim_start().starts_with("kernel")
-        {
-            out.push_str(trimmed);
-            out.push('\n');
-        }
-    }
-    out
+    extract_compute_kernel_pragmas_from_source(&text)
 }
 
 /// Populates compact ShaderLab headers (Properties, Tags, Pass render state, Fallback) for
@@ -258,5 +266,35 @@ mod tests {
         assert!(hdr.contains("Lighting Off"));
         assert!(hdr.contains("Transparent"));
         assert!(hdr.contains("Blend SrcAlpha One ZWrite Off"));
+    }
+
+    #[test]
+    fn extract_compute_kernel_pragmas_handles_leading_utf8_bom() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-build-pack-compute-bom-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("BomKernels.compute");
+        fs::write(
+            &file,
+            "\u{feff}#pragma kernel K1\n#pragma kernel K2 MODE_FAST=1\n#pragma kernel_ignored Foo\n#pragma multi_compile _ ALT\n",
+        )
+        .unwrap();
+
+        let stub = extract_compute_kernel_pragmas(&file);
+        assert_eq!(stub, "#pragma kernel K1\n#pragma kernel K2 MODE_FAST=1\n");
+        assert!(!stub.contains('\u{feff}'));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_shaderlab_header_strips_leading_utf8_bom() {
+        let src = "\u{feff}Shader \"Custom/BomSurf\" {\nSubShader {\nPass {\n\u{feff}CGPROGRAM\n\u{feff}#pragma surface surf Standard\nENDCG\n}\n}\n}\n";
+        let header = compact_shaderlab_header(src);
+        assert!(header.starts_with("Shader \"Custom/BomSurf\""));
+        assert!(!header.contains('\u{feff}'));
+        assert!(header.contains("#pragma surface surf Standard"));
     }
 }

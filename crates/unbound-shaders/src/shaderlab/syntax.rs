@@ -11,6 +11,7 @@ impl ShaderLab {
     /// (such as missing `Shader` header, unclosed blocks/braces, or unknown directives inside
     /// `Shader`/`Category`/`SubShader`/`Pass` blocks).
     pub fn syntax_errors(source: &str) -> Vec<(u32, String)> {
+        let source = source.trim_start_matches('\u{feff}');
         let mut tokens: Vec<(Token, u32)> = Vec::new();
         let mut blocks: Vec<Block> = Vec::new();
         let mut in_program: Option<(&'static str, u32)> = None;

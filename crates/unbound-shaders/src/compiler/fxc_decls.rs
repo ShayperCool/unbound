@@ -41,6 +41,14 @@ pub(super) fn fxc_compatible_detail<'a>(
     let mut must_rewrite = false;
     let mut crashes = false;
 
+    if text.contains("signed") {
+        let t = toks.get_or_insert_with(|| scopes::tokens(&text));
+        if let Some(next) = lower_signed_unsigned_types_with_tokens(&text, t) {
+            text = Cow::Owned(next);
+            toks = None;
+            must_rewrite = true;
+        }
+    }
     if text.contains("inout") && (inout == inout_parameters::Scope::All || text.contains("bool")) {
         let t = toks.get_or_insert_with(|| scopes::tokens(&text));
         if let Some(next) = inout_parameters::inout_parameters_with_tokens(&text, t, inout) {
@@ -147,6 +155,173 @@ pub(super) fn fxc_compatible_detail<'a>(
 #[cfg(test)]
 pub(crate) fn fxc_compatible(source: &str, inout: inout_parameters::Scope) -> String {
     fxc_compatible_detail(source, inout).text.into_owned()
+}
+
+/// Returns true for HLSL unsigned integer scalar/vector/matrix type keywords:
+/// `uint`, `uint1`..`uint4`, and `uint1x1`..`uint4x4`.
+fn is_hlsl_uint_type(word: &str) -> bool {
+    word.strip_prefix('u').is_some_and(crate::is_hlsl_int_type)
+}
+
+/// HLSL storage/type qualifiers that may appear between `unsigned`/`signed` and `int*` (or
+/// between `int*` and `unsigned`/`signed`), e.g. `unsigned static const int x;` or
+/// `int const unsigned x;`.
+const HLSL_TYPE_QUALIFIERS: [&str; 14] = [
+    "const",
+    "static",
+    "uniform",
+    "volatile",
+    "precise",
+    "groupshared",
+    "extern",
+    "row_major",
+    "column_major",
+    "nointerpolation",
+    "linear",
+    "centroid",
+    "noperspective",
+    "sample",
+];
+
+/// Lowers HLSL `unsigned int` / `unsigned intN` / `unsigned intNxM` / `int unsigned` /
+/// standalone `unsigned` type specifiers to `uint` / `uintN` / `uintNxM`, and `signed int` /
+/// `signed intN` / `signed intNxM` to `int` / `intN` / `intNxM`.
+///
+/// glslang's HLSL frontend rejects `unsigned` as a GLSL reserved word (`'unsigned' : Reserved
+/// word.`). Operates on [`scopes::Token`]s so comments, string literals, preprocessor lines,
+/// and identifiers containing `unsigned`/`signed` as a substring (e.g. `unsigned_flag`) are
+/// never modified. Uses per-token edits so intervening comments, `#line`/`#pragma` directives,
+/// and newlines are preserved verbatim.
+fn lower_signed_unsigned_types_with_tokens(source: &str, toks: &[scopes::Token]) -> Option<String> {
+    use crate::is_hlsl_int_type;
+    use scopes::{Kind, text};
+
+    let bytes = source.as_bytes();
+    // Delete a leading sign keyword (`unsigned`/`signed`), consuming at most one following
+    // horizontal space so `unsigned int x` becomes `uint x` while never touching newlines,
+    // comments, or `#line`/`#pragma` directives.
+    let del_leading = |tok: &scopes::Token| -> (usize, usize, String) {
+        let end = if matches!(bytes.get(tok.end), Some(b' ' | b'\t')) {
+            tok.end + 1
+        } else {
+            tok.end
+        };
+        (tok.start, end, String::new())
+    };
+    // Delete a trailing sign keyword (`int unsigned` / `int signed x`), consuming at most one
+    // preceding horizontal space so `int unsigned x` becomes `uint x` while preserving newlines,
+    // comments, and directives.
+    let del_trailing = |tok: &scopes::Token| -> (usize, usize, String) {
+        let start = if tok.start > 0 && matches!(bytes[tok.start - 1], b' ' | b'\t') {
+            tok.start - 1
+        } else {
+            tok.start
+        };
+        (start, tok.end, String::new())
+    };
+    let skip_qualifiers = |mut j: usize| -> usize {
+        while let Some(qt) = toks.get(j).filter(|qt| qt.kind == Kind::Word) {
+            if HLSL_TYPE_QUALIFIERS.contains(&text(source, qt)) {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        j
+    };
+
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut k = 0usize;
+    while k < toks.len() {
+        let t = &toks[k];
+        if t.kind != Kind::Word {
+            k += 1;
+            continue;
+        }
+        let prev_is_member_op = k > 0
+            && toks[k - 1].kind == Kind::Punct
+            && matches!(text(source, &toks[k - 1]), "." | "::");
+        if prev_is_member_op {
+            k += 1;
+            continue;
+        }
+        let w = text(source, t);
+
+        if w == "unsigned" {
+            let j = skip_qualifiers(k + 1);
+            if let Some(target) = toks.get(j).filter(|nt| nt.kind == Kind::Word) {
+                let tw = text(source, target);
+                if is_hlsl_int_type(tw) {
+                    edits.push(del_leading(t));
+                    edits.push((target.start, target.end, format!("u{tw}")));
+                    k = j + 1;
+                    continue;
+                }
+                if is_hlsl_uint_type(tw) {
+                    k += 1;
+                    continue;
+                }
+            }
+            edits.push((t.start, t.end, "uint".to_string()));
+            k += 1;
+            continue;
+        }
+
+        if w == "signed" {
+            let j = skip_qualifiers(k + 1);
+            if let Some(target) = toks.get(j).filter(|nt| nt.kind == Kind::Word)
+                && is_hlsl_int_type(text(source, target))
+            {
+                edits.push(del_leading(t));
+                k = j + 1;
+                continue;
+            }
+            k += 1;
+            continue;
+        }
+
+        if is_hlsl_int_type(w) {
+            let j = skip_qualifiers(k + 1);
+            if let Some(sign_tok) = toks.get(j).filter(|nt| nt.kind == Kind::Word) {
+                let sw = text(source, sign_tok);
+                if sw == "unsigned" {
+                    edits.push((t.start, t.end, format!("u{w}")));
+                    edits.push(del_trailing(sign_tok));
+                    k = j + 1;
+                    continue;
+                }
+                if sw == "signed" && toks.get(j + 1).is_some_and(|nt| nt.kind == Kind::Word) {
+                    edits.push(del_trailing(sign_tok));
+                    k = j + 1;
+                    continue;
+                }
+            }
+        }
+
+        k += 1;
+    }
+
+    if edits.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut copied = 0usize;
+    for (start, end, rep) in edits {
+        out.push_str(&source[copied..start]);
+        out.push_str(&rep);
+        copied = end;
+    }
+    out.push_str(&source[copied..]);
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) fn lower_signed_unsigned_types(source: &str) -> String {
+    if !source.contains("signed") {
+        return source.to_string();
+    }
+    let toks = scopes::tokens(source);
+    lower_signed_unsigned_types_with_tokens(source, &toks).unwrap_or_else(|| source.to_string())
 }
 
 /// Functions declared to return a `const` value (`const StripData GetStripData(uint i) {..}`,

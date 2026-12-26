@@ -373,3 +373,116 @@ float4 frag(v2f i) : SV_Target {
         "expected lowered component-wise ivec4 ternary in vertex GLSL ES 3.00:\n{glsl}"
     );
 }
+
+fn wgsl_to_gles310_compute(wgsl: &str, entry_point: &str) -> Result<String, String> {
+    let module = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|e| format!("wgsl parse: {}", e.emit_to_string(wgsl)))?;
+    let info = naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .map_err(|e| format!("naga validate: {e}"))?;
+
+    let options = naga::back::glsl::Options {
+        version: naga::back::glsl::Version::Embedded {
+            version: 310,
+            is_webgl: false,
+        },
+        writer_flags: naga::back::glsl::WriterFlags::empty(),
+        ..Default::default()
+    };
+    let pipeline_options = naga::back::glsl::PipelineOptions {
+        shader_stage: naga::ShaderStage::Compute,
+        entry_point: entry_point.to_string(),
+        multiview: None,
+    };
+    let policies = naga::proc::BoundsCheckPolicies {
+        index: naga::proc::BoundsCheckPolicy::Unchecked,
+        buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+        image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+        binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+    };
+    let mut output = String::new();
+    let mut writer = naga::back::glsl::Writer::new(
+        &mut output,
+        &module,
+        &info,
+        &options,
+        &pipeline_options,
+        policies,
+    )
+    .map_err(|e| format!("glsl writer new: {e}"))?;
+    writer
+        .write()
+        .map_err(|e| format!("glsl writer write: {e}"))?;
+    Ok(output)
+}
+
+#[test]
+fn bom_and_unsigned_int_compute_and_graphics_compile_to_wgsl_and_gles() {
+    let compute_hlsl = concat!(
+        "\u{feff}#pragma kernel CSMain\n",
+        "struct Entry { unsigned int idx; };\n",
+        "RWStructuredBuffer<Entry> _Out;\n",
+        "unsigned int mix_idx(unsigned int a) {\n",
+        "    const unsigned int n = 3u;\n",
+        "    uint unsigned_flag = 1u;\n",
+        "    return a + n + unsigned_flag;\n",
+        "}\n",
+        "[numthreads(4, 1, 1)]\n",
+        "void CSMain(uint3 id : SV_DispatchThreadID) {\n",
+        "    unsigned int i = id.x;\n",
+        "    Entry e;\n",
+        "    e.idx = mix_idx((unsigned int)i);\n",
+        "    _Out[i] = e;\n",
+        "}\n",
+    );
+    let mut compiler = ShaderCompiler::new(Settings::default()).unwrap();
+    let prog = ComputeProgram {
+        file: PathBuf::from("bom_unsigned.compute"),
+        source: compute_hlsl.to_string(),
+    };
+    let compiled_cs = compiler
+        .compile_kernel(&prog, "CSMain", &[], &[])
+        .expect("BOM + unsigned int compute shader must compile to WGSL");
+    let cs_glsl = wgsl_to_gles310_compute(&compiled_cs.wgsl, &compiled_cs.entry)
+        .expect("compute WGSL must emit GLSL ES 3.10");
+    assert!(
+        cs_glsl.contains("uint"),
+        "expected uint in GLSL ES 3.10:\n{cs_glsl}"
+    );
+
+    let gfx_hlsl = concat!(
+        "\u{feff}#pragma vertex vert\n",
+        "#pragma fragment frag\n",
+        "struct v2f { float4 pos : SV_POSITION; float4 col : COLOR0; };\n",
+        "v2f vert(float4 pos : POSITION) {\n",
+        "    v2f o;\n",
+        "    const unsigned int k = 2u;\n",
+        "    unsigned int c = (unsigned int)(pos.x + 1.0) + k;\n",
+        "    o.pos = pos;\n",
+        "    o.col = float4(float(c) * 0.25, 0.5, 0.75, 1.0);\n",
+        "    return o;\n",
+        "}\n",
+        "float4 frag(v2f i) : SV_Target { return i.col; }\n",
+    );
+    let compiled_gfx = compile_hlsl(gfx_hlsl);
+    let v_glsl = wgsl_to_gles300(
+        &compiled_gfx.vertex,
+        naga::ShaderStage::Vertex,
+        &compiled_gfx.vertex_entry,
+    )
+    .expect("graphics vertex WGSL with BOM + unsigned int must emit GLSL ES 3.00");
+    let f_glsl = wgsl_to_gles300(
+        &compiled_gfx.fragment,
+        naga::ShaderStage::Fragment,
+        &compiled_gfx.fragment_entry,
+    )
+    .expect("graphics fragment WGSL with BOM + unsigned int must emit GLSL ES 3.00");
+    assert!(
+        v_glsl.contains("uint"),
+        "expected uint in vertex GLSL ES 3.00:\n{v_glsl}"
+    );
+    assert!(!f_glsl.is_empty());
+}

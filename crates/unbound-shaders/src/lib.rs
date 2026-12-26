@@ -69,7 +69,41 @@ use std::{
 
 /// Bumped whenever the output for a given source changes (cache entries of other versions are
 /// never used).
-pub const FORMAT_VERSION: u32 = 113;
+pub const FORMAT_VERSION: u32 = 114;
+
+/// Returns `true` for Unicode whitespace or UTF-8 BOM (`\u{FEFF}`).
+///
+/// Rust's `char::is_whitespace` returns `false` for `\u{FEFF}`, so shader/compute directive and
+/// header scanners use this helper to treat a leading BOM the same as leading whitespace.
+#[inline]
+pub fn is_ws_or_bom(c: char) -> bool {
+    c.is_whitespace() || c == '\u{feff}'
+}
+
+/// Strips leading whitespace and UTF-8 BOM (`\u{FEFF}`) before a `#` preprocessor directive and
+/// returns the text after `#` with leading whitespace/BOM removed.
+#[inline]
+pub fn strip_directive_hash(line: &str) -> Option<&str> {
+    line.trim_start_matches(is_ws_or_bom)
+        .strip_prefix('#')
+        .map(|s| s.trim_start_matches(is_ws_or_bom))
+}
+
+/// Returns `true` for HLSL signed integer scalar/vector/matrix type keywords:
+/// `int`, `int1`..`int4`, and `int1x1`..`int4x4`.
+#[cfg(feature = "compile")]
+#[inline]
+pub(crate) fn is_hlsl_int_type(word: &str) -> bool {
+    let Some(rest) = word.strip_prefix("int") else {
+        return false;
+    };
+    match rest.as_bytes() {
+        [] => true,
+        [d] => (b'1'..=b'4').contains(d),
+        [r, b'x', c] => (b'1'..=b'4').contains(r) && (b'1'..=b'4').contains(c),
+        _ => false,
+    }
+}
 
 /// The identity of this build's compiler (`unbound_source_identity::SHADER_COMPILER`): the hash
 /// of the sources that decide its output. Cache entries are keyed by it beside

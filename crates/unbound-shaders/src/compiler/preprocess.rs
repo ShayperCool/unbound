@@ -361,6 +361,7 @@ impl ShaderCompiler {
             let parsed = if replay && (name == "UnityInstancing.cginc" || srp) {
                 let any = if srp { SRP_INSTANCE_MACROS } else { "" };
                 include_cache.get_replay_wrapped(&path, &parsed.hash, srp, |text| {
+                    let text = text.trim_start_matches('\u{feff}');
                     format!(
                         "#ifndef UNBOUND_REPLAY_INSTANCING_INCLUDED\n#define UNBOUND_REPLAY_INSTANCING_INCLUDED\n#undef INSTANCING_ON\n{text}\n{MESH_INSTANCE_MACROS}{any}\n#endif\n"
                     )
@@ -416,7 +417,9 @@ impl ShaderCompiler {
             );
         }
         // The program's own lines start after a marker, so errors can name them.
-        source.push_str(&program.source);
+        // Strip any leading UTF-8 BOM from the program source so a directive on line 1 (such as
+        // `#pragma kernel` or `#include`) is never glued to a leading `\u{FEFF}` after the preamble.
+        source.push_str(program.source.trim_start_matches('\u{feff}'));
         let mut out = pp
             .run(&source, Some(&program.file))
             .with_context(|| format!("preprocessing {}", program.file.display()))?;

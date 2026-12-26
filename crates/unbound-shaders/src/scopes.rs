@@ -656,6 +656,10 @@ pub(crate) fn tokens(source: &str) -> Vec<Token> {
             i += 1;
             continue;
         }
+        if bytes[i..].starts_with(b"\xEF\xBB\xBF") {
+            i += 3;
+            continue;
+        }
         if line_start && b == b'#' {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;

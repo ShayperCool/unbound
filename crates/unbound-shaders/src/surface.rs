@@ -1539,8 +1539,7 @@ fn comment_out_pragma(source: &str) -> String {
     source
         .split('\n')
         .map(|line| {
-            let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
-            let surface = directive
+            let surface = crate::strip_directive_hash(line)
                 .and_then(|d| d.strip_prefix("pragma"))
                 .is_some_and(|rest| rest.split_whitespace().next() == Some("surface"));
             if surface {
@@ -1686,20 +1685,83 @@ fn items(t: &[Tok]) -> Vec<Item> {
     items
 }
 
+/// Parses a parameter/field type specifier (skipping modifiers and handling `unsigned`/`signed`
+/// scalar/vector/matrix spellings like `unsigned int`, `unsigned int2`, `int unsigned`,
+/// standalone `unsigned`, `signed int`, and `int signed <name>`), returning the canonical HLSL
+/// type name, whether `out`/`inout` was seen, and the remaining tokens starting at the declarator.
+fn parse_decl_type<'a>(mut rest: &'a [Tok]) -> Option<(String, bool, &'a [Tok])> {
+    let mut writable = false;
+    let mut unsigned = false;
+    let mut signed = false;
+    while let Some(first) = rest.first().filter(|t| t.kind == Kind::Ident) {
+        let w = &*first.text;
+        if MODIFIERS.contains(&w) {
+            writable |= matches!(w, "out" | "inout");
+            rest = &rest[1..];
+        } else if w == "unsigned" {
+            unsigned = true;
+            rest = &rest[1..];
+        } else if w == "signed" {
+            signed = true;
+            rest = &rest[1..];
+        } else {
+            break;
+        }
+    }
+
+    let next_is_int = rest
+        .first()
+        .filter(|t| t.kind == Kind::Ident)
+        .is_some_and(|t| crate::is_hlsl_int_type(&t.text));
+    if unsigned && !next_is_int {
+        return Some(("uint".to_string(), writable, rest));
+    }
+    if signed && !next_is_int {
+        return Some(("int".to_string(), writable, rest));
+    }
+
+    let (ty_tok, mut after) = rest.split_first()?;
+    if ty_tok.kind != Kind::Ident {
+        return None;
+    }
+    let mut ty = ty_tok.text.to_string();
+
+    if crate::is_hlsl_int_type(&ty) {
+        let mut scan = after;
+        while let Some(tok) = scan.first().filter(|t| t.kind == Kind::Ident) {
+            let w = &*tok.text;
+            if MODIFIERS.contains(&w) {
+                writable |= matches!(w, "out" | "inout");
+                scan = &scan[1..];
+            } else if w == "unsigned" {
+                unsigned = true;
+                after = &scan[1..];
+                break;
+            } else if w == "signed" && scan.get(1).is_some_and(|n| n.kind == Kind::Ident) {
+                after = &scan[1..];
+                break;
+            } else {
+                break;
+            }
+        }
+        if unsigned {
+            ty = format!("u{ty}");
+        }
+    }
+
+    Some((ty, writable, after))
+}
+
 fn params(t: &[Tok]) -> Vec<Param> {
     split_commas(t)
         .into_iter()
         .filter_map(|p| {
-            let mut writable = false;
-            let mut words = p.iter().take_while(|t| !t.is(":") && !t.is("="));
-            let ty = loop {
-                let w = words.next().filter(|t| t.kind == Kind::Ident)?;
-                if !MODIFIERS.contains(&&*w.text) {
-                    break w.text.to_string();
-                }
-                writable |= matches!(&*w.text, "out" | "inout");
-            };
-            let name = words.next().filter(|t| t.kind == Kind::Ident)?;
+            let end = p
+                .iter()
+                .position(|t| t.is(":") || t.is("="))
+                .unwrap_or(p.len());
+            let (ty, writable, after) = parse_decl_type(&p[..end])?;
+            let name = after.first().filter(|t| t.kind == Kind::Ident)?;
             Some(Param {
                 ty,
                 name: name.text.to_string(),
@@ -1713,19 +1775,9 @@ fn params(t: &[Tok]) -> Vec<Param> {
 fn fields(t: &[Tok]) -> Vec<Field> {
     let mut fields = Vec::new();
     for declaration in t.split(|t| t.is(";")) {
-        let mut rest = declaration;
-        while rest
-            .first()
-            .is_some_and(|t| t.kind == Kind::Ident && MODIFIERS.contains(&&*t.text))
-        {
-            rest = &rest[1..];
-        }
-        let Some((ty, declarators)) = rest.split_first() else {
+        let Some((ty, _, declarators)) = parse_decl_type(declaration) else {
             continue;
         };
-        if ty.kind != Kind::Ident {
-            continue;
-        }
         for d in split_commas(declarators) {
             let Some(name) = d.first().filter(|t| t.kind == Kind::Ident) else {
                 continue;
@@ -1736,7 +1788,7 @@ fn fields(t: &[Tok]) -> Vec<Field> {
                 .and_then(|c| d.get(c + 1))
                 .map(|s| s.text.to_string());
             fields.push(Field {
-                ty: ty.text.to_string(),
+                ty: ty.clone(),
                 name: name.text.to_string(),
                 semantic,
             });
@@ -2350,5 +2402,111 @@ void surf (Input IN, inout SurfaceOutput o) {
                 .compile(&program, &[], true)
                 .unwrap_or_else(|e| panic!("Lambert {light_mode} pass failed to compile: {e:#}"));
         }
+    }
+
+    #[test]
+    fn surface_analysis_preserves_unsigned_and_signed_int_input_fields_and_params() {
+        let code = r#"
+struct SurfaceOutput { fixed3 Albedo; fixed3 Normal; fixed3 Emission; half Specular; fixed Gloss; fixed Alpha; };
+struct appdata_full { float4 vertex : POSITION; float4 tangent : TANGENT; float3 normal : NORMAL; float4 texcoord : TEXCOORD0; float4 texcoord1 : TEXCOORD1; fixed4 color : COLOR; };
+inline fixed4 LightingLambert (SurfaceOutput s, UnityGI gi) { return 0; }
+inline void LightingLambert_GI (SurfaceOutput s, UnityGIInput data, inout UnityGI gi) { }
+struct Input {
+    float2 uv_MainTex;
+    unsigned int flags;
+    unsigned int2 pair;
+    unsigned mask;
+    int unsigned rev;
+    signed int delta;
+    int signed_var;
+};
+void helper(inout unsigned int a, out unsigned b, int unsigned c, signed int d) {
+    a = c + (unsigned int)d;
+    b = a;
+}
+void vert(inout appdata_full v, out Input o) {
+    UNITY_INITIALIZE_OUTPUT(Input, o);
+    o.flags = 1u;
+    o.pair = uint2(2u, 3u);
+    o.mask = 4u;
+    o.rev = 5u;
+    o.delta = -1;
+    o.signed_var = -2;
+}
+void surf(Input IN, inout SurfaceOutput o) {
+    o.Albedo = float3(IN.flags, IN.pair.x, IN.mask + IN.rev) + float3(IN.delta, IN.signed_var, 0);
+}
+"#;
+        let tokens: Vec<Tok> = tokenize(code).into_iter().filter(|t| !t.blank()).collect();
+        let parsed = items(&tokens);
+        let helper = parsed
+            .iter()
+            .find_map(|item| match item {
+                Item::Function(f) if f.name == "helper" => Some(f),
+                _ => None,
+            })
+            .expect("helper function must parse");
+        let sig: Vec<(&str, &str, bool)> = helper
+            .params
+            .iter()
+            .map(|p| (p.ty.as_str(), p.name.as_str(), p.writable))
+            .collect();
+        assert_eq!(
+            sig,
+            vec![
+                ("uint", "a", true),
+                ("uint", "b", true),
+                ("uint", "c", false),
+                ("int", "d", false),
+            ]
+        );
+
+        let s = Surface::parse(&words("surf Lambert vertex:vert")).unwrap();
+        let a = s.analyse(code).unwrap();
+        let fields: Vec<(&str, &str)> = a
+            .input_fields
+            .iter()
+            .map(|f| (f.ty.as_str(), f.name.as_str()))
+            .collect();
+        assert_eq!(
+            fields,
+            vec![
+                ("float2", "uv_MainTex"),
+                ("uint", "flags"),
+                ("uint2", "pair"),
+                ("uint", "mask"),
+                ("uint", "rev"),
+                ("int", "delta"),
+                ("int", "signed_var"),
+            ],
+            "surface Input analysis must preserve unsigned vs signed integer types"
+        );
+        let generated = s.pass(&a, false);
+        assert!(
+            generated.contains("  uint pack1 : TEXCOORD1; // flags")
+                && generated.contains("  uint2 pack2 : TEXCOORD2; // pair")
+                && generated.contains("  uint pack3 : TEXCOORD3; // mask")
+                && generated.contains("  uint pack4 : TEXCOORD4; // rev")
+                && generated.contains("  int pack5 : TEXCOORD5; // delta")
+                && generated.contains("  int pack6 : TEXCOORD6; // signed_var"),
+            "generated v2f_surf must emit uint/uint2 interpolators for unsigned Input fields and int for signed fields:\n{generated}"
+        );
+
+        // Control: `int signed = 42` as a parameter keeps `signed` as the variable name.
+        let control_tokens: Vec<Tok> = tokenize("void f(int signed = 42) {}")
+            .into_iter()
+            .filter(|t| !t.blank())
+            .collect();
+        let control_items = items(&control_tokens);
+        let control_fn = control_items
+            .iter()
+            .find_map(|item| match item {
+                Item::Function(f) if f.name == "f" => Some(f),
+                _ => None,
+            })
+            .expect("control function must parse");
+        assert_eq!(control_fn.params.len(), 1);
+        assert_eq!(control_fn.params[0].ty, "int");
+        assert_eq!(control_fn.params[0].name, "signed");
     }
 }

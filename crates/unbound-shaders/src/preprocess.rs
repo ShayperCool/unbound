@@ -9,6 +9,7 @@
 //! before it is pasted with `##` too (as Unity's preprocessor does, measured on 6000.0.71f1:
 //! with `#define A Name` and `#define CAT(a) a##Suffix`, `CAT(A)` is `NameSuffix`; URP's
 //! instanced `UNITY_MATRIX_I_M` relies on it).
+use crate::is_ws_or_bom;
 use anyhow::{Result, anyhow, bail};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -328,11 +329,11 @@ impl ParsedInclude {
         let mut directive_lines = Vec::new();
 
         for (idx, line) in raw_lines.iter().enumerate() {
-            let trimmed = line.trim_start();
+            let trimmed = line.trim_start_matches(is_ws_or_bom);
             if let Some(directive) = trimmed.strip_prefix('#') {
-                let directive = directive.trim_start();
+                let directive = directive.trim_start_matches(is_ws_or_bom);
                 let (name, rest) = split_word(directive);
-                let rest = rest.trim();
+                let rest = rest.trim_matches(is_ws_or_bom);
                 let parsed = match name {
                     "if" => {
                         let start = tokens.len() as u32;
@@ -387,8 +388,11 @@ impl ParsedInclude {
                         }
                     }
                     "pragma" => {
-                        let words: Vec<String> =
-                            rest.split_whitespace().map(str::to_string).collect();
+                        let words: Vec<String> = rest
+                            .split(is_ws_or_bom)
+                            .filter(|w| !w.is_empty())
+                            .map(str::to_string)
+                            .collect();
                         let kind = match words.first().map(String::as_str) {
                             Some("once") => PragmaDirective::Once,
                             Some(w) if w.starts_with("pack_matrix") => {
@@ -926,7 +930,7 @@ impl<'a> Preprocessor<'a> {
                 for t in &expanded {
                     text.push_str(t.text.as_str());
                 }
-                let text = text.trim();
+                let text = text.trim_matches(is_ws_or_bom);
                 Ok(text
                     .trim_matches(|c| c == '"' || c == '<' || c == '>')
                     .to_string())
@@ -1484,7 +1488,7 @@ fn newline_len(bytes: &[u8], i: usize) -> usize {
 /// newlines move after the line, so each line keeps its number).
 fn logical_lines(source: &str) -> Vec<String> {
     // A byte order mark starts some files (it is not part of the first line).
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let source = source.trim_start_matches('\u{feff}');
     let bytes = source.as_bytes();
     let mut lines = Vec::with_capacity((bytes.len() / 40).max(8));
     let mut current = String::new();
