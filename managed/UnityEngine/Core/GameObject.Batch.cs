@@ -88,11 +88,18 @@ namespace UnityEngine
                     continue;
                 }
                 var scene = hasFixedScene ? fixedScene : SceneRegistry.DefaultCreationScene().Handle;
-                var clone = Instantiation.Prepare(source, source, scene, "(Clone)");
-                Instantiation.Place(clone, null, scene, false, false, null, null);
-                Instantiation.Activate(clone);
-                newInstanceIDs[i] = clone.RootGo.GetInstanceID();
-                newTransformInstanceIDs[i] = clone.Root.GetInstanceID();
+                var clone = Instantiation.Prepare(source, source, scene, "(Clone)", initNativeHierarchy: true, pooled: true, captureSourceWorldPose: false);
+                try
+                {
+                    Instantiation.Place(clone, null, scene, false, false, null, null);
+                    Instantiation.Activate(clone);
+                    newInstanceIDs[i] = clone.RootGo.GetInstanceID();
+                    newTransformInstanceIDs[i] = clone.Root.GetInstanceID();
+                }
+                finally
+                {
+                    clone.ReleasePooled();
+                }
             }
         }
     }

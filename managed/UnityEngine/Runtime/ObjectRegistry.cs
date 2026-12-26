@@ -28,11 +28,29 @@ namespace Unbound.Runtime
         {
             const int MaxDenseSlot = 4_000_000;
             const int MaxSparseGap = 4096;
+            const int PageShift = 10;
+            const int PageSize = 1 << PageShift;
+            const int PageMask = PageSize - 1;
+            const int MaxDensePage = MaxDenseSlot >> PageShift;
+            const int MaxPooledPages = 4;
 
-            WeakReference<Object>[] m_Assets = Array.Empty<WeakReference<Object>>();
-            WeakReference<Object>[] m_Runtime = Array.Empty<WeakReference<Object>>();
-            int m_AssetLimit;
-            int m_RuntimeLimit;
+            sealed class SlotPage
+            {
+                internal readonly WeakReference<Object>[] Slots = new WeakReference<Object>[PageSize];
+                internal int LiveCount;
+                internal int BaseSlot = -1;
+            }
+
+            SlotPage[] m_AssetPages = Array.Empty<SlotPage>();
+            SlotPage[] m_RuntimePages = Array.Empty<SlotPage>();
+            int m_AssetMinPage = int.MaxValue;
+            int m_AssetPageLimit;
+            int m_AssetHighSlot;
+            int m_RuntimeMinPage = int.MaxValue;
+            int m_RuntimePageLimit;
+            int m_RuntimeHighSlot;
+            readonly SlotPage[] m_PagePool = new SlotPage[MaxPooledPages];
+            int m_PagePoolCount;
             Dictionary<int, WeakReference<Object>> m_Overflow;
             int m_HasOverflow;
 
@@ -42,21 +60,33 @@ namespace Unbound.Runtime
                 if (id > 0 && (id & 1) == 0)
                 {
                     int slot = (id >> 1) - 1;
-                    var arr = Volatile.Read(ref m_Assets);
-                    if ((uint)slot < (uint)arr.Length)
+                    int pageIdx = slot >> PageShift;
+                    var pages = Volatile.Read(ref m_AssetPages);
+                    if ((uint)pageIdx < (uint)pages.Length)
                     {
-                        var wr = Volatile.Read(ref arr[slot]);
-                        if (wr != null) return wr;
+                        var page = Volatile.Read(ref pages[pageIdx]);
+                        if (page != null)
+                        {
+                            var wr = Volatile.Read(ref page.Slots[slot & PageMask]);
+                            if (wr != null && Volatile.Read(ref page.BaseSlot) == (slot & ~PageMask))
+                                return wr;
+                        }
                     }
                 }
                 else if (id < 0 && id != int.MinValue && (id & 1) == 0)
                 {
                     int slot = ((-id) >> 1) - 1;
-                    var arr = Volatile.Read(ref m_Runtime);
-                    if ((uint)slot < (uint)arr.Length)
+                    int pageIdx = slot >> PageShift;
+                    var pages = Volatile.Read(ref m_RuntimePages);
+                    if ((uint)pageIdx < (uint)pages.Length)
                     {
-                        var wr = Volatile.Read(ref arr[slot]);
-                        if (wr != null) return wr;
+                        var page = Volatile.Read(ref pages[pageIdx]);
+                        if (page != null)
+                        {
+                            var wr = Volatile.Read(ref page.Slots[slot & PageMask]);
+                            if (wr != null && Volatile.Read(ref page.BaseSlot) == (slot & ~PageMask))
+                                return wr;
+                        }
                     }
                 }
                 if (Volatile.Read(ref m_HasOverflow) == 0) return null;
@@ -76,18 +106,20 @@ namespace Unbound.Runtime
                 if (id > 0 && (id & 1) == 0)
                 {
                     int slot = (id >> 1) - 1;
-                    if (slot <= MaxDenseSlot && (slot < m_Assets.Length || slot <= m_AssetLimit + MaxSparseGap))
+                    int pageIdx = slot >> PageShift;
+                    if (slot <= MaxDenseSlot && (pageIdx < m_AssetPages.Length || slot <= m_AssetHighSlot + MaxSparseGap || id == s_NextAssetId - 2))
                     {
-                        SetDense(ref m_Assets, ref m_AssetLimit, slot, value);
+                        SetPaged(ref m_AssetPages, ref m_AssetMinPage, ref m_AssetPageLimit, ref m_AssetHighSlot, slot, value);
                         return;
                     }
                 }
                 else if (id < 0 && id != int.MinValue && (id & 1) == 0)
                 {
                     int slot = ((-id) >> 1) - 1;
-                    if (slot <= MaxDenseSlot && (slot < m_Runtime.Length || slot <= m_RuntimeLimit + MaxSparseGap))
+                    int pageIdx = slot >> PageShift;
+                    if (slot <= MaxDenseSlot && (pageIdx < m_RuntimePages.Length || slot <= m_RuntimeHighSlot + MaxSparseGap || id == s_NextRuntimeId + 2))
                     {
-                        SetDense(ref m_Runtime, ref m_RuntimeLimit, slot, value);
+                        SetPaged(ref m_RuntimePages, ref m_RuntimeMinPage, ref m_RuntimePageLimit, ref m_RuntimeHighSlot, slot, value);
                         return;
                     }
                 }
@@ -96,24 +128,61 @@ namespace Unbound.Runtime
                 Volatile.Write(ref m_HasOverflow, 1);
             }
 
-            static void SetDense(ref WeakReference<Object>[] array, ref int limit, int slot, WeakReference<Object> value)
+            SlotPage RentPage(int baseSlot)
             {
-                var arr = array;
-                if (slot >= arr.Length)
+                SlotPage page;
+                if (m_PagePoolCount > 0)
                 {
-                    int nextLen = arr.Length == 0 ? 64 : arr.Length;
-                    while (nextLen <= slot)
-                        nextLen = nextLen >= MaxDenseSlot / 2 ? MaxDenseSlot + 1 : nextLen * 2;
-                    var grown = new WeakReference<Object>[nextLen];
-                    if (arr.Length > 0) Array.Copy(arr, grown, arr.Length);
-                    grown[slot] = value;
-                    Volatile.Write(ref array, grown);
+                    page = m_PagePool[--m_PagePoolCount];
+                    m_PagePool[m_PagePoolCount] = null;
                 }
                 else
                 {
-                    Volatile.Write(ref arr[slot], value);
+                    page = new SlotPage();
                 }
-                if (slot + 1 > limit) limit = slot + 1;
+                page.LiveCount = 0;
+                Volatile.Write(ref page.BaseSlot, baseSlot);
+                return page;
+            }
+
+            void ReturnPage(SlotPage page)
+            {
+                Volatile.Write(ref page.BaseSlot, -1);
+                if (m_PagePoolCount < MaxPooledPages)
+                    m_PagePool[m_PagePoolCount++] = page;
+            }
+
+            void SetPaged(ref SlotPage[] pages, ref int minPage, ref int pageLimit, ref int highSlot, int slot, WeakReference<Object> value)
+            {
+                int pageIdx = slot >> PageShift;
+                int offset = slot & PageMask;
+                var dir = pages;
+                if (pageIdx >= dir.Length)
+                {
+                    int nextLen = dir.Length == 0 ? 8 : dir.Length;
+                    while (nextLen <= pageIdx)
+                        nextLen = nextLen >= (MaxDensePage + 1) / 2 ? MaxDensePage + 1 : nextLen * 2;
+                    var grown = new SlotPage[nextLen];
+                    if (dir.Length > 0) Array.Copy(dir, grown, dir.Length);
+                    dir = grown;
+                    Volatile.Write(ref pages, grown);
+                }
+                var page = dir[pageIdx];
+                if (page == null)
+                {
+                    page = RentPage(slot & ~PageMask);
+                    Volatile.Write(ref page.Slots[offset], value);
+                    page.LiveCount = 1;
+                    Volatile.Write(ref dir[pageIdx], page);
+                    if (pageIdx < minPage) minPage = pageIdx;
+                    if (pageIdx + 1 > pageLimit) pageLimit = pageIdx + 1;
+                }
+                else
+                {
+                    if (page.Slots[offset] == null) page.LiveCount++;
+                    Volatile.Write(ref page.Slots[offset], value);
+                }
+                if (slot + 1 > highSlot) highSlot = slot + 1;
             }
 
             internal void RemoveId(int id)
@@ -121,22 +190,61 @@ namespace Unbound.Runtime
                 if (id > 0 && (id & 1) == 0)
                 {
                     int slot = (id >> 1) - 1;
-                    if ((uint)slot < (uint)m_Assets.Length)
-                    {
-                        Volatile.Write(ref m_Assets[slot], null);
-                        if (slot + 1 == m_AssetLimit) TrimLimit(m_Assets, ref m_AssetLimit);
-                    }
+                    RemovePaged(m_AssetPages, ref m_AssetMinPage, ref m_AssetPageLimit, slot);
                 }
                 else if (id < 0 && id != int.MinValue && (id & 1) == 0)
                 {
                     int slot = ((-id) >> 1) - 1;
-                    if ((uint)slot < (uint)m_Runtime.Length)
-                    {
-                        Volatile.Write(ref m_Runtime[slot], null);
-                        if (slot + 1 == m_RuntimeLimit) TrimLimit(m_Runtime, ref m_RuntimeLimit);
-                    }
+                    RemovePaged(m_RuntimePages, ref m_RuntimeMinPage, ref m_RuntimePageLimit, slot);
                 }
                 RemoveOverflow(id);
+            }
+
+            void RemovePaged(SlotPage[] pages, ref int minPage, ref int pageLimit, int slot)
+            {
+                int pageIdx = slot >> PageShift;
+                if ((uint)pageIdx >= (uint)pages.Length) return;
+                var page = pages[pageIdx];
+                if (page == null) return;
+                int offset = slot & PageMask;
+                if (page.Slots[offset] == null) return;
+                Volatile.Write(ref page.Slots[offset], null);
+                if (--page.LiveCount == 0)
+                    ReleasePage(pages, pageIdx, page, ref minPage, ref pageLimit);
+            }
+
+            void ReleasePage(SlotPage[] pages, int pageIdx, SlotPage page, ref int minPage, ref int pageLimit)
+            {
+                Volatile.Write(ref pages[pageIdx], null);
+                ReturnPage(page);
+                if (pageIdx == minPage)
+                {
+                    int i = minPage + 1;
+                    while (i < pageLimit && pages[i] == null) i++;
+                    if (i >= pageLimit)
+                    {
+                        minPage = int.MaxValue;
+                        pageLimit = 0;
+                    }
+                    else
+                    {
+                        minPage = i;
+                    }
+                }
+                else if (pageIdx + 1 == pageLimit)
+                {
+                    int i = pageLimit - 1;
+                    while (i > minPage && pages[i - 1] == null) i--;
+                    if (i <= minPage)
+                    {
+                        minPage = int.MaxValue;
+                        pageLimit = 0;
+                    }
+                    else
+                    {
+                        pageLimit = i;
+                    }
+                }
             }
 
             void RemoveOverflow(int id)
@@ -145,17 +253,10 @@ namespace Unbound.Runtime
                     Volatile.Write(ref m_HasOverflow, 0);
             }
 
-            static void TrimLimit(WeakReference<Object>[] arr, ref int limit)
-            {
-                int i = limit;
-                while (i > 0 && arr[i - 1] == null) i--;
-                limit = i;
-            }
-
             internal void CollectMatching(Type type, List<Object> result)
             {
-                CollectArray(m_Assets, m_AssetLimit, type, result);
-                CollectArray(m_Runtime, m_RuntimeLimit, type, result);
+                CollectPages(m_AssetPages, m_AssetMinPage, m_AssetPageLimit, type, result);
+                CollectPages(m_RuntimePages, m_RuntimeMinPage, m_RuntimePageLimit, type, result);
                 if (m_Overflow != null)
                 {
                     foreach (var weak in m_Overflow.Values)
@@ -164,21 +265,27 @@ namespace Unbound.Runtime
                 }
             }
 
-            static void CollectArray(WeakReference<Object>[] arr, int limit, Type type, List<Object> result)
+            static void CollectPages(SlotPage[] pages, int minPage, int pageLimit, Type type, List<Object> result)
             {
-                int count = Math.Min(limit, arr.Length);
-                for (int i = 0; i < count; i++)
+                int end = Math.Min(pageLimit, pages.Length);
+                for (int p = minPage; p < end; p++)
                 {
-                    var weak = arr[i];
-                    if (weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && type.IsInstanceOfType(obj))
-                        result.Add(obj);
+                    var page = pages[p];
+                    if (page == null) continue;
+                    var slots = page.Slots;
+                    for (int i = 0; i < PageSize; i++)
+                    {
+                        var weak = slots[i];
+                        if (weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && type.IsInstanceOfType(obj))
+                            result.Add(obj);
+                    }
                 }
             }
 
             internal void CollectMatching<T>(List<T> result) where T : Object
             {
-                CollectArray<T>(m_Assets, m_AssetLimit, result);
-                CollectArray<T>(m_Runtime, m_RuntimeLimit, result);
+                CollectPages<T>(m_AssetPages, m_AssetMinPage, m_AssetPageLimit, result);
+                CollectPages<T>(m_RuntimePages, m_RuntimeMinPage, m_RuntimePageLimit, result);
                 if (m_Overflow != null)
                 {
                     foreach (var weak in m_Overflow.Values)
@@ -187,21 +294,27 @@ namespace Unbound.Runtime
                 }
             }
 
-            static void CollectArray<T>(WeakReference<Object>[] arr, int limit, List<T> result) where T : Object
+            static void CollectPages<T>(SlotPage[] pages, int minPage, int pageLimit, List<T> result) where T : Object
             {
-                int count = Math.Min(limit, arr.Length);
-                for (int i = 0; i < count; i++)
+                int end = Math.Min(pageLimit, pages.Length);
+                for (int p = minPage; p < end; p++)
                 {
-                    var weak = arr[i];
-                    if (weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && obj is T typed)
-                        result.Add(typed);
+                    var page = pages[p];
+                    if (page == null) continue;
+                    var slots = page.Slots;
+                    for (int i = 0; i < PageSize; i++)
+                    {
+                        var weak = slots[i];
+                        if (weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && obj is T typed)
+                            result.Add(typed);
+                    }
                 }
             }
 
             internal void RemoveDomainObjects(System.Runtime.Loader.AssemblyLoadContext oldContext, List<Object> removed)
             {
-                RemoveDomainArray(m_Assets, ref m_AssetLimit, oldContext, removed);
-                RemoveDomainArray(m_Runtime, ref m_RuntimeLimit, oldContext, removed);
+                RemoveDomainPages(m_AssetPages, ref m_AssetMinPage, ref m_AssetPageLimit, oldContext, removed);
+                RemoveDomainPages(m_RuntimePages, ref m_RuntimeMinPage, ref m_RuntimePageLimit, oldContext, removed);
                 if (m_Overflow != null && m_Overflow.Count > 0)
                 {
                     List<int> overflowIds = null;
@@ -221,25 +334,33 @@ namespace Unbound.Runtime
                 }
             }
 
-            static void RemoveDomainArray(WeakReference<Object>[] arr, ref int limit, System.Runtime.Loader.AssemblyLoadContext oldContext, List<Object> removed)
+            void RemoveDomainPages(SlotPage[] pages, ref int minPage, ref int pageLimit, System.Runtime.Loader.AssemblyLoadContext oldContext, List<Object> removed)
             {
-                int count = Math.Min(limit, arr.Length);
-                for (int i = 0; i < count; i++)
+                int end = Math.Min(pageLimit, pages.Length);
+                for (int p = minPage; p < end; p++)
                 {
-                    var weak = arr[i];
-                    if (weak != null && weak.TryGetTarget(out var obj) && GameDomain.BelongsTo(obj.GetType(), oldContext))
+                    var page = pages[p];
+                    if (page == null) continue;
+                    var slots = page.Slots;
+                    for (int i = 0; i < PageSize; i++)
                     {
-                        Volatile.Write(ref arr[i], null);
-                        removed.Add(obj);
+                        var weak = slots[i];
+                        if (weak != null && weak.TryGetTarget(out var obj) && GameDomain.BelongsTo(obj.GetType(), oldContext))
+                        {
+                            Volatile.Write(ref slots[i], null);
+                            page.LiveCount--;
+                            removed.Add(obj);
+                        }
                     }
+                    if (page.LiveCount == 0)
+                        ReleasePage(pages, p, page, ref minPage, ref pageLimit);
                 }
-                TrimLimit(arr, ref limit);
             }
 
             internal void CompactDead()
             {
-                CompactArray(m_Assets, ref m_AssetLimit);
-                CompactArray(m_Runtime, ref m_RuntimeLimit);
+                CompactPages(m_AssetPages, ref m_AssetMinPage, ref m_AssetPageLimit);
+                CompactPages(m_RuntimePages, ref m_RuntimeMinPage, ref m_RuntimePageLimit);
                 if (m_Overflow != null && m_Overflow.Count > 0)
                 {
                     List<int> dead = null;
@@ -253,20 +374,26 @@ namespace Unbound.Runtime
                 }
             }
 
-            static void CompactArray(WeakReference<Object>[] arr, ref int limit)
+            void CompactPages(SlotPage[] pages, ref int minPage, ref int pageLimit)
             {
-                int count = Math.Min(limit, arr.Length);
-                int newLimit = 0;
-                for (int i = 0; i < count; i++)
+                int end = Math.Min(pageLimit, pages.Length);
+                for (int p = minPage; p < end; p++)
                 {
-                    var weak = arr[i];
-                    if (weak == null) continue;
-                    if (!weak.TryGetTarget(out _))
-                        Volatile.Write(ref arr[i], null);
-                    else
-                        newLimit = i + 1;
+                    var page = pages[p];
+                    if (page == null) continue;
+                    var slots = page.Slots;
+                    for (int i = 0; i < PageSize; i++)
+                    {
+                        var weak = slots[i];
+                        if (weak != null && !weak.TryGetTarget(out _))
+                        {
+                            Volatile.Write(ref slots[i], null);
+                            page.LiveCount--;
+                        }
+                    }
+                    if (page.LiveCount == 0)
+                        ReleasePage(pages, p, page, ref minPage, ref pageLimit);
                 }
-                limit = newLimit;
             }
 
             // ------------------------------------------------------------------ IDictionary (test fixture save/restore)
@@ -275,10 +402,16 @@ namespace Unbound.Runtime
             {
                 lock (this)
                 {
-                    Volatile.Write(ref m_Assets, Array.Empty<WeakReference<Object>>());
-                    Volatile.Write(ref m_Runtime, Array.Empty<WeakReference<Object>>());
-                    m_AssetLimit = 0;
-                    m_RuntimeLimit = 0;
+                    Volatile.Write(ref m_AssetPages, Array.Empty<SlotPage>());
+                    Volatile.Write(ref m_RuntimePages, Array.Empty<SlotPage>());
+                    m_AssetMinPage = int.MaxValue;
+                    m_AssetPageLimit = 0;
+                    m_AssetHighSlot = 0;
+                    m_RuntimeMinPage = int.MaxValue;
+                    m_RuntimePageLimit = 0;
+                    m_RuntimeHighSlot = 0;
+                    Array.Clear(m_PagePool, 0, m_PagePoolCount);
+                    m_PagePoolCount = 0;
                     m_Overflow?.Clear();
                     Volatile.Write(ref m_HasOverflow, 0);
                 }
@@ -286,7 +419,11 @@ namespace Unbound.Runtime
 
             public object this[object key]
             {
-                get => key is int id ? FindFast(id) : null;
+                get
+                {
+                    if (!(key is int id)) return null;
+                    lock (this) return FindFast(id);
+                }
                 set
                 {
                     lock (this) Set((int)key, (WeakReference<Object>)value);
@@ -303,19 +440,37 @@ namespace Unbound.Runtime
                 if (key is int id) lock (this) RemoveId(id);
             }
 
-            public bool Contains(object key) => key is int id && FindFast(id) != null;
+            public bool Contains(object key)
+            {
+                if (!(key is int id)) return false;
+                lock (this) return FindFast(id) != null;
+            }
 
             List<DictionaryEntry> SnapshotEntries()
             {
                 var list = new List<DictionaryEntry>();
                 lock (this)
                 {
-                    int assetCount = Math.Min(m_AssetLimit, m_Assets.Length);
-                    for (int i = 0; i < assetCount; i++)
-                        if (m_Assets[i] != null) list.Add(new DictionaryEntry((i + 1) * 2, m_Assets[i]));
-                    int runtimeCount = Math.Min(m_RuntimeLimit, m_Runtime.Length);
-                    for (int i = 0; i < runtimeCount; i++)
-                        if (m_Runtime[i] != null) list.Add(new DictionaryEntry(-((i + 1) * 2), m_Runtime[i]));
+                    int assetEnd = Math.Min(m_AssetPageLimit, m_AssetPages.Length);
+                    for (int p = m_AssetMinPage; p < assetEnd; p++)
+                    {
+                        var page = m_AssetPages[p];
+                        if (page == null) continue;
+                        int baseSlot = p << PageShift;
+                        var slots = page.Slots;
+                        for (int i = 0; i < PageSize; i++)
+                            if (slots[i] != null) list.Add(new DictionaryEntry((baseSlot + i + 1) * 2, slots[i]));
+                    }
+                    int runtimeEnd = Math.Min(m_RuntimePageLimit, m_RuntimePages.Length);
+                    for (int p = m_RuntimeMinPage; p < runtimeEnd; p++)
+                    {
+                        var page = m_RuntimePages[p];
+                        if (page == null) continue;
+                        int baseSlot = p << PageShift;
+                        var slots = page.Slots;
+                        for (int i = 0; i < PageSize; i++)
+                            if (slots[i] != null) list.Add(new DictionaryEntry(-((baseSlot + i + 1) * 2), slots[i]));
+                    }
                     if (m_Overflow != null)
                         foreach (var pair in m_Overflow)
                             list.Add(new DictionaryEntry(pair.Key, pair.Value));
@@ -500,7 +655,7 @@ namespace Unbound.Runtime
         internal static Object FindById(int id)
         {
             var weak = s_Objects.FindFast(id);
-            return weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed ? obj : null;
+            return weak != null && weak.TryGetTarget(out var obj) && !obj.m_Destroyed && obj.m_InstanceID == id ? obj : null;
         }
 
         /// <summary>The objects as the array Unity's native side makes for a query by type: its
