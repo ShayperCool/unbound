@@ -1265,5 +1265,32 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(leg_italic_again, leg_italic);
+
+        // Bitmap-only face: legacy sizing fails (`FT_Set_Char_Size` returns error -> resets cached
+        // state to `None`), then TextCore strike selection must succeed cleanly, and vice versa.
+        let emoji = FontFace::from_bytes(EMOJI.to_vec(), 0).unwrap();
+        let smile = u32::from(emoji.glyph_index('\u{1F600}'));
+        let leg_bitmap_1 = emoji.render_legacy('\u{1F600}', 24.0, false, false, 0);
+        let tc_color_1 = emoji
+            .textcore_render(smile, 24, render_mode::COLOR, 4)
+            .unwrap();
+        let leg_bitmap_2 = emoji.render_legacy('\u{1F600}', 24.0, false, false, 0);
+        let tc_color_2 = emoji
+            .textcore_render(smile, 24, render_mode::COLOR, 4)
+            .unwrap();
+        let fresh_emoji = FontFace::from_bytes(EMOJI.to_vec(), 0).unwrap();
+        assert_eq!(
+            leg_bitmap_1,
+            fresh_emoji.render_legacy('\u{1F600}', 24.0, false, false, 0)
+        );
+        assert_eq!(leg_bitmap_2, leg_bitmap_1);
+        assert_eq!(
+            tc_color_1,
+            FontFace::from_bytes(EMOJI.to_vec(), 0)
+                .unwrap()
+                .textcore_render(smile, 24, render_mode::COLOR, 4)
+                .unwrap()
+        );
+        assert_eq!(tc_color_2, tc_color_1);
     }
 }

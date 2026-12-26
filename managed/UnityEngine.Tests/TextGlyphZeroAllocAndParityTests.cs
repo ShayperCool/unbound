@@ -383,39 +383,46 @@ namespace Unbound.Tests
         {
             // FontAtlas same-size rebuild reuses Texture.m_Pixels and zeroes stale glyphs from previous frames.
             int savedFrame = Time.s_FrameCount;
+            int rebuilds = 0;
+            Font font = MakeBoxFont(16);
+            Action<Font> onRebuild = f => { if (ReferenceEquals(f, font)) rebuilds++; };
+            Font.textureRebuilt += onRebuild;
             try
             {
                 Time.s_FrameCount = 100;
-                var font = MakeBoxFont(16);
-                // Fill the initial 256x256 atlas with large glyphs in frame 100 so frame 101 triggers a same-size rebuild.
+                // Font size 16 -> 128x128 blocks (4 blocks in the initial 256x256 atlas).
+                // Size 110 in BoxGlyphSource gives 55x77 ink (+2 padding = 57x79 cell): 2 cells per 128x128
+                // block, so 8 wide glyphs ("ABCDEFGH") fill all 4 blocks of the initial 256x256 atlas cleanly.
                 font.RequestCharactersInTexture("ABCDEFGH", 110, FontStyle.Normal);
                 var atlas = font.Atlas;
                 int w = atlas.Texture.width, h = atlas.Texture.height;
+                Assert.Equal((256, 256), (w, h));
                 var firstPixels = atlas.Texture.m_Pixels;
                 Assert.NotNull(firstPixels);
                 int inkBefore = 0;
                 for (int i = 0; i < firstPixels.Length; i++)
                     if (firstPixels[i].a != 0) inkBefore++;
-                Assert.True(inkBefore > 1000);
+                Assert.Equal(8 * 55 * 77, inkBefore);
+                int rebuildsBefore = rebuilds;
 
-                // Next frame: request just one small character while forcing eviction; atlas rebuilds at the same size.
+                // Next frame: requesting a 9th 110px glyph overflows the 256x256 atlas, evicting frame 100's
+                // 8 glyphs and rebuilding at the exact same 256x256 size via FontAtlas.Reset().
                 Time.s_FrameCount = 101;
-                font.RequestCharactersInTexture("I", 110, FontStyle.Normal);
                 font.RequestCharactersInTexture("J", 110, FontStyle.Normal);
-                font.RequestCharactersInTexture("K", 110, FontStyle.Normal);
-                font.RequestCharactersInTexture("L", 110, FontStyle.Normal);
-                font.RequestCharactersInTexture("M", 110, FontStyle.Normal);
-                if (atlas.Texture.width == w && atlas.Texture.height == h)
-                    Assert.Same(firstPixels, atlas.Texture.m_Pixels);
-                // Old glyphs from frame 100 must have been cleared on rebuild (only frame 101's glyphs remain).
-                Time.s_FrameCount = 102;
-                font.RequestCharactersInTexture("!", 10, FontStyle.Normal);
-                // Trigger eviction of all frame 101 large glyphs with a single 10px glyph if the atlas was full,
-                // or verify via FontEngine.ResetAtlasTexture below.
-                Assert.True(font.GetCharacterInfo('!', out _, 10, FontStyle.Normal));
+
+                Assert.True(rebuilds > rebuildsBefore, "Expected FontAtlas same-size rebuild to fire");
+                Assert.Equal((w, h), (atlas.Texture.width, atlas.Texture.height));
+                Assert.Same(firstPixels, atlas.Texture.m_Pixels);
+
+                int inkAfter = 0;
+                for (int i = 0; i < firstPixels.Length; i++)
+                    if (firstPixels[i].a != 0) inkAfter++;
+                // Only 'J' (55x77 = 4235 px) may remain; stale frame-100 ink (33880 px) must have been cleared.
+                Assert.Equal(55 * 77, inkAfter);
             }
             finally
             {
+                Font.textureRebuilt -= onRebuild;
                 Time.s_FrameCount = savedFrame;
             }
 
@@ -435,6 +442,87 @@ namespace Unbound.Tests
             FontEngine.ResetAtlasTexture(rgbaTex);
             Assert.Same(rgbaBuf, rgbaTex.m_Pixels);
             Assert.Equal(new Color32(0, 0, 0, 0), rgbaTex.m_Pixels[0]);
+        }
+
+        sealed class ErrorCaptureHandler : ILogHandler
+        {
+            readonly ILogHandler m_Inner;
+            internal readonly List<string> Errors = new List<string>();
+            internal ErrorCaptureHandler(ILogHandler inner) => m_Inner = inner;
+            public void LogFormat(LogType logType, UnityEngine.Object context, string format, params object[] args)
+            {
+                if (logType == LogType.Error || logType == LogType.Assert || logType == LogType.Exception)
+                    Errors.Add(args == null || args.Length == 0 ? format : string.Format(format, args));
+                m_Inner.LogFormat(logType, context, format, args);
+            }
+            public void LogException(Exception exception, UnityEngine.Object context)
+            {
+                Errors.Add(exception.ToString());
+                m_Inner.LogException(exception, context);
+            }
+        }
+
+        [Fact]
+        public void TextMeshSubmeshReuse_PreservesGeometryBoundsAndLogsZeroErrorsAcrossGrowShrinkSteadyAndEmpty()
+        {
+            var logger = UnityEngine.Debug.unityLogger;
+            var prevHandler = logger.logHandler;
+            var capture = new ErrorCaptureHandler(prevHandler);
+            logger.logHandler = capture;
+            try
+            {
+                var font = MakeBoxFont(10);
+                var go = Track(new GameObject("TextMeshTransitions"));
+                var tm = go.AddComponent<TextMesh>();
+                tm.font = font;
+                tm.fontSize = 10;
+                tm.characterSize = 10f;
+
+                // 1. Initial 4-char mesh ("ABCD"): 4 quads = 16 verts, 24 indices.
+                tm.text = "ABCD";
+                var mesh = tm.RenderMesh();
+                Assert.NotNull(mesh);
+                Assert.Equal(16, mesh.vertexCount);
+                Assert.Equal(24, mesh.triangles.Length);
+                float width4 = mesh.bounds.size.x;
+                Assert.Equal(20f, width4, 3);
+
+                // 2. Shrink ("A"): must set triangles before vertices -> no LogError, 4 verts, 6 indices, updated bounds.
+                tm.text = "A";
+                Assert.Same(mesh, tm.RenderMesh());
+                Assert.Equal(4, mesh.vertexCount);
+                Assert.Equal(6, mesh.triangles.Length);
+                Assert.Equal(5f, mesh.bounds.size.x, 3);
+
+                // 3. Steady same-count update ("Z"): 4 verts, 6 indices.
+                tm.text = "Z";
+                Assert.Same(mesh, tm.RenderMesh());
+                Assert.Equal(4, mesh.vertexCount);
+                Assert.Equal(6, mesh.triangles.Length);
+                Assert.Equal(5f, mesh.bounds.size.x, 3);
+
+                // 4. Empty text (""): clears mesh cleanly to 0 verts, 0 indices, zero width (single-line height).
+                tm.text = "";
+                Assert.Same(mesh, tm.RenderMesh());
+                Assert.Equal(0, mesh.vertexCount);
+                Assert.Empty(mesh.triangles);
+                Assert.Equal(0f, mesh.bounds.size.x, 3);
+                Assert.Equal(10f, mesh.bounds.size.y, 3);
+                Assert.Equal(0f, mesh.bounds.size.z, 3);
+
+                // 5. Regrow from empty ("XY"): 8 verts, 12 indices, restored bounds.
+                tm.text = "XY";
+                Assert.Same(mesh, tm.RenderMesh());
+                Assert.Equal(8, mesh.vertexCount);
+                Assert.Equal(12, mesh.triangles.Length);
+                Assert.Equal(10f, mesh.bounds.size.x, 3);
+
+                Assert.Empty(capture.Errors);
+            }
+            finally
+            {
+                logger.logHandler = prevHandler;
+            }
         }
 
         [Fact]

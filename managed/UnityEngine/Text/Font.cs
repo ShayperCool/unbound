@@ -392,8 +392,9 @@ namespace UnityEngine
         internal float DescentAt(int size) => m_Dynamic ? m_Descent * size / Math.Max(1f, m_FontSize) : m_Descent;
         internal float LineSpacingAt(int size) => m_Dynamic ? m_LineSpacing * size / Math.Max(1f, m_FontSize) : m_LineSpacing;
 
-        /// <summary>Renders a glyph from the first matching source in <see cref="Sources"/> order
-        /// without allocating an iterator state machine.</summary>
+        /// <summary>Renders a glyph from the first matching source without allocating an iterator
+        /// state machine: the face, fallback fonts, then OS faces of the font names and OS fallback
+        /// families.</summary>
         internal bool TryRenderGlyph(int codepoint, int size, FontStyle style, out RenderedGlyph rendered)
         {
             var own = m_Source as NativeGlyphSource;
@@ -430,34 +431,6 @@ namespace UnityEngine
                 return true;
             rendered = default;
             return false;
-        }
-
-        /// <summary>The glyph sources to try for a character, first one having it: the face, the
-        /// fallback fonts, then OS faces of the font names and the OS fallback families.</summary>
-        internal IEnumerable<GlyphSource> Sources()
-        {
-            var own = m_Source as NativeGlyphSource;
-            bool ownGlyphs = m_Source != null && (own == null || own.HasGlyphData);
-            if (ownGlyphs) yield return m_Source;
-            ResolveFallbacks();
-            foreach (var fallback in m_FallbackFonts)
-                if (fallback != null && fallback != this && fallback.m_Source != null)
-                    yield return fallback.m_Source;
-            if (!Compat.LegacyGlyphRasterMeasured)
-            {
-                var os = NativeGlyphSource.OsFallback;
-                if (os != null) yield return os;
-                yield break;
-            }
-            // The font's own face answers to its family name before an installed face of that name.
-            foreach (var name in m_FontNames)
-            {
-                if (ownGlyphs && string.Equals(name, m_Source.Family, StringComparison.OrdinalIgnoreCase)) continue;
-                var face = NativeGlyphSource.OsFace(name);
-                if (face != null && face != m_Source) yield return face;
-            }
-            var fallbacks = NativeGlyphSource.LegacyOsFallback;
-            if (fallbacks != null) yield return fallbacks;
         }
 
         void ResolveFallbacks()

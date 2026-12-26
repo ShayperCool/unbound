@@ -207,16 +207,7 @@ namespace UnityEngine.TextCore.Text
         static readonly Comparison<MarkToMarkAdjustmentRecord> s_CompareMarkToMark =
             static (a, b) => CompareIDs(a.baseMarkGlyphID, a.combiningMarkGlyphID, b.baseMarkGlyphID, b.combiningMarkGlyphID);
 
-        public void SortGlyphPairAdjustmentRecords() => m_GlyphPairAdjustmentRecords = StableSort(m_GlyphPairAdjustmentRecords, s_ComparePairs);
-        public void SortMarkToBaseAdjustmentRecords() => m_MarkToBaseAdjustmentRecords = StableSort(m_MarkToBaseAdjustmentRecords, s_CompareMarkToBase);
-        public void SortMarkToMarkAdjustmentRecords() => m_MarkToMarkAdjustmentRecords = StableSort(m_MarkToMarkAdjustmentRecords, s_CompareMarkToMark);
-
-        static int CompareIDs(uint first, uint second, uint otherFirst, uint otherSecond)
-        {
-            int order = first.CompareTo(otherFirst);
-            return order != 0 ? order : second.CompareTo(otherSecond);
-        }
-        readonly struct IndexedComparer<T> : IComparer<(T value, int order)>
+        sealed class IndexedComparer<T> : IComparer<(T value, int order)>
         {
             readonly Comparison<T> m_Compare;
             public IndexedComparer(Comparison<T> compare) => m_Compare = compare;
@@ -227,7 +218,21 @@ namespace UnityEngine.TextCore.Text
             }
         }
 
-        static List<T> StableSort<T>(List<T> records, Comparison<T> compare)
+        static readonly IndexedComparer<GlyphPairAdjustmentRecord> s_IndexedComparePairs = new(s_ComparePairs);
+        static readonly IndexedComparer<MarkToBaseAdjustmentRecord> s_IndexedCompareMarkToBase = new(s_CompareMarkToBase);
+        static readonly IndexedComparer<MarkToMarkAdjustmentRecord> s_IndexedCompareMarkToMark = new(s_CompareMarkToMark);
+
+        public void SortGlyphPairAdjustmentRecords() => m_GlyphPairAdjustmentRecords = StableSort(m_GlyphPairAdjustmentRecords, s_ComparePairs, s_IndexedComparePairs);
+        public void SortMarkToBaseAdjustmentRecords() => m_MarkToBaseAdjustmentRecords = StableSort(m_MarkToBaseAdjustmentRecords, s_CompareMarkToBase, s_IndexedCompareMarkToBase);
+        public void SortMarkToMarkAdjustmentRecords() => m_MarkToMarkAdjustmentRecords = StableSort(m_MarkToMarkAdjustmentRecords, s_CompareMarkToMark, s_IndexedCompareMarkToMark);
+
+        static int CompareIDs(uint first, uint second, uint otherFirst, uint otherSecond)
+        {
+            int order = first.CompareTo(otherFirst);
+            return order != 0 ? order : second.CompareTo(otherSecond);
+        }
+
+        static List<T> StableSort<T>(List<T> records, Comparison<T> compare, IComparer<(T value, int order)> indexedComparer)
         {
             if (records == null || records.Count < 2) return records;
             bool sorted = true;
@@ -238,7 +243,7 @@ namespace UnityEngine.TextCore.Text
             if (sorted) return records;
             var entries = new (T value, int order)[records.Count];
             for (int i = 0; i < entries.Length; i++) entries[i] = (records[i], i);
-            Array.Sort(entries, new IndexedComparer<T>(compare));
+            Array.Sort(entries, indexedComparer);
             var sortedList = new List<T>(entries.Length);
             foreach (var entry in entries) sortedList.Add(entry.value);
             return sortedList;

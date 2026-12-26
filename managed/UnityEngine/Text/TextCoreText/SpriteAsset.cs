@@ -482,6 +482,12 @@ namespace UnityEngine.TextCore.Text
             if (spriteIndex != -1)
                 return spriteAsset;
 
+            if (!includeFallbacks && textSettings == null)
+            {
+                spriteIndex = -1;
+                return null;
+            }
+
             int id = spriteAsset.GetHashCode();
             var searchedSpriteAssets = BeginSpriteSearch(id);
 
