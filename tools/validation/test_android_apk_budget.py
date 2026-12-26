@@ -290,6 +290,32 @@ class ApkInspectionAndBudgetTests(unittest.TestCase):
         none_eval = guard.evaluate_apk_budget(guard.inspect_apk(bloated_apk), profile="none")
         self.assertTrue(none_eval["passed"])
 
+    def test_commercial_exact_ratio_boundary_avoids_float_truncation(self) -> None:
+        # 100_000_000 * 1.15 in IEEE-754 float is 114_999_999.99999999; exact Decimal must allow 115_000_000.
+        apk = _write_apk(
+            self.root / "small_ref.apk",
+            [("classes.dex", b"D" * 1024, zipfile.ZIP_STORED)],
+        )
+        insp = guard.inspect_apk(apk)
+        insp_exact = {**insp, "total_apk_bytes": 115_000_000}
+        res_exact = guard.evaluate_apk_budget(
+            insp_exact,
+            profile="commercial",
+            unity_apk=100_000_000,
+            overrides={"max_unity_ratio": 1.15},
+        )
+        self.assertTrue(res_exact["passed"], res_exact["violations"])
+
+        insp_over = {**insp, "total_apk_bytes": 115_000_001}
+        res_over = guard.evaluate_apk_budget(
+            insp_over,
+            profile="commercial",
+            unity_apk=100_000_000,
+            overrides={"max_unity_ratio": 1.15},
+        )
+        self.assertFalse(res_over["passed"])
+        self.assertIn("UNITY_APK_RATIO_EXCEEDED", {v["code"] for v in res_over["violations"]})
+
 
 class HeadToHeadFairnessTests(unittest.TestCase):
     def _base_native_arm64(self) -> dict[str, object]:
@@ -367,6 +393,8 @@ class HeadToHeadFairnessTests(unittest.TestCase):
             {"translator": "libndk_translation"},
             {"translator": "houdini"},
             {"loaded_libs": ["/system/lib64/libndk_translation.so"]},
+            {"loaded_libs": ["/system/lib64/libndk_translation_proxy_libGLESv2.so"]},
+            {"loaded_libs": ["/system/lib64/libhoudini_arm64.so"]},
             {"logcat_excerpt": "Loaded libhoudini translation bridge"},
         ):
             side_a = {**self._base_native_arm64(), **extra}
@@ -427,6 +455,31 @@ class HeadToHeadFairnessTests(unittest.TestCase):
         res = guard.check_head_to_head_fairness(side_a, side_u)
         self.assertEqual(res["verdict"], "INVALID_CROSS_ENV")
         self.assertIn("APP_ABI_MISMATCH", res["violation_codes"])
+        self.assertIn("BINARY_TRANSLATION_DETECTED", res["violation_codes"])
+
+    def test_detector_report_preserves_loaded_libs_and_logcat_translation_signals(self) -> None:
+        detector_report = {
+            "engine_proof": {
+                "side_a_libunbound_elf": "arm64-v8a (EM_AARCH64)",
+                "side_u_libunity_elf": "arm64-v8a",
+            },
+            "runtime_a": {
+                "host_arch": "arm64",
+                "android_api_level": 34,
+                "offline_mode": True,
+                "gpu_device": "Apple GPU",
+                "loaded_libs": ["/system/lib64/libndk_translation_proxy_libGLESv2.so"],
+            },
+            "runtime_u": {
+                "host_arch": "arm64",
+                "android_api_level": 34,
+                "offline_mode": True,
+                "gpu_device": "Apple GPU",
+            },
+        }
+        side_a, side_u = guard.extract_fairness_sides(detector_report)
+        res = guard.check_head_to_head_fairness(side_a, side_u)
+        self.assertEqual(res["verdict"], "INVALID_CROSS_ENV")
         self.assertIn("BINARY_TRANSLATION_DETECTED", res["violation_codes"])
 
 

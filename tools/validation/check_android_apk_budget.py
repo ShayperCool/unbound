@@ -16,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import json
 import os
 from pathlib import Path
@@ -67,8 +68,41 @@ FACADE_BCL_NAMES = frozenset({
 
 # Regex patterns for fairness guard detection.
 _TRANSLATOR_RE = re.compile(
-    r"\b(?:libndk_translation|ndk_translation|houdini|libhoudini)\b",
+    r"(?:(?:lib)?ndk_translation|(?:lib)?houdini)",
     re.IGNORECASE,
+)
+
+# Canonical side-metadata keys recognized across standalone and detector reports.
+_FAIRNESS_SIDE_KEYS = (
+    "host_arch",
+    "host_cpu_arch",
+    "app_abi",
+    "abi",
+    "apk_abi",
+    "android_api_level",
+    "api_level",
+    "sdk_int",
+    "offline_mode",
+    "offline",
+    "translated",
+    "is_translated",
+    "binary_translation",
+    "translator",
+    "binary_translator",
+    "abi_translator",
+    "loaded_libs",
+    "native_libs",
+    "runtime_notes",
+    "logcat_excerpt",
+    "execution_mode",
+    "gpu",
+    "gpu_renderer",
+    "gpu_name",
+    "gpu_adapter",
+    "gpu_device",
+    "gpu_device_type",
+    "hardware_gpu",
+    "is_software_gpu",
 )
 _SOFTWARE_GPU_RE = re.compile(
     r"(?:swiftshader|llvmpipe|softpipe|lavapipe|\bsoftware\b|microsoft\s+basic\s+render|\bwarp\b)",
@@ -576,13 +610,18 @@ def _compute_bloat_buckets(
             f".NET BCL exceeds budget ({_mb(bcl['compressed_bytes']):.2f} MB > {_mb(limits['max_bcl_compressed_bytes']):.2f} MB comp); check --managed-trim / R2R stripping",
         )
 
-    max_lib = inspection["native_libs"]["max_libunbound_so_compressed_bytes"]
+    max_lib = 0
+    max_lib_raw = 0
+    for abi_data in inspection["native_libs"]["by_abi"].values():
+        lu = abi_data["libunbound_so"]
+        if lu["compressed_bytes"] > max_lib:
+            max_lib = lu["compressed_bytes"]
+            max_lib_raw = lu["raw_bytes"]
     if max_lib > limits["max_libunbound_compressed_bytes"]:
-        lib_tot = inspection["native_libs"]["libunbound_so"]
         add_bloat(
             "libunbound_so",
             max_lib,
-            lib_tot["raw_bytes"],
+            max_lib_raw,
             f"libunbound.so exceeds per-ABI budget ({_mb(max_lib):.2f} MB > {_mb(limits['max_libunbound_compressed_bytes']):.2f} MB comp)",
         )
 
@@ -838,7 +877,7 @@ def evaluate_apk_budget(
 
         if unity_comparison is not None and limits.get("max_unity_ratio") is not None:
             max_ratio = float(limits["max_unity_ratio"])
-            allowed_bytes = int(unity_comparison["unity_apk_bytes"] * max_ratio)
+            allowed_bytes = int(Decimal(unity_comparison["unity_apk_bytes"]) * Decimal(str(max_ratio)))
             if inspection["total_apk_bytes"] > allowed_bytes:
                 add_violation(
                     "UNITY_APK_RATIO_EXCEEDED",
@@ -935,9 +974,9 @@ def _normalize_bool(value: Any) -> bool | None:
 def _is_cross_isa_translation(host_arch: str | None, app_abi: str | None) -> bool:
     if not host_arch or not app_abi:
         return False
-    if host_arch == "x86_64" and app_abi in ("arm64-v8a", "armeabi-v7a"):
+    if host_arch in ("x86_64", "x86") and app_abi in ("arm64-v8a", "armeabi-v7a"):
         return True
-    if host_arch == "arm64" and app_abi in ("x86_64", "x86"):
+    if host_arch in ("arm64", "arm") and app_abi in ("x86_64", "x86"):
         return True
     return False
 
@@ -1164,27 +1203,7 @@ def extract_fairness_sides(report: dict[str, Any]) -> tuple[dict[str, Any], dict
 
     for target, src_list in ((side_a, (runtime_a, build_a)), (side_u, (runtime_u, build_u))):
         for src in src_list:
-            for key in (
-                "host_arch",
-                "host_cpu_arch",
-                "app_abi",
-                "abi",
-                "android_api_level",
-                "api_level",
-                "sdk_int",
-                "offline_mode",
-                "offline",
-                "translated",
-                "is_translated",
-                "translator",
-                "gpu",
-                "gpu_renderer",
-                "gpu_name",
-                "gpu_adapter",
-                "gpu_device_type",
-                "hardware_gpu",
-                "is_software_gpu",
-            ):
+            for key in _FAIRNESS_SIDE_KEYS:
                 if key in src and key not in target:
                     target[key] = src[key]
 
