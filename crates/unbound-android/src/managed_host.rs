@@ -3396,6 +3396,75 @@ pub(crate) fn encode_start_player_config_binary(
     w.buf
 }
 
+/// Conservative default `System.GC.HeapHardLimitPercent` for 64-bit Android CoreCLR hosts:
+/// 25% of physical RAM yields 512 MB on 2 GB emulators, 1 GB on 4 GB devices, and 2 GB on 8 GB
+/// devices — ample headroom for mobile Unity managed heaps without Gen2 thrashing or OOMs, while
+/// bounding managed heap growth before Android's `lmkd` terminates the process (since native, GPU,
+/// texture, and shader memory share the same PSS budget).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+const DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT: u8 = 25;
+
+/// Parses `UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT` (`1..=99` decimal; `"0"`/`"off"`/`"none"`/`"false"`
+/// disables the property). Returns `(resolved_percent, invalid_override)`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn resolve_gc_heap_hard_limit_percent(override_val: Option<&str>) -> (Option<u8>, bool) {
+    let Some(raw) = override_val else {
+        return (Some(DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT), false);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (Some(DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT), true);
+    }
+    if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("false")
+    {
+        return (None, false);
+    }
+    match trimmed.parse::<u8>() {
+        Ok(pct) if (1..=99).contains(&pct) => (Some(pct), false),
+        _ => (Some(DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT), true),
+    }
+}
+
+/// Builds the `(key, value)` runtime host configuration properties passed to `coreclr_initialize`
+/// on Android (`System.GC.HeapHardLimitPercent` uses decimal notation per CoreCLR `configProperties`
+/// rules, while `DOTNET_GCHeapHardLimitPercent` still takes precedence natively if set).
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn build_coreclr_host_properties(
+    tpa_str: String,
+    managed_dir_str: &str,
+    native_search: String,
+    heap_hard_limit_percent_override: Option<&str>,
+) -> (Vec<(&'static str, String)>, bool) {
+    let (heap_limit_percent, invalid_override) =
+        resolve_gc_heap_hard_limit_percent(heap_hard_limit_percent_override);
+    let mut props = vec![
+        ("TRUSTED_PLATFORM_ASSEMBLIES", tpa_str),
+        ("APP_PATHS", managed_dir_str.to_string()),
+        ("APP_NI_PATHS", managed_dir_str.to_string()),
+        ("NATIVE_DLL_SEARCH_DIRECTORIES", native_search),
+        ("System.Globalization.Invariant", "true".to_string()),
+        (
+            "System.Globalization.PredefinedCulturesOnly",
+            "false".to_string(),
+        ),
+        // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
+        // release unused GC segments back to Android OS (`RetainVM=false`), and use
+        // balanced memory conservation (`ConserveMemory=5`) so PSS stays low without
+        // triggering Gen2 compaction storms during allocation-heavy scene loads.
+        ("System.GC.Server", "false".to_string()),
+        ("System.GC.RetainVM", "false".to_string()),
+        ("System.GC.ConserveMemory", "5".to_string()),
+        ("System.GC.HeapCount", "1".to_string()),
+    ];
+    if let Some(pct) = heap_limit_percent {
+        props.push(("System.GC.HeapHardLimitPercent", pct.to_string()));
+    }
+    (props, invalid_override)
+}
+
 #[cfg(target_os = "android")]
 mod android_coreclr {
     use super::*;
@@ -4006,34 +4075,26 @@ mod android_coreclr {
         let domain_name = CString::new("UnboundAndroid")?;
         let managed_dir_str = managed_dir.to_string_lossy().into_owned();
 
-        let keys_c = [
-            CString::new("TRUSTED_PLATFORM_ASSEMBLIES")?,
-            CString::new("APP_PATHS")?,
-            CString::new("APP_NI_PATHS")?,
-            CString::new("NATIVE_DLL_SEARCH_DIRECTORIES")?,
-            CString::new("System.Globalization.Invariant")?,
-            CString::new("System.Globalization.PredefinedCulturesOnly")?,
-            // Tune CoreCLR GC for mobile memory budgets: Workstation GC (single heap),
-            // release unused GC segments back to Android OS (`RetainVM=false`), and use
-            // balanced memory conservation (`ConserveMemory=5`) so PSS stays low without
-            // triggering Gen2 compaction storms during allocation-heavy scene loads.
-            CString::new("System.GC.Server")?,
-            CString::new("System.GC.RetainVM")?,
-            CString::new("System.GC.ConserveMemory")?,
-            CString::new("System.GC.HeapCount")?,
-        ];
-        let vals_c = [
-            CString::new(tpa_str)?,
-            CString::new(managed_dir_str.as_str())?,
-            CString::new(managed_dir_str.as_str())?,
-            CString::new(native_search)?,
-            CString::new("true")?,
-            CString::new("false")?,
-            CString::new("false")?,
-            CString::new("false")?,
-            CString::new("5")?,
-            CString::new("1")?,
-        ];
+        let heap_limit_env = std::env::var("UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT").ok();
+        let (host_props, invalid_heap_limit) = build_coreclr_host_properties(
+            tpa_str,
+            managed_dir_str.as_str(),
+            native_search,
+            heap_limit_env.as_deref(),
+        );
+        if invalid_heap_limit {
+            crate::android_log_warn(&format!(
+                "Unbound: ignoring invalid UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT={:?}; using default {}%",
+                heap_limit_env.as_deref().unwrap_or(""),
+                DEFAULT_MOBILE_GC_HEAP_HARD_LIMIT_PERCENT
+            ));
+        }
+        let mut keys_c = Vec::with_capacity(host_props.len());
+        let mut vals_c = Vec::with_capacity(host_props.len());
+        for (k, v) in host_props {
+            keys_c.push(CString::new(k)?);
+            vals_c.push(CString::new(v)?);
+        }
         let key_ptrs: Vec<*const c_char> = keys_c.iter().map(|s| s.as_ptr()).collect();
         let val_ptrs: Vec<*const c_char> = vals_c.iter().map(|s| s.as_ptr()).collect();
 
@@ -6188,5 +6249,85 @@ InputManager:
         assert!(!err_body.contains("unsupported Android native RPC method"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn coreclr_host_properties_apply_conservative_mobile_gc_bounds_and_overrides() {
+        let find_prop = |props: &[(&str, String)], key: &str| -> Option<String> {
+            props
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| v.clone())
+        };
+
+        // Default config: Workstation GC, RetainVM=false, ConserveMemory=5, HeapHardLimitPercent=25.
+        let (defaults, invalid) = build_coreclr_host_properties(
+            "/app/System.Private.CoreLib.dll".into(),
+            "/app/managed",
+            "/app/lib".into(),
+            None,
+        );
+        assert!(!invalid);
+        assert_eq!(
+            find_prop(&defaults, "System.GC.Server").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            find_prop(&defaults, "System.GC.RetainVM").as_deref(),
+            Some("false")
+        );
+        assert_eq!(
+            find_prop(&defaults, "System.GC.ConserveMemory").as_deref(),
+            Some("5")
+        );
+        assert_eq!(
+            find_prop(&defaults, "System.GC.HeapCount").as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            find_prop(&defaults, "System.GC.HeapHardLimitPercent").as_deref(),
+            Some("25")
+        );
+
+        // Explicit valid decimal override (`UNBOUND_GC_HEAP_HARD_LIMIT_PERCENT=40`).
+        let (custom, invalid) =
+            build_coreclr_host_properties("tpa".into(), "/managed", "/native".into(), Some(" 40 "));
+        assert!(!invalid);
+        assert_eq!(
+            find_prop(&custom, "System.GC.HeapHardLimitPercent").as_deref(),
+            Some("40")
+        );
+
+        // Explicit opt-out (`0`, `off`, `none`, `false`) omits `System.GC.HeapHardLimitPercent`.
+        for disable in ["0", "off", "NONE", "false"] {
+            let (disabled, invalid) = build_coreclr_host_properties(
+                "tpa".into(),
+                "/managed",
+                "/native".into(),
+                Some(disable),
+            );
+            assert!(!invalid, "disable value `{disable}` must be valid");
+            assert_eq!(
+                find_prop(&disabled, "System.GC.HeapHardLimitPercent"),
+                None,
+                "disable value `{disable}` must omit System.GC.HeapHardLimitPercent"
+            );
+        }
+
+        // Invalid or out-of-range overrides safely fall back to the conservative 25% default.
+        for bad in ["", "100", "255", "-5", "0x1E", "abc"] {
+            let (fallback, invalid) = build_coreclr_host_properties(
+                "tpa".into(),
+                "/managed",
+                "/native".into(),
+                Some(bad),
+            );
+            assert!(invalid, "invalid value `{bad}` must flag warning");
+            assert_eq!(
+                find_prop(&fallback, "System.GC.HeapHardLimitPercent").as_deref(),
+                Some("25"),
+                "invalid value `{bad}` must fall back to default 25%"
+            );
+        }
     }
 }
