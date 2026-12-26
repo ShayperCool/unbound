@@ -915,7 +915,7 @@ namespace UnityEngine.Tests
             // under RootB -> DriveRootRects must release RootC's driven rect AND clear RootC.m_DriveCamera.
             var camGo = Track(new GameObject("RevCam"));
             var cam = camGo.AddComponent<Camera>();
-            var tempCamGo = new GameObject("TempCam");
+            var tempCamGo = Track(new GameObject("TempCam"));
             var tempCam = tempCamGo.AddComponent<Camera>();
 
             var rootAGo = Track(new GameObject("RootA", typeof(RectTransform)));
@@ -1015,6 +1015,201 @@ namespace UnityEngine.Tests
             Assert.Equal(3000, draws[0].Queue);
             Assert.Equal(3001, draws[1].Queue);
             Assert.Equal(3002, draws[2].Queue);
+        }
+
+        sealed class PlaneDistanceMutatingListener : MonoBehaviour
+        {
+            public Canvas Target;
+            public float NextPlaneDistance;
+            public bool Triggered;
+
+            void OnRectTransformDimensionsChange()
+            {
+                if (Triggered || Target == null) return;
+                Triggered = true;
+                Target.planeDistance = NextPlaneDistance;
+            }
+        }
+
+        [Fact]
+        public void ReviewRegressions_DestroyedMesh_InPlaceMeshMutation_DriveReentrancy_AndCameraCache()
+        {
+            var mat = CreateUiMaterial("Rev2Mat", 3000);
+            var quad = CreateQuadMesh(1, 20f, 20f);
+            var draws = new List<FrameBuilder.DrawItem>();
+
+            // 1. P1: Destroyed Mesh on a compiled Tier 2 canvas must emit 0 draws on frame 2,
+            //    frame 3 (Tier 1 steady), and frame 4 (Tier 2 partial dirty via sibling).
+            var rootGo = Track(new GameObject("DestroyedMeshRoot", typeof(RectTransform)));
+            var rootCanvas = rootGo.AddComponent<Canvas>();
+            rootCanvas.renderMode = RenderMode.ScreenSpaceOverlay;
+
+            var victimGo = new GameObject("Victim", typeof(RectTransform), typeof(CanvasRenderer));
+            victimGo.transform.SetParent(rootGo.transform, false);
+            var victimCr = victimGo.GetComponent<CanvasRenderer>();
+            victimCr.SetMesh(quad);
+            victimCr.SetMaterial(mat, 0);
+
+            var sibGo = new GameObject("Sibling", typeof(RectTransform), typeof(CanvasRenderer));
+            sibGo.transform.SetParent(rootGo.transform, false);
+            var sibCr = sibGo.GetComponent<CanvasRenderer>();
+            sibCr.SetMesh(quad);
+            sibCr.SetMaterial(mat, 0);
+
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Equal(2, draws.Count);
+
+            // Destroy the CanvasRenderer's retained mesh directly.
+            Object.DestroyImmediate(victimCr.GetMesh(), true);
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Single(draws);
+
+            // Frame 3 (Tier 1 steady) must still emit only the sibling draw.
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Single(draws);
+
+            // Frame 4 (Tier 2 partial dirty on sibling) must still emit only the sibling draw.
+            sibCr.SetColor(new Color(0.5f, 0.7f, 0.9f, 1f));
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Single(draws);
+
+            // 2. P2: Direct in-place mutation of cr.GetMesh() updates IsMeshAllTransparent and PrepareCanvasMesh.
+            sibCr.cullTransparentMesh = true;
+            var ownedMesh = sibCr.GetMesh();
+            ownedMesh.colors32 = new[]
+            {
+                new Color32(255, 255, 255, 0),
+                new Color32(255, 255, 255, 0),
+                new Color32(255, 255, 255, 0),
+                new Color32(255, 255, 255, 0),
+            };
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Empty(draws);
+
+            ownedMesh.colors32 = new[]
+            {
+                new Color32(255, 255, 255, 255),
+                new Color32(255, 255, 255, 255),
+                new Color32(255, 255, 255, 255),
+                new Color32(255, 255, 255, 255),
+            };
+            ownedMesh.vertices = new[]
+            {
+                new Vector3(0f, 0f, 0f),
+                new Vector3(100f, 0f, 0f),
+                new Vector3(100f, 50f, 0f),
+                new Vector3(0f, 50f, 0f),
+            };
+            ownedMesh.RecalculateBounds();
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            Assert.Single(draws);
+            var preparedField = typeof(CanvasRenderer).GetField("m_PreparedMesh", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(preparedField);
+            var preparedMesh = (Mesh)preparedField.GetValue(sibCr);
+            Assert.NotNull(preparedMesh);
+            Assert.InRange(preparedMesh.bounds.size.x, 99.5f, 100.5f);
+
+            // 3. P2: DriveRootRect re-entrancy when OnRectTransformDimensionsChange mutates planeDistance.
+            var driveCamGo = Track(new GameObject("DriveReentryCam"));
+            driveCamGo.transform.position = Vector3.zero;
+            driveCamGo.transform.rotation = Quaternion.identity;
+            var driveCam = driveCamGo.AddComponent<Camera>();
+
+            var sscGo = Track(new GameObject("SscReentry", typeof(RectTransform)));
+            var ssc = sscGo.AddComponent<Canvas>();
+            ssc.renderMode = RenderMode.ScreenSpaceCamera;
+            ssc.worldCamera = driveCam;
+            ssc.planeDistance = 20f;
+            var listener = sscGo.AddComponent<PlaneDistanceMutatingListener>();
+            listener.Target = ssc;
+            listener.NextPlaneDistance = 55f;
+
+            // Change scaleFactor to force a dimensions change and fire the listener.
+            ssc.scaleFactor = 1.5f;
+            CanvasSystem.DriveRootRects();
+            Assert.True(listener.Triggered);
+            Assert.Equal(55f, ssc.planeDistance);
+            // Next DriveRootRects must NOT hit a poisoned cache; it must move the canvas to z=55.
+            CanvasSystem.DriveRootRects();
+            Assert.InRange(sscGo.transform.position.z, 54.9f, 55.1f);
+
+            // 4. P2: Tier 2 vs Tier 3 bounds parity for single destroyed material on a WorldSpace canvas.
+            var wsGo = Track(new GameObject("WsDestroyedMat", typeof(RectTransform)));
+            var wsCanvas = wsGo.AddComponent<Canvas>();
+            wsCanvas.renderMode = RenderMode.WorldSpace;
+            wsGo.transform.position = new Vector3(0f, 0f, 10f);
+
+            var liveGo = new GameObject("WsLive", typeof(RectTransform), typeof(CanvasRenderer));
+            liveGo.transform.SetParent(wsGo.transform, false);
+            var liveCr = liveGo.GetComponent<CanvasRenderer>();
+            liveCr.SetMesh(quad);
+            liveCr.SetMaterial(mat, 0);
+
+            var deadMat = CreateUiMaterial("WsDeadMat", 3001);
+            var deadMatGo = new GameObject("WsDead", typeof(RectTransform), typeof(CanvasRenderer));
+            deadMatGo.transform.SetParent(wsGo.transform, false);
+            deadMatGo.transform.localPosition = new Vector3(500f, 0f, 0f);
+            var deadMatCr = deadMatGo.GetComponent<CanvasRenderer>();
+            deadMatCr.SetMesh(quad);
+            deadMatCr.SetMaterial(deadMat, 0);
+            Object.DestroyImmediate(deadMat, true);
+
+            var camDraws = new List<FrameBuilder.DrawItem>();
+            var ctx = MakeCamCtx(driveCam);
+            CanvasSystem.Instance.CollectCameraDraws(ctx, camDraws);
+            Assert.Single(camDraws);
+            var tier3Bounds = wsCanvas.m_CachedCullBounds;
+            var tier3Distance = camDraws[0].Distance;
+
+            // Trigger Tier 2 partial dirty on liveCr and confirm identical bounds and distance.
+            liveCr.SetColor(new Color(0.8f, 0.8f, 0.8f, 1f));
+            camDraws.Clear();
+            CanvasSystem.Instance.CollectCameraDraws(ctx, camDraws);
+            Assert.Single(camDraws);
+            Assert.Equal(tier3Bounds.center, wsCanvas.m_CachedCullBounds.center);
+            Assert.Equal(tier3Bounds.size, wsCanvas.m_CachedCullBounds.size);
+            Assert.Equal(tier3Distance, camDraws[0].Distance);
+
+            // 5. P2: DrawnCameraCanvases cache survives unrelated Overlay HUD RectTransform motion.
+            var firstCamList = CanvasSystem.DrawnCameraCanvases(driveCam);
+            var hudRt = (RectTransform)sibGo.transform;
+            var camCacheMeasure = MeasureLoop(f =>
+            {
+                hudRt.anchoredPosition = new Vector2(123f + f, 45f);
+                var nextCamList = CanvasSystem.DrawnCameraCanvases(driveCam);
+                Assert.Same(firstCamList, nextCamList);
+            }, warmup: 2, iterations: 10);
+            Assert.Equal(0L, camCacheMeasure.TotalBytes);
+
+            // 6. P2: Clear() and Canvas.OnEngineDisable() drop retained cache references.
+            var alphaTex = Track(new Texture2D(2, 2));
+            sibCr.SetAlphaTexture(alphaTex);
+            sibCr.EnableRectClipping(new Rect(0, 0, 10, 10));
+            draws.Clear();
+            CanvasSystem.Instance.CollectOverlayDraws(draws);
+            sibCr.Clear();
+            Assert.Null(sibCr.m_OwningCanvas);
+            Assert.False(sibCr.m_Slot0HasAlphaTex);
+            if (sibCr.m_CanvasProperties != null)
+                Assert.False(sibCr.m_CanvasProperties.ContainsKey(s_AlphaTexId));
+
+            var nestedGo = new GameObject("NestedRef", typeof(RectTransform));
+            nestedGo.transform.SetParent(rootGo.transform, false);
+            var nestedCanvas = nestedGo.AddComponent<Canvas>();
+            Assert.Same(rootCanvas, nestedCanvas.rootCanvas);
+            nestedCanvas.enabled = false;
+            var cachedParentField = typeof(Canvas).GetField("m_CachedParentCanvas", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            var cachedRootField = typeof(Canvas).GetField("m_CachedRootCanvas", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            Assert.NotNull(cachedParentField);
+            Assert.NotNull(cachedRootField);
+            Assert.Null(cachedParentField.GetValue(nestedCanvas));
+            Assert.Null(cachedRootField.GetValue(nestedCanvas));
         }
     }
 }

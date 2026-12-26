@@ -52,7 +52,6 @@ namespace UnityEngine
         internal int m_LocalGroupVersion = 1;
         internal int m_CachedDrawStructureVer;
         internal long m_CachedDrawHierarchyRev;
-        internal int m_CachedDrawVisualVer;
         internal int m_CachedDrawGlobalVisualVer;
         internal int m_CachedDrawLocalVisualVer;
         internal float m_CachedDrawParentAlpha;
@@ -172,6 +171,12 @@ namespace UnityEngine
             m_CompiledCamBounds = null;
             m_DriveCacheValid = false;
             m_DriveCamera = null;
+            m_CachedParentCanvas = null;
+            m_CachedParentHierarchyRev = -1;
+            m_CachedParentStructureVer = -1;
+            m_CachedRootCanvas = null;
+            m_CachedRootHierarchyRev = -1;
+            m_CachedRootStructureVer = -1;
         }
 
         internal override void OnAttached()
@@ -272,7 +277,7 @@ namespace UnityEngine
                 int sVer = CanvasSystem.s_StructureVersion;
                 bool measured = Compat.CanvasRenderOrderMeasured;
                 if (canCache
-                    && m_CachedRootCanvas != null
+                    && !ReferenceEquals(m_CachedRootCanvas, null)
                     && !m_CachedRootCanvas.m_Destroyed
                     && m_CachedRootHierarchyRev == hRev
                     && m_CachedRootStructureVer == sVer
@@ -309,7 +314,7 @@ namespace UnityEngine
                 && m_CachedParentStructureVer == sVer
                 && m_CachedParentEnabled == m_Enabled
                 && m_CachedParentMeasured == measured
-                && (m_CachedParentCanvas == null || !m_CachedParentCanvas.m_Destroyed))
+                && (ReferenceEquals(m_CachedParentCanvas, null) || !m_CachedParentCanvas.m_Destroyed))
                 return m_CachedParentCanvas;
 
             Canvas found = null;
@@ -796,7 +801,7 @@ namespace UnityEngine
         {
             m_VisualVersion++;
             var owner = m_OwningCanvas;
-            if (owner != null && !owner.m_Destroyed
+            if (!ReferenceEquals(owner, null) && !owner.m_Destroyed
                 && m_OwningHierarchyRev == SceneRegistry.HierarchyRevision
                 && m_OwningStructureVer == CanvasSystem.s_StructureVersion)
             {
@@ -804,6 +809,7 @@ namespace UnityEngine
             }
             else
             {
+                m_OwningCanvas = null;
                 CanvasSystem.MarkVisualDirty();
             }
         }
@@ -1082,7 +1088,14 @@ namespace UnityEngine
                 m_AlphaTexture = null;
             }
             m_MaterialCount = 0;
+            m_PreparedRootTransform = null;
+            m_PreparedHasTransformKey = false;
+            m_PreparedHasLocalToWorld = false;
+            m_CachedCanvasMatSource = null;
+            m_CachedCanvasMatResult = null;
+            ClearCachedAlphaTextures();
             MarkRendererVisualDirty();
+            m_OwningCanvas = null;
             if (hadAlpha || s_AlphaTextureCount > 0) CanvasSystem.MarkVisualDirty();
         }
 

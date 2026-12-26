@@ -53,7 +53,6 @@ namespace Unbound.Runtime
             internal ulong SceneMask;
             internal int StructureVer = -1;
             internal long HierarchyRev = -1;
-            internal int RectVer = -1;
             internal bool Measured;
             internal int LastUseStamp;
             internal readonly List<Canvas> Canvases = new List<Canvas>();
@@ -65,7 +64,6 @@ namespace Unbound.Runtime
                 Target = null;
                 StructureVer = -1;
                 HierarchyRev = -1;
-                RectVer = -1;
                 Canvases.Clear();
             }
         }
@@ -206,13 +204,6 @@ namespace Unbound.Runtime
                 var slot = s_CameraCacheSlots[i];
                 if (slot.Used && slot.Canvases.Count > 0)
                     slot.Canvases.Remove(canvas);
-            }
-            for (int i = 0; i < s_ScreenSpaceCamCount; i++)
-            {
-                if (ReferenceEquals(s_ScreenSpaceCamEntries[i].Canvas, canvas))
-                {
-                    s_ScreenSpaceCamEntries[i] = default;
-                }
             }
             MarkRenderOrderDirty();
         }
@@ -472,6 +463,8 @@ namespace Unbound.Runtime
             bool camOrtho = false;
             float camOrthoSize = 0f;
             float camFov = 0f;
+            var mode = canvas.m_RenderMode;
+            float planeDist = canvas.m_PlaneDistance;
             if (camera == null)
             {
                 SetWorldPose(rect, new Vector3(pixels.x + pixels.width / 2f, pixels.y + pixels.height / 2f, 0f),
@@ -484,12 +477,11 @@ namespace Unbound.Runtime
                 camOrtho = camera.orthographic;
                 camOrthoSize = camera.orthographicSize;
                 camFov = camera.fieldOfView;
-                float distance = canvas.m_PlaneDistance;
                 float height = camOrtho
                     ? camOrthoSize * 2f
-                    : 2f * distance * Mathf.Tan(camFov * 0.5f * Mathf.Deg2Rad);
+                    : 2f * planeDist * Mathf.Tan(camFov * 0.5f * Mathf.Deg2Rad);
                 float unit = height / size.y;
-                SetWorldPose(rect, ct.position + ct.forward * distance, ct.rotation, unit);
+                SetWorldPose(rect, ct.position + ct.forward * planeDist, ct.rotation, unit);
             }
             bool changed = beforeAnchorMin != rect.m_AnchorMin
                 || beforeAnchorMax != rect.m_AnchorMax
@@ -501,7 +493,7 @@ namespace Unbound.Runtime
                 || beforeAnchoredPos != rect.m_AnchoredPosition;
             if (changed)
             {
-                if (canvas.m_RenderMode == RenderMode.ScreenSpaceCamera) MarkRenderOrderDirty();
+                if (mode == RenderMode.ScreenSpaceCamera) MarkRenderOrderDirty();
                 rect.MarkChanged(layoutChanged: true, deferDirty: false);
             }
             // A root update also releases the driver of canvases which have become nested.
@@ -519,13 +511,13 @@ namespace Unbound.Runtime
                         ReleaseNestedDriver(nested);
                 }
             }
-            if (!canvas.m_Destroyed)
+            if (!canvas.m_Destroyed && (ReferenceEquals(camera, null) || !camera.m_Destroyed))
             {
                 canvas.m_DriveScreenW = screenW;
                 canvas.m_DriveScreenH = screenH;
                 canvas.m_DriveScale = scale;
-                canvas.m_DrivePlaneDist = canvas.m_PlaneDistance;
-                canvas.m_DriveMode = canvas.m_RenderMode;
+                canvas.m_DrivePlaneDist = planeDist;
+                canvas.m_DriveMode = mode;
                 canvas.m_DriveCamera = camera;
                 canvas.m_DriveCamPixelRect = pixels;
                 canvas.m_DriveCamTransformVer = camTVer;
@@ -536,6 +528,11 @@ namespace Unbound.Runtime
                 canvas.m_DriveHierarchyRev = SceneRegistry.HierarchyRevision;
                 canvas.m_DriveStructureVer = s_StructureVersion;
                 canvas.m_DriveCacheValid = true;
+            }
+            else
+            {
+                canvas.m_DriveCacheValid = false;
+                canvas.m_DriveCamera = null;
             }
         }
 
@@ -604,12 +601,13 @@ namespace Unbound.Runtime
 
         internal static List<Canvas> DrawnCameraCanvases(Camera targetCamera)
         {
+            if (!ReferenceEquals(targetCamera, null) && targetCamera.m_Destroyed)
+                targetCamera = null;
             bool measured = Compat.CanvasRenderOrderMeasured;
             bool isSceneView = targetCamera != null && targetCamera.cameraType == CameraType.SceneView;
             ulong camSceneMask = targetCamera != null ? targetCamera.EffectiveSceneCullingMask : SceneConstants.GameViewObjects;
             long hierarchyRev = SceneRegistry.HierarchyRevision;
             int structureVer = s_StructureVersion;
-            int rectVer = RectTransform.s_TransformVersion;
 
             CameraCanvasCacheSlot matched = null;
             CameraCanvasCacheSlot lru = s_CameraCacheSlots[0];
@@ -629,7 +627,6 @@ namespace Unbound.Runtime
                 && matched.SceneMask == camSceneMask
                 && matched.StructureVer == structureVer
                 && matched.HierarchyRev == hierarchyRev
-                && matched.RectVer == rectVer
                 && matched.Measured == measured)
             {
                 var cachedList = matched.Canvases;
@@ -683,7 +680,6 @@ namespace Unbound.Runtime
             dstSlot.SceneMask = camSceneMask;
             dstSlot.StructureVer = structureVer;
             dstSlot.HierarchyRev = hierarchyRev;
-            dstSlot.RectVer = rectVer;
             dstSlot.Measured = measured;
             dstSlot.LastUseStamp = ++s_CameraCacheStamp;
             return list;
@@ -1004,14 +1000,14 @@ namespace Unbound.Runtime
                             && cr.m_VisualVersion == entry.CachedRendererVer
                             && entry.Transform.m_Version == entry.CachedTransformVer
                             && ReferenceEquals(cr.m_Mesh, entry.CachedMesh)
-                            && (entry.CachedMesh == null || (!entry.CachedMesh.m_Destroyed
+                            && (ReferenceEquals(entry.CachedMesh, null) || (!entry.CachedMesh.m_Destroyed
                                 && entry.CachedMesh.m_ContentVersion == entry.CachedMeshContentVer
                                 && entry.CachedMesh.m_BoundsVersion == entry.CachedMeshBoundsVer))
                             && entry.EffectiveCanvas.m_VertexColorAlwaysGammaSpace == cachedAlwaysGamma)
                         {
                             if (!cachedCulled)
                             {
-                                if (entry.CachedMesh != null) TrackWalkMesh(entry.CachedMesh);
+                                if (!ReferenceEquals(entry.CachedMesh, null)) TrackWalkMesh(entry.CachedMesh);
                                 var item = prevItems[entry.CachedDrawIndex];
                                 item.Sequence = FrameBuilder.NextSequence();
                                 entry.CachedDrawIndex = into.Count - first;
@@ -1026,7 +1022,7 @@ namespace Unbound.Runtime
                                     if (cb.HasCullBounds) EncapsulateBounds(ref s_CullBounds, ref s_HasCullBounds, cb.CullBounds);
                                 }
                             }
-                            else if (cr.m_Mesh != null && !cr.m_Cull && cr.m_MaterialCount != 0)
+                            else if (!ReferenceEquals(cr.m_Mesh, null) && !cr.m_Mesh.m_Destroyed && !cr.m_Cull && cr.m_MaterialCount != 0)
                             {
                                 TrackWalkMesh(cr.m_Mesh);
                             }
@@ -1189,7 +1185,6 @@ namespace Unbound.Runtime
                 canvas.m_CachedDrawHierarchyRev = hierarchyRev;
                 canvas.m_CachedDrawGlobalVisualVer = globalVisualVer;
                 canvas.m_CachedDrawLocalVisualVer = localVisualVer;
-                canvas.m_CachedDrawVisualVer = unchecked(globalVisualVer * 397 ^ localVisualVer);
                 canvas.m_CachedDrawParentAlpha = parentAlpha;
                 canvas.m_CachedDrawRectVer = rectVer;
                 canvas.m_CachedDrawRootTransformVer = canvasTVer;
@@ -1482,13 +1477,14 @@ namespace Unbound.Runtime
             float groupAlpha = entry.GroupAlpha;
             bool alwaysGamma = canvas.m_VertexColorAlwaysGammaSpace;
             var srcMesh = cr.m_Mesh;
+            bool meshAlive = !ReferenceEquals(srcMesh, null) && !srcMesh.m_Destroyed;
             byte gammaBit = alwaysGamma ? Canvas.CompiledEntry.FlagCachedAlwaysGamma : (byte)0;
 
             entry.CachedRendererVer = cr.m_VisualVersion;
             entry.CachedTransformVer = t.m_Version;
-            entry.CachedMesh = srcMesh;
-            entry.CachedMeshContentVer = srcMesh != null ? srcMesh.m_ContentVersion : 0;
-            entry.CachedMeshBoundsVer = srcMesh != null ? srcMesh.m_BoundsVersion : 0;
+            entry.CachedMesh = meshAlive ? srcMesh : null;
+            entry.CachedMeshContentVer = meshAlive ? srcMesh.m_ContentVersion : 0;
+            entry.CachedMeshBoundsVer = meshAlive ? srcMesh.m_BoundsVersion : 0;
             entry.CachedDrawIndex = -1;
             if (isCamera)
             {
@@ -1496,7 +1492,8 @@ namespace Unbound.Runtime
                 camBounds.HasCullBounds = false;
             }
 
-            if (cr.m_Cull || srcMesh == null || cr.m_MaterialCount == 0)
+            int matCount = cr.m_MaterialCount;
+            if (cr.m_Cull || !meshAlive || matCount == 0)
             {
                 entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
                 return;
@@ -1507,6 +1504,16 @@ namespace Unbound.Runtime
             {
                 entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
                 return;
+            }
+            Material singleHeld = null;
+            if (matCount == 1)
+            {
+                singleHeld = cr.m_Materials.Length > 0 ? cr.m_Materials[0] : null;
+                if (!ReferenceEquals(singleHeld, null) && singleHeld == null)
+                {
+                    entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
+                    return;
+                }
             }
             var color = new Color(cr.m_Color.r, cr.m_Color.g, cr.m_Color.b, alpha);
             var model = root.ToWorld;
@@ -1551,16 +1558,9 @@ namespace Unbound.Runtime
             if (tPrep != 0L) StageProfile.AddCanvasPrepTicks(System.Diagnostics.Stopwatch.GetTimestamp() - tPrep);
             ulong mesh = preparedMesh.SyncFast();
             ulong texture = cr.m_Texture != null ? TextureHandles.Of(cr.m_Texture) : 0;
-            int matCount = cr.m_MaterialCount;
             if (matCount == 1)
             {
-                var held = cr.m_Materials.Length > 0 ? cr.m_Materials[0] : null;
-                if (!ReferenceEquals(held, null) && held == null)
-                {
-                    entry.Flags = (byte)(Canvas.CompiledEntry.FlagHasCachedDraw | Canvas.CompiledEntry.FlagCachedCulled | gammaBit);
-                    return;
-                }
-                var material = held ?? DefaultMaterial;
+                var material = singleHeld ?? DefaultMaterial;
                 var drawMaterial = cr.CanvasMaterial(material);
                 Unbound.Runtime.Profiling.RenderStats.MeasureMesh(preparedMesh, 0, 1, out long tris, out long verts);
                 int queue = material.RenderQueueInternal();

@@ -11,6 +11,7 @@ namespace UnityEngine
         static readonly int s_SoftnessXProperty = Shader.PropertyToID("_UIMaskSoftnessX");
         static readonly int s_SoftnessYProperty = Shader.PropertyToID("_UIMaskSoftnessY");
         static readonly int s_TextureSampleAddProp = Shader.PropertyToID("_TextureSampleAdd");
+        static readonly int s_AlphaTexProperty = Shader.PropertyToID("_AlphaTex");
 
         static readonly object s_BoxedZero = 0;
         static readonly object s_BoxedOne = 1;
@@ -87,6 +88,23 @@ namespace UnityEngine
             m_Slot0HasAlphaTex = false;
             if (m_CanvasProperties != null && m_CanvasProperties.Remove(alphaTexProperty))
                 GfxStream.InvalidateDrawPropertyReuse();
+        }
+
+        internal void ClearCachedAlphaTextures()
+        {
+            bool removed = false;
+            m_Slot0HasAlphaTex = false;
+            if (m_CanvasProperties != null && m_CanvasProperties.Remove(s_AlphaTexProperty))
+                removed = true;
+            if (m_ExtraCanvasProperties != null)
+            {
+                for (int i = 0; i < m_ExtraCanvasProperties.Count; i++)
+                {
+                    if (m_ExtraCanvasProperties[i].Remove(s_AlphaTexProperty))
+                        removed = true;
+                }
+            }
+            if (removed) GfxStream.InvalidateDrawPropertyReuse();
         }
 
         // Renderer data wins over material properties, including when clipping is disabled.
