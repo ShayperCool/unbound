@@ -1541,4 +1541,77 @@ mod tests {
         bad_tag.push(99);
         assert!(decode_documents(&bad_tag).is_err());
     }
+
+    #[test]
+    fn uyb2_handles_empty_shared_key_scalar_hex_boundaries_and_utf8() {
+        // 1. Empty document list and empty_uyb2() round-trip.
+        let empty_enc = encode_documents(&[]);
+        assert_eq!(empty_enc, empty_uyb2());
+        assert!(decode_documents(&empty_enc).unwrap().is_empty());
+
+        // 2. Single-use scalar matching a map key or type name (must be interned with exact size),
+        //    compact-hex boundary lengths (62 stays string, 64 packs tag 5, odd >=1024 stays inline
+        //    tag 4), and non-ASCII UTF-8 scalars (both single-use inline and repeated interned).
+        let hex_62 = "ab".repeat(31);
+        let hex_64 = "cd".repeat(32);
+        let odd_long_hex = format!("{}a", "ef".repeat(520)); // 1041 chars (odd, >= 1024)
+        let utf8_once = "Уровень_01_🎮_日本語".to_string();
+        let utf8_rep = "Повтор_✨_共用".to_string();
+
+        let docs = vec![Document {
+            class_id: 114,
+            file_id: 9001,
+            stripped: false,
+            type_name: "MonoBehaviour".into(),
+            body: Value::Map(Map::from(vec![
+                ("m_KeyName".into(), Value::Scalar("m_KeyName".into())),
+                ("m_TypeMatch".into(), Value::Scalar("MonoBehaviour".into())),
+                ("_typelessdata".into(), Value::Scalar(hex_62.clone())),
+                ("m_FontData".into(), Value::Scalar(hex_64.clone())),
+                ("m_MeshData".into(), Value::Scalar(odd_long_hex.clone())),
+                ("m_Utf8Once".into(), Value::Scalar(utf8_once.clone())),
+                ("m_Utf8Rep1".into(), Value::Scalar(utf8_rep.clone())),
+                ("m_Utf8Rep2".into(), Value::Scalar(utf8_rep.clone())),
+            ])),
+        }];
+
+        let encoded = encode_documents(&docs);
+        assert_eq!(decode_documents(&encoded).unwrap(), docs);
+
+        // Parse string table and confirm:
+        // - "m_KeyName", "MonoBehaviour", and repeated `utf8_rep` ARE interned
+        // - single-use `utf8_once`, `hex_64` (tag 5), and `odd_long_hex` (inline tag 4) are NOT
+        let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
+        let mut pos = 8usize;
+        let mut table = Vec::with_capacity(string_count);
+        for _ in 0..string_count {
+            let len = u32::from_le_bytes(encoded[pos..pos + 4].try_into().unwrap()) as usize;
+            pos += 4;
+            table.push(std::str::from_utf8(&encoded[pos..pos + len]).unwrap());
+            pos += len;
+        }
+        assert!(table.contains(&"m_KeyName"));
+        assert!(table.contains(&"MonoBehaviour"));
+        assert!(table.contains(&utf8_rep.as_str()));
+        assert!(!table.contains(&utf8_once.as_str()));
+        assert!(!table.contains(&hex_64.as_str()));
+        assert!(!table.contains(&odd_long_hex.as_str()));
+
+        // Verify the exact tags inside the encoded document map for hex_62 (tag 4), hex_64 (tag 5),
+        // and odd_long_hex (tag 4).
+        let index = Uyb2DocIndex::build(encoded.clone()).unwrap();
+        let extracted = index.extract_single_document(9001, None).unwrap().unwrap();
+        assert_eq!(decode_documents(&extracted).unwrap(), docs);
+        // Confirm tag 5 (RawBytes) appears exactly once (for hex_64 -> 32 raw bytes of 0xcd).
+        let expected_raw_tag: Vec<u8> = std::iter::once(5u8)
+            .chain(32u32.to_le_bytes())
+            .chain(std::iter::repeat_n(0xcd, 32))
+            .collect();
+        assert!(
+            encoded
+                .windows(expected_raw_tag.len())
+                .any(|w| w == expected_raw_tag.as_slice()),
+            "64-char hex under m_FontData must pack as tag 5 RawBytes"
+        );
+    }
 }

@@ -345,6 +345,7 @@ fn write_umb3_attr_channel(
     out: &mut Vec<u8>,
     scratch_a: &mut Vec<u8>,
     scratch_b: &mut Vec<u8>,
+    lz4_scratch: &mut Vec<u8>,
 ) {
     let stride = comps * 4;
     if src.is_empty() || !src.len().is_multiple_of(stride) || src.len() / stride < 2 {
@@ -357,8 +358,12 @@ fn write_umb3_attr_channel(
     pack_attr_comp(src, comps, false, scratch_a);
     scratch_b.clear();
     pack_attr_comp(src, comps, true, scratch_b);
-    let lz4_a = lz4_flex::block::compress(scratch_a).len();
-    let lz4_b = lz4_flex::block::compress(scratch_b).len();
+    let max_lz4 = lz4_flex::block::get_maximum_output_size(src.len());
+    if lz4_scratch.len() < max_lz4 {
+        lz4_scratch.resize(max_lz4, 0);
+    }
+    let lz4_a = lz4_flex::block::compress_into(scratch_a, lz4_scratch).unwrap_or(usize::MAX);
+    let lz4_b = lz4_flex::block::compress_into(scratch_b, lz4_scratch).unwrap_or(usize::MAX);
     if lz4_b < lz4_a {
         out.push(ATTR_MODE_COMP_ZZSUB);
         out.extend_from_slice(&(src.len() as u32).to_le_bytes());
@@ -540,8 +545,8 @@ fn extract_meta_b64_blobs(meta_json: &[u8]) -> (Vec<u8>, Vec<MetaB64Blob>) {
                         b"deltaVertices" | b"deltaNormals" | b"deltaTangents" => 3,
                         _ => 1,
                     };
-                    template.extend_from_slice(&meta_json[copy_cursor..v_start]);
-                    if let Ok(offset) = u32::try_from(template.len()) {
+                    if let Ok(offset) = u32::try_from(template.len() + (v_start - copy_cursor)) {
+                        template.extend_from_slice(&meta_json[copy_cursor..v_start]);
                         blobs.push(MetaB64Blob {
                             template_offset: offset,
                             comps,
@@ -574,18 +579,33 @@ fn pack_umb1_to_umb3(umb1: &[u8]) -> Option<Vec<u8>> {
 
     let mut scratch_a = Vec::new();
     let mut scratch_b = Vec::new();
+    let mut lz4_scratch = Vec::new();
     for (ch, comps) in [
         (dec.positions, 3usize),
         (dec.normals, 3usize),
         (dec.tangents, 4usize),
         (dec.colors, 4usize),
     ] {
-        write_umb3_attr_channel(ch, comps, &mut out, &mut scratch_a, &mut scratch_b);
+        write_umb3_attr_channel(
+            ch,
+            comps,
+            &mut out,
+            &mut scratch_a,
+            &mut scratch_b,
+            &mut lz4_scratch,
+        );
     }
 
     out.extend_from_slice(&(dec.uvs.len() as u32).to_le_bytes());
     for uv in &dec.uvs {
-        write_umb3_attr_channel(uv, 2, &mut out, &mut scratch_a, &mut scratch_b);
+        write_umb3_attr_channel(
+            uv,
+            2,
+            &mut out,
+            &mut scratch_a,
+            &mut scratch_b,
+            &mut lz4_scratch,
+        );
     }
 
     out.extend_from_slice(&(dec.submeshes.len() as u32).to_le_bytes());
@@ -627,6 +647,7 @@ fn pack_umb1_to_umb3(umb1: &[u8]) -> Option<Vec<u8>> {
                 &mut out,
                 &mut scratch_a,
                 &mut scratch_b,
+                &mut lz4_scratch,
             );
         }
     }
@@ -2115,10 +2136,24 @@ mod tests {
         for _ in 0..128 {
             pathological_u32.push(next_u32());
         }
+        let raw_97: Vec<u8> = (0..97u8)
+            .map(|i| i.wrapping_mul(37).wrapping_add(11))
+            .collect();
+        let b64_two_pad = encode_base64_standard(&raw_97);
+        assert!(b64_two_pad.ends_with("=="));
+        assert_eq!(
+            decode_canonical_base64(b64_two_pad.as_bytes()).as_deref(),
+            Some(raw_97.as_slice())
+        );
+        let non_canon_two_pad = "AAAA".repeat(32) + "AB=="; // low 4 bits of 'B' are non-zero
+        assert!(decode_canonical_base64(non_canon_two_pad.as_bytes()).is_none());
+
         let non_canonical_meta = format!(
-            "{{\"name\":\"Escaped\\\"Quote\",\"note\":\"{}\",\"nonCanon\":\"{}\"}}",
+            "{{\"name\":\"Escaped\\\"Quote\",\"note\":\"{}\",\"twoPad\":\"{}\",\"nonCanon1\":\"{}\",\"nonCanon2\":\"{}\"}}",
             "A".repeat(140),
-            "AAAA".repeat(32) + "AAB=" // non-zero trailing padding bits -> must NOT be extracted
+            b64_two_pad,
+            "AAAA".repeat(32) + "AAB=", // non-zero trailing 2 padding bits -> must NOT be extracted
+            non_canon_two_pad,          // non-zero trailing 4 padding bits -> must NOT be extracted
         );
         let tricky = encode_binary_mesh(&BinaryMeshInput {
             positions: &rand_pos,
@@ -2192,5 +2227,77 @@ mod tests {
         bad_codec.push(99u8);
         bad_codec.extend_from_slice(&[0u8; 4]);
         assert!(decompress_v4_chunk(&bad_codec, MAX_DECOMPRESSED_MESH_BYTES, "test").is_err());
+
+        // Helper for building a minimal UMB3 prefix with 4 empty channels + 0 UVs.
+        let umb3_empty_attrs = || -> Vec<u8> {
+            let mut v = UMB3_MAGIC.to_vec();
+            for _ in 0..4 {
+                v.push(ATTR_MODE_STRIDE4);
+                v.extend_from_slice(&0u32.to_le_bytes());
+            }
+            v.extend_from_slice(&0u32.to_le_bytes()); // uv_count = 0
+            v
+        };
+
+        // 5-byte varint overflow (top bits set in 5th byte) must fail.
+        let mut overflow_varint = umb3_empty_attrs();
+        overflow_varint.extend_from_slice(&1u32.to_le_bytes()); // sm_count = 1
+        overflow_varint.push(SUBMESH_MODE_TRI_ZZ_VARINT);
+        overflow_varint.extend_from_slice(&1u32.to_le_bytes()); // idx_count = 1
+        overflow_varint.extend_from_slice(&5u32.to_le_bytes());
+        overflow_varint.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x10]);
+        assert!(unpack_umb3_to_umb1(&overflow_varint).is_err());
+
+        // Trailing bytes inside submesh varint stream must fail.
+        let mut trailing_varint = umb3_empty_attrs();
+        trailing_varint.extend_from_slice(&1u32.to_le_bytes()); // sm_count = 1
+        trailing_varint.push(SUBMESH_MODE_TRI_ZZ_VARINT);
+        trailing_varint.extend_from_slice(&1u32.to_le_bytes()); // idx_count = 1
+        trailing_varint.extend_from_slice(&2u32.to_le_bytes()); // 1 extra trailing byte
+        trailing_varint.extend_from_slice(&[0x00, 0x00]);
+        assert!(unpack_umb3_to_umb1(&trailing_varint).is_err());
+
+        // Trailing bytes after metadata section must fail.
+        let mut trailing_meta = umb3_empty_attrs();
+        trailing_meta.extend_from_slice(&0u32.to_le_bytes()); // sm_count = 0
+        trailing_meta.extend_from_slice(&2u32.to_le_bytes()); // meta_len = 2
+        trailing_meta.extend_from_slice(b"{}");
+        trailing_meta.extend_from_slice(&0u32.to_le_bytes()); // blob_count = 0
+        trailing_meta.push(0xAA); // trailing garbage
+        assert!(unpack_umb3_to_umb1(&trailing_meta).is_err());
+
+        // Non-monotonic and out-of-bounds metadata template offsets must fail.
+        for offsets in [[2u32, 1u32], [0u32, 99u32]] {
+            let mut bad_meta = umb3_empty_attrs();
+            bad_meta.extend_from_slice(&0u32.to_le_bytes()); // sm_count = 0
+            bad_meta.extend_from_slice(&4u32.to_le_bytes()); // template len = 4
+            bad_meta.extend_from_slice(b"{ab}");
+            bad_meta.extend_from_slice(&2u32.to_le_bytes()); // blob_count = 2
+            for off in offsets {
+                bad_meta.extend_from_slice(&off.to_le_bytes());
+                bad_meta.push(1u8); // comps
+                bad_meta.push(ATTR_MODE_STRIDE4);
+                bad_meta.extend_from_slice(&4u32.to_le_bytes());
+                bad_meta.extend_from_slice(&[1, 2, 3, 4]);
+            }
+            assert!(unpack_umb3_to_umb1(&bad_meta).is_err());
+        }
+
+        // ATTR_MODE_COMP_SHUF and ATTR_MODE_COMP_ZZSUB with non-stride-aligned length must fail.
+        for bad_mode in [ATTR_MODE_COMP_SHUF, ATTR_MODE_COMP_ZZSUB] {
+            let mut unaligned = UMB3_MAGIC.to_vec();
+            unaligned.push(bad_mode);
+            unaligned.extend_from_slice(&10u32.to_le_bytes()); // positions comps=3 -> stride=12
+            unaligned.extend_from_slice(&[0u8; 10]);
+            for _ in 0..3 {
+                unaligned.push(ATTR_MODE_STRIDE4);
+                unaligned.extend_from_slice(&0u32.to_le_bytes());
+            }
+            unaligned.extend_from_slice(&0u32.to_le_bytes()); // uv_count
+            unaligned.extend_from_slice(&0u32.to_le_bytes()); // sm_count
+            unaligned.extend_from_slice(&0u32.to_le_bytes()); // meta_len
+            unaligned.extend_from_slice(&0u32.to_le_bytes()); // blob_count
+            assert!(unpack_umb3_to_umb1(&unaligned).is_err());
+        }
     }
 }
