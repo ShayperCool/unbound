@@ -30,6 +30,7 @@
 	#include <unistd.h>
 #endif
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -111,11 +112,152 @@ public:
 	}
 };
 
-#if __cplusplus >= 201703L || ( defined( _MSVC_LANG ) && _MSVC_LANG >= 201703L )
-using SharedMutex = std::shared_mutex;
-#else
-using SharedMutex = std::shared_timed_mutex;
-#endif
+// Writer-preferring reader-writer lock with a lock-free atomic fast path for uncontended
+// readers and writers (avoiding libc++ std::shared_timed_mutex's internal mutex lock/unlock
+// on every FFI entry).
+class FastSharedMutex
+{
+	static constexpr uint32_t WRITER_ACTIVE = 1u << 31;
+	static constexpr uint32_t WRITER_WAITING = 1u << 30;
+	static constexpr uint32_t READER_WAITING = 1u << 29;
+	static constexpr uint32_t READER_MASK = ( 1u << 29 ) - 1u;
+
+	std::atomic<uint32_t> m_state{ 0 };
+	std::mutex m_waitMutex;
+	std::condition_variable m_readerCv;
+	std::condition_variable m_writerCv;
+	uint32_t m_waitingWriters = 0;
+	uint32_t m_waitingReaders = 0;
+
+	void lock_shared_slow()
+	{
+		std::unique_lock<std::mutex> lk( m_waitMutex );
+		++m_waitingReaders;
+		for ( ;; )
+		{
+			m_state.fetch_or( READER_WAITING, std::memory_order_acq_rel );
+			uint32_t cur = m_state.load( std::memory_order_acquire );
+			while ( ( cur & ( WRITER_ACTIVE | WRITER_WAITING ) ) == 0 )
+			{
+				uint32_t next = cur + 1u;
+				if ( m_waitingReaders == 1u )
+				{
+					next &= ~READER_WAITING;
+				}
+				if ( m_state.compare_exchange_weak( cur, next, std::memory_order_acquire, std::memory_order_relaxed ) )
+				{
+					--m_waitingReaders;
+					return;
+				}
+			}
+			m_readerCv.wait( lk );
+		}
+	}
+
+	void unlock_shared_slow()
+	{
+		std::lock_guard<std::mutex> lk( m_waitMutex );
+		m_writerCv.notify_one();
+	}
+
+	void lock_slow()
+	{
+		std::unique_lock<std::mutex> lk( m_waitMutex );
+		++m_waitingWriters;
+		m_state.fetch_or( WRITER_WAITING, std::memory_order_acq_rel );
+		for ( ;; )
+		{
+			uint32_t cur = m_state.load( std::memory_order_acquire );
+			while ( ( cur & ( WRITER_ACTIVE | READER_MASK ) ) == 0 )
+			{
+				uint32_t next = ( cur & READER_WAITING ) | WRITER_ACTIVE | ( m_waitingWriters > 1u ? WRITER_WAITING : 0u );
+				if ( m_state.compare_exchange_weak( cur, next, std::memory_order_acquire, std::memory_order_relaxed ) )
+				{
+					--m_waitingWriters;
+					return;
+				}
+			}
+			m_writerCv.wait( lk );
+		}
+	}
+
+	void unlock_slow()
+	{
+		std::unique_lock<std::mutex> lk( m_waitMutex );
+		const bool hasWaitingWriters = m_waitingWriters > 0;
+		const bool hasWaitingReaders = m_waitingReaders > 0;
+		uint32_t cur = m_state.load( std::memory_order_relaxed );
+		for ( ;; )
+		{
+			uint32_t next = cur & ~WRITER_ACTIVE;
+			if ( !hasWaitingWriters )
+			{
+				next &= ~WRITER_WAITING;
+				if ( hasWaitingReaders )
+				{
+					next &= ~READER_WAITING;
+				}
+			}
+			if ( m_state.compare_exchange_weak( cur, next, std::memory_order_release, std::memory_order_relaxed ) )
+			{
+				break;
+			}
+		}
+		if ( hasWaitingWriters )
+		{
+			m_writerCv.notify_one();
+		}
+		else if ( hasWaitingReaders )
+		{
+			m_readerCv.notify_all();
+		}
+	}
+
+public:
+	void lock_shared()
+	{
+		uint32_t cur = m_state.load( std::memory_order_relaxed );
+		while ( ( cur & ( WRITER_ACTIVE | WRITER_WAITING ) ) == 0 )
+		{
+			if ( m_state.compare_exchange_weak( cur, cur + 1u, std::memory_order_acquire, std::memory_order_relaxed ) )
+			{
+				return;
+			}
+		}
+		lock_shared_slow();
+	}
+
+	void unlock_shared()
+	{
+		const uint32_t prev = m_state.fetch_sub( 1u, std::memory_order_acq_rel );
+		if ( ( prev & READER_MASK ) == 1u && ( prev & WRITER_WAITING ) != 0 )
+		{
+			unlock_shared_slow();
+		}
+	}
+
+	void lock()
+	{
+		uint32_t expected = 0u;
+		if ( m_state.compare_exchange_strong( expected, WRITER_ACTIVE, std::memory_order_acquire, std::memory_order_relaxed ) )
+		{
+			return;
+		}
+		lock_slow();
+	}
+
+	void unlock()
+	{
+		uint32_t expected = WRITER_ACTIVE;
+		if ( m_state.compare_exchange_strong( expected, 0u, std::memory_order_release, std::memory_order_relaxed ) )
+		{
+			return;
+		}
+		unlock_slow();
+	}
+};
+
+using SharedMutex = FastSharedMutex;
 
 // Lock ordering:
 //   1. s_stateMutex (shared for concurrent queries/reads & per-scene ops; unique for global table / SDK / material mutations)
@@ -574,9 +716,277 @@ enum : PxU32
 	CcdContinuousSpeculative = 3,
 };
 
-std::unordered_set<PxRigidActor*> s_bodies;
-std::unordered_set<PxShape*> s_shapes;
-std::unordered_map<PxJoint*, PxScene*> s_joints;
+inline size_t mix_ptr_hash( uintptr_t v )
+{
+	v ^= v >> 33;
+	v *= 0xff51afd7ed558ccdULL;
+	v ^= v >> 33;
+	return static_cast<size_t>( v );
+}
+
+// Open-addressed power-of-2 pointer set avoiding per-node heap allocations and prime modulo
+// on every body_of / shape_of lookup. Sentinels: 0 = empty, 1 = tombstone.
+template <typename T>
+class FlatPtrSet
+{
+	std::vector<uintptr_t> m_slots;
+	size_t m_size = 0;
+	size_t m_used = 0;
+
+	void rehash( size_t newCap )
+	{
+		std::vector<uintptr_t> old;
+		old.swap( m_slots );
+		m_slots.assign( newCap, 0 );
+		m_size = 0;
+		m_used = 0;
+		const size_t mask = newCap - 1;
+		for ( uintptr_t key : old )
+		{
+			if ( key <= 1 ) continue;
+			size_t idx = mix_ptr_hash( key ) & mask;
+			while ( m_slots[idx] != 0 ) idx = ( idx + 1 ) & mask;
+			m_slots[idx] = key;
+			++m_size;
+			++m_used;
+		}
+	}
+
+public:
+	bool contains( const T* ptr ) const
+	{
+		if ( ptr == nullptr || m_size == 0 ) return false;
+		const uintptr_t key = reinterpret_cast<uintptr_t>( ptr );
+		if ( key <= 1 ) return false;
+		const size_t mask = m_slots.size() - 1;
+		size_t idx = mix_ptr_hash( key ) & mask;
+		for ( ;; )
+		{
+			const uintptr_t slot = m_slots[idx];
+			if ( slot == key ) return true;
+			if ( slot == 0 ) return false;
+			idx = ( idx + 1 ) & mask;
+		}
+	}
+
+	size_t count( const T* ptr ) const
+	{
+		return contains( ptr ) ? 1u : 0u;
+	}
+
+	bool empty() const
+	{
+		return m_size == 0;
+	}
+
+	void insert( T* ptr )
+	{
+		if ( ptr == nullptr ) return;
+		const uintptr_t key = reinterpret_cast<uintptr_t>( ptr );
+		if ( key <= 1 ) return;
+		if ( m_slots.empty() )
+		{
+			rehash( 64 );
+		}
+		else if ( ( m_used + 1 ) * 10 >= m_slots.size() * 7 )
+		{
+			const size_t newCap = m_size * 10 >= m_slots.size() * 5 ? m_slots.size() * 2 : m_slots.size();
+			rehash( newCap );
+		}
+		const size_t mask = m_slots.size() - 1;
+		size_t idx = mix_ptr_hash( key ) & mask;
+		size_t firstTombstone = ~size_t( 0 );
+		for ( ;; )
+		{
+			const uintptr_t slot = m_slots[idx];
+			if ( slot == key ) return;
+			if ( slot == 0 )
+			{
+				if ( firstTombstone != ~size_t( 0 ) )
+				{
+					m_slots[firstTombstone] = key;
+				}
+				else
+				{
+					m_slots[idx] = key;
+					++m_used;
+				}
+				++m_size;
+				return;
+			}
+			if ( slot == 1 && firstTombstone == ~size_t( 0 ) )
+			{
+				firstTombstone = idx;
+			}
+			idx = ( idx + 1 ) & mask;
+		}
+	}
+
+	void erase( T* ptr )
+	{
+		if ( ptr == nullptr || m_size == 0 ) return;
+		const uintptr_t key = reinterpret_cast<uintptr_t>( ptr );
+		if ( key <= 1 ) return;
+		const size_t mask = m_slots.size() - 1;
+		size_t idx = mix_ptr_hash( key ) & mask;
+		for ( ;; )
+		{
+			const uintptr_t slot = m_slots[idx];
+			if ( slot == key )
+			{
+				m_slots[idx] = 1;
+				--m_size;
+				return;
+			}
+			if ( slot == 0 ) return;
+			idx = ( idx + 1 ) & mask;
+		}
+	}
+
+	template <typename Fn>
+	void for_each( Fn&& fn ) const
+	{
+		for ( uintptr_t key : m_slots )
+		{
+			if ( key > 1 ) fn( reinterpret_cast<T*>( key ) );
+		}
+	}
+};
+
+template <typename K, typename V>
+class FlatPtrMap
+{
+	struct Entry
+	{
+		uintptr_t key = 0;
+		V value{};
+	};
+	std::vector<Entry> m_slots;
+	size_t m_size = 0;
+	size_t m_used = 0;
+
+	void rehash( size_t newCap )
+	{
+		std::vector<Entry> old;
+		old.swap( m_slots );
+		m_slots.assign( newCap, Entry{} );
+		m_size = 0;
+		m_used = 0;
+		const size_t mask = newCap - 1;
+		for ( const Entry& e : old )
+		{
+			if ( e.key <= 1 ) continue;
+			size_t idx = mix_ptr_hash( e.key ) & mask;
+			while ( m_slots[idx].key != 0 ) idx = ( idx + 1 ) & mask;
+			m_slots[idx] = e;
+			++m_size;
+			++m_used;
+		}
+	}
+
+public:
+	bool find( const K* ptr, V* outValue ) const
+	{
+		if ( ptr == nullptr || m_size == 0 ) return false;
+		const uintptr_t key = reinterpret_cast<uintptr_t>( ptr );
+		if ( key <= 1 ) return false;
+		const size_t mask = m_slots.size() - 1;
+		size_t idx = mix_ptr_hash( key ) & mask;
+		for ( ;; )
+		{
+			const uintptr_t slotKey = m_slots[idx].key;
+			if ( slotKey == key )
+			{
+				if ( outValue != nullptr ) *outValue = m_slots[idx].value;
+				return true;
+			}
+			if ( slotKey == 0 ) return false;
+			idx = ( idx + 1 ) & mask;
+		}
+	}
+
+	void insert_or_assign( K* ptr, V value )
+	{
+		if ( ptr == nullptr ) return;
+		const uintptr_t key = reinterpret_cast<uintptr_t>( ptr );
+		if ( key <= 1 ) return;
+		if ( m_slots.empty() )
+		{
+			rehash( 64 );
+		}
+		else if ( ( m_used + 1 ) * 10 >= m_slots.size() * 7 )
+		{
+			const size_t newCap = m_size * 10 >= m_slots.size() * 5 ? m_slots.size() * 2 : m_slots.size();
+			rehash( newCap );
+		}
+		const size_t mask = m_slots.size() - 1;
+		size_t idx = mix_ptr_hash( key ) & mask;
+		size_t firstTombstone = ~size_t( 0 );
+		for ( ;; )
+		{
+			const uintptr_t slotKey = m_slots[idx].key;
+			if ( slotKey == key )
+			{
+				m_slots[idx].value = value;
+				return;
+			}
+			if ( slotKey == 0 )
+			{
+				const size_t dst = firstTombstone != ~size_t( 0 ) ? firstTombstone : idx;
+				if ( firstTombstone == ~size_t( 0 ) ) ++m_used;
+				m_slots[dst].key = key;
+				m_slots[dst].value = value;
+				++m_size;
+				return;
+			}
+			if ( slotKey == 1 && firstTombstone == ~size_t( 0 ) )
+			{
+				firstTombstone = idx;
+			}
+			idx = ( idx + 1 ) & mask;
+		}
+	}
+
+	void erase( K* ptr )
+	{
+		if ( ptr == nullptr || m_size == 0 ) return;
+		const uintptr_t key = reinterpret_cast<uintptr_t>( ptr );
+		if ( key <= 1 ) return;
+		const size_t mask = m_slots.size() - 1;
+		size_t idx = mix_ptr_hash( key ) & mask;
+		for ( ;; )
+		{
+			const uintptr_t slotKey = m_slots[idx].key;
+			if ( slotKey == key )
+			{
+				m_slots[idx].key = 1;
+				m_slots[idx].value = V{};
+				--m_size;
+				return;
+			}
+			if ( slotKey == 0 ) return;
+			idx = ( idx + 1 ) & mask;
+		}
+	}
+
+	template <typename Fn>
+	void erase_if( Fn&& pred )
+	{
+		for ( Entry& e : m_slots )
+		{
+			if ( e.key > 1 && pred( reinterpret_cast<K*>( e.key ), e.value ) )
+			{
+				e.key = 1;
+				e.value = V{};
+				--m_size;
+			}
+		}
+	}
+};
+
+FlatPtrSet<PxRigidActor> s_bodies;
+FlatPtrSet<PxShape> s_shapes;
+FlatPtrMap<PxJoint, PxScene*> s_joints;
 
 ShapeInfo* info( const PxShape* shape )
 {
@@ -666,14 +1076,14 @@ void apply_ccd( PxRigidBody* body, PxU32 mode )
 PxJoint* joint_of( uint64_t id, PxScene** outScene = nullptr )
 {
 	PxJoint* joint = reinterpret_cast<PxJoint*>( static_cast<uintptr_t>( id ) );
-	auto it = s_joints.find( joint );
-	if ( it == s_joints.end() )
+	PxScene* scene = nullptr;
+	if ( !s_joints.find( joint, &scene ) )
 	{
 		return nullptr;
 	}
 	if ( outScene != nullptr )
 	{
-		*outScene = it->second;
+		*outScene = scene;
 	}
 	return joint;
 }
@@ -1364,7 +1774,7 @@ struct Vehicle
 	bool simulated = false;
 };
 
-std::unordered_set<Vehicle*> s_vehicles;
+FlatPtrSet<Vehicle> s_vehicles;
 
 Vehicle* vehicle_of( uint64_t id )
 {
@@ -1519,7 +1929,7 @@ struct Character : public PxUserControllerHitReport, public PxQueryFilterCallbac
 	}
 };
 
-std::unordered_set<Character*> s_characters;
+FlatPtrSet<Character> s_characters;
 
 bool filter_changed( const PxFilterData& before, const PxFilterData& after )
 {
@@ -1564,14 +1974,16 @@ void release_character( Character* c )
 
 void release_controllers( World* world )
 {
-	for ( auto it = s_characters.begin(); it != s_characters.end(); )
-	{
-		Character* c = *it;
-		++it;
+	std::vector<Character*> toRelease;
+	s_characters.for_each( [world, &toRelease]( Character* c ) {
 		if ( c->world == world )
 		{
-			release_character( c );
+			toRelease.push_back( c );
 		}
+	} );
+	for ( Character* c : toRelease )
+	{
+		release_character( c );
 	}
 	if ( world->controllers != nullptr )
 	{
@@ -1737,18 +2149,14 @@ UA3_API void ua3_world_destroy( uint32_t id )
 			world->wheelQuery->release();
 			world->wheelQuery = nullptr;
 		}
-		for ( auto it = s_joints.begin(); it != s_joints.end(); )
-		{
-			if ( it->second == world->scene )
+		s_joints.erase_if( [world]( PxJoint* joint, PxScene* scene ) {
+			if ( scene == world->scene )
 			{
-				it->first->release();
-				it = s_joints.erase( it );
+				joint->release();
+				return true;
 			}
-			else
-			{
-				++it;
-			}
-		}
+			return false;
+		} );
 		PxU32 count = world->scene->getNbActors( PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC );
 		std::vector<PxActor*> actors( count );
 		world->scene->getActors( PxActorTypeFlag::eRIGID_STATIC | PxActorTypeFlag::eRIGID_DYNAMIC, actors.data(), count );
@@ -4695,7 +5103,7 @@ UA3_API uint64_t ua3_joint_create( uint32_t id, int kind, uint64_t body0, ua3_ve
 		return 0;
 	}
 	joint->setConstraintFlag( PxConstraintFlag::eDRIVE_LIMITS_ARE_FORCES, true );
-	s_joints[joint] = world->scene;
+	s_joints.insert_or_assign( joint, world->scene );
 	return pack( joint );
 }
 
