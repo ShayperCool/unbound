@@ -90,6 +90,9 @@ pub struct RendererBvh {
     /// Reusable build scratch buffers.
     build_slots: Vec<u32>,
     build_stack: Vec<(u32, usize, usize)>,
+    /// Reusable deferred-refit scratch buffers (always zeroed `dirty_refit_bits`).
+    dirty_refit_leaves: Vec<u32>,
+    dirty_refit_bits: Vec<u64>,
 
     /// True whenever structural add/remove/compact or heavy churn requires a full rebuild.
     pub dirty_structure: bool,
@@ -240,20 +243,39 @@ pub fn is_empty_extents(ex: f32, ey: f32, ez: f32) -> bool {
 impl RendererBvh {
     pub fn clear(&mut self) {
         self.nodes.clear();
+        self.nodes.shrink_to_fit();
         self.node_parent.clear();
+        self.node_parent.shrink_to_fit();
         self.leaf_slots.clear();
+        self.leaf_slots.shrink_to_fit();
         self.leaf_cx.clear();
+        self.leaf_cx.shrink_to_fit();
         self.leaf_cy.clear();
+        self.leaf_cy.shrink_to_fit();
         self.leaf_cz.clear();
+        self.leaf_cz.shrink_to_fit();
         self.leaf_ex.clear();
+        self.leaf_ex.shrink_to_fit();
         self.leaf_ey.clear();
+        self.leaf_ey.shrink_to_fit();
         self.leaf_ez.clear();
+        self.leaf_ez.shrink_to_fit();
         self.empty_slots.clear();
+        self.empty_slots.shrink_to_fit();
         self.non_finite_slots.clear();
+        self.non_finite_slots.shrink_to_fit();
         self.slot_to_leaf_pos.clear();
+        self.slot_to_leaf_pos.shrink_to_fit();
         self.slot_to_leaf_node.clear();
+        self.slot_to_leaf_node.shrink_to_fit();
         self.build_slots.clear();
+        self.build_slots.shrink_to_fit();
         self.build_stack.clear();
+        self.build_stack.shrink_to_fit();
+        self.dirty_refit_leaves.clear();
+        self.dirty_refit_leaves.shrink_to_fit();
+        self.dirty_refit_bits.clear();
+        self.dirty_refit_bits.shrink_to_fit();
         self.dirty_structure = true;
         self.refit_count = 0;
         self.finite_count = 0;
@@ -385,23 +407,254 @@ impl RendererBvh {
             merged.expand_box(l.cx, l.cy, l.cz, l.ex, l.ey, l.ez);
             merged.expand_box(r.cx, r.cy, r.cz, r.ex, r.ey, r.ez);
             let (pc, pe) = merged.to_center_extents();
+            let new_layer = l.layer_mask | r.layer_mask;
+            let new_shadow = l.shadow_mode_mask | r.shadow_mode_mask;
+            let new_dyn_shadow = l.dynamic_shadow_mode_mask | r.dynamic_shadow_mode_mask;
             let pnode = &mut self.nodes[parent_idx];
+            let changed = pnode.cx.to_bits() != pc[0].to_bits()
+                || pnode.cy.to_bits() != pc[1].to_bits()
+                || pnode.cz.to_bits() != pc[2].to_bits()
+                || pnode.ex.to_bits() != pe[0].to_bits()
+                || pnode.ey.to_bits() != pe[1].to_bits()
+                || pnode.ez.to_bits() != pe[2].to_bits()
+                || pnode.layer_mask != new_layer
+                || pnode.shadow_mode_mask != new_shadow
+                || pnode.dynamic_shadow_mode_mask != new_dyn_shadow;
+            if !changed {
+                break;
+            }
             pnode.cx = pc[0];
             pnode.cy = pc[1];
             pnode.cz = pc[2];
             pnode.ex = pe[0];
             pnode.ey = pe[1];
             pnode.ez = pe[2];
-            pnode.layer_mask = l.layer_mask | r.layer_mask;
-            pnode.shadow_mode_mask = l.shadow_mode_mask | r.shadow_mode_mask;
-            pnode.dynamic_shadow_mode_mask =
-                l.dynamic_shadow_mode_mask | r.dynamic_shadow_mode_mask;
+            pnode.layer_mask = new_layer;
+            pnode.shadow_mode_mask = new_shadow;
+            pnode.dynamic_shadow_mode_mask = new_dyn_shadow;
             cur = parent_idx;
         }
 
         self.refit_count += 1;
         if self.refit_count > (self.finite_count / 4).max(256) {
             self.dirty_structure = true;
+        }
+    }
+
+    /// Updates a moved slot's leaf bounds and queues its leaf node for deduplicated bottom-up
+    /// refitting via [`flush_dirty_refits`], avoiding redundant root walks when many transforms
+    /// move in the same frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_slot_bounds_deferred(
+        &mut self,
+        slot: u32,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        ex: f32,
+        ey: f32,
+        ez: f32,
+        layer: u8,
+        shadow_mode: u8,
+        is_lightmapped: bool,
+    ) {
+        if self.dirty_structure || self.nodes.is_empty() {
+            return;
+        }
+        let s = slot as usize;
+        if s >= self.slot_to_leaf_pos.len() {
+            self.dirty_structure = true;
+            return;
+        }
+        let pos = self.slot_to_leaf_pos[s];
+        let finite = is_finite_bounds(cx, cy, cz, ex, ey, ez);
+        let empty = finite && is_empty_extents(ex, ey, ez);
+        let wants_bvh = finite && !empty;
+
+        if pos == POS_EXCLUDED {
+            return;
+        }
+        if pos == POS_EMPTY {
+            if !empty {
+                self.dirty_structure = true;
+            }
+            return;
+        }
+        if pos == POS_NON_FINITE {
+            if finite {
+                self.dirty_structure = true;
+            }
+            return;
+        }
+        if !wants_bvh {
+            self.dirty_structure = true;
+            return;
+        }
+
+        let p = pos as usize;
+        self.leaf_cx[p] = cx;
+        self.leaf_cy[p] = cy;
+        self.leaf_cz[p] = cz;
+        self.leaf_ex[p] = ex;
+        self.leaf_ey[p] = ey;
+        self.leaf_ez[p] = ez;
+
+        let leaf_idx = self.slot_to_leaf_node[s] as usize;
+        let leaf = &mut self.nodes[leaf_idx];
+        let layer_bit = 1u32 << (layer & 31);
+        let shadow_bit = 1u8 << (shadow_mode & 3);
+        let dyn_shadow_bit = if is_lightmapped { 0 } else { shadow_bit };
+        let meta_expanded = (leaf.layer_mask & layer_bit) == 0
+            || (leaf.shadow_mode_mask & shadow_bit) == 0
+            || (leaf.dynamic_shadow_mode_mask & dyn_shadow_bit) != dyn_shadow_bit;
+        let ax = ex.abs();
+        let ay = ey.abs();
+        let az = ez.abs();
+        let fits_x = (cx - ax) >= (leaf.cx - leaf.ex) && (cx + ax) <= (leaf.cx + leaf.ex);
+        let fits_y = (cy - ay) >= (leaf.cy - leaf.ey) && (cy + ay) <= (leaf.cy + leaf.ey);
+        let fits_z = (cz - az) >= (leaf.cz - leaf.ez) && (cz + az) <= (leaf.cz + leaf.ez);
+        if fits_x && fits_y && fits_z && !meta_expanded {
+            return;
+        }
+
+        leaf.layer_mask |= layer_bit;
+        leaf.shadow_mode_mask |= shadow_bit;
+        leaf.dynamic_shadow_mode_mask |= dyn_shadow_bit;
+
+        self.refit_count += 1;
+        if self.refit_count > (self.finite_count / 4).max(256) {
+            self.dirty_structure = true;
+            return;
+        }
+
+        let words = self.nodes.len().div_ceil(64);
+        if self.dirty_refit_bits.len() < words {
+            self.dirty_refit_bits.resize(words, 0);
+        }
+        let w = leaf_idx >> 6;
+        let bit = 1u64 << (leaf_idx & 63);
+        if (self.dirty_refit_bits[w] & bit) == 0 {
+            self.dirty_refit_bits[w] |= bit;
+            self.dirty_refit_leaves.push(leaf_idx as u32);
+        }
+    }
+
+    /// Flushes all queued deferred leaf refits bottom-up, recomputing each affected leaf and
+    /// internal ancestor node at most once (exploiting pre-order `node_parent[c] < c`).
+    pub fn flush_dirty_refits(&mut self) {
+        if self.dirty_refit_leaves.is_empty() {
+            return;
+        }
+        if self.dirty_structure || self.nodes.is_empty() {
+            for &leaf_u32 in &self.dirty_refit_leaves {
+                let idx = leaf_u32 as usize;
+                let w = idx >> 6;
+                if w < self.dirty_refit_bits.len() {
+                    self.dirty_refit_bits[w] = 0;
+                }
+            }
+            self.dirty_refit_leaves.clear();
+            return;
+        }
+
+        let mut max_word = 0usize;
+        let mut any_parent = false;
+        for i in 0..self.dirty_refit_leaves.len() {
+            let leaf_idx = self.dirty_refit_leaves[i] as usize;
+            self.dirty_refit_bits[leaf_idx >> 6] &= !(1u64 << (leaf_idx & 63));
+            let start = self.nodes[leaf_idx].first as usize;
+            let end = start + self.nodes[leaf_idx].count as usize;
+            let mut aabb = Aabb::empty();
+            for j in start..end {
+                aabb.expand_box(
+                    self.leaf_cx[j],
+                    self.leaf_cy[j],
+                    self.leaf_cz[j],
+                    self.leaf_ex[j],
+                    self.leaf_ey[j],
+                    self.leaf_ez[j],
+                );
+            }
+            let (nc, ne) = aabb.to_center_extents();
+            let leaf = &mut self.nodes[leaf_idx];
+            leaf.cx = nc[0];
+            leaf.cy = nc[1];
+            leaf.cz = nc[2];
+            leaf.ex = ne[0];
+            leaf.ey = ne[1];
+            leaf.ez = ne[2];
+
+            if leaf_idx != 0 {
+                let parent_idx = self.node_parent[leaf_idx] as usize;
+                let pw = parent_idx >> 6;
+                self.dirty_refit_bits[pw] |= 1u64 << (parent_idx & 63);
+                if pw > max_word {
+                    max_word = pw;
+                }
+                any_parent = true;
+            }
+        }
+        self.dirty_refit_leaves.clear();
+
+        if !any_parent {
+            return;
+        }
+
+        // Sweep internal ancestors in strictly descending index order (parent_idx < child_idx
+        // in pre-order BVH layout, so every child is finalized before its parent).
+        for w in (0..=max_word).rev() {
+            let mut word = self.dirty_refit_bits[w];
+            if word == 0 {
+                continue;
+            }
+            self.dirty_refit_bits[w] = 0;
+            while word != 0 {
+                let bit = 63 - word.leading_zeros() as usize;
+                word &= !(1u64 << bit);
+                let node_idx = (w << 6) + bit;
+                let left_idx = self.nodes[node_idx].first as usize;
+                let right_idx = left_idx + 1;
+                let l = self.nodes[left_idx];
+                let r = self.nodes[right_idx];
+                let mut merged = Aabb::empty();
+                merged.expand_box(l.cx, l.cy, l.cz, l.ex, l.ey, l.ez);
+                merged.expand_box(r.cx, r.cy, r.cz, r.ex, r.ey, r.ez);
+                let (pc, pe) = merged.to_center_extents();
+                let new_layer = l.layer_mask | r.layer_mask;
+                let new_shadow = l.shadow_mode_mask | r.shadow_mode_mask;
+                let new_dyn_shadow = l.dynamic_shadow_mode_mask | r.dynamic_shadow_mode_mask;
+                let pnode = &mut self.nodes[node_idx];
+                let changed = pnode.cx.to_bits() != pc[0].to_bits()
+                    || pnode.cy.to_bits() != pc[1].to_bits()
+                    || pnode.cz.to_bits() != pc[2].to_bits()
+                    || pnode.ex.to_bits() != pe[0].to_bits()
+                    || pnode.ey.to_bits() != pe[1].to_bits()
+                    || pnode.ez.to_bits() != pe[2].to_bits()
+                    || pnode.layer_mask != new_layer
+                    || pnode.shadow_mode_mask != new_shadow
+                    || pnode.dynamic_shadow_mode_mask != new_dyn_shadow;
+                if changed {
+                    pnode.cx = pc[0];
+                    pnode.cy = pc[1];
+                    pnode.cz = pc[2];
+                    pnode.ex = pe[0];
+                    pnode.ey = pe[1];
+                    pnode.ez = pe[2];
+                    pnode.layer_mask = new_layer;
+                    pnode.shadow_mode_mask = new_shadow;
+                    pnode.dynamic_shadow_mode_mask = new_dyn_shadow;
+                    if node_idx != 0 {
+                        let parent_idx = self.node_parent[node_idx] as usize;
+                        let pw = parent_idx >> 6;
+                        let pbit = 1u64 << (parent_idx & 63);
+                        if pw == w {
+                            word |= pbit;
+                        } else {
+                            self.dirty_refit_bits[pw] |= pbit;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -475,6 +728,13 @@ impl RendererBvh {
         self.non_finite_slots.clear();
         self.build_slots.clear();
         self.build_stack.clear();
+        for &leaf_u32 in &self.dirty_refit_leaves {
+            let w = (leaf_u32 as usize) >> 6;
+            if w < self.dirty_refit_bits.len() {
+                self.dirty_refit_bits[w] = 0;
+            }
+        }
+        self.dirty_refit_leaves.clear();
         self.refit_count = 0;
 
         self.slot_to_leaf_pos.clear();

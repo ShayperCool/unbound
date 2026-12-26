@@ -109,6 +109,55 @@ impl<const N: usize> PlaneSet<N> {
     fn test_bvh_node(&self, node: &BvhNode, active_mask: u32) -> Option<u32> {
         let mut next_mask = active_mask;
         let mut m = active_mask;
+
+        #[cfg(target_arch = "aarch64")]
+        if N >= 4 && (m & 0xF) == 0xF {
+            use std::arch::aarch64::*;
+            // SAFETY: NEON is baseline on aarch64 and `N >= 4` guarantees planes 0..4 exist.
+            // Uses explicit non-FMA `vmulq_f32` + `vaddq_f32` for exact IEEE-754 parity.
+            unsafe {
+                let cx = vdupq_n_f32(node.cx);
+                let cy = vdupq_n_f32(node.cy);
+                let cz = vdupq_n_f32(node.cz);
+                let ex = vdupq_n_f32(node.ex);
+                let ey = vdupq_n_f32(node.ey);
+                let ez = vdupq_n_f32(node.ez);
+                let zero = vdupq_n_f32(0.0);
+                let lane_bits: [u32; 4] = [1, 2, 4, 8];
+                let vbits = vld1q_u32(lane_bits.as_ptr());
+
+                let mut base = 0usize;
+                while base + 4 <= N && ((m >> base) & 0xF) == 0xF {
+                    let dist = vaddq_f32(
+                        vaddq_f32(
+                            vaddq_f32(
+                                vmulq_f32(vld1q_f32(self.nx.as_ptr().add(base)), cx),
+                                vmulq_f32(vld1q_f32(self.ny.as_ptr().add(base)), cy),
+                            ),
+                            vmulq_f32(vld1q_f32(self.nz.as_ptr().add(base)), cz),
+                        ),
+                        vld1q_f32(self.d.as_ptr().add(base)),
+                    );
+                    let radius = vaddq_f32(
+                        vaddq_f32(
+                            vmulq_f32(vld1q_f32(self.ax.as_ptr().add(base)), ex),
+                            vmulq_f32(vld1q_f32(self.ay.as_ptr().add(base)), ey),
+                        ),
+                        vmulq_f32(vld1q_f32(self.az.as_ptr().add(base)), ez),
+                    );
+                    let outside = vcltq_f32(vaddq_f32(dist, radius), zero);
+                    if vmaxvq_u32(outside) != 0 {
+                        return None;
+                    }
+                    let inside = vcgeq_f32(vsubq_f32(dist, radius), zero);
+                    let inside_bits = vaddvq_u32(vandq_u32(inside, vbits));
+                    next_mask &= !(inside_bits << base);
+                    m &= !(0xFu32 << base);
+                    base += 4;
+                }
+            }
+        }
+
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
@@ -233,9 +282,15 @@ impl<const N: usize> PlaneSet<N> {
 
         #[cfg(target_arch = "aarch64")]
         {
+            if len == 8 {
+                // SAFETY: NEON is baseline on aarch64 and `len == 8`.
+                return unsafe {
+                    self.test_leaf_neon_8(cx, cy, cz, ex, ey, ez, active_mask, use_plus_zero_cmp)
+                };
+            }
             if len >= 4 {
                 // SAFETY: NEON is baseline on aarch64 and `len >= 4`.
-                let lo = unsafe {
+                let mut mask = unsafe {
                     self.test_leaf_neon_4(
                         &cx[0..4],
                         &cy[0..4],
@@ -247,22 +302,6 @@ impl<const N: usize> PlaneSet<N> {
                         use_plus_zero_cmp,
                     )
                 };
-                if len == 8 {
-                    let hi = unsafe {
-                        self.test_leaf_neon_4(
-                            &cx[4..8],
-                            &cy[4..8],
-                            &cz[4..8],
-                            &ex[4..8],
-                            &ey[4..8],
-                            &ez[4..8],
-                            active_mask,
-                            use_plus_zero_cmp,
-                        )
-                    };
-                    return lo | (hi << 4);
-                }
-                let mut mask = lo;
                 for lane in 4..len {
                     if self.test_lane_scalar(
                         cx[lane],
@@ -501,16 +540,103 @@ impl<const N: usize> PlaneSet<N> {
                     vcltq_f32(dist, vnegq_f32(radius))
                 };
                 outside_mask = vorrq_u32(outside_mask, cmp);
-            }
-            let mut lanes = [0u32; 4];
-            vst1q_u32(lanes.as_mut_ptr(), outside_mask);
-            let mut surviving = 0u32;
-            for k in 0..4 {
-                if lanes[k] == 0 {
-                    surviving |= 1u32 << k;
+                if vminvq_u32(outside_mask) != 0 {
+                    return 0;
                 }
             }
-            surviving
+            let bits: [u32; 4] = [1, 2, 4, 8];
+            let vbits = vld1q_u32(bits.as_ptr());
+            vaddvq_u32(vbicq_u32(vbits, outside_mask))
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn test_leaf_neon_8(
+        &self,
+        cx: &[f32],
+        cy: &[f32],
+        cz: &[f32],
+        ex: &[f32],
+        ey: &[f32],
+        ez: &[f32],
+        active_mask: u32,
+        use_plus_zero_cmp: bool,
+    ) -> u32 {
+        use std::arch::aarch64::*;
+        unsafe {
+            let vcx0 = vld1q_f32(cx.as_ptr());
+            let vcy0 = vld1q_f32(cy.as_ptr());
+            let vcz0 = vld1q_f32(cz.as_ptr());
+            let vex0 = vld1q_f32(ex.as_ptr());
+            let vey0 = vld1q_f32(ey.as_ptr());
+            let vez0 = vld1q_f32(ez.as_ptr());
+            let vcx1 = vld1q_f32(cx.as_ptr().add(4));
+            let vcy1 = vld1q_f32(cy.as_ptr().add(4));
+            let vcz1 = vld1q_f32(cz.as_ptr().add(4));
+            let vex1 = vld1q_f32(ex.as_ptr().add(4));
+            let vey1 = vld1q_f32(ey.as_ptr().add(4));
+            let vez1 = vld1q_f32(ez.as_ptr().add(4));
+            let zero = vdupq_n_f32(0.0);
+            let mut out0 = vdupq_n_u32(0);
+            let mut out1 = vdupq_n_u32(0);
+            let mut m = active_mask;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let nx = vdupq_n_f32(self.nx[i]);
+                let ny = vdupq_n_f32(self.ny[i]);
+                let nz = vdupq_n_f32(self.nz[i]);
+                let d = vdupq_n_f32(self.d[i]);
+                let ax = vdupq_n_f32(self.ax[i]);
+                let ay = vdupq_n_f32(self.ay[i]);
+                let az = vdupq_n_f32(self.az[i]);
+
+                let dist0 = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vmulq_f32(nx, vcx0), vmulq_f32(ny, vcy0)),
+                        vmulq_f32(nz, vcz0),
+                    ),
+                    d,
+                );
+                let rad0 = vaddq_f32(
+                    vaddq_f32(vmulq_f32(ax, vex0), vmulq_f32(ay, vey0)),
+                    vmulq_f32(az, vez0),
+                );
+                let dist1 = vaddq_f32(
+                    vaddq_f32(
+                        vaddq_f32(vmulq_f32(nx, vcx1), vmulq_f32(ny, vcy1)),
+                        vmulq_f32(nz, vcz1),
+                    ),
+                    d,
+                );
+                let rad1 = vaddq_f32(
+                    vaddq_f32(vmulq_f32(ax, vex1), vmulq_f32(ay, vey1)),
+                    vmulq_f32(az, vez1),
+                );
+                let (cmp0, cmp1) = if use_plus_zero_cmp {
+                    (
+                        vcltq_f32(vaddq_f32(dist0, rad0), zero),
+                        vcltq_f32(vaddq_f32(dist1, rad1), zero),
+                    )
+                } else {
+                    (
+                        vcltq_f32(dist0, vnegq_f32(rad0)),
+                        vcltq_f32(dist1, vnegq_f32(rad1)),
+                    )
+                };
+                out0 = vorrq_u32(out0, cmp0);
+                out1 = vorrq_u32(out1, cmp1);
+                if vminvq_u32(vandq_u32(out0, out1)) != 0 {
+                    return 0;
+                }
+            }
+            let bits0: [u32; 4] = [1, 2, 4, 8];
+            let bits1: [u32; 4] = [16, 32, 64, 128];
+            let lo = vaddvq_u32(vbicq_u32(vld1q_u32(bits0.as_ptr()), out0));
+            let hi = vaddvq_u32(vbicq_u32(vld1q_u32(bits1.as_ptr()), out1));
+            lo | hi
         }
     }
 }
@@ -622,6 +748,10 @@ pub fn cull_camera_srp(
         }
     }
 
+    let check_scene_mask = scene_mask != u64::MAX || rw.renderers.has_custom_scene_mask;
+    let has_lods = rw.lod_groups.has_any();
+    let check_shadows_only = rw.renderers.has_shadows_only;
+
     let use_bvh = params.force_brute_force == 0 && rw.renderers.bvh.is_built();
     if !use_bvh {
         // Linear SoA path (small scenes <= 512 renderers, or brute-force control).
@@ -636,17 +766,19 @@ pub fn cull_camera_srp(
                 continue;
             }
             if (mask & (1u32 << rw.renderers.layers[s])) == 0
-                || (rw.renderers.scene_culling_masks[s] & scene_mask) == 0
+                || (check_scene_mask && (rw.renderers.scene_culling_masks[s] & scene_mask) == 0)
             {
                 continue;
             }
-            if !rw.lod_groups.renderer_passes_lod(
-                rw.renderers.lod_group_slots[s],
-                rw.renderers.lod_level_masks[s],
-                &params.lod,
-                cull_pass,
-                transform_measured,
-            ) {
+            if has_lods
+                && !rw.lod_groups.renderer_passes_lod(
+                    rw.renderers.lod_group_slots[s],
+                    rw.renderers.lod_level_masks[s],
+                    &params.lod,
+                    cull_pass,
+                    transform_measured,
+                )
+            {
                 continue;
             }
             let in_view = planes.inside_srp_scalar(
@@ -666,7 +798,8 @@ pub fn cull_camera_srp(
             counts.visible_count += 1;
             if mark_visible
                 && in_view
-                && rw.renderers.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY
+                && (!check_shadows_only
+                    || rw.renderers.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY)
             {
                 rw.renderers.rendered_frames[s] = frame_count;
                 if (f & RENDERER_FLAG_VISIBLE) == 0 {
@@ -684,7 +817,10 @@ pub fn cull_camera_srp(
     // BVH + SIMD path: collect into reusable bitset, then extract in ascending insertion order.
     let words = slot_count.div_ceil(64);
     ensure_bitset(&mut rw.renderers.visible_bits, slot_count);
-    ensure_bitset(&mut rw.renderers.in_view_bits, slot_count);
+    let has_untrusted = !rw.renderers.untrusted_camera_slots.is_empty();
+    if mark_visible && has_untrusted {
+        ensure_bitset(&mut rw.renderers.in_view_bits, slot_count);
+    }
     let all_planes_mask = if planes.count >= 32 {
         u32::MAX
     } else {
@@ -699,6 +835,7 @@ pub fn cull_camera_srp(
 
     let r = &mut rw.renderers;
     let lods = &mut rw.lod_groups;
+    let track_in_view = mark_visible && has_untrusted;
     while let Some((node_idx_u32, active_planes)) = r.bvh_stack.pop() {
         let node_idx = node_idx_u32 as usize;
         let node = r.bvh.nodes[node_idx];
@@ -725,26 +862,43 @@ pub fn cull_camera_srp(
                 next_planes,
                 false,
             );
-            while hit_mask != 0 {
-                let lane = hit_mask.trailing_zeros() as usize;
-                hit_mask &= hit_mask - 1;
-                let s = r.bvh.leaf_slots[start + lane] as usize;
-                if (mask & (1u32 << r.layers[s])) == 0
-                    || (r.scene_culling_masks[s] & scene_mask) == 0
-                {
-                    continue;
+            let check_layer = (node.layer_mask & !mask) != 0;
+            if !check_layer && !check_scene_mask && !has_lods {
+                while hit_mask != 0 {
+                    let lane = hit_mask.trailing_zeros() as usize;
+                    hit_mask &= hit_mask - 1;
+                    let s = r.bvh.leaf_slots[start + lane] as usize;
+                    set_bit(&mut r.visible_bits, s);
+                    if track_in_view {
+                        set_bit(&mut r.in_view_bits, s);
+                    }
                 }
-                if !lods.renderer_passes_lod(
-                    r.lod_group_slots[s],
-                    r.lod_level_masks[s],
-                    &params.lod,
-                    cull_pass,
-                    transform_measured,
-                ) {
-                    continue;
+            } else {
+                while hit_mask != 0 {
+                    let lane = hit_mask.trailing_zeros() as usize;
+                    hit_mask &= hit_mask - 1;
+                    let s = r.bvh.leaf_slots[start + lane] as usize;
+                    if (check_layer && (mask & (1u32 << r.layers[s])) == 0)
+                        || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
+                    {
+                        continue;
+                    }
+                    if has_lods
+                        && !lods.renderer_passes_lod(
+                            r.lod_group_slots[s],
+                            r.lod_level_masks[s],
+                            &params.lod,
+                            cull_pass,
+                            transform_measured,
+                        )
+                    {
+                        continue;
+                    }
+                    set_bit(&mut r.visible_bits, s);
+                    if track_in_view {
+                        set_bit(&mut r.in_view_bits, s);
+                    }
                 }
-                set_bit(&mut r.visible_bits, s);
-                set_bit(&mut r.in_view_bits, s);
             }
         }
     }
@@ -764,16 +918,20 @@ pub fn cull_camera_srp(
         {
             continue;
         }
-        if (mask & (1u32 << r.layers[s])) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
+        if (mask & (1u32 << r.layers[s])) == 0
+            || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
+        {
             continue;
         }
-        if !lods.renderer_passes_lod(
-            r.lod_group_slots[s],
-            r.lod_level_masks[s],
-            &params.lod,
-            cull_pass,
-            transform_measured,
-        ) {
+        if has_lods
+            && !lods.renderer_passes_lod(
+                r.lod_group_slots[s],
+                r.lod_level_masks[s],
+                &params.lod,
+                cull_pass,
+                transform_measured,
+            )
+        {
             continue;
         }
         if planes.inside_srp_scalar(
@@ -785,7 +943,9 @@ pub fn cull_camera_srp(
             r.world_ez[s],
         ) {
             set_bit(&mut r.visible_bits, s);
-            set_bit(&mut r.in_view_bits, s);
+            if track_in_view {
+                set_bit(&mut r.in_view_bits, s);
+            }
         }
     }
 
@@ -801,16 +961,20 @@ pub fn cull_camera_srp(
         {
             continue;
         }
-        if (mask & (1u32 << r.layers[s])) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
+        if (mask & (1u32 << r.layers[s])) == 0
+            || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
+        {
             continue;
         }
-        if !lods.renderer_passes_lod(
-            r.lod_group_slots[s],
-            r.lod_level_masks[s],
-            &params.lod,
-            cull_pass,
-            transform_measured,
-        ) {
+        if has_lods
+            && !lods.renderer_passes_lod(
+                r.lod_group_slots[s],
+                r.lod_level_masks[s],
+                &params.lod,
+                cull_pass,
+                transform_measured,
+            )
+        {
             continue;
         }
         set_bit(&mut r.visible_bits, s);
@@ -821,6 +985,11 @@ pub fn cull_camera_srp(
     let new_cap = out_newly_visible.len();
     for w in 0..words {
         let mut word = r.visible_bits[w];
+        let in_view_word = if track_in_view {
+            r.in_view_bits[w]
+        } else {
+            word
+        };
         let base = w * 64;
         while word != 0 {
             let bit = word.trailing_zeros() as usize;
@@ -831,8 +1000,8 @@ pub fn cull_camera_srp(
             }
             counts.visible_count += 1;
             if mark_visible
-                && (r.in_view_bits[w] & (1u64 << bit)) != 0
-                && r.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY
+                && (in_view_word & (1u64 << bit)) != 0
+                && (!check_shadows_only || r.shadow_modes[s] != SHADOW_CASTING_SHADOWS_ONLY)
             {
                 r.rendered_frames[s] = frame_count;
                 let f = r.flags[s];
@@ -1088,9 +1257,14 @@ pub fn cull_camera_builtin(
     // BVH + SIMD path.
     let words = slot_count.div_ceil(64);
     ensure_bitset(&mut rw.renderers.visible_bits, slot_count);
-    if include_untrusted {
+    let track_in_view = include_untrusted && !rw.renderers.untrusted_camera_slots.is_empty();
+    if track_in_view {
         ensure_bitset(&mut rw.renderers.in_view_bits, slot_count);
     }
+
+    let check_scene_mask = scene_mask != u64::MAX || rw.renderers.has_custom_scene_mask;
+    let check_nothing_to_draw = rw.renderers.has_nothing_to_draw;
+    let has_lods = rw.lod_groups.has_any();
 
     let r = &mut rw.renderers;
     let lods = &mut rw.lod_groups;
@@ -1126,49 +1300,78 @@ pub fn cull_camera_builtin(
                 next_planes,
                 true,
             );
-            while hit_mask != 0 {
-                let lane = hit_mask.trailing_zeros() as usize;
-                hit_mask &= hit_mask - 1;
-                let s = r.bvh.leaf_slots[start + lane] as usize;
-                if (r.flags[s] & RENDERER_FLAG_NOTHING_TO_DRAW) != 0
-                    || r.shadow_modes[s] == SHADOW_CASTING_SHADOWS_ONLY
-                {
-                    continue;
+            let check_layer = (node.layer_mask & !mask) != 0;
+            let check_sh_only = (node.shadow_mode_mask & (1u8 << SHADOW_CASTING_SHADOWS_ONLY)) != 0;
+            if !check_nothing_to_draw
+                && !check_sh_only
+                && !check_layer
+                && !check_scene_mask
+                && !has_dist
+                && !has_lods
+            {
+                while hit_mask != 0 {
+                    let lane = hit_mask.trailing_zeros() as usize;
+                    hit_mask &= hit_mask - 1;
+                    let s = r.bvh.leaf_slots[start + lane] as usize;
+                    set_bit(&mut r.visible_bits, s);
+                    if track_in_view {
+                        set_bit(&mut r.in_view_bits, s);
+                    }
                 }
-                let layer = r.layers[s];
-                if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
-                    continue;
-                }
-                if has_dist
-                    && !within_camera_layer_distance(
-                        layer,
-                        &params.layer_distances,
-                        spherical,
-                        rendering_measured,
-                        params.cam_pos,
-                        params.cam_forward,
-                        r.world_cx[s],
-                        r.world_cy[s],
-                        r.world_cz[s],
-                        r.world_ex[s],
-                        r.world_ey[s],
-                        r.world_ez[s],
-                    )
-                {
-                    continue;
-                }
-                if !lods.renderer_passes_lod(
-                    r.lod_group_slots[s],
-                    r.lod_level_masks[s],
-                    &params.lod,
-                    cull_pass,
-                    transform_measured,
-                ) {
-                    continue;
-                }
-                set_bit(&mut r.visible_bits, s);
-                if include_untrusted {
-                    set_bit(&mut r.in_view_bits, s);
+            } else {
+                while hit_mask != 0 {
+                    let lane = hit_mask.trailing_zeros() as usize;
+                    hit_mask &= hit_mask - 1;
+                    let idx = start + lane;
+                    let s = r.bvh.leaf_slots[idx] as usize;
+                    if (check_nothing_to_draw && (r.flags[s] & RENDERER_FLAG_NOTHING_TO_DRAW) != 0)
+                        || (check_sh_only && r.shadow_modes[s] == SHADOW_CASTING_SHADOWS_ONLY)
+                    {
+                        continue;
+                    }
+                    let layer = if check_layer || has_dist {
+                        r.layers[s]
+                    } else {
+                        0
+                    };
+                    if (check_layer && (mask & (1u32 << layer)) == 0)
+                        || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
+                    {
+                        continue;
+                    }
+                    if has_dist
+                        && !within_camera_layer_distance(
+                            layer,
+                            &params.layer_distances,
+                            spherical,
+                            rendering_measured,
+                            params.cam_pos,
+                            params.cam_forward,
+                            r.bvh.leaf_cx[idx],
+                            r.bvh.leaf_cy[idx],
+                            r.bvh.leaf_cz[idx],
+                            r.bvh.leaf_ex[idx],
+                            r.bvh.leaf_ey[idx],
+                            r.bvh.leaf_ez[idx],
+                        )
+                    {
+                        continue;
+                    }
+                    if has_lods
+                        && !lods.renderer_passes_lod(
+                            r.lod_group_slots[s],
+                            r.lod_level_masks[s],
+                            &params.lod,
+                            cull_pass,
+                            transform_measured,
+                        )
+                    {
+                        continue;
+                    }
+                    set_bit(&mut r.visible_bits, s);
+                    if track_in_view {
+                        set_bit(&mut r.in_view_bits, s);
+                    }
                 }
             }
         }
@@ -1193,16 +1396,20 @@ pub fn cull_camera_builtin(
             continue;
         }
         let layer = r.layers[s];
-        if (mask & (1u32 << layer)) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
+        if (mask & (1u32 << layer)) == 0
+            || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
+        {
             continue;
         }
-        if !lods.renderer_passes_lod(
-            r.lod_group_slots[s],
-            r.lod_level_masks[s],
-            &params.lod,
-            cull_pass,
-            transform_measured,
-        ) {
+        if has_lods
+            && !lods.renderer_passes_lod(
+                r.lod_group_slots[s],
+                r.lod_level_masks[s],
+                &params.lod,
+                cull_pass,
+                transform_measured,
+            )
+        {
             continue;
         }
         let cx = r.world_cx[s];
@@ -1231,13 +1438,13 @@ pub fn cull_camera_builtin(
                 ))
         {
             set_bit(&mut r.visible_bits, s);
-            if include_untrusted {
+            if track_in_view {
                 set_bit(&mut r.in_view_bits, s);
             }
         }
     }
 
-    if include_untrusted {
+    if track_in_view {
         for &slot in &r.untrusted_camera_slots {
             let s = slot as usize;
             let f = r.flags[s];
@@ -1248,16 +1455,20 @@ pub fn cull_camera_builtin(
             {
                 continue;
             }
-            if (mask & (1u32 << r.layers[s])) == 0 || (r.scene_culling_masks[s] & scene_mask) == 0 {
+            if (mask & (1u32 << r.layers[s])) == 0
+                || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
+            {
                 continue;
             }
-            if !lods.renderer_passes_lod(
-                r.lod_group_slots[s],
-                r.lod_level_masks[s],
-                &params.lod,
-                cull_pass,
-                transform_measured,
-            ) {
+            if has_lods
+                && !lods.renderer_passes_lod(
+                    r.lod_group_slots[s],
+                    r.lod_level_masks[s],
+                    &params.lod,
+                    cull_pass,
+                    transform_measured,
+                )
+            {
                 continue;
             }
             set_bit(&mut r.visible_bits, s);
@@ -1269,7 +1480,7 @@ pub fn cull_camera_builtin(
     let new_cap = out_newly_visible.len();
     for w in 0..words {
         let mut word = r.visible_bits[w];
-        let in_view_word = if include_untrusted {
+        let in_view_word = if track_in_view {
             r.in_view_bits[w]
         } else {
             word
@@ -1737,6 +1948,14 @@ pub fn cull_shadow_split(
         0
     };
     let hull_planes_mask = all_planes_mask & !split_planes_mask;
+    let check_scene_mask = scene_mask != u64::MAX || rw.renderers.has_custom_scene_mask;
+    let check_rendering_layer =
+        params.filter_rendering_layer_mask != u32::MAX || rw.renderers.has_zero_rendering_layer;
+    let has_lods = rw.lod_groups.has_any();
+    let has_untrusted_shadow = !rw.renderers.untrusted_shadow_slots.is_empty();
+    let need_flags_in_leaf =
+        exclude_lightmapped || exclude_motion || has_untrusted_shadow || is_spot;
+
     let r = &mut rw.renderers;
     let lods = &mut rw.lod_groups;
     r.bvh_stack.clear();
@@ -1834,24 +2053,38 @@ pub fn cull_shadow_split(
                     true,
                 )
             };
+            let check_shadow_off = (shadow_mask & (1u8 << SHADOW_CASTING_OFF)) != 0;
+            let check_layer = (node.layer_mask & !combined_layer_mask) != 0;
+            let need_bounds = has_dist || is_point || check_cascade || is_spot;
             while hit_mask != 0 {
                 let lane = hit_mask.trailing_zeros() as usize;
                 hit_mask &= hit_mask - 1;
-                let s = r.bvh.leaf_slots[start + lane] as usize;
-                let f = r.flags[s];
-                if r.shadow_modes[s] == SHADOW_CASTING_OFF {
+                let idx = start + lane;
+                let s = r.bvh.leaf_slots[idx] as usize;
+                if check_shadow_off && r.shadow_modes[s] == SHADOW_CASTING_OFF {
                     continue;
                 }
+                let f = if need_flags_in_leaf {
+                    r.flags[s]
+                } else {
+                    RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS
+                };
                 if exclude_lightmapped && (f & RENDERER_FLAG_LIGHTMAPPED) != 0 {
                     continue;
                 }
-                let layer = r.layers[s];
-                if (combined_layer_mask & (1u32 << layer)) == 0
-                    || (r.scene_culling_masks[s] & scene_mask) == 0
+                let layer = if check_layer || has_dist {
+                    r.layers[s]
+                } else {
+                    0
+                };
+                if (check_layer && (combined_layer_mask & (1u32 << layer)) == 0)
+                    || (check_scene_mask && (r.scene_culling_masks[s] & scene_mask) == 0)
                 {
                     continue;
                 }
-                if (params.filter_rendering_layer_mask & r.rendering_layer_masks[s]) == 0 {
+                if check_rendering_layer
+                    && (params.filter_rendering_layer_mask & r.rendering_layer_masks[s]) == 0
+                {
                     continue;
                 }
                 if exclude_motion && (f & RENDERER_FLAG_MOTION_OBJECT) != 0 {
@@ -1863,13 +2096,13 @@ pub fn cull_shadow_split(
                         continue;
                     }
                 }
-                if (f & RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS) != 0 {
-                    let cx = r.world_cx[s];
-                    let cy = r.world_cy[s];
-                    let cz = r.world_cz[s];
-                    let ex = r.world_ex[s];
-                    let ey = r.world_ey[s];
-                    let ez = r.world_ez[s];
+                if need_bounds && (f & RENDERER_FLAG_TRUSTS_SHADOW_BOUNDS) != 0 {
+                    let cx = r.bvh.leaf_cx[idx];
+                    let cy = r.bvh.leaf_cy[idx];
+                    let cz = r.bvh.leaf_cz[idx];
+                    let ex = r.bvh.leaf_ex[idx];
+                    let ey = r.bvh.leaf_ey[idx];
+                    let ez = r.bvh.leaf_ez[idx];
                     if has_dist
                         && !within_shadow_layer_distance(
                             layer,
@@ -1902,13 +2135,15 @@ pub fn cull_shadow_split(
                         continue;
                     }
                 }
-                if !lods.renderer_passes_lod(
-                    r.lod_group_slots[s],
-                    r.lod_level_masks[s],
-                    &params.lod,
-                    cull_pass,
-                    transform_measured,
-                ) {
+                if has_lods
+                    && !lods.renderer_passes_lod(
+                        r.lod_group_slots[s],
+                        r.lod_level_masks[s],
+                        &params.lod,
+                        cull_pass,
+                        transform_measured,
+                    )
+                {
                     continue;
                 }
                 let w = s >> 6;
@@ -2021,31 +2256,63 @@ pub fn cull_shadow_split(
 
     let vis_cap = out_visible.len();
     let new_cap = out_newly_visible.len();
-    if r.shadow_vis_words.len() > 1 {
-        r.shadow_vis_words.sort_unstable();
-    }
-    for i in 0..r.shadow_vis_words.len() {
-        let w = r.shadow_vis_words[i] as usize;
-        let mut word = r.shadow_vis_bits[w];
-        r.shadow_vis_bits[w] = 0;
-        let base = w * 64;
-        while word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            word &= word - 1;
-            let s = base + bit;
-            if (counts.visible_count as usize) < vis_cap {
-                out_visible[counts.visible_count as usize] = s as u32;
+    if r.shadow_vis_words.len() * 4 >= words {
+        // Dense shadow split (e.g. directional cascades): scan words linearly without sorting.
+        for w in 0..words {
+            let mut word = r.shadow_vis_bits[w];
+            if word == 0 {
+                continue;
             }
-            counts.visible_count += 1;
-            if mark_visible {
-                r.rendered_frames[s] = frame_count;
-                let f = r.flags[s];
-                if (f & RENDERER_FLAG_VISIBLE) == 0 {
-                    r.flags[s] = f | RENDERER_FLAG_VISIBLE;
-                    if (counts.newly_visible_count as usize) < new_cap {
-                        out_newly_visible[counts.newly_visible_count as usize] = s as u32;
+            r.shadow_vis_bits[w] = 0;
+            let base = w * 64;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let s = base + bit;
+                if (counts.visible_count as usize) < vis_cap {
+                    out_visible[counts.visible_count as usize] = s as u32;
+                }
+                counts.visible_count += 1;
+                if mark_visible {
+                    r.rendered_frames[s] = frame_count;
+                    let f = r.flags[s];
+                    if (f & RENDERER_FLAG_VISIBLE) == 0 {
+                        r.flags[s] = f | RENDERER_FLAG_VISIBLE;
+                        if (counts.newly_visible_count as usize) < new_cap {
+                            out_newly_visible[counts.newly_visible_count as usize] = s as u32;
+                        }
+                        counts.newly_visible_count += 1;
                     }
-                    counts.newly_visible_count += 1;
+                }
+            }
+        }
+    } else {
+        if r.shadow_vis_words.len() > 1 {
+            r.shadow_vis_words.sort_unstable();
+        }
+        for i in 0..r.shadow_vis_words.len() {
+            let w = r.shadow_vis_words[i] as usize;
+            let mut word = r.shadow_vis_bits[w];
+            r.shadow_vis_bits[w] = 0;
+            let base = w * 64;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let s = base + bit;
+                if (counts.visible_count as usize) < vis_cap {
+                    out_visible[counts.visible_count as usize] = s as u32;
+                }
+                counts.visible_count += 1;
+                if mark_visible {
+                    r.rendered_frames[s] = frame_count;
+                    let f = r.flags[s];
+                    if (f & RENDERER_FLAG_VISIBLE) == 0 {
+                        r.flags[s] = f | RENDERER_FLAG_VISIBLE;
+                        if (counts.newly_visible_count as usize) < new_cap {
+                            out_newly_visible[counts.newly_visible_count as usize] = s as u32;
+                        }
+                        counts.newly_visible_count += 1;
+                    }
                 }
             }
         }

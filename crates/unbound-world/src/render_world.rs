@@ -141,11 +141,17 @@ impl SortingGroupTable {
 
     pub fn clear(&mut self) {
         self.groups.clear();
+        self.groups.shrink_to_fit();
         self.distances.clear();
+        self.distances.shrink_to_fit();
         self.level_ranges.clear();
+        self.level_ranges.shrink_to_fit();
         self.levels.clear();
+        self.levels.shrink_to_fit();
         self.outermost_layer_values.clear();
+        self.outermost_layer_values.shrink_to_fit();
         self.chain_scratch.clear();
+        self.chain_scratch.shrink_to_fit();
     }
 
     pub fn sync(&mut self, groups: &[NativeSortingGroupDesc]) {
@@ -353,6 +359,13 @@ pub struct RendererTable {
     pub in_view_bits: Vec<u64>,
     /// Reusable BVH traversal stack `(node_idx, active_plane_mask)`.
     pub bvh_stack: Vec<(u32, u32)>,
+    /// Fast-skip summary flags so BVH leaf loops avoid random per-renderer memory reads when
+    /// no live renderer uses non-default scene culling masks, zero rendering layers,
+    /// `RENDERER_FLAG_NOTHING_TO_DRAW`, or `SHADOW_CASTING_SHADOWS_ONLY`.
+    pub has_custom_scene_mask: bool,
+    pub has_zero_rendering_layer: bool,
+    pub has_nothing_to_draw: bool,
+    pub has_shadows_only: bool,
 }
 
 // SAFETY: `RenderWorld` is protected by a global `Mutex` and only accessed on the main thread
@@ -379,6 +392,7 @@ pub struct LodGroupTable {
     pub cached_level: Vec<i32>,
     free_slots: Vec<u32>,
     cull_pass_counter: u32,
+    live_count: usize,
 }
 
 unsafe impl Send for LodGroupTable {}
@@ -507,40 +521,86 @@ impl RendererTable {
     pub fn clear(&mut self) {
         self.live_count = 0;
         self.flags.clear();
+        self.flags.shrink_to_fit();
         self.layers.clear();
+        self.layers.shrink_to_fit();
         self.shadow_modes.clear();
+        self.shadow_modes.shrink_to_fit();
         self.rendering_layer_masks.clear();
+        self.rendering_layer_masks.shrink_to_fit();
         self.scene_culling_masks.clear();
+        self.scene_culling_masks.shrink_to_fit();
         self.sorting_layer_values.clear();
+        self.sorting_layer_values.shrink_to_fit();
         self.sorting_orders.clear();
+        self.sorting_orders.shrink_to_fit();
         self.renderer_priorities.clear();
+        self.renderer_priorities.shrink_to_fit();
         self.sorting_group_slots.clear();
+        self.sorting_group_slots.shrink_to_fit();
         self.lod_group_slots.clear();
+        self.lod_group_slots.shrink_to_fit();
         self.lod_level_masks.clear();
+        self.lod_level_masks.shrink_to_fit();
         self.rendered_frames.clear();
+        self.rendered_frames.shrink_to_fit();
         self.transform_headers.clear();
+        self.transform_headers.shrink_to_fit();
         self.transform_slots.clear();
+        self.transform_slots.shrink_to_fit();
         self.transform_versions.clear();
+        self.transform_versions.shrink_to_fit();
         self.local_cx.clear();
+        self.local_cx.shrink_to_fit();
         self.local_cy.clear();
+        self.local_cy.shrink_to_fit();
         self.local_cz.clear();
+        self.local_cz.shrink_to_fit();
         self.local_ex.clear();
+        self.local_ex.shrink_to_fit();
         self.local_ey.clear();
+        self.local_ey.shrink_to_fit();
         self.local_ez.clear();
+        self.local_ez.shrink_to_fit();
         self.world_cx.clear();
+        self.world_cx.shrink_to_fit();
         self.world_cy.clear();
+        self.world_cy.shrink_to_fit();
         self.world_cz.clear();
+        self.world_cz.shrink_to_fit();
         self.world_ex.clear();
+        self.world_ex.shrink_to_fit();
         self.world_ey.clear();
+        self.world_ey.shrink_to_fit();
         self.world_ez.clear();
+        self.world_ez.shrink_to_fit();
         self.dirty_bounds_slots.clear();
+        self.dirty_bounds_slots.shrink_to_fit();
         self.untrusted_camera_slots.clear();
+        self.untrusted_camera_slots.shrink_to_fit();
         self.untrusted_shadow_slots.clear();
+        self.untrusted_shadow_slots.shrink_to_fit();
         self.gpu_driven_slots.clear();
+        self.gpu_driven_slots.shrink_to_fit();
         self.probe_anchor_slots.clear();
+        self.probe_anchor_slots.shrink_to_fit();
+        self.visible_bits.clear();
+        self.visible_bits.shrink_to_fit();
+        self.shadow_vis_bits.clear();
+        self.shadow_vis_bits.shrink_to_fit();
+        self.shadow_vis_words.clear();
+        self.shadow_vis_words.shrink_to_fit();
+        self.in_view_bits.clear();
+        self.in_view_bits.shrink_to_fit();
+        self.bvh_stack.clear();
+        self.bvh_stack.shrink_to_fit();
         self.bvh.clear();
         self.last_synced_epoch = 0;
         self.last_bounds_measured = None;
+        self.has_custom_scene_mask = false;
+        self.has_zero_rendering_layer = false;
+        self.has_nothing_to_draw = false;
+        self.has_shadows_only = false;
     }
 
     /// Appends a renderer at the end of the dense table (matching `OrderedRenderers.Add`)
@@ -594,6 +654,15 @@ impl RendererTable {
         self.world_ey.push(world_extents[1]);
         self.world_ez.push(world_extents[2]);
         self.dirty_bounds_slots.push(slot);
+        if rendering_layer_mask == 0 {
+            self.has_zero_rendering_layer = true;
+        }
+        if (init_flags & RENDERER_FLAG_NOTHING_TO_DRAW) != 0 {
+            self.has_nothing_to_draw = true;
+        }
+        if (shadow_mode & 3) == SHADOW_CASTING_SHADOWS_ONLY {
+            self.has_shadows_only = true;
+        }
         self.live_count += 1;
         self.bvh.mark_structure_dirty();
         slot
@@ -846,6 +915,15 @@ impl RendererTable {
             );
         }
         self.rendering_layer_masks[s] = rendering_layer_mask;
+        if rendering_layer_mask == 0 {
+            self.has_zero_rendering_layer = true;
+        }
+        if (next & RENDERER_FLAG_NOTHING_TO_DRAW) != 0 {
+            self.has_nothing_to_draw = true;
+        }
+        if new_shadow == SHADOW_CASTING_SHADOWS_ONLY {
+            self.has_shadows_only = true;
+        }
         self.sorting_layer_values[s] = sorting_layer_value;
         self.lod_group_slots[s] = lod_group_slot;
         self.lod_level_masks[s] = lod_level_mask;
@@ -857,6 +935,9 @@ impl RendererTable {
         let s = slot as usize;
         if s >= self.flags.len() || (self.flags[s] & RENDERER_FLAG_ALIVE) == 0 {
             return;
+        }
+        if scene_culling_mask != u64::MAX {
+            self.has_custom_scene_mask = true;
         }
         self.scene_culling_masks[s] = scene_culling_mask;
     }
@@ -953,7 +1034,33 @@ impl RendererTable {
         if !force_dirty && !dirty_node && ver == self.transform_versions[s] {
             return false;
         }
-        // SAFETY: main-thread exclusive access to `header`.
+        self.commit_dirty_transform_bounds(
+            s,
+            header,
+            tslot,
+            ver,
+            dirty_node,
+            transform_measured,
+            bounds_measured,
+            false,
+        )
+    }
+
+    /// Recomputes world bounds from a single renderer's transform matrix when dirty, queueing
+    /// BVH refits for batch flushing when `defer_bvh_refit` is true.
+    #[inline]
+    fn commit_dirty_transform_bounds(
+        &mut self,
+        s: usize,
+        header: *mut TransformHierarchyHeader,
+        tslot: u32,
+        ver: i32,
+        dirty_node: bool,
+        transform_measured: bool,
+        bounds_measured: bool,
+        defer_bvh_refit: bool,
+    ) -> bool {
+        // SAFETY: main-thread exclusive access to `header`, `tslot < header.count`.
         let mat = unsafe {
             if dirty_node {
                 hierarchy::ensure_world(&mut *header, tslot, transform_measured);
@@ -981,18 +1088,33 @@ impl RendererTable {
             self.world_ex[s] = we[0];
             self.world_ey[s] = we[1];
             self.world_ez[s] = we[2];
-            self.bvh.update_slot_bounds(
-                s as u32,
-                wc[0],
-                wc[1],
-                wc[2],
-                we[0],
-                we[1],
-                we[2],
-                self.layers[s],
-                self.shadow_modes[s],
-                (self.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0,
-            );
+            if defer_bvh_refit {
+                self.bvh.update_slot_bounds_deferred(
+                    s as u32,
+                    wc[0],
+                    wc[1],
+                    wc[2],
+                    we[0],
+                    we[1],
+                    we[2],
+                    self.layers[s],
+                    self.shadow_modes[s],
+                    (self.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0,
+                );
+            } else {
+                self.bvh.update_slot_bounds(
+                    s as u32,
+                    wc[0],
+                    wc[1],
+                    wc[2],
+                    we[0],
+                    we[1],
+                    we[2],
+                    self.layers[s],
+                    self.shadow_modes[s],
+                    (self.flags[s] & RENDERER_FLAG_LIGHTMAPPED) != 0,
+                );
+            }
         }
         changed
     }
@@ -1006,17 +1128,69 @@ impl RendererTable {
 
         if transforms_changed {
             let count = self.flags.len();
+            let mut cached_header: *mut TransformHierarchyHeader = ptr::null_mut();
+            let mut cached_count: u32 = 0;
+            let mut cached_versions: *const i32 = ptr::null();
+            let mut cached_node_flags: *const u32 = ptr::null();
+            let skip_mask = RENDERER_FLAG_WORLD_BOUNDS_OVERRIDE | RENDERER_FLAG_DYNAMIC_BOUNDS;
             for s in 0..count {
                 let f = self.flags[s];
                 if (f & RENDERER_FLAG_ALIVE) == 0 {
                     continue;
                 }
-                if (f & (RENDERER_FLAG_WORLD_BOUNDS_OVERRIDE | RENDERER_FLAG_DYNAMIC_BOUNDS)) != 0 {
-                    self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
+                if (f & skip_mask) != 0 {
+                    if (f & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
+                        self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
+                    }
                     continue;
                 }
-                self.update_single_transform_bounds(s, transform_measured, bounds_measured);
+                let header = self.transform_headers[s];
+                if header.is_null() {
+                    if (f & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
+                        self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
+                    }
+                    continue;
+                }
+                if header != cached_header {
+                    // SAFETY: `header` is live (scrubbed before free).
+                    let h = unsafe { &*header };
+                    cached_header = header;
+                    cached_count = h.count;
+                    cached_versions = h.versions;
+                    cached_node_flags = h.node_flags;
+                }
+                let tslot = self.transform_slots[s];
+                if tslot >= cached_count {
+                    if (f & RENDERER_FLAG_BOUNDS_DIRTY) != 0 {
+                        self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
+                    }
+                    continue;
+                }
+                // SAFETY: `tslot < cached_count` on live `cached_header`.
+                let (ver, dirty_node) = unsafe {
+                    let v = *cached_versions.add(tslot as usize);
+                    let nf = *cached_node_flags.add(tslot as usize);
+                    (v, (nf & NODE_FLAG_WORLD_DIRTY) != 0)
+                };
+                if !measured_changed
+                    && (f & RENDERER_FLAG_BOUNDS_DIRTY) == 0
+                    && !dirty_node
+                    && ver == self.transform_versions[s]
+                {
+                    continue;
+                }
+                self.commit_dirty_transform_bounds(
+                    s,
+                    header,
+                    tslot,
+                    ver,
+                    dirty_node,
+                    transform_measured,
+                    bounds_measured,
+                    true,
+                );
             }
+            self.bvh.flush_dirty_refits();
             self.dirty_bounds_slots.clear();
             self.last_synced_epoch = epoch;
             self.last_bounds_measured = Some(bounds_measured);
@@ -1035,8 +1209,40 @@ impl RendererTable {
                     self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
                     continue;
                 }
-                self.update_single_transform_bounds(s, transform_measured, bounds_measured);
+                let header = self.transform_headers[s];
+                if header.is_null() {
+                    self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
+                    continue;
+                }
+                let tslot = self.transform_slots[s];
+                let (ver, dirty_node) = unsafe {
+                    let h = &*header;
+                    if tslot >= h.count {
+                        self.flags[s] = f & !RENDERER_FLAG_BOUNDS_DIRTY;
+                        continue;
+                    }
+                    let v = *h.versions.add(tslot as usize);
+                    let nf = *h.node_flags.add(tslot as usize);
+                    (v, (nf & NODE_FLAG_WORLD_DIRTY) != 0)
+                };
+                if (f & RENDERER_FLAG_BOUNDS_DIRTY) == 0
+                    && !dirty_node
+                    && ver == self.transform_versions[s]
+                {
+                    continue;
+                }
+                self.commit_dirty_transform_bounds(
+                    s,
+                    header,
+                    tslot,
+                    ver,
+                    dirty_node,
+                    transform_measured,
+                    bounds_measured,
+                    true,
+                );
             }
+            self.bvh.flush_dirty_refits();
             // Restore capacity of reusable dirty scratch buffer.
             let mut empty = dirty;
             empty.clear();
@@ -1095,6 +1301,10 @@ impl RendererTable {
         self.untrusted_shadow_slots.clear();
         self.gpu_driven_slots.clear();
         self.probe_anchor_slots.clear();
+        let mut custom_scene = false;
+        let mut zero_rlm = false;
+        let mut has_ntd = false;
+        let mut has_sh_only = false;
         for s in 0..self.flags.len() {
             let f = self.flags[s];
             if (f & (RENDERER_FLAG_ALIVE | RENDERER_FLAG_ACTIVE))
@@ -1102,6 +1312,18 @@ impl RendererTable {
                 || (f & RENDERER_FLAG_FORCE_OFF) != 0
             {
                 continue;
+            }
+            if self.scene_culling_masks[s] != u64::MAX {
+                custom_scene = true;
+            }
+            if self.rendering_layer_masks[s] == 0 {
+                zero_rlm = true;
+            }
+            if (f & RENDERER_FLAG_NOTHING_TO_DRAW) != 0 {
+                has_ntd = true;
+            }
+            if self.shadow_modes[s] == SHADOW_CASTING_SHADOWS_ONLY {
+                has_sh_only = true;
             }
             if (f & RENDERER_FLAG_HAS_PROBE_ANCHOR) != 0 {
                 self.probe_anchor_slots.push(s as u32);
@@ -1116,6 +1338,10 @@ impl RendererTable {
                 self.untrusted_shadow_slots.push(s as u32);
             }
         }
+        self.has_custom_scene_mask = custom_scene;
+        self.has_zero_rendering_layer = zero_rlm;
+        self.has_nothing_to_draw = has_ntd;
+        self.has_shadows_only = has_sh_only;
     }
 
     /// Collects all visible renderers whose `rendered_frame != last_frame`, clears their
@@ -1146,22 +1372,44 @@ impl RendererTable {
 impl LodGroupTable {
     pub fn clear(&mut self) {
         self.alive.clear();
+        self.alive.shrink_to_fit();
         self.enabled_and_active.clear();
+        self.enabled_and_active.shrink_to_fit();
         self.forced_level.clear();
+        self.forced_level.shrink_to_fit();
         self.lod_count.clear();
+        self.lod_count.shrink_to_fit();
         self.transition_heights.clear();
+        self.transition_heights.shrink_to_fit();
         self.extra_heights.clear();
+        self.extra_heights.shrink_to_fit();
         self.local_ref_point.clear();
+        self.local_ref_point.shrink_to_fit();
         self.local_size.clear();
+        self.local_size.shrink_to_fit();
         self.transform_headers.clear();
+        self.transform_headers.shrink_to_fit();
         self.transform_slots.clear();
+        self.transform_slots.shrink_to_fit();
         self.transform_versions.clear();
+        self.transform_versions.shrink_to_fit();
         self.world_ref_point.clear();
+        self.world_ref_point.shrink_to_fit();
         self.world_size.clear();
+        self.world_size.shrink_to_fit();
         self.cached_cull_pass.clear();
+        self.cached_cull_pass.shrink_to_fit();
         self.cached_level.clear();
+        self.cached_level.shrink_to_fit();
         self.free_slots.clear();
+        self.free_slots.shrink_to_fit();
         self.cull_pass_counter = 0;
+        self.live_count = 0;
+    }
+
+    #[inline]
+    pub fn has_any(&self) -> bool {
+        self.live_count > 0
     }
 
     pub fn next_cull_pass(&mut self) -> u32 {
@@ -1212,6 +1460,7 @@ impl LodGroupTable {
             self.world_size[s] = local_size;
             self.cached_cull_pass[s] = 0;
             self.cached_level[s] = -1;
+            self.live_count += 1;
             return slot;
         }
         let slot = self.alive.len() as u32;
@@ -1230,6 +1479,7 @@ impl LodGroupTable {
         self.world_size.push(local_size);
         self.cached_cull_pass.push(0);
         self.cached_level.push(-1);
+        self.live_count += 1;
         slot
     }
 
@@ -1243,6 +1493,7 @@ impl LodGroupTable {
         self.transform_headers[s] = ptr::null_mut();
         self.extra_heights[s].clear();
         self.free_slots.push(slot);
+        self.live_count = self.live_count.saturating_sub(1);
     }
 
     #[allow(clippy::too_many_arguments)]
