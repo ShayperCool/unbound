@@ -14,13 +14,18 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::{
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use symphonia::core::{
-    codecs::audio::{AudioCodecId, AudioDecoderOptions, well_known::*},
+    codecs::audio::{AudioCodecId, AudioDecoder, AudioDecoderOptions, well_known::*},
     errors::Error as SymphoniaError,
-    formats::{FormatOptions, TrackType, probe::Hint},
-    io::MediaSourceStream,
+    formats::{FormatOptions, FormatReader, SeekMode, SeekTo, TrackType, probe::Hint},
+    io::{MediaSource, MediaSourceStream},
     meta::MetadataOptions,
+    units::Timestamp,
 };
 use unbound_yaml::Value;
 
@@ -162,6 +167,29 @@ fn canonical_platform_name(build_target: &str) -> &str {
     }
 }
 
+/// Compact uncompressed metadata stored in the UAI2 cache header for [`AudioImporter`] so
+/// metadata-only queries (`import_audio`, scene prefetch) never allocate or decompress full PCM.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioCacheHeader {
+    pub frames: usize,
+    pub channels: u16,
+    pub sample_rate: u32,
+    pub settings: AudioSettings,
+    pub is_tracker: bool,
+}
+
+impl AudioCacheHeader {
+    pub fn from_imported(imported: &ImportedAudio) -> Self {
+        Self {
+            frames: imported.frames(),
+            channels: imported.channels,
+            sample_rate: imported.sample_rate,
+            settings: imported.settings.clone(),
+            is_tracker: imported.is_tracker,
+        }
+    }
+}
+
 /// A decoded clip.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ImportedAudio {
@@ -220,7 +248,12 @@ impl Importer for AudioImporter {
     //    carry `is_tracker`.
     // 9: `platformSettingOverrides` resolves Unity 6000.0 canonical platform names (e.g. `iPhone`
     //    for `iOS`, `Nintendo Switch` for `Switch`, `Windows Store Apps` for `WSA`).
-    const VERSION: u32 = 9;
+    // 10: write compact `AudioCacheHeader` in UAI2 cache entries for zero-PCM metadata reads.
+    const VERSION: u32 = 10;
+
+    fn cache_header(&self, output: &ImportedAudio) -> Option<Vec<u8>> {
+        postcard::to_allocvec(&AudioCacheHeader::from_imported(output)).ok()
+    }
 
     fn import(&self, source: &Path, bytes: &[u8], meta: &Value) -> Result<ImportedAudio> {
         let oldest = if self.guid_only_section {
@@ -319,6 +352,446 @@ impl Importer for AudioImporter {
 /// Decodes the default audio track: `(channels, sample rate, interleaved samples)`.
 pub fn decode(source: &Path, bytes: &[u8]) -> Result<(u16, u32, Vec<f32>)> {
     decode_packets(source, bytes, false)
+}
+
+/// Zero-copy [`MediaSource`] cursor over shared compressed bytes (`CompressedInMemory`).
+struct ArcSliceCursor {
+    data: Arc<[u8]>,
+    pos: usize,
+}
+
+impl Read for ArcSliceCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.data.len().saturating_sub(self.pos);
+        let n = remaining.min(buf.len());
+        if n > 0 {
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for ArcSliceCursor {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let len = self.data.len() as i64;
+        let next = match pos {
+            SeekFrom::Start(offset) => offset as i64,
+            SeekFrom::End(offset) => len.saturating_add(offset),
+            SeekFrom::Current(offset) => (self.pos as i64).saturating_add(offset),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of audio slice",
+            ));
+        }
+        self.pos = (next as usize).min(self.data.len());
+        Ok(self.pos as u64)
+    }
+}
+
+impl MediaSource for ArcSliceCursor {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        Some(self.data.len() as u64)
+    }
+}
+
+/// Backing storage for an on-demand [`AudioStreamDecoder`].
+#[derive(Clone, Debug)]
+pub enum AudioStreamBacking {
+    /// `CompressedInMemory`: keeps only the raw compressed file bytes in RAM.
+    Bytes {
+        data: Arc<[u8]>,
+        extension: Option<String>,
+    },
+    /// `Streaming`: keeps only the file path (0 resident audio bytes in RAM).
+    File { path: PathBuf },
+}
+
+impl AudioStreamBacking {
+    pub fn resident_bytes(&self) -> usize {
+        match self {
+            Self::Bytes { data, .. } => data.len(),
+            Self::File { .. } => 0,
+        }
+    }
+
+    fn open_media(&self) -> Result<(Box<dyn MediaSource>, Option<&str>)> {
+        match self {
+            Self::Bytes { data, extension } => Ok((
+                Box::new(ArcSliceCursor {
+                    data: data.clone(),
+                    pos: 0,
+                }),
+                extension.as_deref(),
+            )),
+            Self::File { path } => {
+                let file = std::fs::File::open(path)
+                    .with_context(|| format!("opening streaming audio {}", path.display()))?;
+                let ext = path.extension().and_then(|e| e.to_str());
+                Ok((Box::new(file), ext))
+            }
+        }
+    }
+}
+
+/// Returns `true` when an audio asset's importer settings can be streamed/decoded on the fly by
+/// [`AudioStreamDecoder`] with identical output to [`AudioImporter::import`] (no whole-file
+/// peak normalization, no sample-rate resampling, and not a tracker module).
+pub fn can_stream_settings(
+    settings: &AudioSettings,
+    source_channels: usize,
+    source_sample_rate: u32,
+    is_tracker: bool,
+) -> bool {
+    if is_tracker {
+        return false;
+    }
+    if settings.force_to_mono && source_channels > 1 && settings.normalize {
+        return false;
+    }
+    let target = settings.sample.sample_rate_override;
+    if settings.sample.sample_rate_setting == 2 && target > 0 && target != source_sample_rate {
+        return false;
+    }
+    true
+}
+
+/// Sequential, seekable Symphonia decoder used for `CompressedInMemory` and `Streaming` clips so
+/// playback decodes only a small ring buffer at a time instead of retaining full PCM in RAM.
+pub struct AudioStreamDecoder {
+    backing: AudioStreamBacking,
+    force_to_mono: bool,
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+    start_ts: i64,
+    seek_preroll_frames: usize,
+    broken_container_seek: bool,
+    source_channels: usize,
+    sample_rate: u32,
+    pending: Vec<f32>,
+    pending_offset: usize,
+    skip_frames: usize,
+    packet_scratch: Vec<f32>,
+    eof: bool,
+}
+
+impl AudioStreamDecoder {
+    pub fn open(backing: AudioStreamBacking, force_to_mono: bool) -> Result<Self> {
+        let (
+            format,
+            decoder,
+            track_id,
+            start_ts,
+            seek_preroll_frames,
+            broken_container_seek,
+            channels,
+            sample_rate,
+        ) = Self::open_reader(&backing)?;
+        let mut stream = Self {
+            backing,
+            force_to_mono,
+            format,
+            decoder,
+            track_id,
+            start_ts,
+            seek_preroll_frames,
+            broken_container_seek,
+            source_channels: channels.unwrap_or(0),
+            sample_rate: sample_rate.unwrap_or(0),
+            pending: Vec::new(),
+            pending_offset: 0,
+            skip_frames: 0,
+            packet_scratch: Vec::new(),
+            eof: false,
+        };
+        if stream.source_channels == 0 || stream.sample_rate == 0 {
+            stream.decode_next_packet();
+            if stream.source_channels == 0 || stream.sample_rate == 0 {
+                bail!("streaming audio missing channel layout or sample rate");
+            }
+        }
+        Ok(stream)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn open_reader(
+        backing: &AudioStreamBacking,
+    ) -> Result<(
+        Box<dyn FormatReader>,
+        Box<dyn AudioDecoder>,
+        u32,
+        i64,
+        usize,
+        bool,
+        Option<usize>,
+        Option<u32>,
+    )> {
+        let (media, ext) = backing.open_media()?;
+        let mss = MediaSourceStream::new(media, Default::default());
+        let mut hint = Hint::new();
+        if let Some(ext) = ext {
+            hint.with_extension(ext);
+        }
+        let format = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                mss,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|e| anyhow!("unsupported audio container: {e}"))?;
+        let track = format
+            .default_track(TrackType::Audio)
+            .ok_or_else(|| anyhow!("no audio track"))?;
+        let track_id = track.id;
+        let start_ts = track.start_ts.get();
+        let params = track
+            .codec_params
+            .as_ref()
+            .and_then(|p| p.audio())
+            .ok_or_else(|| anyhow!("no audio codec parameters"))?
+            .clone();
+        // MPEG-1 Layer III allows a 511-byte bit reservoir, which at 32 kbps (~83 main_data
+        // bytes/frame) spans up to 7 frames plus IMDCT/polyphase warmup; Symphonia's MPA demuxer
+        // only backs up at most 4 reference frames on seek, so pre-roll 10 MPEG frames (11520
+        // samples) on MP3 seeks to guarantee a primed reservoir and filterbank.
+        let seek_preroll_frames = if params.codec == CODEC_ID_MP3 {
+            10 * 1152
+        } else {
+            0
+        };
+        // Symphonia 0.6.1's RIFF/WAV demuxer computes `seek_pos = data_start + actual_ts * block_size`,
+        // which treats ADPCM block byte size as bytes-per-frame and seeks past EOF.
+        let broken_container_seek = matches!(
+            params.codec,
+            CODEC_ID_ADPCM_IMA_WAV
+                | CODEC_ID_ADPCM_MS
+                | CODEC_ID_ADPCM_G722
+                | CODEC_ID_ADPCM_G726
+                | CODEC_ID_ADPCM_G726LE
+                | CODEC_ID_ADPCM_IMA_QT
+        );
+        let channels = params.channels.as_ref().map(|c| c.count());
+        let sample_rate = params.sample_rate;
+        let decoder = symphonia::default::get_codecs()
+            .make_audio_decoder(&params, &AudioDecoderOptions::default())
+            .map_err(|e| anyhow!("unsupported audio codec: {e}"))?;
+        Ok((
+            format,
+            decoder,
+            track_id,
+            start_ts,
+            seek_preroll_frames,
+            broken_container_seek,
+            channels,
+            sample_rate,
+        ))
+    }
+
+    fn reopen_from_start(&mut self) -> Result<()> {
+        let (
+            format,
+            decoder,
+            track_id,
+            start_ts,
+            seek_preroll_frames,
+            broken_container_seek,
+            channels,
+            sample_rate,
+        ) = Self::open_reader(&self.backing)?;
+        self.format = format;
+        self.decoder = decoder;
+        self.track_id = track_id;
+        self.start_ts = start_ts;
+        self.seek_preroll_frames = seek_preroll_frames;
+        self.broken_container_seek = broken_container_seek;
+        if let Some(ch) = channels {
+            self.source_channels = ch;
+        }
+        if let Some(rate) = sample_rate {
+            self.sample_rate = rate;
+        }
+        self.pending.clear();
+        self.pending_offset = 0;
+        self.skip_frames = 0;
+        self.eof = false;
+        Ok(())
+    }
+
+    /// Effective output channel count (`1` when `force_to_mono` is active, else source channels).
+    pub fn channels(&self) -> usize {
+        if self.force_to_mono {
+            1
+        } else {
+            self.source_channels.max(1)
+        }
+    }
+
+    pub fn source_channels(&self) -> usize {
+        self.source_channels.max(1)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Seeks to 0-based interleaved output frame `frame`.
+    pub fn seek(&mut self, frame: usize) -> Result<()> {
+        self.pending.clear();
+        self.pending_offset = 0;
+        self.skip_frames = 0;
+        self.eof = false;
+        if self.broken_container_seek {
+            self.reopen_from_start()?;
+            self.skip_frames = frame;
+            return Ok(());
+        }
+        let target_ts = self.start_ts.saturating_add(frame as i64);
+        let seek_ts = self
+            .start_ts
+            .saturating_add(frame.saturating_sub(self.seek_preroll_frames) as i64);
+        match self.format.seek(
+            SeekMode::Accurate,
+            SeekTo::Timestamp {
+                ts: Timestamp::new(seek_ts),
+                track_id: self.track_id,
+            },
+        ) {
+            Ok(seeked) if seeked.actual_ts <= Timestamp::new(target_ts) => {
+                self.decoder.reset();
+                // Symphonia trims encoder delay (`ts < start_ts`) via `packet.trim_start` before
+                // emitting decoded frames, so count post-trim frames from `max(actual_ts, start_ts)`.
+                let post_trim_ts = seeked.actual_ts.get().max(self.start_ts);
+                self.skip_frames = target_ts.saturating_sub(post_trim_ts) as usize;
+                Ok(())
+            }
+            // Some containers (notably VBR MP3s without a Xing/VBRI header) estimate `num_frames`
+            // from the first packet's bitrate and report `SeekErrorKind::OutOfRange` for valid
+            // mid-file positions. Fall back to reopening from the start and skipping frames so
+            // both valid seeks and true past-EOF seeks stay exact.
+            _ => {
+                self.reopen_from_start()?;
+                self.skip_frames = frame;
+                Ok(())
+            }
+        }
+    }
+
+    /// Decodes up to `out.len() / self.channels()` interleaved frames into `out`, returning the
+    /// number of frames written (`0` indicates end-of-stream).
+    pub fn read_frames(&mut self, out: &mut [f32]) -> usize {
+        let out_ch = self.channels();
+        let want_frames = out.len() / out_ch;
+        if want_frames == 0 {
+            return 0;
+        }
+        let mut written_frames = 0usize;
+        while written_frames < want_frames {
+            if self.pending_offset >= self.pending.len() {
+                if self.eof || !self.decode_next_packet() {
+                    break;
+                }
+            }
+            let avail_samples = self.pending.len() - self.pending_offset;
+            let avail_frames = avail_samples / out_ch;
+            if avail_frames == 0 {
+                self.pending.clear();
+                self.pending_offset = 0;
+                continue;
+            }
+            let take_frames = avail_frames.min(want_frames - written_frames);
+            let take_samples = take_frames * out_ch;
+            let dst_start = written_frames * out_ch;
+            out[dst_start..dst_start + take_samples].copy_from_slice(
+                &self.pending[self.pending_offset..self.pending_offset + take_samples],
+            );
+            self.pending_offset += take_samples;
+            written_frames += take_frames;
+        }
+        written_frames
+    }
+
+    fn decode_next_packet(&mut self) -> bool {
+        self.pending.clear();
+        self.pending_offset = 0;
+        loop {
+            let packet = match self.format.next_packet() {
+                Ok(Some(packet)) => packet,
+                Ok(None) => {
+                    self.eof = true;
+                    return false;
+                }
+                Err(SymphoniaError::IoError(e))
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    self.eof = true;
+                    return false;
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return false;
+                }
+            };
+            if packet.track_id != self.track_id {
+                continue;
+            }
+            match self.decoder.decode(&packet) {
+                Ok(buffer) => {
+                    let spec = buffer.spec();
+                    let src_ch = spec.channels().count();
+                    if self.source_channels == 0 {
+                        self.source_channels = src_ch;
+                    }
+                    if self.sample_rate == 0 {
+                        self.sample_rate = spec.rate();
+                    }
+                    if src_ch == 0 {
+                        continue;
+                    }
+                    buffer.copy_to_vec_interleaved(&mut self.packet_scratch);
+                    let decoded_frames = self.packet_scratch.len() / src_ch;
+                    if decoded_frames == 0 {
+                        continue;
+                    }
+                    if self.skip_frames >= decoded_frames {
+                        self.skip_frames -= decoded_frames;
+                        continue;
+                    }
+                    let start_frame = self.skip_frames;
+                    self.skip_frames = 0;
+                    let slice = &self.packet_scratch[start_frame * src_ch..];
+                    if self.force_to_mono && src_ch > 1 {
+                        let inv = 1.0 / src_ch as f32;
+                        self.pending.reserve(decoded_frames - start_frame);
+                        for frame in slice.chunks_exact(src_ch) {
+                            let sum: f32 = frame.iter().sum();
+                            self.pending.push(sum * inv);
+                        }
+                    } else {
+                        self.pending.extend_from_slice(slice);
+                    }
+                    if !self.pending.is_empty() {
+                        return true;
+                    }
+                }
+                Err(SymphoniaError::DecodeError(_)) => {
+                    self.skip_frames = self.skip_frames.saturating_sub(packet.dur.get() as usize);
+                    continue;
+                }
+                Err(_) => {
+                    self.eof = true;
+                    return false;
+                }
+            }
+        }
+    }
 }
 
 /// [`decode`]; `untrimmed` keeps the frames the container marks as encoder delay and padding
@@ -902,5 +1375,183 @@ AudioImporter:
             (clip44.channels, clip44.sample_rate, clip44.frames()),
             (2, 44_100, 84_672)
         );
+    }
+
+    #[test]
+    fn audio_stream_decoder_matches_full_decode_seeks_and_slashes_ram() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/projects/networkcaching/Content/audio");
+
+        for (file, check_ratio) in [
+            ("stereo.ogg", true),
+            ("tone.mp3", true),
+            ("vbr.mp3", true),
+            ("adpcm.wav", false),
+        ] {
+            let path = root.join(file);
+            let raw: Arc<[u8]> = std::fs::read(&path).unwrap().into();
+            let full = AudioImporter::default()
+                .import(&path, &raw, &Value::Null)
+                .unwrap();
+            let ch = full.channels as usize;
+            let frames = full.frames();
+            assert!(frames > 1000, "{file}: expected >1000 frames, got {frames}");
+
+            if check_ratio {
+                let f32_bytes = full.samples.len() * std::mem::size_of::<f32>();
+                let i16_bytes = full.samples.len() * std::mem::size_of::<i16>();
+                assert!(
+                    raw.len() * 5 <= f32_bytes && raw.len() * 4 <= i16_bytes,
+                    "{file}: expected CompressedInMemory raw bytes ({}) <= 1/5 f32 ({f32_bytes}) and <= 1/4 PCM16 ({i16_bytes})",
+                    raw.len()
+                );
+            }
+
+            // 1. CompressedInMemory (`Bytes`) full sequential stream matches `AudioImporter::import`.
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_string);
+            let bytes_backing = AudioStreamBacking::Bytes {
+                data: raw.clone(),
+                extension: ext,
+            };
+            assert_eq!(bytes_backing.resident_bytes(), raw.len());
+            let mut dec = AudioStreamDecoder::open(bytes_backing, false).unwrap();
+            assert_eq!(dec.channels(), ch);
+            assert_eq!(dec.sample_rate(), full.sample_rate);
+            let mut streamed = Vec::with_capacity(full.samples.len());
+            let mut buf = vec![0.0f32; 512 * ch];
+            loop {
+                let got = dec.read_frames(&mut buf);
+                if got == 0 {
+                    break;
+                }
+                streamed.extend_from_slice(&buf[..got * ch]);
+            }
+            assert_eq!(streamed.len(), full.samples.len(), "{file} sample count");
+            let max_diff = streamed
+                .iter()
+                .zip(&full.samples)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-6,
+                "{file}: sequential stream differed from full import by {max_diff}"
+            );
+
+            // 2. Seeking forward and rewinding to frame 0 matches full import (within codec
+            //    overlap-add tolerance at arbitrary mid-file seek points).
+            for target in [200, frames / 3, (frames * 2) / 3, 0] {
+                dec.seek(target).unwrap();
+                let check_frames = 512.min(frames - target);
+                let mut slice = vec![0.0f32; check_frames * ch];
+                let mut read = 0usize;
+                while read < check_frames {
+                    let got = dec.read_frames(&mut slice[read * ch..]);
+                    if got == 0 {
+                        break;
+                    }
+                    read += got;
+                }
+                assert_eq!(read, check_frames, "{file} seek({target}) read count");
+                let expected = &full.samples[target * ch..(target + check_frames) * ch];
+                // After a mid-file seek in MDCT codecs (Vorbis/MP3), the first packet's overlap
+                // window warms up cleanly; verify RMS across the read window is tightly matched.
+                let sum_sq: f64 = slice
+                    .iter()
+                    .zip(expected)
+                    .map(|(&a, &b)| {
+                        let d = (a - b) as f64;
+                        d * d
+                    })
+                    .sum();
+                let rms = (sum_sq / slice.len() as f64).sqrt();
+                assert!(
+                    rms < 0.02,
+                    "{file}: seek({target}) RMS error {rms} too large"
+                );
+            }
+
+            // 3. Streaming (`File`) retains 0 resident bytes and matches full import.
+            let file_backing = AudioStreamBacking::File { path: path.clone() };
+            assert_eq!(file_backing.resident_bytes(), 0);
+            let mut file_dec = AudioStreamDecoder::open(file_backing, false).unwrap();
+            let mut head = vec![0.0f32; 1024 * ch];
+            let got = file_dec.read_frames(&mut head);
+            assert_eq!(got, 1024);
+            assert_eq!(&head, &full.samples[..1024 * ch]);
+        }
+
+        // 4. `force_to_mono` without normalize streams identical mono downmix on the fly.
+        let ogg_path = root.join("stereo.ogg");
+        let ogg_bytes: Arc<[u8]> = std::fs::read(&ogg_path).unwrap().into();
+        let meta = unbound_yaml::parse_value("AudioImporter:\n  forceToMono: 1\n  normalize: 0\n")
+            .unwrap();
+        let mono_full = AudioImporter::default()
+            .import(&ogg_path, &ogg_bytes, &meta)
+            .unwrap();
+        assert_eq!(mono_full.channels, 1);
+        let mut mono_dec = AudioStreamDecoder::open(
+            AudioStreamBacking::Bytes {
+                data: ogg_bytes,
+                extension: Some("ogg".into()),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(mono_dec.channels(), 1);
+        let mut mono_streamed = Vec::new();
+        let mut buf = vec![0.0f32; 512];
+        loop {
+            let got = mono_dec.read_frames(&mut buf);
+            if got == 0 {
+                break;
+            }
+            mono_streamed.extend_from_slice(&buf[..got]);
+        }
+        assert_eq!(mono_streamed.len(), mono_full.samples.len());
+        let max_mono_diff = mono_streamed
+            .iter()
+            .zip(&mono_full.samples)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_mono_diff < 1e-6, "mono stream diff {max_mono_diff}");
+    }
+
+    #[test]
+    fn audio_cache_header_reads_metadata_without_decompressing_pcm() {
+        let dir =
+            std::env::temp_dir().join(format!("unbound-audio-header-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav_path = dir.join("clip.wav");
+        let meta_path = dir.join("clip.wav.meta");
+        let bytes = wav(2, 44_100, &[1000, -1000, 2000, -2000, 3000, -3000]);
+        std::fs::write(&wav_path, &bytes).unwrap();
+        std::fs::write(
+            &meta_path,
+            "fileFormatVersion: 2\nguid: 0123456789abcdef0123456789abcdef\nAudioImporter:\n  serializedVersion: 8\n  defaultSettings:\n    loadType: 2\n    compressionFormat: 1\n    preloadAudioData: 0\n  ambisonic: 1\n",
+        )
+        .unwrap();
+
+        let cache = crate::AssetCache::new(dir.join("cache"));
+        let importer = AudioImporter::default();
+        let imported = cache
+            .get_or_import(&importer, &wav_path, &meta_path)
+            .unwrap();
+        let (_, header) = cache
+            .get_header::<AudioImporter, AudioCacheHeader>(&importer, &wav_path, &meta_path)
+            .unwrap();
+        let header = header.expect("cached audio entry must contain AudioCacheHeader");
+        assert_eq!(header, AudioCacheHeader::from_imported(&imported));
+        assert_eq!(header.frames, 3);
+        assert_eq!(header.channels, 2);
+        assert_eq!(header.sample_rate, 44_100);
+        assert_eq!(header.settings.sample.load_type, LoadType::Streaming);
+        assert_eq!(header.settings.sample.compression_format, 1);
+        assert!(!header.settings.sample.preload_audio_data);
+        assert!(header.settings.ambisonic);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
