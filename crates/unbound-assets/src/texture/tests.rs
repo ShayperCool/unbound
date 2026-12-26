@@ -4274,3 +4274,647 @@ fn directional_lightmap_alpha_none_and_legacy_astc_rgba_preserve_alpha_and_dilat
         "expected alphaIsTransparency dilation on legacy ASTC_RGBA_4x4 (54), got {transparent_px:?}"
     );
 }
+
+#[test]
+fn etc_eac_mobile_encoders_preserve_fidelity_and_edge_cases() {
+    fn psnr(src: &[u8], dec: &[u8], channels: usize) -> f64 {
+        let mut mse = 0.0f64;
+        let mut n = 0usize;
+        for (a, b) in src.chunks_exact(4).zip(dec.chunks_exact(4)) {
+            for c in 0..channels {
+                let d = f64::from(a[c]) - f64::from(b[c]);
+                mse += d * d;
+                n += 1;
+            }
+        }
+        mse /= n as f64;
+        if mse == 0.0 {
+            999.0
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    // Smooth + detailed color texture (128x128 >= parallel threshold).
+    let (w, h) = (128u32, 128u32);
+    let mut color = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if x < 32 && y < 32 {
+                color[i..i + 4].copy_from_slice(&[64, 140, 210, 255]);
+            } else {
+                color[i] = ((x * 2) as u8).wrapping_add(((x ^ y) & 7) as u8);
+                color[i + 1] = ((y * 2) as u8).wrapping_add(((x + y) & 7) as u8);
+                color[i + 2] = (((x + y) & 255) as u8) / 2 + 40;
+                color[i + 3] = 255;
+            }
+        }
+    }
+
+    let etc1 = etc::compress_level(&color, w, h, BlockFormat::Etc1);
+    let etc2 = etc::compress_level(&color, w, h, BlockFormat::Etc2Rgb);
+    let etc1_dec = bcn::decode_level(BlockFormat::Etc1, &etc1, w, h);
+    let etc2_dec = bcn::decode_level(BlockFormat::Etc2Rgb, &etc2, w, h);
+    let etc1_psnr = psnr(&color, &etc1_dec, 3);
+    let etc2_psnr = psnr(&color, &etc2_dec, 3);
+    assert!(etc1_psnr > 22.0, "ETC1 PSNR {etc1_psnr:.2} dB too low");
+    assert!(
+        etc2_psnr >= etc1_psnr && etc2_psnr > 32.0,
+        "ETC2_RGB PSNR {etc2_psnr:.2} dB vs ETC1 {etc1_psnr:.2} dB"
+    );
+
+    // UI texture with transparent zero-alpha border and soft alpha edge.
+    let mut ui = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let dx = x as i32 - 64;
+            let dy = y as i32 - 64;
+            let dist = ((dx * dx + dy * dy) as f32).sqrt();
+            let a = if dist < 32.0 {
+                255
+            } else if dist > 48.0 {
+                0
+            } else {
+                (((48.0 - dist) / 16.0).clamp(0.0, 1.0) * 255.0) as u8
+            };
+            ui[i..i + 4].copy_from_slice(&[(x * 2) as u8, (y * 2) as u8, 180, a]);
+        }
+    }
+    let rgba8 = etc::compress_level(&ui, w, h, BlockFormat::Etc2Rgba8);
+    let rgba8_dec = bcn::decode_level(BlockFormat::Etc2Rgba8, &rgba8, w, h);
+    assert!(psnr(&ui, &rgba8_dec, 4) > 35.0);
+
+    // Punchthrough RGBA1 preserves hard alpha threshold (<128 transparent, >=128 opaque).
+    let rgba1 = etc::compress_level(&ui, w, h, BlockFormat::Etc2Rgba1);
+    let rgba1_dec = bcn::decode_level(BlockFormat::Etc2Rgba1, &rgba1, w, h);
+    for (src, dec) in ui.chunks_exact(4).zip(rgba1_dec.chunks_exact(4)) {
+        if src[3] < 128 {
+            assert_eq!(dec[3], 0);
+        } else {
+            assert_eq!(dec[3], 255);
+        }
+    }
+
+    // Normal map on ETC2 RGB and EAC RG.
+    let mut normals = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let fx = (x as f32 * 0.1).sin() * 0.6;
+            let fy = (y as f32 * 0.1).cos() * 0.6;
+            let fz = (1.0 - (fx * fx + fy * fy).min(0.99)).sqrt();
+            normals[i] = ((fx * 0.5 + 0.5) * 255.0) as u8;
+            normals[i + 1] = ((fy * 0.5 + 0.5) * 255.0) as u8;
+            normals[i + 2] = ((fz * 0.5 + 0.5) * 255.0) as u8;
+            normals[i + 3] = 255;
+        }
+    }
+    let eac_rg = etc::compress_level(&normals, w, h, BlockFormat::EacRg);
+    let eac_rg_dec = bcn::decode_level(BlockFormat::EacRg, &eac_rg, w, h);
+    assert!(psnr(&normals, &eac_rg_dec, 2) > 45.0);
+
+    let eac_r = etc::compress_level(&normals, w, h, BlockFormat::EacR);
+    let eac_r_dec = bcn::decode_level(BlockFormat::EacR, &eac_r, w, h);
+    assert!(psnr(&normals, &eac_r_dec, 1) > 45.0);
+
+    // Solid fast-path control: uniform block matches closely, and changing one single pixel in
+    // the corner must disable the solid shortcut and remain visible in the decoded output.
+    let mut solid = [120u8, 180, 60, 200].repeat((w * h) as usize);
+    let solid_enc = etc::compress_level(&solid, w, h, BlockFormat::Etc2Rgba8);
+    let solid_dec = bcn::decode_level(BlockFormat::Etc2Rgba8, &solid_enc, w, h);
+    assert!(psnr(&solid, &solid_dec, 4) > 50.0);
+    let last_px = ((w * h - 1) * 4) as usize;
+    solid[last_px..last_px + 4].copy_from_slice(&[250, 10, 240, 20]);
+    let perturbed_enc = etc::compress_level(&solid, w, h, BlockFormat::Etc2Rgba8);
+    assert_ne!(solid_enc, perturbed_enc);
+    let perturbed_dec = bcn::decode_level(BlockFormat::Etc2Rgba8, &perturbed_enc, w, h);
+    assert!(perturbed_dec[last_px + 3] < 60);
+    assert!(perturbed_dec[last_px + 1] < 80);
+
+    // NPOT and tiny edge dimensions across all ETC/EAC formats.
+    for (ew, eh) in [(1u32, 1u32), (3, 5), (17, 13), (65, 33)] {
+        let pixels: Vec<u8> = (0..(ew * eh) as usize)
+            .flat_map(|i| {
+                [
+                    ((i * 19) & 255) as u8,
+                    ((i * 37) & 255) as u8,
+                    ((i * 73) & 255) as u8,
+                    if i % 3 == 0 { 0 } else { 255 },
+                ]
+            })
+            .collect();
+        for fmt in [
+            BlockFormat::Etc1,
+            BlockFormat::Etc2Rgb,
+            BlockFormat::Etc2Rgba8,
+            BlockFormat::Etc2Rgba1,
+            BlockFormat::EacR,
+            BlockFormat::EacRg,
+        ] {
+            let blocks = etc::compress_level(&pixels, ew, eh, fmt);
+            assert_eq!(blocks.len(), fmt.level_size(ew, eh));
+            let decoded = bcn::decode_level(fmt, &blocks, ew, eh);
+            assert_eq!(decoded.len(), pixels.len());
+        }
+    }
+
+    // Opacity detector edge-case controls across chunk boundaries (1..=40 pixels).
+    for px_count in 1..=40 {
+        let mut buf = [10u8, 20, 30, 255].repeat(px_count);
+        assert!(astc::is_opaque_rgba8(&buf));
+        for target in [0, px_count / 2, px_count - 1] {
+            buf[target * 4 + 3] = 254;
+            assert!(!astc::is_opaque_rgba8(&buf));
+            buf[target * 4 + 3] = 255;
+        }
+    }
+}
+
+#[test]
+fn astc_fast_strip_encoder_is_deterministic_and_preserves_fidelity_and_controls() {
+    fn psnr(src: &[u8], dec: &[u8], channels: usize) -> f64 {
+        let mut mse = 0.0f64;
+        let mut n = 0usize;
+        for (a, b) in src.chunks_exact(4).zip(dec.chunks_exact(4)) {
+            for c in 0..channels {
+                let d = f64::from(a[c]) - f64::from(b[c]);
+                mse += d * d;
+                n += 1;
+            }
+        }
+        mse /= n as f64;
+        if mse == 0.0 {
+            999.0
+        } else {
+            10.0 * (255.0 * 255.0 / mse).log10()
+        }
+    }
+
+    // Non-multiple-of-footprint dimensions spanning multiple 8-block-row strips.
+    let (w, h) = (131u32, 97u32);
+    let mut color = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            if y < 32 {
+                // Uniform top band exercises uniform-strip shortcut.
+                color[i..i + 4].copy_from_slice(&[90, 150, 210, 255]);
+            } else {
+                color[i] = (x * 255 / w) as u8;
+                color[i + 1] = (y * 255 / h) as u8;
+                color[i + 2] = ((x ^ y) & 255) as u8;
+                color[i + 3] = if (x + y) % 7 == 0 { 128 } else { 255 };
+            }
+        }
+    }
+
+    for (fmt, min_psnr) in [
+        (BlockFormat::Astc4x4, 33.0),
+        (BlockFormat::Astc5x5, 29.0),
+        (BlockFormat::Astc6x6, 26.0),
+        (BlockFormat::Astc8x8, 22.0),
+    ] {
+        let enc = astc::Encoder::new(fmt, 0, 0);
+        let baseline = enc.compress(&color, w, h);
+        assert_eq!(baseline.len(), fmt.level_size(w, h));
+        let dec = astc::decode(&baseline, w, h, fmt);
+        assert!(
+            psnr(&color, &dec, 4) > min_psnr,
+            "{fmt:?} PSNR {:.2} below {min_psnr}",
+            psnr(&color, &dec, 4)
+        );
+        // Concurrent callers must produce byte-identical output even when `active > 2` falls back
+        // to sequential strip execution.
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| {
+                    let pixels = &color;
+                    s.spawn(move || astc::Encoder::new(fmt, 0, 0).compress(pixels, w, h))
+                })
+                .collect();
+            for handle in handles {
+                assert_eq!(
+                    handle.join().unwrap(),
+                    baseline,
+                    "fast {fmt:?} diverged under concurrent contention"
+                );
+            }
+        });
+    }
+
+    // Uniform-strip negative control: perturbing one single pixel in an otherwise uniform texture
+    // must bypass the uniform-strip fast path and remain distinct in the decoded output.
+    let mut solid = [80u8, 120, 200, 255].repeat((128 * 128) as usize);
+    let solid_blocks = astc::compress(&solid, 128, 128, BlockFormat::Astc4x4);
+    let solid_dec = astc::decode(&solid_blocks, 128, 128, BlockFormat::Astc4x4);
+    assert!(psnr(&solid, &solid_dec, 4) > 55.0);
+    let corner = (128 * 128 - 1) * 4;
+    solid[corner..corner + 4].copy_from_slice(&[250, 10, 10, 255]);
+    let perturbed = astc::compress(&solid, 128, 128, BlockFormat::Astc4x4);
+    assert_ne!(solid_blocks, perturbed);
+    let perturbed_dec = astc::decode(&perturbed, 128, 128, BlockFormat::Astc4x4);
+    assert!(perturbed_dec[corner] > 200);
+    assert!(perturbed_dec[corner + 2] < 80);
+
+    // Parallel HDR f32->f16 conversion (>65536 floats) with NaN and infinite values.
+    let (hw, hh) = (131u32, 131u32);
+    let hdr_bytes: Vec<u8> = (0..(hw * hh) as usize)
+        .flat_map(|i| {
+            let v = match i % 11 {
+                0 => [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0],
+                _ => [
+                    (i % hw as usize) as f32 * 0.03,
+                    (i / hw as usize) as f32 * 0.02,
+                    1.75,
+                    1.0,
+                ],
+            };
+            v.into_iter().flat_map(f32::to_le_bytes)
+        })
+        .collect();
+    let hdr_blocks = astc::Encoder::new(BlockFormat::AstcHdr6x6, 0, 0).compress(&hdr_bytes, hw, hh);
+    assert_eq!(hdr_blocks.len(), BlockFormat::AstcHdr6x6.level_size(hw, hh));
+    let hdr_dec = astc::decode_f32(&hdr_blocks, hw, hh, BlockFormat::AstcHdr6x6);
+    assert!(hdr_dec.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn mipmaps_srgb_lut_and_parallel_passes_are_bit_exact_with_scalar_references() {
+    let ref_srgb_u8 = |v: f32| mipmaps::quantize((mipmaps::linear_to_gamma(v) * 255.0) as f64);
+
+    // Special values: NaN, infinities, negatives, subnormals, and boundary ULPs.
+    let min_bits = 0.003_130_8_f32.to_bits();
+    let one_bits = 1.0_f32.to_bits();
+    let mut specials = vec![
+        f32::NAN,
+        -f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        -10.0,
+        -0.001,
+        -0.0,
+        0.0,
+        f32::from_bits(1),
+        f32::from_bits(0x0080_0000),
+        1.0,
+        1.5,
+        100.0,
+    ];
+    for delta in -16i32..=16 {
+        specials.push(f32::from_bits((min_bits as i32 + delta) as u32));
+        specials.push(f32::from_bits((one_bits as i32 + delta) as u32));
+    }
+    for v in specials {
+        assert_eq!(
+            mipmaps::linear_to_srgb_u8(v),
+            ref_srgb_u8(v),
+            "mismatch at special value {v:?} (bits={:#010x})",
+            v.to_bits()
+        );
+    }
+
+    // Exhaustively check every one of the 255 byte transition boundaries (+/- 4 ULPs).
+    for target in 1u8..=255 {
+        let mut lo = 0u32;
+        let mut hi = one_bits;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if ref_srgb_u8(f32::from_bits(mid)) >= target {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        for bits in lo.saturating_sub(4)..=lo.saturating_add(4) {
+            let v = f32::from_bits(bits);
+            assert_eq!(
+                mipmaps::linear_to_srgb_u8(v),
+                ref_srgb_u8(v),
+                "boundary mismatch at target={target} bits={bits:#010x}"
+            );
+        }
+    }
+
+    // Dense sweep over [0, 1].
+    for i in 0..=65536u32 {
+        let v = i as f32 / 65536.0;
+        assert_eq!(mipmaps::linear_to_srgb_u8(v), ref_srgb_u8(v));
+    }
+
+    // Verify parallel mipmap chains (Box, Kaiser, Bilinear NPOT, Height Sobel & Central, Fade)
+    // produce exact level sizes and survive degenerate/tiny dimensions and NaN floats.
+    let (w, h) = (256u32, 256u32);
+    let data: Vec<u8> = (0..(w * h) as usize)
+        .flat_map(|i| {
+            let x = i % w as usize;
+            let y = i / w as usize;
+            [
+                ((x * 13 + y * 5) & 255) as u8,
+                ((x * 7 ^ y * 17) & 255) as u8,
+                ((x + y * 3) & 255) as u8,
+                if (x + y) % 9 == 0 { 0 } else { 255 },
+            ]
+        })
+        .collect();
+    for (filter, srgb, height, fade) in [
+        (0, true, None, None),
+        (0, false, None, Some((1, 4))),
+        (1, true, None, None),
+        (1, false, None, None),
+        (0, false, Some((0.25, 1)), None),
+        (0, false, Some((0.25, 0)), Some((1, 3))),
+    ] {
+        let settings = TextureSettings {
+            mipmaps: true,
+            srgb,
+            mip_filter: filter,
+            texture_type: if height.is_some() {
+                TextureType::NormalMap
+            } else {
+                TextureType::Default
+            },
+            normal_from_height: height,
+            mip_fade: fade,
+            ..TextureSettings::default()
+        };
+        let mips = pipeline::mip_chain_with_columns(
+            Image {
+                width: w,
+                height: h,
+                format: TextureFormat::Rgba8,
+                data: data.clone(),
+            },
+            &settings,
+            None,
+        );
+        assert_eq!(mips.len(), 9);
+        assert_eq!(mips.last().unwrap().width, 1);
+        assert_eq!(mips.last().unwrap().height, 1);
+    }
+
+    // Odd NPOT parallel bilinear mip chain + 1x1 / 1x5 / 5x1 height-map edge cases.
+    let odd_data: Vec<u8> = (0..257 * 255 * 4).map(|i| ((i * 29) & 255) as u8).collect();
+    let odd_mips = pipeline::mip_chain_with_columns(
+        Image {
+            width: 257,
+            height: 255,
+            format: TextureFormat::Rgba8,
+            data: odd_data,
+        },
+        &TextureSettings {
+            mipmaps: true,
+            srgb: true,
+            ..TextureSettings::default()
+        },
+        None,
+    );
+    assert_eq!(odd_mips[0].width, 257);
+    assert_eq!(odd_mips[1].width, 128);
+    assert_eq!(odd_mips[1].height, 127);
+
+    for (ew, eh) in [(1u32, 1u32), (1, 5), (5, 1)] {
+        let h_mips = pipeline::mip_chain_with_columns(
+            Image {
+                width: ew,
+                height: eh,
+                format: TextureFormat::Rgba8,
+                data: vec![128u8; (ew * eh * 4) as usize],
+            },
+            &TextureSettings {
+                mipmaps: true,
+                srgb: false,
+                texture_type: TextureType::NormalMap,
+                normal_from_height: Some((0.25, 1)),
+                ..TextureSettings::default()
+            },
+            None,
+        );
+        assert!(!h_mips.is_empty());
+    }
+
+    // Float level with NaN texels must encode without panicking.
+    let mut floats = vec![[0.25f32, 0.5, 0.75, 1.0]; 16 * 16];
+    floats[0] = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+    let encoded = mipmaps::Level::from_floats(16, 16, floats).into_encode(
+        1,
+        TextureFormat::Rgba8,
+        &mipmaps::Encoding {
+            srgb: true,
+            ..mipmaps::Encoding::default()
+        },
+    );
+    assert_eq!(encoded[..4], [0, 255, 0, 0]);
+}
+
+#[test]
+fn resize_bilinear_mitchell_bottom_up_and_encode_memory_paths_match_reference() {
+    // 1. `resize_pixels` (`mitchell_bottom_up`) must match flip -> mitchell -> flip byte-for-byte
+    //    across parallel downsampling, parallel upsampling, and tiny NPOT sizes.
+    for (sw, sh, dw, dh) in [
+        (513u32, 515u32, 257u32, 259u32),
+        (129, 131, 260, 261),
+        (3, 5, 2, 3),
+        (1, 1, 1, 1),
+    ] {
+        let src: Vec<u8> = (0..(sw * sh) as usize)
+            .flat_map(|i| {
+                [
+                    ((i * 17) & 255) as u8,
+                    ((i * 31 + 7) & 255) as u8,
+                    ((i * 53 + 11) & 255) as u8,
+                    if i % 4 == 0 { 0 } else { 255 },
+                ]
+            })
+            .collect();
+        let fast = resize_pixels(sw, sh, &src, dw, dh);
+        let mut flipped = Image {
+            width: sw,
+            height: sh,
+            format: TextureFormat::Rgba8,
+            data: src,
+        };
+        flipped.flip_rows();
+        let mut expected = resize::mitchell(&flipped, dw, dh);
+        expected.flip_rows();
+        assert_eq!(
+            fast, expected.data,
+            "mitchell_bottom_up mismatch for {sw}x{sh}->{dw}x{dh}"
+        );
+    }
+
+    // 2. Parallel `resample_bilinear` (RGBA8 and RGBA32F) matches scalar reference byte-for-byte.
+    let ref_bilinear_u8 = |img: &Image, dw: u32, dh: u32| -> Vec<u8> {
+        let taps = |n: u32, dn: u32| -> Vec<(usize, usize, f64)> {
+            (0..dn)
+                .map(|x| {
+                    let u = (x as f64 + 0.5) * n as f64 / dn as f64 - 0.5;
+                    let i = u.floor();
+                    let clamp = |v: f64| v.clamp(0.0, n as f64 - 1.0) as usize;
+                    (clamp(i), clamp(i + 1.0), u - i)
+                })
+                .collect()
+        };
+        let w = img.width as usize;
+        let xt = taps(img.width, dw);
+        let yt = taps(img.height, dh);
+        let x_row = |y: usize| -> Vec<[u8; 4]> {
+            xt.iter()
+                .map(|&(a, b, t)| {
+                    let pa = &img.data[(y * w + a) * 4..][..4];
+                    let pb = &img.data[(y * w + b) * 4..][..4];
+                    std::array::from_fn(|c| {
+                        (pa[c] as f64 * (1.0 - t) + pb[c] as f64 * t).floor() as u8
+                    })
+                })
+                .collect()
+        };
+        let mut out = Vec::with_capacity((dw * dh * 4) as usize);
+        for &(ya, yb, t) in &yt {
+            let ra = x_row(ya);
+            let rb = x_row(yb);
+            for (pa, pb) in ra.iter().zip(&rb) {
+                for c in 0..4 {
+                    out.push((pa[c] as f64 * (1.0 - t) + pb[c] as f64 * t).floor() as u8);
+                }
+            }
+        }
+        out
+    };
+    for (sw, sh, dw, dh) in [
+        (200u32, 180u32, 160u32, 140u32),
+        (32, 32, 150, 140),
+        (1, 1, 1, 1),
+    ] {
+        let img = Image {
+            width: sw,
+            height: sh,
+            format: TextureFormat::Rgba8,
+            data: (0..(sw * sh * 4) as usize)
+                .map(|i| ((i * 41 + 3) & 255) as u8)
+                .collect(),
+        };
+        let got = img.resample_bilinear(dw, dh);
+        assert_eq!(
+            got.data,
+            ref_bilinear_u8(&img, dw, dh),
+            "bilinear u8 mismatch {sw}x{sh}->{dw}x{dh}"
+        );
+    }
+    let f32_img = Image {
+        width: 140,
+        height: 140,
+        format: TextureFormat::Rgba32F,
+        data: (0..140 * 140 * 4)
+            .flat_map(|i| ((i % 251) as f32 * 0.01).to_le_bytes())
+            .collect(),
+    };
+    let f32_res = f32_img.resample_bilinear(130, 130);
+    assert_eq!(f32_res.data.len(), 130 * 130 * 16);
+
+    // 3. `encode::compress_blocks` draining path (`decode_mips=false`) and in-place cubemap flip
+    //    must produce byte-identical compressed blocks to `decode_mips=true`.
+    let make_cube = || {
+        let face_mip0 = vec![[40u8, 120, 200, 255]; 16 * 16]
+            .into_iter()
+            .enumerate()
+            .flat_map(|(i, mut p)| {
+                p[0] = ((i * 3) & 255) as u8;
+                p[1] = ((i / 16) * 16) as u8;
+                p
+            })
+            .collect::<Vec<u8>>();
+        let mut settings = TextureSettings::default();
+        settings.shape = TextureShape::Cube;
+        settings.mipmaps = false;
+        ImportedTexture {
+            name: "cube_test".into(),
+            width: 16,
+            height: 16,
+            original_width: 16,
+            original_height: 16,
+            format: TextureFormat::Rgba8,
+            srgb: true,
+            mips: (0..6)
+                .map(|_| MipLevel {
+                    width: 16,
+                    height: 16,
+                    data: face_mip0.clone(),
+                })
+                .collect(),
+            wrap_u: settings.wrap_u,
+            wrap_v: settings.wrap_v,
+            wrap_w: settings.wrap_w,
+            filter: settings.filter,
+            aniso: 1,
+            mip_bias: 0.0,
+            is_readable: false,
+            has_alpha: false,
+            sprites: Vec::new(),
+            import_settings_hash: 0,
+            settings,
+            layers: 6,
+            blocks: None,
+            crunched: None,
+            uncompressed: false,
+            usage_mode: 0,
+            approximation: None,
+            bc7: None,
+            source_format: None,
+            mips_blob: None,
+            stored_mip_count: 0,
+            blocks_top_down: false,
+            deferred_block_format: None,
+            deferred_crunch_format: None,
+        }
+    };
+    let mut cube_decoded = make_cube();
+    let mut cube_drained = make_cube();
+    let proj = ProjectCompression::default();
+    encode::compress_blocks(&mut cube_decoded, BlockFormat::Etc2Rgb, &proj, true);
+    encode::compress_blocks(&mut cube_drained, BlockFormat::Etc2Rgb, &proj, false);
+    assert_eq!(cube_decoded.blocks, cube_drained.blocks);
+    assert!(cube_drained.mips.is_empty());
+    assert_eq!(cube_drained.stored_mip_count, 1);
+    assert_eq!(cube_decoded.mips.len(), 6);
+    assert!(cube_decoded.blocks_top_down);
+
+    // 4. `compress_bc7` direct-into-buffer path handles both aligned and sub-4 mips cleanly.
+    let mut tex = import_pixels(
+        "bc7_test",
+        64,
+        64,
+        (0..64 * 64)
+            .flat_map(|i| [((i * 5) & 255) as u8, ((i * 11) & 255) as u8, 128, 255])
+            .collect(),
+        TextureSettings {
+            mipmaps: true,
+            srgb: false,
+            ..TextureSettings::default()
+        },
+    );
+    let bc7 = compress_bc7(&tex).expect("64x64 RGBA8 2D texture compresses to BC7");
+    assert_eq!(bc7.len(), tex.mips.len());
+    assert_eq!(bc7[0].len(), 16 * 16 * 16);
+    assert_eq!(bc7.last().unwrap().len(), 16);
+    // Verify `import_generated` with LinearColor (`Level::from_floats`) produces valid mips.
+    let lin_colors: Vec<[f32; 4]> = (0..32 * 32)
+        .map(|i| [(i % 32) as f32 / 31.0, (i / 32) as f32 / 31.0, 0.4, 1.0])
+        .collect();
+    let generated = import_generated(
+        "gen_lin",
+        32,
+        32,
+        GeneratedTexels::LinearColor(lin_colors),
+        &unbound_yaml::Value::Null,
+        TextureSettings {
+            mipmaps: true,
+            srgb: true,
+            ..TextureSettings::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(generated.mips.len(), 6);
+    tex.mips.clear();
+}
