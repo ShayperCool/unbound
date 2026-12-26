@@ -496,13 +496,15 @@ pub struct NativeCacheTrimStats {
     pub freed_bytes: usize,
     pub cleared_umesh_bytes: usize,
     pub cleared_sprite_texel_bytes: usize,
+    pub cleared_bundle_block_cache_bytes: usize,
     pub cleared_subdoc_cache: bool,
     pub cleared_editor_resources: bool,
 }
 
 /// Releases transient native decode and document caches (`.umesh` MRU buffer, UYB2 sub-document
-/// index cache, traced sprite texel cache, `DocumentLoader` prefab cache, and baked editor
-/// resources cache) so Android `LowMemory` and scene transitions return RAM to the OS promptly.
+/// index cache, traced sprite texel cache, global UnityFS AssetBundle decoded-block LRU cache,
+/// `DocumentLoader` prefab cache, and baked editor resources cache) so Android `LowMemory` and
+/// scene transitions return RAM to the OS promptly.
 pub fn trim_native_caches() -> NativeCacheTrimStats {
     let mut stats = NativeCacheTrimStats::default();
     if let Some(cache) = LAST_UMESH_BYTES.get()
@@ -520,6 +522,9 @@ pub fn trim_native_caches() -> NativeCacheTrimStats {
         stats.cleared_sprite_texel_bytes = len;
         stats.freed_bytes = stats.freed_bytes.saturating_add(len);
     }
+    let cleared_bundle_blocks = unbound_bundle::bundle::evict_global_block_cache();
+    stats.cleared_bundle_block_cache_bytes = cleared_bundle_blocks;
+    stats.freed_bytes = stats.freed_bytes.saturating_add(cleared_bundle_blocks);
     if let Some(cache) = SUBDOC_INDEX_CACHE.get()
         && let Ok(mut guard) = cache.lock()
     {
@@ -6995,5 +7000,59 @@ InputManager:
         assert_eq!(readable_decoded.rgba_bottom_up, small_pixels);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn trim_native_caches_evicts_assetbundle_block_cache_and_keeps_archive_readable() {
+        let _assets_guard = EXTRACTED_ASSETS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _ = trim_native_caches();
+
+        // Build a >256 KiB chunked LZ4 UnityFS archive so `Archive::open_bytes` selects lazy
+        // chunked storage backed by the global decoded-block LRU cache.
+        let payload: Vec<u8> = (0..(384 * 1024))
+            .map(|i| ((i * 31 + 17) & 0xff) as u8)
+            .collect();
+        let raw_bundle = unbound_bundle::bundle::Bundle {
+            unity_version: "6000.0.71f1".into(),
+            files: vec![unbound_bundle::bundle::BundleFile {
+                path: "CAB-lowmem-test".into(),
+                flags: unbound_bundle::bundle::NODE_SERIALIZED,
+                data: payload.clone(),
+            }],
+        }
+        .write();
+        let archive =
+            unbound_bundle::bundle::Archive::open_bytes(raw_bundle, 0).expect("open lazy bundle");
+
+        // Reading a small slice decodes and caches its 128 KiB block in the global LRU cache.
+        let first_slice = archive
+            .stream("CAB-lowmem-test", 0, 64)
+            .expect("read before trim");
+        assert_eq!(first_slice.as_ref(), &payload[..64]);
+        let cached_before = unbound_bundle::bundle::global_block_cache_bytes();
+        assert!(
+            cached_before >= 128 * 1024,
+            "expected >= 128 KiB cached before trim, got {cached_before}"
+        );
+
+        let stats = trim_native_caches();
+        assert_eq!(stats.cleared_bundle_block_cache_bytes, cached_before);
+        assert!(stats.freed_bytes >= cached_before);
+        assert_eq!(unbound_bundle::bundle::global_block_cache_bytes(), 0);
+
+        let second = trim_native_caches();
+        assert_eq!(second.cleared_bundle_block_cache_bytes, 0);
+
+        // Control: the open Archive remains readable and re-decodes blocks on demand after trim.
+        let after_trim = archive
+            .stream("CAB-lowmem-test", 128 * 1024, 64)
+            .expect("read after trim");
+        assert_eq!(after_trim.as_ref(), &payload[128 * 1024..128 * 1024 + 64]);
+        assert!(unbound_bundle::bundle::global_block_cache_bytes() >= 128 * 1024);
+
+        drop(archive);
+        let _ = trim_native_caches();
     }
 }

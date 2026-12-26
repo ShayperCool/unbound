@@ -216,8 +216,9 @@ mod app_loop {
                     jni_bridge::AndroidLifecycleEvent::LowMemory => {
                         let stats = crate::managed_host::trim_native_caches();
                         crate::android_log_info(&format!(
-                            "Unbound: LowMemory trimmed native caches (freed_bytes={}, subdocs={}, editor_resources={})",
+                            "Unbound: LowMemory trimmed native caches (freed_bytes={}, bundle_blocks={}, subdocs={}, editor_resources={})",
                             stats.freed_bytes,
+                            stats.cleared_bundle_block_cache_bytes,
                             stats.cleared_subdoc_cache,
                             stats.cleared_editor_resources,
                         ));
