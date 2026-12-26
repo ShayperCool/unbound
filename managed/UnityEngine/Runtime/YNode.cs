@@ -638,13 +638,17 @@ namespace Unbound.Runtime
                 if (stringCount > (ulong)(length / 4))
                     throw new FormatException("bad string table size");
                 int sc = (int)stringCount;
-                string[] strings = sc == 0 ? Array.Empty<string>() : ArrayPool<string>.Shared.Rent(sc);
-                YNode[] scalarNodes = sc == 0 ? Array.Empty<YNode>() : ArrayPool<YNode>.Shared.Rent(sc);
-                string[][] singleKeyArrays = sc == 0 ? Array.Empty<string[]>() : ArrayPool<string[]>.Shared.Rent(sc);
+                string[] strings = null;
+                YNode[] scalarNodes = null;
+                string[][] singleKeyArrays = null;
                 bool[] hexBlobKeys = null;
-                KeyCacheSlot[] keyCache = ArrayPool<KeyCacheSlot>.Shared.Rent(KeyCacheMask + 1);
+                KeyCacheSlot[] keyCache = null;
                 try
                 {
+                    strings = sc == 0 ? Array.Empty<string>() : ArrayPool<string>.Shared.Rent(sc);
+                    scalarNodes = sc == 0 ? Array.Empty<YNode>() : ArrayPool<YNode>.Shared.Rent(sc);
+                    singleKeyArrays = sc == 0 ? Array.Empty<string[]>() : ArrayPool<string[]>.Shared.Rent(sc);
+                    keyCache = ArrayPool<KeyCacheSlot>.Shared.Rent(KeyCacheMask + 1);
                     var internSlots = s_CommonStrings;
                     for (int i = 0; i < sc; i++)
                     {
@@ -700,17 +704,29 @@ namespace Unbound.Runtime
                 {
                     // Clear only the exact prefix we populated so no references are retained in the pool
                     // without paying to zero oversized power-of-2 ArrayPool buckets twice.
-                    Array.Clear(keyCache, 0, KeyCacheMask + 1);
-                    ArrayPool<KeyCacheSlot>.Shared.Return(keyCache, clearArray: false);
+                    if (keyCache != null)
+                    {
+                        Array.Clear(keyCache, 0, KeyCacheMask + 1);
+                        ArrayPool<KeyCacheSlot>.Shared.Return(keyCache, clearArray: false);
+                    }
                     if (hexBlobKeys != null) ArrayPool<bool>.Shared.Return(hexBlobKeys, clearArray: false);
                     if (sc > 0)
                     {
-                        Array.Clear(singleKeyArrays, 0, sc);
-                        Array.Clear(scalarNodes, 0, sc);
-                        Array.Clear(strings, 0, sc);
-                        ArrayPool<string[]>.Shared.Return(singleKeyArrays, clearArray: false);
-                        ArrayPool<YNode>.Shared.Return(scalarNodes, clearArray: false);
-                        ArrayPool<string>.Shared.Return(strings, clearArray: false);
+                        if (singleKeyArrays != null)
+                        {
+                            Array.Clear(singleKeyArrays, 0, sc);
+                            ArrayPool<string[]>.Shared.Return(singleKeyArrays, clearArray: false);
+                        }
+                        if (scalarNodes != null)
+                        {
+                            Array.Clear(scalarNodes, 0, sc);
+                            ArrayPool<YNode>.Shared.Return(scalarNodes, clearArray: false);
+                        }
+                        if (strings != null)
+                        {
+                            Array.Clear(strings, 0, sc);
+                            ArrayPool<string>.Shared.Return(strings, clearArray: false);
+                        }
                     }
                 }
             }

@@ -394,6 +394,7 @@ namespace Unbound.Runtime
         Dictionary<long, object> m_ManagedReferences;
         YNode m_ReferenceTable;
         Dictionary<long, YNode> m_RefIdIndex;
+        bool m_RefIdIndexPopulated;
         readonly List<ISerializationCallbackReceiver> m_Callbacks = new List<ISerializationCallbackReceiver>();
 
         /// <summary>Whether the data is an importer's .meta settings, whose field names are
@@ -411,6 +412,7 @@ namespace Unbound.Runtime
         internal void ReadScriptObject(object target, YNode body)
         {
             m_ReferenceTable = body.Get("references");
+            m_RefIdIndexPopulated = false;
             m_RefIdIndex?.Clear();
             m_ManagedReferences?.Clear();
             m_Callbacks.Clear();
@@ -430,6 +432,7 @@ namespace Unbound.Runtime
                 m_Script = null;
                 m_Field = null;
                 m_ReferenceTable = null;
+                m_RefIdIndexPopulated = false;
                 if (m_RefIdIndex != null)
                 {
                     if (m_RefIdIndex.Count > 64) m_RefIdIndex = null;
@@ -659,7 +662,8 @@ namespace Unbound.Runtime
         internal void ScanScriptObject(Type type, YNode body)
         {
             m_ReferenceTable = body.Get("references");
-            m_RefIdIndex = null;
+            m_RefIdIndexPopulated = false;
+            m_RefIdIndex?.Clear();
             var visited = new HashSet<long>();
             void Fields(Type owner, YNode map, YNode modLayers, int depth, bool guiStatePayload = false)
             {
@@ -762,7 +766,20 @@ namespace Unbound.Runtime
                         return;
                 }
             }
-            Fields(type, body, ModificationLayerFields(body), 0);
+            try
+            {
+                Fields(type, body, ModificationLayerFields(body), 0);
+            }
+            finally
+            {
+                m_ReferenceTable = null;
+                m_RefIdIndexPopulated = false;
+                if (m_RefIdIndex != null)
+                {
+                    if (m_RefIdIndex.Count > 64) m_RefIdIndex = null;
+                    else m_RefIdIndex.Clear();
+                }
+            }
         }
 
         /// <summary>The script object being read (its class name) and its top-level field, for the
@@ -2781,11 +2798,13 @@ namespace Unbound.Runtime
             var list = m_ReferenceTable.Get("RefIds");
             if (list != null)
             {
-                if (m_RefIdIndex == null)
+                if (!m_RefIdIndexPopulated)
                 {
-                    m_RefIdIndex = new Dictionary<long, YNode>();
+                    if (m_RefIdIndex == null) m_RefIdIndex = new Dictionary<long, YNode>();
+                    else m_RefIdIndex.Clear();
                     foreach (var entry in list.Seq())
                         m_RefIdIndex.TryAdd(entry.Long("rid", long.MinValue), entry);
+                    m_RefIdIndexPopulated = true;
                 }
                 return m_RefIdIndex.TryGetValue(rid, out var found) ? found : null;
             }

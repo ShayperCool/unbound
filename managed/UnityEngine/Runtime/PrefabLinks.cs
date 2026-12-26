@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using UnityEngine;
 using Object = UnityEngine.Object;
@@ -130,19 +131,27 @@ namespace Unbound.Runtime
                 }
             }
             if (sorted) return;
-            // Stable insertion sort (modification lists are typically small and nearly sorted).
-            for (int i = 1; i < count; i++)
+            if (count <= 64)
             {
-                var item = Stored[i];
-                long key = item.Target.FileId;
-                int j = i - 1;
-                while (j >= 0 && Stored[j].Target.FileId > key)
+                // Zero-allocation stable insertion sort for small modification lists.
+                for (int i = 1; i < count; i++)
                 {
-                    Stored[j + 1] = Stored[j];
-                    j--;
+                    var item = Stored[i];
+                    long key = item.Target.FileId;
+                    int j = i - 1;
+                    while (j >= 0 && Stored[j].Target.FileId > key)
+                    {
+                        Stored[j + 1] = Stored[j];
+                        j--;
+                    }
+                    Stored[j + 1] = item;
                 }
-                Stored[j + 1] = item;
+                return;
             }
+            // O(N log N) stable fallback for large unsorted modification lists.
+            var ordered = Stored.OrderBy(static m => m.Target.FileId).ToList();
+            Stored.Clear();
+            Stored.AddRange(ordered);
         }
 
         internal bool Modifies(string guid, long fileId, string path)

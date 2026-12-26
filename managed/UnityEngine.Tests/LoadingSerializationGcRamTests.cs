@@ -546,6 +546,11 @@ namespace UnityEngine.Tests
             sw.Stop();
             long allocSer = (GC.GetAllocatedBytesForCurrentThread() - allocBeforeSer) / serIters;
             double msSer = sw.Elapsed.TotalMilliseconds / serIters;
+            Assert.NotNull(comp.polyRoot);
+            Assert.Same(comp.polyRoot, comp.polyRoot.next);
+            Assert.Equal("hello", Assert.IsType<BenchPolyDerived>(comp.polyRoot).extra);
+            Assert.Single(comp.polyList);
+            Assert.Same(comp.polyRoot, comp.polyList[0]);
             Object.DestroyImmediate(go);
             m_Output.WriteLine($"BENCH_SERIALIZATION_RICH: alloc={allocSer:N0} B, time={msSer:F3} ms");
             // Baseline before optimization: alloc=470,252 B, time=2.275 ms
@@ -1337,6 +1342,98 @@ namespace UnityEngine.Tests
                 if (nameNode != null) Assert.False(nameNode.CoverageOn);
                 var activeNode = doc.Body.Get("m_IsActive");
                 if (activeNode != null) Assert.False(activeNode.CoverageOn);
+            }
+        }
+
+        [Fact]
+        public void YamlReader_ReuseAcrossMultipleObjects_RepopulatesManagedReferenceRefIds()
+        {
+            static YNode MakePolyBody(long rid, int kind, string extra)
+            {
+                var refEntry = YNode.MakeMap(
+                    ("rid", YNode.MakeScalar(rid.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                    ("type", YNode.MakeMap(
+                        ("class", YNode.MakeScalar("LoadingSerializationGcRamTests/BenchPolyDerived")),
+                        ("ns", YNode.MakeScalar("UnityEngine.Tests")),
+                        ("asm", YNode.MakeScalar(typeof(BenchPolyDerived).Assembly.GetName().Name)))),
+                    ("data", YNode.MakeMap(
+                        ("kind", YNode.MakeScalar(kind.ToString(System.Globalization.CultureInfo.InvariantCulture))),
+                        ("extra", YNode.MakeScalar(extra)),
+                        ("next", YNode.MakeMap(("rid", YNode.MakeScalar(rid.ToString(System.Globalization.CultureInfo.InvariantCulture))))))));
+                return YNode.MakeMap(
+                    ("polyRoot", YNode.MakeMap(("rid", YNode.MakeScalar(rid.ToString(System.Globalization.CultureInfo.InvariantCulture))))),
+                    ("polyList", new YNode { Kind = YKind.Seq, Items = new[] { YNode.MakeMap(("rid", YNode.MakeScalar(rid.ToString(System.Globalization.CultureInfo.InvariantCulture)))) } }),
+                    ("references", YNode.MakeMap(("RefIds", new YNode { Kind = YKind.Seq, Items = new[] { refEntry } }))));
+            }
+
+            var resolver = new LoadedFile();
+            var reader = new YamlReader(resolver);
+            var go1 = new GameObject("PolyReuse1");
+            var go2 = new GameObject("PolyReuse2");
+            var go3 = new GameObject("PolyReuse3");
+            try
+            {
+                var c1 = go1.AddComponent<BenchRichComponent>();
+                var c2 = go2.AddComponent<BenchRichComponent>();
+                var c3 = go3.AddComponent<BenchRichComponent>();
+
+                // Object 1 populates m_RefIdIndex with <= 64 entries and clears it in finally.
+                reader.ReadScriptObject(c1, MakePolyBody(10, 1, "first"));
+                var d1 = Assert.IsType<BenchPolyDerived>(c1.polyRoot);
+                Assert.Equal(1, d1.kind);
+                Assert.Equal("first", d1.extra);
+                Assert.Same(d1, d1.next);
+                Assert.Single(c1.polyList);
+                Assert.Same(d1, c1.polyList[0]);
+
+                // Object 2 uses a distinct rid on the same reused YamlReader; must repopulate RefIds.
+                reader.ReadScriptObject(c2, MakePolyBody(20, 2, "second"));
+                var d2 = Assert.IsType<BenchPolyDerived>(c2.polyRoot);
+                Assert.Equal(2, d2.kind);
+                Assert.Equal("second", d2.extra);
+                Assert.Same(d2, d2.next);
+                Assert.Single(c2.polyList);
+                Assert.Same(d2, c2.polyList[0]);
+
+                // Object 3 reuses rid 10 with different payload; must not retain stale object 1 data.
+                reader.ReadScriptObject(c3, MakePolyBody(10, 3, "third"));
+                var d3 = Assert.IsType<BenchPolyDerived>(c3.polyRoot);
+                Assert.Equal(3, d3.kind);
+                Assert.Equal("third", d3.extra);
+                Assert.Same(d3, d3.next);
+                Assert.NotSame(d1, d3);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go1);
+                Object.DestroyImmediate(go2);
+                Object.DestroyImmediate(go3);
+            }
+        }
+
+        [Fact]
+        public void PrefabLinks_OrderByTarget_LargeUnsorted_IsStableAndSorted()
+        {
+            var data = new PrefabInstanceData();
+            // 200 unsorted modifications with duplicate FileIds to exercise the > 64 O(N log N) stable fallback.
+            for (int i = 0; i < 200; i++)
+            {
+                long fileId = (200 - i) % 17;
+                data.Stored.Add((new ObjectRef(fileId, null, 0), $"prop_{i}", i.ToString(), default));
+            }
+            data.OrderByTarget();
+            Assert.Equal(200, data.Stored.Count);
+            for (int i = 1; i < data.Stored.Count; i++)
+            {
+                long prevId = data.Stored[i - 1].Target.FileId;
+                long curId = data.Stored[i].Target.FileId;
+                Assert.True(prevId <= curId, $"Out of order at index {i}: {prevId} > {curId}");
+                if (prevId == curId)
+                {
+                    int prevIdx = int.Parse(data.Stored[i - 1].Value);
+                    int curIdx = int.Parse(data.Stored[i].Value);
+                    Assert.True(prevIdx < curIdx, $"Stability violated for FileId {curId}: {prevIdx} before {curIdx}");
+                }
             }
         }
     }
