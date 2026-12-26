@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using Unbound.Runtime;
+using Unity.Collections;
 using UnityEngine.Rendering;
 using Xunit;
 
@@ -536,6 +537,15 @@ namespace UnityEngine.Tests
                     mesh.boneWeights = new BoneWeight[4];
                     mesh.SetIndexBufferParams(3, IndexFormat.UInt16);
                     mesh.SetSubMesh(0, new SubMeshDescriptor(0, 3));
+                    var layoutAttrs = new[] { new VertexAttributeDescriptor(VertexAttribute.Position, VertexAttributeFormat.Float32, 3) };
+                    mesh.SetVertexBufferParams(2, layoutAttrs);
+                    using (var nativeAttrs = new NativeArray<VertexAttributeDescriptor>(layoutAttrs, Allocator.Temp))
+                    {
+                        mesh.SetVertexBufferParams(2, nativeAttrs);
+                    }
+                    Assert.True(mesh.m_CpuDataReleased);
+                    Assert.Throws<InvalidOperationException>(() => mesh.SetIndexBufferData(new ushort[] { 0, 1, 2 }, 0, 0, 3));
+                    Assert.Throws<InvalidOperationException>(() => mesh.SetIndexBufferData(Array.Empty<ushort>(), 0, 0, 0));
                     Assert.Equal(handle, mesh.Sync());
                     Assert.Equal(syncVersion, mesh.m_SyncVersion);
                     Assert.Equal(expectedVertexCount, mesh.vertexCount);
@@ -545,6 +555,11 @@ namespace UnityEngine.Tests
                     Assert.Throws<InvalidOperationException>(() => mesh.GetVertexBuffer(0));
                     Assert.Throws<InvalidOperationException>(() => mesh.GetIndexBuffer());
                     Assert.Throws<InvalidOperationException>(() => Mesh.AllocateWritableMeshData(mesh));
+                    var cloned = (Mesh)mesh.CloneObject();
+                    Assert.Equal(0, cloned.vertexCount);
+                    Assert.Equal(1, cloned.subMeshCount);
+                    Assert.Equal(0u, cloned.GetIndexCount(0));
+                    Object.DestroyImmediate(cloned);
 
                     // Positive control 5: meshes configured with extra GraphicsBuffer targets retain
                     // CPU arrays across UploadMeshData(true) so GetVertexBuffer/GetIndexBuffer work.

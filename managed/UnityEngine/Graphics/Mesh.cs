@@ -389,6 +389,12 @@ namespace UnityEngine
         {
             if (ReferenceEquals(this, source)) return;
             source.EnsureModelLoaded();
+            if (source.m_CpuDataReleased)
+            {
+                Debug.LogWarning($"Not allowed to copy geometry from non-readable mesh '{source.name}' whose CPU data was released after UploadMeshData.");
+                Clear(false);
+                return;
+            }
             m_DeferredModel = false;
             m_ModelGuid = null;
             m_DeferredVertexCount = 0;

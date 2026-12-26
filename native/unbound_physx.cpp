@@ -1262,6 +1262,18 @@ struct ContactPairSlot
 	uint32_t nextSecond;
 };
 
+static std::atomic<uint64_t> g_nextContactEpoch{ 1 };
+
+static uint64_t next_contact_epoch()
+{
+	uint64_t epoch = g_nextContactEpoch.fetch_add( 1, std::memory_order_relaxed );
+	if ( epoch == 0 )
+	{
+		epoch = g_nextContactEpoch.fetch_add( 1, std::memory_order_relaxed );
+	}
+	return epoch;
+}
+
 struct World
 {
 	PxScene* scene = nullptr;
@@ -1274,7 +1286,7 @@ struct World
 	std::vector<ua3_pair> lists[5]; // contact begin, contact end, sensor begin, sensor end, contact persist
 	std::set<std::pair<PxShape*, PxShape*>> ignores;
 	// Pooled per-step contact storage indexed by intrusive per-shape lists (reset in O(1) via contactEpoch).
-	uint64_t contactEpoch = 1;
+	uint64_t contactEpoch = next_contact_epoch();
 	std::vector<ContactPairSlot> contactPairSlots;
 	std::vector<ua3_contact> contactPool;
 	std::vector<PxContactPairPoint> extractScratch;
@@ -2225,10 +2237,7 @@ UA3_API void ua3_world_step( uint32_t id, float timeStep, int subStepCount )
 	{
 		list.clear();
 	}
-	if ( ++world->contactEpoch == 0 )
-	{
-		world->contactEpoch = 1;
-	}
+	world->contactEpoch = next_contact_epoch();
 	world->contactPairSlots.clear();
 	world->contactPool.clear();
 	if ( world->extractScratch.capacity() > 4096 )

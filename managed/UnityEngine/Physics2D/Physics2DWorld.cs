@@ -1573,16 +1573,6 @@ namespace Unbound.Runtime
             return space.ContactPairs;
         }
 
-        internal static IEnumerable<Pair> PublicContactPairs(Object view)
-        {
-            if (view == null) yield break;
-            var space = view is Collider2D collider ? SpaceOf(collider) : view is Rigidbody2D body ? SpaceOf(body) : s_Space;
-            foreach (var pair in space.ContactPairs)
-                if (pair.Touching > 0 && (pair.A == (object)view || pair.B == (object)view ||
-                    pair.A.m_AttachedBody == (object)view || pair.B.m_AttachedBody == (object)view))
-                    yield return pair;
-        }
-
         static void RemovePublicContactPair(Pair pair)
         {
             if (!pair.PublicListed) return;

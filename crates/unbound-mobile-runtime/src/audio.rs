@@ -180,6 +180,12 @@ fn probe_with_symphonia_source(
     let mut sample_rate = codec_params.sample_rate;
     let mut channels = codec_params.channels.as_ref().map(|c| c.count());
 
+    // Validate codec support up front so unsupported codecs in recognized containers fail loudly
+    // at probe/import time rather than silently deferring errors until first playback.
+    let mut decoder = symphonia::default::get_codecs()
+        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
+        .map_err(|e| anyhow!("creating audio decoder: {e}"))?;
+
     // Fast path: container header already provides channels, sample rate, and frame count
     // (WAV, FLAC, AIFF, seekable Ogg Vorbis, CBR/Xing MP3), so zero packets need decoding.
     if let (Some(ch), Some(rate), Some(frames)) = (channels, sample_rate, header_frames)
@@ -199,9 +205,6 @@ fn probe_with_symphonia_source(
     // Fallback for containers lacking header frame counts (e.g. VBR MP3 without Xing header):
     // count decoded frames packet-by-packet while discarding each buffer immediately so retained
     // PCM stays 0 bytes and peak memory is a single packet.
-    let mut decoder = symphonia::default::get_codecs()
-        .make_audio_decoder(&codec_params, &AudioDecoderOptions::default())
-        .map_err(|e| anyhow!("creating audio decoder: {e}"))?;
     let mut frames = 0usize;
     loop {
         let packet = match format.next_packet() {

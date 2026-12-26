@@ -256,11 +256,17 @@ namespace UnityEngine
         public void SetVertexBufferParams(int vertexCount, params VertexAttributeDescriptor[] attributes)
         {
             if (attributes == null) throw new ArgumentNullException(nameof(attributes));
+            if (vertexCount < 0) throw new ArgumentException("Vertex count can not be negative", nameof(vertexCount));
+            if (m_CpuDataReleased) return;
             SetVertexBufferParamsInternal(vertexCount, attributes.AsSpan());
         }
 
-        public void SetVertexBufferParams(int vertexCount, NativeArray<VertexAttributeDescriptor> attributes) =>
+        public void SetVertexBufferParams(int vertexCount, NativeArray<VertexAttributeDescriptor> attributes)
+        {
+            if (vertexCount < 0) throw new ArgumentException("Vertex count can not be negative", nameof(vertexCount));
+            if (m_CpuDataReleased) return;
             SetVertexBufferParamsInternal(vertexCount, attributes.AsReadOnlySpan());
+        }
 
         static bool SpanHasAttribute(ReadOnlySpan<VertexAttributeDescriptor> layout, VertexAttribute attr)
         {
@@ -859,6 +865,9 @@ namespace UnityEngine
         /// <summary>Indices (of the buffer's format) written at byte <paramref name="offset"/>.</summary>
         internal void WriteIndices(ReadOnlySpan<byte> bytes, long offset, MeshUpdateFlags flags)
         {
+            EnsureModelLoaded();
+            if (m_CpuDataReleased)
+                throw new InvalidOperationException(NotReadable("indices", name));
             var buffer = IndexBuffer();
             int size = m_IndexFormat == IndexFormat.UInt32 ? 4 : 2;
             long firstLong = offset / size;
