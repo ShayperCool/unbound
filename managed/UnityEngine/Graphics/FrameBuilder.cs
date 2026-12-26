@@ -633,8 +633,6 @@ namespace Unbound.Runtime
         static bool s_InSkipRenderCull;
         static Type s_CachedSrpAssetType;
         static SrpShadowConfigAccessors s_CachedSrpShadowAccessors;
-        static readonly List<(string Name, Vector4 Value)> s_Lighting = new List<(string, Vector4)>();
-        static readonly List<string> s_FrameKeywords = new List<string>();
         static readonly string[] s_FogKeywords = { "FOG_LINEAR", "FOG_EXP", "FOG_EXP2" };
         static int s_CameraCount;
         internal static int s_DrawCount;

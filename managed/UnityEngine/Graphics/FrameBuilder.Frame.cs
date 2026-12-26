@@ -769,7 +769,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < s_FogKeywords.Length; i++)
             {
                 var fog = s_FogKeywords[i];
-                GfxStream.Keyword(fog, ReferenceEquals(fog, activeFog));
+                GfxStream.Keyword(fog, string.Equals(fog, activeFog, StringComparison.Ordinal));
             }
             // Renderers outside every reflection probe reflect the default reflection (a black
             // cube when the scene has none).

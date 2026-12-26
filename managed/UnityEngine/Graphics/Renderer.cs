@@ -2296,6 +2296,10 @@ namespace UnityEngine
             return false;
         }
 
+        /// <summary>Copies properties into <paramref name="target"/>. Passing <c>arrayOwner == null</c>
+        /// borrows this block's internal arrays without setting <see cref="m_ArraysExposed"/> and is
+        /// only safe for synchronous transient consumption (e.g. immediate <see cref="CommandBuffer"/>
+        /// <c>DrawRenderer</c> emission).</summary>
         internal void CopyTo(DrawPropertyBuffer target, CommandBuffer arrayOwner = null)
         {
             foreach (var p in m_Entries)
@@ -2317,14 +2321,14 @@ namespace UnityEngine
                         target.SetMatrix(p.Key, m_MatrixValues[v.IntValue]);
                         break;
                     case PropertyKind.Texture:
-                        target.SetTexture(p.Key, v.Ref as Texture);
+                        if (v.Ref is Texture t) target.SetTexture(p.Key, t);
                         break;
                     case PropertyKind.TextureElement:
-                        target.SetTextureElement(p.Key, (RenderTexture)v.Ref, (RenderTextureSubElement)v.IntValue);
+                        if (v.Ref is RenderTexture rt) target.SetTextureElement(p.Key, rt, (RenderTextureSubElement)v.IntValue);
                         break;
                     case PropertyKind.ComputeBuffer:
                     case PropertyKind.GraphicsBuffer:
-                        target.SetBuffer(p.Key, v.Ref);
+                        if (v.Ref is ComputeBuffer or GraphicsBuffer) target.SetBuffer(p.Key, v.Ref);
                         break;
                     case PropertyKind.FloatArray:
                     {
@@ -2551,6 +2555,7 @@ namespace UnityEngine
 
         bool CanAssignInPlace(MaterialPropertyBlock other)
         {
+            if (m_ArraysExposed) return false;
             if (other.m_Entries.Count != m_Entries.Count) return false;
             foreach (var p in other.m_Entries)
             {

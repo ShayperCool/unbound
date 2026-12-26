@@ -482,6 +482,91 @@ namespace UnityEngine.Tests
                 Assert.Equal(99f, exposedArr[0]);
                 Assert.Equal(new[] { 7f, 8f, 9f }, mpb.GetFloatArray(faId));
 
+                // Control: Renderer.GetPropertyBlock into a block with exposed m_Values must NOT overwrite the
+                // exposed array in place (even when keys and array lengths match).
+                mr.GetPropertyBlock(readBack);
+                var exposedReadBackArr = (float[])readBack.m_Values[faId];
+                Assert.Equal(99f, exposedReadBackArr[0]);
+                mr.SetPropertyBlock(mpb); // now renderer holds [7, 8, 9] with identical schema & length
+                mr.GetPropertyBlock(readBack);
+                Assert.Equal(99f, exposedReadBackArr[0]);
+                Assert.Equal(new[] { 7f, 8f, 9f }, readBack.GetFloatArray(faId));
+
+                // Control: null Texture / null ComputeBuffer entries in MaterialPropertyBlock must be skipped
+                // (not emitted as handle-0 draw overrides) on CommandBuffer.DrawMesh and CommandBuffer.DrawRenderer,
+                // while preserving the companion _HDR decode vector emitted by SetTexture.
+                int texId = Shader.PropertyToID("_MainTex");
+                int bufId = Shader.PropertyToID("_ControlBuf");
+                var realTex = Own(new Texture2D(4, 4));
+                var hdrOnlyMpb = new MaterialPropertyBlock();
+                hdrOnlyMpb.SetVector(HdrDecode.IdOf(texId), (Vector4)HdrDecode.Of(null));
+                var nullRefMpb = new MaterialPropertyBlock();
+                nullRefMpb.SetTexture(texId, null);
+                nullRefMpb.SetBuffer(bufId, (ComputeBuffer)null);
+                var realTexMpb = new MaterialPropertyBlock();
+                realTexMpb.SetTexture(texId, realTex);
+
+                using var hdrOnlyMeshCb = new CommandBuffer { name = "HdrOnlyMpbDrawMesh" };
+                using var nullMeshCb = new CommandBuffer { name = "NullRefMpbDrawMesh" };
+                using var realTexMeshCb = new CommandBuffer { name = "RealTexMpbDrawMesh" };
+                hdrOnlyMeshCb.DrawMesh(mesh, Matrix4x4.identity, mat, 0, 0, hdrOnlyMpb);
+                nullMeshCb.DrawMesh(mesh, Matrix4x4.identity, mat, 0, 0, nullRefMpb);
+                realTexMeshCb.DrawMesh(mesh, Matrix4x4.identity, mat, 0, 0, realTexMpb);
+
+                // Pre-sync mesh, material, and texture so stream captures compare only draw commands.
+                mesh.Sync();
+                mat.Sync(profileDraw: false);
+                TextureHandles.Of(realTex);
+                GfxStream.Flush();
+                GfxStream.InvalidateDrawPropertyReuse();
+                int sHdrOnlyMesh = GfxStream.RecordedLength;
+                Graphics.ExecuteCommandBuffer(hdrOnlyMeshCb);
+                byte[] hdrOnlyMeshBytes = GfxStream.CopyForTests(sHdrOnlyMesh);
+
+                GfxStream.Flush();
+                GfxStream.InvalidateDrawPropertyReuse();
+                int sNullMesh = GfxStream.RecordedLength;
+                Graphics.ExecuteCommandBuffer(nullMeshCb);
+                byte[] nullMeshBytes = GfxStream.CopyForTests(sNullMesh);
+
+                GfxStream.Flush();
+                GfxStream.InvalidateDrawPropertyReuse();
+                int sRealTexMesh = GfxStream.RecordedLength;
+                Graphics.ExecuteCommandBuffer(realTexMeshCb);
+                byte[] realTexMeshBytes = GfxStream.CopyForTests(sRealTexMesh);
+                GfxStream.Flush();
+
+                Assert.Equal(hdrOnlyMeshBytes, nullMeshBytes);
+                Assert.NotEqual(hdrOnlyMeshBytes, realTexMeshBytes);
+
+                // Same control for CommandBuffer.DrawRenderer with renderer MPB containing null texture/buffer.
+                using var drawRendererCb = new CommandBuffer { name = "NullRefMpbDrawRenderer" };
+                drawRendererCb.DrawRenderer(mr, mat, 0, 0);
+
+                mr.SetPropertyBlock(hdrOnlyMpb);
+                GfxStream.InvalidateDrawPropertyReuse();
+                int sHdrOnlyRend = GfxStream.RecordedLength;
+                Graphics.ExecuteCommandBuffer(drawRendererCb);
+                byte[] hdrOnlyRendBytes = GfxStream.CopyForTests(sHdrOnlyRend);
+
+                mr.SetPropertyBlock(nullRefMpb);
+                GfxStream.Flush();
+                GfxStream.InvalidateDrawPropertyReuse();
+                int sNullRend = GfxStream.RecordedLength;
+                Graphics.ExecuteCommandBuffer(drawRendererCb);
+                byte[] nullRendBytes = GfxStream.CopyForTests(sNullRend);
+
+                mr.SetPropertyBlock(realTexMpb);
+                GfxStream.Flush();
+                GfxStream.InvalidateDrawPropertyReuse();
+                int sRealRend = GfxStream.RecordedLength;
+                Graphics.ExecuteCommandBuffer(drawRendererCb);
+                byte[] realRendBytes = GfxStream.CopyForTests(sRealRend);
+                GfxStream.Flush();
+
+                Assert.Equal(hdrOnlyRendBytes, nullRendBytes);
+                Assert.NotEqual(hdrOnlyRendBytes, realRendBytes);
+
                 // Control: CommandBuffer.DrawMesh snapshots MPB arrays and scalars so later Clear/mutation
                 // does not corrupt the recorded draw snapshot in GfxStream.
                 mpb.Clear();

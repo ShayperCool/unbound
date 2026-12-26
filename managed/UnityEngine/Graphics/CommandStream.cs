@@ -305,9 +305,9 @@ namespace Unbound.Runtime
 
         internal static bool HasSamePassTags(List<string> tags)
         {
-            if (tags == null || s_PassTagsCount != tags.Count) return false;
             var cur = s_PassTags;
-            for (int i = 0; i < s_PassTagsCount; i++)
+            if (tags == null || cur == null || cur.Length != tags.Count) return false;
+            for (int i = 0; i < cur.Length; i++)
                 if (!string.Equals(cur[i], tags[i], StringComparison.Ordinal)) return false;
             return true;
         }
@@ -1455,7 +1455,26 @@ namespace Unbound.Runtime
         }
 
         static string[] s_PassTags = Array.Empty<string>();
-        static int s_PassTagsCount;
+        // Bounded ring of exact-length immutable tag arrays so switching between a camera's pass-tag
+        // lists allocates 0 B in steady state while keeping s_PassTags a single exact-length array.
+        const int MaxRecentPassTagSets = 16;
+        static readonly string[][] s_RecentPassTagSets = new string[MaxRecentPassTagSets][];
+        static int s_RecentPassTagNext;
+
+        static string[] InternPassTagSet(ReadOnlySpan<string> tags)
+        {
+            if (tags.Length == 0) return Array.Empty<string>();
+            for (int i = 0; i < s_RecentPassTagSets.Length; i++)
+            {
+                var candidate = s_RecentPassTagSets[i];
+                if (candidate != null && SameTags(tags, candidate)) return candidate;
+            }
+            var copy = new string[tags.Length];
+            for (int i = 0; i < tags.Length; i++) copy[i] = tags[i];
+            s_RecentPassTagSets[s_RecentPassTagNext] = copy;
+            s_RecentPassTagNext = (s_RecentPassTagNext + 1) % MaxRecentPassTagSets;
+            return copy;
+        }
 
         /// <summary>The LightMode tags <see cref="TaggedPasses"/> draws pick passes by, in order
         /// (an untagged pass is <c>SRPDefaultUnlit</c>).</summary>
@@ -1467,13 +1486,9 @@ namespace Unbound.Runtime
         internal static void PassTags(ReadOnlySpan<string> tags)
         {
             s_LastDrawProps = null;
-            if (SameTags(tags, s_PassTags, s_PassTagsCount)) return;
+            if (SameTags(tags, s_PassTags)) return;
             Unbound.Runtime.Profiling.RenderStats.BreakSrpBatch();
-            if (s_PassTags.Length < tags.Length)
-                s_PassTags = new string[tags.Length];
-            for (int i = 0; i < tags.Length; i++) s_PassTags[i] = tags[i];
-            for (int i = tags.Length; i < s_PassTagsCount; i++) s_PassTags[i] = null;
-            s_PassTagsCount = tags.Length;
+            s_PassTags = InternPassTagSet(tags);
             if (s_PassTagIds.Length < tags.Length)
                 s_PassTagIds = new uint[tags.Length];
             for (int i = 0; i < tags.Length; i++)
@@ -1591,9 +1606,9 @@ namespace Unbound.Runtime
             s_Length = pos + 37;
         }
 
-        static bool SameTags(ReadOnlySpan<string> a, string[] b, int bCount)
+        static bool SameTags(ReadOnlySpan<string> a, string[] b)
         {
-            if (a.Length != bCount) return false;
+            if (b == null || a.Length != b.Length) return false;
             for (int i = 0; i < a.Length; i++) if (a[i] != b[i]) return false;
             return true;
         }
@@ -1661,12 +1676,17 @@ namespace Unbound.Runtime
                     case IntKind: value.Int = e.Int; break;
                     case VectorKind: value.Vector = e.Vector; break;
                     case MatrixKind: value.Matrix = e.Matrix; break;
-                    case TextureKind: value.Texture = TextureHandles.Of(e.Texture); break;
+                    case TextureKind:
+                        if (e.Texture is null) continue;
+                        value.Texture = TextureHandles.Of(e.Texture);
+                        break;
                     case DrawPropertyBuffer.TextureElementKind:
+                        if (e.Texture is not RenderTexture rtElem) continue;
                         value.Kind = TextureKind;
-                        value.Texture = TextureElements.MaterialHandle((RenderTexture)e.Texture, (UnityEngine.Rendering.RenderTextureSubElement)e.Int);
+                        value.Texture = TextureElements.MaterialHandle(rtElem, (UnityEngine.Rendering.RenderTextureSubElement)e.Int);
                         break;
                     case BufferKind:
+                        if (e.Buffer is not (ComputeBuffer or GraphicsBuffer)) continue;
                         value.Texture = Material.BufferHandle(e.Buffer);
                         break;
                     case ArrayKind:
@@ -2266,8 +2286,9 @@ namespace Unbound.Runtime
         {
             Array.Clear(s_RecentColorTargetSets, 0, s_RecentColorTargetSets.Length);
             s_RecentColorTargetNext = 0;
-            Array.Clear(s_PassTags, 0, s_PassTags.Length);
-            s_PassTagsCount = 0;
+            Array.Clear(s_RecentPassTagSets, 0, s_RecentPassTagSets.Length);
+            s_RecentPassTagNext = 0;
+            s_PassTags = Array.Empty<string>();
             s_LastDrawProps = null;
             s_EmittedPropSets.Clear();
             s_Properties.Clear();

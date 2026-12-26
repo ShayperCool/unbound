@@ -531,7 +531,6 @@ namespace Unbound.Runtime
             s_StackNeeds.Clear();
             s_SingleSampleStacks.Clear();
             s_ForceRtStacks.Clear();
-            s_LightBuffers.Clear();
             s_ObjectLights.Clear();
             s_RendererPlainLights.Clear();
             s_RendererBaseLights.Clear();

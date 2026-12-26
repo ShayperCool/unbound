@@ -60,7 +60,6 @@ namespace Unbound.Runtime
         static void RenderCameraCore(Camera camera, bool automatic, bool restoreActive)
         {
             Unbound.Runtime.Profiling.RenderStats.BeginRender();
-            var savedShadowState = PushShadowCameraState();
             var temporaries = new CameraTemporaries();
             var previousCamera = Camera.current;
             var previousActive = RenderTexture.SaveActive();
@@ -90,6 +89,7 @@ namespace Unbound.Runtime
             bool messages = !camera.m_EnvironmentCapture;
             var effects = s_EmptyImageEffects;
             var opaqueEffects = s_EmptyImageEffects;
+            var savedShadowState = PushShadowCameraState();
             try
             {
                 // From the camera's first callback to its last.

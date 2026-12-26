@@ -1392,7 +1392,6 @@ namespace Unbound.Runtime
             softKeyword = "SHADOWS_SOFT";
         }
 
-        static readonly List<CommandBuffer> s_LightBuffers = new List<CommandBuffer>();
         static readonly Stack<List<CommandBuffer>> s_LightBufferListPool = new Stack<List<CommandBuffer>>(4);
 
         /// <summary>Runs a light's command buffers for an event (and shadow map pass), with
