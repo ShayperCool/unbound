@@ -116,14 +116,23 @@ impl Gate {
 #[test]
 fn a_batched_job_starts_only_when_flushed() {
     run(|| {
-        let job = noop();
+        let started = Gate::new();
+        let gate = Gate::new();
+        let job = new_job(1, move |_, _| {
+            started.open();
+            gate.pass();
+        });
         let handle = schedule(job.user(), 0);
         // Nothing hands a batched job to the workers.
         thread::sleep(Duration::from_millis(50));
         assert_eq!(job.prepared.load(Ordering::SeqCst), 0);
         assert!(!is_done(handle));
         flush();
-        assert!(wait(handle));
+        // Flushing hands the batched job to the workers.
+        started.pass();
+        assert!(!is_done(handle));
+        gate.open();
+        wait(handle);
         assert!(is_done(handle));
         assert!(!wait(handle));
         assert_eq!(
@@ -157,7 +166,8 @@ fn wait_runs_unstarted_jobs_and_their_dependencies_on_the_calling_thread() {
         let c = schedule(make("c").user(), b);
         let other = noop();
         let unrelated = schedule(other.user(), 0);
-        wait(c);
+        assert!(wait(c));
+        assert!(!wait(c));
         assert_eq!(*order.lock().unwrap(), ["a", "b", "c"]);
         // Wait runs what it waits for, not the rest of the batch.
         assert_eq!(other.executed.load(Ordering::SeqCst), 0);
