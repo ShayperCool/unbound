@@ -67,12 +67,24 @@ fn evaluate_segment(k0: &NativeKeyframe, k1: &NativeKeyframe, time: f32) -> f32 
         return k1.value;
     }
 
-    let s = (time - k0.time) / dx;
+    let s = if dx == 1.0 && k0.time == 0.0 {
+        time
+    } else {
+        (time - k0.time) / dx
+    };
     let out_weighted = (k0.weighted_mode & WEIGHTED_OUT) != 0;
     let in_weighted = (k1.weighted_mode & WEIGHTED_IN) != 0;
     if !out_weighted && !in_weighted {
-        let m0 = k0.out_tangent * dx;
-        let m1 = k1.in_tangent * dx;
+        let m0 = if dx == 1.0 {
+            k0.out_tangent
+        } else {
+            k0.out_tangent * dx
+        };
+        let m1 = if dx == 1.0 {
+            k1.in_tangent
+        } else {
+            k1.in_tangent * dx
+        };
         let s2 = s * s;
         let s3 = s2 * s;
         let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
@@ -159,6 +171,9 @@ pub fn evaluate_animation_curve(
     if time >= last {
         return keys[count - 1].value;
     }
+    if count == 2 {
+        return evaluate_segment(&keys[0], &keys[1], time);
+    }
     let mut lo = 0usize;
     let mut hi = count - 2;
     while lo < hi {
@@ -187,7 +202,7 @@ fn curve_slice<'a>(keys: &'a [NativeKeyframe], offset: u32, count: u32) -> &'a [
 }
 
 #[inline(always)]
-pub(super) fn curve_is_random(curve: &NativeCurve) -> bool {
+pub fn curve_is_random(curve: &NativeCurve) -> bool {
     curve.mode == CURVE_MODE_TWO_CONSTANTS || curve.mode == CURVE_MODE_TWO_CURVES
 }
 

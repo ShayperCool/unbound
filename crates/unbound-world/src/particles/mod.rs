@@ -16,7 +16,7 @@ mod types;
 mod tests;
 
 pub use bounds::compute_particle_bounds_batch_parallel;
-pub use curves::{evaluate_animation_curve, evaluate_curve};
+pub use curves::{curve_is_random, evaluate_animation_curve, evaluate_curve};
 pub use ffi::{api, step_particles_batch_parallel};
 #[allow(unused_imports)]
 pub(crate) use math::lerp;

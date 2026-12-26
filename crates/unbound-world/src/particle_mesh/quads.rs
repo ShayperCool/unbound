@@ -226,6 +226,10 @@ pub(super) struct QuadPrecomputed {
     /// Constant `(right, up, normal_axis)` when axes do not depend on particle position or velocity
     /// (`HorizontalBillboard`, `VerticalBillboard`, `View`, `World`, `Local`).
     const_axes: Option<([f32; 3], [f32; 3], [f32; 3])>,
+    has_pivot: bool,
+    has_screen_clamp: bool,
+    has_flip: bool,
+    unit_scale: bool,
 }
 
 impl QuadPrecomputed {
@@ -288,6 +292,12 @@ impl QuadPrecomputed {
         Self {
             spherical,
             const_axes,
+            has_pivot: cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0,
+            has_screen_clamp: cfg.min_particle_size > 0.0 || cfg.max_particle_size > 0.0,
+            has_flip: cfg.flip[0] != 0.0 || cfg.flip[1] != 0.0 || cfg.flip[2] != 0.0,
+            unit_scale: cfg.emitter_scale[0] == 1.0
+                && cfg.emitter_scale[1] == 1.0
+                && cfg.emitter_scale[2] == 1.0,
         }
     }
 }
@@ -316,13 +326,23 @@ pub(super) unsafe fn emit_quad_particle(
     let mut size = vec3_scale(stream_size, scale);
     let color = current_color(ctx, p, age01, local_vel);
     let (sheet_rect, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
-    let (flip_u, flip_v, _) = eval_flip(cfg, p.random_seed, false);
+    let (flip_u, flip_v, _) = if pre.has_flip {
+        eval_flip(cfg, p.random_seed, false)
+    } else {
+        (false, false, false)
+    };
     let sheet_enabled = (flags & BUILD_FLAG_SHEET_ENABLED) != 0;
-    let sheet_uv = apply_flip_uv(sheet_rect, flip_u, flip_v);
+    let sheet_uv = if flip_u || flip_v {
+        apply_flip_uv(sheet_rect, flip_u, flip_v)
+    } else {
+        sheet_rect
+    };
     let uv_rect = if !sheet_enabled || (cfg.sheet_uv_channel_mask & 1) != 0 {
         sheet_uv
-    } else {
+    } else if flip_u || flip_v {
         apply_flip_uv([0.0, 0.0, 1.0, 1.0], flip_u, flip_v)
+    } else {
+        [0.0, 0.0, 1.0, 1.0]
     };
 
     let v0 = draw_index * 4;
@@ -355,7 +375,7 @@ pub(super) unsafe fn emit_quad_particle(
     };
 
     let mut quad_size = stream_size;
-    if cfg.render_mode != RENDER_MODE_STRETCH {
+    if cfg.render_mode != RENDER_MODE_STRETCH && pre.has_screen_clamp {
         let (clamped, factor) = clamp_to_screen_with_factor(cfg, position, size);
         if factor != 1.0_f32 {
             quad_size = vec3_scale_scalar(quad_size, factor);
@@ -395,18 +415,23 @@ pub(super) unsafe fn emit_quad_particle(
                     let axis = screen_side(stretch, position, view);
                     let width = stretched_width(cfg, position, quad_size[0]);
                     let half = vec3_scale(vec3_scale_scalar(axis, width * 0.5_f32), scale);
-                    let along = if vec3_sqr_mag(stretch) > 0.0 {
-                        vec3_normalize(stretch)
+                    let stretch_sqr = vec3_sqr_mag(stretch);
+                    let head = if pre.has_pivot {
+                        let along = if stretch_sqr > 0.0 {
+                            vec3_normalize(stretch)
+                        } else {
+                            [0.0, 0.0, 0.0]
+                        };
+                        let pivot_v = vec3_add(
+                            vec3_scale_scalar(along, cfg.pivot[0] * width * scale[0]),
+                            vec3_scale_scalar(half, 4.0_f32 * cfg.pivot[1]),
+                        );
+                        vec3_add(position, pivot_v)
                     } else {
-                        [0.0, 0.0, 0.0]
+                        position
                     };
-                    let pivot_v = vec3_add(
-                        vec3_scale_scalar(along, cfg.pivot[0] * width * scale[0]),
-                        vec3_scale_scalar(half, 4.0_f32 * cfg.pivot[1]),
-                    );
-                    let head = vec3_add(position, pivot_v);
                     let tail_head = vec3_sub(head, stretch);
-                    if vec3_sqr_mag(half) > 1e-20_f32 && vec3_sqr_mag(stretch) > 1e-20_f32 {
+                    if write_normals && vec3_sqr_mag(half) > 1e-20_f32 && stretch_sqr > 1e-20_f32 {
                         m_normal = cross3(vec3_normalize(stretch), vec3_normalize(half));
                     }
                     (
@@ -416,15 +441,13 @@ pub(super) unsafe fn emit_quad_particle(
                         vec3_sub(head, half),
                     )
                 };
-                let m_tail = vec3_normalize(vec3_sub(mc1, mc0));
-                (
-                    mc0,
-                    mc1,
-                    mc2,
-                    mc3,
-                    m_normal,
-                    [m_tail[0], m_tail[1], m_tail[2], -1.0_f32],
-                )
+                let tangent = if write_tangents {
+                    let m_tail = vec3_normalize(vec3_sub(mc1, mc0));
+                    [m_tail[0], m_tail[1], m_tail[2], -1.0_f32]
+                } else {
+                    [0.0, 0.0, 0.0, -1.0_f32]
+                };
+                (mc0, mc1, mc2, mc3, m_normal, tangent)
             }
         } else {
             let from_output = quat_inverse(cfg.output_rotation);
@@ -683,24 +706,43 @@ pub(super) unsafe fn emit_quad_particle(
                     quat_mul_vec3(neg_rot, sized)
                 };
                 match cfg.alignment {
-                    ALIGN_VIEW => vec3_scale(
-                        [
+                    ALIGN_VIEW => {
+                        let v = [
                             right[0] * r_neg[0] + up[0] * r_neg[1] - view.forward[0] * r_neg[2],
                             right[1] * r_neg[0] + up[1] * r_neg[1] - view.forward[1] * r_neg[2],
                             right[2] * r_neg[0] + up[2] * r_neg[1] - view.forward[2] * r_neg[2],
-                        ],
-                        scale,
-                    ),
+                        ];
+                        if pre.unit_scale {
+                            v
+                        } else {
+                            vec3_scale(v, scale)
+                        }
+                    }
                     ALIGN_LOCAL => {
                         if hierarchy_local {
                             mat_mul_vec(&cfg.local_frame, r_neg)
                         } else {
-                            vec3_scale(quat_mul_vec3(cfg.system_rotation, r_neg), scale)
+                            let v = quat_mul_vec3(cfg.system_rotation, r_neg);
+                            if pre.unit_scale {
+                                v
+                            } else {
+                                vec3_scale(v, scale)
+                            }
                         }
                     }
-                    ALIGN_WORLD => vec3_scale(r_neg, scale),
+                    ALIGN_WORLD => {
+                        if pre.unit_scale {
+                            r_neg
+                        } else {
+                            vec3_scale(r_neg, scale)
+                        }
+                    }
                     _ => {
-                        let s = vec3_scale(r_neg, scale);
+                        let s = if pre.unit_scale {
+                            r_neg
+                        } else {
+                            vec3_scale(r_neg, scale)
+                        };
                         [
                             right[0] * s[0] + up[0] * s[1] + normal_axis[0] * s[2],
                             right[1] * s[0] + up[1] * s[1] + normal_axis[1] * s[2],
@@ -709,9 +751,39 @@ pub(super) unsafe fn emit_quad_particle(
                     }
                 }
             };
-            let o0 = eval_measured([-0.5, 0.5, 0.0]);
-            let o1 = eval_measured([0.5, 0.5, 0.0]);
-            let piv = if cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0 {
+            let (o0, o1) = if z_only && cfg.alignment == ALIGN_VIEW {
+                let hx = 0.5_f32 * qsize[0];
+                let hy = 0.5_f32 * qsize[1];
+                let c_hx = zc * hx;
+                let s_hx = zs * hx;
+                let c_hy = zc * hy;
+                let s_hy = zs * hy;
+                let r0x = -c_hx - s_hy;
+                let r0y = -s_hx + c_hy;
+                let r1x = c_hx - s_hy;
+                let r1y = s_hx + c_hy;
+                let v0 = [
+                    right[0] * r0x + up[0] * r0y,
+                    right[1] * r0x + up[1] * r0y,
+                    right[2] * r0x + up[2] * r0y,
+                ];
+                let v1 = [
+                    right[0] * r1x + up[0] * r1y,
+                    right[1] * r1x + up[1] * r1y,
+                    right[2] * r1x + up[2] * r1y,
+                ];
+                if pre.unit_scale {
+                    (v0, v1)
+                } else {
+                    (vec3_scale(v0, scale), vec3_scale(v1, scale))
+                }
+            } else {
+                (
+                    eval_measured([-0.5, 0.5, 0.0]),
+                    eval_measured([0.5, 0.5, 0.0]),
+                )
+            };
+            let piv = if pre.has_pivot {
                 eval_measured(cfg.pivot)
             } else {
                 [0.0; 3]
@@ -721,7 +793,11 @@ pub(super) unsafe fn emit_quad_particle(
 
         let o2 = vec3_neg(offset0);
         let o3 = vec3_neg(offset1);
-        let base_pos = vec3_add(position, pivot_offset);
+        let base_pos = if pre.has_pivot {
+            vec3_add(position, pivot_offset)
+        } else {
+            position
+        };
         let p0 = vec3_add(base_pos, offset0);
         let p1 = vec3_add(base_pos, offset1);
         let p2 = vec3_add(base_pos, o2);
@@ -742,18 +818,20 @@ pub(super) unsafe fn emit_quad_particle(
             *p_out.add(3) = p3;
 
             if write_normals || write_tangents {
-                let diag0 = if measured && !planar {
+                let diag0 = if measured && !planar && pre.has_pivot {
                     vec3_add(offset0, pivot_offset)
                 } else {
                     offset0
                 };
-                let diag1 = if measured && !planar {
+                let diag1 = if measured && !planar && pre.has_pivot {
                     vec3_add(offset1, pivot_offset)
                 } else {
                     offset1
                 };
-                let (flat, tangent) = quad_frame(diag0, diag1);
                 if write_normals {
+                    let d0 = vec3_normalize(diag0);
+                    let d1 = vec3_normalize(diag1);
+                    let flat = cross3(d0, d1);
                     let n_out = outputs.normals.add(v0);
                     if spherical == 0.0 {
                         *n_out = flat;
@@ -763,16 +841,9 @@ pub(super) unsafe fn emit_quad_particle(
                     } else {
                         let flat_w = vec3_scale_scalar(flat, 1.0_f32 - spherical);
                         let (sd0, sd1, sd2, sd3) = if measured {
-                            let d0 = vec3_normalize(diag0);
-                            let d1 = vec3_normalize(diag1);
                             (d0, d1, vec3_neg(d0), vec3_neg(d1))
                         } else {
-                            (
-                                vec3_normalize(offset0),
-                                vec3_normalize(offset1),
-                                vec3_normalize(o2),
-                                vec3_normalize(o3),
-                            )
+                            (d0, d1, vec3_normalize(o2), vec3_normalize(o3))
                         };
                         *n_out = vec3_add(flat_w, vec3_scale_scalar(sd0, spherical));
                         *n_out.add(1) = vec3_add(flat_w, vec3_scale_scalar(sd1, spherical));
@@ -781,6 +852,7 @@ pub(super) unsafe fn emit_quad_particle(
                     }
                 }
                 if write_tangents {
+                    let tangent = vec3_normalize(vec3_sub(diag1, diag0));
                     let t4 = [tangent[0], tangent[1], tangent[2], -1.0_f32];
                     let t_out = outputs.tangents.add(v0);
                     *t_out = t4;

@@ -2,7 +2,7 @@
 
 use super::eval::BuildContext;
 use super::math::{mesh_index_of, vec3_is_finite, vec3_max, vec3_min};
-use super::meshes::emit_mesh_particle;
+use super::meshes::{MeshPrecomputed, emit_mesh_particle};
 use super::quads::{QuadPrecomputed, emit_quad_particle};
 use super::scratch::{MeshScratch, SCRATCH, SyncOutputs, SyncPtr};
 use super::sort::compute_sort_order;
@@ -239,7 +239,10 @@ pub(super) fn build_quads_raw(
     let ok = SCRATCH.with(|cell| {
         let mut s = cell.borrow_mut();
         let MeshScratch {
-            order, sort_keys, ..
+            order,
+            sort_keys,
+            chunk_bounds,
+            ..
         } = &mut *s;
         let drawn = compute_sort_order(
             p_slice,
@@ -276,7 +279,8 @@ pub(super) fn build_quads_raw(
             let sync_out = SyncOutputs(*out);
             let order_slice = order.as_slice();
             let chunks = drawn.div_ceil(QUAD_CHUNK_SIZE);
-            let mut chunk_bounds = vec![([f32::MAX; 3], [-f32::MAX; 3]); chunks];
+            chunk_bounds.clear();
+            chunk_bounds.resize(chunks, ([f32::MAX; 3], [-f32::MAX; 3]));
             #[derive(Clone, Copy)]
             struct MutBoundsPtr(*mut ([f32; 3], [f32; 3]));
             impl MutBoundsPtr {
@@ -313,7 +317,7 @@ pub(super) fn build_quads_raw(
             });
             let mut mn = [f32::MAX; 3];
             let mut mx = [-f32::MAX; 3];
-            for (cmin, cmax) in chunk_bounds {
+            for &(cmin, cmax) in chunk_bounds.iter() {
                 mn = vec3_min(mn, cmin);
                 mx = vec3_max(mx, cmax);
             }
@@ -533,6 +537,7 @@ pub(super) fn build_meshes_raw(
         let MeshScratch {
             order,
             sort_keys,
+            chunk_bounds,
             mesh_vert_offsets,
             mesh_idx_offsets,
             mesh_picks,
@@ -553,38 +558,56 @@ pub(super) fn build_meshes_raw(
             return false;
         }
 
-        mesh_vert_offsets.clear();
-        mesh_idx_offsets.clear();
-        mesh_picks.clear();
-        mesh_vert_offsets.reserve(drawn);
-        mesh_idx_offsets.reserve(drawn);
-        mesh_picks.reserve(drawn);
-
-        let mesh_count_i32 = meshes_slice.len() as i32;
-        let mut total_verts = 0usize;
-        let mut total_indices = 0usize;
-        for &pi_i32 in order.iter() {
-            let p = &p_slice[pi_i32 as usize];
-            let raw_idx = mesh_index_of(p, cfg.renderer_mesh_count);
-            let pick = (raw_idx.min(mesh_count_i32 - 1).rem_euclid(mesh_count_i32)) as usize;
-            let sm = &meshes_slice[pick];
-            let vc = sm.vertex_count as usize;
-            let ic = if vc > 0 { sm.index_count as usize } else { 0 };
-            let Some(next_v) = total_verts.checked_add(vc) else {
+        let single_mesh = meshes_slice.len() == 1;
+        let (total_verts, total_indices) = if single_mesh {
+            let sm0 = &meshes_slice[0];
+            let vc = sm0.vertex_count as usize;
+            let ic = if vc > 0 { sm0.index_count as usize } else { 0 };
+            let Some(tv) = drawn.checked_mul(vc) else {
                 return false;
             };
-            let Some(next_i) = total_indices.checked_add(ic) else {
+            let Some(ti) = drawn.checked_mul(ic) else {
                 return false;
             };
-            if next_v > i32::MAX as usize || next_i > i32::MAX as usize {
+            if tv > i32::MAX as usize || ti > i32::MAX as usize {
                 return false;
             }
-            mesh_vert_offsets.push(total_verts as u32);
-            mesh_idx_offsets.push(total_indices as u32);
-            mesh_picks.push(pick as u32);
-            total_verts = next_v;
-            total_indices = next_i;
-        }
+            (tv, ti)
+        } else {
+            mesh_vert_offsets.clear();
+            mesh_idx_offsets.clear();
+            mesh_picks.clear();
+            mesh_vert_offsets.reserve(drawn);
+            mesh_idx_offsets.reserve(drawn);
+            mesh_picks.reserve(drawn);
+
+            let mesh_count_i32 = meshes_slice.len() as i32;
+            let mut tv = 0usize;
+            let mut ti = 0usize;
+            for &pi_i32 in order.iter() {
+                let p = &p_slice[pi_i32 as usize];
+                let raw_idx = mesh_index_of(p, cfg.renderer_mesh_count);
+                let pick = (raw_idx.min(mesh_count_i32 - 1).rem_euclid(mesh_count_i32)) as usize;
+                let sm = &meshes_slice[pick];
+                let vc = sm.vertex_count as usize;
+                let ic = if vc > 0 { sm.index_count as usize } else { 0 };
+                let Some(next_v) = tv.checked_add(vc) else {
+                    return false;
+                };
+                let Some(next_i) = ti.checked_add(ic) else {
+                    return false;
+                };
+                if next_v > i32::MAX as usize || next_i > i32::MAX as usize {
+                    return false;
+                }
+                mesh_vert_offsets.push(tv as u32);
+                mesh_idx_offsets.push(ti as u32);
+                mesh_picks.push(pick as u32);
+                tv = next_v;
+                ti = next_i;
+            }
+            (tv, ti)
+        };
 
         if total_verts > out.vertex_capacity as usize
             || total_indices > out.index_capacity as usize
@@ -594,6 +617,7 @@ pub(super) fn build_meshes_raw(
             return false;
         }
 
+        let mesh_pre = MeshPrecomputed::of(cfg);
         let (min_pt, max_pt) = if allow_inner_parallel
             && total_verts >= PARALLEL_MESH_VERTEX_THRESHOLD
             && drawn >= 2
@@ -605,9 +629,10 @@ pub(super) fn build_meshes_raw(
             let io_slice = mesh_idx_offsets.as_slice();
             let picks_slice = mesh_picks.as_slice();
             let avg_verts = (total_verts / drawn).max(1);
-            let chunk_size = (MESH_VERTICES_PER_CHUNK / avg_verts).clamp(1, 32);
+            let chunk_size = (MESH_VERTICES_PER_CHUNK / avg_verts).clamp(1, 64);
             let chunks = drawn.div_ceil(chunk_size);
-            let mut chunk_bounds = vec![([f32::MAX; 3], [-f32::MAX; 3]); chunks];
+            chunk_bounds.clear();
+            chunk_bounds.resize(chunks, ([f32::MAX; 3], [-f32::MAX; 3]));
             #[derive(Clone, Copy)]
             struct MutBoundsPtr(*mut ([f32; 3], [f32; 3]));
             impl MutBoundsPtr {
@@ -619,36 +644,70 @@ pub(super) fn build_meshes_raw(
             unsafe impl Send for MutBoundsPtr {}
             unsafe impl Sync for MutBoundsPtr {}
             let bounds_ptr = MutBoundsPtr(chunk_bounds.as_mut_ptr());
+            let single_vc = if single_mesh {
+                meshes_slice[0].vertex_count as usize
+            } else {
+                0
+            };
+            let single_ic = if single_mesh && single_vc > 0 {
+                meshes_slice[0].index_count as usize
+            } else {
+                0
+            };
             unbound_jobs::parallel_for(chunks, |chunk_idx| {
                 let start = chunk_idx * chunk_size;
                 let end = (start + chunk_size).min(drawn);
                 let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
                 let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
-                for draw_idx in start..end {
-                    let pi = order_slice[draw_idx] as usize;
-                    let pick = picks_slice[draw_idx] as usize;
-                    let sm = unsafe { &*sync_meshes.get().add(pick) };
-                    let (pmin, pmax) = unsafe {
-                        emit_mesh_particle(
-                            &ctx,
-                            &p_slice[pi],
-                            pi,
-                            draw_idx,
-                            sm,
-                            vo_slice[draw_idx] as usize,
-                            io_slice[draw_idx] as usize,
-                            sync_out.get(),
-                            skip_indices_below,
-                        )
-                    };
-                    cmin = vec3_min(cmin, pmin);
-                    cmax = vec3_max(cmax, pmax);
+                if single_mesh {
+                    let sm = unsafe { &*sync_meshes.get() };
+                    for draw_idx in start..end {
+                        let pi = order_slice[draw_idx] as usize;
+                        let (pmin, pmax) = unsafe {
+                            emit_mesh_particle(
+                                &ctx,
+                                &mesh_pre,
+                                &p_slice[pi],
+                                pi,
+                                draw_idx,
+                                sm,
+                                draw_idx * single_vc,
+                                draw_idx * single_ic,
+                                sync_out.get(),
+                                skip_indices_below,
+                            )
+                        };
+                        cmin = vec3_min(cmin, pmin);
+                        cmax = vec3_max(cmax, pmax);
+                    }
+                } else {
+                    for draw_idx in start..end {
+                        let pi = order_slice[draw_idx] as usize;
+                        let pick = picks_slice[draw_idx] as usize;
+                        let sm = unsafe { &*sync_meshes.get().add(pick) };
+                        let (pmin, pmax) = unsafe {
+                            emit_mesh_particle(
+                                &ctx,
+                                &mesh_pre,
+                                &p_slice[pi],
+                                pi,
+                                draw_idx,
+                                sm,
+                                vo_slice[draw_idx] as usize,
+                                io_slice[draw_idx] as usize,
+                                sync_out.get(),
+                                skip_indices_below,
+                            )
+                        };
+                        cmin = vec3_min(cmin, pmin);
+                        cmax = vec3_max(cmax, pmax);
+                    }
                 }
                 unsafe { *bounds_ptr.get().add(chunk_idx) = (cmin, cmax) };
             });
             let mut mn = [f32::MAX; 3];
             let mut mx = [-f32::MAX; 3];
-            for (cmin, cmax) in chunk_bounds {
+            for &(cmin, cmax) in chunk_bounds.iter() {
                 mn = vec3_min(mn, cmin);
                 mx = vec3_max(mx, cmax);
             }
@@ -656,24 +715,50 @@ pub(super) fn build_meshes_raw(
         } else {
             let mut cmin = [f32::MAX, f32::MAX, f32::MAX];
             let mut cmax = [-f32::MAX, -f32::MAX, -f32::MAX];
-            for draw_idx in 0..drawn {
-                let pi = order[draw_idx] as usize;
-                let pick = mesh_picks[draw_idx] as usize;
-                let (pmin, pmax) = unsafe {
-                    emit_mesh_particle(
-                        &ctx,
-                        &p_slice[pi],
-                        pi,
-                        draw_idx,
-                        &meshes_slice[pick],
-                        mesh_vert_offsets[draw_idx] as usize,
-                        mesh_idx_offsets[draw_idx] as usize,
-                        out,
-                        skip_indices_below,
-                    )
-                };
-                cmin = vec3_min(cmin, pmin);
-                cmax = vec3_max(cmax, pmax);
+            if single_mesh {
+                let sm = &meshes_slice[0];
+                let vc = sm.vertex_count as usize;
+                let ic = if vc > 0 { sm.index_count as usize } else { 0 };
+                for draw_idx in 0..drawn {
+                    let pi = order[draw_idx] as usize;
+                    let (pmin, pmax) = unsafe {
+                        emit_mesh_particle(
+                            &ctx,
+                            &mesh_pre,
+                            &p_slice[pi],
+                            pi,
+                            draw_idx,
+                            sm,
+                            draw_idx * vc,
+                            draw_idx * ic,
+                            out,
+                            skip_indices_below,
+                        )
+                    };
+                    cmin = vec3_min(cmin, pmin);
+                    cmax = vec3_max(cmax, pmax);
+                }
+            } else {
+                for draw_idx in 0..drawn {
+                    let pi = order[draw_idx] as usize;
+                    let pick = mesh_picks[draw_idx] as usize;
+                    let (pmin, pmax) = unsafe {
+                        emit_mesh_particle(
+                            &ctx,
+                            &mesh_pre,
+                            &p_slice[pi],
+                            pi,
+                            draw_idx,
+                            &meshes_slice[pick],
+                            mesh_vert_offsets[draw_idx] as usize,
+                            mesh_idx_offsets[draw_idx] as usize,
+                            out,
+                            skip_indices_below,
+                        )
+                    };
+                    cmin = vec3_min(cmin, pmin);
+                    cmax = vec3_max(cmax, pmax);
+                }
             }
             (cmin, cmax)
         };

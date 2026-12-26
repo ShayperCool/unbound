@@ -10,6 +10,7 @@ use std::cell::RefCell;
 pub(super) struct MeshScratch {
     pub(super) order: Vec<i32>,
     pub(super) sort_keys: Vec<u64>,
+    pub(super) chunk_bounds: Vec<([f32; 3], [f32; 3])>,
     pub(super) mesh_vert_offsets: Vec<u32>,
     pub(super) mesh_idx_offsets: Vec<u32>,
     pub(super) mesh_picks: Vec<u32>,
@@ -25,6 +26,7 @@ impl MeshScratch {
         Self {
             order: Vec::new(),
             sort_keys: Vec::new(),
+            chunk_bounds: Vec::new(),
             mesh_vert_offsets: Vec::new(),
             mesh_idx_offsets: Vec::new(),
             mesh_picks: Vec::new(),

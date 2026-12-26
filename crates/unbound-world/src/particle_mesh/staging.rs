@@ -1,6 +1,6 @@
 //! Retained native particle mesh staging store (zero C# output array round-trip).
 
-use super::ffi::{ffi_build_meshes, ffi_build_quads, ffi_build_trails};
+use super::ffi::{build_meshes_raw, build_quads_raw, ffi_build_trails};
 use super::types::*;
 use crate::ffi::ffi_guard;
 use crate::particles::{NativeCurve, NativeKeyframe, NativeParticle};
@@ -325,8 +325,13 @@ pub(super) extern "C" fn ffi_build_quads_native(
             (cfg.flags & BUILD_FLAG_STREAM_COLORS) != 0,
             uv_channel_mask,
         );
+        let skip_indices_below = if buf.index_pattern_tag == INDEX_PATTERN_QUADS {
+            buf.indices_filled
+        } else {
+            0
+        };
         let mut res = NativeParticleMeshResult::default();
-        let ok = ffi_build_quads(
+        let ok = build_quads_raw(
             particles,
             count,
             config,
@@ -349,11 +354,18 @@ pub(super) extern "C" fn ffi_build_quads_native(
             custom2_len,
             &outputs,
             &mut res,
+            true,
+            skip_indices_below,
         );
         if ok != 0 {
             buf.vertex_count = res.vertex_count as usize;
             buf.index_count = res.index_count as usize;
-            buf.reset_index_cache();
+            if buf.index_pattern_tag == INDEX_PATTERN_QUADS {
+                buf.indices_filled = buf.indices_filled.max(buf.index_count);
+            } else {
+                buf.index_pattern_tag = INDEX_PATTERN_QUADS;
+                buf.indices_filled = buf.index_count;
+            }
             unsafe { *out_result = res };
         }
         ok
@@ -409,8 +421,18 @@ pub(super) extern "C" fn ffi_build_meshes_native(
             (cfg.flags & BUILD_FLAG_STREAM_COLORS) != 0,
             uv_channel_mask,
         );
+        let pattern_tag = if source_mesh_count == 1 && !source_meshes.is_null() {
+            single_source_mesh_index_pattern_tag(unsafe { &*source_meshes })
+        } else {
+            0
+        };
+        let skip_indices_below = if pattern_tag != 0 && buf.index_pattern_tag == pattern_tag {
+            buf.indices_filled
+        } else {
+            0
+        };
         let mut res = NativeParticleMeshResult::default();
-        let ok = ffi_build_meshes(
+        let ok = build_meshes_raw(
             particles,
             count,
             config,
@@ -435,11 +457,22 @@ pub(super) extern "C" fn ffi_build_meshes_native(
             source_mesh_count,
             &outputs,
             &mut res,
+            true,
+            skip_indices_below,
         );
         if ok != 0 {
             buf.vertex_count = res.vertex_count as usize;
             buf.index_count = res.index_count as usize;
-            buf.reset_index_cache();
+            if pattern_tag != 0 {
+                if buf.index_pattern_tag == pattern_tag {
+                    buf.indices_filled = buf.indices_filled.max(buf.index_count);
+                } else {
+                    buf.index_pattern_tag = pattern_tag;
+                    buf.indices_filled = buf.index_count;
+                }
+            } else {
+                buf.reset_index_cache();
+            }
             unsafe { *out_result = res };
         }
         ok

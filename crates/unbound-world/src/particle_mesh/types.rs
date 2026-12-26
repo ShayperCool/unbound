@@ -207,9 +207,9 @@ pub(super) const KEY_STEPS: f32 = 65535.0_f32;
 pub(super) const MIN_KEY_SPAN: f32 = 1e-6_f32;
 
 // Parallel thresholds (keeps small systems strictly single-threaded with zero pool overhead).
-pub(super) const PARALLEL_QUAD_THRESHOLD: usize = 512;
-pub(super) const QUAD_CHUNK_SIZE: usize = 128;
-pub(super) const PARALLEL_MESH_VERTEX_THRESHOLD: usize = 4096;
+pub(super) const PARALLEL_QUAD_THRESHOLD: usize = 2048;
+pub(super) const QUAD_CHUNK_SIZE: usize = 256;
+pub(super) const PARALLEL_MESH_VERTEX_THRESHOLD: usize = 8192;
 pub(super) const MESH_VERTICES_PER_CHUNK: usize = 1024;
 pub(super) const PARALLEL_TRAIL_MIN_TRAILS: usize = 16;
 pub(super) const PARALLEL_TRAIL_MIN_VERTS: usize = 2048;

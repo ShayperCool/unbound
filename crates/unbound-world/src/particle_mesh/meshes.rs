@@ -224,9 +224,71 @@ fn cofactor_matrix(m: &[f32; 16]) -> [f32; 16] {
     ]
 }
 
+/// Scales the upper-left 3x3 columns of a column-major 4x4 matrix by `s` (bit-exact with
+/// `mat_mul_4x4(m, &mat_scale(s))` with 9 muls instead of 64).
+#[inline(always)]
+fn mat_mul_scale3x3(m: &[f32; 16], s: [f32; 3]) -> [f32; 16] {
+    [
+        m[0] * s[0],
+        m[1] * s[0],
+        m[2] * s[0],
+        m[3] * s[0],
+        m[4] * s[1],
+        m[5] * s[1],
+        m[6] * s[1],
+        m[7] * s[1],
+        m[8] * s[2],
+        m[9] * s[2],
+        m[10] * s[2],
+        m[11] * s[2],
+        m[12],
+        m[13],
+        m[14],
+        m[15],
+    ]
+}
+
+/// Per-system invariants hoisted out of the per-particle mesh loop.
+#[derive(Clone, Copy)]
+pub(super) struct MeshPrecomputed {
+    const_orientation: Option<[f32; 4]>,
+    /// Precomputed `mat_from_quat(orientation) * mat_scale(scale)` when `measured`,
+    /// `alignment != ALIGN_LOCAL`, and `orientation` is system-constant (`View` or `World`).
+    const_orient_scale_mat: Option<[f32; 16]>,
+    has_pivot: bool,
+    has_flip: bool,
+    uniform_positive_scale: bool,
+}
+
+impl MeshPrecomputed {
+    pub(super) fn of(cfg: &NativeParticleBuildConfig) -> Self {
+        let measured = (cfg.flags & BUILD_FLAG_MEASURED) != 0;
+        let const_orientation = match cfg.alignment {
+            ALIGN_VIEW => Some(quat_look_rotation(cfg.view.forward, cfg.view.up)),
+            ALIGN_FACING | ALIGN_VELOCITY => None,
+            _ => Some([0.0, 0.0, 0.0, 1.0]),
+        };
+        let const_orient_scale_mat = if measured && cfg.alignment != ALIGN_LOCAL {
+            const_orientation.map(|q| mat_mul_scale3x3(&mat_from_quat(q), cfg.emitter_scale))
+        } else {
+            None
+        };
+        let s = cfg.emitter_scale;
+        let uniform_positive_scale = s[0] > 0.0 && s[0] == s[1] && s[1] == s[2] && s[0].is_finite();
+        Self {
+            const_orientation,
+            const_orient_scale_mat,
+            has_pivot: cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0,
+            has_flip: cfg.flip[0] != 0.0 || cfg.flip[1] != 0.0 || cfg.flip[2] != 0.0,
+            uniform_positive_scale,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn emit_mesh_particle(
     ctx: &BuildContext,
+    pre: &MeshPrecomputed,
     p: &NativeParticle,
     particle_index: usize,
     draw_index: usize,
@@ -249,14 +311,18 @@ pub(super) unsafe fn emit_mesh_particle(
     let size = vec3_scale(stream_size, scale);
     let color = current_color(ctx, p, age01, local_vel);
     let (mut sheet_uv, anim_frame) = frame_rect(ctx, p, age01, local_vel, 0);
-    let (flip_u, flip_v, flip_w) = eval_flip(cfg, p.random_seed, true);
+    let (flip_u, flip_v, flip_w) = if pre.has_flip {
+        eval_flip(cfg, p.random_seed, true)
+    } else {
+        (false, false, false)
+    };
     let sheet_enabled = (flags & BUILD_FLAG_SHEET_ENABLED) != 0;
-    if !measured {
+    if !measured && (flip_u || flip_v) {
         sheet_uv = apply_flip_uv(sheet_uv, flip_u, flip_v);
     }
     let uv_rect = if !sheet_enabled || (cfg.sheet_uv_channel_mask & 1) != 0 {
         sheet_uv
-    } else if !measured {
+    } else if !measured && (flip_u || flip_v) {
         apply_flip_uv([0.0, 0.0, 1.0, 1.0], flip_u, flip_v)
     } else {
         [0.0, 0.0, 1.0, 1.0]
@@ -272,7 +338,7 @@ pub(super) unsafe fn emit_mesh_particle(
     } else {
         quat_angle_axis(p.rotation[2] * RAD_TO_DEG, p.axis_of_rotation)
     };
-    let mesh_size = if measured {
+    let mesh_size = if measured && (flip_u || flip_v || flip_w) {
         [
             if flip_u {
                 -stream_size[0]
@@ -294,30 +360,36 @@ pub(super) unsafe fn emit_mesh_particle(
         stream_size
     };
 
-    let orientation = match cfg.alignment {
-        ALIGN_VIEW => quat_look_rotation(view.forward, view.up),
-        ALIGN_LOCAL => [0.0, 0.0, 0.0, 1.0],
-        ALIGN_FACING => quat_look_rotation(vec3_sub(position, view.position), view.up),
-        ALIGN_VELOCITY if vec3_sqr_mag(world_vel) > 1e-10_f32 => {
-            quat_look_rotation(world_vel, [0.0, 1.0, 0.0])
+    let orientation = if let Some(q) = pre.const_orientation {
+        q
+    } else {
+        match cfg.alignment {
+            ALIGN_FACING => quat_look_rotation(vec3_sub(position, view.position), view.up),
+            ALIGN_VELOCITY if vec3_sqr_mag(world_vel) > 1e-10_f32 => {
+                quat_look_rotation(world_vel, [0.0, 1.0, 0.0])
+            }
+            _ => [0.0, 0.0, 0.0, 1.0],
         }
-        _ => [0.0, 0.0, 0.0, 1.0],
     };
 
     let linear = if cfg.alignment == ALIGN_LOCAL {
-        mat_mul_4x4(
+        mat_mul_scale3x3(
             &mat_mul_4x4(&cfg.local_frame, &mat_from_quat(mesh_rot)),
-            &mat_scale(mesh_size),
+            mesh_size,
         )
     } else if measured {
-        let a = mat_mul_4x4(&mat_from_quat(orientation), &mat_scale(scale));
-        let b = mat_mul_4x4(&mat_from_quat(mesh_rot), &mat_scale(mesh_size));
+        let a = if let Some(m) = pre.const_orient_scale_mat {
+            m
+        } else {
+            mat_mul_scale3x3(&mat_from_quat(orientation), scale)
+        };
+        let b = mat_mul_scale3x3(&mat_from_quat(mesh_rot), mesh_size);
         mat_mul_4x4(&a, &b)
     } else {
         let q = quat_mul(orientation, mesh_rot);
-        mat_mul_4x4(
+        mat_mul_scale3x3(
             &mat_mul_4x4(&mat_scale(scale), &mat_from_quat(q)),
-            &mat_scale(mesh_size),
+            mesh_size,
         )
     };
 
@@ -338,13 +410,35 @@ pub(super) unsafe fn emit_mesh_particle(
 
     let n = sm.vertex_count as usize;
     if n > 0 {
-        let normal_mat = if measured {
-            pseudo_inverse_transpose_3x3(&linear)
+        let write_normals = (flags & BUILD_FLAG_STREAM_NORMALS) != 0 && !outputs.normals.is_null();
+        let write_tangents =
+            (flags & BUILD_FLAG_STREAM_TANGENTS) != 0 && !outputs.tangents.is_null();
+        let write_colors = (flags & BUILD_FLAG_STREAM_COLORS) != 0 && !outputs.colors.is_null();
+        let normal_mat = if !(write_normals || write_tangents) {
+            linear
+        } else if measured {
+            // When emitter scale and particle size are uniform positive and orientation is a pure
+            // rotation (`alignment != ALIGN_LOCAL`), `linear = k * R` has inverse-transpose
+            // `(1/k) * R = (1/k^2) * linear`, which normalizes to the exact same direction.
+            if pre.uniform_positive_scale
+                && cfg.alignment != ALIGN_LOCAL
+                && mesh_size[0] > 0.0
+                && mesh_size[0] == mesh_size[1]
+                && mesh_size[1] == mesh_size[2]
+                && {
+                    let k = scale[0] * mesh_size[0];
+                    k > 1e-6_f32 && k < 1e6_f32
+                }
+            {
+                linear
+            } else {
+                pseudo_inverse_transpose_3x3(&linear)
+            }
         } else {
             cofactor_matrix(&linear)
         };
         let mut origin = position;
-        if measured && (cfg.pivot[0] != 0.0 || cfg.pivot[1] != 0.0 || cfg.pivot[2] != 0.0) {
+        if measured && pre.has_pivot {
             let off = [
                 cfg.pivot[0] * sm.bounds_size[0],
                 cfg.pivot[1] * sm.bounds_size[1],
@@ -353,10 +447,6 @@ pub(super) unsafe fn emit_mesh_particle(
             origin = vec3_add(origin, mat_mul_vec(&linear, off));
         }
 
-        let write_normals = (flags & BUILD_FLAG_STREAM_NORMALS) != 0 && !outputs.normals.is_null();
-        let write_tangents =
-            (flags & BUILD_FLAG_STREAM_TANGENTS) != 0 && !outputs.tangents.is_null();
-        let write_colors = (flags & BUILD_FLAG_STREAM_COLORS) != 0 && !outputs.colors.is_null();
         let fast_uv =
             (flags & BUILD_FLAG_FAST_DEFAULT_UV) != 0 && (flags & BUILD_FLAG_MESH_UV1) == 0;
         let tint = [

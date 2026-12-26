@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::curves::evaluate_curve;
+use super::curves::{curve_is_random, evaluate_curve};
 use super::math::{
     clamp01, inverse_lerp, module_to_simulation, quat_from_euler_rad, quat_mul_vec3, unity_sign,
     vec3_add, vec3_dot, vec3_mag, vec3_normalize, vec3_scale, vec3_scale_scalar, vec3_sqr_mag,
@@ -21,19 +21,20 @@ use super::types::{
     CFG_VEL_LIN_VALID, CFG_VEL_ORB_VALID, CFG_VELOCITY_ENABLED, COLLISION_FLAG_SUB_EMITTERS,
     COLLISION_FLAG_WORLD_OUT, CURVE_FORCE_X, CURVE_FORCE_Y, CURVE_FORCE_Z, CURVE_GRAVITY,
     CURVE_INHERIT_VELOCITY, CURVE_LIMIT_DRAG, CURVE_LIMIT_SCALAR, CURVE_LIMIT_X, CURVE_LIMIT_Y,
-    CURVE_LIMIT_Z, CURVE_NOISE_SIZE_AMOUNT, CURVE_ROT_BY_SPEED_X, CURVE_ROT_BY_SPEED_Y,
-    CURVE_ROT_BY_SPEED_Z, CURVE_ROT_X, CURVE_ROT_Y, CURVE_ROT_Z, CURVE_SIZE_BY_SPEED_X,
-    CURVE_SIZE_BY_SPEED_Y, CURVE_SIZE_BY_SPEED_Z, CURVE_SIZE_X, CURVE_SIZE_Y, CURVE_SIZE_Z,
-    CURVE_SLOTS_PER_SYSTEM, CURVE_VEL_ORB_OFF_X, CURVE_VEL_ORB_OFF_Y, CURVE_VEL_ORB_OFF_Z,
-    CURVE_VEL_ORB_X, CURVE_VEL_ORB_Y, CURVE_VEL_ORB_Z, CURVE_VEL_RADIAL, CURVE_VEL_SPEED_MOD,
-    CURVE_VEL_X, CURVE_VEL_Y, CURVE_VEL_Z, DEG_TO_RAD, FLAG_AGE_INITIALIZED, FLAG_FLIP_ROTATION,
-    FLAG_KILLED, FLAG_ORPHAN_TRAIL, FORCE_SALT, GRAVITY_SALT, INHERIT_VELOCITY_SALT,
-    LIMIT_DRAG_SALT, LIMIT_VEL_SALT, MAX_COLLISION_PLANES, MIN_COLLISION_STEP, MIN_SPEED_MODIFIER,
-    NOISE_QUALITY_HIGH, NOISE_QUALITY_MEDIUM, NOISE_SIZE_SALT, NativeCurve, NativeKeyframe,
-    NativeParticle, NativeStepConfig, NativeWorldCollisionStep, PLANE_PARALLEL_COSINE, RAD_TO_DEG,
-    RING_LOOP_UNTIL_REPLACED, RING_PAUSE_UNTIL_REPLACED, ROTATION_BY_SPEED_SALT,
-    ROTATION_OVER_LIFETIME_SALT, SIZE_BY_SPEED_SALT, SIZE_OVER_LIFETIME_SALT,
-    SLOT_MARK_COLLISION_HIT, SLOT_MARK_COLLISION_KILLED, SLOT_MARK_DEAD, SLOT_MARK_SKIP_BIRTH,
+    CURVE_LIMIT_Z, CURVE_MODE_CONSTANT, CURVE_NOISE_SIZE_AMOUNT, CURVE_ROT_BY_SPEED_X,
+    CURVE_ROT_BY_SPEED_Y, CURVE_ROT_BY_SPEED_Z, CURVE_ROT_X, CURVE_ROT_Y, CURVE_ROT_Z,
+    CURVE_SIZE_BY_SPEED_X, CURVE_SIZE_BY_SPEED_Y, CURVE_SIZE_BY_SPEED_Z, CURVE_SIZE_X,
+    CURVE_SIZE_Y, CURVE_SIZE_Z, CURVE_SLOTS_PER_SYSTEM, CURVE_VEL_ORB_OFF_X, CURVE_VEL_ORB_OFF_Y,
+    CURVE_VEL_ORB_OFF_Z, CURVE_VEL_ORB_X, CURVE_VEL_ORB_Y, CURVE_VEL_ORB_Z, CURVE_VEL_RADIAL,
+    CURVE_VEL_SPEED_MOD, CURVE_VEL_X, CURVE_VEL_Y, CURVE_VEL_Z, DEG_TO_RAD, FLAG_AGE_INITIALIZED,
+    FLAG_FLIP_ROTATION, FLAG_KILLED, FLAG_ORPHAN_TRAIL, FORCE_SALT, GRAVITY_SALT,
+    INHERIT_VELOCITY_SALT, LIMIT_DRAG_SALT, LIMIT_VEL_SALT, MAX_COLLISION_PLANES,
+    MIN_COLLISION_STEP, MIN_SPEED_MODIFIER, NOISE_QUALITY_HIGH, NOISE_QUALITY_MEDIUM,
+    NOISE_SIZE_SALT, NativeCurve, NativeKeyframe, NativeParticle, NativeStepConfig,
+    NativeWorldCollisionStep, PLANE_PARALLEL_COSINE, RAD_TO_DEG, RING_LOOP_UNTIL_REPLACED,
+    RING_PAUSE_UNTIL_REPLACED, ROTATION_BY_SPEED_SALT, ROTATION_OVER_LIFETIME_SALT,
+    SIZE_BY_SPEED_SALT, SIZE_OVER_LIFETIME_SALT, SLOT_MARK_COLLISION_HIT,
+    SLOT_MARK_COLLISION_KILLED, SLOT_MARK_DEAD, SLOT_MARK_SKIP_BIRTH,
     STEP_RESULT_ANY_COLLISION_HIT, STEP_RESULT_ANY_DEAD, STEP_RESULT_ANY_TRAIL_CARRIER, UnityRng,
     VEL_LINEAR_SALT, VEL_ORBITAL_SALT, VEL_RADIAL_SALT, VEL_SPEED_MOD_SALT, module_value,
     module_vector,
@@ -70,10 +71,170 @@ pub(super) fn initialize_age(p: &mut NativeParticle) {
     export_lifetime(p);
 }
 
+/// Per-system invariants hoisted once per step chunk so non-random curves and inactive
+/// sub-features skip per-particle `UnityRng` draws and redundant curve evaluations.
+struct StepPrecomputed {
+    const_gravity_dv: Option<[f32; 3]>,
+    force_random: bool,
+    vel_lin_random: bool,
+    vel_speed_mod_const: Option<f32>,
+    vel_speed_mod_random: bool,
+    vel_orb_active: bool,
+    vel_orb_random: bool,
+    vel_radial_active: bool,
+    vel_radial_random: bool,
+    inherit_random: bool,
+    limit_vel_random: bool,
+    limit_drag_const_zero: bool,
+    limit_drag_random: bool,
+    rot_random: bool,
+    rot_by_speed_random: bool,
+    size_random: bool,
+    size_by_speed_random: bool,
+    noise_size_random: bool,
+}
+
+impl StepPrecomputed {
+    #[inline]
+    fn of(cfg: &NativeStepConfig, curves: &[NativeCurve], keys: &[NativeKeyframe]) -> Self {
+        let f = cfg.flags;
+        let is_const_zero = |c: &NativeCurve| c.mode == CURVE_MODE_CONSTANT && c.scalar == 0.0_f32;
+
+        let const_gravity_dv =
+            if (f & CFG_HAS_GRAVITY) != 0 && !curve_is_random(&curves[CURVE_GRAVITY]) {
+                let gmod = evaluate_curve(&curves[CURVE_GRAVITY], keys, cfg.nt, 0.0_f32);
+                let scale = gmod * cfg.dt;
+                Some([
+                    cfg.gravity[0] * scale,
+                    cfg.gravity[1] * scale,
+                    cfg.gravity[2] * scale,
+                ])
+            } else {
+                None
+            };
+
+        let force_random = (f & CFG_FORCE_ENABLED) != 0
+            && (f & CFG_FORCE_RANDOMIZED) == 0
+            && (curve_is_random(&curves[CURVE_FORCE_X])
+                || curve_is_random(&curves[CURVE_FORCE_Y])
+                || curve_is_random(&curves[CURVE_FORCE_Z]));
+
+        let vel_enabled = (f & CFG_VELOCITY_ENABLED) != 0;
+        let vel_lin_random = vel_enabled
+            && (f & CFG_VEL_LIN_VALID) != 0
+            && (curve_is_random(&curves[CURVE_VEL_X])
+                || curve_is_random(&curves[CURVE_VEL_Y])
+                || curve_is_random(&curves[CURVE_VEL_Z]));
+
+        let (vel_speed_mod_const, vel_speed_mod_random) = if vel_enabled {
+            let c = &curves[CURVE_VEL_SPEED_MOD];
+            if c.mode == CURVE_MODE_CONSTANT {
+                (Some(c.scalar), false)
+            } else {
+                (None, curve_is_random(c))
+            }
+        } else {
+            (Some(1.0_f32), false)
+        };
+
+        let vel_orb_active = vel_enabled
+            && (f & CFG_VEL_ORB_VALID) != 0
+            && !(is_const_zero(&curves[CURVE_VEL_ORB_X])
+                && is_const_zero(&curves[CURVE_VEL_ORB_Y])
+                && is_const_zero(&curves[CURVE_VEL_ORB_Z]));
+        let vel_radial_active = vel_enabled && !is_const_zero(&curves[CURVE_VEL_RADIAL]);
+        let vel_orb_random = (vel_orb_active
+            && (curve_is_random(&curves[CURVE_VEL_ORB_X])
+                || curve_is_random(&curves[CURVE_VEL_ORB_Y])
+                || curve_is_random(&curves[CURVE_VEL_ORB_Z])))
+            || ((vel_orb_active || vel_radial_active)
+                && (curve_is_random(&curves[CURVE_VEL_ORB_OFF_X])
+                    || curve_is_random(&curves[CURVE_VEL_ORB_OFF_Y])
+                    || curve_is_random(&curves[CURVE_VEL_ORB_OFF_Z])));
+        let vel_radial_random = vel_radial_active && curve_is_random(&curves[CURVE_VEL_RADIAL]);
+
+        let inherit_random = (f & (CFG_INHERIT_CURRENT | CFG_INHERIT_INITIAL_OVER_LIFETIME)) != 0
+            && curve_is_random(&curves[CURVE_INHERIT_VELOCITY]);
+
+        let limit_enabled = (f & CFG_LIMIT_VELOCITY_ENABLED) != 0;
+        let limit_vel_random = limit_enabled
+            && if (f & CFG_LIMIT_SEPARATE_AXES) != 0 {
+                curve_is_random(&curves[CURVE_LIMIT_X])
+                    || curve_is_random(&curves[CURVE_LIMIT_Y])
+                    || curve_is_random(&curves[CURVE_LIMIT_Z])
+            } else {
+                curve_is_random(&curves[CURVE_LIMIT_SCALAR])
+            };
+        let limit_drag_const_zero = limit_enabled
+            && curves[CURVE_LIMIT_DRAG].mode == CURVE_MODE_CONSTANT
+            && curves[CURVE_LIMIT_DRAG].scalar <= 0.0_f32;
+        let limit_drag_random =
+            limit_enabled && !limit_drag_const_zero && curve_is_random(&curves[CURVE_LIMIT_DRAG]);
+
+        let rot_random = (f & CFG_ROTATION_ENABLED) != 0
+            && if (f & CFG_ROTATION_SEPARATE_AXES) != 0 {
+                curve_is_random(&curves[CURVE_ROT_X])
+                    || curve_is_random(&curves[CURVE_ROT_Y])
+                    || curve_is_random(&curves[CURVE_ROT_Z])
+            } else {
+                curve_is_random(&curves[CURVE_ROT_Z])
+            };
+        let rot_by_speed_random = (f & CFG_ROTATION_BY_SPEED_ENABLED) != 0
+            && if (f & CFG_ROTATION_BY_SPEED_SEPARATE_AXES) != 0 {
+                curve_is_random(&curves[CURVE_ROT_BY_SPEED_X])
+                    || curve_is_random(&curves[CURVE_ROT_BY_SPEED_Y])
+                    || curve_is_random(&curves[CURVE_ROT_BY_SPEED_Z])
+            } else {
+                curve_is_random(&curves[CURVE_ROT_BY_SPEED_Z])
+            };
+
+        let size_random = (f & CFG_SIZE_ENABLED) != 0
+            && if (f & CFG_SIZE_SEPARATE_AXES) != 0 {
+                curve_is_random(&curves[CURVE_SIZE_X])
+                    || curve_is_random(&curves[CURVE_SIZE_Y])
+                    || curve_is_random(&curves[CURVE_SIZE_Z])
+            } else {
+                curve_is_random(&curves[CURVE_SIZE_X])
+            };
+        let size_by_speed_random = (f & CFG_SIZE_BY_SPEED_ENABLED) != 0
+            && if (f & CFG_SIZE_BY_SPEED_SEPARATE_AXES) != 0 {
+                curve_is_random(&curves[CURVE_SIZE_BY_SPEED_X])
+                    || curve_is_random(&curves[CURVE_SIZE_BY_SPEED_Y])
+                    || curve_is_random(&curves[CURVE_SIZE_BY_SPEED_Z])
+            } else {
+                curve_is_random(&curves[CURVE_SIZE_BY_SPEED_X])
+            };
+        let noise_size_random =
+            (f & CFG_NOISE_ENABLED) != 0 && curve_is_random(&curves[CURVE_NOISE_SIZE_AMOUNT]);
+
+        Self {
+            const_gravity_dv,
+            force_random,
+            vel_lin_random,
+            vel_speed_mod_const,
+            vel_speed_mod_random,
+            vel_orb_active,
+            vel_orb_random,
+            vel_radial_active,
+            vel_radial_random,
+            inherit_random,
+            limit_vel_random,
+            limit_drag_const_zero,
+            limit_drag_random,
+            rot_random,
+            rot_by_speed_random,
+            size_random,
+            size_by_speed_random,
+            noise_size_random,
+        }
+    }
+}
+
 #[inline]
 fn current_size_3d(
     p: &NativeParticle,
     cfg: &NativeStepConfig,
+    pre: &StepPrecomputed,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
 ) -> [f32; 3] {
@@ -86,7 +247,11 @@ fn current_size_3d(
     let seed = p.random_seed;
     if (f & CFG_SIZE_ENABLED) != 0 {
         let age = particle_age01(p);
-        let r = module_value(seed, SIZE_OVER_LIFETIME_SALT);
+        let r = if pre.size_random {
+            module_value(seed, SIZE_OVER_LIFETIME_SALT)
+        } else {
+            0.0_f32
+        };
         if (f & CFG_SIZE_SEPARATE_AXES) != 0 {
             let sx = evaluate_curve(&curves[CURVE_SIZE_X], keys, age, r);
             let sy = evaluate_curve(&curves[CURVE_SIZE_Y], keys, age, r);
@@ -104,7 +269,11 @@ fn current_size_3d(
             cfg.size_by_speed_range[1],
             speed,
         );
-        let r = module_value(seed, SIZE_BY_SPEED_SALT);
+        let r = if pre.size_by_speed_random {
+            module_value(seed, SIZE_BY_SPEED_SALT)
+        } else {
+            0.0_f32
+        };
         if (f & CFG_SIZE_BY_SPEED_SEPARATE_AXES) != 0 {
             let sx = evaluate_curve(&curves[CURVE_SIZE_BY_SPEED_X], keys, s, r);
             let sy = evaluate_curve(&curves[CURVE_SIZE_BY_SPEED_Y], keys, s, r);
@@ -116,12 +285,17 @@ fn current_size_3d(
         }
     }
     if (f & CFG_NOISE_ENABLED) != 0 {
+        let nr = if pre.noise_size_random {
+            module_value(seed, NOISE_SIZE_SALT)
+        } else {
+            0.0_f32
+        };
         let amount = 0.5_f32
             * evaluate_curve(
                 &curves[CURVE_NOISE_SIZE_AMOUNT],
                 keys,
                 particle_age01(p),
-                module_value(seed, NOISE_SIZE_SALT),
+                nr,
             );
         let n = p.noise_impulse;
         if (f & CFG_HAS_NON_UNIFORM_SIZES) != 0 {
@@ -150,6 +324,7 @@ fn limit_velocity(
     age: f32,
     keep: f32,
     cfg: &NativeStepConfig,
+    pre: &StepPrecomputed,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
 ) {
@@ -157,7 +332,11 @@ fn limit_velocity(
     let seed = p.random_seed;
     let mut total = vec3_add(*v, animated);
     if (f & CFG_LIMIT_SEPARATE_AXES) != 0 {
-        let random = module_vector(seed, LIMIT_VEL_SALT);
+        let random = if pre.limit_vel_random {
+            module_vector(seed, LIMIT_VEL_SALT)
+        } else {
+            [0.0_f32; 3]
+        };
         let limits = [
             evaluate_curve(&curves[CURVE_LIMIT_X], keys, age, random[0]),
             evaluate_curve(&curves[CURVE_LIMIT_Y], keys, age, random[1]),
@@ -183,29 +362,35 @@ fn limit_velocity(
             local
         };
     } else {
-        let r = module_value(seed, LIMIT_VEL_SALT);
+        let r = if pre.limit_vel_random {
+            module_value(seed, LIMIT_VEL_SALT)
+        } else {
+            0.0_f32
+        };
         let lim = evaluate_curve(&curves[CURVE_LIMIT_SCALAR], keys, age, r).abs();
         let speed = vec3_mag(total);
         if speed > lim && speed > 0.0_f32 {
             total = vec3_scale_scalar(total, (lim + (speed - lim) * keep) / speed);
         }
     }
-    let mut drag = evaluate_curve(
-        &curves[CURVE_LIMIT_DRAG],
-        keys,
-        age,
-        module_value(seed, LIMIT_DRAG_SALT),
-    );
-    if drag > 0.0_f32 {
-        if (f & CFG_LIMIT_DRAG_BY_SIZE) != 0 {
-            let size = current_size_3d(p, cfg, curves, keys);
-            let radius = size[0].max(size[1].max(size[2])) * 0.5_f32;
-            drag *= std::f32::consts::PI * radius * radius;
+    if !pre.limit_drag_const_zero {
+        let dr = if pre.limit_drag_random {
+            module_value(seed, LIMIT_DRAG_SALT)
+        } else {
+            0.0_f32
+        };
+        let mut drag = evaluate_curve(&curves[CURVE_LIMIT_DRAG], keys, age, dr);
+        if drag > 0.0_f32 {
+            if (f & CFG_LIMIT_DRAG_BY_SIZE) != 0 {
+                let size = current_size_3d(p, cfg, pre, curves, keys);
+                let radius = size[0].max(size[1].max(size[2])) * 0.5_f32;
+                drag *= std::f32::consts::PI * radius * radius;
+            }
+            if (f & CFG_LIMIT_DRAG_BY_VELOCITY) != 0 {
+                drag *= vec3_mag(total);
+            }
+            total = vec3_scale_scalar(total, (1.0_f32 - drag * cfg.dt).max(0.0_f32));
         }
-        if (f & CFG_LIMIT_DRAG_BY_VELOCITY) != 0 {
-            drag *= vec3_mag(total);
-        }
-        total = vec3_scale_scalar(total, (1.0_f32 - drag * cfg.dt).max(0.0_f32));
     }
     *v = vec3_sub(total, animated);
 }
@@ -219,6 +404,7 @@ fn move_particle(
     force_sample: [f32; 3],
     limit_keep: f32,
     cfg: &NativeStepConfig,
+    pre: &StepPrecomputed,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
 ) -> (f32, [f32; 3]) {
@@ -227,7 +413,11 @@ fn move_particle(
     let seed = p.random_seed;
     let mut v = p.velocity;
 
-    if (f & CFG_HAS_GRAVITY) != 0 {
+    if let Some(dv) = pre.const_gravity_dv {
+        v[0] += dv[0];
+        v[1] += dv[1];
+        v[2] += dv[2];
+    } else if (f & CFG_HAS_GRAVITY) != 0 {
         let gmod = evaluate_curve(
             &curves[CURVE_GRAVITY],
             keys,
@@ -243,8 +433,10 @@ fn move_particle(
     if (f & CFG_FORCE_ENABLED) != 0 {
         let random = if (f & CFG_FORCE_RANDOMIZED) != 0 {
             force_sample
-        } else {
+        } else if pre.force_random {
             module_vector(seed, FORCE_SALT)
+        } else {
+            [0.0_f32; 3]
         };
         let force = [
             evaluate_curve(&curves[CURVE_FORCE_X], keys, age, random[0]),
@@ -267,7 +459,11 @@ fn move_particle(
     let mut speed_modifier = 1.0_f32;
     if (f & CFG_VELOCITY_ENABLED) != 0 {
         if (f & CFG_VEL_LIN_VALID) != 0 {
-            let random = module_vector(seed, VEL_LINEAR_SALT);
+            let random = if pre.vel_lin_random {
+                module_vector(seed, VEL_LINEAR_SALT)
+            } else {
+                [0.0_f32; 3]
+            };
             let lin = [
                 evaluate_curve(&curves[CURVE_VEL_X], keys, age, random[0]),
                 evaluate_curve(&curves[CURVE_VEL_Y], keys, age, random[1]),
@@ -284,55 +480,69 @@ fn move_particle(
                 animated = vec3_add(animated, sim_lin);
             }
         }
-        speed_modifier = evaluate_curve(
-            &curves[CURVE_VEL_SPEED_MOD],
-            keys,
-            age,
-            module_value(group_seed, VEL_SPEED_MOD_SALT),
-        );
-        let orbit_random = module_vector(seed, VEL_ORBITAL_SALT);
-        let orbital = if (f & CFG_VEL_ORB_VALID) != 0 {
-            [
-                evaluate_curve(&curves[CURVE_VEL_ORB_X], keys, age, orbit_random[0]),
-                evaluate_curve(&curves[CURVE_VEL_ORB_Y], keys, age, orbit_random[1]),
-                evaluate_curve(&curves[CURVE_VEL_ORB_Z], keys, age, orbit_random[2]),
-            ]
+        speed_modifier = if let Some(sm) = pre.vel_speed_mod_const {
+            sm
         } else {
-            [0.0; 3]
-        };
-        let radial = evaluate_curve(
-            &curves[CURVE_VEL_RADIAL],
-            keys,
-            age,
-            module_value(seed, VEL_RADIAL_SALT),
-        );
-        let has_orbital = orbital[0] != 0.0 || orbital[1] != 0.0 || orbital[2] != 0.0;
-        if (has_orbital || radial != 0.0) && dt > 1e-5_f32 {
-            let offset = [
-                evaluate_curve(&curves[CURVE_VEL_ORB_OFF_X], keys, age, orbit_random[0]),
-                evaluate_curve(&curves[CURVE_VEL_ORB_OFF_Y], keys, age, orbit_random[1]),
-                evaluate_curve(&curves[CURVE_VEL_ORB_OFF_Z], keys, age, orbit_random[2]),
-            ];
-            let rel = vec3_sub(p.position, vec3_add(cfg.center, offset));
-            let scaled = dt * speed_modifier;
-            let mut turned = if has_orbital {
-                // Match `Quaternion.Euler(orbital * (scaled * Rad2Deg))` -> `FromEulerRad(deg * Deg2Rad)`.
-                let deg_scale = scaled * RAD_TO_DEG;
-                let euler_deg = vec3_scale_scalar(orbital, deg_scale);
-                let euler_rad = vec3_scale_scalar(euler_deg, DEG_TO_RAD);
-                quat_mul_vec3(quat_from_euler_rad(euler_rad), rel)
+            let sm_r = if pre.vel_speed_mod_random {
+                module_value(group_seed, VEL_SPEED_MOD_SALT)
             } else {
-                rel
+                0.0_f32
             };
-            if radial != 0.0 && vec3_sqr_mag(turned) > 1e-12_f32 {
-                let norm = vec3_normalize(turned);
-                turned = vec3_add(turned, vec3_scale_scalar(norm, radial * scaled));
-            }
-            if speed_modifier != 0.0 {
-                let delta = vec3_sub(turned, rel);
-                animated[0] += delta[0] / scaled;
-                animated[1] += delta[1] / scaled;
-                animated[2] += delta[2] / scaled;
+            evaluate_curve(&curves[CURVE_VEL_SPEED_MOD], keys, age, sm_r)
+        };
+        if pre.vel_orb_active || pre.vel_radial_active {
+            let orbit_random = if pre.vel_orb_random {
+                module_vector(seed, VEL_ORBITAL_SALT)
+            } else {
+                [0.0_f32; 3]
+            };
+            let orbital = if pre.vel_orb_active {
+                [
+                    evaluate_curve(&curves[CURVE_VEL_ORB_X], keys, age, orbit_random[0]),
+                    evaluate_curve(&curves[CURVE_VEL_ORB_Y], keys, age, orbit_random[1]),
+                    evaluate_curve(&curves[CURVE_VEL_ORB_Z], keys, age, orbit_random[2]),
+                ]
+            } else {
+                [0.0; 3]
+            };
+            let radial = if pre.vel_radial_active {
+                let rr = if pre.vel_radial_random {
+                    module_value(seed, VEL_RADIAL_SALT)
+                } else {
+                    0.0_f32
+                };
+                evaluate_curve(&curves[CURVE_VEL_RADIAL], keys, age, rr)
+            } else {
+                0.0_f32
+            };
+            let has_orbital = orbital[0] != 0.0 || orbital[1] != 0.0 || orbital[2] != 0.0;
+            if (has_orbital || radial != 0.0) && dt > 1e-5_f32 {
+                let offset = [
+                    evaluate_curve(&curves[CURVE_VEL_ORB_OFF_X], keys, age, orbit_random[0]),
+                    evaluate_curve(&curves[CURVE_VEL_ORB_OFF_Y], keys, age, orbit_random[1]),
+                    evaluate_curve(&curves[CURVE_VEL_ORB_OFF_Z], keys, age, orbit_random[2]),
+                ];
+                let rel = vec3_sub(p.position, vec3_add(cfg.center, offset));
+                let scaled = dt * speed_modifier;
+                let mut turned = if has_orbital {
+                    // Match `Quaternion.Euler(orbital * (scaled * Rad2Deg))` -> `FromEulerRad(deg * Deg2Rad)`.
+                    let deg_scale = scaled * RAD_TO_DEG;
+                    let euler_deg = vec3_scale_scalar(orbital, deg_scale);
+                    let euler_rad = vec3_scale_scalar(euler_deg, DEG_TO_RAD);
+                    quat_mul_vec3(quat_from_euler_rad(euler_rad), rel)
+                } else {
+                    rel
+                };
+                if radial != 0.0 && vec3_sqr_mag(turned) > 1e-12_f32 {
+                    let norm = vec3_normalize(turned);
+                    turned = vec3_add(turned, vec3_scale_scalar(norm, radial * scaled));
+                }
+                if speed_modifier != 0.0 {
+                    let delta = vec3_sub(turned, rel);
+                    animated[0] += delta[0] / scaled;
+                    animated[1] += delta[1] / scaled;
+                    animated[2] += delta[2] / scaled;
+                }
             }
         }
     }
@@ -343,25 +553,25 @@ fn move_particle(
     }
 
     if (f & CFG_INHERIT_CURRENT) != 0 {
-        let factor = evaluate_curve(
-            &curves[CURVE_INHERIT_VELOCITY],
-            keys,
-            age,
-            module_value(seed, INHERIT_VELOCITY_SALT),
-        );
+        let ir = if pre.inherit_random {
+            module_value(seed, INHERIT_VELOCITY_SALT)
+        } else {
+            0.0_f32
+        };
+        let factor = evaluate_curve(&curves[CURVE_INHERIT_VELOCITY], keys, age, ir);
         animated = vec3_add(animated, vec3_scale_scalar(cfg.emitter_velocity, factor));
     } else if (f & CFG_INHERIT_INITIAL_OVER_LIFETIME) != 0 {
-        let factor = evaluate_curve(
-            &curves[CURVE_INHERIT_VELOCITY],
-            keys,
-            age,
-            module_value(seed, INHERIT_VELOCITY_SALT),
-        );
+        let ir = if pre.inherit_random {
+            module_value(seed, INHERIT_VELOCITY_SALT)
+        } else {
+            0.0_f32
+        };
+        let factor = evaluate_curve(&curves[CURVE_INHERIT_VELOCITY], keys, age, ir);
         animated = vec3_add(animated, vec3_scale_scalar(p.inherited_velocity, factor));
     }
 
     if (f & CFG_LIMIT_VELOCITY_ENABLED) != 0 {
-        limit_velocity(&mut v, animated, p, age, limit_keep, cfg, curves, keys);
+        limit_velocity(&mut v, animated, p, age, limit_keep, cfg, pre, curves, keys);
     }
 
     p.velocity = v;
@@ -380,6 +590,7 @@ fn angular_velocity(
     age: f32,
     moving: [f32; 3],
     cfg: &NativeStepConfig,
+    pre: &StepPrecomputed,
     curves: &[NativeCurve],
     keys: &[NativeKeyframe],
 ) -> [f32; 3] {
@@ -387,7 +598,11 @@ fn angular_velocity(
     let seed = p.random_seed;
     let mut w = [0.0_f32; 3];
     if (f & CFG_ROTATION_ENABLED) != 0 {
-        let r = module_value(seed, ROTATION_OVER_LIFETIME_SALT);
+        let r = if pre.rot_random {
+            module_value(seed, ROTATION_OVER_LIFETIME_SALT)
+        } else {
+            0.0_f32
+        };
         if (f & CFG_ROTATION_SEPARATE_AXES) != 0 {
             w[0] += evaluate_curve(&curves[CURVE_ROT_X], keys, age, r);
             w[1] += evaluate_curve(&curves[CURVE_ROT_Y], keys, age, r);
@@ -402,7 +617,11 @@ fn angular_velocity(
             cfg.rot_by_speed_range[1],
             vec3_mag(moving),
         );
-        let r = module_value(seed, ROTATION_BY_SPEED_SALT);
+        let r = if pre.rot_by_speed_random {
+            module_value(seed, ROTATION_BY_SPEED_SALT)
+        } else {
+            0.0_f32
+        };
         if (f & CFG_ROTATION_BY_SPEED_SEPARATE_AXES) != 0 {
             w[0] += evaluate_curve(&curves[CURVE_ROT_BY_SPEED_X], keys, s, r);
             w[1] += evaluate_curve(&curves[CURVE_ROT_BY_SPEED_Y], keys, s, r);
@@ -502,6 +721,7 @@ fn step_chunk(
     let mut result_bits = 0u32;
     let mut group_seed = 0u32;
     let mut inline_samples = [[0.0_f32; 3]; 4];
+    let pre = StepPrecomputed::of(cfg, curves, keys);
 
     for local_i in 0..particles.len() {
         let p = &mut particles[local_i];
@@ -553,6 +773,7 @@ fn step_chunk(
                     force_sample,
                     limit_keep,
                     cfg,
+                    &pre,
                     curves,
                     keys,
                 );
@@ -576,7 +797,7 @@ fn step_chunk(
         };
         // Collisions see the size a particle had where its previous step ended.
         let event_size = if need_event_size {
-            current_size_3d(p, cfg, curves, keys)
+            current_size_3d(p, cfg, &pre, curves, keys)
         } else {
             [0.0; 3]
         };
@@ -617,6 +838,7 @@ fn step_chunk(
                     force_sample,
                     limit_keep,
                     cfg,
+                    &pre,
                     curves,
                     keys,
                 );
@@ -643,11 +865,12 @@ fn step_chunk(
             force_sample,
             limit_keep,
             cfg,
+            &pre,
             curves,
             keys,
         );
         if has_rot {
-            p.angular_velocity = angular_velocity(p, age, moving, cfg, curves, keys);
+            p.angular_velocity = angular_velocity(p, age, moving, cfg, &pre, curves, keys);
         }
         p.rotation[0] += p.angular_velocity[0] * dt;
         p.rotation[1] += p.angular_velocity[1] * dt;

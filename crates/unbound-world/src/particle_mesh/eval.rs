@@ -7,8 +7,8 @@ use super::color::{
 use super::math::{mesh_index_of, module_value, particle_age01, unmeasured_random_value};
 use super::types::*;
 use crate::particles::{
-    NativeCurve, NativeKeyframe, NativeParticle, UnityRng, evaluate_curve, inverse_lerp, vec3_mag,
-    vec3_scale_scalar,
+    NativeCurve, NativeKeyframe, NativeParticle, UnityRng, curve_is_random, evaluate_curve,
+    inverse_lerp, vec3_mag, vec3_scale_scalar,
 };
 
 // ---------------------------------------------------------------------------
@@ -43,39 +43,65 @@ pub(super) fn current_size_3d(
     };
     let seed = p.random_seed;
     if (flags & BUILD_FLAG_SIZE_ENABLED) != 0 {
-        let r = module_value(seed, SIZE_OVER_LIFETIME_SALT);
         if (flags & BUILD_FLAG_SIZE_SEPARATE_AXES) != 0 {
-            let sx = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_X], ctx.keys, age, r);
-            let sy = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_Y], ctx.keys, age, r);
-            let sz = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_Z], ctx.keys, age, r);
+            let cx = &ctx.curves[MESH_CURVE_SIZE_X];
+            let cy = &ctx.curves[MESH_CURVE_SIZE_Y];
+            let cz = &ctx.curves[MESH_CURVE_SIZE_Z];
+            let r = if curve_is_random(cx) || curve_is_random(cy) || curve_is_random(cz) {
+                module_value(seed, SIZE_OVER_LIFETIME_SALT)
+            } else {
+                0.0_f32
+            };
+            let sx = evaluate_curve(cx, ctx.keys, age, r);
+            let sy = evaluate_curve(cy, ctx.keys, age, r);
+            let sz = evaluate_curve(cz, ctx.keys, age, r);
             size = [size[0] * sx, size[1] * sy, size[2] * sz];
         } else {
-            let s = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_X], ctx.keys, age, r);
+            let cx = &ctx.curves[MESH_CURVE_SIZE_X];
+            let r = if curve_is_random(cx) {
+                module_value(seed, SIZE_OVER_LIFETIME_SALT)
+            } else {
+                0.0_f32
+            };
+            let s = evaluate_curve(cx, ctx.keys, age, r);
             size = vec3_scale_scalar(size, s);
         }
     }
     if (flags & BUILD_FLAG_SIZE_BY_SPEED_ENABLED) != 0 {
         let range = ctx.cfg.size_by_speed_range;
         let s = inverse_lerp(range[0], range[1], vec3_mag(total_vel));
-        let r = module_value(seed, SIZE_BY_SPEED_SALT);
         if (flags & BUILD_FLAG_SIZE_BY_SPEED_SEPARATE_AXES) != 0 {
-            let sx = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_X], ctx.keys, s, r);
-            let sy = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_Y], ctx.keys, s, r);
-            let sz = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_Z], ctx.keys, s, r);
+            let cx = &ctx.curves[MESH_CURVE_SIZE_BY_SPEED_X];
+            let cy = &ctx.curves[MESH_CURVE_SIZE_BY_SPEED_Y];
+            let cz = &ctx.curves[MESH_CURVE_SIZE_BY_SPEED_Z];
+            let r = if curve_is_random(cx) || curve_is_random(cy) || curve_is_random(cz) {
+                module_value(seed, SIZE_BY_SPEED_SALT)
+            } else {
+                0.0_f32
+            };
+            let sx = evaluate_curve(cx, ctx.keys, s, r);
+            let sy = evaluate_curve(cy, ctx.keys, s, r);
+            let sz = evaluate_curve(cz, ctx.keys, s, r);
             size = [size[0] * sx, size[1] * sy, size[2] * sz];
         } else {
-            let sv = evaluate_curve(&ctx.curves[MESH_CURVE_SIZE_BY_SPEED_X], ctx.keys, s, r);
+            let cx = &ctx.curves[MESH_CURVE_SIZE_BY_SPEED_X];
+            let r = if curve_is_random(cx) {
+                module_value(seed, SIZE_BY_SPEED_SALT)
+            } else {
+                0.0_f32
+            };
+            let sv = evaluate_curve(cx, ctx.keys, s, r);
             size = vec3_scale_scalar(size, sv);
         }
     }
     if (flags & BUILD_FLAG_NOISE_ENABLED) != 0 {
-        let amount = 0.5_f32
-            * evaluate_curve(
-                &ctx.curves[MESH_CURVE_NOISE_SIZE_AMOUNT],
-                ctx.keys,
-                age,
-                module_value(seed, NOISE_SIZE_SALT),
-            );
+        let cn = &ctx.curves[MESH_CURVE_NOISE_SIZE_AMOUNT];
+        let r = if curve_is_random(cn) {
+            module_value(seed, NOISE_SIZE_SALT)
+        } else {
+            0.0_f32
+        };
+        let amount = 0.5_f32 * evaluate_curve(cn, ctx.keys, age, r);
         let n = p.noise_impulse;
         if (flags & BUILD_FLAG_HAS_NON_UNIFORM_SIZES) != 0 {
             size = [
@@ -102,25 +128,25 @@ pub(super) fn current_color(
     let mut c = p.start_color;
     let seed = p.random_seed;
     if (flags & BUILD_FLAG_COLOR_ENABLED) != 0 {
-        let g = eval_minmax_gradient_particle(
-            &ctx.gradients[MESH_GRAD_COLOR_OVER_LIFETIME],
-            ctx.color_keys,
-            ctx.alpha_keys,
-            age,
-            module_value(seed, COLOR_OVER_LIFETIME_SALT),
-        );
+        let grad = &ctx.gradients[MESH_GRAD_COLOR_OVER_LIFETIME];
+        let r = if grad.mode == GRADIENT_MODE_COLOR || grad.mode == GRADIENT_MODE_GRADIENT {
+            0.0_f32
+        } else {
+            module_value(seed, COLOR_OVER_LIFETIME_SALT)
+        };
+        let g = eval_minmax_gradient_particle(grad, ctx.color_keys, ctx.alpha_keys, age, r);
         c = modulate_color32(c, g);
     }
     if (flags & BUILD_FLAG_COLOR_BY_SPEED_ENABLED) != 0 {
         let range = ctx.cfg.color_by_speed_range;
         let s = inverse_lerp(range[0], range[1], vec3_mag(total_vel));
-        let g = eval_minmax_gradient_particle(
-            &ctx.gradients[MESH_GRAD_COLOR_BY_SPEED],
-            ctx.color_keys,
-            ctx.alpha_keys,
-            s,
-            module_value(seed, COLOR_BY_SPEED_SALT),
-        );
+        let grad = &ctx.gradients[MESH_GRAD_COLOR_BY_SPEED];
+        let r = if grad.mode == GRADIENT_MODE_COLOR || grad.mode == GRADIENT_MODE_GRADIENT {
+            0.0_f32
+        } else {
+            module_value(seed, COLOR_BY_SPEED_SALT)
+        };
+        let g = eval_minmax_gradient_particle(grad, ctx.color_keys, ctx.alpha_keys, s, r);
         c = modulate_color32(c, g);
     }
     if (flags & BUILD_FLAG_LINEAR) != 0 {
