@@ -5,7 +5,7 @@
 //! imports the project's AssetPostprocessors change pass through the managed engine the same way
 //! ([`postprocess`]).
 use anyhow::{Context, Result, bail};
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -67,9 +67,9 @@ static POSTPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
 static PREPROCESS_PREFABS: AtomicBool = AtomicBool::new(false);
 static POSTPROCESS_ASSEMBLIES_HASH: RwLock<String> = RwLock::new(String::new());
 
-fn preprocessed_prefabs() -> &'static Mutex<HashSet<Guid>> {
-    static SET: OnceLock<Mutex<HashSet<Guid>>> = OnceLock::new();
-    SET.get_or_init(|| Mutex::new(HashSet::new()))
+fn preprocessed_prefabs() -> &'static Mutex<FxHashSet<Guid>> {
+    static SET: OnceLock<Mutex<FxHashSet<Guid>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(FxHashSet::default()))
 }
 
 /// Whether prefab import postprocessors (`OnPostprocessPrefab`) are active in this session.
@@ -99,7 +99,10 @@ pub fn forget_preprocessed_prefab(guid: Option<Guid>) {
         Some(g) => {
             set.remove(&g);
         }
-        None => set.clear(),
+        None => {
+            set.clear();
+            set.shrink_to_fit();
+        }
     }
 }
 
@@ -138,17 +141,20 @@ pub fn preprocess_prefab_if_needed(guid: Guid) {
 /// Whether active postprocessors apply to `file` (models check `OnPostprocessModel`, prefabs check
 /// `OnPostprocessPrefab`, and all other asset kinds receive neither).
 pub fn postprocesses_file(file: &Path) -> bool {
-    let Some(extension) = file
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-    else {
+    let models = POSTPROCESS_MODELS.load(Ordering::SeqCst);
+    let prefabs = POSTPROCESS_PREFABS.load(Ordering::SeqCst);
+    if !models && !prefabs {
+        return false;
+    }
+    let Some(extension) = file.extension().and_then(|e| e.to_str()) else {
         return false;
     };
-    if extension == "prefab" {
-        POSTPROCESS_PREFABS.load(Ordering::SeqCst)
-    } else if unbound_assets::model::EXTENSIONS.contains(&extension.as_str()) {
-        POSTPROCESS_MODELS.load(Ordering::SeqCst)
+    if extension.eq_ignore_ascii_case("prefab") {
+        prefabs
+    } else if models {
+        unbound_assets::model::EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
     } else {
         false
     }
@@ -241,18 +247,28 @@ pub fn postprocess(
     file: &Path,
     expanded: &[Document],
 ) -> Option<Result<Vec<Document>>> {
-    let extension = file.extension()?.to_str()?.to_ascii_lowercase();
-    let active = if extension == "prefab" {
-        if POSTPROCESS_PREFABS.load(Ordering::SeqCst) {
+    let prefabs = POSTPROCESS_PREFABS.load(Ordering::SeqCst);
+    let preprocess_prefabs = PREPROCESS_PREFABS.load(Ordering::SeqCst);
+    let models = POSTPROCESS_MODELS.load(Ordering::SeqCst);
+    if !prefabs && !preprocess_prefabs && !models {
+        return None;
+    }
+    let extension = file.extension()?.to_str()?;
+    let active = if extension.eq_ignore_ascii_case("prefab") {
+        if prefabs {
             true
         } else {
-            if PREPROCESS_PREFABS.load(Ordering::SeqCst) {
+            if preprocess_prefabs {
                 preprocess_prefab_if_needed(guid);
             }
             false
         }
-    } else if unbound_assets::model::EXTENSIONS.contains(&extension.as_str()) {
-        POSTPROCESS_MODELS.load(Ordering::SeqCst)
+    } else if models
+        && unbound_assets::model::EXTENSIONS
+            .iter()
+            .any(|ext| extension.eq_ignore_ascii_case(ext))
+    {
+        true
     } else {
         false
     };
@@ -297,9 +313,12 @@ fn postprocessed(guid: Guid, expanded: &[Document]) -> Result<Vec<Document>> {
 /// new IDs, in their own ID and their local references; a changed one's keys replace theirs in
 /// place; added ones follow.
 fn merge(guid: Guid, expanded: &[Document], answer: &str) -> Result<Vec<Document>> {
-    let mut external = HashSet::new();
-    let mut removed = HashSet::new();
-    let mut remap = HashMap::new();
+    if answer.trim().is_empty() {
+        return Ok(expanded.to_vec());
+    }
+    let mut external: FxHashSet<i64> = FxHashSet::default();
+    let mut removed: FxHashSet<i64> = FxHashSet::default();
+    let mut remap: FxHashMap<i64, i64> = FxHashMap::default();
     let mut yaml = answer;
     while let Some(line) = yaml.strip_prefix("# ") {
         let (header, rest) = line.split_once('\n').unwrap_or((line, ""));
@@ -328,16 +347,21 @@ fn merge(guid: Guid, expanded: &[Document], answer: &str) -> Result<Vec<Document
             .map(Some)
             .collect()
     };
-    let by_id: HashMap<i64, usize> = changed
+    let by_id: FxHashMap<i64, usize> = changed
         .iter()
         .enumerate()
         .map(|(i, d)| (d.as_ref().unwrap().file_id, i))
         .collect();
     let mut out = Vec::with_capacity(expanded.len() + changed.len());
+    let needs_rewrite = !remap.is_empty() || !external.is_empty();
     let rewrite = References {
         remap: &remap,
         external: &external,
-        guid: guid.to_string(),
+        guid: if external.is_empty() {
+            String::new()
+        } else {
+            guid.to_string()
+        },
     };
     for doc in expanded {
         if removed.contains(&doc.file_id) || external.contains(&doc.file_id) {
@@ -346,7 +370,7 @@ fn merge(guid: Guid, expanded: &[Document], answer: &str) -> Result<Vec<Document
         let id = remap.get(&doc.file_id).copied().unwrap_or(doc.file_id);
         let mut doc = doc.clone();
         doc.file_id = id;
-        if !remap.is_empty() || !external.is_empty() {
+        if needs_rewrite {
             rewrite.apply(&mut doc.body);
         }
         // A changed object's document: its keys over the kept ones (what the writer leaves out,
@@ -355,8 +379,8 @@ fn merge(guid: Guid, expanded: &[Document], answer: &str) -> Result<Vec<Document
             let changed = changed[i].take().unwrap();
             match (&mut doc.body, changed.body) {
                 (Value::Map(kept), Value::Map(new)) => {
-                    for (key, value) in new.iter() {
-                        kept.insert(key, value.clone());
+                    for (key, value) in new.0 {
+                        kept.insert(&key, value);
                     }
                 }
                 (body, new) => *body = new,
@@ -371,8 +395,8 @@ fn merge(guid: Guid, expanded: &[Document], answer: &str) -> Result<Vec<Document
 /// How a kept document's local references (`{fileID: n}` without a GUID) change: to remapped
 /// objects' new IDs, and to the asset's own objects outside the hierarchy by its GUID.
 struct References<'a> {
-    remap: &'a HashMap<i64, i64>,
-    external: &'a HashSet<i64>,
+    remap: &'a FxHashMap<i64, i64>,
+    external: &'a FxHashSet<i64>,
     guid: String,
 }
 
@@ -394,11 +418,8 @@ impl References<'_> {
                     }
                     return;
                 }
-                let keys: Vec<String> = map.iter().map(|(k, _)| k.to_string()).collect();
-                for key in keys {
-                    if let Some(child) = map.get_mut(&key) {
-                        self.apply(child);
-                    }
+                for (_, child) in &mut map.0 {
+                    self.apply(child);
                 }
             }
             Value::Seq(items) => items.iter_mut().for_each(|item| self.apply(item)),
@@ -573,5 +594,116 @@ mod tests {
 
         set_source(prev);
         set_postprocessing(false, false);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_runtime_opt_imported_prefabs_hot_paths() {
+        use std::time::Instant;
+        let _guard = lock_postprocessing_for_tests();
+        set_postprocessing(false, false);
+        let paths = [
+            Path::new("Assets/Prefabs/Hero.prefab"),
+            Path::new("Assets/Models/Enemy.FBX"),
+            Path::new("Assets/Textures/Albedo.png"),
+        ];
+        let t0 = Instant::now();
+        let mut count = 0usize;
+        for i in 0..200_000 {
+            if postprocesses_file(paths[i % paths.len()]) {
+                count += 1;
+            }
+        }
+        assert_eq!(count, 0);
+        let pp_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let mut yaml = String::from("%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n");
+        let mut remap_hdr = String::from("# remap:");
+        for i in 1..=200i64 {
+            yaml.push_str(&format!(
+                "--- !u!1 &{i}\nGameObject:\n  m_Name: Obj{i}\n  m_Component:\n  - component: {{fileID: {}}}\n  m_Layer: 0\n  m_IsActive: 1\n",
+                i + 1000
+            ));
+            remap_hdr.push_str(&format!(" {i}={}", i + 10000));
+        }
+        remap_hdr.push('\n');
+        let expanded = unbound_yaml::parse_documents(&yaml).unwrap();
+        let guid = Guid::parse("0000000000000000000000000000abcd").unwrap();
+        let mut samples = Vec::new();
+        for _ in 0..5 {
+            let t1 = Instant::now();
+            for _ in 0..25 {
+                let merged = merge(guid, &expanded, &remap_hdr).unwrap();
+                assert_eq!(merged.len(), 200);
+            }
+            samples.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_OPT imported_prefabs: postprocesses_file_200k={:.2}ms merge_200x25_med={:.2}ms",
+            pp_ms, samples[2]
+        );
+    }
+
+    #[test]
+    fn imported_prefabs_zero_alloc_filter_and_nested_merge_parity() {
+        let _guard = lock_postprocessing_for_tests();
+        set_postprocessing(false, false);
+        assert!(!postprocesses_file(Path::new("Assets/A.prefab")));
+        assert!(!postprocesses_file(Path::new("Assets/A.PREFAB")));
+        assert!(!postprocesses_file(Path::new("Assets/A.FBX")));
+        assert!(!postprocesses_file(Path::new("Assets/NoExt")));
+
+        set_postprocessing(true, false);
+        assert!(postprocesses_file(Path::new("Assets/A.FBX")));
+        assert!(postprocesses_file(Path::new("Assets/A.Obj")));
+        assert!(!postprocesses_file(Path::new("Assets/A.PREFAB")));
+        assert!(!postprocesses_file(Path::new("Assets/A.png")));
+
+        set_postprocessing(false, true);
+        assert!(postprocesses_file(Path::new("Assets/A.PREFAB")));
+        assert!(!postprocesses_file(Path::new("Assets/A.fbx")));
+
+        // Nested maps & sequences rewrite local fileIDs in place and move overlay subtrees cleanly.
+        let expanded = unbound_yaml::parse_documents(
+            "%YAML 1.1\n--- !u!1 &10\nGameObject:\n  m_Name: Root\n  m_Keep: 42\n  m_Nested:\n    a: {fileID: 11}\n    list:\n    - {fileID: 12}\n    - {fileID: 11, guid: 11111111111111111111111111111111, type: 3}\n--- !u!4 &11\nTransform:\n  m_GameObject: {fileID: 10}\n--- !u!43 &12\nMesh:\n  m_Name: M\n",
+        )
+        .unwrap();
+        let guid = Guid::parse("22222222222222222222222222222222").unwrap();
+        // Whitespace-only answer returns identical documents via fast path.
+        assert_eq!(merge(guid, &expanded, "   \n\t ").unwrap(), expanded);
+
+        let answer = "# external: 12\n# remap: 10=100 11=110\n%YAML 1.1\n--- !u!1 &100\nGameObject:\n  m_Name: Overlayed\n";
+        let merged = merge(guid, &expanded, answer).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].file_id, 100);
+        assert_eq!(
+            merged[0].body.get("m_Name").and_then(Value::as_str),
+            Some("Overlayed")
+        );
+        assert_eq!(
+            merged[0].body.get("m_Keep").and_then(Value::as_i64),
+            Some(42)
+        );
+        assert_eq!(
+            merged[0]
+                .body
+                .path("m_Nested.a.fileID")
+                .and_then(Value::as_i64),
+            Some(110)
+        );
+        let list = merged[0]
+            .body
+            .path("m_Nested.list")
+            .and_then(Value::as_seq)
+            .unwrap();
+        assert_eq!(list[0].path("fileID").and_then(Value::as_i64), Some(12));
+        assert_eq!(list[0].path("guid").and_then(Value::as_guid), Some(guid));
+        // Existing external GUID reference must remain untouched.
+        assert_eq!(list[1].path("fileID").and_then(Value::as_i64), Some(11));
+        assert_eq!(
+            list[1].path("guid").and_then(Value::as_str),
+            Some("11111111111111111111111111111111")
+        );
     }
 }

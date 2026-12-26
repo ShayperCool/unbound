@@ -347,22 +347,6 @@ impl ImageData {
         Ok(bytes)
     }
 
-    /// The image as the bake reads it; one texel where all its texels are the same.
-    fn texture(&self, texels: Vec<[f32; 4]>) -> Texture {
-        if texels
-            .iter()
-            .all(|t| t.map(f32::to_bits) == texels[0].map(f32::to_bits))
-        {
-            Texture::uniform(texels[0])
-        } else {
-            Texture {
-                width: self.width,
-                height: self.height,
-                texels,
-            }
-        }
-    }
-
     /// An albedo image: each level's linear value ([`levels::albedo`]), and 1 or 0 for a texel
     /// that is drawn or not.
     #[allow(dead_code)]
@@ -372,8 +356,19 @@ impl ImageData {
 
     pub(crate) fn albedo_with_blob(&self, renderer: &str, blob: &[u8]) -> Result<Texture> {
         let bytes = self.bytes("albedo", renderer, 4, blob)?;
-        Ok(self.texture(
-            bytes
+        let first = &bytes[..4];
+        if bytes.chunks_exact(4).all(|t| t == first) {
+            return Ok(Texture::uniform([
+                levels::albedo(first[0]),
+                levels::albedo(first[1]),
+                levels::albedo(first[2]),
+                first[3] as f32 / 255.0,
+            ]));
+        }
+        Ok(Texture {
+            width: self.width,
+            height: self.height,
+            texels: bytes
                 .chunks_exact(4)
                 .map(|t| {
                     [
@@ -384,7 +379,7 @@ impl ImageData {
                     ]
                 })
                 .collect(),
-        ))
+        })
     }
 
     #[allow(dead_code)]
@@ -394,8 +389,21 @@ impl ImageData {
 
     pub(crate) fn emissive_with_blob(&self, renderer: &str, blob: &[u8]) -> Result<Texture> {
         let bytes = self.bytes("emission", renderer, 16, blob)?;
-        Ok(self.texture(
-            bytes
+        let first = &bytes[..16];
+        if bytes.chunks_exact(16).all(|t| t == first) {
+            return Ok(Texture::uniform(std::array::from_fn(|k| {
+                f32::from_le_bytes([
+                    first[4 * k],
+                    first[4 * k + 1],
+                    first[4 * k + 2],
+                    first[4 * k + 3],
+                ])
+            })));
+        }
+        Ok(Texture {
+            width: self.width,
+            height: self.height,
+            texels: bytes
                 .chunks_exact(16)
                 .map(|t| {
                     std::array::from_fn(|k| {
@@ -403,7 +411,7 @@ impl ImageData {
                     })
                 })
                 .collect(),
-        ))
+        })
     }
 }
 
@@ -892,12 +900,21 @@ impl<'a> Buffers<'a> {
         })
     }
 
-    fn write(&self, name: String, bytes: Vec<u8>) -> Result<()> {
+    #[inline]
+    fn is_recording(&self) -> bool {
+        self.folder.is_some()
+    }
+
+    fn write_with(
+        &self,
+        name: impl FnOnce() -> String,
+        bytes: impl FnOnce() -> Vec<u8>,
+    ) -> Result<()> {
         let Some(folder) = self.folder else {
             return Ok(());
         };
-        let path = folder.join(name);
-        std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))
+        let path = folder.join(name());
+        std::fs::write(&path, bytes()).with_context(|| format!("writing {}", path.display()))
     }
 
     /// The next lightmap: its texels, its renderers by their number in the bake, its texels'
@@ -954,10 +971,10 @@ impl<'a> Buffers<'a> {
         load_denoiser: impl FnOnce() -> Result<std::path::PathBuf>,
     ) -> Result<()> {
         let index = self.lightmaps.len();
-        self.write(format!("occupancy{index}.u8"), g.occupancy.clone())?;
-        self.write(
-            format!("chartIndex{index}.i32"),
-            g.charts.iter().flat_map(|c| c.to_le_bytes()).collect(),
+        self.write_with(|| format!("occupancy{index}.u8"), || g.occupancy.clone())?;
+        self.write_with(
+            || format!("chartIndex{index}.i32"),
+            || g.charts.iter().flat_map(|c| c.to_le_bytes()).collect(),
         )?;
         let matrices: Vec<[[f32; 3]; 3]> = members
             .iter()
@@ -977,21 +994,25 @@ impl<'a> Buffers<'a> {
                 [world[0], world[1], world[2], n[3]]
             })
             .collect();
-        self.write(
-            format!("normal{index}.f32"),
-            normals
-                .iter()
-                .flatten()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
+        self.write_with(
+            || format!("normal{index}.f32"),
+            || {
+                normals
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect()
+            },
         )?;
-        self.write(
-            format!("irradianceDirect{index}.f32"),
-            lit.irradiance
-                .iter()
-                .flatten()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
+        self.write_with(
+            || format!("irradianceDirect{index}.f32"),
+            || {
+                lit.irradiance
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect()
+            },
         )?;
         // Where the light comes from, in a directional bake; elsewhere the value of no light.
         let texels = g.width * g.height;
@@ -1008,56 +1029,66 @@ impl<'a> Buffers<'a> {
                     .collect(),
             }
         };
-        self.write(
-            format!("shadowmask{index}.f32"),
-            lit.shadowmask
-                .iter()
-                .flatten()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
+        self.write_with(
+            || format!("shadowmask{index}.f32"),
+            || {
+                lit.shadowmask
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect()
+            },
         )?;
-        self.write(
-            format!("directionalityDirect{index}.f32"),
-            toward(Some(&lit.directionality)),
+        self.write_with(
+            || format!("directionalityDirect{index}.f32"),
+            || toward(Some(&lit.directionality)),
         )?;
-        self.write(
-            format!("directionalityIndirect{index}.f32"),
-            toward(bounced.map(|b| b.directionality.as_slice())),
+        self.write_with(
+            || format!("directionalityIndirect{index}.f32"),
+            || toward(bounced.map(|b| b.directionality.as_slice())),
         )?;
         if let Some(bounced) = bounced {
-            self.write(
-                format!("irradianceIndirect{index}.f32"),
-                bounced
-                    .irradiance
-                    .iter()
-                    .flatten()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect(),
+            self.write_with(
+                || format!("irradianceIndirect{index}.f32"),
+                || {
+                    bounced
+                        .irradiance
+                        .iter()
+                        .flatten()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect()
+                },
             )?;
-            self.write(
-                format!("irradianceEnvironment{index}.f32"),
-                bounced
-                    .environment
-                    .iter()
-                    .flatten()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect(),
+            self.write_with(
+                || format!("irradianceEnvironment{index}.f32"),
+                || {
+                    bounced
+                        .environment
+                        .iter()
+                        .flatten()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect()
+                },
             )?;
-            self.write(
-                format!("validity{index}.f32"),
-                bounced
-                    .validity
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect(),
+            self.write_with(
+                || format!("validity{index}.f32"),
+                || {
+                    bounced
+                        .validity
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect()
+                },
             )?;
-            self.write(
-                format!("ambientOcclusion{index}.f32"),
-                bounced
-                    .ambient_occlusion
-                    .iter()
-                    .flat_map(|v| v.to_le_bytes())
-                    .collect(),
+            self.write_with(
+                || format!("ambientOcclusion{index}.f32"),
+                || {
+                    bounced
+                        .ambient_occlusion
+                        .iter()
+                        .flat_map(|v| v.to_le_bytes())
+                        .collect()
+                },
             )?;
         }
         // The lightmap the bake makes of them.
@@ -1212,17 +1243,21 @@ impl<'a> Buffers<'a> {
                     .push(lightmap_image(g.width, g.height, &image));
             }
         }
-        self.write(
-            format!("lightmap{index}.f32"),
-            lightmap
-                .iter()
-                .flatten()
-                .flat_map(|v| v.to_le_bytes())
-                .collect(),
+        self.write_with(
+            || format!("lightmap{index}.f32"),
+            || {
+                lightmap
+                    .iter()
+                    .flatten()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect()
+            },
         )?;
-        self.lightmaps.push(json!({
-            "width": g.width, "height": g.height, "supersampling": g.supersampling, "instances": members,
-        }));
+        if self.is_recording() {
+            self.lightmaps.push(json!({
+                "width": g.width, "height": g.height, "supersampling": g.supersampling, "instances": members,
+            }));
+        }
         Ok(())
     }
 
@@ -1233,17 +1268,18 @@ impl<'a> Buffers<'a> {
     fn finish(
         self,
         mixed_mode: u8,
-        lights: Json,
+        lights: impl FnOnce() -> Json,
         indirect: Json,
         probes: Json,
     ) -> Result<Option<BakeImages>> {
-        self.write(
-            Self::DESCRIPTION.into(),
-            serde_json::to_vec_pretty(&json!({
-                "lightmaps": self.lightmaps, "mixedMode": mixed_mode, "lights": lights, "indirect": indirect,
+        if let Some(folder) = self.folder {
+            let bytes = serde_json::to_vec_pretty(&json!({
+                "lightmaps": self.lightmaps, "mixedMode": mixed_mode, "lights": lights(), "indirect": indirect,
                 "probes": probes,
-            }))?,
-        )?;
+            }))?;
+            let path = folder.join(Self::DESCRIPTION);
+            std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
+        }
         Ok(self.images.map(|images| BakeImages {
             images,
             directions: self.directions,
@@ -1369,7 +1405,11 @@ fn bake_with_blob(
         .map(|&i| -> Result<atlas::Instance> {
             let r = &request.renderers[i];
             let mesh = &meshes[r.mesh];
-            let triangles: Vec<[u32; 3]> = mesh.submeshes.iter().flatten().copied().collect();
+            let triangles: Cow<'_, [[u32; 3]]> = if mesh.submeshes.len() == 1 {
+                Cow::Borrowed(mesh.submeshes[0].as_slice())
+            } else {
+                Cow::Owned(mesh.submeshes.iter().flatten().copied().collect())
+            };
             let area = atlas::surface_area(&mesh.positions, &triangles, &r.local_to_world);
             // What the Editor makes of such a mesh is not measured.
             ensure!(
@@ -1524,6 +1564,8 @@ fn bake_with_blob(
                 .filter(move |t| t.iter().all(|&v| v < count))
                 .map(move |t| (t.map(world), lod))
         }));
+        // Release raw source meshes once `ready`, `seams_of`, and `scene` have been built.
+        drop(meshes);
         // What the indirect light's paths run through: every triangle of the bake's renderers,
         // with its renderer's material images and LOD Group membership.
         let bounce = request
@@ -1709,42 +1751,50 @@ fn bake_with_blob(
                 request.ambient_occlusion,
             )?;
         }
-        let described = bounce.as_ref().map_or(Json::Null, |b| {
-            json!({
-                "samples": b.settings.0, "maxBounces": b.settings.1, "minBounces": b.settings.2,
-                // Each renderer's images in the bake's order, as the bake reads them.
-                "materials": b.materials.iter().map(|m| json!({
-                    "albedo": described_image(&m.albedo), "emissive": described_image(&m.emissive),
-                })).collect::<Vec<_>>(),
-                // The sky: its faces are in `sky.f32`, the directions picked by its brightness
-                // and their light in `skyDirections.f32`.
-                "sky": b.sky.as_ref().map(|(sky, samples)| json!({
-                    "samples": samples, "side": sky.faces[0].width,
-                    "directions": sky.importance.as_ref().map_or(0, |i| i.directions.len()),
-                    "brightness": sky.importance.as_ref().map_or(0.0, |i| i.integral),
-                })),
+        let described = if written.is_recording() {
+            bounce.as_ref().map_or(Json::Null, |b| {
+                json!({
+                    "samples": b.settings.0, "maxBounces": b.settings.1, "minBounces": b.settings.2,
+                    // Each renderer's images in the bake's order, as the bake reads them.
+                    "materials": b.materials.iter().map(|m| json!({
+                        "albedo": described_image(&m.albedo), "emissive": described_image(&m.emissive),
+                    })).collect::<Vec<_>>(),
+                    // The sky: its faces are in `sky.f32`, the directions picked by its brightness
+                    // and their light in `skyDirections.f32`.
+                    "sky": b.sky.as_ref().map(|(sky, samples)| json!({
+                        "samples": samples, "side": sky.faces[0].width,
+                        "directions": sky.importance.as_ref().map_or(0, |i| i.directions.len()),
+                        "brightness": sky.importance.as_ref().map_or(0.0, |i| i.integral),
+                    })),
+                })
             })
-        });
+        } else {
+            Json::Null
+        };
         if let Some((sky, _)) = bounce.as_ref().and_then(|b| b.sky.as_ref()) {
-            written.write(
-                Buffers::SKY.into(),
-                sky.faces
-                    .iter()
-                    .flat_map(|face| face.texels.iter())
-                    .flat_map(|t| [t[0], t[1], t[2]])
-                    .flat_map(f32::to_le_bytes)
-                    .collect(),
+            written.write_with(
+                || Buffers::SKY.into(),
+                || {
+                    sky.faces
+                        .iter()
+                        .flat_map(|face| face.texels.iter())
+                        .flat_map(|t| [t[0], t[1], t[2]])
+                        .flat_map(f32::to_le_bytes)
+                        .collect()
+                },
             )?;
             if let Some(importance) = &sky.importance {
-                written.write(
-                    Buffers::SKY_DIRECTIONS.into(),
-                    importance
-                        .directions
-                        .iter()
-                        .zip(&importance.weighted)
-                        .flat_map(|(d, w)| [d[0], d[1], d[2], w[0], w[1], w[2]])
-                        .flat_map(f32::to_le_bytes)
-                        .collect(),
+                written.write_with(
+                    || Buffers::SKY_DIRECTIONS.into(),
+                    || {
+                        importance
+                            .directions
+                            .iter()
+                            .zip(&importance.weighted)
+                            .flat_map(|(d, w)| [d[0], d[1], d[2], w[0], w[1], w[2]])
+                            .flat_map(f32::to_le_bytes)
+                            .collect()
+                    },
                 )?;
             }
         }
@@ -1776,7 +1826,7 @@ fn bake_with_blob(
                 &scene,
                 probe_sampling.as_ref(),
             );
-            written.write(Buffers::PROBES[0].into(), flat(&lit))?;
+            written.write_with(|| Buffers::PROBES[0].into(), || flat(&lit))?;
             let mut counts = Json::Null;
             if let Some(b) = &bounce {
                 let settings = indirect::Settings {
@@ -1806,16 +1856,20 @@ fn bake_with_blob(
                     &b.samples,
                     settings,
                 );
-                written.write(Buffers::PROBES[1].into(), flat(&probed.radiance))?;
-                written.write(
-                    Buffers::PROBES[2].into(),
-                    probed
-                        .validity
-                        .iter()
-                        .flat_map(|v| v.to_le_bytes())
-                        .collect(),
+                written.write_with(|| Buffers::PROBES[1].into(), || flat(&probed.radiance))?;
+                written.write_with(
+                    || Buffers::PROBES[2].into(),
+                    || {
+                        probed
+                            .validity
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect()
+                    },
                 )?;
-                counts = json!({ "indirect": settings.samples, "environment": settings.environment_samples });
+                if written.is_recording() {
+                    counts = json!({ "indirect": settings.samples, "environment": settings.environment_samples });
+                }
                 let occluding = light_probes::occluding_lights(&baked_lights, &channels);
                 let mut seen_channels = [false; 4];
                 let shared_channel = occluding.iter().any(|&(_, ch)| {
@@ -1846,12 +1900,14 @@ fn bake_with_blob(
                     request.indirect_scale,
                 );
             }
-            described_probes =
-                json!({ "count": points.len(), "points": points, "samples": counts });
+            if written.is_recording() {
+                described_probes =
+                    json!({ "count": points.len(), "points": points, "samples": counts });
+            }
         }
-        images =
-            written.finish(
-                request.mixed_mode,
+        images = written.finish(
+            request.mixed_mode,
+            || {
                 json!(lights
                 .iter()
                 .zip(&baked_lights)
@@ -1878,10 +1934,11 @@ fn bake_with_blob(
                     },
                     "castsShadows": light.casts_shadows,
                 }))
-                .collect::<Vec<_>>()),
-                described,
-                described_probes,
-            )?;
+                .collect::<Vec<_>>())
+            },
+            described,
+            described_probes,
+        )?;
     }
 
     let mut placements = vec![Json::Null; request.renderers.len()];
@@ -2011,14 +2068,20 @@ fn light_probes_data(
 /// alpha as 32-bit floats, ZIP-compressed, rows from the top (the lightmap's last row first).
 fn lightmap_image(width: usize, height: usize, lightmap: &[[f32; 4]]) -> Vec<u8> {
     use unbound_assets::exr_writer::{Compression, Image, Samples, write};
-    let plane = |c: usize| -> Vec<f32> {
-        (0..height)
-            .rev()
-            .flat_map(|y| (0..width).map(move |x| (y, x)))
-            .map(|(y, x)| lightmap[y * width + x][c])
-            .collect()
-    };
-    let (r, g, b, a) = (plane(0), plane(1), plane(2), plane(3));
+    let n = width * height;
+    let mut r = Vec::with_capacity(n);
+    let mut g = Vec::with_capacity(n);
+    let mut b = Vec::with_capacity(n);
+    let mut a = Vec::with_capacity(n);
+    for y in (0..height).rev() {
+        let row = &lightmap[y * width..(y + 1) * width];
+        for &[cr, cg, cb, ca] in row {
+            r.push(cr);
+            g.push(cg);
+            b.push(cb);
+            a.push(ca);
+        }
+    }
     write(
         &Image {
             width,
@@ -3673,5 +3736,126 @@ mod tests {
             len: 4,
         };
         assert!(bad.resolve(&blob, "oob").is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_runtime_opt_baked_gi_uniform_and_exr() {
+        use std::time::Instant;
+        let side = 512usize;
+        let mut blob = Vec::with_capacity(side * side * 4);
+        for _ in 0..(side * side) {
+            blob.extend_from_slice(&[180, 120, 60, 255]);
+        }
+        let img = ImageData {
+            width: side,
+            height: side,
+            data: BlobField::Slice {
+                offset: 0,
+                len: blob.len(),
+            },
+        };
+        let mut uni_samples = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            for _ in 0..20 {
+                let tex = img.albedo_with_blob("Bench", &blob).unwrap();
+                assert_eq!(tex.texels.len(), 1);
+            }
+            uni_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        uni_samples.sort_by(|a, b| a.total_cmp(b));
+
+        let lm = vec![[0.5f32, 0.25, 0.75, 1.0]; side * side];
+        let mut exr_samples = Vec::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let exr = lightmap_image(side, side, &lm);
+            assert!(!exr.is_empty());
+            exr_samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+        }
+        exr_samples.sort_by(|a, b| a.total_cmp(b));
+        eprintln!(
+            "BENCH_OPT baked_gi: uniform_albedo_512x20_med={:.2}ms lightmap_exr_512_med={:.2}ms",
+            uni_samples[2], exr_samples[2]
+        );
+    }
+
+    #[test]
+    fn baked_gi_uniform_detection_and_non_recording_bake_parity() {
+        // 1. Uniform vs non-uniform albedo & emissive (including +0.0 vs -0.0 bit distinction).
+        let mut alb_blob = vec![
+            128, 64, 32, 255, 128, 64, 32, 255, 128, 64, 32, 255, 128, 64, 32, 255,
+        ];
+        let img = ImageData {
+            width: 2,
+            height: 2,
+            data: BlobField::Slice {
+                offset: 0,
+                len: alb_blob.len(),
+            },
+        };
+        let uniform = img.albedo_with_blob("R", &alb_blob).unwrap();
+        assert_eq!(
+            (uniform.width, uniform.height, uniform.texels.len()),
+            (1, 1, 1)
+        );
+        alb_blob[15] = 254;
+        let varied = img.albedo_with_blob("R", &alb_blob).unwrap();
+        assert_eq!(
+            (varied.width, varied.height, varied.texels.len()),
+            (2, 2, 4)
+        );
+
+        let mut em_blob = Vec::new();
+        for _ in 0..4 {
+            for f in [0.0f32, 1.0, 2.0, 3.0] {
+                em_blob.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let em_img = ImageData {
+            width: 2,
+            height: 2,
+            data: BlobField::Slice {
+                offset: 0,
+                len: em_blob.len(),
+            },
+        };
+        let em_uni = em_img.emissive_with_blob("R", &em_blob).unwrap();
+        assert_eq!(em_uni.texels.len(), 1);
+        // Flip +0.0 to -0.0 in the last texel: bit-level check must treat it as non-uniform.
+        em_blob[48..52].copy_from_slice(&(-0.0f32).to_le_bytes());
+        let em_diff = em_img.emissive_with_blob("R", &em_blob).unwrap();
+        assert_eq!(em_diff.texels.len(), 4);
+
+        // 2. Non-recording bake (buffers = None) matches recording bake (buffers = Some(dir))
+        // byte-for-byte on EXR output & JSON, while recording still emits expected buffer files.
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-gi-rec-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let make_req = || -> BakeRequest {
+            serde_json::from_value(json!({
+                "maxSize": 32, "padding": 2, "resolution": 8.0, "fixedSize": false,
+                "scene": "10000000200000003000000040000000",
+                "meshes": [quad_mesh(&UNIT, &BACK)],
+                "renderers": [renderer("Quad", 1, 0, 1.0, 0.0)],
+                "lightmapImages": true,
+            }))
+            .unwrap()
+        };
+        let (no_rec_json, no_rec_blob) = bake_with_blob(make_req(), None, &[], true).unwrap();
+        let (rec_json, rec_blob) = bake_with_blob(make_req(), Some(&dir), &[], true).unwrap();
+        assert_eq!(no_rec_json, rec_json);
+        assert_eq!(no_rec_blob, rec_blob);
+        let scene_dir = dir.join("10000000200000003000000040000000");
+        assert!(scene_dir.join("buffers.json").is_file());
+        assert!(scene_dir.join("occupancy0.u8").is_file());
+        assert!(scene_dir.join("lightmap0.f32").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
