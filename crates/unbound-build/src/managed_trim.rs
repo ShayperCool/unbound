@@ -94,6 +94,24 @@ pub struct AssemblyMetadata {
     pub type_refs: BTreeMap<String, BTreeSet<(String, String)>>,
     /// Forwarded `(namespace, name)` -> target lowercased `AssemblyRef` name (`0x27 ExportedType`).
     pub exported_types: HashMap<(String, String), String>,
+    /// Lowercased simple assembly names referenced inside `CustomAttribute` (`0x0c`) `#Blob`
+    /// assembly-qualified type strings (e.g. `[RequireComponent(typeof(Terrain))]`).
+    pub custom_attr_asm_refs: BTreeSet<String>,
+    /// Target lowercased assembly name -> `(namespace, name)` types referenced inside
+    /// `CustomAttribute` (`0x0c`) `#Blob` entries.
+    pub custom_attr_type_refs: BTreeMap<String, BTreeSet<(String, String)>>,
+}
+
+/// Additional non-assembly roots discovered from serialized scenes, prefabs, ScriptableObjects,
+/// and project assets so optional `UnityEngine.*Module.dll` facades are never pruned while any
+/// serialized component or runtime asset depends on them.
+#[derive(Debug, Clone, Default)]
+pub struct ManagedTrimExtraRoots {
+    /// Unity serialized class IDs observed across reachable scenes, prefabs, and YAML assets.
+    pub serialized_class_ids: BTreeSet<i32>,
+    /// Explicit lowercased assembly stems to keep (e.g. `"unityengine.uielementsmodule"` when
+    /// UI Toolkit `.uxml`/`.uss`/`.tss` assets are present).
+    pub extra_assembly_roots: BTreeSet<String>,
 }
 
 /// Outcome of type-aware BCL & facade pruning.
@@ -202,6 +220,309 @@ const NEWTONSOFT_REFLECTION_ROOTS: &[&str] = &[
     "system.private.xml",
 ];
 
+/// Core Unity engine & Android runtime facades that must NEVER be pruned even if no game assembly
+/// carries a direct `AssemblyRef` to them.
+const CORE_UNITY_MODULE_ROOTS: &[&str] = &[
+    "unityengine",
+    "unityengine.coremodule",
+    "unityengine.sharedinternalsmodule",
+    "unityengine.androidjnimodule",
+    "unityengine.runtimeinitializeonloadmanagerinitializermodule",
+];
+
+/// Strict allow-list of optional leaf `UnityEngine.*Module` facades that may be pruned ONLY when
+/// zero game/package/host `AssemblyRef`s, `TypeRef`s, `CustomAttribute` blobs, `link.xml` rules,
+/// and serialized scene/prefab/asset class IDs reference them.
+///
+/// Any `UnityEngine.*` assembly not listed here (including `UnityEngine.dll`,
+/// `UnityEngine.CoreModule.dll`, input/core modules, or future unrecognized modules) is kept
+/// conservatively.
+const PRUNEABLE_OPTIONAL_UNITY_MODULES: &[&str] = &[
+    "unityengine.accessibilitymodule",
+    "unityengine.aimodule",
+    "unityengine.amdmodule",
+    "unityengine.animationmodule",
+    "unityengine.armodule",
+    "unityengine.assetbundlemodule",
+    "unityengine.audiomodule",
+    "unityengine.clothmodule",
+    "unityengine.clusterinputmodule",
+    "unityengine.clusterrenderermodule",
+    "unityengine.contentloadmodule",
+    "unityengine.crashreportingmodule",
+    "unityengine.directormodule",
+    "unityengine.dspgraphmodule",
+    "unityengine.gamecentermodule",
+    "unityengine.gimodule",
+    "unityengine.graphicsstatecollectionserializermodule",
+    "unityengine.gridmodule",
+    "unityengine.hierarchycoremodule",
+    "unityengine.hotreloadmodule",
+    "unityengine.identifiersmodule",
+    "unityengine.imageconversionmodule",
+    "unityengine.imguimodule",
+    "unityengine.insightsmodule",
+    "unityengine.jsonserializemodule",
+    "unityengine.localizationmodule",
+    "unityengine.marshallingmodule",
+    "unityengine.multiplayermodule",
+    "unityengine.nvidiamodule",
+    "unityengine.particlesystemmodule",
+    "unityengine.performancereportingmodule",
+    "unityengine.physics2dmodule",
+    "unityengine.physicsmodule",
+    "unityengine.propertiesmodule",
+    "unityengine.screencapturemodule",
+    "unityengine.shadervariantanalyticsmodule",
+    "unityengine.spritemaskmodule",
+    "unityengine.spriteshapemodule",
+    "unityengine.streamingmodule",
+    "unityengine.substancemodule",
+    "unityengine.subsystemsmodule",
+    "unityengine.terrainmodule",
+    "unityengine.terrainphysicsmodule",
+    "unityengine.textcorefontenginemodule",
+    "unityengine.textcoretextenginemodule",
+    "unityengine.textrenderingmodule",
+    "unityengine.tilemapmodule",
+    "unityengine.tlsmodule",
+    "unityengine.uielementsmodule",
+    "unityengine.uimodule",
+    "unityengine.umbramodule",
+    "unityengine.unityanalyticscommonmodule",
+    "unityengine.unityanalyticsmodule",
+    "unityengine.unityconnectmodule",
+    "unityengine.unityconsentmodule",
+    "unityengine.unitycurlmodule",
+    "unityengine.unitytestprotocolmodule",
+    "unityengine.unitywebrequestassetbundlemodule",
+    "unityengine.unitywebrequestaudiomodule",
+    "unityengine.unitywebrequestmodule",
+    "unityengine.unitywebrequesttexturemodule",
+    "unityengine.unitywebrequestwwwmodule",
+    "unityengine.vehiclesmodule",
+    "unityengine.vfxmodule",
+    "unityengine.videomodule",
+    "unityengine.virtualtexturingmodule",
+    "unityengine.vrmodule",
+    "unityengine.windmodule",
+    "unityengine.xrmodule",
+];
+
+/// Returns `true` if `name` is an eligible managed `.dll` for release Android payloads,
+/// rejecting debug symbols (`.pdb`, `.mdb`, `.dbg`), XML documentation (`.xml`), and other
+/// non-assembly sidecars.
+pub fn is_release_managed_dll_name(name: &str) -> bool {
+    std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+}
+
+/// Removes duplicate facade DLLs whose lowercased filename is already shipped in `managed_dlls`
+/// (e.g. `netstandard.dll` or `UnityEngine.CoreModule.dll`) or duplicated within `facade_dlls`,
+/// and filters out non-`.dll` sidecars while preserving deterministic sorted order.
+pub fn deduplicate_facade_dlls(
+    managed_dlls: &[(String, PathBuf)],
+    facade_dlls: Vec<(String, PathBuf)>,
+) -> Vec<(String, PathBuf)> {
+    let managed_lower: HashSet<String> = managed_dlls
+        .iter()
+        .map(|(name, _)| name.to_ascii_lowercase())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(facade_dlls.len());
+    let mut out: Vec<(String, PathBuf)> = Vec::with_capacity(facade_dlls.len());
+    for (name, path) in facade_dlls {
+        if !is_release_managed_dll_name(&name) {
+            continue;
+        }
+        let lower = name.to_ascii_lowercase();
+        if managed_lower.contains(&lower) || !seen.insert(lower) {
+            continue;
+        }
+        out.push((name, path));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Maps a Unity serialized runtime `class_id` (from scenes, prefabs, materials, or `.asset`
+/// files) to the lowercased `UnityEngine.*Module` facade stem that owns that class, or `None`
+/// for `Core` / built-in / unknown class IDs.
+///
+/// Sourced from Unity's runtime class-ID table (`data/profiles/class-ids-unity-6000.0.71f1.jsonl`).
+pub fn unity_module_for_class_id(class_id: i32) -> Option<&'static str> {
+    match class_id {
+        // AIModule (NavMeshAgent, NavMeshObstacle, OffMeshLink, NavMeshData, ...)
+        126 | 191 | 195 | 196 | 208 | 238 => Some("unityengine.aimodule"),
+        // AnimationModule (AnimationClip, Avatar, Animator, AnimatorController, ...)
+        74 | 90 | 91 | 93 | 95 | 111 | 207 | 221 | 319 | 285_090_594 | 895_512_359
+        | 1_183_024_399 | 1_773_428_102 | 1_818_360_608 | 1_818_360_609 | 1_818_360_610 => {
+            Some("unityengine.animationmodule")
+        }
+        // AssetBundleModule (AssetBundle, AssetBundleManifest)
+        142 | 290 => Some("unityengine.assetbundlemodule"),
+        // AudioModule (AudioManager, AudioListener, AudioSource, AudioClip, AudioMixer, filters)
+        11
+        | 81
+        | 82
+        | 83
+        | 152
+        | 158
+        | 164..=170
+        | 180
+        | 181
+        | 237
+        | 240
+        | 271..=273
+        | 355_983_997
+        | 1_233_149_941
+        | 1_307_931_743 => Some("unityengine.audiomodule"),
+        // ClothModule (Cloth)
+        183 => Some("unityengine.clothmodule"),
+        // ClusterInputModule (ClusterInputManager)
+        236 => Some("unityengine.clusterinputmodule"),
+        // DirectorModule (PlayableDirector)
+        320 => Some("unityengine.directormodule"),
+        // GridModule (Grid, GridLayout)
+        156_049_354 | 1_742_807_556 => Some("unityengine.gridmodule"),
+        // LocalizationModule (LocalizationAsset)
+        2_083_778_819 => Some("unityengine.localizationmodule"),
+        // MarshallingModule
+        900 | 702_665_669 => Some("unityengine.marshallingmodule"),
+        // MultiplayerModule (MultiplayerManager, MultiplayerRolesData)
+        655_991_488 | 1_652_712_579 => Some("unityengine.multiplayermodule"),
+        // ParticleSystemModule (ParticleSystem, ParticleSystemRenderer, ParticleSystemForceField)
+        198 | 199 | 330 => Some("unityengine.particlesystemmodule"),
+        // PhysicsModule (Rigidbody, Collider, MeshCollider, BoxCollider, SphereCollider, ...)
+        54..=57 | 59 | 64 | 65 | 75 | 134..=136 | 138 | 143..=145 | 153 | 171_741_748 => {
+            Some("unityengine.physicsmodule")
+        }
+        // Physics2DModule (Rigidbody2D, Collider2D, BoxCollider2D, CircleCollider2D, Joints, ...)
+        19 | 50 | 53 | 58 | 60..=62 | 66 | 68 | 70 | 229..=235 | 246..=257 | 893_571_522 => {
+            Some("unityengine.physics2dmodule")
+        }
+        // SpriteMaskModule (SpriteMask)
+        331 => Some("unityengine.spritemaskmodule"),
+        // SpriteShapeModule (SpriteShapeRenderer)
+        1_971_053_207 => Some("unityengine.spriteshapemodule"),
+        // StreamingModule (StreamingManager, StreamingController)
+        1_403_656_975 | 1_542_919_678 => Some("unityengine.streamingmodule"),
+        // SubstanceModule (SubstanceArchive, ProceduralMaterial, ProceduralTexture)
+        184..=186 => Some("unityengine.substancemodule"),
+        // TerrainModule (TerrainData, Tree, Terrain, SpeedTreeWindAsset)
+        156 | 193 | 218 | 228 | 1_953_259_897 => Some("unityengine.terrainmodule"),
+        // TerrainPhysicsModule (TerrainCollider)
+        154 => Some("unityengine.terrainphysicsmodule"),
+        // TextRenderingModule (TextMesh, Font)
+        102 | 128 => Some("unityengine.textrenderingmodule"),
+        // TilemapModule (TilemapCollider2D, TilemapRenderer, Tilemap)
+        19_719_996 | 483_693_784 | 1_839_735_485 => Some("unityengine.tilemapmodule"),
+        // UIModule (CanvasRenderer, Canvas, CanvasGroup)
+        222 | 223 | 225 => Some("unityengine.uimodule"),
+        // UIElementsModule (UIRenderer)
+        1_931_382_933 => Some("unityengine.uielementsmodule"),
+        // UmbraModule (OcclusionCullingSettings, OcclusionCullingData)
+        29 | 363 => Some("unityengine.umbramodule"),
+        // UnityConnectModule (UnityConnectSettings)
+        310 => Some("unityengine.unityconnectmodule"),
+        // VFXModule (VFXRenderer, VFXManager, VisualEffectAsset, VisualEffectObject, VisualEffect)
+        73_398_921 | 937_362_698 | 2_058_629_509 | 2_059_678_085 | 2_083_052_967 => {
+            Some("unityengine.vfxmodule")
+        }
+        // VehiclesModule (WheelCollider)
+        146 => Some("unityengine.vehiclesmodule"),
+        // VideoModule (VideoPlayer, VideoClip)
+        328 | 329 => Some("unityengine.videomodule"),
+        // WindModule (WindZone)
+        182 => Some("unityengine.windmodule"),
+        _ => None,
+    }
+}
+
+/// Fast, zero-allocation byte scanner extracting Unity YAML document class IDs (`--- !u!<id> `)
+/// into `out`.
+pub fn scan_yaml_class_ids(bytes: &[u8], out: &mut BTreeSet<i32>) {
+    const PREFIX: &[u8] = b"--- !u!";
+    for line in bytes.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(rest) = trimmed.strip_prefix(PREFIX) else {
+            continue;
+        };
+        let end = rest
+            .iter()
+            .position(|&b| !b.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if end == 0 {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(&rest[..end])
+            && let Ok(cid) = s.parse::<i32>()
+        {
+            out.insert(cid);
+        }
+    }
+}
+
+/// Fast O(1) PE/CLI header check returning `true` when `data` is a managed PE image with a
+/// non-empty ReadyToRun `ManagedNativeHeader` directory (CLI header offset +68).
+pub fn pe_has_ready_to_run(data: &[u8]) -> bool {
+    if data.len() < 64 || &data[..2] != b"MZ" {
+        return false;
+    }
+    let Some(pe) = le_u32(data, 60).map(|v| v as usize) else {
+        return false;
+    };
+    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return false;
+    }
+    let (Some(n_sec), Some(opt_sz), Some(opt)) = (
+        le_u16(data, pe + 6).map(usize::from),
+        le_u16(data, pe + 20).map(usize::from),
+        pe.checked_add(24),
+    ) else {
+        return false;
+    };
+    let Some(magic) = le_u16(data, opt) else {
+        return false;
+    };
+    let Some(dirs_off) = opt.checked_add(match magic {
+        0x10b => 96,
+        0x20b => 112,
+        _ => return false,
+    }) else {
+        return false;
+    };
+    let Some(cli_rva) = le_u32(data, dirs_off + 14 * 8) else {
+        return false;
+    };
+    if cli_rva == 0 {
+        return false;
+    }
+    let Some(sec_off) = opt.checked_add(opt_sz) else {
+        return false;
+    };
+    for i in 0..n_sec {
+        let Some(base) = sec_off.checked_add(i * 40) else {
+            return false;
+        };
+        let (Some(vsz), Some(va), Some(rsz), Some(ra)) = (
+            le_u32(data, base + 8),
+            le_u32(data, base + 12),
+            le_u32(data, base + 16),
+            le_u32(data, base + 20),
+        ) else {
+            return false;
+        };
+        let span = vsz.max(rsz);
+        if cli_rva >= va && cli_rva < va.saturating_add(span) {
+            let cli_off = (ra as usize).saturating_add((cli_rva - va) as usize);
+            return le_u32(data, cli_off + 68).unwrap_or(0) > 0;
+        }
+    }
+    false
+}
+
 #[inline]
 fn le_u16(b: &[u8], off: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(off..off + 2)?.try_into().ok()?))
@@ -285,6 +606,7 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
 
     let mut tables_stream: Option<(usize, usize)> = None;
     let mut strings_stream: Option<(usize, usize)> = None;
+    let mut blob_stream: Option<(usize, usize)> = None;
     for _ in 0..n_streams {
         let soff = le_u32(data, off)? as usize;
         let ssz = le_u32(data, off + 4)? as usize;
@@ -301,11 +623,43 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
             tables_stream = Some((abs, ssz));
         } else if name == b"#Strings" {
             strings_stream = Some((abs, ssz));
+        } else if name == b"#Blob" {
+            blob_stream = Some((abs, ssz));
         }
     }
 
     let (t_off, _t_sz) = tables_stream?;
     let (str_off, str_sz) = strings_stream?;
+    let get_blob = |idx: u32| -> Option<&[u8]> {
+        let (blob_off, blob_sz) = blob_stream?;
+        let idx = idx as usize;
+        if idx == 0 || idx >= blob_sz {
+            return None;
+        }
+        let slice = &data[blob_off + idx..blob_off + blob_sz];
+        let b0 = *slice.first()?;
+        let (hdr, len) = if (b0 & 0x80) == 0 {
+            (1usize, usize::from(b0))
+        } else if (b0 & 0xC0) == 0x80 {
+            let b1 = *slice.get(1)?;
+            (2usize, (usize::from(b0 & 0x3F) << 8) | usize::from(b1))
+        } else if (b0 & 0xE0) == 0xC0 {
+            let b1 = *slice.get(1)?;
+            let b2 = *slice.get(2)?;
+            let b3 = *slice.get(3)?;
+            (
+                4usize,
+                (usize::from(b0 & 0x1F) << 24)
+                    | (usize::from(b1) << 16)
+                    | (usize::from(b2) << 8)
+                    | usize::from(b3),
+            )
+        } else {
+            return None;
+        };
+        let end = hdr.checked_add(len)?;
+        slice.get(hdr..end)
+    };
     let get_str = |idx: u32| -> String {
         let idx = idx as usize;
         if idx == 0 || idx >= str_sz {
@@ -416,6 +770,8 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
     let mut type_refs_raw: Vec<(u32, u32, String, String)> = Vec::new();
     let mut asm_refs_vec: Vec<String> = Vec::new();
     let mut exported_raw: Vec<(u32, u32, String, String)> = Vec::new();
+    let mut custom_attr_asm_refs: BTreeSet<String> = BTreeSet::new();
+    let mut custom_attr_type_refs: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
 
     for (tid, &rsz) in row_sizes.iter().enumerate() {
         let cnt = counts[tid] as usize;
@@ -435,6 +791,26 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
                     let tname = get_str(read_idx(data, row + rs, str_ix)?);
                     let tns = get_str(read_idx(data, row + rs + str_ix, str_ix)?);
                     type_refs_raw.push((scope & 3, scope >> 2, tns, tname));
+                }
+            }
+            0x0c => {
+                if blob_stream.is_some() {
+                    let val_off = hca + cat;
+                    for r in 0..cnt {
+                        let row = pos + r * rsz;
+                        let blob_idx = read_idx(data, row + val_off, blob_ix)?;
+                        if let Some(blob) = get_blob(blob_idx)
+                            && blob.len() >= 4
+                            && blob[0] == 0x01
+                            && blob[1] == 0x00
+                        {
+                            extract_custom_attr_type_refs(
+                                &blob[2..],
+                                &mut custom_attr_asm_refs,
+                                &mut custom_attr_type_refs,
+                            );
+                        }
+                    }
                 }
             }
             0x23 => {
@@ -524,7 +900,95 @@ pub fn parse_assembly_metadata(data: &[u8]) -> Option<AssemblyMetadata> {
         asm_refs,
         type_refs,
         exported_types,
+        custom_attr_asm_refs,
+        custom_attr_type_refs,
     })
+}
+
+/// Scans an ECMA-335 `CustomAttribute` `#Blob` payload (past the `0x0001` prolog) for
+/// assembly-qualified type strings (`"<FullType>, <AssemblyName>[, Version=...]"`) such as
+/// `typeof(T)` arguments in `[RequireComponent(typeof(Terrain))]` or `[TypeConverter("...")]`.
+fn extract_custom_attr_type_refs(
+    bytes: &[u8],
+    asm_out: &mut BTreeSet<String>,
+    type_out: &mut BTreeMap<String, BTreeSet<(String, String)>>,
+) {
+    let is_asm_char = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-');
+    let is_type_char =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'/' | b'`' | b'-');
+
+    let len = bytes.len();
+    for i in 0..len {
+        if bytes[i] != b',' {
+            continue;
+        }
+        let mut asm_start = i + 1;
+        while asm_start < len && bytes[asm_start] == b' ' {
+            asm_start += 1;
+        }
+        let mut asm_end = asm_start;
+        while asm_end < len && is_asm_char(bytes[asm_end]) {
+            asm_end += 1;
+        }
+        if asm_end == asm_start {
+            continue;
+        }
+        // Skip key=value assembly-identity attributes (`Version=`, `Culture=`, `PublicKeyToken=`).
+        if asm_end < len && bytes[asm_end] == b'=' {
+            continue;
+        }
+        let token = &bytes[asm_start..asm_end];
+        if !token.iter().any(|b| b.is_ascii_alphabetic()) {
+            continue;
+        }
+        let Ok(token_str) = std::str::from_utf8(token) else {
+            continue;
+        };
+        let asm_lower = stem_lower(token_str);
+
+        // Scan backwards before `,` for a preceding CLR type name.
+        let mut type_end = i;
+        while type_end > 0 && bytes[type_end - 1] == b' ' {
+            type_end -= 1;
+        }
+        let mut type_start = type_end;
+        while type_start > 0 && is_type_char(bytes[type_start - 1]) {
+            type_start -= 1;
+        }
+        let raw_type = std::str::from_utf8(&bytes[type_start..type_end]).unwrap_or("");
+
+        // Avoid English prose false matches like "[Tooltip(\"Hello, world\")]" while preserving
+        // every dotted assembly name, core short assembly name, or dotted CLR type reference.
+        let looks_like_asm = asm_lower.contains('.')
+            || matches!(
+                asm_lower.as_str(),
+                "mscorlib" | "netstandard" | "unityengine" | "system"
+            )
+            || raw_type.contains('.');
+        if !looks_like_asm {
+            continue;
+        }
+
+        asm_out.insert(asm_lower.clone());
+        if !raw_type.is_empty() {
+            let top = raw_type.split(['+', '/']).next().unwrap_or(raw_type).trim();
+            let (ns, name) = match top.rsplit_once('.') {
+                Some((ns, n)) => (ns.to_string(), n.to_string()),
+                None => (String::new(), top.to_string()),
+            };
+            if !name.is_empty() && !name.as_bytes()[0].is_ascii_digit() {
+                type_out.entry(asm_lower).or_default().insert((ns, name));
+            }
+        }
+    }
+}
+
+fn is_core_unity_module(stem: &str) -> bool {
+    CORE_UNITY_MODULE_ROOTS.contains(&stem)
+}
+
+fn is_pruneable_optional_unity_module(stem: &str) -> bool {
+    PRUNEABLE_OPTIONAL_UNITY_MODULES.contains(&stem)
 }
 
 fn stem_lower(name: &str) -> String {
@@ -579,9 +1043,9 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 }
 
 /// Computes the reachable subset of `managed_dlls` (.NET BCL) and `facade_dlls`
-/// (`UnityEngine.*Module.dll`) via type-aware ECMA-335 assembly reference and `ExportedType`
-/// forwarder closure starting from `game_dll_paths`, Unbound host assemblies, `link_rules`, and
-/// the curated runtime/reflection root set.
+/// (`UnityEngine.*Module.dll`) via type-aware ECMA-335 assembly reference, `CustomAttribute`, and
+/// `ExportedType` forwarder closure starting from `game_dll_paths`, Unbound host assemblies,
+/// `link_rules`, and the curated runtime/reflection root set.
 ///
 /// If any root game assembly cannot be parsed as a valid ECMA-335 assembly, falls back safely to
 /// keeping every managed and facade assembly.
@@ -590,6 +1054,29 @@ pub fn compute_reachable_managed_assemblies(
     managed_dlls: &[(String, PathBuf)],
     facade_dlls: &[(String, PathBuf)],
     link_rules: &UnityLinkRules,
+) -> ManagedTrimSelection {
+    compute_reachable_managed_assemblies_with_roots(
+        game_dll_paths,
+        managed_dlls,
+        facade_dlls,
+        link_rules,
+        &ManagedTrimExtraRoots::default(),
+    )
+}
+
+/// Computes the reachable subset of `managed_dlls` (.NET BCL) and `facade_dlls`
+/// (`UnityEngine.*Module.dll`), additionally preserving any `UnityEngine.*Module` required by
+/// serialized scene/prefab/asset class IDs or explicit extra roots in `extra_roots`.
+///
+/// Optional `UnityEngine.*Module.dll` facades are pruned ONLY when they are on
+/// [`PRUNEABLE_OPTIONAL_UNITY_MODULES`] and have zero references across game/package/host
+/// `AssemblyRef`s, `TypeRef`s, `CustomAttribute` blobs, `link.xml`, and `extra_roots`.
+pub fn compute_reachable_managed_assemblies_with_roots(
+    game_dll_paths: &[PathBuf],
+    managed_dlls: &[(String, PathBuf)],
+    facade_dlls: &[(String, PathBuf)],
+    link_rules: &UnityLinkRules,
+    extra_roots: &ManagedTrimExtraRoots,
 ) -> ManagedTrimSelection {
     let keep_all = |reason: String| ManagedTrimSelection {
         kept_managed: managed_dlls.to_vec(),
@@ -663,12 +1150,25 @@ pub fn compute_reachable_managed_assemblies(
     for stem in &game_stems {
         needed_assemblies.insert(stem.clone());
     }
-    // 2. All Unbound host / core engine assemblies in managed_dlls are roots.
-    for (name, _) in managed_dlls {
+    // 2. All Unbound host / core engine assemblies in BOTH `managed_dlls` and `facade_dlls` are
+    //    unconditional roots (including `UnityEngine.dll`, `UnityEngine.CoreModule.dll`,
+    //    `UnityEngine.SharedInternalsModule.dll`, `UnityEngine.AndroidJNIModule.dll`, and
+    //    `Unbound.*`).
+    for (name, _) in managed_dlls.iter().chain(facade_dlls.iter()) {
         let stem = stem_lower(name);
-        if is_unbound_host_assembly(&stem) {
+        if is_unbound_host_assembly(&stem) || is_core_unity_module(&stem) {
             needed_assemblies.insert(stem);
         }
+    }
+    // 2b. Serialized scene/prefab/ScriptableObject component class IDs & explicit extra roots
+    //     keep their owning `UnityEngine.*Module.dll` facade even with zero C# AssemblyRefs.
+    for &class_id in &extra_roots.serialized_class_ids {
+        if let Some(module_stem) = unity_module_for_class_id(class_id) {
+            needed_assemblies.insert(module_stem.to_string());
+        }
+    }
+    for root in &extra_roots.extra_assembly_roots {
+        needed_assemblies.insert(stem_lower(root));
     }
     // 3. Curated CoreCLR runtime & reflection roots.
     for &root in CORE_RUNTIME_ROOTS {
@@ -784,6 +1284,23 @@ pub fn compute_reachable_managed_assemblies(
                     }
                 }
             }
+            for ref_asm in &meta.custom_attr_asm_refs {
+                if by_stem.contains_key(ref_asm) && needed_assemblies.insert(ref_asm.clone()) {
+                    changed = true;
+                }
+            }
+            for (ref_asm, tns) in &meta.custom_attr_type_refs {
+                if by_stem.contains_key(ref_asm) {
+                    if needed_assemblies.insert(ref_asm.clone()) {
+                        changed = true;
+                    }
+                    for tn in tns {
+                        if needed_types.insert((ref_asm.clone(), tn.clone())) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
             // If a facade was explicitly marked preserve="all" in link.xml, keep all its
             // forwarded targets too.
             if preserve_all_facades.contains(&asm) {
@@ -844,7 +1361,13 @@ pub fn compute_reachable_managed_assemblies(
     let mut pruned_facades = Vec::new();
     for (name, path) in facade_dlls {
         let stem = stem_lower(name);
-        if needed_assemblies.contains(&stem) || !by_stem.contains_key(&stem) {
+        let protected_unity_module = is_unbound_host_assembly(&stem)
+            || is_core_unity_module(&stem)
+            || (stem.starts_with("unityengine.") && !is_pruneable_optional_unity_module(&stem));
+        if protected_unity_module
+            || needed_assemblies.contains(&stem)
+            || !by_stem.contains_key(&stem)
+        {
             kept_facades.push((name.clone(), path.clone()));
         } else {
             pruned_facades.push((name.clone(), path.clone()));
@@ -1552,6 +2075,520 @@ mod tests {
             );
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Builds a minimal PE32+ ECMA-335 `.dll` containing `#Blob` custom attribute blobs
+    /// (each entry in `custom_attr_strings` is encoded as a valid `0x0001` prolog + `SerString`).
+    fn build_synthetic_dll_with_custom_attrs(
+        type_def_count: u32,
+        asm_refs: &[&str],
+        custom_attr_strings: &[&str],
+    ) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut intern = |s: &str| -> u16 {
+            if s.is_empty() {
+                return 0;
+            }
+            let off = strings.len() as u16;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            off
+        };
+        let asm_ref_str_offs: Vec<u16> = asm_refs.iter().map(|s| intern(s)).collect();
+        while !strings.len().is_multiple_of(4) {
+            strings.push(0);
+        }
+
+        // Build `#Blob` stream: leading 0 byte, then each CustomAttribute blob
+        // (`[len] 0x01 0x00 [serstring_len] [utf8...] 0x00 0x00`).
+        let mut blobs = vec![0u8];
+        let mut ca_blob_offs: Vec<u16> = Vec::with_capacity(custom_attr_strings.len());
+        for s in custom_attr_strings {
+            let mut payload = Vec::with_capacity(s.len() + 6);
+            payload.extend_from_slice(&[0x01, 0x00]); // prolog
+            assert!(
+                s.len() < 128,
+                "test helper expects short custom attr string"
+            );
+            payload.push(s.len() as u8);
+            payload.extend_from_slice(s.as_bytes());
+            payload.extend_from_slice(&[0x00, 0x00]); // NumNamed = 0
+            assert!(payload.len() < 128);
+            ca_blob_offs.push(blobs.len() as u16);
+            blobs.push(payload.len() as u8);
+            blobs.extend_from_slice(&payload);
+        }
+        while !blobs.len().is_multiple_of(4) {
+            blobs.push(0);
+        }
+
+        let mut valid: u64 = 0;
+        let mut row_counts: Vec<u32> = Vec::new();
+        if type_def_count > 0 {
+            valid |= 1u64 << 0x02;
+            row_counts.push(type_def_count);
+        }
+        if !ca_blob_offs.is_empty() {
+            valid |= 1u64 << 0x0c;
+            row_counts.push(ca_blob_offs.len() as u32);
+        }
+        if !asm_ref_str_offs.is_empty() {
+            valid |= 1u64 << 0x23;
+            row_counts.push(asm_ref_str_offs.len() as u32);
+        }
+
+        let mut tables = Vec::new();
+        tables.extend_from_slice(&0u32.to_le_bytes());
+        tables.push(2);
+        tables.push(0);
+        tables.push(0); // HeapSizes: all 2-byte
+        tables.push(1);
+        tables.extend_from_slice(&valid.to_le_bytes());
+        tables.extend_from_slice(&0u64.to_le_bytes());
+        for rc in &row_counts {
+            tables.extend_from_slice(&rc.to_le_bytes());
+        }
+        // 0x02 TypeDef: 14 bytes/row
+        for _ in 0..type_def_count {
+            tables.extend_from_slice(&[0u8; 14]);
+        }
+        // 0x0c CustomAttribute: hca(2) + cat(2) + blob(2) = 6 bytes/row
+        for &blob_off in &ca_blob_offs {
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&0u16.to_le_bytes());
+            tables.extend_from_slice(&blob_off.to_le_bytes());
+        }
+        // 0x23 AssemblyRef: 20 bytes/row
+        for &nm_off in &asm_ref_str_offs {
+            tables.extend_from_slice(&[0u8; 14]);
+            tables.extend_from_slice(&nm_off.to_le_bytes());
+            tables.extend_from_slice(&[0u8; 4]);
+        }
+        while !tables.len().is_multiple_of(4) {
+            tables.push(0);
+        }
+
+        let ver = b"v4.0.30319\0\0";
+        let mut meta = Vec::new();
+        meta.extend_from_slice(b"BSJB");
+        meta.extend_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&1u16.to_le_bytes());
+        meta.extend_from_slice(&0u32.to_le_bytes());
+        meta.extend_from_slice(&(ver.len() as u32).to_le_bytes());
+        meta.extend_from_slice(ver);
+        meta.extend_from_slice(&0u16.to_le_bytes());
+        meta.extend_from_slice(&3u16.to_le_bytes()); // #~, #Strings, #Blob
+
+        let header_end = meta.len() + (8 + 4) + (8 + 12) + (8 + 8);
+        let tables_off = header_end as u32;
+        let strings_off = tables_off + tables.len() as u32;
+        let blobs_off = strings_off + strings.len() as u32;
+        meta.extend_from_slice(&tables_off.to_le_bytes());
+        meta.extend_from_slice(&(tables.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b"#~\0\0");
+        meta.extend_from_slice(&strings_off.to_le_bytes());
+        meta.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b"#Strings\0\0\0\0");
+        meta.extend_from_slice(&blobs_off.to_le_bytes());
+        meta.extend_from_slice(&(blobs.len() as u32).to_le_bytes());
+        meta.extend_from_slice(b"#Blob\0\0\0");
+        meta.extend_from_slice(&tables);
+        meta.extend_from_slice(&strings);
+        meta.extend_from_slice(&blobs);
+
+        let mut pe = vec![0u8; 0x200];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[60..64].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        pe[0x94..0x96].copy_from_slice(&240u16.to_le_bytes());
+        let opt = 0x98;
+        pe[opt..opt + 2].copy_from_slice(&0x20bu16.to_le_bytes());
+        let cli_rva: u32 = 0x2000;
+        let dirs = opt + 112;
+        pe[dirs + 14 * 8..dirs + 14 * 8 + 4].copy_from_slice(&cli_rva.to_le_bytes());
+        pe[dirs + 14 * 8 + 4..dirs + 14 * 8 + 8].copy_from_slice(&72u32.to_le_bytes());
+        let sec = opt + 240;
+        let sec_size = (72 + meta.len()) as u32;
+        pe[sec..sec + 5].copy_from_slice(b".text");
+        pe[sec + 8..sec + 12].copy_from_slice(&sec_size.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&cli_rva.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&sec_size.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+
+        let mut cli = [0u8; 72];
+        cli[0..4].copy_from_slice(&72u32.to_le_bytes());
+        cli[8..12].copy_from_slice(&(cli_rva + 72).to_le_bytes());
+        cli[12..16].copy_from_slice(&(meta.len() as u32).to_le_bytes());
+        pe.extend_from_slice(&cli);
+        pe.extend_from_slice(&meta);
+        pe
+    }
+
+    #[test]
+    fn optional_unity_modules_pruned_when_unreferenced_and_preserved_by_each_root_kind() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_unity_modules_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Game references ONLY AudioModule via AssemblyRef (no Terrain, Tilemap, Video, VFX,
+        // Wind, Cloth, Streaming, Subsystems, XR, VR, AR, AI, Grid).
+        let game = dir.join("Assembly-CSharp.dll");
+        fs::write(
+            &game,
+            build_synthetic_dll(
+                4,
+                &["UnityEngine.CoreModule", "UnityEngine.AudioModule"],
+                &[(2, "UnityEngine", "AudioSource")],
+                &[],
+                false,
+            ),
+        )
+        .unwrap();
+
+        let core_mod = dir.join("UnityEngine.CoreModule.dll");
+        fs::write(&core_mod, build_synthetic_dll(100, &[], &[], &[], false)).unwrap();
+
+        let facade_names = [
+            "UnityEngine.dll",
+            "UnityEngine.SharedInternalsModule.dll",
+            "UnityEngine.AndroidJNIModule.dll",
+            "UnityEngine.InputLegacyModule.dll",
+            "UnityEngine.FutureUnknownModule.dll",
+            "UnityEngine.AudioModule.dll",
+            "UnityEngine.VFXModule.dll",
+            "UnityEngine.TerrainModule.dll",
+            "UnityEngine.TilemapModule.dll",
+            "UnityEngine.VideoModule.dll",
+            "UnityEngine.WindModule.dll",
+            "UnityEngine.ClothModule.dll",
+            "UnityEngine.StreamingModule.dll",
+            "UnityEngine.SubsystemsModule.dll",
+            "UnityEngine.XRModule.dll",
+            "UnityEngine.VRModule.dll",
+            "UnityEngine.ARModule.dll",
+            "UnityEngine.AIModule.dll",
+            "UnityEngine.GridModule.dll",
+            "UnityEngine.UIElementsModule.dll",
+        ];
+        let mut facades = Vec::new();
+        for name in facade_names {
+            let p = dir.join(name);
+            fs::write(
+                &p,
+                build_synthetic_dll(
+                    1,
+                    &["UnityEngine.CoreModule"],
+                    &[],
+                    &[(1, "UnityEngine", "StubType")],
+                    false,
+                ),
+            )
+            .unwrap();
+            facades.push((name.to_string(), p));
+        }
+
+        let managed = vec![("UnityEngine.CoreModule.dll".into(), core_mod)];
+
+        // Baseline: NO link.xml and NO serialized scene components.
+        let sel_base = compute_reachable_managed_assemblies_with_roots(
+            &[game.clone()],
+            &managed,
+            &facades,
+            &UnityLinkRules::default(),
+            &ManagedTrimExtraRoots::default(),
+        );
+        assert!(sel_base.fallback_reason.is_none());
+        let kept_base: BTreeSet<&str> = sel_base
+            .kept_facades
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let pruned_base: BTreeSet<&str> = sel_base
+            .pruned_facades
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+
+        // Core / umbrella / non-allow-listed modules MUST ALWAYS be preserved.
+        for always_kept in [
+            "UnityEngine.dll",
+            "UnityEngine.SharedInternalsModule.dll",
+            "UnityEngine.AndroidJNIModule.dll",
+            "UnityEngine.InputLegacyModule.dll",
+            "UnityEngine.FutureUnknownModule.dll",
+            "UnityEngine.AudioModule.dll", // AssemblyRef root
+        ] {
+            assert!(
+                kept_base.contains(always_kept),
+                "expected {always_kept} to be preserved"
+            );
+        }
+        // Unreferenced optional leaf modules MUST be pruned.
+        for expected_pruned in [
+            "UnityEngine.VFXModule.dll",
+            "UnityEngine.TerrainModule.dll",
+            "UnityEngine.TilemapModule.dll",
+            "UnityEngine.VideoModule.dll",
+            "UnityEngine.WindModule.dll",
+            "UnityEngine.ClothModule.dll",
+            "UnityEngine.StreamingModule.dll",
+            "UnityEngine.SubsystemsModule.dll",
+            "UnityEngine.XRModule.dll",
+            "UnityEngine.VRModule.dll",
+            "UnityEngine.ARModule.dll",
+            "UnityEngine.AIModule.dll",
+            "UnityEngine.GridModule.dll",
+            "UnityEngine.UIElementsModule.dll",
+        ] {
+            assert!(
+                pruned_base.contains(expected_pruned),
+                "expected unreferenced optional leaf {expected_pruned} to be pruned"
+            );
+        }
+
+        // Control: preserve VFX via link.xml, Terrain/Tilemap/Video via serialized scene YAML
+        // class IDs, and UIElements via extra_assembly_roots.
+        let mut link_rules = UnityLinkRules::default();
+        parse_unity_link_xml_into(
+            r#"<linker><assembly fullname="UnityEngine.VFXModule" preserve="all"/></linker>"#,
+            &mut link_rules,
+        );
+        let mut extra_roots = ManagedTrimExtraRoots::default();
+        let scene_yaml = b"%YAML 1.1\n--- !u!1 &10\nGameObject:\n--- !u!218 &20\nTerrain:\n--- !u!1839735485 &30\nTilemap:\n--- !u!328 &40\nVideoPlayer:\n";
+        scan_yaml_class_ids(scene_yaml, &mut extra_roots.serialized_class_ids);
+        extra_roots
+            .extra_assembly_roots
+            .insert("unityengine.uielementsmodule".into());
+
+        let sel_ctrl = compute_reachable_managed_assemblies_with_roots(
+            &[game],
+            &managed,
+            &facades,
+            &link_rules,
+            &extra_roots,
+        );
+        let kept_ctrl: BTreeSet<&str> = sel_ctrl
+            .kept_facades
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        let pruned_ctrl: BTreeSet<&str> = sel_ctrl
+            .pruned_facades
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+
+        for must_keep in [
+            "UnityEngine.VFXModule.dll",
+            "UnityEngine.TerrainModule.dll",
+            "UnityEngine.TilemapModule.dll",
+            "UnityEngine.VideoModule.dll",
+            "UnityEngine.UIElementsModule.dll",
+            "UnityEngine.AudioModule.dll",
+            "UnityEngine.dll",
+        ] {
+            assert!(
+                kept_ctrl.contains(must_keep),
+                "control root should preserve {must_keep}"
+            );
+        }
+        // Still-unreferenced optional modules stay pruned.
+        for still_pruned in [
+            "UnityEngine.WindModule.dll",
+            "UnityEngine.ClothModule.dll",
+            "UnityEngine.XRModule.dll",
+            "UnityEngine.VRModule.dll",
+            "UnityEngine.ARModule.dll",
+            "UnityEngine.AIModule.dll",
+            "UnityEngine.GridModule.dll",
+        ] {
+            assert!(
+                pruned_ctrl.contains(still_pruned),
+                "still-unreferenced optional module {still_pruned} should remain pruned"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_attribute_blob_typeof_preserves_target_module_without_assembly_ref() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_custom_attr_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Game DLL has NO AssemblyRef to ClothModule, only a CustomAttribute `#Blob` referencing
+        // `typeof(UnityEngine.Cloth)` plus an unrelated English prose Tooltip string.
+        let game = dir.join("GameAttr.dll");
+        fs::write(
+            &game,
+            build_synthetic_dll_with_custom_attrs(
+                3,
+                &["UnityEngine.CoreModule"],
+                &[
+                    "UnityEngine.Cloth, UnityEngine.ClothModule, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null",
+                    "Hello, world",
+                ],
+            ),
+        )
+        .unwrap();
+
+        let core_mod = dir.join("UnityEngine.CoreModule.dll");
+        fs::write(&core_mod, build_synthetic_dll(10, &[], &[], &[], false)).unwrap();
+        let cloth = dir.join("UnityEngine.ClothModule.dll");
+        fs::write(
+            &cloth,
+            build_synthetic_dll(
+                1,
+                &["UnityEngine.CoreModule"],
+                &[],
+                &[(1, "UnityEngine", "Cloth")],
+                false,
+            ),
+        )
+        .unwrap();
+        let wind = dir.join("UnityEngine.WindModule.dll");
+        fs::write(
+            &wind,
+            build_synthetic_dll(
+                1,
+                &["UnityEngine.CoreModule"],
+                &[],
+                &[(1, "UnityEngine", "WindZone")],
+                false,
+            ),
+        )
+        .unwrap();
+
+        let sel = compute_reachable_managed_assemblies_with_roots(
+            &[game],
+            &[("UnityEngine.CoreModule.dll".into(), core_mod)],
+            &[
+                ("UnityEngine.ClothModule.dll".into(), cloth),
+                ("UnityEngine.WindModule.dll".into(), wind),
+            ],
+            &UnityLinkRules::default(),
+            &ManagedTrimExtraRoots::default(),
+        );
+        let kept_f: BTreeSet<&str> = sel.kept_facades.iter().map(|(n, _)| n.as_str()).collect();
+        let pruned_f: BTreeSet<&str> = sel.pruned_facades.iter().map(|(n, _)| n.as_str()).collect();
+        assert!(
+            kept_f.contains("UnityEngine.ClothModule.dll"),
+            "CustomAttribute typeof(UnityEngine.Cloth) must preserve ClothModule"
+        );
+        assert!(
+            pruned_f.contains("UnityEngine.WindModule.dll"),
+            "unreferenced WindModule should still be pruned"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deduplicate_facade_dlls_removes_managed_duplicates_and_non_dll_sidecars() {
+        assert!(is_release_managed_dll_name("System.Runtime.dll"));
+        assert!(is_release_managed_dll_name("MyLib.DLL"));
+        assert!(!is_release_managed_dll_name("System.Runtime.pdb"));
+        assert!(!is_release_managed_dll_name("System.Runtime.xml"));
+        assert!(!is_release_managed_dll_name("System.Runtime.mdb"));
+
+        let managed = vec![
+            (
+                "netstandard.dll".into(),
+                PathBuf::from("/m/netstandard.dll"),
+            ),
+            (
+                "UnityEngine.CoreModule.dll".into(),
+                PathBuf::from("/m/UnityEngine.CoreModule.dll"),
+            ),
+        ];
+        let facades = vec![
+            ("UnityEngine.AudioModule.dll".into(), PathBuf::from("/f/a")),
+            (
+                "netstandard.dll".into(),
+                PathBuf::from("/f/netstandard.dll"),
+            ),
+            (
+                "UnityEngine.AudioModule.pdb".into(),
+                PathBuf::from("/f/a.pdb"),
+            ),
+            (
+                "UnityEngine.AudioModule.xml".into(),
+                PathBuf::from("/f/a.xml"),
+            ),
+            ("unityengine.audiomodule.dll".into(), PathBuf::from("/f/a2")),
+        ];
+        let deduped = deduplicate_facade_dlls(&managed, facades);
+        let names: Vec<&str> = deduped.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, vec!["UnityEngine.AudioModule.dll"]);
+
+        // Control: when `netstandard.dll` is NOT in `managed`, keep it in `facades`.
+        let kept_when_missing = deduplicate_facade_dlls(
+            &[],
+            vec![(
+                "netstandard.dll".into(),
+                PathBuf::from("/f/netstandard.dll"),
+            )],
+        );
+        assert_eq!(kept_when_missing.len(), 1);
+    }
+
+    #[test]
+    fn parallel_trim_is_deterministic_and_pe_has_r2r_matches_parser() {
+        let with_r2r = build_synthetic_dll(4, &[], &[], &[], true);
+        let without_r2r = build_synthetic_dll(4, &[], &[], &[], false);
+        assert!(pe_has_ready_to_run(&with_r2r));
+        assert!(!pe_has_ready_to_run(&without_r2r));
+        assert!(!pe_has_ready_to_run(b"not-a-pe"));
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbound_managed_trim_det_{}",
+            crate::incremental::unique_tmp_suffix()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let game = dir.join("Game.dll");
+        fs::write(
+            &game,
+            build_synthetic_dll(5, &["System.Used0"], &[], &[], false),
+        )
+        .unwrap();
+
+        let mut managed = Vec::new();
+        for i in 0..32 {
+            let name = format!("System.Used{i}.dll");
+            let next = if i < 8 {
+                vec![format!("System.Used{}", i + 1)]
+            } else {
+                Vec::new()
+            };
+            let refs: Vec<&str> = next.iter().map(String::as_str).collect();
+            let p = dir.join(&name);
+            fs::write(&p, build_synthetic_dll(3, &refs, &[], &[], i % 2 == 0)).unwrap();
+            managed.push((name, p));
+        }
+
+        let first = compute_reachable_managed_assemblies(
+            std::slice::from_ref(&game),
+            &managed,
+            &[],
+            &UnityLinkRules::default(),
+        );
+        for _ in 0..5 {
+            let next = compute_reachable_managed_assemblies(
+                std::slice::from_ref(&game),
+                &managed,
+                &[],
+                &UnityLinkRules::default(),
+            );
+            assert_eq!(first.kept_managed, next.kept_managed);
+            assert_eq!(first.pruned_managed, next.pruned_managed);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
