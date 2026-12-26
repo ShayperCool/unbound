@@ -123,10 +123,10 @@ namespace UnityEngine.Tests
             Texture holesLast = null;
             try
             {
-                int tex2dBefore = LiveTexture2DCount();
+                var tex2dBefore = SnapshotLiveTexture2DIds();
                 var hm0 = td.heightmapTexture;
                 var holes0 = td.holesTexture;
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 AssertNoRetainedStaging(td);
 
                 td.SetHeights(0, 0, new float[,] { { 0.5f } });
@@ -160,10 +160,10 @@ namespace UnityEngine.Tests
                 Assert.False(holes2 == null);
 
                 td.heightmapResolution = 65;
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 var hm65 = td.heightmapTexture;
                 var holes64 = td.holesTexture;
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 Assert.NotSame(hm2, hm65);
                 Assert.True(hm2 == null);
                 Assert.Equal((65, 65), (hm65.width, hm65.height));
@@ -172,7 +172,7 @@ namespace UnityEngine.Tests
                 Assert.Equal((64, 64), (holes64.width, holes64.height));
 
                 td.heightmapResolution = 33;
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
 
                 hmLast = td.heightmapTexture;
                 holesLast = td.holesTexture;
@@ -197,12 +197,12 @@ namespace UnityEngine.Tests
             var td = new TerrainData();
             try
             {
-                int tex2dBefore = LiveTexture2DCount();
+                var tex2dBefore = SnapshotLiveTexture2DIds();
                 var hmBefore = td.heightmapTexture;
                 var holesBefore = td.holesTexture;
                 Assert.Equal((33, 33), (hmBefore.width, hmBefore.height));
                 Assert.Equal((32, 32), (holesBefore.width, holesBefore.height));
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 AssertNoRetainedStaging(td);
 
                 var doc = new YNode
@@ -227,7 +227,7 @@ namespace UnityEngine.Tests
 
                 Assert.True(hmBefore == null);
                 Assert.True(holesBefore == null);
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 AssertNoRetainedStaging(td);
 
                 var hmAfter = td.heightmapTexture;
@@ -460,13 +460,13 @@ namespace UnityEngine.Tests
                     for (int x = 0; x < 6; x++)
                         Assert.True(solidPatch[y, x]);
 
-                int tex2dBefore = LiveTexture2DCount();
+                var tex2dBefore = SnapshotLiveTexture2DIds();
                 // Multi-strip heightmap (257 = 2*128 + 1) and solid holes (256 = 2*128) retain no Texture2D staging.
                 var hm = td.heightmapTexture;
                 var holesTex = td.holesTexture;
                 Assert.Equal((257, 257), (hm.width, hm.height));
                 Assert.Equal((256, 256), (holesTex.width, holesTex.height));
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 AssertNoRetainedStaging(td);
 
                 // Paint holes spanning bit-byte and strip boundaries.
@@ -487,7 +487,7 @@ namespace UnityEngine.Tests
                 // Re-materializing holesTexture with holes set releases staging immediately.
                 var holesTex2 = td.holesTexture;
                 Assert.NotSame(holesTex, holesTex2);
-                Assert.Equal(tex2dBefore, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBefore));
                 AssertNoRetainedStaging(td);
 
                 // Filling all holes back to solid reclaims the compact bitset.
@@ -573,7 +573,7 @@ namespace UnityEngine.Tests
             {
                 // Initial UpdateMaterials with no holes (also warms singleton DefaultTextures used by SetLayers).
                 renderer.UpdateMaterials(terrain, td);
-                int tex2dBaseline = LiveTexture2DCount();
+                var tex2dBaseline = SnapshotLiveTexture2DIds();
                 var pass0 = renderer.PassesForTest[0];
                 Assert.False(pass0.IsKeywordEnabled("_ALPHATEST_ON"));
                 Assert.Null(pass0.SlotTexture(holesProp));
@@ -585,19 +585,19 @@ namespace UnityEngine.Tests
                 Assert.True(pass1.IsKeywordEnabled("_ALPHATEST_ON"));
                 var holesTex = Assert.IsType<Texture2D>(pass1.SlotTexture(holesProp));
                 Assert.Equal(TextureFormat.R8, holesTex.format);
-                Assert.Equal(tex2dBaseline + 1, LiveTexture2DCount());
+                Assert.Equal(1, NewLiveTexture2DCount(tex2dBaseline));
                 var pixels = holesTex.GetPixels32();
                 Assert.Equal(0, pixels[3 * 32 + 2].r);
                 Assert.Equal(255, pixels[0].r);
 
-                // Filling all holes back to solid destroys m_Holes, restores LiveTexture2DCount, disables _ALPHATEST_ON, and clears _TerrainHolesTexture.
+                // Filling all holes back to solid destroys m_Holes, releases the new Texture2D, disables _ALPHATEST_ON, and clears _TerrainHolesTexture.
                 td.SetHoles(2, 3, new bool[,] { { true } });
                 renderer.UpdateMaterials(terrain, td);
                 var pass2 = renderer.PassesForTest[0];
                 Assert.True(holesTex == null);
                 Assert.False(pass2.IsKeywordEnabled("_ALPHATEST_ON"));
                 Assert.Null(pass2.SlotTexture(holesProp));
-                Assert.Equal(tex2dBaseline, LiveTexture2DCount());
+                Assert.Equal(0, NewLiveTexture2DCount(tex2dBaseline));
             }
             finally
             {
@@ -714,11 +714,46 @@ namespace UnityEngine.Tests
                 },
             };
 
-        static int LiveTexture2DCount()
+        [Fact]
+        public void NewLiveTexture2DTrackingIgnoresUnrelatedGcAndDetectsLeakedTextures()
+        {
+            static WeakReference CreateUnreferencedPreexistingTexture() => new WeakReference(new Texture2D(4, 4));
+            var preexistingRef = CreateUnreferencedPreexistingTexture();
+            var baseline = SnapshotLiveTexture2DIds();
+
+            // Collecting an unrelated pre-existing WeakReference entry in ObjectRegistry must not skew new-texture tracking.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.False(preexistingRef.IsAlive);
+            Assert.Equal(0, NewLiveTexture2DCount(baseline));
+
+            // Any newly created Texture2D not destroyed before assertion must still be strictly detected.
+            var leaked = new Texture2D(4, 4);
+            try
+            {
+                Assert.Equal(1, NewLiveTexture2DCount(baseline));
+            }
+            finally
+            {
+                Object.DestroyImmediate(leaked);
+            }
+            Assert.Equal(0, NewLiveTexture2DCount(baseline));
+        }
+
+        static HashSet<int> SnapshotLiveTexture2DIds()
+        {
+            var ids = new HashSet<int>();
+            foreach (var obj in ObjectRegistry.All(typeof(Texture2D)))
+                if (obj is Texture2D t && !t.m_Destroyed) ids.Add(t.GetInstanceID());
+            return ids;
+        }
+
+        static int NewLiveTexture2DCount(HashSet<int> baselineIds)
         {
             int count = 0;
             foreach (var obj in ObjectRegistry.All(typeof(Texture2D)))
-                if (obj is Texture2D t && !t.m_Destroyed) count++;
+                if (obj is Texture2D t && !t.m_Destroyed && !baselineIds.Contains(t.GetInstanceID())) count++;
             return count;
         }
     }
