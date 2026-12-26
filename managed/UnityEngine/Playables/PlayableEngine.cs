@@ -277,6 +277,14 @@ namespace Unbound.Runtime.Playables
         static readonly List<PlayableGraphData> s_PendingDestroy = new List<PlayableGraphData>();
         /// <summary>Graphs the player loop updates, in the order they started playing.</summary>
         static readonly List<PlayableGraphData> s_Playing = new List<PlayableGraphData>();
+        static int s_PendingNotifications;
+        static int s_PendingStops;
+
+        internal static void PushNotification(PlayableOutputData o, PlayableHandle origin, INotification notification, object context)
+        {
+            o.Pending.Add((origin, notification, context));
+            s_PendingNotifications++;
+        }
 
         internal static PlayableGraphData Create(string name)
         {
@@ -513,6 +521,11 @@ namespace Unbound.Runtime.Playables
         {
             if (o == null || o.Destroyed) return;
             o.Destroyed = true;
+            if (o.Pending.Count > 0)
+            {
+                s_PendingNotifications = Math.Max(0, s_PendingNotifications - o.Pending.Count);
+                o.Pending.Clear();
+            }
             (o.Engine as IDisposable)?.Dispose();
             Outputs.Remove(o);
             HandleTable.Remove(o.Handle, o.Version);
@@ -523,6 +536,11 @@ namespace Unbound.Runtime.Playables
         {
             if (Destroyed) return;
             Destroyed = true;
+            if (PendingStop)
+            {
+                PendingStop = false;
+                if (s_PendingStops > 0) s_PendingStops--;
+            }
             PlayingAtDestroy = Playing && EverStarted;
             s_Graphs.Remove(this);
             s_Playing.Remove(this);
@@ -586,6 +604,8 @@ namespace Unbound.Runtime.Playables
             s_Updated.Clear();
             s_FinishAtFrameEnd.Clear();
             s_FirstOnPort.Clear();
+            s_PendingNotifications = 0;
+            s_PendingStops = 0;
             foreach (var g in all)
             {
                 OutputSystems.Stopped(g);
@@ -626,7 +646,11 @@ namespace Unbound.Runtime.Playables
         {
             if (Playing) return;
             Playing = true;
-            PendingStop = false;
+            if (PendingStop)
+            {
+                PendingStop = false;
+                if (s_PendingStops > 0) s_PendingStops--;
+            }
             PendingStart = true;
             s_StartsWaiting = true;
             Stopped = false;
@@ -639,7 +663,11 @@ namespace Unbound.Runtime.Playables
             if (!Playing) return;
             Playing = false;
             PendingStart = false;
-            PendingStop = true;
+            if (!PendingStop)
+            {
+                PendingStop = true;
+                s_PendingStops++;
+            }
         }
 
         /// <summary>Done when it has outputs and every output's source (if any) is done.</summary>
@@ -836,6 +864,30 @@ namespace Unbound.Runtime.Playables
         internal void PreparePass(double dt, bool evaluate)
         {
             ulong frame = FrameId;
+            if (Outputs.Count == 1)
+            {
+                var only = Outputs[0];
+                if (only.Destroyed || only.Source == null) return;
+                if (!evaluate && IsBuiltinControllerOutput(only)) return;
+                var animation = only.Engine as AnimationOutputState;
+                if (animation == null || !CulledCompletely(animation))
+                {
+                    if (animation != null)
+                    {
+                        animation.Inert = false;
+                        animation.Automatic = !evaluate;
+                        animation.SkipEvaluation = false;
+                        animation.Ticked = true;
+                    }
+                    var fast = new SingleOutputPrepare
+                    {
+                        Graph = this, Output = only, Dt = dt, Frame = frame, Evaluate = evaluate,
+                        IsScript = only.OutputType == typeof(ScriptPlayableOutput), IsAnim = animation != null,
+                    };
+                    Walk(only, ref fast, WholeTreeOnAnimatorClock(only));
+                    return;
+                }
+            }
             MarkInertOutputs();
             var outputs = Scratch<PlayableOutputData>.Rent();
             var held = Scratch<PlayableNode>.RentSet();
@@ -961,6 +1013,23 @@ namespace Unbound.Runtime.Playables
                 Reached?.Add(n);
                 if (Animation && Hold && v.AnimatorClock) Held.Add(n);
                 else if (Advancing != null && Step != 0) Advancing.Add(n);
+            }
+        }
+
+        struct SingleOutputPrepare : INodeVisitor
+        {
+            internal PlayableGraphData Graph;
+            internal PlayableOutputData Output;
+            internal double Dt;
+            internal ulong Frame;
+            internal bool Evaluate, IsScript, IsAnim;
+
+            public void Visit(PlayableNode n, in NodeVisit v)
+            {
+                if (n.Destroyed || n.PreparedFrame == Frame) return;
+                n.PreparedFrame = Frame;
+                bool atFrameEnd = !IsScript && (!Evaluate || (IsAnim && (n.Kind?.AnimatorClock ?? false)));
+                Graph.PrepareNode(n, v, Dt, Output, Evaluate, atFrameEnd);
             }
         }
 
@@ -1104,7 +1173,9 @@ namespace Unbound.Runtime.Playables
 
         internal void DeliverNotifications(PlayableOutputData o)
         {
-            if (o.Pending.Count == 0) return;
+            int count = o.Pending.Count;
+            if (count == 0) return;
+            s_PendingNotifications = Math.Max(0, s_PendingNotifications - count);
             var pending = Scratch<(PlayableHandle Origin, INotification Notification, object Context)>.Rent(o.Pending);
             var receivers = Scratch<INotificationReceiver>.Rent(o.Receivers);
             o.Pending.Clear();
@@ -1279,6 +1350,7 @@ namespace Unbound.Runtime.Playables
         {
             if (!PendingStop || Destroyed) return;
             PendingStop = false;
+            if (s_PendingStops > 0) s_PendingStops--;
             StopPass();
         }
 
@@ -1324,12 +1396,21 @@ namespace Unbound.Runtime.Playables
         internal static void UpdateAll()
         {
             FlushDestroyed();
-            var graphs = Scratch<PlayableGraphData>.Rent(s_Graphs);
+            if (s_PendingStops == 0 && s_Playing.Count == 0)
+            {
+                s_Updated.Clear();
+                return;
+            }
+            var graphs = Scratch<PlayableGraphData>.Rent();
             var frame = Scratch<(PlayableGraphData Graph, double Delta)>.Rent();
             try
             {
-                foreach (var g in graphs) g.RunPendingStop();
-                graphs.Clear();
+                if (s_PendingStops > 0)
+                {
+                    graphs.AddRange(s_Graphs);
+                    foreach (var g in graphs) g.RunPendingStop();
+                    graphs.Clear();
+                }
                 graphs.AddRange(s_Playing);
                 foreach (var g in graphs)
                 {
@@ -1350,10 +1431,16 @@ namespace Unbound.Runtime.Playables
                 foreach (var (g, delta) in frame)
                 {
                     if (g.Destroyed) continue;
-                    var outputs = Scratch<PlayableOutputData>.Rent(g.Outputs);
-                    foreach (var o in outputs)
-                        if (o.OutputType == typeof(ScriptPlayableOutput)) g.ProcessOutput(o, delta, deliver: false);
-                    Scratch<PlayableOutputData>.Return(outputs);
+                    bool hasScript = false;
+                    for (int k = 0; k < g.Outputs.Count; k++)
+                        if (g.Outputs[k].OutputType == typeof(ScriptPlayableOutput)) { hasScript = true; break; }
+                    if (hasScript)
+                    {
+                        var outputs = Scratch<PlayableOutputData>.Rent(g.Outputs);
+                        foreach (var o in outputs)
+                            if (o.OutputType == typeof(ScriptPlayableOutput)) g.ProcessOutput(o, delta, deliver: false);
+                        Scratch<PlayableOutputData>.Return(outputs);
+                    }
                     g.FlushFinished();
                     g.FrameId++;
                 }
@@ -1401,12 +1488,17 @@ namespace Unbound.Runtime.Playables
         /// <summary>PreLateUpdate.DirectorDeferredEvaluate: notifications the frame's updates pushed.</summary>
         internal static void DeliverAllNotifications()
         {
+            if (s_PendingNotifications <= 0) return;
             var graphs = Scratch<PlayableGraphData>.Rent(s_Graphs);
             try
             {
                 foreach (var g in graphs)
                 {
                     if (g.Destroyed) continue;
+                    bool anyPending = false;
+                    for (int k = 0; k < g.Outputs.Count; k++)
+                        if (!g.Outputs[k].Destroyed && g.Outputs[k].Pending.Count > 0) { anyPending = true; break; }
+                    if (!anyPending) continue;
                     var outputs = Scratch<PlayableOutputData>.Rent(g.Outputs);
                     foreach (var o in outputs)
                         if (!o.Destroyed) g.DeliverNotifications(o);

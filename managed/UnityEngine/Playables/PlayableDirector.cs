@@ -300,7 +300,8 @@ namespace UnityEngine.Playables
 
         public void ClearGenericBinding(Object key)
         {
-            m_Bindings.RemoveAll(b => b.Key == key);
+            for (int i = m_Bindings.Count - 1; i >= 0; i--)
+                if (m_Bindings[i].Key == key) m_Bindings.RemoveAt(i);
             RebindOutputsOf(key);
         }
 
@@ -316,7 +317,12 @@ namespace UnityEngine.Playables
         void BindOutputs()
         {
             if (m_Graph == null || m_Graph.Destroyed) return;
-            foreach (var o in m_Graph.Outputs.ToArray()) BindOutput(o);
+            var outputs = Scratch<PlayableOutputData>.Rent(m_Graph.Outputs);
+            try
+            {
+                for (int i = 0; i < outputs.Count; i++) BindOutput(outputs[i]);
+            }
+            finally { Scratch<PlayableOutputData>.Return(outputs); }
         }
 
         /// <summary>An output's target is the generic binding of its reference object (the track),
@@ -350,8 +356,9 @@ namespace UnityEngine.Playables
             }
             if (go != null)
             {
-                foreach (var c in go.GetComponents<Component>())
-                    if (c is INotificationReceiver r && !o.Receivers.Contains(r)) o.Receivers.Add(r);
+                var comps = go.m_Components;
+                for (int i = 0; i < comps.Count; i++)
+                    if (comps[i] is INotificationReceiver r && !o.Receivers.Contains(r)) o.Receivers.Add(r);
             }
         }
 
@@ -382,7 +389,11 @@ namespace UnityEngine.Playables
             return null;
         }
 
-        public void ClearReferenceValue(PropertyName id) => m_References.RemoveAll(r => r.Key == id);
+        public void ClearReferenceValue(PropertyName id)
+        {
+            for (int i = m_References.Count - 1; i >= 0; i--)
+                if (m_References[i].Key == id) m_References.RemoveAt(i);
+        }
 
         // ------------------------------------------------------------------ lifecycle
 
@@ -407,8 +418,10 @@ namespace UnityEngine.Playables
             s_StopAtEnd.Remove(this);
         }
 
-        static readonly List<PlayableDirector> s_Deferred = new List<PlayableDirector>();
-        static readonly List<PlayableDirector> s_StopAtEnd = new List<PlayableDirector>();
+        static List<PlayableDirector> s_Deferred = new List<PlayableDirector>();
+        static List<PlayableDirector> s_DeferredSpare = new List<PlayableDirector>();
+        static List<PlayableDirector> s_StopAtEnd = new List<PlayableDirector>();
+        static List<PlayableDirector> s_StopAtEndSpare = new List<PlayableDirector>();
         static bool s_Registered;
 
         static void EnsureRegistered()
@@ -422,28 +435,48 @@ namespace UnityEngine.Playables
         static void StopFinished()
         {
             if (s_StopAtEnd.Count == 0) return;
-            var list = s_StopAtEnd.ToArray();
-            s_StopAtEnd.Clear();
-            foreach (var d in list)
+            var list = s_StopAtEnd;
+            s_StopAtEnd = s_StopAtEndSpare ?? new List<PlayableDirector>();
+            s_StopAtEndSpare = null;
+            try
             {
-                if (d == null || !d.m_StopAtEnd) continue;
-                d.m_StopAtEnd = false;
-                try { d.Stop(); }
-                catch (Exception e) { Debug.LogException(e, d); }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var d = list[i];
+                    if (d == null || !d.m_StopAtEnd) continue;
+                    d.m_StopAtEnd = false;
+                    try { d.Stop(); }
+                    catch (Exception e) { Debug.LogException(e, d); }
+                }
+            }
+            finally
+            {
+                list.Clear();
+                s_StopAtEndSpare ??= list;
             }
         }
 
         static void RunDeferred()
         {
             if (s_Deferred.Count == 0) return;
-            var list = s_Deferred.ToArray();
-            s_Deferred.Clear();
-            foreach (var d in list)
+            var list = s_Deferred;
+            s_Deferred = s_DeferredSpare ?? new List<PlayableDirector>();
+            s_DeferredSpare = null;
+            try
             {
-                if (d == null || !d.m_DeferredEvaluate) continue;
-                d.m_DeferredEvaluate = false;
-                try { d.Evaluate(); }
-                catch (Exception e) { Debug.LogException(e, d); }
+                for (int i = 0; i < list.Count; i++)
+                {
+                    var d = list[i];
+                    if (d == null || !d.m_DeferredEvaluate) continue;
+                    d.m_DeferredEvaluate = false;
+                    try { d.Evaluate(); }
+                    catch (Exception e) { Debug.LogException(e, d); }
+                }
+            }
+            finally
+            {
+                list.Clear();
+                s_DeferredSpare ??= list;
             }
         }
 

@@ -83,7 +83,7 @@ namespace Unbound.Runtime.Playables
         {
             foreach (var (input, _) in s.Inputs) Return(input);
             s.Inputs.Clear();
-            Array.Clear(s.Objects, 0, s.Objects.Length);
+            if (s.ObjectCount > 0) Array.Clear(s.Objects, 0, s.ObjectCount);
             s.Bindings = null;
             s_Free.Push(s);
         }

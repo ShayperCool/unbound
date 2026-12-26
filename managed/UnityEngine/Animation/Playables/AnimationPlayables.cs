@@ -123,7 +123,7 @@ namespace Unbound.Runtime.Playables
             {
                 float w = m_Pose.Weight[c];
                 if (w <= 0f) continue;
-                into.Values[c] = m_Pose.Value[c] / w;
+                into.Values[c] = w == 1f ? m_Pose.Value[c] : m_Pose.Value[c] / w;
                 into.Set(c);
             }
             if (wholeHuman) WholeHuman(e, into, (float)ClipTime(t));
@@ -395,11 +395,14 @@ namespace Unbound.Runtime.Playables
             }
         }
 
+        static readonly object s_EventTargetMarker = new object();
+
         internal override void AfterWrite(AnimationEvaluation e, PlayableNode node)
         {
             var animator = e.Animator;
             if (animator == null || !animator.m_FireEvents || Clip == null || Clip.length <= 0f) return;
-            if (e.AutomaticFrame) m_EventTargets.GetValue(animator, _ => new object());
+            if (e.AutomaticFrame && !m_EventTargets.TryGetValue(animator, out _))
+                m_EventTargets.Add(animator, s_EventTargetMarker);
             FireInterval(animator, m_From, m_To, m_Weight, m_IncludeStart);
         }
 

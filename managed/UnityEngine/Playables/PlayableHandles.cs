@@ -429,7 +429,7 @@ namespace UnityEngine.Playables
         internal void SetWeight(float weight) => Output.Weight = weight;
 
         internal void PushNotification(PlayableHandle origin, INotification notification, object context) =>
-            Output.Pending.Add((origin, notification, context));
+            PlayableGraphData.PushNotification(Output, origin, notification, context);
 
         internal INotificationReceiver[] GetNotificationReceivers() => Output.Receivers.ToArray();
 
