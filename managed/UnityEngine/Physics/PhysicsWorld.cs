@@ -1716,6 +1716,12 @@ namespace Unbound.Runtime
         static ContactPair[] s_ContactEventPairs = Array.Empty<ContactPair>();
         static readonly Stack<List<int>> s_PairSnapshotPool = new Stack<List<int>>();
 
+        static int GrowContactEventCapacity(int minCapacity, int needed)
+        {
+            uint target = (uint)Math.Max(minCapacity, needed <= (1 << 29) ? needed * 2 : needed);
+            return (int)System.Numerics.BitOperations.RoundUpToPowerOf2(target);
+        }
+
         static List<int> CheckoutPairSnapshot()
         {
             s_Space.ActivePairSnapshots++;
@@ -1854,9 +1860,9 @@ namespace Unbound.Runtime
             int headerCount = headerIndices.Count;
             int pairCountTotal = selected.Count;
             if (s_ContactEventHeaders.Length < headerCount)
-                s_ContactEventHeaders = new ContactPairHeader[Math.Max(16, headerCount * 2)];
+                s_ContactEventHeaders = new ContactPairHeader[GrowContactEventCapacity(16, headerCount)];
             if (s_ContactEventPairs.Length < pairCountTotal)
-                s_ContactEventPairs = new ContactPair[Math.Max(32, pairCountTotal * 2)];
+                s_ContactEventPairs = new ContactPair[GrowContactEventCapacity(32, pairCountTotal)];
             var headers = s_ContactEventHeaders;
             var pairs = s_ContactEventPairs;
             fixed (ContactPairHeader* headerPtr = headers)
