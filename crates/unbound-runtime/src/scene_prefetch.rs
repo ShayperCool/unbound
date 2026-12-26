@@ -625,7 +625,7 @@ impl YamlGuidCache {
         let stored = guard.entries.get(file)?;
         if stored.entry.mtime_ns == mtime_ns && stored.entry.size == size && stored.entry.ino == ino
         {
-            let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+            let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             stored.last_use.store(now, Ordering::Relaxed);
             Some(stored.entry.clone())
         } else {
@@ -638,13 +638,13 @@ impl YamlGuidCache {
             return;
         }
         let approx_bytes = Self::entry_bytes(&file, &entry);
-        if approx_bytes > self.max_bytes {
-            return;
-        }
-        let now = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
+        let now = self.tick.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         if let Some(old) = guard.entries.remove(&file) {
             guard.total_bytes = guard.total_bytes.saturating_sub(old.approx_bytes);
+        }
+        if approx_bytes > self.max_bytes {
+            return;
         }
         if guard.entries.len() >= self.max_entries
             || guard.total_bytes + approx_bytes > self.max_bytes

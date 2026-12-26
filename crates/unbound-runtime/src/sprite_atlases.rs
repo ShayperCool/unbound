@@ -1770,16 +1770,15 @@ impl Importer for AtlasImporter<'_> {
                     }
                 }
             }
-            let decode_sec = |(guid, meta): &(Guid, std::sync::Arc<SecondarySourceMeta>)| -> Result<(Guid, Vec<u8>)> {
-                let mip0 = meta
+            let decode_sec = |(guid, meta): &(Guid, std::sync::Arc<SecondarySourceMeta>)| {
+                let res = meta
                     .imported
                     .decode_mip0(self.cache)
-                    .with_context(|| format!("decoding secondary mip 0 of {}", meta.file.display()))?
-                    .map(std::borrow::Cow::into_owned)
-                    .unwrap_or_default();
-                Ok((*guid, mip0))
+                    .with_context(|| format!("decoding secondary mip 0 of {}", meta.file.display()))
+                    .map(|opt| opt.map(std::borrow::Cow::into_owned).unwrap_or_default());
+                (*guid, meta.file.clone(), res)
             };
-            let decoded_vec: Vec<Result<(Guid, Vec<u8>)>> = if unique_sec.len() >= 2 {
+            let decoded_vec: Vec<(Guid, PathBuf, Result<Vec<u8>>)> = if unique_sec.len() >= 2 {
                 use rayon::prelude::*;
                 unique_sec.par_iter().map(decode_sec).collect()
             } else {
@@ -1787,113 +1786,140 @@ impl Importer for AtlasImporter<'_> {
             };
             let mut sec_mip0: FxHashMap<Guid, Vec<u8>> =
                 FxHashMap::with_capacity_and_hasher(decoded_vec.len(), Default::default());
-            for res in decoded_vec {
-                let (g, buf) = res?;
-                sec_mip0.insert(g, buf);
+            let mut failed_sec: FxHashSet<Guid> = FxHashSet::default();
+            for (g, file, res) in decoded_vec {
+                match res {
+                    Ok(buf) => {
+                        sec_mip0.insert(g, buf);
+                    }
+                    Err(e) => {
+                        packed.warnings.push(format!(
+                            "atlas {}: secondary texture {} does not import ({e:#}); it is not \
+                             packed",
+                            def.name,
+                            file.display()
+                        ));
+                        failed_sec.insert(g);
+                    }
+                }
             }
             drop(unique_sec);
+            if !failed_sec.is_empty() {
+                for own in &mut secondary {
+                    own.retain(|(_, g, _)| !failed_sec.contains(g));
+                }
+            }
 
-            let build_secondary_for_page = |(page, (&[w, h], main_page)): (
-                usize,
-                (&[u32; 2], &PackedPage),
-            )|
-             -> Result<(Vec<PackedSecondaryPage>, Vec<String>)> {
-                let mut page_warnings = Vec::new();
-                let mut page_settings = target_settings.clone();
-                page_settings.format_alpha = Some(true);
-                page_settings.max_size = page_settings.max_size.max(w.max(h));
-                // The page's secondary pages, one per shader property its sprites have (in the
-                // order the sprites list them); a sprite without one leaves its place empty. A
-                // page takes the atlas's settings and the colour space of its first texture.
-                let mut properties: Vec<(&str, bool)> = Vec::new();
-                for (i, own) in secondary.iter().enumerate() {
-                    if layout.placements[i].page != page as u32 {
-                        continue;
-                    }
-                    for (property, _, meta) in own {
-                        match properties.iter().find(|(p, _)| p == property) {
-                            None => properties.push((property, meta.srgb)),
-                            Some(&(_, srgb)) if srgb != meta.srgb => page_warnings.push(format!(
-                                "atlas {}: the {property} textures of page {page} are not all in one \
-                                 colour space; the page takes the first's (unmeasured)",
-                                def.name
-                            )),
-                            Some(_) => {}
+            if secondary.iter().any(|own| !own.is_empty()) {
+                let build_secondary_for_page = |(page, (&[w, h], main_page)): (
+                    usize,
+                    (&[u32; 2], &PackedPage),
+                )|
+                 -> Result<(
+                    Vec<PackedSecondaryPage>,
+                    Vec<String>,
+                )> {
+                    let mut page_warnings = Vec::new();
+                    let mut page_settings = target_settings.clone();
+                    page_settings.format_alpha = Some(true);
+                    page_settings.max_size = page_settings.max_size.max(w.max(h));
+                    // The page's secondary pages, one per shader property its sprites have (in the
+                    // order the sprites list them); a sprite without one leaves its place empty. A
+                    // page takes the atlas's settings and the colour space of its first texture.
+                    let mut properties: Vec<(&str, bool)> = Vec::new();
+                    for (i, own) in secondary.iter().enumerate() {
+                        if layout.placements[i].page != page as u32 {
+                            continue;
+                        }
+                        for (property, _, meta) in own {
+                            match properties.iter().find(|(p, _)| p == property) {
+                                None => properties.push((property, meta.srgb)),
+                                Some(&(_, srgb)) if srgb != meta.srgb => page_warnings.push(format!(
+                                    "atlas {}: the {property} textures of page {page} are not all in one \
+                                     colour space; the page takes the first's (unmeasured)",
+                                    def.name
+                                )),
+                                Some(_) => {}
+                            }
                         }
                     }
-                }
-                if !properties.is_empty() && (def.alpha_dilation || page_settings.mipmaps) {
-                    page_warnings.push(format!(
-                        "atlas {}: its secondary pages are made with {} as its page is (unmeasured: \
-                         the fill leaves a normal map's x empty, the mipmaps filter plain texels)",
-                        def.name,
-                        match (def.alpha_dilation, page_settings.mipmaps) {
-                            (true, true) => "alpha dilation and mipmaps",
-                            (true, false) => "alpha dilation",
-                            _ => "mipmaps",
-                        }
-                    ));
-                }
-                let mut secondary_pages = Vec::with_capacity(properties.len());
-                for (property, srgb) in properties {
-                    let texels = layout.page_pixels(page as u32, &settings, |i| {
-                        secondary[i]
-                            .iter()
-                            .find(|(p, _, _)| p == property)
-                            .and_then(|(_, g, _)| sec_mip0.get(g).map(Vec::as_slice))
-                            .unwrap_or(&[])
-                    });
-                    let mut own_settings = page_settings.clone();
-                    own_settings.srgb = srgb;
-                    own_settings.srgb_flag = srgb;
-                    let mut texture = unbound_assets::texture::import_pixels(
-                        &def.name,
-                        w,
-                        h,
-                        texels,
-                        own_settings,
-                    );
-                    self.textures.store(&mut texture)?;
-                    let sec_name = format!("{}{SECONDARY_SEPARATOR}{property}", main_page.name);
-                    texture.name = sec_name.clone();
-                    let sec_blob =
-                        self.cache
-                            .put_blob(PAGE_BLOB_KIND, PAGE_BLOB_VERSION, &texture)?;
-                    drop(texture);
-                    secondary_pages.push(PackedSecondaryPage {
-                        property: property.to_string(),
-                        name: sec_name,
-                        blob: sec_blob,
-                    });
-                }
-                Ok((secondary_pages, page_warnings))
-            };
-            let sec_results: Vec<Result<(Vec<PackedSecondaryPage>, Vec<String>)>> =
-                if layout.pages.len() >= 2 {
-                    use rayon::prelude::*;
-                    layout
-                        .pages
-                        .par_iter()
-                        .zip(main_pages.par_iter())
-                        .enumerate()
-                        .map(build_secondary_for_page)
-                        .collect()
-                } else {
-                    layout
-                        .pages
-                        .iter()
-                        .zip(main_pages.iter())
-                        .enumerate()
-                        .map(build_secondary_for_page)
-                        .collect()
+                    if !properties.is_empty() && (def.alpha_dilation || page_settings.mipmaps) {
+                        page_warnings.push(format!(
+                            "atlas {}: its secondary pages are made with {} as its page is (unmeasured: \
+                             the fill leaves a normal map's x empty, the mipmaps filter plain texels)",
+                            def.name,
+                            match (def.alpha_dilation, page_settings.mipmaps) {
+                                (true, true) => "alpha dilation and mipmaps",
+                                (true, false) => "alpha dilation",
+                                _ => "mipmaps",
+                            }
+                        ));
+                    }
+                    let mut secondary_pages = Vec::with_capacity(properties.len());
+                    for (property, srgb) in properties {
+                        let texels = layout.page_pixels(page as u32, &settings, |i| {
+                            secondary[i]
+                                .iter()
+                                .find(|(p, _, _)| p == property)
+                                .and_then(|(_, g, _)| sec_mip0.get(g).map(Vec::as_slice))
+                                .unwrap_or(&[])
+                        });
+                        let mut own_settings = page_settings.clone();
+                        own_settings.srgb = srgb;
+                        own_settings.srgb_flag = srgb;
+                        let mut texture = unbound_assets::texture::import_pixels(
+                            &def.name,
+                            w,
+                            h,
+                            texels,
+                            own_settings,
+                        );
+                        self.textures.store(&mut texture)?;
+                        let sec_name = format!("{}{SECONDARY_SEPARATOR}{property}", main_page.name);
+                        texture.name = sec_name.clone();
+                        let sec_blob =
+                            self.cache
+                                .put_blob(PAGE_BLOB_KIND, PAGE_BLOB_VERSION, &texture)?;
+                        drop(texture);
+                        secondary_pages.push(PackedSecondaryPage {
+                            property: property.to_string(),
+                            name: sec_name,
+                            blob: sec_blob,
+                        });
+                    }
+                    Ok((secondary_pages, page_warnings))
                 };
-            for (page, res) in main_pages.iter_mut().zip(sec_results) {
-                let (sec_pages, page_warnings) = res?;
-                page.secondary = sec_pages;
-                packed.warnings.extend(page_warnings);
+                let sec_results: Vec<Result<(Vec<PackedSecondaryPage>, Vec<String>)>> =
+                    if layout.pages.len() >= 2 {
+                        use rayon::prelude::*;
+                        layout
+                            .pages
+                            .par_iter()
+                            .zip(main_pages.par_iter())
+                            .enumerate()
+                            .map(build_secondary_for_page)
+                            .collect()
+                    } else {
+                        layout
+                            .pages
+                            .iter()
+                            .zip(main_pages.iter())
+                            .enumerate()
+                            .map(build_secondary_for_page)
+                            .collect()
+                    };
+                for (page, res) in main_pages.iter_mut().zip(sec_results) {
+                    let (sec_pages, page_warnings) = res?;
+                    page.secondary = sec_pages;
+                    packed.warnings.extend(page_warnings);
+                }
             }
             drop(sec_mip0);
         }
+        let secondary_props: Vec<Vec<String>> = secondary
+            .into_iter()
+            .map(|own| own.into_iter().map(|(p, _, _)| p).collect())
+            .collect();
         packed.pages = main_pages;
         packed.sprites.reserve(chosen.len());
         for i in sprite_atlas::texture_order(&inputs) {
@@ -1907,7 +1933,7 @@ impl Importer for AtlasImporter<'_> {
                 texture_rect: layout.texture_rect(i, inputs[i].rect),
                 uv_transform: layout.uv_transform(i, inputs[i].uv_transform),
                 rotation: p.rotation,
-                secondary: secondary[i].iter().map(|(p, _, _)| p.clone()).collect(),
+                secondary: secondary_props[i].clone(),
             });
         }
         Ok(packed)
@@ -3464,5 +3490,128 @@ mod tests {
             "Replaced"
         );
         assert!(target.contains(new_guid));
+    }
+
+    #[test]
+    fn secondary_mip0_decode_error_warns_and_still_packs_main_atlas() {
+        let root = std::env::temp_dir().join(format!(
+            "unbound-atlas-sec-decode-err-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let assets = root.join("Assets");
+        std::fs::create_dir_all(&assets).unwrap();
+
+        let main_guid = "41000000000000000000000000000001";
+        let sec_guid = "41000000000000000000000000000002";
+        let atlas_guid = "41000000000000000000000000000003";
+
+        let main_path = assets.join("Main.tga");
+        let sec_path = assets.join("Sec.tga");
+        write_tga(&main_path, 16, 16, [255, 0, 0, 255]);
+        write_tga(&sec_path, 16, 16, [128, 128, 255, 255]);
+        std::fs::write(
+            assets.join("Main.tga.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {main_guid}\nTextureImporter:\n  textureType: 8\n  spriteMode: 1\n  isReadable: 1\n  mipmapEnabled: 0\n  textureCompression: 0\n  spritePixelsToUnits: 100\n  spriteSheet:\n    sprites:\n    - name: Main\n      rect:\n        x: 0\n        y: 0\n        width: 16\n        height: 16\n      alignment: 0\n      pivot: {{x: 0.5, y: 0.5}}\n      internalID: 21300000\n    secondaryTextures:\n    - name: _NormalMap\n      texture: {{fileID: 2800000, guid: {sec_guid}, type: 3}}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("Sec.tga.meta"),
+            format!(
+                "fileFormatVersion: 2\nguid: {sec_guid}\nTextureImporter:\n  textureType: 0\n  isReadable: 0\n  mipmaps:\n    enableMipMap: 0\n  platformSettings:\n  - buildTarget: Standalone\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 30\n    textureCompression: 1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("SecErr.spriteatlas"),
+            format!(
+                "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!687078895 &1\nSpriteAtlas:\n  m_Name: SecErr\n  m_EditorData:\n    platformSettings:\n    - m_BuildTarget: DefaultTexturePlatform\n      m_MaxTextureSize: 64\n      m_TextureCompression: 0\n    textureSettings:\n      readable: 1\n    packingSettings:\n      padding: 2\n      enableRotation: 0\n      enableTightPacking: 0\n    packables:\n    - {{fileID: 2800000, guid: {main_guid}, type: 3}}\n    bindAsDefault: 1\n  m_MasterAtlas: {{fileID: 0}}\n  m_Tag: SecErr\n  m_IsVariant: 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            assets.join("SecErr.spriteatlas.meta"),
+            format!("fileFormatVersion: 2\nguid: {atlas_guid}\n"),
+        )
+        .unwrap();
+
+        let cache_dir = root.join("cache");
+        let cache = AssetCache::new(&cache_dir);
+        let textures = TextureImporter {
+            compress: true,
+            ..TextureImporter::default()
+        };
+        // Pre-populate the cache entry and external `texture-mips` blob for Sec.tga, then corrupt
+        // the blob file in place so `validate_shallow` (`has_blob`) still passes while Phase B's
+        // `decode_mip0` fails decoding.
+        let _ = cache
+            .get_or_import(&textures, &sec_path, &assets.join("Sec.tga.meta"))
+            .unwrap();
+        let mips_dir = cache_dir.join("texture-mips");
+        assert!(
+            mips_dir.is_dir(),
+            "expected external texture-mips directory to exist before corruption"
+        );
+        let mut corrupted = 0usize;
+        fn corrupt_bin_files(dir: &Path, corrupted: &mut usize) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        corrupt_bin_files(&path, corrupted);
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("bin") {
+                        std::fs::write(&path, b"corrupt-mips-blob").unwrap();
+                        *corrupted += 1;
+                    }
+                }
+            }
+        }
+        corrupt_bin_files(&mips_dir, &mut corrupted);
+        assert!(
+            corrupted > 0,
+            "expected at least one external texture-mips .bin blob to corrupt"
+        );
+
+        let db = AssetDb::scan(&[unbound_project::assetdb::Root {
+            dir: &assets,
+            virtual_path: "Assets".into(),
+        }]);
+        let set = pack_all(
+            &["Assets/SecErr.spriteatlas".into()],
+            &db,
+            &textures,
+            &cache,
+        );
+        assert!(
+            set.failed.is_empty(),
+            "secondary decode error must not fail the whole atlas"
+        );
+        assert_eq!(set.atlases.len(), 1);
+        let packed = &set.atlases[0].1;
+        assert_eq!(packed.pages.len(), 1);
+        assert!(
+            packed.pages[0].secondary.is_empty(),
+            "failed secondary texture must not produce a secondary page"
+        );
+        assert_eq!(packed.sprites.len(), 1);
+        assert!(
+            packed.sprites[0].secondary.is_empty(),
+            "failed secondary texture must be pruned from sprite secondary list"
+        );
+        assert!(
+            packed
+                .warnings
+                .iter()
+                .any(|w| w.contains("secondary texture") && w.contains("does not import")),
+            "expected warning for failed secondary decode, got: {:?}",
+            packed.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

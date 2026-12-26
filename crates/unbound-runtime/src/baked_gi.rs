@@ -356,8 +356,17 @@ impl ImageData {
 
     pub(crate) fn albedo_with_blob(&self, renderer: &str, blob: &[u8]) -> Result<Texture> {
         let bytes = self.bytes("albedo", renderer, 4, blob)?;
-        let first = &bytes[..4];
-        if bytes.chunks_exact(4).all(|t| t == first) {
+        let max_level = (levels::ALBEDO_LEVELS.len() - 1) as u8;
+        let norm = |t: &[u8]| {
+            [
+                t[0].min(max_level),
+                t[1].min(max_level),
+                t[2].min(max_level),
+                t[3],
+            ]
+        };
+        let first = norm(&bytes[..4]);
+        if bytes.chunks_exact(4).all(|t| norm(t) == first) {
             return Ok(Texture::uniform([
                 levels::albedo(first[0]),
                 levels::albedo(first[1]),
@@ -3804,6 +3813,32 @@ mod tests {
         let varied = img.albedo_with_blob("R", &alb_blob).unwrap();
         assert_eq!(
             (varied.width, varied.height, varied.texels.len()),
+            (2, 2, 4)
+        );
+        // Byte levels 252..=255 clamp to the same ALBEDO_LEVELS entry, so mixed 252..=255 RGB
+        // with identical alpha must still collapse to 1x1 uniform (matching float-level parity),
+        // while differing alpha remains non-uniform.
+        let clamped_blob = vec![
+            252, 253, 254, 255, 255, 252, 255, 255, 253, 254, 252, 255, 254, 255, 253, 255,
+        ];
+        let clamped_uni = img.albedo_with_blob("R", &clamped_blob).unwrap();
+        assert_eq!(
+            (
+                clamped_uni.width,
+                clamped_uni.height,
+                clamped_uni.texels.len()
+            ),
+            (1, 1, 1)
+        );
+        let mut clamped_alpha_diff = clamped_blob;
+        clamped_alpha_diff[15] = 254;
+        let clamped_varied = img.albedo_with_blob("R", &clamped_alpha_diff).unwrap();
+        assert_eq!(
+            (
+                clamped_varied.width,
+                clamped_varied.height,
+                clamped_varied.texels.len()
+            ),
             (2, 2, 4)
         );
 
