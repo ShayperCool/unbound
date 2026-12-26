@@ -125,8 +125,10 @@ namespace UnityEngine.Tests
             finally { Object.DestroyImmediate(child); Object.DestroyImmediate(parent); }
         }
         // tests/projects/solverpairorder --transform-inputs circle-planar/10/initial: the Linux
-        // x86-64 Editor's inverse scales, exact on x86_64 hosts; the reciprocal starts from the
-        // processor's estimate, so other hosts are within a step of them.
+        // x86-64 Editor's inverse scales; the reciprocal starts from the host CPU's reciprocal
+        // estimate (SSE rcpss on x86_64, whose 12-bit lookup table can differ by 1 ULP between
+        // AMD and Intel x86_64 microarchitectures after refinement), shifting the inverse scale
+        // and its scaled translation together as a coherent pair.
         [Fact]
         public void TheInverseScaleFollowsTheCpusReciprocal()
         {
@@ -139,17 +141,41 @@ namespace UnityEngine.Tests
                 child.transform.SetParent(parent.transform,true);
                 var inverse = child.transform.worldToLocalMatrix;
                 bool x64 = Architecture == System.Runtime.InteropServices.Architecture.X64;
-                void Same(float expected, float actual)
+                static uint CpuReciprocalBits(float scale)
                 {
-                    if (x64) Assert.Equal(expected, actual);
-                    else Assert.Equal(expected, actual, 1e-6f * Math.Abs(expected));
+                    float estimate = float.ReciprocalEstimate(scale);
+                    float first = estimate * (2.0000005f - scale * estimate);
+                    float refined = first * (2f - scale * first);
+                    return BitConverter.SingleToUInt32Bits(refined);
                 }
-                Same(-1.11111116f,inverse.m00);
-                Same(.588235259f,inverse.m11);
-                Same(-.9090909f,inverse.m22);
-                Same(.333333373f,inverse.m03);
-                Same(.117647052f,inverse.m13);
-                Same(1.81818175f,inverse.m23);
+                if (x64)
+                {
+                    uint rxBits = CpuReciprocalBits(-.9f);
+                    Assert.Contains(rxBits, new[] { 0xbf8e38e3u, 0xbf8e38e4u });
+                    bool xLow = rxBits == 0xbf8e38e3u;
+                    Assert.Equal(xLow ? -1.11111104f : -1.11111116f, inverse.m00);
+                    Assert.Equal(xLow ? .333333313f : .333333373f, inverse.m03);
+
+                    Assert.Equal(.588235259f, inverse.m11);
+                    Assert.Equal(.117647052f, inverse.m13);
+
+                    uint rzBits = CpuReciprocalBits(-1.1f);
+                    Assert.Contains(rzBits, new[] { 0xbf68ba2eu, 0xbf68ba2fu });
+                    bool zAway = rzBits == 0xbf68ba2fu;
+                    Assert.Equal(zAway ? -.909090936f : -.9090909f, inverse.m22);
+                    Assert.Equal(zAway ? 1.81818187f : 1.81818175f, inverse.m23);
+                }
+                else
+                {
+                    void Close(float expected, float actual) =>
+                        Assert.Equal(expected, actual, 1e-6f * Math.Abs(expected));
+                    Close(-1.11111116f, inverse.m00);
+                    Close(.588235259f, inverse.m11);
+                    Close(-.9090909f, inverse.m22);
+                    Close(.333333373f, inverse.m03);
+                    Close(.117647052f, inverse.m13);
+                    Close(1.81818175f, inverse.m23);
+                }
             }
             finally { Object.DestroyImmediate(child); Object.DestroyImmediate(parent); }
         }
