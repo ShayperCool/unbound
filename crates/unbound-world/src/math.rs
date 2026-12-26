@@ -89,30 +89,37 @@ pub fn trs_and_rot_delta(
     let wy = q[3] * y2;
     let wz = q[3] * z2;
 
-    let d00 = -(yy + zz);
     let d10 = xy + wz;
     let d20 = xz - wy;
     let d01 = xy - wz;
-    let d11 = -(xx + zz);
     let d21 = yz + wx;
     let d02 = xz + wy;
     let d12 = yz - wx;
-    let d22 = -(xx + yy);
 
-    let delta = [d00, d10, d20, d01, d11, d21, d02, d12, d22];
+    let delta = [
+        -(yy + zz),
+        d10,
+        d20,
+        d01,
+        -(xx + zz),
+        d21,
+        d02,
+        d12,
+        -(xx + yy),
+    ];
 
     let mut m = [
-        1.0 + d00,
+        1.0 - (yy + zz),
         d10,
         d20,
         0.0,
         d01,
-        1.0 + d11,
+        1.0 - (xx + zz),
         d21,
         0.0,
         d02,
         d12,
-        1.0 + d22,
+        1.0 - (xx + yy),
         0.0,
         0.0,
         0.0,
@@ -170,21 +177,42 @@ pub fn rotate_hierarchy_delta(q: [f32; 4]) -> [f32; 9] {
     ]
 }
 
+/// Precomputed sign factors `[y*z, x*z, x*y]` for [`reflect_rotation`].
+#[inline(always)]
+pub fn reflect_rotation_signs(scale: [f32; 3]) -> [f32; 3] {
+    let x = if scale[0] < 0.0 { -1.0 } else { 1.0 };
+    let y = if scale[1] < 0.0 { -1.0 } else { 1.0 };
+    let z = if scale[2] < 0.0 { -1.0 } else { 1.0 };
+    [y * z, x * z, x * y]
+}
+
+/// Applies precomputed [`reflect_rotation_signs`] bit-identically to [`reflect_rotation`].
+#[inline(always)]
+pub fn reflect_rotation_with_signs(rotation: [f32; 4], signs: [f32; 3]) -> [f32; 4] {
+    [
+        rotation[0] * signs[0],
+        rotation[1] * signs[1],
+        rotation[2] * signs[2],
+        rotation[3],
+    ]
+}
+
 /// Affine 4x4 matrix product `a * b` in the exact summation order measured for Unity 6000.0.
 #[inline]
 pub fn multiply_affine(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     #[cfg(target_arch = "aarch64")]
     {
+        use std::arch::aarch64::*;
         // SAFETY: NEON is baseline on all aarch64 targets. Uses separate vmulq + vaddq (no FMA)
-        // in the exact `((a_col1 * b1 + a_col2 * b2) + a_col0 * b0)` order for bit-exact parity.
+        // in the exact `(a_col1 * b1 + a_col2 * b2) + a_col0 * b0` order and exact row-3
+        // `[0, 0, 0, 1]` even for NaN/Inf inputs.
         unsafe {
-            use std::arch::aarch64::{vaddq_f32, vld1q_f32, vmulq_n_f32, vst1q_f32};
-            let a0 = vld1q_f32(a.as_ptr());
-            let a1 = vld1q_f32(a.as_ptr().add(4));
-            let a2 = vld1q_f32(a.as_ptr().add(8));
-            let a3 = vld1q_f32(a.as_ptr().add(12));
+            let ap = a.as_ptr();
+            let a0 = vld1q_f32(ap);
+            let a1 = vld1q_f32(ap.add(4));
+            let a2 = vld1q_f32(ap.add(8));
+            let a3 = vld1q_f32(ap.add(12));
 
-            let mut out = [0.0f32; 16];
             let c0 = vaddq_f32(
                 vaddq_f32(vmulq_n_f32(a1, b[1]), vmulq_n_f32(a2, b[2])),
                 vmulq_n_f32(a0, b[0]),
@@ -204,18 +232,16 @@ pub fn multiply_affine(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
                 ),
                 a3,
             );
-            vst1q_f32(out.as_mut_ptr(), c0);
-            vst1q_f32(out.as_mut_ptr().add(4), c1);
-            vst1q_f32(out.as_mut_ptr().add(8), c2);
-            vst1q_f32(out.as_mut_ptr().add(12), c3);
-            out[3] = 0.0;
-            out[7] = 0.0;
-            out[11] = 0.0;
-            out[15] = 1.0;
-            return out;
+
+            let mut out = [0.0f32; 16];
+            let op = out.as_mut_ptr();
+            vst1q_f32(op, vsetq_lane_f32::<3>(0.0, c0));
+            vst1q_f32(op.add(4), vsetq_lane_f32::<3>(0.0, c1));
+            vst1q_f32(op.add(8), vsetq_lane_f32::<3>(0.0, c2));
+            vst1q_f32(op.add(12), vsetq_lane_f32::<3>(1.0, c3));
+            out
         }
     }
-
     #[cfg(not(target_arch = "aarch64"))]
     {
         // Column-major index: m_{row,col} = m[col * 4 + row]

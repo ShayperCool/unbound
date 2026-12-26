@@ -1,5 +1,45 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::sync::{Mutex, OnceLock};
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FastU64Hasher(u64);
+
+impl Hasher for FastU64Hasher {
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = h.wrapping_mul(0x517c_c1b7_2722_0a95) ^ (b as u64);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        let h = self.0;
+        h ^ (h >> 32)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct FastU64BuildHasher;
+
+impl BuildHasher for FastU64BuildHasher {
+    type Hasher = FastU64Hasher;
+    #[inline(always)]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastU64Hasher(0)
+    }
+}
+
+type FastU64Map<V> = HashMap<u64, V, FastU64BuildHasher>;
+type FastU64Set = HashSet<u64, FastU64BuildHasher>;
 
 use super::dispatch::{skin_batch, skin_mesh};
 use super::types::{
@@ -73,15 +113,15 @@ impl NativeSkinOutput {
 pub(super) struct SkinStore {
     next_source_id: u64,
     pub(super) next_output_id: u64,
-    pub(super) sources: HashMap<u64, NativeSkinSource>,
-    pub(super) outputs: HashMap<u64, NativeSkinOutput>,
+    pub(super) sources: FastU64Map<NativeSkinSource>,
+    pub(super) outputs: FastU64Map<NativeSkinOutput>,
     // Reusable scratch vectors for zero-allocation steady-state batch skinning.
     scratch_jobs: Vec<NativeSkinJob>,
     scratch_terms: Vec<NativeBlendShapeTerm>,
     scratch_term_ranges: Vec<(usize, usize)>,
     scratch_bounds: Vec<NativeSkinBounds>,
     scratch_output_ids: Vec<u64>,
-    scratch_output_seen: HashSet<u64>,
+    scratch_output_seen: FastU64Set,
     scratch_out_ptrs: Vec<*mut NativeSkinBounds>,
 }
 
@@ -93,14 +133,14 @@ impl SkinStore {
         Self {
             next_source_id: 1,
             next_output_id: 1,
-            sources: HashMap::new(),
-            outputs: HashMap::new(),
+            sources: FastU64Map::default(),
+            outputs: FastU64Map::default(),
             scratch_jobs: Vec::new(),
             scratch_terms: Vec::new(),
             scratch_term_ranges: Vec::new(),
             scratch_bounds: Vec::new(),
             scratch_output_ids: Vec::new(),
-            scratch_output_seen: HashSet::new(),
+            scratch_output_seen: FastU64Set::default(),
             scratch_out_ptrs: Vec::new(),
         }
     }
@@ -649,11 +689,32 @@ pub fn with_deformed_output<R>(
 pub fn reset_retained_store() {
     let mut store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
     store.sources.clear();
+    store.sources.shrink_to_fit();
     store.outputs.clear();
+    store.outputs.shrink_to_fit();
     store.scratch_jobs.clear();
+    store.scratch_jobs.shrink_to_fit();
     store.scratch_terms.clear();
+    store.scratch_terms.shrink_to_fit();
     store.scratch_term_ranges.clear();
+    store.scratch_term_ranges.shrink_to_fit();
     store.scratch_bounds.clear();
+    store.scratch_bounds.shrink_to_fit();
     store.scratch_output_ids.clear();
+    store.scratch_output_ids.shrink_to_fit();
+    store.scratch_output_seen.clear();
+    store.scratch_output_seen.shrink_to_fit();
     store.scratch_out_ptrs.clear();
+    store.scratch_out_ptrs.shrink_to_fit();
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn retained_store_capacity_bytes() -> usize {
+    let store = skin_store().lock().unwrap_or_else(|e| e.into_inner());
+    store.sources.capacity() * std::mem::size_of::<(u64, NativeSkinSource)>()
+        + store.outputs.capacity() * std::mem::size_of::<(u64, NativeSkinOutput)>()
+        + store.scratch_jobs.capacity() * std::mem::size_of::<NativeSkinJob>()
+        + store.scratch_terms.capacity() * std::mem::size_of::<NativeBlendShapeTerm>()
+        + store.scratch_bounds.capacity() * std::mem::size_of::<NativeSkinBounds>()
 }

@@ -471,7 +471,6 @@ pub unsafe fn compact_and_reserve(
         return;
     }
 
-    let mut map = vec![-1i32; old_count];
     let mut fresh = TransformHierarchyHeader {
         count: 0,
         capacity: 0,
@@ -492,50 +491,55 @@ pub unsafe fn compact_and_reserve(
         node_flags: ptr::null_mut(),
         instance_ids: ptr::null_mut(),
     };
-    unsafe {
-        alloc_slab(&mut fresh, target_cap);
-        let mut write = 0usize;
-        for read in 0..old_count {
-            let nf = *header.node_flags.add(read);
-            if (nf & NODE_FLAG_ALIVE) == 0 {
-                continue;
+    COMPACT_MAP_SCRATCH.with(|cell| {
+        let mut map = cell.borrow_mut();
+        map.clear();
+        map.resize(old_count, -1i32);
+        unsafe {
+            alloc_slab(&mut fresh, target_cap);
+            let mut write = 0usize;
+            for read in 0..old_count {
+                let nf = *header.node_flags.add(read);
+                if (nf & NODE_FLAG_ALIVE) == 0 {
+                    continue;
+                }
+                let old_p = *header.parent_idx.add(read);
+                let new_p = if old_p >= 0 && (old_p as usize) < old_count {
+                    map[old_p as usize]
+                } else {
+                    -1
+                };
+                map[read] = write as i32;
+                *fresh.local_pos.add(write) = *header.local_pos.add(read);
+                *fresh.local_rot.add(write) = *header.local_rot.add(read);
+                *fresh.local_scale.add(write) = *header.local_scale.add(read);
+                *fresh.parent_idx.add(write) = new_p;
+                *fresh.world_pos.add(write) = *header.world_pos.add(read);
+                *fresh.world_rot.add(write) = *header.world_rot.add(read);
+                *fresh.world_lossy_scale.add(write) = *header.world_lossy_scale.add(read);
+                *fresh.local_to_world.add(write) = *header.local_to_world.add(read);
+                *fresh.versions.add(write) = *header.versions.add(read);
+                *fresh.pose_versions.add(write) = *header.pose_versions.add(read);
+                let cleaned_flags = nf & !NODE_FLAG_HAS_CHILDREN;
+                *fresh.node_flags.add(write) = cleaned_flags;
+                *fresh.instance_ids.add(write) = *header.instance_ids.add(read);
+                if new_p >= 0 {
+                    *fresh.node_flags.add(new_p as usize) |= NODE_FLAG_HAS_CHILDREN;
+                }
+                if (cleaned_flags & NODE_FLAG_IS_RECT) != 0 {
+                    fresh.flags |= HIERARCHY_FLAG_HAS_RECT;
+                }
+                write += 1;
             }
-            let old_p = *header.parent_idx.add(read);
-            let new_p = if old_p >= 0 && (old_p as usize) < old_count {
-                map[old_p as usize]
-            } else {
-                -1
-            };
-            map[read] = write as i32;
-            *fresh.local_pos.add(write) = *header.local_pos.add(read);
-            *fresh.local_rot.add(write) = *header.local_rot.add(read);
-            *fresh.local_scale.add(write) = *header.local_scale.add(read);
-            *fresh.parent_idx.add(write) = new_p;
-            *fresh.world_pos.add(write) = *header.world_pos.add(read);
-            *fresh.world_rot.add(write) = *header.world_rot.add(read);
-            *fresh.world_lossy_scale.add(write) = *header.world_lossy_scale.add(read);
-            *fresh.local_to_world.add(write) = *header.local_to_world.add(read);
-            *fresh.versions.add(write) = *header.versions.add(read);
-            *fresh.pose_versions.add(write) = *header.pose_versions.add(read);
-            let cleaned_flags = nf & !NODE_FLAG_HAS_CHILDREN;
-            *fresh.node_flags.add(write) = cleaned_flags;
-            *fresh.instance_ids.add(write) = *header.instance_ids.add(read);
-            if new_p >= 0 {
-                *fresh.node_flags.add(new_p as usize) |= NODE_FLAG_HAS_CHILDREN;
+            fresh.count = write as u32;
+            fresh.live_count = write as u32;
+            if !out_slot_map.is_null() {
+                ptr::copy_nonoverlapping(map.as_ptr(), out_slot_map, old_count);
             }
-            if (cleaned_flags & NODE_FLAG_IS_RECT) != 0 {
-                fresh.flags |= HIERARCHY_FLAG_HAS_RECT;
-            }
-            write += 1;
+            free_slab(header);
+            *header = fresh;
         }
-        fresh.count = write as u32;
-        fresh.live_count = write as u32;
-        if !out_slot_map.is_null() {
-            ptr::copy_nonoverlapping(map.as_ptr(), out_slot_map, old_count);
-        }
-        free_slab(header);
-        *header = fresh;
-    }
+    });
 }
 
 /// Resets `header` to hold a freshly rebuilt hierarchy with `capacity` slots.
@@ -558,10 +562,72 @@ pub unsafe fn reset_for_rebuild(header: &mut TransformHierarchyHeader, capacity:
     }
 }
 
+struct LocalTrsScratch {
+    epoch: u32,
+    stamp: Vec<u32>,
+    local_trs: Vec<[f32; 16]>,
+    rot_delta: Vec<[f32; 9]>,
+    scale_sign: Vec<[f32; 3]>,
+}
+
+impl LocalTrsScratch {
+    const fn new() -> Self {
+        Self {
+            epoch: 0,
+            stamp: Vec::new(),
+            local_trs: Vec::new(),
+            rot_delta: Vec::new(),
+            scale_sign: Vec::new(),
+        }
+    }
+
+    fn prepare(&mut self, count: usize) -> u32 {
+        if self.stamp.len() < count {
+            self.stamp.resize(count, 0);
+            self.local_trs.resize(count, math::MAT4_IDENTITY);
+            self.rot_delta.resize(count, [0.0; 9]);
+            self.scale_sign.resize(count, [1.0; 3]);
+        }
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.stamp.fill(0);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+}
+
 thread_local! {
     static SUBTREE_MARK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static LOCAL_TRS_SCRATCH: RefCell<Vec<[f32; 16]>> = const { RefCell::new(Vec::new()) };
-    static LOCAL_ROT_DELTA_SCRATCH: RefCell<Vec<[f32; 9]>> = const { RefCell::new(Vec::new()) };
+    static COMPACT_MAP_SCRATCH: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
+    static LOCAL_TRS_SCRATCH: RefCell<LocalTrsScratch> = const { RefCell::new(LocalTrsScratch::new()) };
+}
+
+/// Shrinks thread-local hierarchy scratch buffers on world reset.
+#[allow(dead_code)]
+pub(crate) fn shrink_thread_scratch() {
+    SUBTREE_MARK.with(|c| {
+        let mut v = c.borrow_mut();
+        v.clear();
+        v.shrink_to_fit();
+    });
+    COMPACT_MAP_SCRATCH.with(|c| {
+        let mut v = c.borrow_mut();
+        v.clear();
+        v.shrink_to_fit();
+    });
+    LOCAL_TRS_SCRATCH.with(|c| {
+        let mut s = c.borrow_mut();
+        s.epoch = 0;
+        s.stamp.clear();
+        s.stamp.shrink_to_fit();
+        s.local_trs.clear();
+        s.local_trs.shrink_to_fit();
+        s.rot_delta.clear();
+        s.rot_delta.shrink_to_fit();
+        s.scale_sign.clear();
+        s.scale_sign.shrink_to_fit();
+    });
 }
 
 /// Marks `slot` and every descendant in `header` dirty (`NODE_FLAG_WORLD_DIRTY | NODE_FLAG_HAS_CHANGED`),
@@ -735,102 +801,173 @@ unsafe fn propagate_hierarchy_locked(header: *mut TransformHierarchyHeader, meas
     let flags = unsafe { (*header).node_flags };
 
     LOCAL_TRS_SCRATCH.with(|cell| {
-        LOCAL_ROT_DELTA_SCRATCH.with(|delta_cell| {
-            let mut local_trs = cell.borrow_mut();
-            let mut rot_deltas = delta_cell.borrow_mut();
-            if local_trs.len() < count {
-                local_trs.resize(count, math::MAT4_IDENTITY);
+        let mut scratch = cell.borrow_mut();
+        let epoch = scratch.prepare(count);
+        let LocalTrsScratch {
+            stamp,
+            local_trs,
+            rot_delta,
+            scale_sign,
+            ..
+        } = &mut *scratch;
+
+        // Lazily compute `(local_trs, rot_delta, scale_sign)` only for ancestors actually visited
+        // by at least one dirty node, reusing them across all descendants while preserving exact
+        // Unity 6000.0 bottom-up multiplication order and rounding.
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        unsafe fn ensure_ancestor(
+            au: usize,
+            epoch: u32,
+            measured: bool,
+            parents: &[i32],
+            local_pos: &[[f32; 3]],
+            local_rot: &[[f32; 4]],
+            local_scale: &[[f32; 3]],
+            local_to_world: *mut [f32; 16],
+            flags: *mut u32,
+            stamp: &mut [u32],
+            local_trs: &mut [[f32; 16]],
+            rot_delta: &mut [[f32; 9]],
+            scale_sign: &mut [[f32; 3]],
+        ) {
+            if stamp[au] == epoch {
+                return;
             }
-            if rot_deltas.len() < count {
-                rot_deltas.resize(count, [0.0; 9]);
+            let anf = unsafe { *flags.add(au) };
+            let adirty = (anf & NODE_FLAG_WORLD_DIRTY) != 0;
+            if !adirty && parents[au] < 0 {
+                local_trs[au] = unsafe { *local_to_world.add(au) };
+                rot_delta[au] = math::rotate_hierarchy_delta(local_rot[au]);
+            } else {
+                let (m, rd) = math::trs_and_rot_delta(
+                    local_pos[au],
+                    local_rot[au],
+                    local_scale[au],
+                    measured,
+                );
+                local_trs[au] = m;
+                rot_delta[au] = rd;
             }
+            scale_sign[au] = math::reflect_rotation_signs(local_scale[au]);
+            stamp[au] = epoch;
+        }
 
-            for i in 0..count {
-                let nf = unsafe { *flags.add(i) };
-                if (nf & NODE_FLAG_ALIVE) == 0 {
-                    continue;
-                }
-                let p = parents[i];
-                let dirty = (nf & NODE_FLAG_WORLD_DIRTY) != 0;
-                let has_children = (nf & NODE_FLAG_HAS_CHILDREN) != 0;
+        const ALIVE_DIRTY: u32 = NODE_FLAG_ALIVE | NODE_FLAG_WORLD_DIRTY;
 
-                if dirty || has_children {
-                    if !dirty && p < 0 {
-                        local_trs[i] = unsafe { *local_to_world.add(i) };
-                        if has_children {
-                            rot_deltas[i] = math::rotate_hierarchy_delta(local_rot[i]);
-                        }
-                    } else if has_children {
-                        let (m, d) = math::trs_and_rot_delta(
-                            local_pos[i],
-                            local_rot[i],
-                            local_scale[i],
-                            measured,
-                        );
-                        local_trs[i] = m;
-                        rot_deltas[i] = d;
-                    } else {
-                        local_trs[i] =
-                            math::trs(local_pos[i], local_rot[i], local_scale[i], measured);
-                    }
-                }
+        for i in 0..count {
+            let nf = unsafe { *flags.add(i) };
+            if (nf & ALIVE_DIRTY) != ALIVE_DIRTY {
+                continue;
+            }
+            let p = parents[i];
+            let has_children = (nf & NODE_FLAG_HAS_CHILDREN) != 0;
 
-                if !dirty {
-                    continue;
-                }
+            let local_mat = if has_children {
+                let (m, rd) =
+                    math::trs_and_rot_delta(local_pos[i], local_rot[i], local_scale[i], measured);
+                local_trs[i] = m;
+                rot_delta[i] = rd;
+                scale_sign[i] = math::reflect_rotation_signs(local_scale[i]);
+                stamp[i] = epoch;
+                m
+            } else {
+                math::trs(local_pos[i], local_rot[i], local_scale[i], measured)
+            };
 
-                let (mat, rot, pos) = if p < 0 {
-                    (local_trs[i], local_rot[i], local_pos[i])
-                } else {
-                    let pu = p as usize;
-                    let gp = parents[pu];
-                    if gp < 0 {
-                        (
-                            math::multiply_affine(&local_trs[pu], &local_trs[i]),
-                            math::multiply_hierarchy_rotation(
-                                local_rot[pu],
-                                math::reflect_rotation(local_rot[i], local_scale[pu]),
-                            ),
-                            math::transform_local_point_with_delta(
-                                local_pos[pu],
-                                &rot_deltas[pu],
-                                local_scale[pu],
-                                local_pos[i],
-                            ),
-                        )
-                    } else {
-                        let mut mat = local_trs[i];
-                        let mut rot = local_rot[i];
-                        let mut pos = local_pos[i];
-                        let mut anc = p;
-                        while anc >= 0 {
-                            let au = anc as usize;
-                            mat = math::multiply_affine(&local_trs[au], &mat);
-                            rot = math::multiply_hierarchy_rotation(
-                                local_rot[au],
-                                math::reflect_rotation(rot, local_scale[au]),
-                            );
-                            pos = math::transform_local_point_with_delta(
-                                local_pos[au],
-                                &rot_deltas[au],
-                                local_scale[au],
-                                pos,
-                            );
-                            anc = parents[au];
-                        }
-                        (mat, rot, pos)
-                    }
-                };
-
+            let (mat, rot, pos) = if p < 0 {
+                (local_mat, local_rot[i], local_pos[i])
+            } else {
+                let pu = p as usize;
                 unsafe {
-                    *local_to_world.add(i) = mat;
-                    *world_rot.add(i) = rot;
-                    *world_pos.add(i) = pos;
-                    *world_lossy_scale.add(i) = math::lossy_scale_from_world(rot, &mat);
-                    *flags.add(i) = nf & !NODE_FLAG_WORLD_DIRTY;
+                    ensure_ancestor(
+                        pu,
+                        epoch,
+                        measured,
+                        parents,
+                        local_pos,
+                        local_rot,
+                        local_scale,
+                        local_to_world,
+                        flags,
+                        stamp,
+                        local_trs,
+                        rot_delta,
+                        scale_sign,
+                    );
                 }
+                let gp = parents[pu];
+                if gp < 0 {
+                    (
+                        math::multiply_affine(&local_trs[pu], &local_mat),
+                        math::multiply_hierarchy_rotation(
+                            local_rot[pu],
+                            math::reflect_rotation_with_signs(local_rot[i], scale_sign[pu]),
+                        ),
+                        math::transform_local_point_with_delta(
+                            local_pos[pu],
+                            &rot_delta[pu],
+                            local_scale[pu],
+                            local_pos[i],
+                        ),
+                    )
+                } else {
+                    let mut mat = math::multiply_affine(&local_trs[pu], &local_mat);
+                    let mut rot = math::multiply_hierarchy_rotation(
+                        local_rot[pu],
+                        math::reflect_rotation_with_signs(local_rot[i], scale_sign[pu]),
+                    );
+                    let mut pos = math::transform_local_point_with_delta(
+                        local_pos[pu],
+                        &rot_delta[pu],
+                        local_scale[pu],
+                        local_pos[i],
+                    );
+                    let mut anc = gp;
+                    while anc >= 0 {
+                        let au = anc as usize;
+                        unsafe {
+                            ensure_ancestor(
+                                au,
+                                epoch,
+                                measured,
+                                parents,
+                                local_pos,
+                                local_rot,
+                                local_scale,
+                                local_to_world,
+                                flags,
+                                stamp,
+                                local_trs,
+                                rot_delta,
+                                scale_sign,
+                            );
+                        }
+                        mat = math::multiply_affine(&local_trs[au], &mat);
+                        rot = math::multiply_hierarchy_rotation(
+                            local_rot[au],
+                            math::reflect_rotation_with_signs(rot, scale_sign[au]),
+                        );
+                        pos = math::transform_local_point_with_delta(
+                            local_pos[au],
+                            &rot_delta[au],
+                            local_scale[au],
+                            pos,
+                        );
+                        anc = parents[au];
+                    }
+                    (mat, rot, pos)
+                }
+            };
+
+            unsafe {
+                *local_to_world.add(i) = mat;
+                *world_rot.add(i) = rot;
+                *world_pos.add(i) = pos;
+                *world_lossy_scale.add(i) = math::lossy_scale_from_world(rot, &mat);
+                *flags.add(i) = nf & !NODE_FLAG_WORLD_DIRTY;
             }
-        });
+        }
     });
 }
 
