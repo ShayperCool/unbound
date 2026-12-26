@@ -14,10 +14,68 @@ namespace Unbound.Runtime
     // passes read with SHADOWS_SCREEN.
     internal static partial class FrameBuilder
     {
-        static readonly List<DrawItem> s_Casters = new List<DrawItem>();
+        struct ResolvedCaster
+        {
+            internal Material Material;
+            internal ulong MaterialHandle;
+            internal int Pass;
+            internal bool TwoSided;
+            internal bool TrustsBounds;
+            internal Bounds CullBounds;
+        }
+
+        sealed class ShadowCameraState
+        {
+            internal List<DrawItem> Casters;
+            internal List<ResolvedCaster> ResolvedCasters;
+            internal List<RenderTexture> ShadowTemporaries;
+            internal Dictionary<Light, LightShadow> LightShadows;
+            internal RenderTexture CameraDepth;
+            internal RenderTexture CameraDepthNormals;
+            internal RenderTexture CameraResolvedDepth;
+            internal RenderTexture CameraReflections;
+            internal RenderTexture CameraMotionVectors;
+            internal RenderTexture GBuffer0, GBuffer1, GBuffer2, GBuffer3, GBuffer4;
+            internal ulong CameraDepthBuffer;
+            internal bool DepthNormalsDrawn;
+            internal bool ScreenShadows;
+            internal RenderTexture ScreenShadowMask;
+
+            internal void ClearReferences()
+            {
+                Casters = null;
+                ResolvedCasters = null;
+                ShadowTemporaries = null;
+                LightShadows = null;
+                CameraDepth = null;
+                CameraDepthNormals = null;
+                CameraResolvedDepth = null;
+                CameraReflections = null;
+                CameraMotionVectors = null;
+                GBuffer0 = GBuffer1 = GBuffer2 = GBuffer3 = GBuffer4 = null;
+                CameraDepthBuffer = 0;
+                DepthNormalsDrawn = false;
+                ScreenShadows = false;
+                ScreenShadowMask = null;
+            }
+        }
+
+        static List<DrawItem> s_Casters = new List<DrawItem>();
+        static List<ResolvedCaster> s_ResolvedCasters = new List<ResolvedCaster>();
         static readonly Func<ShaderPassInfo, bool> s_HasShadowCaster = info => info.ShadowCasterPass >= 0;
-        static readonly List<RenderTexture> s_ShadowTemporaries = new List<RenderTexture>();
+        static List<RenderTexture> s_ShadowTemporaries = new List<RenderTexture>();
+        static readonly Stack<ShadowCameraState> s_ShadowStatePool = new Stack<ShadowCameraState>(4);
+        static readonly Stack<List<DrawItem>> s_CasterListPool = new Stack<List<DrawItem>>(4);
+        static readonly Stack<List<ResolvedCaster>> s_ResolvedCasterListPool = new Stack<List<ResolvedCaster>>(4);
+        static readonly Stack<List<RenderTexture>> s_ShadowTempListPool = new Stack<List<RenderTexture>>(4);
+        static readonly Stack<Dictionary<Light, LightShadow>> s_LightShadowDictPool = new Stack<Dictionary<Light, LightShadow>>(4);
+        static int s_ShadowScopeDepth;
         static Material s_Collector, s_OwnCollector;
+        static Shader s_LastCollectorShader;
+        static Unbound.Runtime.ShaderDeclarations s_LastCollectorDecls;
+        static int s_LastCollectorPassGen = -1;
+        static int s_LastCollectorHardPass;
+        static int s_LastCollectorSoftPass;
         static Mesh s_CollectorQuad;
         /// <summary>The camera being drawn has main directional light shadows bound for
         /// <c>SHADOWS_SCREEN</c> (either a screen-space mask or a direct shadow map).</summary>
@@ -27,10 +85,111 @@ namespace Unbound.Runtime
         /// light pass's _ShadowMapTexture), or the single-cascade depth map directly when
         /// <c>UNITY_NO_SCREENSPACE_SHADOWS</c> is active in forward rendering.</summary>
         static RenderTexture s_ScreenShadowMask;
-        static readonly Dictionary<int, object> s_CollectorProperties = new Dictionary<int, object>();
+        static readonly DrawPropertyBuffer s_CollectorProperties = new DrawPropertyBuffer(4);
         static readonly float[] s_WorldToShadow = new float[64];
         static readonly float[] s_SplitSpheres = new float[16];
         static readonly float[] s_ShadowOffsets = new float[16];
+        static readonly int s_LightShadowBiasId = Shader.PropertyToID("unity_LightShadowBias");
+        static readonly int s_CameraDepthTextureId = Shader.PropertyToID("_CameraDepthTexture");
+        static readonly int s_ShadowFadeCenterAndTypeId = Shader.PropertyToID("unity_ShadowFadeCenterAndType");
+        static readonly int s_ShadowSplitSpheresId = Shader.PropertyToID("unity_ShadowSplitSpheres");
+        static readonly int s_ShadowSplitSqRadiiId = Shader.PropertyToID("unity_ShadowSplitSqRadii");
+        static readonly int s_LightSplitsNearId = Shader.PropertyToID("_LightSplitsNear");
+        static readonly int s_LightSplitsFarId = Shader.PropertyToID("_LightSplitsFar");
+
+        /// <summary>Isolates per-camera shadow temporaries, casters, light shadows, and camera
+        /// texture slots across nested <see cref="Camera.Render"/> calls with zero overhead on the
+        /// common non-nested path.</summary>
+        static ShadowCameraState PushShadowCameraState()
+        {
+            if (s_ShadowScopeDepth++ == 0) return null;
+            var saved = s_ShadowStatePool.Count > 0 ? s_ShadowStatePool.Pop() : new ShadowCameraState();
+            saved.Casters = s_Casters;
+            saved.ResolvedCasters = s_ResolvedCasters;
+            saved.ShadowTemporaries = s_ShadowTemporaries;
+            saved.LightShadows = s_LightShadows;
+            saved.CameraDepth = s_CameraDepth;
+            saved.CameraDepthNormals = s_CameraDepthNormals;
+            saved.CameraResolvedDepth = s_CameraResolvedDepth;
+            saved.CameraReflections = s_CameraReflections;
+            saved.CameraMotionVectors = s_CameraMotionVectors;
+            saved.GBuffer0 = s_GBuffer0;
+            saved.GBuffer1 = s_GBuffer1;
+            saved.GBuffer2 = s_GBuffer2;
+            saved.GBuffer3 = s_GBuffer3;
+            saved.GBuffer4 = s_GBuffer4;
+            saved.CameraDepthBuffer = s_CameraDepthBuffer;
+            saved.DepthNormalsDrawn = s_DepthNormalsDrawn;
+            saved.ScreenShadows = s_ScreenShadows;
+            saved.ScreenShadowMask = s_ScreenShadowMask;
+
+            s_Casters = s_CasterListPool.Count > 0 ? s_CasterListPool.Pop() : new List<DrawItem>();
+            s_ResolvedCasters = s_ResolvedCasterListPool.Count > 0 ? s_ResolvedCasterListPool.Pop() : new List<ResolvedCaster>();
+            s_ShadowTemporaries = s_ShadowTempListPool.Count > 0 ? s_ShadowTempListPool.Pop() : new List<RenderTexture>();
+            s_LightShadows = s_LightShadowDictPool.Count > 0 ? s_LightShadowDictPool.Pop() : new Dictionary<Light, LightShadow>();
+            s_CameraDepth = null;
+            s_CameraDepthNormals = null;
+            s_CameraResolvedDepth = null;
+            s_CameraReflections = null;
+            s_CameraMotionVectors = null;
+            s_GBuffer0 = s_GBuffer1 = s_GBuffer2 = s_GBuffer3 = s_GBuffer4 = null;
+            s_CameraDepthBuffer = 0;
+            s_DepthNormalsDrawn = false;
+            s_ScreenShadows = false;
+            s_ScreenShadowMask = null;
+            return saved;
+        }
+
+        static void PopShadowCameraState(ShadowCameraState saved)
+        {
+            s_ShadowScopeDepth = Math.Max(0, s_ShadowScopeDepth - 1);
+            if (saved == null) return;
+            s_Casters.Clear();
+            if (s_CasterListPool.Count < 8) s_CasterListPool.Push(s_Casters);
+            s_ResolvedCasters.Clear();
+            if (s_ResolvedCasterListPool.Count < 8) s_ResolvedCasterListPool.Push(s_ResolvedCasters);
+            s_ShadowTemporaries.Clear();
+            if (s_ShadowTempListPool.Count < 8) s_ShadowTempListPool.Push(s_ShadowTemporaries);
+            ClearLightShadows();
+            if (s_LightShadowDictPool.Count < 8) s_LightShadowDictPool.Push(s_LightShadows);
+
+            s_Casters = saved.Casters;
+            s_ResolvedCasters = saved.ResolvedCasters;
+            s_ShadowTemporaries = saved.ShadowTemporaries;
+            s_LightShadows = saved.LightShadows;
+            s_CameraDepth = saved.CameraDepth;
+            s_CameraDepthNormals = saved.CameraDepthNormals;
+            s_CameraResolvedDepth = saved.CameraResolvedDepth;
+            s_CameraReflections = saved.CameraReflections;
+            s_CameraMotionVectors = saved.CameraMotionVectors;
+            s_GBuffer0 = saved.GBuffer0;
+            s_GBuffer1 = saved.GBuffer1;
+            s_GBuffer2 = saved.GBuffer2;
+            s_GBuffer3 = saved.GBuffer3;
+            s_GBuffer4 = saved.GBuffer4;
+            s_CameraDepthBuffer = saved.CameraDepthBuffer;
+            s_DepthNormalsDrawn = saved.DepthNormalsDrawn;
+            s_ScreenShadows = saved.ScreenShadows;
+            s_ScreenShadowMask = saved.ScreenShadowMask;
+            saved.ClearReferences();
+            if (s_ShadowStatePool.Count < 8) s_ShadowStatePool.Push(saved);
+        }
+
+        internal static void ClearShadowCachesForDomainReload()
+        {
+            s_ResolvedCasters.Clear();
+            s_CollectorProperties.Clear();
+            s_LastCollectorShader = null;
+            s_LastCollectorDecls = null;
+            s_LastCollectorPassGen = -1;
+            s_ShadowStatePool.Clear();
+            s_CasterListPool.Clear();
+            s_ResolvedCasterListPool.Clear();
+            s_ShadowTempListPool.Clear();
+            s_LightShadowDictPool.Clear();
+            s_LightBufferListPool.Clear();
+            s_ShadowScopeDepth = 0;
+        }
 
         /// <summary>A light's shadow map size, as the built-in pipeline picks it: the light's pixel
         /// size (the larger side of what it reaches on screen) times the quality's multiplier (Very
@@ -66,13 +225,13 @@ namespace Unbound.Runtime
             {
                 s_ScreenShadows = false;
                 s_ScreenShadowMask = null;
-                GfxStream.GlobalVector("_WorldSpaceLightPos0", LightingGlobals.SceneHeadlightLightPos);
+                GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, LightingGlobals.SceneHeadlightLightPos);
                 return;
             }
             bool collectScreenSpace = deferred || GraphicsSettings.UsesScreenSpaceShadows;
             RenderAdditionalShadows(camera, context, width, height, collectScreenSpace);
             RenderMainLightShadows(camera, context, width, height, collectScreenSpace);
-            GfxStream.GlobalVector("_WorldSpaceLightPos0", LightingGlobals.MainLightPosition(LightingGlobals.MainLightOf()));
+            GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, LightingGlobals.MainLightPosition(LightingGlobals.MainLightOf()));
         }
 
         /// <summary>Draws the main light's shadows for a camera (either into its screen-space mask
@@ -88,7 +247,7 @@ namespace Unbound.Runtime
             if (GraphicsSettings.ScreenShadowsDisabled()) return false;
             var shadow = RenderDirectionalShadow(light, camera, context, width, height, collectScreenSpace, out _);
             if (shadow == null) return false;
-            GfxStream.GlobalTexture("_ShadowMapTexture", TextureHandles.Of(shadow));
+            GfxStream.GlobalTexture(s_ShadowMapTextureId, TextureHandles.Of(shadow));
             s_ScreenShadows = true;
             s_ScreenShadowMask = shadow;
             return true;
@@ -101,29 +260,59 @@ namespace Unbound.Runtime
         {
             if (s_CameraDepth != null) return s_CameraDepth;
             s_CameraDepth = Temporary(new RenderTextureDescriptor(width, height, GraphicsFormat.None, GraphicsFormat.D24_UNorm_S8_UInt));
-            s_CameraDepth.filterMode = FilterMode.Point;
+            if (s_CameraDepth.filterMode != FilterMode.Point) s_CameraDepth.filterMode = FilterMode.Point;
             camera ??= context.Camera;
             SetupCamera(TextureHandles.Of(s_CameraDepth), new Rect(0, 0, width, height), CameraClearFlags.Depth, Color.black, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
             RunEvent(camera, CameraEvent.BeforeDepthTexture, s_CameraDepth);
             GfxStream.Keyword("SHADOWS_DEPTH", true);
-            GfxStream.GlobalVector("unity_LightShadowBias", Vector4.zero);
+            GfxStream.GlobalVector(s_LightShadowBiasId, Vector4.zero);
             var items = CollectionsMarshal.AsSpan(s_Items);
+            Material lastSourceMat = null;
+            Material lastDrawnMat = null;
+            ulong lastDrawnHandle = 0;
+            int lastPass = -1;
+            bool lastHasPass = false;
             for (int i = 0; i < items.Length; i++)
             {
                 ref readonly var item = ref items[i];
                 if (item.Queue > 2500 || !IsLit(item)) continue;
-                if (!ShadowCaster(item.Material, out var material, out int pass)) continue;
-                if (ReferenceEquals(material, item.Material))
-                    EmitDraw(in item, material.Sync(), pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                var srcMat = item.Material;
+                Material material;
+                ulong matHandle;
+                int pass;
+                if (ReferenceEquals(srcMat, lastSourceMat))
+                {
+                    if (!lastHasPass) continue;
+                    material = lastDrawnMat;
+                    matHandle = lastDrawnHandle;
+                    pass = lastPass;
+                }
+                else
+                {
+                    lastSourceMat = srcMat;
+                    lastHasPass = ShadowCaster(srcMat, out material, out pass);
+                    if (!lastHasPass)
+                    {
+                        lastDrawnMat = null;
+                        lastDrawnHandle = 0;
+                        lastPass = -1;
+                        continue;
+                    }
+                    lastDrawnMat = material;
+                    lastDrawnHandle = matHandle = material.Sync();
+                    lastPass = pass;
+                }
+                if (ReferenceEquals(material, srcMat))
+                    EmitDraw(in item, matHandle, pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 else
                 {
                     var draw = item;
                     draw.Material = material;
-                    EmitDraw(in draw, material.Sync(), pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    EmitDraw(in draw, matHandle, pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
                 }
             }
             GfxStream.Keyword("SHADOWS_DEPTH", false);
-            GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(s_CameraDepth));
+            GfxStream.GlobalTexture(s_CameraDepthTextureId, TextureHandles.Of(s_CameraDepth));
             RunEvent(camera, CameraEvent.AfterDepthTexture, s_CameraDepth);
             return s_CameraDepth;
         }
@@ -194,15 +383,35 @@ namespace Unbound.Runtime
         static int CollectorPass(Shader shader, bool soft)
         {
             var declarations = Unbound.Runtime.ShaderDeclarations.Of(shader);
-            if (!declarations.SubShadersKnown) return 0;
-            string filter = soft ? "PCF_SOFT" : "HardShadow";
-            int pass = 0;
-            foreach (var sub in declarations.SubShaders)
+            int passGen = ShaderPassInfo.s_Generation;
+            if (ReferenceEquals(s_LastCollectorShader, shader)
+                && ReferenceEquals(s_LastCollectorDecls, declarations)
+                && s_LastCollectorPassGen == passGen)
             {
-                if (sub.Tags.TryGetValue("ShadowmapFilter", out var tag) && tag == filter) return pass;
-                pass += sub.Passes.Count;
+                return soft ? s_LastCollectorSoftPass : s_LastCollectorHardPass;
             }
-            return 0;
+            int hardPass = 0, softPass = 0;
+            bool foundHard = false, foundSoft = false;
+            if (declarations.SubShadersKnown)
+            {
+                int pass = 0;
+                foreach (var sub in declarations.SubShaders)
+                {
+                    if (sub.Tags.TryGetValue("ShadowmapFilter", out var tag))
+                    {
+                        if (!foundHard && tag == "HardShadow") { hardPass = pass; foundHard = true; }
+                        else if (!foundSoft && tag == "PCF_SOFT") { softPass = pass; foundSoft = true; }
+                        if (foundHard && foundSoft) break;
+                    }
+                    pass += sub.Passes.Count;
+                }
+            }
+            s_LastCollectorShader = shader;
+            s_LastCollectorDecls = declarations;
+            s_LastCollectorPassGen = passGen;
+            s_LastCollectorHardPass = hardPass;
+            s_LastCollectorSoftPass = softPass;
+            return soft ? softPass : hardPass;
         }
 
         /// <summary>A directional light's shadows: either collected into a screen-space mask (when
@@ -303,8 +512,8 @@ namespace Unbound.Runtime
                 // The bias in clip-space depth: twice the bias over the depth range on OpenGL
                 // Core, scaled by the device's clip depth (Vulkan: half of it, negated).
                 float clipBias = light.shadowBias * 2f / range * Unbound.Runtime.GraphicsDeviceProfile.Current.ClipDepthSlope;
-                GfxStream.GlobalVector("unity_LightShadowBias", new Vector4(clipBias, 1f, normalBias, 0f));
-                GfxStream.GlobalVector("_WorldSpaceLightPos0", new Vector4(-forward.x, -forward.y, -forward.z, 0f));
+                GfxStream.GlobalVector(s_LightShadowBiasId, new Vector4(clipBias, 1f, normalBias, 0f));
+                GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, new Vector4(-forward.x, -forward.y, -forward.z, 0f));
                 var split = default(ShadowSplitData);
                 if (Compat.RenderingMeasured)
                     CullingResults.CasterCullingPlanes(ref parameters, context.Position, context.NearClip, cullingNear, sphere, forward, ref split);
@@ -329,10 +538,10 @@ namespace Unbound.Runtime
             GfxStream.DepthBias(0f, 0f);
             RunLightEvent(camera, light, LightEvent.AfterShadowMap, shadowMap);
 
-            GfxStream.GlobalArray("unity_WorldToShadow", 16, s_WorldToShadow);
+            GfxStream.GlobalArray(s_WorldToShadowId, 16, s_WorldToShadow);
             // Strength, far over distance, and the fade from half to 0.7 of the distance away from
             // a center 0.3 of the distance along the view (measured).
-            GfxStream.GlobalVector("_LightShadowData", LightShadowData(light, context));
+            GfxStream.GlobalVector(s_LightShadowDataId, LightShadowData(light, context));
             SetShadowFade(context);
 
             if (!collectScreenSpace)
@@ -342,19 +551,19 @@ namespace Unbound.Runtime
                 s_ShadowOffsets[4] = hx; s_ShadowOffsets[5] = -hy; s_ShadowOffsets[6] = 0f; s_ShadowOffsets[7] = 0f;
                 s_ShadowOffsets[8] = -hx; s_ShadowOffsets[9] = hy; s_ShadowOffsets[10] = 0f; s_ShadowOffsets[11] = 0f;
                 s_ShadowOffsets[12] = hx; s_ShadowOffsets[13] = hy; s_ShadowOffsets[14] = 0f; s_ShadowOffsets[15] = 0f;
-                GfxStream.GlobalArray("_ShadowOffsets", 4, s_ShadowOffsets);
+                GfxStream.GlobalArray(s_ShadowOffsetsId, 4, s_ShadowOffsets);
                 return shadowMap;
             }
 
             // Collect into the screen-space mask.
             var mask = Temporary(new RenderTextureDescriptor(width, height, RenderTextureFormat.ARGB32, 0) { sRGB = false });
             SetupCamera(TextureHandles.Of(mask), new Rect(0, 0, width, height), CameraClearFlags.SolidColor, Color.white, context.View, context.Projection, Camera.CubeFaceInvertFlag(camera, context.View), clipContext: context);
-            GfxStream.GlobalTexture("_CameraDepthTexture", TextureHandles.Of(depth));
-            GfxStream.GlobalTexture("_ShadowMapTexture", shadowTarget);
-            GfxStream.GlobalArray("unity_ShadowSplitSpheres", 4, s_SplitSpheres);
-            GfxStream.GlobalVector("unity_ShadowSplitSqRadii", radii);
-            GfxStream.GlobalVector("_LightSplitsNear", splitsNear);
-            GfxStream.GlobalVector("_LightSplitsFar", splitsFar);
+            GfxStream.GlobalTexture(s_CameraDepthTextureId, TextureHandles.Of(depth));
+            GfxStream.GlobalTexture(s_ShadowMapTextureId, shadowTarget);
+            GfxStream.GlobalArray(s_ShadowSplitSpheresId, 4, s_SplitSpheres);
+            GfxStream.GlobalVector(s_ShadowSplitSqRadiiId, radii);
+            GfxStream.GlobalVector(s_LightSplitsNearId, splitsNear);
+            GfxStream.GlobalVector(s_LightSplitsFarId, splitsFar);
             bool spheresFit = QualitySettings.shadowProjection == ShadowProjection.StableFit;
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", spheresFit);
             GfxStream.Keyword("SHADOWS_SINGLE_CASCADE", cascades == 1);
@@ -362,9 +571,10 @@ namespace Unbound.Runtime
             var quad = CollectorQuad(context);
             var model = (context.Projection * context.View).inverseDoublePrecision;
             // Its shader declares _ShadowMapTexture, so the map is the draw's, not a global.
-            s_CollectorProperties[s_ShadowMapTextureId] = shadowMap;
+            s_CollectorProperties.Clear();
+            s_CollectorProperties.SetTexture(s_ShadowMapTextureId, shadowMap);
             Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
-            GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, properties: s_CollectorProperties);
+            GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, typedProperties: s_CollectorProperties);
             s_CollectorProperties.Clear();
             RunLightEvent(camera, light, LightEvent.AfterScreenspaceMask, mask);
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", false);
@@ -589,6 +799,7 @@ namespace Unbound.Runtime
         internal static void CollectCasters(Light light, CameraContext context)
         {
             s_Casters.Clear();
+            s_ResolvedCasters.Clear();
             using var stripShadows = new StripShadowScope(context, true, light);
             var camDistances = Compat.RenderingMeasured ? context.LayerCullDistanceSpan : ReadOnlySpan<float>.Empty;
             bool spherical = Compat.RenderingMeasured && context.LayerCullSpherical;
@@ -720,7 +931,78 @@ namespace Unbound.Runtime
                     continue;
                 s_Casters.Add(item);
             }
-            for (int i = 0; i < s_Casters.Count; i++) s_Casters[i].Material.Sync(profileDraw: false);
+            // Pre-resolve ShadowCaster material/pass/handle and culling bounds once per light so
+            // multi-cascade directional (up to 4x) and point-cube (6x) passes avoid redundant
+            // ShaderPassInfo scans, Material.Sync calls, and CullingBounds recomputations.
+            int casterCount = s_Casters.Count;
+            if (casterCount > 0)
+            {
+                if (s_ResolvedCasters.Capacity < casterCount) s_ResolvedCasters.Capacity = casterCount;
+                var casterSpan = CollectionsMarshal.AsSpan(s_Casters);
+                Material lastSrcMat = null;
+                Material lastDrawnMat = null;
+                ulong lastMatHandle = 0;
+                int lastPass = -1;
+                bool lastHasPass = false;
+                for (int i = 0; i < casterCount; i++)
+                {
+                    ref readonly var source = ref casterSpan[i];
+                    var srcMat = source.Material;
+                    Material drawnMat;
+                    ulong matHandle;
+                    int pass;
+                    if (ReferenceEquals(srcMat, lastSrcMat))
+                    {
+                        drawnMat = lastDrawnMat;
+                        matHandle = lastMatHandle;
+                        pass = lastPass;
+                    }
+                    else
+                    {
+                        lastSrcMat = srcMat;
+                        // Preserve Sync of the original material even if it lacks a ShadowCaster pass.
+                        ulong srcHandle = srcMat.Sync(profileDraw: false);
+                        lastHasPass = ShadowCaster(srcMat, out drawnMat, out pass);
+                        if (lastHasPass)
+                        {
+                            matHandle = ReferenceEquals(drawnMat, srcMat) ? srcHandle : drawnMat.Sync(profileDraw: false);
+                            lastDrawnMat = drawnMat;
+                            lastMatHandle = matHandle;
+                            lastPass = pass;
+                        }
+                        else
+                        {
+                            drawnMat = null;
+                            matHandle = 0;
+                            pass = -1;
+                            lastDrawnMat = null;
+                            lastMatHandle = 0;
+                            lastPass = -1;
+                        }
+                    }
+                    bool trustsBounds;
+                    Bounds cullBounds;
+                    if (source.Renderer != null)
+                    {
+                        trustsBounds = Culler.TrustsBounds(source.Renderer);
+                        cullBounds = trustsBounds ? source.Renderer.CullingBounds : default;
+                    }
+                    else
+                    {
+                        trustsBounds = true;
+                        cullBounds = source.CullBounds;
+                    }
+                    s_ResolvedCasters.Add(new ResolvedCaster
+                    {
+                        Material = drawnMat,
+                        MaterialHandle = matHandle,
+                        Pass = pass,
+                        TwoSided = CastingOf(in source) == ShadowCastingMode.TwoSided,
+                        TrustsBounds = trustsBounds,
+                        CullBounds = cullBounds,
+                    });
+                }
+            }
         }
 
         internal static List<DrawItem> CollectedCastersForTests => s_Casters;
@@ -759,10 +1041,37 @@ namespace Unbound.Runtime
         {
             bool twoSided = false;
             var casters = CollectionsMarshal.AsSpan(s_Casters);
+            bool hasPlanes = split.cullingPlaneCount > 0;
+            if (s_ResolvedCasters.Count == casters.Length)
+            {
+                var resolved = CollectionsMarshal.AsSpan(s_ResolvedCasters);
+                for (int i = 0; i < casters.Length; i++)
+                {
+                    ref readonly var rc = ref resolved[i];
+                    if (rc.Pass < 0) continue;
+                    if (hasPlanes && rc.TrustsBounds && !ShadowCasterCulling.InsidePlanes(rc.CullBounds, split)) continue;
+                    ref readonly var source = ref casters[i];
+                    if (rc.TwoSided != twoSided)
+                    {
+                        twoSided = rc.TwoSided;
+                        GfxStream.CullOverride(twoSided ? CullMode.Off : (CullMode?)null);
+                    }
+                    if (ReferenceEquals(rc.Material, source.Material))
+                        EmitDraw(in source, rc.MaterialHandle, rc.Pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    else
+                    {
+                        var item = source;
+                        item.Material = rc.Material;
+                        EmitDraw(in item, rc.MaterialHandle, rc.Pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    }
+                }
+                if (twoSided) GfxStream.CullOverride(null);
+                return;
+            }
             for (int i = 0; i < casters.Length; i++)
             {
                 ref readonly var source = ref casters[i];
-                if (!BuiltinSeesShadowSplit(in source, split)) continue;
+                if (hasPlanes && !BuiltinSeesShadowSplit(in source, split)) continue;
                 if (!ShadowCaster(source.Material, out var material, out int pass)) continue;
                 bool both = CastingOf(in source) == ShadowCastingMode.TwoSided;
                 if (both != twoSided)
@@ -795,7 +1104,7 @@ namespace Unbound.Runtime
         {
             float distance = Mathf.Min(QualitySettings.shadowDistance, context.FarClip);
             var fadeCenter = context.Position + context.Forward * (0.3f * distance);
-            GfxStream.GlobalVector("unity_ShadowFadeCenterAndType", new Vector4(fadeCenter.x, fadeCenter.y, fadeCenter.z, 1f));
+            GfxStream.GlobalVector(s_ShadowFadeCenterAndTypeId, new Vector4(fadeCenter.x, fadeCenter.y, fadeCenter.z, 1f));
         }
 
         /// <summary>A spot, point, or additional directional light's shadow, for its ForwardAdd draws.</summary>
@@ -826,7 +1135,7 @@ namespace Unbound.Runtime
             }
         }
 
-        static readonly Dictionary<Light, LightShadow> s_LightShadows = new Dictionary<Light, LightShadow>();
+        static Dictionary<Light, LightShadow> s_LightShadows = new Dictionary<Light, LightShadow>();
         static readonly Stack<LightShadow> s_LightShadowPool = new Stack<LightShadow>();
 
         static LightShadow RentLightShadow() => s_LightShadowPool.Count > 0 ? s_LightShadowPool.Pop() : new LightShadow();
@@ -904,12 +1213,14 @@ namespace Unbound.Runtime
             float near = Mathf.Clamp(light.shadowNearPlane, 1e-3f, range * 0.5f);
             // The light's pixel size: its cone's outline on screen.
             float tan = Mathf.Tan(light.spotAngle * 0.5f * Mathf.Deg2Rad);
-            var points = new Vector3[17];
-            points[0] = t.position;
+            Span<Vector3> points = stackalloc Vector3[17];
+            var origin = t.position;
+            var rot = t.rotation;
+            points[0] = origin;
             for (int i = 0; i < 16; i++)
             {
                 float a = i * Mathf.PI / 8f;
-                points[i + 1] = t.position + t.rotation * new Vector3(Mathf.Cos(a) * tan * range, Mathf.Sin(a) * tan * range, range);
+                points[i + 1] = origin + rot * new Vector3(Mathf.Cos(a) * tan * range, Mathf.Sin(a) * tan * range, range);
             }
             int size = ShadowMapSize(light, PixelSize(context, width, height, points));
             var map = Temporary(new RenderTextureDescriptor(size, size, GraphicsFormat.None, BuiltinShadowDepthFormat) { shadowSamplingMode = ShadowSamplingMode.CompareDepths });
@@ -927,9 +1238,8 @@ namespace Unbound.Runtime
             // Twice the bias in clip-space depth, scaled by the device's clip depth as a
             // directional light's, no normal offset (measured, shadow_globals_spot_*).
             float spotBias = 2f * light.shadowBias * Unbound.Runtime.GraphicsDeviceProfile.Current.ClipDepthSlope;
-            GfxStream.GlobalVector("unity_LightShadowBias", new Vector4(spotBias, 0f, 0f, 0f));
-            var p = t.position;
-            GfxStream.GlobalVector("_WorldSpaceLightPos0", new Vector4(p.x, p.y, p.z, 1f));
+            GfxStream.GlobalVector(s_LightShadowBiasId, new Vector4(spotBias, 0f, 0f, 0f));
+            GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, new Vector4(origin.x, origin.y, origin.z, 1f));
             DrawCasters();
             RunLightEvent(camera, light, LightEvent.AfterShadowMapPass, map, ShadowMapPass.Spotlight);
             GfxStream.Keyword("SHADOWS_DEPTH", false);
@@ -966,7 +1276,7 @@ namespace Unbound.Runtime
             var p = light.transform.position;
             float range = Mathf.Max(light.range, 1e-3f);
             // The light's pixel size: its sphere's bounds on screen.
-            var points = new Vector3[8];
+            Span<Vector3> points = stackalloc Vector3[8];
             for (int i = 0; i < 8; i++)
                 points[i] = p + new Vector3((i & 1) != 0 ? range : -range, (i & 2) != 0 ? range : -range, (i & 4) != 0 ? range : -range);
             int size = ShadowMapSize(light, PixelSize(context, width, height, points));
@@ -987,9 +1297,9 @@ namespace Unbound.Runtime
             // Twice the bias, a world distance the built-in shaders do not read for depth cube
             // maps; half of it on Vulkan, unsigned (measured: shadow_globals_point_*).
             float pointBias = 2f * light.shadowBias * Mathf.Abs(Unbound.Runtime.GraphicsDeviceProfile.Current.ClipDepthSlope);
-            GfxStream.GlobalVector("unity_LightShadowBias", new Vector4(pointBias, 0f, 0f, 0f));
-            GfxStream.GlobalVector("_WorldSpaceLightPos0", new Vector4(p.x, p.y, p.z, 1f));
-            GfxStream.GlobalVector("_LightPositionRange", new Vector4(p.x, p.y, p.z, 1f / range));
+            GfxStream.GlobalVector(s_LightShadowBiasId, new Vector4(pointBias, 0f, 0f, 0f));
+            GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, new Vector4(p.x, p.y, p.z, 1f));
+            GfxStream.GlobalVector(s_LightPositionRangeId, new Vector4(p.x, p.y, p.z, 1f / range));
             for (int face = 0; face < 6; face++)
             {
                 var (f, up) = s_CubeFaces[face];
@@ -1025,16 +1335,21 @@ namespace Unbound.Runtime
 
         /// <summary>The larger side, in pixels, of the screen rectangle a light's outline covers
         /// (the whole screen when it reaches behind the camera).</summary>
-        static float PixelSize(CameraContext context, int width, int height, Vector3[] points)
+        static float PixelSize(CameraContext context, int width, int height, ReadOnlySpan<Vector3> points)
         {
             var vp = context.Projection * context.View;
             float minX = 1f, minY = 1f, maxX = -1f, maxY = -1f;
-            foreach (var point in points)
+            for (int i = 0; i < points.Length; i++)
             {
+                var point = points[i];
                 var c = vp * new Vector4(point.x, point.y, point.z, 1f);
                 if (c.w <= 1e-4f) return Mathf.Max(width, height);
-                minX = Mathf.Min(minX, c.x / c.w); maxX = Mathf.Max(maxX, c.x / c.w);
-                minY = Mathf.Min(minY, c.y / c.w); maxY = Mathf.Max(maxY, c.y / c.w);
+                float invW = 1f / c.w;
+                float x = c.x * invW, y = c.y * invW;
+                if (x < minX) minX = x;
+                if (x > maxX) maxX = x;
+                if (y < minY) minY = y;
+                if (y > maxY) maxY = y;
             }
             float w = (Mathf.Clamp(maxX, -1f, 1f) - Mathf.Clamp(minX, -1f, 1f)) * 0.5f * width;
             float h = (Mathf.Clamp(maxY, -1f, 1f) - Mathf.Clamp(minY, -1f, 1f)) * 0.5f * height;
@@ -1078,28 +1393,42 @@ namespace Unbound.Runtime
         }
 
         static readonly List<CommandBuffer> s_LightBuffers = new List<CommandBuffer>();
+        static readonly Stack<List<CommandBuffer>> s_LightBufferListPool = new Stack<List<CommandBuffer>>(4);
 
         /// <summary>Runs a light's command buffers for an event (and shadow map pass), with
         /// <paramref name="active"/> the current target (BuiltinRenderTextureType.CurrentActive).</summary>
         static void RunLightEvent(Camera camera, Light light, LightEvent evt, RenderTexture active, ShadowMapPass pass = ShadowMapPass.All)
         {
             if (light.commandBufferCount == 0) return;
-            light.CommandBuffersAt(evt, pass, s_LightBuffers);
-            if (s_LightBuffers.Count == 0) return;
-            var buffers = s_LightBuffers.ToArray();
-            s_LightBuffers.Clear();
-            var saved = GfxStream.Current;
-            var previous = RenderTexture.SaveActive();
-            RenderTexture.SetActiveQuietly(active);
-            foreach (var buffer in buffers)
+            var buffers = s_LightBufferListPool.Count > 0 ? s_LightBufferListPool.Pop() : new List<CommandBuffer>(4);
+            try
             {
-                var context = CommandBuffer.Context.Rent(camera, camera.targetTexture);
-                try { buffer.ExecuteIn(context); }
-                catch (Exception e) { Debug.LogException(e); }
-                finally { CommandBuffer.Context.Return(context); }
+                light.CommandBuffersAt(evt, pass, buffers);
+                if (buffers.Count == 0) return;
+                var saved = GfxStream.Current;
+                var previous = RenderTexture.SaveActive();
+                RenderTexture.SetActiveQuietly(active);
+                try
+                {
+                    for (int i = 0; i < buffers.Count; i++)
+                    {
+                        var context = CommandBuffer.Context.Rent(camera, camera.targetTexture);
+                        try { buffers[i].ExecuteIn(context); }
+                        catch (Exception e) { Debug.LogException(e); }
+                        finally { CommandBuffer.Context.Return(context); }
+                    }
+                }
+                finally
+                {
+                    GfxStream.Restore(saved);
+                    RenderTexture.RestoreActive(previous);
+                }
             }
-            GfxStream.Restore(saved);
-            RenderTexture.RestoreActive(previous);
+            finally
+            {
+                buffers.Clear();
+                if (s_LightBufferListPool.Count < 8) s_LightBufferListPool.Push(buffers);
+            }
         }
 
         static RenderTexture Temporary(RenderTextureDescriptor descriptor)
@@ -1120,9 +1449,10 @@ namespace Unbound.Runtime
         {
             if (s_CameraDepth != null || s_DepthNormalsDrawn) UnbindCameraTextures();
             s_DepthNormalsDrawn = false;
-            foreach (var rt in s_ShadowTemporaries) RenderTexture.ReleaseTemporary(rt);
+            for (int i = 0; i < s_ShadowTemporaries.Count; i++) RenderTexture.ReleaseTemporary(s_ShadowTemporaries[i]);
             s_ShadowTemporaries.Clear();
             ClearLightShadows();
+            s_ResolvedCasters.Clear();
             s_CameraDepth = null;
             s_CameraDepthNormals = null;
             s_CameraResolvedDepth = null;

@@ -525,6 +525,7 @@ namespace Unbound.Runtime
             s_EditSingleCamera.Clear();
             s_MotionDynamic.Clear();
             s_Casters.Clear();
+            ClearShadowCachesForDomainReload();
             s_Queued.Clear();
             s_CubeCamera.Clear();
             s_StackNeeds.Clear();

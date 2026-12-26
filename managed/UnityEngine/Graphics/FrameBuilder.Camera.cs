@@ -60,6 +60,7 @@ namespace Unbound.Runtime
         static void RenderCameraCore(Camera camera, bool automatic, bool restoreActive)
         {
             Unbound.Runtime.Profiling.RenderStats.BeginRender();
+            var savedShadowState = PushShadowCameraState();
             var temporaries = new CameraTemporaries();
             var previousCamera = Camera.current;
             var previousActive = RenderTexture.SaveActive();
@@ -643,6 +644,7 @@ namespace Unbound.Runtime
                 RenderTexture.ScreenStandIn = previousStandIn;
                 if (screenStandIn != null) RenderTexture.ReleaseTemporary(screenStandIn);
                 ReleaseShadowTemporaries();
+                PopShadowCameraState(savedShadowState);
                 CommandBuffer.ReleaseNamedTemporaries();
                 Camera.Internal_SetCurrent(previousCamera);
                 // RenderDontRestore leaves the camera's target active (measured).

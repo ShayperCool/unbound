@@ -2018,7 +2018,48 @@ namespace Unbound.Runtime
         /// <summary>Cached neutral ambient SH probe for Scene View camera-headlight rendering.</summary>
         internal static UnityEngine.Rendering.SphericalHarmonicsL2 SceneHeadlightAmbientProbe => s_SceneHeadlightAmbientProbe;
 
-        internal static void Collect(List<(string Name, Vector4 Value)> into, List<string> keywords)
+        static readonly int s_WorldSpaceLightPos0Id = Shader.PropertyToID("_WorldSpaceLightPos0");
+        static readonly int s_LightColor0Id = Shader.PropertyToID("_LightColor0");
+        static readonly int s_OcclusionMaskSelectorId = Shader.PropertyToID("unity_OcclusionMaskSelector");
+        static readonly int s_SHArId = Shader.PropertyToID("unity_SHAr");
+        static readonly int s_SHAgId = Shader.PropertyToID("unity_SHAg");
+        static readonly int s_SHAbId = Shader.PropertyToID("unity_SHAb");
+        static readonly int s_SHBrId = Shader.PropertyToID("unity_SHBr");
+        static readonly int s_SHBgId = Shader.PropertyToID("unity_SHBg");
+        static readonly int s_SHBbId = Shader.PropertyToID("unity_SHBb");
+        static readonly int s_SHCId = Shader.PropertyToID("unity_SHC");
+        static readonly int s_DotsSHArId = Shader.PropertyToID("unity_DOTS_SHAr");
+        static readonly int s_DotsSHAgId = Shader.PropertyToID("unity_DOTS_SHAg");
+        static readonly int s_DotsSHAbId = Shader.PropertyToID("unity_DOTS_SHAb");
+        static readonly int s_DotsSHBrId = Shader.PropertyToID("unity_DOTS_SHBr");
+        static readonly int s_DotsSHBgId = Shader.PropertyToID("unity_DOTS_SHBg");
+        static readonly int s_DotsSHBbId = Shader.PropertyToID("unity_DOTS_SHBb");
+        static readonly int s_DotsSHCId = Shader.PropertyToID("unity_DOTS_SHC");
+        static readonly int s_DotsProbesOcclusionId = Shader.PropertyToID("unity_DOTS_ProbesOcclusion");
+        static readonly int s_DotsSpecCube0HdrId = Shader.PropertyToID("unity_DOTS_SpecCube0_HDR");
+        static readonly int s_DotsSpecCube1HdrId = Shader.PropertyToID("unity_DOTS_SpecCube1_HDR");
+        static readonly int s_AmbientSkyId = Shader.PropertyToID("unity_AmbientSky");
+        static readonly int s_AmbientEquatorId = Shader.PropertyToID("unity_AmbientEquator");
+        static readonly int s_AmbientGroundId = Shader.PropertyToID("unity_AmbientGround");
+        static readonly int s_LightmodelAmbientId = Shader.PropertyToID("glstate_lightmodel_ambient");
+        static readonly int s_IndirectSpecColorId = Shader.PropertyToID("unity_IndirectSpecColor");
+        static readonly int s_FogColorId = Shader.PropertyToID("unity_FogColor");
+        static readonly int s_FogParamsId = Shader.PropertyToID("unity_FogParams");
+
+        struct LightingSnapshot
+        {
+            internal Vector4 WorldSpaceLightPos0;
+            internal Vector4 LightColor0;
+            internal Vector4 OcclusionMaskSelector;
+            internal Vector4 SHAr, SHAg, SHAb, SHBr, SHBg, SHBb, SHC;
+            internal Vector4 ReflectionDecode;
+            internal Vector4 AmbientSky, AmbientEquator, AmbientGround, LightmodelAmbient;
+            internal Vector4 IndirectSpecColor;
+            internal Vector4 FogColor, FogParams;
+            internal string FogKeyword;
+        }
+
+        static void ComputeSnapshot(out LightingSnapshot snap)
         {
             bool linear = QualitySettings.activeColorSpace == ColorSpace.Linear;
             Color Space(Color c) => linear ? c.linear : c;
@@ -2027,9 +2068,9 @@ namespace Unbound.Runtime
             if (UseSceneHeadlight)
             {
                 // Unlit Scene View headlight: unshadowed camera-attached directional light.
-                into.Add(("_WorldSpaceLightPos0", SceneHeadlightLightPos));
-                into.Add(("_LightColor0", (Vector4)SceneHeadlightColor(linear)));
-                into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(null)));
+                snap.WorldSpaceLightPos0 = SceneHeadlightLightPos;
+                snap.LightColor0 = (Vector4)SceneHeadlightColor(linear);
+                snap.OcclusionMaskSelector = (Vector4)ForwardLights.OcclusionMaskSelector(null);
             }
             else
             {
@@ -2038,16 +2079,15 @@ namespace Unbound.Runtime
                 if (synthStudio)
                 {
                     // Clean neutral studio key light matching Unity's isolated Prefab Mode environment.
-                    var studioColor = PrefabIsolationStudioLightColor(linear);
-                    into.Add(("_WorldSpaceLightPos0", PrefabIsolationStudioLightPos));
-                    into.Add(("_LightColor0", (Vector4)studioColor));
-                    into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(null)));
+                    snap.WorldSpaceLightPos0 = PrefabIsolationStudioLightPos;
+                    snap.LightColor0 = (Vector4)PrefabIsolationStudioLightColor(linear);
+                    snap.OcclusionMaskSelector = (Vector4)ForwardLights.OcclusionMaskSelector(null);
                 }
                 else
                 {
-                    into.Add(("_WorldSpaceLightPos0", MainLightPosition(main)));
-                    into.Add(("_LightColor0", main != null ? (Vector4)main.FinalColor(linear) : Vector4.zero));
-                    into.Add(("unity_OcclusionMaskSelector", (Vector4)ForwardLights.OcclusionMaskSelector(main)));
+                    snap.WorldSpaceLightPos0 = MainLightPosition(main);
+                    snap.LightColor0 = main != null ? (Vector4)main.FinalColor(linear) : Vector4.zero;
+                    snap.OcclusionMaskSelector = (Vector4)ForwardLights.OcclusionMaskSelector(main);
                 }
             }
 
@@ -2056,72 +2096,124 @@ namespace Unbound.Runtime
             // ambient intensity scales only the probe (measured: tests/projects/indirectspec,
             // Trilight ambient at intensity 0.5, both color spaces).
             Color sky, equator, ground;
-            Vector4 shAr, shAg, shAb, shBr, shBg, shBb, shC;
             if (UseSceneHeadlight)
             {
                 sky = Space(new Color(0.35f, 0.35f, 0.35f, 1f));
                 equator = Space(new Color(0.30f, 0.30f, 0.30f, 1f));
                 ground = Space(new Color(0.22f, 0.22f, 0.22f, 1f));
-                s_SceneHeadlightAmbientProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+                s_SceneHeadlightAmbientProbe.ShaderConstants(out snap.SHAr, out snap.SHAg, out snap.SHAb, out snap.SHBr, out snap.SHBg, out snap.SHBb, out snap.SHC);
             }
             else if (UsePrefabIsolationEnvironment)
             {
                 sky = Space(new Color(0.38f, 0.42f, 0.48f, 1f));
                 equator = Space(new Color(0.28f, 0.30f, 0.34f, 1f));
                 ground = Space(new Color(0.18f, 0.20f, 0.23f, 1f));
-                s_PrefabIsolationAmbientProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+                s_PrefabIsolationAmbientProbe.ShaderConstants(out snap.SHAr, out snap.SHAg, out snap.SHAb, out snap.SHBr, out snap.SHBg, out snap.SHBb, out snap.SHC);
             }
             else
             {
                 sky = Space(UnityEngine.RenderSettings.ambientSkyColor);
                 equator = Space(UnityEngine.RenderSettings.ambientEquatorColor);
                 ground = Space(UnityEngine.RenderSettings.ambientGroundColor);
-                UnityEngine.RenderSettings.ambientProbe.ShaderConstants(out shAr, out shAg, out shAb, out shBr, out shBg, out shBb, out shC);
+                UnityEngine.RenderSettings.ambientProbe.ShaderConstants(out snap.SHAr, out snap.SHAg, out snap.SHAb, out snap.SHBr, out snap.SHBg, out snap.SHBb, out snap.SHC);
             }
-            into.Add(("unity_SHAr", shAr));
-            into.Add(("unity_SHAg", shAg));
-            into.Add(("unity_SHAb", shAb));
-            into.Add(("unity_SHBr", shBr));
-            into.Add(("unity_SHBg", shBg));
-            into.Add(("unity_SHBb", shBb));
-            into.Add(("unity_SHC", shC));
-            // The defaults of BatchRendererGroup draws (the unity_DOTSInstanceGlobalValues cbuffer
-            // of DOTS instancing shaders), which Unity sets itself: the ambient probe, unoccluded,
-            // the default reflection's decode values (com.unity.render-pipelines.core's
-            // obsolete BatchRendererGroupGlobals.Default gives the same values).
-            into.Add(("unity_DOTS_SHAr", shAr));
-            into.Add(("unity_DOTS_SHAg", shAg));
-            into.Add(("unity_DOTS_SHAb", shAb));
-            into.Add(("unity_DOTS_SHBr", shBr));
-            into.Add(("unity_DOTS_SHBg", shBg));
-            into.Add(("unity_DOTS_SHBb", shBb));
-            into.Add(("unity_DOTS_SHC", shC));
-            into.Add(("unity_DOTS_ProbesOcclusion", Vector4.one));
-            var reflectionDecode = UnityEngine.ReflectionProbe.defaultTextureHDRDecodeValues;
-            into.Add(("unity_DOTS_SpecCube0_HDR", reflectionDecode));
-            into.Add(("unity_DOTS_SpecCube1_HDR", reflectionDecode));
-            into.Add(("unity_AmbientSky", (Vector4)sky));
-            into.Add(("unity_AmbientEquator", (Vector4)equator));
-            into.Add(("unity_AmbientGround", (Vector4)ground));
+
+            snap.ReflectionDecode = UnityEngine.ReflectionProbe.defaultTextureHDRDecodeValues;
+            snap.AmbientSky = (Vector4)sky;
+            snap.AmbientEquator = (Vector4)equator;
+            snap.AmbientGround = (Vector4)ground;
             // UNITY_LIGHTMODEL_AMBIENT is twice this.
-            into.Add(("glstate_lightmodel_ambient", (Vector4)(sky * 0.5f)));
-            into.Add(("unity_IndirectSpecColor", UnityEngine.RenderSettings.IndirectSpecularGlobal(linear)));
+            snap.LightmodelAmbient = (Vector4)(sky * 0.5f);
+            snap.IndirectSpecColor = UnityEngine.RenderSettings.IndirectSpecularGlobal(linear);
 
             // Fog (suppressed in isolated Prefab Stage so main-scene fog never leaks through).
-            into.Add(("unity_FogColor", (Vector4)Space(UnityEngine.RenderSettings.fogColor)));
+            snap.FogColor = (Vector4)Space(UnityEngine.RenderSettings.fogColor);
             float density = UnityEngine.RenderSettings.fogDensity;
             float start = UnityEngine.RenderSettings.fogStartDistance, end = UnityEngine.RenderSettings.fogEndDistance;
             float range = Mathf.Max(end - start, 1e-4f);
-            into.Add(("unity_FogParams", new Vector4(density / Mathf.Sqrt(Mathf.Log(2f)), density / Mathf.Log(2f), -1f / range, end / range)));
-            if (!UsePrefabIsolationEnvironment && !SuppressFog && UnityEngine.RenderSettings.fog)
-            {
-                keywords.Add(UnityEngine.RenderSettings.fogMode switch
+            snap.FogParams = new Vector4(density / Mathf.Sqrt(Mathf.Log(2f)), density / Mathf.Log(2f), -1f / range, end / range);
+            snap.FogKeyword = (!UsePrefabIsolationEnvironment && !SuppressFog && UnityEngine.RenderSettings.fog)
+                ? UnityEngine.RenderSettings.fogMode switch
                 {
                     FogMode.Linear => "FOG_LINEAR",
                     FogMode.Exponential => "FOG_EXP",
                     _ => "FOG_EXP2",
-                });
-            }
+                }
+                : null;
+        }
+
+        /// <summary>Emits the built-in lighting globals directly into <see cref="GfxStream"/> using
+        /// cached property IDs (zero string lookups or list churn) and returns the active fog
+        /// keyword (<c>null</c> when fog is disabled).</summary>
+        internal static string EmitToStream()
+        {
+            ComputeSnapshot(out var snap);
+            GfxStream.GlobalVector(s_WorldSpaceLightPos0Id, snap.WorldSpaceLightPos0);
+            GfxStream.GlobalVector(s_LightColor0Id, snap.LightColor0);
+            GfxStream.GlobalVector(s_OcclusionMaskSelectorId, snap.OcclusionMaskSelector);
+            GfxStream.GlobalVector(s_SHArId, snap.SHAr);
+            GfxStream.GlobalVector(s_SHAgId, snap.SHAg);
+            GfxStream.GlobalVector(s_SHAbId, snap.SHAb);
+            GfxStream.GlobalVector(s_SHBrId, snap.SHBr);
+            GfxStream.GlobalVector(s_SHBgId, snap.SHBg);
+            GfxStream.GlobalVector(s_SHBbId, snap.SHBb);
+            GfxStream.GlobalVector(s_SHCId, snap.SHC);
+            GfxStream.GlobalVector(s_DotsSHArId, snap.SHAr);
+            GfxStream.GlobalVector(s_DotsSHAgId, snap.SHAg);
+            GfxStream.GlobalVector(s_DotsSHAbId, snap.SHAb);
+            GfxStream.GlobalVector(s_DotsSHBrId, snap.SHBr);
+            GfxStream.GlobalVector(s_DotsSHBgId, snap.SHBg);
+            GfxStream.GlobalVector(s_DotsSHBbId, snap.SHBb);
+            GfxStream.GlobalVector(s_DotsSHCId, snap.SHC);
+            GfxStream.GlobalVector(s_DotsProbesOcclusionId, Vector4.one);
+            GfxStream.GlobalVector(s_DotsSpecCube0HdrId, snap.ReflectionDecode);
+            GfxStream.GlobalVector(s_DotsSpecCube1HdrId, snap.ReflectionDecode);
+            GfxStream.GlobalVector(s_AmbientSkyId, snap.AmbientSky);
+            GfxStream.GlobalVector(s_AmbientEquatorId, snap.AmbientEquator);
+            GfxStream.GlobalVector(s_AmbientGroundId, snap.AmbientGround);
+            GfxStream.GlobalVector(s_LightmodelAmbientId, snap.LightmodelAmbient);
+            GfxStream.GlobalVector(s_IndirectSpecColorId, snap.IndirectSpecColor);
+            GfxStream.GlobalVector(s_FogColorId, snap.FogColor);
+            GfxStream.GlobalVector(s_FogParamsId, snap.FogParams);
+            return snap.FogKeyword;
+        }
+
+        internal static void Collect(List<(string Name, Vector4 Value)> into, List<string> keywords)
+        {
+            ComputeSnapshot(out var snap);
+            into.Add(("_WorldSpaceLightPos0", snap.WorldSpaceLightPos0));
+            into.Add(("_LightColor0", snap.LightColor0));
+            into.Add(("unity_OcclusionMaskSelector", snap.OcclusionMaskSelector));
+            into.Add(("unity_SHAr", snap.SHAr));
+            into.Add(("unity_SHAg", snap.SHAg));
+            into.Add(("unity_SHAb", snap.SHAb));
+            into.Add(("unity_SHBr", snap.SHBr));
+            into.Add(("unity_SHBg", snap.SHBg));
+            into.Add(("unity_SHBb", snap.SHBb));
+            into.Add(("unity_SHC", snap.SHC));
+            // The defaults of BatchRendererGroup draws (the unity_DOTSInstanceGlobalValues cbuffer
+            // of DOTS instancing shaders), which Unity sets itself: the ambient probe, unoccluded,
+            // the default reflection's decode values (com.unity.render-pipelines.core's
+            // obsolete BatchRendererGroupGlobals.Default gives the same values).
+            into.Add(("unity_DOTS_SHAr", snap.SHAr));
+            into.Add(("unity_DOTS_SHAg", snap.SHAg));
+            into.Add(("unity_DOTS_SHAb", snap.SHAb));
+            into.Add(("unity_DOTS_SHBr", snap.SHBr));
+            into.Add(("unity_DOTS_SHBg", snap.SHBg));
+            into.Add(("unity_DOTS_SHBb", snap.SHBb));
+            into.Add(("unity_DOTS_SHC", snap.SHC));
+            into.Add(("unity_DOTS_ProbesOcclusion", Vector4.one));
+            into.Add(("unity_DOTS_SpecCube0_HDR", snap.ReflectionDecode));
+            into.Add(("unity_DOTS_SpecCube1_HDR", snap.ReflectionDecode));
+            into.Add(("unity_AmbientSky", snap.AmbientSky));
+            into.Add(("unity_AmbientEquator", snap.AmbientEquator));
+            into.Add(("unity_AmbientGround", snap.AmbientGround));
+            into.Add(("glstate_lightmodel_ambient", snap.LightmodelAmbient));
+            into.Add(("unity_IndirectSpecColor", snap.IndirectSpecColor));
+            into.Add(("unity_FogColor", snap.FogColor));
+            into.Add(("unity_FogParams", snap.FogParams));
+            if (snap.FogKeyword != null)
+                keywords.Add(snap.FogKeyword);
         }
 
         /// <summary>The direction to the main light as the base passes read it

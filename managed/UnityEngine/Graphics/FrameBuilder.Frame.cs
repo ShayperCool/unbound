@@ -747,11 +747,13 @@ namespace Unbound.Runtime
         /// quality.globals.*, a change from script shows the next frame): unity_ShadowColor (the
         /// subtractive shadow color, linear in a linear project) and the billboard keyword of
         /// the quality level.</summary>
+        static readonly int s_ShadowColorId = Shader.PropertyToID("unity_ShadowColor");
+
         static void EmitFrameGlobals()
         {
             var shadow = RenderSettings.subtractiveShadowColor;
             if (QualitySettings.activeColorSpace == ColorSpace.Linear) shadow = shadow.linear;
-            Shader.SetGlobalVector("unity_ShadowColor", shadow);
+            Shader.SetGlobalVector(s_ShadowColorId, shadow);
             if (QualitySettings.billboardsFaceCameraPosition) Shader.EnableKeyword("BILLBOARD_FACE_CAMERA_POS");
             else Shader.DisableKeyword("BILLBOARD_FACE_CAMERA_POS");
         }
@@ -763,33 +765,34 @@ namespace Unbound.Runtime
         /// per-object-constants.jsonl).</summary>
         internal static void EmitLightingGlobals(bool srp = false)
         {
-            s_Lighting.Clear();
-            s_FrameKeywords.Clear();
-            LightingGlobals.Collect(s_Lighting, s_FrameKeywords);
-            foreach (var (name, value) in s_Lighting) GfxStream.GlobalVector(name, value);
-            foreach (var fog in s_FogKeywords) GfxStream.Keyword(fog, s_FrameKeywords.Contains(fog));
+            string activeFog = LightingGlobals.EmitToStream();
+            for (int i = 0; i < s_FogKeywords.Length; i++)
+            {
+                var fog = s_FogKeywords[i];
+                GfxStream.Keyword(fog, ReferenceEquals(fog, activeFog));
+            }
             // Renderers outside every reflection probe reflect the default reflection (a black
             // cube when the scene has none).
             ulong handle = TextureHandles.Of(ReflectionProbe.defaultTexture);
             // The lighting settings' reflection intensity scales what it gives.
             var decode = ReflectionProbe.defaultTextureHDRDecodeValues;
-            GfxStream.GlobalTexture("unity_SpecCube0", handle);
-            GfxStream.GlobalTexture("unity_SpecCube1", handle);
-            GfxStream.GlobalVector("unity_SpecCube0_HDR", decode);
-            GfxStream.GlobalVector("unity_SpecCube1_HDR", decode);
+            GfxStream.GlobalTexture(s_SpecCube0Id, handle);
+            GfxStream.GlobalTexture(s_SpecCube1Id, handle);
+            GfxStream.GlobalVector(s_SpecHdr0Id, decode);
+            GfxStream.GlobalVector(s_SpecHdr1Id, decode);
             if (srp)
             {
-                GfxStream.GlobalVector("unity_SpecCube0_BoxMin", s_UnboundedMin);
-                GfxStream.GlobalVector("unity_SpecCube0_BoxMax", s_UnboundedMax);
-                GfxStream.GlobalVector("unity_SpecCube0_ProbePosition", Vector4.zero);
-                GfxStream.GlobalVector("unity_SpecCube1_BoxMin", s_UnboundedMin);
-                GfxStream.GlobalVector("unity_SpecCube1_BoxMax", s_UnboundedMax);
-                GfxStream.GlobalVector("unity_SpecCube1_ProbePosition", Vector4.zero);
+                GfxStream.GlobalVector(s_SpecMin0Id, s_UnboundedMin);
+                GfxStream.GlobalVector(s_SpecMax0Id, s_UnboundedMax);
+                GfxStream.GlobalVector(s_SpecPos0Id, Vector4.zero);
+                GfxStream.GlobalVector(s_SpecMin1Id, s_UnboundedMin);
+                GfxStream.GlobalVector(s_SpecMax1Id, s_UnboundedMax);
+                GfxStream.GlobalVector(s_SpecPos1Id, Vector4.zero);
             }
             // Weight 1: the built-in shaders' probe blending keeps the first cubemap alone.
-            else GfxStream.GlobalVector("unity_SpecCube0_BoxMin", new Vector4(0f, 0f, 0f, 1f));
+            else GfxStream.GlobalVector(s_SpecMin0Id, new Vector4(0f, 0f, 0f, 1f));
             // A renderer without a lightmap keeps its lightmapScaleOffset's default.
-            GfxStream.GlobalVector("unity_LightmapST", s_IdentityScaleOffset);
+            GfxStream.GlobalVector(s_LightmapSTId, s_IdentityScaleOffset);
         }
 
         /// <summary>Screen-space overlay canvases over the screen (with no camera at all, the
