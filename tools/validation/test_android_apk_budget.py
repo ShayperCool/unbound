@@ -1,0 +1,560 @@
+"""Unit tests for Android APK size/structure budget checker and fairness guard."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+import zipfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check_android_apk_budget as guard  # noqa: E402
+
+KIB = guard.KIB
+MIB = guard.MIB
+
+
+def _make_png_header(width: int, height: int, extra_bytes: int = 0) -> bytes:
+    """Create a minimal PNG byte sequence with a valid IHDR chunk."""
+    ihdr_data = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    header = guard.PNG_SIGNATURE + struct.pack(">I", 13) + b"IHDR" + ihdr_data + b"\x00\x00\x00\x00"
+    return header + (b"\x00" * extra_bytes)
+
+
+def _write_apk(path: Path, entries: list[tuple[str, bytes, int]]) -> Path:
+    """Write a synthetic APK zip archive from `(arcname, data, compress_type)` tuples."""
+    with zipfile.ZipFile(path, "w") as zf:
+        for arcname, data, compress_type in entries:
+            info = zipfile.ZipInfo(arcname)
+            info.compress_type = compress_type
+            zf.writestr(info, data, compress_type=compress_type)
+    return path
+
+
+def _minimal_clean_entries() -> list[tuple[str, bytes, int]]:
+    return [
+        ("classes.dex", b"D" * (32 * KIB), zipfile.ZIP_STORED),
+        ("lib/arm64-v8a/libunbound.so", b"U" * (2 * MIB), zipfile.ZIP_STORED),
+        ("lib/arm64-v8a/libunbound_physx.so", b"P" * (1 * MIB), zipfile.ZIP_STORED),
+        ("lib/arm64-v8a/libcoreclr.so", b"C" * (1 * MIB), zipfile.ZIP_STORED),
+        ("lib/arm64-v8a/libclrjit.so", b"J" * (512 * KIB), zipfile.ZIP_STORED),
+        ("lib/arm64-v8a/libSystem.Native.so", b"S" * (128 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * (2 * MIB), zipfile.ZIP_STORED),
+        ("assets/unbound/managed/System.Linq.dll", b"L" * (256 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/managed/UnityEngine.CoreModule.dll", b"E" * (1 * MIB), zipfile.ZIP_STORED),
+        ("assets/unbound/managed/Unbound.AndroidHost.dll", b"H" * (128 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/facades/UnityEngine.AudioModule.dll", b"F" * (16 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/facades/netstandard.dll", b"N" * (32 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/game/Assembly-CSharp.dll", b"G" * (64 * KIB), zipfile.ZIP_STORED),
+        (
+            "assets/unbound/shaders.ushader",
+            b"shader_variant_payload_0123456789\n" * 40000,
+            zipfile.ZIP_DEFLATED,
+        ),
+        ("assets/unbound/assets/Assets/Textures/icon.png", _make_png_header(256, 256, 4096), zipfile.ZIP_STORED),
+        ("assets/unbound/assets/Assets/Audio/sfx.ogg", b"O" * (16 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/assets/Assets/StreamingAssets/voice.wav", b"W" * (64 * KIB), zipfile.ZIP_STORED),
+        ("assets/unbound/assets/Assets/StreamingAssets/aa/group_0.bundle", b"A" * (64 * KIB), zipfile.ZIP_STORED),
+        ("res/drawable/ic_launcher.png", _make_png_header(192, 192, 1024), zipfile.ZIP_STORED),
+        ("META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\n", zipfile.ZIP_DEFLATED),
+    ]
+
+
+class ApkInspectionAndBudgetTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_minimal_clean_apk_passes_and_breaks_down_all_buckets(self) -> None:
+        apk = _write_apk(self.root / "minimal_ok.apk", _minimal_clean_entries())
+        inspection = guard.inspect_apk(apk)
+        evaluation = guard.evaluate_apk_budget(inspection, profile="minimal")
+
+        self.assertTrue(evaluation["passed"], evaluation["violations"])
+        self.assertEqual(evaluation["violations"], [])
+        self.assertEqual(evaluation["bloat_buckets"], [])
+
+        # Verify bucket counts & classifications.
+        self.assertEqual(inspection["bcl_dlls"]["count"], 3)  # CoreLib, Linq, netstandard
+        self.assertEqual(
+            inspection["bcl_dlls"]["compressed_bytes"],
+            2 * MIB + 256 * KIB + 32 * KIB,
+        )
+        self.assertEqual(inspection["unity_engine_dlls"]["count"], 2)  # CoreModule + AudioModule facade
+        self.assertEqual(inspection["android_host_dlls"]["count"], 1)
+        self.assertEqual(inspection["game_dlls"]["count"], 1)
+        self.assertEqual(inspection["native_libs"]["abis"], ["arm64-v8a"])
+        abi = inspection["native_libs"]["by_abi"]["arm64-v8a"]
+        self.assertEqual(abi["libunbound_so"]["compressed_bytes"], 2 * MIB)
+        self.assertEqual(abi["libunbound_physx_so"]["compressed_bytes"], 1 * MIB)
+        self.assertEqual(abi["coreclr_so"]["count"], 3)
+        self.assertEqual(inspection["dex"]["count"], 1)
+        self.assertEqual(inspection["dex"]["compressed_bytes"], 32 * KIB)
+        self.assertFalse(inspection["shaders_ushader"]["is_stored"])
+        self.assertLess(inspection["shaders_ushader"]["compression_ratio"], 0.1)
+        # .wav inside StreamingAssets is permitted and not counted as raw audio outside SA.
+        self.assertEqual(inspection["raw_audio_outside_streaming_assets"]["count"], 0)
+        self.assertEqual(inspection["oversized_pngs"]["count"], 0)
+        self.assertEqual(inspection["streaming_assets"]["count"], 2)
+        self.assertEqual(inspection["addressables"]["count"], 1)
+        self.assertEqual(inspection["addressables"]["bundle_count"], 1)
+
+    def test_minimal_boundary_exact_limits_pass_and_plus_one_fails(self) -> None:
+        # Exact boundary values for BCL (7.0 MB), libunbound.so (5.5 MB), and classes.dex (256 KB).
+        exact_entries = [
+            ("classes.dex", b"D" * (256 * KIB), zipfile.ZIP_STORED),
+            ("lib/arm64-v8a/libunbound.so", b"U" * int(5.5 * MIB), zipfile.ZIP_STORED),
+            ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * int(7.0 * MIB), zipfile.ZIP_STORED),
+        ]
+        apk_exact = _write_apk(self.root / "exact.apk", exact_entries)
+        res_exact = guard.evaluate_apk_budget(guard.inspect_apk(apk_exact), profile="minimal")
+        self.assertTrue(res_exact["passed"], res_exact["violations"])
+
+        # +1 byte over each limit must trigger all three specific violation codes.
+        over_entries = [
+            ("classes.dex", b"D" * (256 * KIB + 1), zipfile.ZIP_STORED),
+            ("lib/arm64-v8a/libunbound.so", b"U" * (int(5.5 * MIB) + 1), zipfile.ZIP_STORED),
+            ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * (int(7.0 * MIB) + 1), zipfile.ZIP_STORED),
+        ]
+        apk_over = _write_apk(self.root / "over.apk", over_entries)
+        res_over = guard.evaluate_apk_budget(guard.inspect_apk(apk_over), profile="minimal")
+        self.assertFalse(res_over["passed"])
+        codes = {v["code"] for v in res_over["violations"]}
+        self.assertEqual(
+            codes,
+            {"DEX_SIZE_EXCEEDED", "LIBUNBOUND_SIZE_EXCEEDED", "BCL_SIZE_EXCEEDED"},
+        )
+
+    def test_minimal_rejects_total_apk_size_over_16mb(self) -> None:
+        entries = _minimal_clean_entries() + [
+            ("assets/unbound/assets/Assets/Data/blob.bin", b"X" * (12 * MIB), zipfile.ZIP_STORED),
+        ]
+        apk = _write_apk(self.root / "too_big.apk", entries)
+        res = guard.evaluate_apk_budget(guard.inspect_apk(apk), profile="minimal")
+        self.assertFalse(res["passed"])
+        self.assertIn("APK_TOTAL_SIZE_EXCEEDED", {v["code"] for v in res["violations"]})
+
+    def test_raw_wav_and_aif_outside_streaming_assets_fail_while_inside_pass(self) -> None:
+        entries = _minimal_clean_entries() + [
+            ("assets/unbound/assets/Assets/Audio/music.wav", b"R" * 4096, zipfile.ZIP_STORED),
+            ("assets/unbound/assets/Assets/Audio/clip.AIFF", b"R" * 2048, zipfile.ZIP_STORED),
+            ("assets/unbound/assets/Assets/StreamingAssets/nested/ok.aif", b"R" * 4096, zipfile.ZIP_STORED),
+        ]
+        apk = _write_apk(self.root / "raw_audio.apk", entries)
+        insp = guard.inspect_apk(apk)
+        self.assertEqual(insp["raw_audio_outside_streaming_assets"]["count"], 2)
+        paths = {e["path"] for e in insp["raw_audio_outside_streaming_assets"]["entries"]}
+        self.assertEqual(
+            paths,
+            {
+                "assets/unbound/assets/Assets/Audio/music.wav",
+                "assets/unbound/assets/Assets/Audio/clip.AIFF",
+            },
+        )
+        res = guard.evaluate_apk_budget(insp, profile="minimal")
+        self.assertFalse(res["passed"])
+        self.assertIn("RAW_AUDIO_OUTSIDE_STREAMING_ASSETS", {v["code"] for v in res["violations"]})
+
+    def test_stored_ushader_fails_while_deflated_passes(self) -> None:
+        payload = b"ushader_entry_data_" * 60000  # ~1.14 MB raw
+        apk_stored = _write_apk(
+            self.root / "stored_shader.apk",
+            [("assets/unbound/shaders.ushader", payload, zipfile.ZIP_STORED)],
+        )
+        insp_stored = guard.inspect_apk(apk_stored)
+        self.assertTrue(insp_stored["shaders_ushader"]["is_stored"])
+        self.assertEqual(insp_stored["shaders_ushader"]["compression_ratio"], 1.0)
+        res_stored = guard.evaluate_apk_budget(insp_stored, profile="minimal")
+        self.assertFalse(res_stored["passed"])
+        self.assertIn("STORED_USHADER_BLOAT", {v["code"] for v in res_stored["violations"]})
+
+        apk_deflated = _write_apk(
+            self.root / "deflated_shader.apk",
+            [("assets/unbound/shaders.ushader", payload, zipfile.ZIP_DEFLATED)],
+        )
+        insp_deflated = guard.inspect_apk(apk_deflated)
+        self.assertFalse(insp_deflated["shaders_ushader"]["is_stored"])
+        self.assertLess(insp_deflated["shaders_ushader"]["compression_ratio"], 0.05)
+        res_deflated = guard.evaluate_apk_budget(insp_deflated, profile="minimal")
+        self.assertTrue(res_deflated["passed"], res_deflated["violations"])
+
+    def test_oversized_png_detected_by_bytes_and_dimensions(self) -> None:
+        entries = [
+            # Large byte size PNG outside StreamingAssets
+            ("assets/unbound/assets/Assets/Sprites/huge.png", _make_png_header(512, 512, 2 * MIB), zipfile.ZIP_STORED),
+            # Small byte size PNG with huge IHDR dimensions
+            ("assets/unbound/assets/Assets/Sprites/wide.png", _make_png_header(4096, 4096, 64), zipfile.ZIP_STORED),
+            # Huge PNG inside StreamingAssets must not trigger non-SA oversized check
+            ("assets/unbound/assets/Assets/StreamingAssets/banner.png", _make_png_header(4096, 4096, 2 * MIB), zipfile.ZIP_STORED),
+        ]
+        apk = _write_apk(self.root / "pngs.apk", entries)
+
+        insp_bytes = guard.inspect_apk(apk, oversized_png_bytes=1 * MIB)
+        self.assertEqual(insp_bytes["oversized_pngs"]["count"], 1)
+        self.assertEqual(
+            insp_bytes["oversized_pngs"]["entries"][0]["path"],
+            "assets/unbound/assets/Assets/Sprites/huge.png",
+        )
+        self.assertEqual(insp_bytes["oversized_pngs"]["entries"][0]["width"], 512)
+
+        insp_dim = guard.inspect_apk(apk, oversized_png_bytes=1 * MIB, max_png_dim=2048)
+        self.assertEqual(insp_dim["oversized_pngs"]["count"], 2)
+        res = guard.evaluate_apk_budget(insp_dim, profile="minimal")
+        self.assertFalse(res["passed"])
+        self.assertIn("OVERSIZED_PNG_DETECTED", {v["code"] for v in res["violations"]})
+
+    def test_multi_abi_and_aab_base_prefix_normalization(self) -> None:
+        entries = [
+            ("base/dex/classes.dex", b"D" * (16 * KIB), zipfile.ZIP_STORED),
+            ("base/dex/classes2.dex", b"D" * (32 * KIB), zipfile.ZIP_STORED),
+            ("base/lib/arm64-v8a/libunbound.so", b"A" * (3 * MIB), zipfile.ZIP_STORED),
+            ("base/lib/x86_64/libunbound.so", b"X" * (6 * MIB), zipfile.ZIP_STORED),
+            ("base/lib/x86_64/libplugin.so", b"O" * (100 * KIB), zipfile.ZIP_STORED),
+        ]
+        aab = _write_apk(self.root / "app.aab", entries)
+        insp = guard.inspect_apk(aab)
+        self.assertEqual(insp["native_libs"]["abis"], ["arm64-v8a", "x86_64"])
+        self.assertEqual(insp["native_libs"]["max_libunbound_so_compressed_bytes"], 6 * MIB)
+        self.assertEqual(insp["dex"]["count"], 2)
+        self.assertEqual(insp["dex"]["compressed_bytes"], 48 * KIB)
+
+        res = guard.evaluate_apk_budget(insp, profile="minimal")
+        self.assertFalse(res["passed"])
+        self.assertIn("LIBUNBOUND_SIZE_EXCEEDED", {v["code"] for v in res["violations"]})
+
+    def test_commercial_profile_with_unity_apk_path_and_bytes_and_bloat_buckets(self) -> None:
+        unity_apk = _write_apk(
+            self.root / "unity_ref.apk",
+            [
+                ("classes.dex", b"D" * (1 * MIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunity.so", b"U" * (8 * MIB), zipfile.ZIP_STORED),
+                ("assets/StreamingAssets/aa/data.bundle", b"A" * (4 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        # Passing Unbound APK (~10 MB vs ~13 MB Unity APK).
+        good_apk = _write_apk(
+            self.root / "unbound_good.apk",
+            [
+                ("classes.dex", b"D" * (1 * MIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"U" * (4 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * (3 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/assets/Assets/StreamingAssets/aa/data.bundle", b"A" * (2 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        good_eval = guard.evaluate_apk_budget(
+            guard.inspect_apk(good_apk),
+            profile="commercial",
+            unity_apk=unity_apk,
+        )
+        self.assertTrue(good_eval["passed"], good_eval["violations"])
+        self.assertIsNotNone(good_eval["unity_comparison"])
+        self.assertIn("bucket_deltas_compressed_bytes", good_eval["unity_comparison"])
+        self.assertLess(good_eval["unity_comparison"]["ratio"], 1.0)
+
+        # Bloated Unbound APK (~25 MB vs ~13 MB Unity APK) with bloated BCL, stored ushader, huge DEX.
+        bloated_apk = _write_apk(
+            self.root / "unbound_bloated.apk",
+            [
+                ("classes.dex", b"D" * (11 * MIB), zipfile.ZIP_STORED),
+                ("lib/arm64-v8a/libunbound.so", b"U" * (4 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/managed/System.Private.CoreLib.dll", b"B" * (8 * MIB), zipfile.ZIP_STORED),
+                ("assets/unbound/shaders.ushader", b"S" * (2 * MIB), zipfile.ZIP_STORED),
+            ],
+        )
+        bloated_eval = guard.evaluate_apk_budget(
+            guard.inspect_apk(bloated_apk),
+            profile="commercial",
+            unity_apk=str(unity_apk.stat().st_size),
+        )
+        self.assertFalse(bloated_eval["passed"])
+        codes = {v["code"] for v in bloated_eval["violations"]}
+        self.assertIn("UNITY_APK_RATIO_EXCEEDED", codes)
+        self.assertIn("BCL_SIZE_EXCEEDED", codes)
+        self.assertIn("STORED_USHADER_BLOAT", codes)
+        self.assertIn("DEX_BLOAT_DETECTED", {w["code"] for w in bloated_eval["warnings"]})
+        bloat_names = {b["bucket"] for b in bloated_eval["bloat_buckets"]}
+        self.assertTrue({"bcl_dlls", "shaders_ushader_stored", "dex"}.issubset(bloat_names))
+
+        # Human size string parsing for --unity-apk.
+        parsed_bytes, parsed_insp = guard.parse_unity_apk_reference("10.5MB")
+        self.assertEqual(parsed_bytes, int(round(10.5 * MIB)))
+        self.assertIsNone(parsed_insp)
+
+        # Profile 'none' is report-only and passes even on bloated APK.
+        none_eval = guard.evaluate_apk_budget(guard.inspect_apk(bloated_apk), profile="none")
+        self.assertTrue(none_eval["passed"])
+
+
+class HeadToHeadFairnessTests(unittest.TestCase):
+    def _base_native_arm64(self) -> dict[str, object]:
+        return {
+            "host_arch": "arm64",
+            "app_abi": "arm64-v8a",
+            "android_api_level": 34,
+            "offline_mode": True,
+            "translated": False,
+            "gpu_renderer": "Android Emulator OpenGL ES Translator (Apple M3 Max)",
+        }
+
+    def test_valid_native_parity_and_alias_normalization(self) -> None:
+        side_a = self._base_native_arm64()
+        side_u = {
+            "host_arch": "aarch64",
+            "app_abi": "arm64-v8a (EM_AARCH64)",
+            "android_api_level": "API 34",
+            "offline_mode": "true",
+            "translated": False,
+            "gpu_renderer": "Android Emulator OpenGL ES Translator (Apple M3 Max)",
+        }
+        res = guard.check_head_to_head_fairness(side_a, side_u)
+        self.assertEqual(res["verdict"], "VALID")
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["reasons"], [])
+
+    def test_host_arch_mismatch_returns_invalid_cross_env(self) -> None:
+        side_a = {
+            "host_arch": "x86_64",
+            "app_abi": "x86_64",
+            "android_api_level": 35,
+            "offline_mode": True,
+            "gpu_renderer": "NVIDIA RTX",
+        }
+        side_u = {
+            "host_arch": "arm64",
+            "app_abi": "x86_64",
+            "android_api_level": 35,
+            "offline_mode": True,
+            "gpu_renderer": "Apple GPU",
+        }
+        res = guard.check_head_to_head_fairness(side_a, side_u)
+        self.assertEqual(res["verdict"], "INVALID_CROSS_ENV")
+        self.assertFalse(res["valid"])
+        self.assertIn("HOST_ARCH_MISMATCH", res["violation_codes"])
+        # Also catches cross-ISA translation on side_u (arm64 host running x86_64 ABI).
+        self.assertIn("BINARY_TRANSLATION_DETECTED", res["violation_codes"])
+
+    def test_app_abi_api_level_and_offline_mode_mismatches(self) -> None:
+        side_a = {
+            "host_arch": "x86_64",
+            "app_abi": "x86_64",
+            "android_api_level": 35,
+            "offline_mode": True,
+            "gpu_renderer": "NVIDIA GeForce",
+        }
+        side_u = {
+            "host_arch": "x86_64",
+            "app_abi": "arm64-v8a",
+            "android_api_level": 34,
+            "offline_mode": False,
+            "gpu_renderer": "NVIDIA GeForce",
+        }
+        res = guard.check_head_to_head_fairness(side_a, side_u)
+        self.assertEqual(res["verdict"], "INVALID_CROSS_ENV")
+        self.assertIn("APP_ABI_MISMATCH", res["violation_codes"])
+        self.assertIn("ANDROID_API_LEVEL_MISMATCH", res["violation_codes"])
+        self.assertIn("OFFLINE_MODE_MISMATCH", res["violation_codes"])
+        self.assertIn("BINARY_TRANSLATION_DETECTED", res["violation_codes"])
+
+    def test_binary_translation_flags_and_libraries_detected(self) -> None:
+        for extra in (
+            {"translated": True},
+            {"translator": "libndk_translation"},
+            {"translator": "houdini"},
+            {"loaded_libs": ["/system/lib64/libndk_translation.so"]},
+            {"logcat_excerpt": "Loaded libhoudini translation bridge"},
+        ):
+            side_a = {**self._base_native_arm64(), **extra}
+            side_u = self._base_native_arm64()
+            res = guard.check_head_to_head_fairness(side_a, side_u)
+            self.assertEqual(res["verdict"], "INVALID_CROSS_ENV", extra)
+            self.assertIn("BINARY_TRANSLATION_DETECTED", res["violation_codes"], extra)
+
+    def test_software_vs_hardware_gpu_mismatch_detected_symmetrically(self) -> None:
+        for sw_meta in (
+            {"gpu_renderer": "SwiftShader Device (LLVM 10.0.0)"},
+            {"gpu_renderer": "llvmpipe (LLVM 15.0.7, 256 bits)"},
+            {"gpu_renderer": "Android Software Rasterizer"},
+            {"gpu_device_type": "cpu"},
+            {"hardware_gpu": False},
+        ):
+            hw = self._base_native_arm64()
+            sw = {**self._base_native_arm64(), **sw_meta}
+            res_a = guard.check_head_to_head_fairness(sw, hw)
+            self.assertEqual(res_a["verdict"], "INVALID_CROSS_ENV", sw_meta)
+            self.assertIn("GPU_SOFTWARE_VS_HARDWARE_MISMATCH", res_a["violation_codes"], sw_meta)
+
+            res_u = guard.check_head_to_head_fairness(hw, sw)
+            self.assertEqual(res_u["verdict"], "INVALID_CROSS_ENV", sw_meta)
+            self.assertIn("GPU_SOFTWARE_VS_HARDWARE_MISMATCH", res_u["violation_codes"], sw_meta)
+
+        # Both sides on SwiftShader does not trigger hardware-vs-software mismatch, emits warning.
+        sw_both = {**self._base_native_arm64(), "gpu_renderer": "SwiftShader Device (LLVM 10.0.0)"}
+        res_both = guard.check_head_to_head_fairness(sw_both, dict(sw_both))
+        self.assertEqual(res_both["verdict"], "VALID")
+        self.assertTrue(res_both["warnings"])
+
+    def test_missing_required_fields_fail_closed(self) -> None:
+        res = guard.check_head_to_head_fairness({"host_arch": "arm64"}, {"host_arch": "arm64"})
+        self.assertEqual(res["verdict"], "INVALID_CROSS_ENV")
+        self.assertIn("MISSING_REQUIRED_FIELD", res["violation_codes"])
+
+    def test_detector_report_schema_extraction_catches_cross_abi(self) -> None:
+        detector_report = {
+            "engine_proof": {
+                "side_a_libunbound_elf": "arm64-v8a (EM_AARCH64)",
+                "side_u_libunity_elf": "x86_64",
+            },
+            "runtime_a": {
+                "host_arch": "x86_64",
+                "android_api_level": 35,
+                "offline_mode": True,
+                "gpu_renderer": "NVIDIA RTX",
+            },
+            "runtime_u": {
+                "host_arch": "x86_64",
+                "android_api_level": 35,
+                "offline_mode": True,
+                "gpu_renderer": "NVIDIA RTX",
+            },
+        }
+        side_a, side_u = guard.extract_fairness_sides(detector_report)
+        res = guard.check_head_to_head_fairness(side_a, side_u)
+        self.assertEqual(res["verdict"], "INVALID_CROSS_ENV")
+        self.assertIn("APP_ABI_MISMATCH", res["violation_codes"])
+        self.assertIn("BINARY_TRANSLATION_DETECTED", res["violation_codes"])
+
+
+class CliEndToEndTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def _run_cli(self, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = guard.main(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_cli_apk_json_and_text_exit_codes(self) -> None:
+        apk = _write_apk(self.root / "ok.apk", _minimal_clean_entries())
+        json_out = self.root / "report.json"
+        rc, stdout, stderr = self._run_cli([str(apk), "--profile", "minimal", "--json-out", str(json_out)])
+        self.assertEqual(rc, 0, stderr)
+        self.assertIn("Android APK Budget [minimal]: PASS", stdout)
+        saved = json.loads(json_out.read_text(encoding="utf-8"))
+        self.assertTrue(saved["passed"])
+
+        # Tight override must exit 1 and emit valid JSON with --json.
+        rc2, stdout2, _ = self._run_cli([str(apk), "--profile", "minimal", "--max-apk-mb", "1.0", "--json"])
+        self.assertEqual(rc2, 1)
+        data = json.loads(stdout2)
+        self.assertFalse(data["passed"])
+        self.assertEqual(data["violations"][0]["code"], "APK_TOTAL_SIZE_EXCEEDED")
+
+    def test_cli_fairness_check_pass_and_fail(self) -> None:
+        valid_report = self.root / "fair_ok.json"
+        valid_report.write_text(
+            json.dumps({
+                "side_a": {
+                    "host_arch": "arm64",
+                    "app_abi": "arm64-v8a",
+                    "android_api_level": 34,
+                    "offline_mode": True,
+                    "gpu_renderer": "Apple GPU",
+                },
+                "side_u": {
+                    "host_arch": "arm64",
+                    "app_abi": "arm64-v8a",
+                    "android_api_level": 34,
+                    "offline_mode": True,
+                    "gpu_renderer": "Apple GPU",
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc, stdout, _ = self._run_cli(["--check-fairness", str(valid_report), "--json"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(stdout)["verdict"], "VALID")
+
+        bad_report = self.root / "fair_bad.json"
+        bad_report.write_text(
+            json.dumps({
+                "side_a": {
+                    "host_arch": "arm64",
+                    "app_abi": "arm64-v8a",
+                    "android_api_level": 34,
+                    "offline_mode": True,
+                    "gpu_renderer": "SwiftShader Device (LLVM 10.0.0)",
+                },
+                "side_u": {
+                    "host_arch": "arm64",
+                    "app_abi": "arm64-v8a",
+                    "android_api_level": 34,
+                    "offline_mode": True,
+                    "gpu_renderer": "Android Emulator OpenGL ES Translator",
+                },
+            }),
+            encoding="utf-8",
+        )
+        rc2, stdout2, _ = self._run_cli(["--check-fairness", str(bad_report)])
+        self.assertEqual(rc2, 1)
+        self.assertIn("INVALID_CROSS_ENV", stdout2)
+
+    def test_cli_missing_file_returns_usage_error_code_2(self) -> None:
+        rc, _, stderr = self._run_cli([str(self.root / "nonexistent.apk")])
+        self.assertEqual(rc, 2)
+        self.assertIn("not found", stderr)
+
+    def test_cli_combined_apk_and_fairness_and_zero_stored_ushader_limit(self) -> None:
+        apk = _write_apk(
+            self.root / "tiny_stored.apk",
+            [("assets/unbound/shaders.ushader", b"abc", zipfile.ZIP_STORED)],
+        )
+        valid_report = self.root / "fair.json"
+        valid_report.write_text(
+            json.dumps({
+                "side_a": {
+                    "host_arch": "arm64",
+                    "app_abi": "arm64-v8a",
+                    "android_api_level": 34,
+                    "offline_mode": True,
+                    "gpu_renderer": "Apple GPU",
+                },
+                "side_u": {
+                    "host_arch": "arm64",
+                    "app_abi": "arm64-v8a",
+                    "android_api_level": 34,
+                    "offline_mode": True,
+                    "gpu_renderer": "Apple GPU",
+                },
+            }),
+            encoding="utf-8",
+        )
+        # With --max-stored-ushader-bytes 0, even a 3-byte stored ushader must fail combined mode.
+        rc, stdout, _ = self._run_cli([
+            str(apk),
+            "--profile",
+            "minimal",
+            "--max-stored-ushader-bytes",
+            "0",
+            "--check-fairness",
+            str(valid_report),
+            "--json",
+        ])
+        self.assertEqual(rc, 1)
+        payload = json.loads(stdout)
+        self.assertFalse(payload["passed"])
+        self.assertFalse(payload["apk_budget"]["passed"])
+        self.assertTrue(payload["fairness"]["valid"])
+        self.assertEqual(payload["apk_budget"]["violations"][0]["code"], "STORED_USHADER_BLOAT")
+
+
+if __name__ == "__main__":
+    unittest.main()
