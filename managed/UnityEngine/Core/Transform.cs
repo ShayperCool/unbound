@@ -2,6 +2,8 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Unbound.Runtime;
 
 namespace UnityEngine
@@ -1670,7 +1672,12 @@ namespace UnityEngine
         internal static float ReciprocalScale(float scale)
         {
             if (MathF.Abs(scale) < 1e-9f) return 0f;
-            float estimate = float.ReciprocalEstimate(scale);
+            // Use explicit SSE rcpss on x86_64 so managed and native unbound-world
+            // (`_mm_rcp_ss`) execute the same 12-bit lookup table; float.ReciprocalEstimate
+            // lowers to AVX-512 vrcp14ss (14-bit) on AVX-512F hosts and can differ by 1 ULP.
+            float estimate = Sse.IsSupported
+                ? Sse.ReciprocalScalar(Vector128.CreateScalarUnsafe(scale)).ToScalar()
+                : float.ReciprocalEstimate(scale);
             float first = estimate * (2.0000005f - scale * estimate);
             float refined = first * (2f - scale * first);
             return float.IsNaN(refined) ? estimate : refined;

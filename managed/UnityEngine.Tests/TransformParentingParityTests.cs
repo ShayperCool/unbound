@@ -1,4 +1,7 @@
 using System;
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using Xunit;
 namespace UnityEngine.Tests
 {
@@ -124,11 +127,24 @@ namespace UnityEngine.Tests
             }
             finally { Object.DestroyImmediate(child); Object.DestroyImmediate(parent); }
         }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static uint SseReciprocalBits(float scale)
+        {
+            float estimate = Sse.IsSupported
+                ? Sse.ReciprocalScalar(Vector128.CreateScalarUnsafe(scale)).ToScalar()
+                : float.ReciprocalEstimate(scale);
+            float first = estimate * (2.0000005f - scale * estimate);
+            float refined = first * (2f - scale * first);
+            return BitConverter.SingleToUInt32Bits(refined);
+        }
+
         // tests/projects/solverpairorder --transform-inputs circle-planar/10/initial: the Linux
-        // x86-64 Editor's inverse scales; the reciprocal starts from the host CPU's reciprocal
-        // estimate (SSE rcpss on x86_64, whose 12-bit lookup table can differ by 1 ULP between
-        // AMD and Intel x86_64 microarchitectures after refinement), shifting the inverse scale
-        // and its scaled translation together as a coherent pair.
+        // x86-64 Editor's inverse scales; the reciprocal starts from the host CPU's 12-bit SSE
+        // rcpss estimate on x86_64 (whose lookup table can differ by 1 ULP between AMD and Intel
+        // microarchitectures after refinement), shifting the inverse scale and its scaled
+        // translation together as a coherent pair. Use Sse.ReciprocalScalar rather than
+        // float.ReciprocalEstimate (which .NET 10 lowers to 14-bit AVX-512 vrcp14ss on AVX-512F
+        // CPUs, diverging by 1 ULP from SSE rcpss in native unbound-world).
         [Fact]
         public void TheInverseScaleFollowsTheCpusReciprocal()
         {
@@ -141,29 +157,42 @@ namespace UnityEngine.Tests
                 child.transform.SetParent(parent.transform,true);
                 var inverse = child.transform.worldToLocalMatrix;
                 bool x64 = Architecture == System.Runtime.InteropServices.Architecture.X64;
-                static uint CpuReciprocalBits(float scale)
-                {
-                    float estimate = float.ReciprocalEstimate(scale);
-                    float first = estimate * (2.0000005f - scale * estimate);
-                    float refined = first * (2f - scale * first);
-                    return BitConverter.SingleToUInt32Bits(refined);
-                }
                 if (x64)
                 {
-                    uint rxBits = CpuReciprocalBits(-.9f);
+                    Assert.True(Sse.IsSupported);
+
+                    uint rxBits = SseReciprocalBits(-.9f);
                     Assert.Contains(rxBits, new[] { 0xbf8e38e3u, 0xbf8e38e4u });
                     bool xLow = rxBits == 0xbf8e38e3u;
                     Assert.Equal(xLow ? -1.11111104f : -1.11111116f, inverse.m00);
                     Assert.Equal(xLow ? .333333313f : .333333373f, inverse.m03);
+                    Assert.Equal(rxBits, BitConverter.SingleToUInt32Bits(Transform.ReciprocalScale(-.9f)));
 
-                    Assert.Equal(.588235259f, inverse.m11);
-                    Assert.Equal(.117647052f, inverse.m13);
+                    uint ryBits = SseReciprocalBits(1.7f);
+                    Assert.Contains(ryBits, new[] { 0x3f169696u, 0x3f169697u });
+                    bool yHigh = ryBits == 0x3f169697u;
+                    Assert.Equal(yHigh ? .588235319f : .588235259f, inverse.m11);
+                    Assert.Equal(yHigh ? .117647067f : .117647052f, inverse.m13);
+                    Assert.Equal(ryBits, BitConverter.SingleToUInt32Bits(Transform.ReciprocalScale(1.7f)));
 
-                    uint rzBits = CpuReciprocalBits(-1.1f);
+                    uint rzBits = SseReciprocalBits(-1.1f);
                     Assert.Contains(rzBits, new[] { 0xbf68ba2eu, 0xbf68ba2fu });
                     bool zAway = rzBits == 0xbf68ba2fu;
                     Assert.Equal(zAway ? -.909090936f : -.9090909f, inverse.m22);
                     Assert.Equal(zAway ? 1.81818187f : 1.81818175f, inverse.m23);
+                    Assert.Equal(rzBits, BitConverter.SingleToUInt32Bits(Transform.ReciprocalScale(-1.1f)));
+
+                    // Managed fallback InverseTRS must match native worldToLocalMatrix bit-for-bit on x64
+                    // (including AVX-512F hosts where float.ReciprocalEstimate would emit vrcp14ss).
+                    var managedInverse = Transform.MultiplyAffine(
+                        Transform.InverseTRS(Vector3.zero, Quaternion.identity, new Vector3(-.9f, 1.7f, -1.1f), true),
+                        Transform.InverseTRS(new Vector3(.3f, -.2f, 2f), Quaternion.identity, Vector3.one, true));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(managedInverse.m00), BitConverter.SingleToUInt32Bits(inverse.m00));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(managedInverse.m11), BitConverter.SingleToUInt32Bits(inverse.m11));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(managedInverse.m22), BitConverter.SingleToUInt32Bits(inverse.m22));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(managedInverse.m03), BitConverter.SingleToUInt32Bits(inverse.m03));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(managedInverse.m13), BitConverter.SingleToUInt32Bits(inverse.m13));
+                    Assert.Equal(BitConverter.SingleToUInt32Bits(managedInverse.m23), BitConverter.SingleToUInt32Bits(inverse.m23));
                 }
                 else
                 {
