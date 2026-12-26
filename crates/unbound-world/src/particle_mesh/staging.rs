@@ -567,6 +567,12 @@ pub(crate) extern "C" fn ffi_reset_buffers() {
 }
 
 #[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn staging_and_scratch_allocated_bytes() -> usize {
     let store = particle_mesh_store()

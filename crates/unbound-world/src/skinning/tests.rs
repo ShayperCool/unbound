@@ -31,6 +31,7 @@ fn unity_min_max_match_csharp_mathf_on_nan() {
 
 #[test]
 fn retained_batch_duplicate_output_with_growing_source_and_clamped_nan_blend_weight_is_safe() {
+    let _guard = super::retained::test_global_lock();
     let small_pos = [[1.0_f32, 0.0, 0.0], [2.0, 0.0, 0.0]];
     let large_pos = vec![[3.0_f32, 1.0, 0.0]; 64];
     let delta_pos = vec![[10.0_f32, 0.0, 0.0]; 64];

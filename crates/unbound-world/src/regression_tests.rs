@@ -956,6 +956,7 @@ fn brute_force_assign_lights(
 
 #[test]
 fn light_indexing_grid_and_soa_match_brute_force_across_all_edge_cases() {
+    let _li_guard = light_indexing::test_global_lock();
     let mut rng = Rng(0x1164_7100_ABCD_EF01);
 
     let make_lights = |rng: &mut Rng, count: usize| -> Vec<NativePreparedLight> {
@@ -1469,7 +1470,34 @@ fn skinning_blend_shapes_bit_exact_and_reset_shrinks() {
         let _ = (&mut base_v, &src_a, &src_b, &base_t, wa, wb);
     }
 
-    // Retained skinning store reset shrinks capacity to 0
+    // Retained skinning store reset shrinks populated capacity to 0.
+    let _skin_guard = skinning::retained::test_global_lock();
+    let retained_pos = vec![[1.0f32, 2.0, 3.0]; 64];
+    let retained_desc = skinning::NativeSkinSourceDesc {
+        vertex_count: retained_pos.len() as u32,
+        flags: 0,
+        positions: retained_pos.as_ptr(),
+        normals: ptr::null(),
+        tangents: ptr::null(),
+        fixed_weights: ptr::null(),
+        fixed_weights_len: 0,
+        var_counts: ptr::null(),
+        var_counts_len: 0,
+        var_offsets: ptr::null(),
+        var_offsets_len: 0,
+        var_influences: ptr::null(),
+        var_influences_len: 0,
+        blend_shape_count: 0,
+        blend_shape_frame_counts: ptr::null(),
+        blend_frames: ptr::null(),
+        blend_frame_total: 0,
+    };
+    let s_api = skinning::api();
+    let src_id = (s_api.source_upsert)(0, &retained_desc);
+    let out_id = (s_api.output_create)();
+    assert_ne!(src_id, 0);
+    assert_ne!(out_id, 0);
+    assert!(skinning::retained::retained_store_capacity_bytes() > 0);
     skinning::reset_retained_store();
     assert_eq!(skinning::retained::retained_store_capacity_bytes(), 0);
 }
@@ -1685,8 +1713,11 @@ fn particle_mesh_radix_sort_matches_reference_and_reset_shrinks() {
     assert_eq!(out_order, (0..128i32).collect::<Vec<_>>());
 
     // Retained memory shrink control via `ffi_reset_buffers`
+    let _pm_guard = particle_mesh::staging::test_global_lock();
     let mut order_ffi = vec![0i32; 128];
     let p_api = particle_mesh::api();
+    let staged_buf = (p_api.buffer_create)();
+    assert_ne!(staged_buf, 0);
     (p_api.sort_particles)(
         identical.as_ptr(),
         identical.len() as u32,
@@ -2210,20 +2241,8 @@ fn steady_state_hot_paths_zero_heap_allocations() {
     let mut li_idx = vec![0i32; li_objs.len() * 8];
     let mut li_lm = vec![0u8; li_objs.len() * 8];
     let mut li_tot = 0u32;
-    light_indexing::rw_assign_object_lights(
-        li_lights.as_ptr(),
-        li_lights.len() as u32,
-        li_objs.as_ptr(),
-        li_objs.len() as u32,
-        8,
-        1,
-        li_ranges.as_mut_ptr(),
-        li_idx.as_mut_ptr(),
-        li_lm.as_mut_ptr(),
-        li_idx.len() as u32,
-        &mut li_tot,
-    );
-    let (_, a_li) = test_alloc::measure(|| {
+    {
+        let _li_guard = light_indexing::test_global_lock();
         light_indexing::rw_assign_object_lights(
             li_lights.as_ptr(),
             li_lights.len() as u32,
@@ -2236,13 +2255,28 @@ fn steady_state_hot_paths_zero_heap_allocations() {
             li_lm.as_mut_ptr(),
             li_idx.len() as u32,
             &mut li_tot,
-        )
-    });
-    assert_eq!(
-        (a_li.allocs, a_li.bytes),
-        (0, 0),
-        "light_indexing steady state allocated"
-    );
+        );
+        let (_, a_li) = test_alloc::measure(|| {
+            light_indexing::rw_assign_object_lights(
+                li_lights.as_ptr(),
+                li_lights.len() as u32,
+                li_objs.as_ptr(),
+                li_objs.len() as u32,
+                8,
+                1,
+                li_ranges.as_mut_ptr(),
+                li_idx.as_mut_ptr(),
+                li_lm.as_mut_ptr(),
+                li_idx.len() as u32,
+                &mut li_tot,
+            )
+        });
+        assert_eq!(
+            (a_li.allocs, a_li.bytes),
+            (0, 0),
+            "light_indexing steady state allocated"
+        );
+    }
 
     // 8f. Skinning (single-threaded fixed4 + blend shapes)
     let nv = 1_024usize;
@@ -2534,6 +2568,7 @@ fn steady_state_hot_paths_zero_heap_allocations() {
             0,
         )
     };
+    let _pm_guard = particle_mesh::staging::test_global_lock();
     assert_eq!(run_quads_par(&mut pm_res), 1);
     let bytes_before = particle_mesh::staging::staging_and_scratch_allocated_bytes();
     assert_eq!(run_quads_par(&mut pm_res), 1);

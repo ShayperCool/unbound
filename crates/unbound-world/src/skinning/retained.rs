@@ -669,6 +669,12 @@ pub fn reset_retained_store() {
 }
 
 #[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 #[allow(dead_code)]
 pub(crate) fn retained_store_capacity_bytes() -> usize {
     let store = skin_store().lock().unwrap_or_else(|e| e.into_inner());

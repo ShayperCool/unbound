@@ -307,116 +307,126 @@ pub(super) fn build_and_radix_sort_key32<F: FnMut(u32) -> u32>(
 /// Bit-trimmed 64-bit LSD radix sort over `scratch.key64_a[..n]` using 11-11-11-11-10-10
 /// passes (skipping unused high passes above `max_bits` and constant digits).
 fn radix_sort_key64_11bit(scratch: &mut SortScratch, n: usize, max_bits: u32) -> bool {
-    let passes = if max_bits <= 22 {
-        2usize
-    } else if max_bits <= 33 {
-        3
-    } else if max_bits <= 44 {
-        4
-    } else if max_bits <= 54 {
-        5
-    } else {
-        6
-    };
     const SHIFTS: [u32; 6] = [0, 11, 22, 33, 44, 54];
     const MASKS: [u64; 6] = [0x7FF, 0x7FF, 0x7FF, 0x7FF, 0x3FF, 0x3FF];
-    const SIZES: [usize; 6] = [2048, 2048, 2048, 2048, 1024, 1024];
 
-    // Stack histograms sized only for the passes actually active (at most 4x2048 + 2x1024 = 40 KiB,
-    // and only the first `passes` are zeroed/touched).
-    let mut h0 = [0u32; 2048];
-    let mut h1 = [0u32; 2048];
-    let mut h2 = [0u32; 2048];
-    let mut h3 = [0u32; 2048];
-    let mut h4 = [0u32; 1024];
-    let mut h5 = [0u32; 1024];
+    #[inline(always)]
+    fn scatter_passes(scratch: &mut SortScratch, n: usize, hists: &mut [&mut [u32]]) -> bool {
+        let first = scratch.key64_a[0].key;
+        let n32 = n as u32;
+        let passes = hists.len();
+        let mut do_pass = [false; 6];
+        let mut any = false;
+        for p in 0..passes {
+            let d = ((first >> SHIFTS[p]) & MASKS[p]) as usize;
+            do_pass[p] = hists[p][d] != n32;
+            any |= do_pass[p];
+        }
+        if !any {
+            return false;
+        }
 
-    match passes {
-        2 => {
-            for item in &scratch.key64_a[..n] {
-                let k = item.key;
-                h0[(k & 0x7FF) as usize] += 1;
-                h1[((k >> 11) & 0x7FF) as usize] += 1;
+        scratch.key64_b.resize(n, Key64Idx::default());
+        let mut in_b = false;
+        for p in 0..passes {
+            if !do_pass[p] {
+                continue;
             }
-        }
-        3 => {
-            for item in &scratch.key64_a[..n] {
-                let k = item.key;
-                h0[(k & 0x7FF) as usize] += 1;
-                h1[((k >> 11) & 0x7FF) as usize] += 1;
-                h2[((k >> 22) & 0x7FF) as usize] += 1;
+            let hist = &mut *hists[p];
+            prefix_sum_in_place(hist);
+            let shift = SHIFTS[p];
+            let mask = MASKS[p];
+            let (src, dst) = if in_b {
+                (&scratch.key64_b[..n], &mut scratch.key64_a[..n])
+            } else {
+                (&scratch.key64_a[..n], &mut scratch.key64_b[..n])
+            };
+            for &item in src {
+                let b = ((item.key >> shift) & mask) as usize;
+                let pos = hist[b] as usize;
+                hist[b] = (pos + 1) as u32;
+                dst[pos] = item;
             }
+            in_b = !in_b;
         }
-        4 => {
-            for item in &scratch.key64_a[..n] {
-                let k = item.key;
-                h0[(k & 0x7FF) as usize] += 1;
-                h1[((k >> 11) & 0x7FF) as usize] += 1;
-                h2[((k >> 22) & 0x7FF) as usize] += 1;
-                h3[((k >> 33) & 0x7FF) as usize] += 1;
-            }
-        }
-        5 => {
-            for item in &scratch.key64_a[..n] {
-                let k = item.key;
-                h0[(k & 0x7FF) as usize] += 1;
-                h1[((k >> 11) & 0x7FF) as usize] += 1;
-                h2[((k >> 22) & 0x7FF) as usize] += 1;
-                h3[((k >> 33) & 0x7FF) as usize] += 1;
-                h4[((k >> 44) & 0x3FF) as usize] += 1;
-            }
-        }
-        _ => {
-            for item in &scratch.key64_a[..n] {
-                let k = item.key;
-                h0[(k & 0x7FF) as usize] += 1;
-                h1[((k >> 11) & 0x7FF) as usize] += 1;
-                h2[((k >> 22) & 0x7FF) as usize] += 1;
-                h3[((k >> 33) & 0x7FF) as usize] += 1;
-                h4[((k >> 44) & 0x3FF) as usize] += 1;
-                h5[(k >> 54) as usize] += 1;
-            }
-        }
+        in_b
     }
 
-    let first = scratch.key64_a[0].key;
-    let n32 = n as u32;
-    let hists: [&mut [u32]; 6] = [&mut h0, &mut h1, &mut h2, &mut h3, &mut h4, &mut h5];
-    let mut do_pass = [false; 6];
-    let mut any = false;
-    for p in 0..passes {
-        let d = ((first >> SHIFTS[p]) & MASKS[p]) as usize;
-        do_pass[p] = hists[p][d] != n32;
-        any |= do_pass[p];
-    }
-    if !any {
-        return false;
-    }
-
-    scratch.key64_b.resize(n, Key64Idx::default());
-    let mut in_b = false;
-    for p in 0..passes {
-        if !do_pass[p] {
-            continue;
+    // Allocate and zero only the stack histograms needed for the active pass count.
+    if max_bits <= 22 {
+        let mut h0 = [0u32; 2048];
+        let mut h1 = [0u32; 2048];
+        for item in &scratch.key64_a[..n] {
+            let k = item.key;
+            h0[(k & 0x7FF) as usize] += 1;
+            h1[((k >> 11) & 0x7FF) as usize] += 1;
         }
-        let hist = &mut hists[p][..SIZES[p]];
-        prefix_sum_in_place(hist);
-        let shift = SHIFTS[p];
-        let mask = MASKS[p];
-        let (src, dst) = if in_b {
-            (&scratch.key64_b[..n], &mut scratch.key64_a[..n])
-        } else {
-            (&scratch.key64_a[..n], &mut scratch.key64_b[..n])
-        };
-        for &item in src {
-            let b = ((item.key >> shift) & mask) as usize;
-            let pos = hist[b] as usize;
-            hist[b] = (pos + 1) as u32;
-            dst[pos] = item;
+        scatter_passes(scratch, n, &mut [&mut h0, &mut h1])
+    } else if max_bits <= 33 {
+        let mut h0 = [0u32; 2048];
+        let mut h1 = [0u32; 2048];
+        let mut h2 = [0u32; 2048];
+        for item in &scratch.key64_a[..n] {
+            let k = item.key;
+            h0[(k & 0x7FF) as usize] += 1;
+            h1[((k >> 11) & 0x7FF) as usize] += 1;
+            h2[((k >> 22) & 0x7FF) as usize] += 1;
         }
-        in_b = !in_b;
+        scatter_passes(scratch, n, &mut [&mut h0, &mut h1, &mut h2])
+    } else if max_bits <= 44 {
+        let mut h0 = [0u32; 2048];
+        let mut h1 = [0u32; 2048];
+        let mut h2 = [0u32; 2048];
+        let mut h3 = [0u32; 2048];
+        for item in &scratch.key64_a[..n] {
+            let k = item.key;
+            h0[(k & 0x7FF) as usize] += 1;
+            h1[((k >> 11) & 0x7FF) as usize] += 1;
+            h2[((k >> 22) & 0x7FF) as usize] += 1;
+            h3[((k >> 33) & 0x7FF) as usize] += 1;
+        }
+        scatter_passes(scratch, n, &mut [&mut h0, &mut h1, &mut h2, &mut h3])
+    } else if max_bits <= 54 {
+        let mut h0 = [0u32; 2048];
+        let mut h1 = [0u32; 2048];
+        let mut h2 = [0u32; 2048];
+        let mut h3 = [0u32; 2048];
+        let mut h4 = [0u32; 1024];
+        for item in &scratch.key64_a[..n] {
+            let k = item.key;
+            h0[(k & 0x7FF) as usize] += 1;
+            h1[((k >> 11) & 0x7FF) as usize] += 1;
+            h2[((k >> 22) & 0x7FF) as usize] += 1;
+            h3[((k >> 33) & 0x7FF) as usize] += 1;
+            h4[((k >> 44) & 0x3FF) as usize] += 1;
+        }
+        scatter_passes(
+            scratch,
+            n,
+            &mut [&mut h0, &mut h1, &mut h2, &mut h3, &mut h4],
+        )
+    } else {
+        let mut h0 = [0u32; 2048];
+        let mut h1 = [0u32; 2048];
+        let mut h2 = [0u32; 2048];
+        let mut h3 = [0u32; 2048];
+        let mut h4 = [0u32; 1024];
+        let mut h5 = [0u32; 1024];
+        for item in &scratch.key64_a[..n] {
+            let k = item.key;
+            h0[(k & 0x7FF) as usize] += 1;
+            h1[((k >> 11) & 0x7FF) as usize] += 1;
+            h2[((k >> 22) & 0x7FF) as usize] += 1;
+            h3[((k >> 33) & 0x7FF) as usize] += 1;
+            h4[((k >> 44) & 0x3FF) as usize] += 1;
+            h5[(k >> 54) as usize] += 1;
+        }
+        scatter_passes(
+            scratch,
+            n,
+            &mut [&mut h0, &mut h1, &mut h2, &mut h3, &mut h4, &mut h5],
+        )
     }
-    in_b
 }
 
 /// Compact 8-bit LSD radix sort for medium slices (`n < 512`) where 1 KiB histograms beat 8 KiB.

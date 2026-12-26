@@ -1366,7 +1366,8 @@ fn pack_sprite_chunk_soa_resolved(
         }
 
         let base_u32 = base_v as u32;
-        // SAFETY: `indices_out.reserve(total_indices)` guarantees `total_indices` writable u32s.
+        // SAFETY: `indices_out.reserve(actual_indices.max(total_indices as usize))` guarantees
+        // at least `actual_indices` writable u32s across all resolved meshes in this chunk.
         unsafe {
             let mut p = idx_ptr.add(idx_written);
             for &idx in mesh.indices.iter() {
@@ -1378,7 +1379,7 @@ fn pack_sprite_chunk_soa_resolved(
         base_v += vcount;
     }
 
-    // SAFETY: `idx_written == total_indices` elements initialized in `indices_out`.
+    // SAFETY: `idx_written == actual_indices` elements initialized in `indices_out`.
     unsafe {
         indices_out.set_len(idx_written);
     }

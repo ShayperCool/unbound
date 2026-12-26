@@ -693,6 +693,7 @@ fn mesh_zero_vertex_and_zero_index_edge_cases_and_last_vertex_finite() {
 
 #[test]
 fn native_staging_buffers_build_quads_meshes_and_trails_and_reset() {
+    let _guard = crate::particle_mesh::staging::test_global_lock();
     let particles = [sample_particle(0), sample_particle(1)];
     let curves = [NativeCurve::default(); MESH_CURVE_SLOTS];
     let gradients = [NativeGradient::default(); MESH_GRADIENT_SLOTS];
@@ -1332,6 +1333,7 @@ fn write_particle_streams_fast_paths_match_expected_layout() {
 
 #[test]
 fn native_staging_monotonic_index_cache_and_mesh_precomputed_parity() {
+    let _guard = crate::particle_mesh::staging::test_global_lock();
     // 1. Native staging buffer preserves quad index prefix across steady/shrink/grow and resets on mode change.
     let buf_id = ffi_buffer_create();
     assert_ne!(buf_id, 0);

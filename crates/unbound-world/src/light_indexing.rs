@@ -348,6 +348,12 @@ fn with_scratch<R>(f: impl FnOnce(&mut LightIndexScratch) -> R) -> R {
     f(scratch)
 }
 
+#[cfg(test)]
+pub(crate) fn test_global_lock() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+    TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn reset_all() {
     with_scratch(|s| {
         s.candidates.clear();
@@ -1926,6 +1932,7 @@ mod tests {
 
     #[test]
     fn assign_object_lights_ranks_by_importance_and_culls_spot_pyramid_and_layers() {
+        let _guard = test_global_lock();
         let lights = [
             // 0: Directional shadowed (importance = 16.0)
             NativePreparedLight {
