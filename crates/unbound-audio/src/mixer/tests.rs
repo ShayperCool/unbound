@@ -6556,3 +6556,207 @@ fn hotpath_bench_64_measured_spatial_sources_zero_rt_allocs() {
     assert!(output.iter().any(|&v| v.abs() > 1e-4));
     assert_eq!(mixer.playing_sources(), SOURCE_COUNT as usize);
 }
+
+#[test]
+fn fast_path_voice_rendering_and_direct_mix_match_general_path() {
+    // Compare fast-path rendering (direct mix + specialized stereo/mono unity & resampled +
+    // ramp prefix + steady tail, for both measured_matrix == true/false and f32/pcm16) against
+    // an identical reference mixer forced off both fast paths (KEEP_OUTPUT disables direct mix;
+    // scheduled start_at == 1 on frame 0 or a zero-gain extra/zone_send forces the general loop).
+    let mono_f32: Vec<f32> = (0..4096)
+        .map(|i| ((i as f32) * 0.071).sin() * 0.4)
+        .collect();
+    let stereo_f32: Vec<f32> = (0..4096 * 2)
+        .map(|i| {
+            let phase = (i / 2) as f32 * (if i % 2 == 0 { 0.053 } else { 0.089 });
+            phase.sin() * 0.35
+        })
+        .collect();
+    let mono_pcm16: Vec<f32> = (0..4096)
+        .map(|i| (((i * 37) % 512) as i16 - 256) as f32 * 64.0 / 32768.0)
+        .collect();
+    let stereo_pcm16: Vec<f32> = (0..4096 * 2)
+        .map(|i| (((i * 29) % 512) as i16 - 256) as f32 * 64.0 / 32768.0)
+        .collect();
+
+    for measured in [false, true] {
+        for (clip_kind, channels, is_pcm16) in [
+            (1u64, 1usize, false),
+            (2u64, 2usize, false),
+            (3u64, 1usize, true),
+            (4u64, 2usize, true),
+        ] {
+            for pitch in [1.0f32, 1.13f32] {
+                let mut fast = Mixer::new(MixerConfig::default());
+                let mut slow = Mixer::new(MixerConfig::default());
+                for m in [&mut fast, &mut slow] {
+                    if is_pcm16 {
+                        let samples = if channels == 1 {
+                            mono_pcm16.clone()
+                        } else {
+                            stereo_pcm16.clone()
+                        };
+                        m.add_clip_pcm(
+                            clip_kind,
+                            Clip::unloaded(channels, 48_000, 4096),
+                            prepare_clip_pcm(samples),
+                        );
+                    } else {
+                        let samples = if channels == 1 {
+                            mono_f32.clone()
+                        } else {
+                            stereo_f32.clone()
+                        };
+                        m.add_clip(clip_kind, Clip::new(channels, 48_000, samples));
+                    }
+                }
+                // Force `slow` off both direct-mix (via KEEP_OUTPUT) and render_voice's stereo fast
+                // path (via an active zero-mix reverb zone with ZONE_VOICE_SEND so `zone_send` is
+                // Some while contributing exact 0.0 to output).
+                let silent_zone = AudioFilterDescriptor {
+                    reverb: [
+                        -10000.0, -1000.0, -99.0, 1.49, 0.83, -2601.0, 0.007, 200.0, 0.011, 100.0,
+                        100.0, 5000.0, 0.0, 250.0,
+                    ],
+                    ..component(1, filter_kind::REVERB, 0)
+                };
+                slow.update_zone(&silent_zone, true);
+
+                let flags = source_flags::LOOP
+                    | if measured {
+                        source_flags::SPATIAL_STEREO | source_flags::DECODED_RESAMPLING
+                    } else {
+                        0
+                    };
+                let setup =
+                    |m: &mut Mixer, extra_flags: u32, reverb_mix: f32, pos_x: f32, vol: f32| {
+                        source_with(m, 1, clip_kind, |p| {
+                            p.flags = flags | extra_flags;
+                            p.spatial_blend = 1.0;
+                            p.volume = vol;
+                            p.pitch = pitch;
+                            p.reverb_zone_mix = reverb_mix;
+                            p.position = Vector3 {
+                                x: pos_x,
+                                y: 0.0,
+                                z: 3.0,
+                            };
+                        });
+                    };
+
+                setup(&mut fast, 0, 0.0, -2.0, 0.8);
+                setup(
+                    &mut slow,
+                    source_flags::KEEP_OUTPUT | source_flags::ZONE_VOICE_SEND,
+                    0.0,
+                    -2.0,
+                    0.8,
+                );
+                play(&mut fast, 1, command::PLAY, 0.0);
+                play(&mut slow, 1, command::PLAY, 0.0);
+
+                // Block 0: startup fade prefix (64 frames) + steady tail (192 frames)
+                // Block 1: steady gain (256 frames)
+                // Block 2: moved 3D source -> gain ramp prefix/linear block ramp
+                // Block 3: steady gain again + fresh overlapping PlayOneShot voice
+                let mut out_fast = vec![0.0f32; 256 * 2];
+                let mut out_slow = vec![0.0f32; 256 * 2];
+                for block in 0..4 {
+                    if block == 2 {
+                        setup(&mut fast, 0, 0.0, 3.5, 0.55);
+                        setup(
+                            &mut slow,
+                            source_flags::KEEP_OUTPUT | source_flags::ZONE_VOICE_SEND,
+                            0.0,
+                            3.5,
+                            0.55,
+                        );
+                    }
+                    if block == 3 {
+                        for m in [&mut fast, &mut slow] {
+                            assert!(m.command(
+                                1,
+                                &AudioSourceCommand {
+                                    kind: command::PLAY_ONE_SHOT,
+                                    clip: clip_kind,
+                                    volume_scale: 0.6,
+                                    ..Default::default()
+                                },
+                            ));
+                        }
+                    }
+                    fast.render(&mut out_fast, 2);
+                    slow.render(&mut out_slow, 2);
+                    let max_diff = out_fast
+                        .iter()
+                        .zip(&out_slow)
+                        .map(|(a, b)| (a - b).abs())
+                        .fold(0.0f32, f32::max);
+                    assert!(
+                        max_diff <= 1e-6,
+                        "fast vs slow mismatch (measured={measured}, clip={clip_kind}, pitch={pitch}, block={block}): max_diff={max_diff}"
+                    );
+                }
+                assert!(out_fast.iter().any(|&v| v.abs() > 1e-4));
+            }
+        }
+    }
+
+    // Verify direct-mix bus routing matches buffered path for group_nodes and listener_bypass.
+    let mut fast_bus = Mixer::new(MixerConfig::default());
+    let mut slow_bus = Mixer::new(MixerConfig::default());
+    for m in [&mut fast_bus, &mut slow_bus] {
+        m.add_clip(1, Clip::new(1, 48_000, mono_f32.clone()));
+        let mut group = filter_group(100, 0, "Attenuation");
+        group.effects[0].gain = 0.5;
+        group.effects[0].gain_immediate = true;
+        m.configure_group(group).unwrap();
+        // Listener low-pass filter so BYPASS_LISTENER_EFFECTS takes the listener_bypass bus.
+        let lp = AudioFilterDescriptor {
+            kind: filter_kind::LOWPASS,
+            id: 1,
+            cutoff: 500.0,
+            resonance: 1.0,
+            ..Default::default()
+        };
+        m.update_listener_filters(Ok(vec![lp]), true, false);
+    }
+    // Source 1 routed to group 100; Source 2 unrouted with BYPASS_LISTENER_EFFECTS.
+    source_with(&mut fast_bus, 1, 1, |p| {
+        p.group = 100;
+        p.flags = source_flags::LOOP | source_flags::SPATIAL_STEREO;
+    });
+    source_with(&mut slow_bus, 1, 1, |p| {
+        p.group = 100;
+        p.flags = source_flags::LOOP | source_flags::SPATIAL_STEREO | source_flags::KEEP_OUTPUT;
+    });
+    source_with(&mut fast_bus, 2, 1, |p| {
+        p.flags = source_flags::LOOP
+            | source_flags::SPATIAL_STEREO
+            | source_flags::BYPASS_LISTENER_EFFECTS;
+    });
+    source_with(&mut slow_bus, 2, 1, |p| {
+        p.flags = source_flags::LOOP
+            | source_flags::SPATIAL_STEREO
+            | source_flags::BYPASS_LISTENER_EFFECTS
+            | source_flags::KEEP_OUTPUT;
+    });
+    for m in [&mut fast_bus, &mut slow_bus] {
+        play(m, 1, command::PLAY, 0.0);
+        play(m, 2, command::PLAY, 0.0);
+    }
+    let mut out_fb = vec![0.0f32; 512 * 2];
+    let mut out_sb = vec![0.0f32; 512 * 2];
+    fast_bus.render(&mut out_fb, 2);
+    slow_bus.render(&mut out_sb, 2);
+    let bus_diff = out_fb
+        .iter()
+        .zip(&out_sb)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(
+        bus_diff <= 1e-6,
+        "direct-mix bus routing mismatch: {bus_diff}"
+    );
+    assert!(out_fb.iter().any(|&v| v.abs() > 1e-4));
+}

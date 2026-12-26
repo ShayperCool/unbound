@@ -687,8 +687,7 @@ pub(in crate::mixer) fn render_voice(
         && step > 0.0
         && (clip.channels == 1 || clip.channels == 2)
         && clip.frames >= 2
-        && (clip.samples.len() >= clip.frames * clip.channels
-            || pcm16.is_some_and(|s| s.len() >= clip.frames * clip.channels))
+        && pcm16.map_or(clip.samples.len(), |s| s.len()) >= clip.frames * clip.channels
         && voice.position >= 0.0
         && voice.position + step * (n as f64) < (clip.frames - 2) as f64
         && let Some(out_buf) = out.as_deref_mut()

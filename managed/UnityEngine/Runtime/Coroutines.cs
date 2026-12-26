@@ -95,9 +95,16 @@ namespace Unbound.Runtime
         {
             if (Kind == WaitKind.CoroutineState && m_Waiting is CoroutineState prevOther)
             {
+                if (ReferenceEquals(prevOther.Waiter, this))
+                    prevOther.Waiter = null;
                 prevOther.AwaitCount--;
                 if (prevOther.Done && prevOther.AwaitCount == 0)
                     Coroutines.TryRecycle(prevOther);
+            }
+            else if (Kind == WaitKind.AsyncOp && m_Waiting is AsyncOperation prevOp)
+            {
+                if (ReferenceEquals(prevOp.WaiterInternal, this))
+                    prevOp.WaiterInternal = null;
             }
         }
 
@@ -1234,7 +1241,7 @@ namespace Unbound.Runtime
                 if (method == null || method.IsStatic || method.ContainsGenericParameters)
                     return default;
                 var ret = method.ReturnType;
-                if (ret.IsByRef || ret.IsPointer)
+                if (ret.IsByRef || ret.IsPointer || ret.IsByRefLike || ret.IsFunctionPointer)
                     return default;
                 var target = Expression.Parameter(typeof(MonoBehaviour), "target");
                 var instance = Expression.Convert(target, method.DeclaringType);
@@ -1246,7 +1253,7 @@ namespace Unbound.Runtime
                 }
                 if (ret == typeof(void))
                     return new CompiledInvoke(Expression.Lambda<Action<MonoBehaviour>>(call, target).Compile());
-                if (!ret.IsInterface && ret != typeof(object))
+                if (ret.IsSealed || ret.IsValueType)
                 {
                     var body = Expression.Block(typeof(void), call);
                     return new CompiledInvoke(Expression.Lambda<Action<MonoBehaviour>>(body, target).Compile());

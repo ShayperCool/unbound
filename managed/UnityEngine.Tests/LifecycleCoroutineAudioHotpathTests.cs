@@ -659,5 +659,188 @@ namespace UnityEngine.Tests
             host.StopAllCoroutines();
             host.CancelInvoke();
         }
+
+        sealed class CompactionShifterBehaviour : MonoBehaviour
+        {
+            public Action OnStart;
+            public int UpdateCalls;
+            void Start() => OnStart?.Invoke();
+            void Update() => UpdateCalls++;
+        }
+
+        sealed class OtherUpdateBehaviour : MonoBehaviour
+        {
+            public int UpdateCalls;
+            void Update() => UpdateCalls++;
+        }
+
+        [Fact]
+        public void StartTriggeredListCompactionMidUpdateInvokesOriginalDelegate()
+        {
+            // Place a removable entry before the delayed-start behaviour, then trigger RemoveDomainBehaviours
+            // (which compacts m_Items in-place and shifts subsequent entries left) inside Start().
+            var goOther = Own(new GameObject("other_before"));
+            var other = goOther.AddComponent<OtherUpdateBehaviour>();
+            var goTarget = Own(new GameObject("delayed_start_target"));
+            var target = goTarget.AddComponent<CompactionShifterBehaviour>();
+            var goAfter = Own(new GameObject("other_after"));
+            var after = goAfter.AddComponent<OtherUpdateBehaviour>();
+
+            // Start other & after first, then disable target so it enters m_Items without DidStart,
+            // then mark other removed so RemoveDomainBehaviours compacts m_Items in-place during target.Start().
+            target.enabled = false;
+            Lifecycle.RunPendingStarts();
+            other.enabled = false;
+            target.enabled = true;
+
+            var dummyAlc = new AssemblyLoadContext("CompactionShiftTest", isCollectible: true);
+            target.OnStart = () => Lifecycle.RemoveDomainBehaviours(dummyAlc);
+            try
+            {
+                // Must invoke target.Update (not after.Update with target as receiver / InvalidCastException).
+                Lifecycle.RunUpdate();
+                Assert.Equal(1, target.UpdateCalls);
+                Assert.Equal(0, other.UpdateCalls);
+            }
+            finally
+            {
+                dummyAlc.Unload();
+            }
+        }
+
+        sealed class WaiterPoolHost : MonoBehaviour
+        {
+            public readonly List<string> Log = new List<string>();
+            public IEnumerator ChildCoroutine()
+            {
+                Log.Add("child:start");
+                yield return null;
+                Log.Add("child:end");
+            }
+            public IEnumerator WaitForYield(object yieldTarget, string tag)
+            {
+                Log.Add(tag + ":wait");
+                yield return yieldTarget;
+                Log.Add(tag + ":resumed");
+            }
+            public IEnumerator BusyLoop()
+            {
+                while (true) yield return null;
+            }
+        }
+
+        [Fact]
+        public void StoppingAwaitingCoroutineAndRecyclingPoolSlotClearsWaiterOnCoroutineAndAsyncOp()
+        {
+            int frame = Time.s_FrameCount = 900;
+            var go = Own(new GameObject("waiter_pool_host"));
+            var host = go.AddComponent<WaiterPoolHost>();
+
+            // 1. CoroutineState waiter reuse check
+            var child = host.StartCoroutine(host.ChildCoroutine());
+            var waiterA = host.StartCoroutine(host.WaitForYield(child, "A"));
+            host.StopCoroutine(waiterA);
+            // Rent waiterA's recycled CoroutineState into a new live coroutine C.
+            var recyclerC = host.StartCoroutine(host.BusyLoop());
+            Assert.NotNull(recyclerC);
+            // Start D waiting on child; D must become child's immediate waiter and resume on the
+            // exact frame child completes (not delayed a frame by stale recycled Waiter C).
+            host.StartCoroutine(host.WaitForYield(child, "D"));
+
+            host.Log.Clear();
+            Time.s_FrameCount = ++frame;
+            Coroutines.Run(Coroutines.Phase.Update);
+            Assert.Equal(new[] { "child:end", "D:resumed" }, host.Log);
+
+            // 2. AsyncOperation waiter reuse check
+            var op = AsyncOperation.BindState(new AsyncOperation(), new AsyncOperationState());
+            var opWaiterA = host.StartCoroutine(host.WaitForYield(op, "opA"));
+            host.StopCoroutine(opWaiterA);
+            var opRecyclerC = host.StartCoroutine(host.BusyLoop());
+            Assert.NotNull(opRecyclerC);
+            host.StartCoroutine(host.WaitForYield(op, "opD"));
+
+            host.Log.Clear();
+            op.Complete();
+            // Immediate resume on completion (before next Update).
+            Assert.Equal(new[] { "opD:resumed" }, host.Log);
+
+            host.StopAllCoroutines();
+        }
+
+        class UnsealedBaseResult { }
+
+        sealed class DerivedEnumeratorResult : UnsealedBaseResult, IEnumerator
+        {
+            readonly List<string> m_Log;
+            int m_State;
+            public DerivedEnumeratorResult(List<string> log) => m_Log = log;
+            public object Current => null;
+            public bool MoveNext()
+            {
+                if (m_State == 0)
+                {
+                    m_State = 1;
+                    m_Log.Add("derived_enum:step0");
+                    return true;
+                }
+                if (m_State == 1)
+                {
+                    m_State = 2;
+                    m_Log.Add("derived_enum:step1");
+                    return false;
+                }
+                return false;
+            }
+            public void Reset() => m_State = 0;
+        }
+
+        sealed class InvokeEdgeHost : MonoBehaviour
+        {
+            public readonly List<string> Log = new List<string>();
+            public int SpanCalls;
+
+            ReadOnlySpan<int> ReturnRefStruct()
+            {
+                SpanCalls++;
+                return ReadOnlySpan<int>.Empty;
+            }
+
+            UnsealedBaseResult ReturnUnsealedEnumerator()
+            {
+                Log.Add("invoke_method");
+                return new DerivedEnumeratorResult(Log);
+            }
+        }
+
+        [Fact]
+        public void InvokeSupportsRefStructReturnFallbackAndUnsealedEnumeratorReturnTypes()
+        {
+            Time.s_FrameCount = 1000;
+            Time.s_Time = 10.0;
+            Time.s_FixedTime = 10.0;
+            var go = Own(new GameObject("invoke_edge_host"));
+            var host = go.AddComponent<InvokeEdgeHost>();
+
+            // 1. Unsealed base return type that actually returns an IEnumerator must not be compiled
+            // as a discarding Action; it must fall back and start the returned IEnumerator as a coroutine.
+            host.Invoke("ReturnUnsealedEnumerator", 0.01f);
+            Time.s_Time = 10.05;
+            Time.s_FixedTime = 10.05;
+            Invokes.Run();
+            Assert.Equal(new[] { "invoke_method", "derived_enum:step0" }, host.Log);
+
+            Time.s_FrameCount++;
+            Coroutines.Run(Coroutines.Phase.Update);
+            Assert.Equal(new[] { "invoke_method", "derived_enum:step0", "derived_enum:step1" }, host.Log);
+
+            // 2. Ref-struct return method must NOT throw during Invoke() scheduling/invoker compilation;
+            // it must schedule normally and fall back to Messaging.TryCall on execution.
+            host.Invoke("ReturnRefStruct", 0.01f);
+            Assert.True(host.IsInvoking("ReturnRefStruct"));
+            Time.s_Time = 10.10;
+            Time.s_FixedTime = 10.10;
+            Assert.Throws<NotSupportedException>(() => Invokes.Run());
+        }
     }
 }

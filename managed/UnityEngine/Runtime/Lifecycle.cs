@@ -138,6 +138,7 @@ namespace Unbound.Runtime
                                         }
                                         ref readonly var item = ref span[i];
                                         var b = item.Behaviour;
+                                        var call = item.Call;
                                         if ((b.m_MbFlags & mustHave) != mustHave || (m_Removed != 0 && b.m_LifecycleSeq != item.Seq) || b.m_Destroyed)
                                         {
                                             long seq = item.Seq;
@@ -148,20 +149,10 @@ namespace Unbound.Runtime
                                             if (!b.isActiveAndEnabled) continue;
                                             StartNow(b);
                                             if ((b.m_MbFlags & flag) == 0 || (m_Removed != 0 && b.m_LifecycleSeq != seq) || b.m_Destroyed) continue;
-                                            if (ver != m_ItemsVersion)
-                                            {
-                                                span = CollectionsMarshal.AsSpan(m_Items);
-                                                ver = m_ItemsVersion;
-                                                if ((uint)i >= (uint)span.Length)
-                                                {
-                                                    i = count;
-                                                    break;
-                                                }
-                                            }
                                         }
                                         current = b;
                                         inCall = true;
-                                        item.Call(b);
+                                        call(b);
                                         inCall = false;
                                     }
                                 }
