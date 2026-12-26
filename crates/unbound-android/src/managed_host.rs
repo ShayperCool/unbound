@@ -4701,6 +4701,109 @@ mod tests {
     }
 
     #[test]
+    fn android_safe_area_modes_cover_zero_insets_landscape_right_and_letterboxed_window() {
+        // 1) Zero insets (e.g. non-notched device or full-window safe area): exact full screen, 0 cutouts.
+        let (safe_zero, _, count_zero) =
+            compute_android_safe_area_and_cutouts(1080, 2400, 0, 0, 0, 0, &[]);
+        assert_eq!(safe_zero, [0.0, 0.0, 1080.0, 2400.0]);
+        assert_eq!(count_zero, 0);
+
+        // 2) LandscapeRight (2400x1080): right camera cutout 120px, bottom gesture bar 48px.
+        let (safe_lr, cutouts_lr, count_lr) = compute_android_safe_area_and_cutouts(
+            2400,
+            1080,
+            0,
+            0,
+            120,
+            48,
+            &[[2280, 460, 2400, 620]],
+        );
+        assert_eq!(safe_lr, [0.0, 48.0, 2280.0, 1032.0]);
+        assert_eq!(count_lr, 1);
+        assert_eq!(
+            cutouts_lr[0],
+            AndroidCutoutRect {
+                x: 2280.0,
+                y: 1080.0 - 620.0,
+                width: 120.0,
+                height: 160.0,
+            }
+        );
+
+        // 3) renderOutsideSafeArea == false (letterboxed window mode): Android WindowManager shrinks
+        //    the surface to the safe bounds (e.g. 1080x2219 excluding 118px top cutout + 63px bottom)
+        //    and delivers zero window-relative insets and no display cutout rects -> Screen.safeArea
+        //    fills the shrunk window (0, 0, 1080, 2219) with 0 cutouts (matches Unity 6000.0 docs).
+        let _guard = DISPLAY_METRICS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        set_android_display_size(1080, 2219);
+        set_android_display_metrics(420.0, 0, 0, 0, 0, 1, &[]);
+        let mut dm_letterboxed = AndroidDisplayMetrics::default();
+        assert_eq!(
+            unsafe { unbound_android_get_display_metrics(1080, 2219, &mut dm_letterboxed) },
+            1
+        );
+        assert_eq!(
+            (
+                dm_letterboxed.safe_x,
+                dm_letterboxed.safe_y,
+                dm_letterboxed.safe_width,
+                dm_letterboxed.safe_height
+            ),
+            (0.0, 0.0, 1080.0, 2219.0)
+        );
+        assert_eq!(dm_letterboxed.cutout_count, 0);
+
+        // 4) Control — renderOutsideSafeArea == true (edge-to-edge mode): full 1080x2400 surface
+        //    with top notch (118px) and bottom 3-button nav / gesture bar (150px) reports
+        //    bottom-left Screen.safeArea = (0, 150, 1080, 2132) and top cutout at y = 2282.
+        set_android_display_size(1080, 2400);
+        set_android_display_metrics(
+            420.0,
+            0,
+            118,
+            0,
+            150,
+            1,
+            &[[490, 0, 590, 118], [440, 2360, 640, 2400]],
+        );
+        let mut dm_edge = AndroidDisplayMetrics::default();
+        assert_eq!(
+            unsafe { unbound_android_get_display_metrics(1080, 2400, &mut dm_edge) },
+            1
+        );
+        assert_eq!(
+            (
+                dm_edge.safe_x,
+                dm_edge.safe_y,
+                dm_edge.safe_width,
+                dm_edge.safe_height
+            ),
+            (0.0, 150.0, 1080.0, 2132.0)
+        );
+        assert_eq!(dm_edge.cutout_count, 2);
+        assert_eq!(
+            dm_edge.cutouts[0],
+            AndroidCutoutRect {
+                x: 490.0,
+                y: 2282.0,
+                width: 100.0,
+                height: 118.0,
+            }
+        );
+        assert_eq!(
+            dm_edge.cutouts[1],
+            AndroidCutoutRect {
+                x: 440.0,
+                y: 0.0,
+                width: 200.0,
+                height: 40.0,
+            }
+        );
+    }
+
+    #[test]
     fn android_key_event_queue_back_button_and_lifecycle_dispatch() {
         // Drain any residual events first.
         let mut drain_buf = [AndroidKeyEvent::default(); 32];

@@ -146,11 +146,35 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         }
     }
 
-    private static final int DISPLAY_CUTOUT_MODE_ALWAYS = 3;
     private boolean mDisplayMetaLoaded = false;
-    private boolean mRenderOutsideSafeArea = false;
+    private boolean mRenderOutsideSafeArea = true;
+    private boolean mLaunchFullscreen = true;
+    private boolean mStatusBarHidden = true;
     private boolean mUse32BitDisplayBuffer = true;
-    private int mAppTargetSdkVersion = 0;
+
+    @SuppressWarnings("deprecation")
+    private static boolean getMetaBoolean(Bundle metaData, String key, boolean defaultValue) {
+        if (metaData == null || !metaData.containsKey(key)) {
+            return defaultValue;
+        }
+        Object raw = metaData.get(key);
+        if (raw instanceof Boolean) {
+            return ((Boolean) raw).booleanValue();
+        }
+        if (raw instanceof String) {
+            String s = ((String) raw).trim();
+            if ("true".equalsIgnoreCase(s) || "1".equals(s)) {
+                return true;
+            }
+            if ("false".equalsIgnoreCase(s) || "0".equals(s)) {
+                return false;
+            }
+        }
+        if (raw instanceof Integer) {
+            return ((Integer) raw).intValue() != 0;
+        }
+        return metaData.getBoolean(key, defaultValue);
+    }
 
     private void ensureDisplayMetaLoaded() {
         if (mDisplayMetaLoaded) {
@@ -161,17 +185,18 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
             ApplicationInfo appInfo =
                     getPackageManager()
                             .getApplicationInfo(getPackageName(), PackageManager.GET_META_DATA);
-            if (appInfo != null) {
-                mAppTargetSdkVersion = appInfo.targetSdkVersion;
-                if (appInfo.metaData != null) {
-                    mRenderOutsideSafeArea =
-                            appInfo.metaData.getBoolean("unity.render-outside-safearea", false);
-                    mUse32BitDisplayBuffer =
-                            appInfo.metaData.getBoolean("unity.use-32-bit-display-buffer", true);
-                }
+            if (appInfo != null && appInfo.metaData != null) {
+                mRenderOutsideSafeArea =
+                        getMetaBoolean(appInfo.metaData, "unity.render-outside-safearea", true);
+                mLaunchFullscreen =
+                        getMetaBoolean(appInfo.metaData, "unity.launch-fullscreen", true);
+                mStatusBarHidden =
+                        getMetaBoolean(appInfo.metaData, "unity.status-bar-hidden", true);
+                mUse32BitDisplayBuffer =
+                        getMetaBoolean(appInfo.metaData, "unity.use-32-bit-display-buffer", true);
             }
         } catch (Exception ignored) {
-            // Fall through to Unity's default when metadata is absent.
+            // Fall through to Unity 6000.0 defaults when metadata is absent.
         }
     }
 
@@ -195,45 +220,67 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         if (window == null) {
             return;
         }
+        ensureDisplayMetaLoaded();
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (!mStatusBarHidden) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            ensureDisplayMetaLoaded();
             WindowManager.LayoutParams lp = window.getAttributes();
-            if (Build.VERSION.SDK_INT >= 35 && mAppTargetSdkVersion >= 35) {
-                // Android 15 (API 35) enforces cutout rendering for apps targeting API 35+ (matches Unity 6000.0).
-                lp.layoutInDisplayCutoutMode = DISPLAY_CUTOUT_MODE_ALWAYS;
-            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                lp.layoutInDisplayCutoutMode =
-                        mRenderOutsideSafeArea
-                                ? DISPLAY_CUTOUT_MODE_ALWAYS
-                                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
-            } else {
-                lp.layoutInDisplayCutoutMode =
-                        mRenderOutsideSafeArea
-                                ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-                                : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT;
-            }
+            lp.layoutInDisplayCutoutMode =
+                    mRenderOutsideSafeArea
+                            ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                            : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER;
             window.setAttributes(lp);
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.setDecorFitsSystemWindows(false);
+            // Fit system windows when renderOutsideSafeArea is false or system bars are requested
+            // visible so the Activity respects display cutout / system bar insets instead of
+            // drawing edge-to-edge underneath them (paired with windowOptOutEdgeToEdgeEnforcement
+            // on API 35).
+            window.setDecorFitsSystemWindows(
+                    !mRenderOutsideSafeArea || !mLaunchFullscreen || !mStatusBarHidden);
             WindowInsetsController controller = window.getInsetsController();
             if (controller != null) {
-                controller.hide(
-                        WindowInsets.Type.statusBars() | WindowInsets.Type.navigationBars());
-                controller.setSystemBarsBehavior(
-                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                int hideTypes = 0;
+                int showTypes = 0;
+                if (mStatusBarHidden) {
+                    hideTypes |= WindowInsets.Type.statusBars();
+                } else {
+                    showTypes |= WindowInsets.Type.statusBars();
+                }
+                if (mLaunchFullscreen) {
+                    hideTypes |= WindowInsets.Type.navigationBars();
+                } else {
+                    showTypes |= WindowInsets.Type.navigationBars();
+                }
+                if (hideTypes != 0) {
+                    controller.hide(hideTypes);
+                    controller.setSystemBarsBehavior(
+                            WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                }
+                if (showTypes != 0) {
+                    controller.show(showTypes);
+                }
             }
         } else {
             View decor = window.getDecorView();
             if (decor != null) {
-                decor.setSystemUiVisibility(
-                        View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
-                                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                                | View.SYSTEM_UI_FLAG_FULLSCREEN);
+                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE;
+                if (mLaunchFullscreen) {
+                    flags |= View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION;
+                    if (mRenderOutsideSafeArea) {
+                        flags |= View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+                    }
+                }
+                if (mStatusBarHidden) {
+                    flags |= View.SYSTEM_UI_FLAG_FULLSCREEN;
+                    if (mRenderOutsideSafeArea) {
+                        flags |= View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+                    }
+                }
+                decor.setSystemUiVisibility(flags);
             }
         }
     }
@@ -268,8 +315,14 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
         UnityPlayer.currentActivity = this;
         nativeSetActivity(this, getClassLoader());
         super.onResume();
+        applyImmersiveFullscreen();
         if (mUnityPlayer != null) {
             mUnityPlayer.resume();
+        }
+        Window window = getWindow();
+        View decor = window != null ? window.getDecorView() : null;
+        if (decor != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            decor.requestApplyInsets();
         }
         reportDisplayMetrics(null);
         nativeOnLifecycleEvent("onResume");
@@ -333,6 +386,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
+        applyImmersiveFullscreen();
         if (mUnityPlayer != null) {
             mUnityPlayer.configurationChanged(newConfig);
         }
@@ -516,6 +570,7 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
     @SuppressWarnings("deprecation")
     private void reportDisplayMetrics(WindowInsets explicitInsets) {
         try {
+            ensureDisplayMetaLoaded();
             DisplayMetrics dm = getResources().getDisplayMetrics();
             float dpi = (dm.xdpi >= 72f && dm.ydpi >= 72f)
                     ? 0.5f * (dm.xdpi + dm.ydpi)
@@ -548,6 +603,15 @@ public class UnityPlayerActivity extends NativeActivity implements IUnityPlayerL
                     insetTop = Math.max(cut.top, bars.top);
                     insetRight = Math.max(cut.right, bars.right);
                     insetBottom = Math.max(cut.bottom, bars.bottom);
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    if (!mStatusBarHidden) {
+                        insetTop = Math.max(insetTop, insets.getSystemWindowInsetTop());
+                    }
+                    if (!mLaunchFullscreen) {
+                        insetLeft = Math.max(insetLeft, insets.getSystemWindowInsetLeft());
+                        insetRight = Math.max(insetRight, insets.getSystemWindowInsetRight());
+                        insetBottom = Math.max(insetBottom, insets.getSystemWindowInsetBottom());
+                    }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     DisplayCutout dc = insets.getDisplayCutout();

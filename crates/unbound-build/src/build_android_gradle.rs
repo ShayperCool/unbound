@@ -1397,6 +1397,11 @@ pub struct AndroidDisplayManifestConfig {
     pub min_aspect_ratio: Option<f32>,
     /// `PlayerSettings.Android.renderOutsideSafeArea` (`unity.render-outside-safearea` meta-data).
     pub render_outside_safe_area: bool,
+    /// `PlayerSettings.Android.startInFullscreen` (`unity.launch-fullscreen` meta-data, default `true`;
+    /// false when `startInFullscreen` is disabled or `androidFullscreenMode == 3` (`Windowed`)).
+    pub start_in_fullscreen: bool,
+    /// `PlayerSettings.statusBarHidden` (`unity.status-bar-hidden` meta-data, default `true`).
+    pub status_bar_hidden: bool,
     /// `PlayerSettings.use32BitDisplayBuffer` (`unity.use-32-bit-display-buffer` meta-data, default `true`).
     pub use_32_bit_display_buffer: bool,
 }
@@ -1408,6 +1413,8 @@ impl Default for AndroidDisplayManifestConfig {
             max_aspect_ratio: None,
             min_aspect_ratio: None,
             render_outside_safe_area: true,
+            start_in_fullscreen: true,
+            status_bar_hidden: true,
             use_32_bit_display_buffer: true,
         }
     }
@@ -1437,6 +1444,9 @@ impl AndroidDisplayManifestConfig {
             max_aspect_ratio,
             min_aspect_ratio,
             render_outside_safe_area: settings.android_render_outside_safe_area,
+            start_in_fullscreen: settings.android_start_in_fullscreen
+                && settings.android_fullscreen_mode != 3,
+            status_bar_hidden: settings.status_bar_hidden,
             use_32_bit_display_buffer: settings.use_32_bit_display_buffer,
         }
     }
@@ -1699,6 +1709,30 @@ pub fn merge_manifest_strings(
             )
         });
     meta_data
+        .entry("unity.launch-fullscreen".to_string())
+        .or_insert_with(|| {
+            format!(
+                "<meta-data android:name=\"unity.launch-fullscreen\" android:value=\"{}\" />",
+                if opts.display.start_in_fullscreen {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+        });
+    meta_data
+        .entry("unity.status-bar-hidden".to_string())
+        .or_insert_with(|| {
+            format!(
+                "<meta-data android:name=\"unity.status-bar-hidden\" android:value=\"{}\" />",
+                if opts.display.status_bar_hidden {
+                    "true"
+                } else {
+                    "false"
+                }
+            )
+        });
+    meta_data
         .entry("unity.use-32-bit-display-buffer".to_string())
         .or_insert_with(|| {
             format!(
@@ -1740,6 +1774,7 @@ pub fn merge_manifest_strings(
         format!(
             r#"<activity
     android:name="com.unity3d.player.UnityPlayerActivity"
+    android:theme="@style/UnityThemeSelector"
     android:exported="true"
     android:launchMode="singleTask"
     android:screenOrientation="{orientation}"
@@ -1849,6 +1884,9 @@ fn ensure_lib_name_meta(
             extra_attrs.push_str(" android:exported=\"true\"");
         }
         if !is_activity_alias {
+            if extract_xml_attr(&header, "android:theme").is_none() {
+                extra_attrs.push_str(" android:theme=\"@style/UnityThemeSelector\"");
+            }
             if extract_xml_attr(&header, "android:resizeableActivity").is_none() {
                 extra_attrs.push_str(if display.resizeable_activity {
                     " android:resizeableActivity=\"true\""
@@ -2694,6 +2732,27 @@ pub fn generate_missing_unity_android_styles_xml(res_dirs: &[PathBuf]) -> Option
     }
 }
 
+/// Android 15 (API 35) `values-v35/styles.xml` emitted when `compileSdk >= 35` and non-edge-to-edge
+/// framing is required (`!render_outside_safe_area`, `!start_in_fullscreen`, or
+/// `!status_bar_hidden`), so `UnityThemeSelector` opts out of mandatory edge-to-edge enforcement
+/// and honors the configured display cutout mode + system bar framing.
+pub fn android_v35_safe_area_styles_xml(render_outside_safe_area: bool) -> String {
+    let cutout_mode = if render_outside_safe_area {
+        "shortEdges"
+    } else {
+        "never"
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+<resources>\n\
+    <style name=\"UnityThemeSelector\" parent=\"BaseUnityTheme\">\n\
+        <item name=\"android:windowLayoutInDisplayCutoutMode\">{cutout_mode}</item>\n\
+        <item name=\"android:windowOptOutEdgeToEdgeEnforcement\">true</item>\n\
+    </style>\n\
+</resources>\n"
+    )
+}
+
 fn emit_unbound_compat_subproject(
     sync: &mut SurgicalSync,
     cfg: &GradleProjectConfig<'_>,
@@ -2708,6 +2767,15 @@ fn emit_unbound_compat_subproject(
         "unbound_compat/src/main/res/values/styles.xml",
         default_unity_android_styles_xml(),
     )?;
+    let needs_v35_opt_out = !cfg.display.render_outside_safe_area
+        || !cfg.display.start_in_fullscreen
+        || !cfg.display.status_bar_hidden;
+    if compile_sdk >= 35 && needs_v35_opt_out {
+        sync.add_bytes(
+            "unbound_compat/src/main/res/values-v35/styles.xml",
+            android_v35_safe_area_styles_xml(cfg.display.render_outside_safe_area),
+        )?;
+    }
     if has_firebase_crashlytics(cfg.plugins, main_template_extra_deps) {
         sync.add_bytes(
             "unbound_compat/src/main/res/values/crashlytics_build_id.xml",
@@ -6204,8 +6272,15 @@ android {
             "UnityPlayerActivity.onCreate must pass launch intent's unity extra through updateUnityCommandLineArguments"
         );
         assert!(
-            UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.render-outside-safearea"),
-            "UnityPlayerActivity.java must read unity.render-outside-safearea metadata for display cutout mode"
+            UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.render-outside-safearea")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.launch-fullscreen")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.status-bar-hidden")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("setDecorFitsSystemWindows(")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE")
+                && UNITY_PLAYER_ACTIVITY_JAVA.contains("SYSTEM_UI_FLAG_IMMERSIVE_STICKY"),
+            "UnityPlayerActivity.java must honor render-outside-safearea, launch-fullscreen, status-bar-hidden, cutout modes, and immersive sticky flags"
         );
         assert!(
             UNITY_PLAYER_ACTIVITY_JAVA.contains("unity.use-32-bit-display-buffer")
@@ -6567,6 +6642,210 @@ android {
             !merged_alias.contains("android:minAspectRatio"),
             "{merged_alias}"
         );
+    }
+
+    #[test]
+    fn android_15_safe_area_and_fullscreen_manifest_and_v35_styles_follow_player_settings() {
+        let mut settings = unbound_project::Settings::default();
+        settings.android_render_outside_safe_area = false;
+        settings.android_start_in_fullscreen = false;
+        settings.android_fullscreen_mode = 1;
+        settings.status_bar_hidden = false;
+        let display_safe = AndroidDisplayManifestConfig::from_settings(&settings);
+        assert!(!display_safe.render_outside_safe_area);
+        assert!(!display_safe.start_in_fullscreen);
+        assert!(!display_safe.status_bar_hidden);
+
+        let merged_safe = merge_manifest_strings(
+            &ManifestMergeOptions {
+                package_name: "com.example.demo",
+                version_name: "1.0",
+                version_code: 1,
+                min_sdk: 26,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: display_safe,
+                has_app_icon: false,
+                for_gradle_agp8: true,
+                plugin_manifests: &[],
+            },
+            &[],
+        )
+        .unwrap();
+        assert!(
+            merged_safe.contains(r#"android:theme="@style/UnityThemeSelector""#),
+            "{merged_safe}"
+        );
+        assert!(
+            merged_safe.contains(
+                r#"<meta-data android:name="unity.render-outside-safearea" android:value="false" />"#
+            ),
+            "{merged_safe}"
+        );
+        assert!(
+            merged_safe.contains(
+                r#"<meta-data android:name="unity.launch-fullscreen" android:value="false" />"#
+            ),
+            "{merged_safe}"
+        );
+        assert!(
+            merged_safe.contains(
+                r#"<meta-data android:name="unity.status-bar-hidden" android:value="false" />"#
+            ),
+            "{merged_safe}"
+        );
+
+        // Windowed androidFullscreenMode (3) forces launch-fullscreen = false even if startInFullscreen = true.
+        settings.android_start_in_fullscreen = true;
+        settings.android_fullscreen_mode = 3;
+        settings.status_bar_hidden = true;
+        let display_windowed = AndroidDisplayManifestConfig::from_settings(&settings);
+        assert!(!display_windowed.start_in_fullscreen);
+        assert!(display_windowed.status_bar_hidden);
+
+        // Gradle generation: renderOutsideSafeArea == false on compileSdk 35 emits values-v35/styles.xml
+        // opting out of Android 15 edge-to-edge enforcement with cutout mode "never".
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-v35-safearea-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_assets = dir.join("stage/assets");
+        let stage_java = dir.join("stage/java");
+        let stage_libs = dir.join("stage/libs");
+        let stage_res = dir.join("stage/res");
+        fs::create_dir_all(&stage_assets).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+        fs::create_dir_all(&stage_res).unwrap();
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.clone(),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+        let plugins = AndroidSdkPlugins::default();
+        let gradle_out = dir.join("gradle-out");
+        let v35_styles_path = gradle_out.join("unbound_compat/src/main/res/values-v35/styles.xml");
+
+        let mut safe_only = AndroidDisplayManifestConfig::default();
+        safe_only.render_outside_safe_area = false;
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &gradle_out,
+            package_name: "com.example.demo",
+            product_name: "Demo",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: safe_only,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        let v35_xml = fs::read_to_string(&v35_styles_path).unwrap();
+        assert!(
+            v35_xml.contains("android:windowOptOutEdgeToEdgeEnforcement\">true<"),
+            "{v35_xml}"
+        );
+        assert!(
+            v35_xml.contains("android:windowLayoutInDisplayCutoutMode\">never<"),
+            "{v35_xml}"
+        );
+
+        // Control 1: renderOutsideSafeArea == true + fullscreen on compileSdk 35 prunes values-v35/styles.xml.
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &gradle_out,
+            package_name: "com.example.demo",
+            product_name: "Demo",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 35,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: AndroidDisplayManifestConfig::default(),
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        assert!(
+            !v35_styles_path.exists(),
+            "values-v35/styles.xml must not be emitted when renderOutsideSafeArea && fullscreen are enabled"
+        );
+
+        // Control 2: compileSdk 34 omits values-v35/styles.xml even when renderOutsideSafeArea == false
+        // so AAPT2 does not fail on API 35-only windowOptOutEdgeToEdgeEnforcement.
+        let mut toolchain_34 = toolchain;
+        toolchain_34.target_sdk = 34;
+        generate_gradle_project(&GradleProjectConfig {
+            out_dir: &gradle_out,
+            package_name: "com.example.demo",
+            product_name: "Demo",
+            version_name: "1.0",
+            version_code: 1,
+            unity_version: "6000.0.71f1",
+            min_sdk: 24,
+            target_sdk: 34,
+            screen_orientation: "portrait",
+            is_game: true,
+            display: safe_only,
+            has_app_icon: false,
+            abis: &[AndroidAbi::Arm64V8a],
+            toolchain: &toolchain_34,
+            res_stage: &stage_res,
+            java_stage: &stage_java,
+            lib_stage: &stage_libs,
+            assets_stage: &stage_assets,
+            plugins: &plugins,
+            minify_release: false,
+            minify_debug: false,
+            use_custom_proguard_file: false,
+            signing: None,
+        })
+        .unwrap();
+        assert!(
+            !v35_styles_path.exists(),
+            "values-v35/styles.xml must not be emitted when compileSdk < 35"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
