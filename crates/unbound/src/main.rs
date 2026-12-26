@@ -872,7 +872,8 @@ enum BuildCommand {
         #[arg(long, default_value = "auto")]
         managed_trim: String,
         /// Android Gradle R8 DEX shrinking mode (`auto`, `r8`, or `off`).
-        /// `auto` enables R8 in `--release` builds and honors `AndroidMinifyDebug` for `--debug`.
+        /// `auto` honors `ProjectSettings.asset` (`AndroidMinifyRelease` / `AndroidMinifyDebug`, both default `false`),
+        /// `r8` forces R8 on for release and debug builds, and `off` disables R8.
         #[arg(long, default_value = "auto")]
         minify: String,
         /// Keystore file for signing (auto-generates a debug keystore if omitted).

@@ -2304,12 +2304,12 @@ pub(crate) fn stage_android_app_icons_from_file(src: &Path, res_stage: &Path) ->
 /// Android Gradle R8 DEX shrinking policy (`--minify <auto|r8|off>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndroidMinifyMode {
-    /// Enable R8 for `--release` builds and honor `ProjectSettings.asset`'s `AndroidMinifyDebug`
-    /// for `--debug` builds.
+    /// Honor `ProjectSettings.asset`'s `AndroidMinifyRelease` and `AndroidMinifyDebug`
+    /// (matching Unity `PlayerSettings.Android.minifyRelease` / `minifyDebug`, both default `false`).
     Auto,
-    /// Force R8 DEX shrinking on for both release and debug Gradle builds.
+    /// Force R8 DEX shrinking on (`minifyEnabled true`) for both release and debug Gradle builds.
     R8,
-    /// Disable R8 DEX shrinking (`minifyEnabled false`).
+    /// Disable R8 DEX shrinking (`minifyEnabled false`) for both release and debug Gradle builds.
     Off,
 }
 
@@ -2324,11 +2324,14 @@ impl AndroidMinifyMode {
     }
 
     /// Resolves `(minify_release, minify_debug)` from the CLI mode and Unity `ProjectSettings`.
-    /// Under `Auto`, release builds always enable R8 dead-code shrinking (with `-dontobfuscate`
-    /// and Unbound/Unity/CoreCLR keep rules), while debug builds follow `AndroidMinifyDebug`.
-    pub fn resolve(self, _settings_release: bool, settings_debug: bool) -> (bool, bool) {
+    /// Under `Auto`, both flags follow `ProjectSettings.asset` (`AndroidMinifyRelease` /
+    /// `AndroidMinifyDebug`, both defaulting to `false` when omitted) so third-party native
+    /// JNI plugins and C# reflection classes are never stripped unless the project enables R8.
+    /// `R8` forces R8 on for both release and debug builds (with `-dontobfuscate`,
+    /// `proguard-unbound.txt`, and optional `proguard-user.txt`); `Off` disables R8 for both.
+    pub fn resolve(self, settings_release: bool, settings_debug: bool) -> (bool, bool) {
         match self {
-            Self::Auto => (true, settings_debug),
+            Self::Auto => (settings_release, settings_debug),
             Self::R8 => (true, true),
             Self::Off => (false, false),
         }
@@ -6856,29 +6859,207 @@ android {
 
     #[test]
     fn android_minify_mode_parses_and_resolves_release_and_debug() {
-        assert_eq!(
-            AndroidMinifyMode::parse("auto")
-                .unwrap()
-                .resolve(false, false),
-            (true, false)
-        );
-        assert_eq!(
-            AndroidMinifyMode::parse("auto")
-                .unwrap()
-                .resolve(false, true),
-            (true, true)
-        );
-        assert_eq!(
-            AndroidMinifyMode::parse("r8")
-                .unwrap()
-                .resolve(false, false),
-            (true, true)
-        );
-        assert_eq!(
-            AndroidMinifyMode::parse("off").unwrap().resolve(true, true),
-            (false, false)
-        );
+        // `auto` (default) honors Unity ProjectSettings (`AndroidMinifyRelease`, `AndroidMinifyDebug`).
+        for mode in ["", "auto", "AUTO"] {
+            let parsed = AndroidMinifyMode::parse(mode).unwrap();
+            assert_eq!(parsed.resolve(false, false), (false, false));
+            assert_eq!(parsed.resolve(false, true), (false, true));
+            assert_eq!(parsed.resolve(true, false), (true, false));
+            assert_eq!(parsed.resolve(true, true), (true, true));
+        }
+        // `r8` explicitly forces R8 on for both release and debug regardless of ProjectSettings.
+        for mode in ["r8", "on", "true", "minify"] {
+            let parsed = AndroidMinifyMode::parse(mode).unwrap();
+            assert_eq!(parsed.resolve(false, false), (true, true));
+            assert_eq!(parsed.resolve(false, true), (true, true));
+            assert_eq!(parsed.resolve(true, false), (true, true));
+        }
+        // `off` explicitly disables R8 for both release and debug regardless of ProjectSettings.
+        for mode in ["off", "false", "none"] {
+            let parsed = AndroidMinifyMode::parse(mode).unwrap();
+            assert_eq!(parsed.resolve(true, true), (false, false));
+            assert_eq!(parsed.resolve(true, false), (false, false));
+            assert_eq!(parsed.resolve(false, true), (false, false));
+        }
         assert!(AndroidMinifyMode::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn gradle_generation_honors_project_settings_minify_auto_and_cli_overrides() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-android-minify-auto-parity-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let stage_res = dir.join("stage/res");
+        let stage_java = dir.join("stage/java");
+        let stage_libs = dir.join("stage/libs");
+        let stage_assets = dir.join("stage/assets");
+        let proj_pg = dir.join("proj/proguard-user.txt");
+        fs::create_dir_all(&stage_res).unwrap();
+        fs::create_dir_all(&stage_java).unwrap();
+        fs::create_dir_all(&stage_libs).unwrap();
+        fs::create_dir_all(&stage_assets).unwrap();
+        fs::create_dir_all(proj_pg.parent().unwrap()).unwrap();
+        fs::write(&proj_pg, "-keep class com.example.custom.** { *; }\n").unwrap();
+
+        let toolchain = AndroidToolchain {
+            sdk_root: dir.join("sdk"),
+            ndk_root: None,
+            ndk_llvm_bin: None,
+            build_tools: PathBuf::new(),
+            aapt2: PathBuf::new(),
+            d8: PathBuf::new(),
+            zipalign: PathBuf::new(),
+            apksigner: PathBuf::new(),
+            android_jar: PathBuf::new(),
+            target_sdk: 35,
+            javac: PathBuf::new(),
+            java: PathBuf::new(),
+            keytool: PathBuf::new(),
+            java_home: None,
+            bundletool_jar: None,
+            gradle: None,
+        };
+
+        let mut plugins = AndroidSdkPlugins::default();
+        plugins.proguard_user = Some(proj_pg.clone());
+
+        let write_settings = |name: &str, extra_yaml: &str| -> unbound_project::Settings {
+            let p = dir.join(name);
+            fs::create_dir_all(p.join("ProjectSettings")).unwrap();
+            fs::write(
+                p.join("ProjectSettings/ProjectSettings.asset"),
+                format!(
+                    "%YAML 1.1\n%TAG !u! tag:unity3d.com,2011:\n--- !u!129 &1\nPlayerSettings:\n  \
+                     productName: Game\n{extra_yaml}"
+                ),
+            )
+            .unwrap();
+            unbound_project::Settings::read(&p).unwrap()
+        };
+
+        let run_case = |out_name: &str,
+                        mode: AndroidMinifyMode,
+                        settings: &unbound_project::Settings|
+         -> (PathBuf, String, (bool, bool)) {
+            let (minify_release, minify_debug) = mode.resolve(
+                settings.android_minify_release,
+                settings.android_minify_debug,
+            );
+            let out_dir = dir.join(out_name);
+            generate_gradle_project(&GradleProjectConfig {
+                out_dir: &out_dir,
+                package_name: "com.example.game",
+                product_name: "Game",
+                version_name: "1.0",
+                version_code: 1,
+                unity_version: "6000.0.71f1",
+                min_sdk: 24,
+                target_sdk: 35,
+                screen_orientation: "portrait",
+                is_game: true,
+                display: AndroidDisplayManifestConfig::default(),
+                has_app_icon: false,
+                abis: &[AndroidAbi::Arm64V8a],
+                toolchain: &toolchain,
+                res_stage: &stage_res,
+                java_stage: &stage_java,
+                lib_stage: &stage_libs,
+                assets_stage: &stage_assets,
+                plugins: &plugins,
+                minify_release,
+                minify_debug,
+                use_custom_proguard_file: settings.android_use_custom_proguard_file,
+                signing: None,
+            })
+            .unwrap();
+            let app_gradle = fs::read_to_string(out_dir.join("app/build.gradle")).unwrap();
+            (out_dir, app_gradle, (minify_release, minify_debug))
+        };
+
+        // 1. `Auto` with omitted AndroidMinifyRelease/Debug defaults to minifyEnabled false
+        // so third-party native JNI plugins and reflection classes are never stripped unasked.
+        let omitted = write_settings("proj-omitted", "");
+        let (_, omitted_gradle, omitted_flags) =
+            run_case("out-auto-omitted", AndroidMinifyMode::Auto, &omitted);
+        assert_eq!(omitted_flags, (false, false));
+        assert!(omitted_gradle.contains("release {\n            minifyEnabled false"));
+        assert!(omitted_gradle.contains("debug {\n            minifyEnabled false"));
+        assert!(!omitted_gradle.contains("minifyEnabled true"));
+        assert!(!omitted_gradle.contains("proguardFiles"));
+
+        // 2. `Auto` with explicit AndroidMinifyRelease: 0 / AndroidMinifyDebug: 0 keeps R8 off.
+        let explicit_zero = write_settings(
+            "proj-zero",
+            "  AndroidMinifyRelease: 0\n  AndroidMinifyDebug: 0\n",
+        );
+        let (_, zero_gradle, zero_flags) =
+            run_case("out-auto-zero", AndroidMinifyMode::Auto, &explicit_zero);
+        assert_eq!(zero_flags, (false, false));
+        assert!(zero_gradle.contains("release {\n            minifyEnabled false"));
+        assert!(zero_gradle.contains("debug {\n            minifyEnabled false"));
+        assert!(!zero_gradle.contains("minifyEnabled true"));
+
+        // 3. `Auto` with AndroidMinifyRelease: 1 and useCustomProguardFile: 1 enables R8 for
+        // release with both proguard-unbound.txt and proguard-user.txt.
+        let release_on_custom = write_settings(
+            "proj-release-on-custom",
+            "  AndroidMinifyRelease: 1\n  AndroidMinifyDebug: 0\n  useCustomProguardFile: 1\n",
+        );
+        let (rel_custom_out, rel_custom_gradle, rel_custom_flags) = run_case(
+            "out-auto-release-on-custom",
+            AndroidMinifyMode::Auto,
+            &release_on_custom,
+        );
+        assert_eq!(rel_custom_flags, (true, false));
+        assert!(rel_custom_gradle.contains("release {\n            minifyEnabled true"));
+        assert!(rel_custom_gradle.contains("debug {\n            minifyEnabled false"));
+        assert!(rel_custom_gradle.contains(
+            "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-unbound.txt', 'proguard-user.txt'"
+        ));
+        assert!(rel_custom_out.join("app/proguard-unbound.txt").is_file());
+        assert!(rel_custom_out.join("app/proguard-user.txt").is_file());
+
+        // 4. `Auto` with AndroidMinifyRelease: 1 and useCustomProguardFile: 0 uses proguard-unbound.txt only.
+        let release_on_default_pg = write_settings(
+            "proj-release-on-default-pg",
+            "  AndroidMinifyRelease: 1\n  AndroidMinifyDebug: 0\n  useCustomProguardFile: 0\n",
+        );
+        let (rel_default_out, rel_default_gradle, rel_default_flags) = run_case(
+            "out-auto-release-on-default-pg",
+            AndroidMinifyMode::Auto,
+            &release_on_default_pg,
+        );
+        assert_eq!(rel_default_flags, (true, false));
+        assert!(rel_default_gradle.contains("release {\n            minifyEnabled true"));
+        assert!(rel_default_gradle.contains(
+            "proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-unbound.txt'"
+        ));
+        assert!(!rel_default_gradle.contains("'proguard-user.txt'"));
+        assert!(!rel_default_out.join("app/proguard-user.txt").exists());
+
+        // 5. `--minify r8` overrides AndroidMinifyRelease: 0 to minifyEnabled true.
+        let (_, r8_override_gradle, r8_override_flags) =
+            run_case("out-r8-override", AndroidMinifyMode::R8, &explicit_zero);
+        assert_eq!(r8_override_flags, (true, true));
+        assert!(r8_override_gradle.contains("release {\n            minifyEnabled true"));
+        assert!(r8_override_gradle.contains("debug {\n            minifyEnabled true"));
+        assert!(r8_override_gradle.contains("'proguard-unbound.txt'"));
+
+        // 6. `--minify off` overrides AndroidMinifyRelease: 1 to minifyEnabled false.
+        let (_, off_override_gradle, off_override_flags) = run_case(
+            "out-off-override",
+            AndroidMinifyMode::Off,
+            &release_on_custom,
+        );
+        assert_eq!(off_override_flags, (false, false));
+        assert!(off_override_gradle.contains("release {\n            minifyEnabled false"));
+        assert!(off_override_gradle.contains("debug {\n            minifyEnabled false"));
+        assert!(!off_override_gradle.contains("minifyEnabled true"));
+        assert!(!off_override_gradle.contains("proguardFiles"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
