@@ -12,7 +12,7 @@
 //! str   := u32:length utf8
 //! ```
 //! Little endian. All type names, map keys, and repeated scalars are interned once in the leading
-//! string table ordered by descending frequency so the hottest symbols receive single-byte (`<256`)
+//! string table ordered by descending frequency so the hottest strings receive single-byte (`<256`)
 //! `u32` indices, while single-occurrence scalars are written inline (tag 4) to avoid string-table
 //! bloat and per-entry managed decode arrays. Large lowercase hex blobs under binary payload keys
 //! (`_typelessdata`, `m_IndexBuffer`, `image data`, `m_SourceTextureData`, `m_FontData`,
@@ -1470,7 +1470,7 @@ mod tests {
         let encoded = encode_documents(&docs);
         assert_eq!(&encoded[..4], BINARY_MAGIC);
 
-        // Parse string table to verify single-use scalars were NOT added and hot symbols sit first.
+        // Parse string table to verify single-use scalars were NOT added and hot strings sit first.
         let string_count = u32::from_le_bytes(encoded[4..8].try_into().unwrap()) as usize;
         let mut pos = 8usize;
         let mut table = Vec::with_capacity(string_count);
