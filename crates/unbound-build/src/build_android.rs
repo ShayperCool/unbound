@@ -5598,21 +5598,44 @@ fn bake_android_yaml_documents(
 ///   omitting the raw source file, since variants are precompiled in `shaders.ushader` and
 ///   ShaderLab headers live in `manifest.shader_headers`.
 /// - `.compute` entries whose `#pragma kernel` header is already recorded in `shader_headers`
-///   likewise omit their raw HLSL file while keeping their `asset_index` record.
+///   likewise omit their raw HLSL file while keeping their `asset_index` record (with `pack_path`
+///   cleared so runtime extraction skips the omitted payload).
+/// - Raw `.shader`/`.shadergraph` payloads are only pruned when every non-`StreamingAssets`
+///   `kind == "shader"` entry has a populated `shader_name`; otherwise the runtime falls back to
+///   scanning raw shader text on disk for `Shader.Find`.
 /// - Compile-time includes (`.cginc`, `.hlsl`, `.glslinc`, `.hlslinc`, `.shadersubgraph`) outside
-///   `StreamingAssets/` (when not baked into a `scripted` artifact) are dropped completely.
+///   `StreamingAssets/` (when not baked into a `scripted` or `yaml` artifact) are dropped completely.
 fn prune_android_redundant_staged_assets(
     packed_assets: &mut Vec<String>,
     asset_index: &mut Vec<PackedAssetEntry>,
     staged_asset_sources: &mut BTreeMap<String, PathBuf>,
     shader_headers: &BTreeMap<String, String>,
 ) {
+    let all_shaders_have_names = asset_index.iter().all(|entry| {
+        if entry.kind != "shader" {
+            return true;
+        }
+        let ext = Path::new(&entry.unity_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "shader" | "shadergraph") {
+            return true;
+        }
+        entry.shader_name.as_deref().is_some_and(|n| !n.is_empty())
+    });
+
     let mut dropped_packs: BTreeSet<String> = BTreeSet::new();
+    let mut retained_index_packs: BTreeSet<String> = BTreeSet::new();
     let mut keep_index = Vec::with_capacity(asset_index.len());
 
-    for entry in asset_index.iter() {
+    for entry in asset_index.iter_mut() {
         let in_sa = crate::asset_discovery::is_streaming_assets_unity_path(&entry.unity_path);
         if in_sa {
+            if !entry.pack_path.is_empty() {
+                retained_index_packs.insert(entry.pack_path.clone());
+            }
             keep_index.push(true);
             continue;
         }
@@ -5622,11 +5645,15 @@ fn prune_android_redundant_staged_assets(
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
 
-        if entry.kind == "shader"
+        if all_shaders_have_names
+            && entry.kind == "shader"
             && matches!(ext.as_str(), "shader" | "shadergraph")
             && entry.shader_name.as_deref().is_some_and(|n| !n.is_empty())
         {
-            dropped_packs.insert(entry.pack_path.clone());
+            if !entry.pack_path.is_empty() {
+                dropped_packs.insert(entry.pack_path.clone());
+                entry.pack_path.clear();
+            }
             keep_index.push(true);
             continue;
         }
@@ -5637,27 +5664,38 @@ fn prune_android_redundant_staged_assets(
                 .get(&entry.unity_path)
                 .is_some_and(|h| !h.is_empty())
         {
-            dropped_packs.insert(entry.pack_path.clone());
+            if !entry.pack_path.is_empty() {
+                dropped_packs.insert(entry.pack_path.clone());
+                entry.pack_path.clear();
+            }
             keep_index.push(true);
             continue;
         }
 
-        if entry.kind != "scripted"
+        if !matches!(entry.kind.as_str(), "scripted" | "yaml")
             && matches!(
                 ext.as_str(),
                 "cginc" | "hlsl" | "glslinc" | "hlslinc" | "shadersubgraph"
             )
         {
-            dropped_packs.insert(entry.pack_path.clone());
+            if !entry.pack_path.is_empty() {
+                dropped_packs.insert(entry.pack_path.clone());
+            }
             keep_index.push(false);
             continue;
         }
 
+        if !entry.pack_path.is_empty() {
+            retained_index_packs.insert(entry.pack_path.clone());
+        }
         keep_index.push(true);
     }
 
     // Also drop any unindexed compile-time shader include files outside `StreamingAssets/`.
     for pack_rel in staged_asset_sources.keys() {
+        if retained_index_packs.contains(pack_rel) {
+            continue;
+        }
         let unity_rel = pack_rel.strip_prefix("assets/").unwrap_or(pack_rel);
         if crate::asset_discovery::is_streaming_assets_unity_path(unity_rel) {
             continue;
@@ -5781,12 +5819,26 @@ impl AndroidTextureMeta {
     }
 
     /// True when Unity's Android import contract discards alpha (normal maps encoded XYZ via
-    /// `NORMALMAP_PLAIN`, `AlphaSource::None`, or explicit alpha-less target formats like
-    /// `ETC2_RGB`/`RGB24`).
+    /// `NORMALMAP_PLAIN`, `AlphaSource::None` on non-lighting textures, or explicit alpha-less
+    /// target formats like `ETC2_RGB`/`RGB24`).
+    ///
+    /// Preserves alpha for `Lightmap` (RGBM multiplier), `Shadowmask` (4th occlusion channel),
+    /// `DirectionalLightmap`, and legacy `ASTC_RGBA_*` (`54..=59`) explicit formats.
     fn force_opaque(&self) -> bool {
-        self.settings.texture_type == unbound_assets::texture::TextureType::NormalMap
-            || self.settings.alpha_source == unbound_assets::texture::AlphaSource::None
-            || self.settings.format_alpha == Some(false)
+        use unbound_assets::texture::{AlphaSource, TextureType};
+        match self.settings.texture_type {
+            TextureType::NormalMap => return true,
+            TextureType::Lightmap | TextureType::Shadowmask | TextureType::DirectionalLightmap => {
+                return false;
+            }
+            _ => {}
+        }
+        if matches!(self.settings.explicit_format, Some(54..=59)) {
+            return false;
+        }
+        self.settings.format_alpha == Some(false)
+            || (self.settings.alpha_source == AlphaSource::None
+                && self.settings.format_alpha != Some(true))
     }
 
     /// True for non-color / baked textures (normal maps, lightmaps, shadowmasks, cookies, single
@@ -5879,7 +5931,12 @@ fn select_android_block_format(
                 Some(50 | 56) if aligned(6) => return Some(UtexFormat::Astc6x6),
                 Some(51 | 57) if aligned(8) => return Some(UtexFormat::Astc8x8),
                 Some(34 | 45) if aligned(4) => return Some(UtexFormat::Etc2Rgb8),
-                Some(47) if aligned(4) => return Some(UtexFormat::Etc2Rgba8),
+                Some(47)
+                    if aligned(4)
+                        && texture_type != unbound_assets::texture::TextureType::NormalMap =>
+                {
+                    return Some(UtexFormat::Etc2Rgba8);
+                }
                 _ => {}
             }
             let is_normal_map = texture_type == unbound_assets::texture::TextureType::NormalMap;
@@ -5917,30 +5974,46 @@ fn select_android_block_format(
 }
 
 /// Encodes one RGBA8 2D subresource into the selected mobile `.utex` block format.
+/// Returns `None` if input dimensions do not match or block encoding fails, so callers never
+/// write raw RGBA bytes under a compressed `.utex` format tag.
 fn compress_android_block_slice(
     fmt: unbound_bundle::utex::UtexFormat,
     rgba: &[u8],
     width: u32,
     height: u32,
     compression_quality: i32,
-) -> Vec<u8> {
+) -> Option<Vec<u8>> {
     use unbound_bundle::utex::UtexFormat;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() < expected {
+        return None;
+    }
     match fmt {
-        UtexFormat::Etc2Rgb8 => unbound_assets::texture::compress_etc2_rgb8(rgba, width, height),
-        UtexFormat::Etc2Rgba8 => unbound_assets::texture::compress_etc2_rgba8(rgba, width, height),
-        UtexFormat::Astc4x4 => {
-            unbound_assets::texture::compress_astc_rgba(rgba, width, height, 4, compression_quality)
-                .unwrap_or_else(|| unbound_assets::texture::compress_astc_4x4(rgba, width, height))
-        }
+        UtexFormat::Etc2Rgb8 => Some(unbound_assets::texture::compress_etc2_rgb8(
+            rgba, width, height,
+        )),
+        UtexFormat::Etc2Rgba8 => Some(unbound_assets::texture::compress_etc2_rgba8(
+            rgba, width, height,
+        )),
+        UtexFormat::Astc4x4 => Some(
+            unbound_assets::texture::compress_astc_rgba(
+                rgba,
+                width,
+                height,
+                4,
+                compression_quality,
+            )
+            .unwrap_or_else(|| unbound_assets::texture::compress_astc_4x4(rgba, width, height)),
+        ),
         UtexFormat::Astc6x6 => {
             unbound_assets::texture::compress_astc_rgba(rgba, width, height, 6, compression_quality)
-                .unwrap_or_else(|| rgba.to_vec())
         }
         UtexFormat::Astc8x8 => {
             unbound_assets::texture::compress_astc_rgba(rgba, width, height, 8, compression_quality)
-                .unwrap_or_else(|| rgba.to_vec())
         }
-        _ => rgba.to_vec(),
+        _ => None,
     }
 }
 
@@ -6051,10 +6124,11 @@ fn compress_android_textures_incremental(
     use std::sync::atomic::{AtomicUsize, Ordering};
     use unbound_bundle::utex::{UTEX_FORMAT_VERSION, UtexDimension, UtexFormat};
 
-    const ANDROID_UTEX_CACHE_VERSION: u32 = 20;
-    const SKIP_MARKER: &[u8] = b"v20-skip";
+    const ANDROID_UTEX_CACHE_VERSION: u32 = 21;
+    const SKIP_MARKER: &[u8] = b"v21-skip";
     const LARGE_RAW_TEXTURE_BYTES: usize = 256 * 1024;
     const LARGE_RAW_TEXTURE_DIM: u32 = 512;
+    const OVERSIZED_PNG_BUDGET_BYTES: usize = 1024 * 1024;
     let lighting = project.settings.lighting_encodings("Android");
     let gamma = !crate::shader_precompile::project_uses_linear_color_space(project);
     let measured_import_encoders =
@@ -6231,7 +6305,12 @@ fn compress_android_textures_incremental(
                 }
             }
         } else {
-            let opaque = job.meta.force_opaque() || is_all_subresources_opaque(&flat_subs);
+            // `import_texture` + `encode_lighting` already enforce Unity's alpha contract on
+            // `flat_subs` (stripping alpha on `AlphaSource::None` color textures while preserving
+            // RGBM Lightmap alpha and Shadowmask's 4th channel).
+            let opaque = job.meta.settings.texture_type
+                == unbound_assets::texture::TextureType::NormalMap
+                || is_all_subresources_opaque(&flat_subs);
             let target_fmt = if dim != UtexDimension::Tex3D
                 && !job.meta.settings.uncompressed
                 && !imported.is_readable
@@ -6248,20 +6327,23 @@ fn compress_android_textures_incremental(
             } else {
                 None
             };
+            let encoded_blocks = target_fmt.and_then(|fmt| {
+                let mut out_subs = Vec::with_capacity(flat_subs.len());
+                for &(mw, mh, _level_idx, slice_data) in &flat_subs {
+                    let data = compress_android_block_slice(
+                        fmt,
+                        slice_data,
+                        mw,
+                        mh,
+                        job.meta.settings.compression_quality,
+                    )?;
+                    out_subs.push((mw, mh, data));
+                }
+                Some((fmt, out_subs))
+            });
             let (fmt, subs): (UtexFormat, Vec<(u32, u32, Vec<u8>)>) =
-                if let Some(target_fmt) = target_fmt {
-                    let mut out_subs = Vec::with_capacity(flat_subs.len());
-                    for &(mw, mh, _level_idx, slice_data) in &flat_subs {
-                        let data = compress_android_block_slice(
-                            target_fmt,
-                            slice_data,
-                            mw,
-                            mh,
-                            job.meta.settings.compression_quality,
-                        );
-                        out_subs.push((mw, mh, data));
-                    }
-                    (target_fmt, out_subs)
+                if let Some((fmt, out_subs)) = encoded_blocks {
+                    (fmt, out_subs)
                 } else {
                     let out_subs = flat_subs
                         .iter()
@@ -6508,12 +6590,14 @@ fn compress_android_textures_incremental(
                     };
                 let is_oversized_raw = source_bytes.len() >= LARGE_RAW_TEXTURE_BYTES
                     || final_w.max(final_h) >= LARGE_RAW_TEXTURE_DIM;
-                let pack_uncompressed_utex = target_block_fmt.is_none()
+                let consider_uncompressed_utex = target_block_fmt.is_none()
                     && !decoded.jpeg
                     && final_w >= 16
                     && final_h >= 16
                     && (job.meta.is_baked_or_data_texture() || is_oversized_raw);
-                if target_block_fmt.is_none() && !pack_uncompressed_utex && resize_target.is_none()
+                if target_block_fmt.is_none()
+                    && !consider_uncompressed_utex
+                    && resize_target.is_none()
                 {
                     return None;
                 }
@@ -6561,14 +6645,16 @@ fn compress_android_textures_incremental(
                 let wrap_w = job.meta.settings.wrap_w as u32;
                 let filter_mode = job.meta.settings.filter as u32;
 
-                if let Some(fmt) = target_block_fmt {
-                    let blocks = compress_android_block_slice(
+                if let Some((fmt, blocks)) = target_block_fmt.and_then(|fmt| {
+                    compress_android_block_slice(
                         fmt,
                         &rgba,
                         w,
                         h,
                         job.meta.settings.compression_quality,
-                    );
+                    )
+                    .map(|blocks| (fmt, blocks))
+                }) {
                     let rgba_len = (w as usize) * (h as usize) * 4;
                     match unbound_bundle::utex::encode_layered(
                         fmt,
@@ -6600,7 +6686,14 @@ fn compress_android_textures_incremental(
                             None
                         }
                     }
-                } else if pack_uncompressed_utex {
+                } else if consider_uncompressed_utex || target_block_fmt.is_some() {
+                    let force_baked = job.meta.is_baked_or_data_texture();
+                    let fallback_png = if !force_baked && resize_target.is_some() {
+                        encode_resized_png_rgba8(&rgba, w, h, opaque)
+                    } else {
+                        None
+                    };
+                    let reference_len = fallback_png.as_ref().map_or(source_bytes.len(), Vec::len);
                     let rgba_len = (w as usize) * (h as usize) * 4;
                     match unbound_bundle::utex::encode_layered(
                         UtexFormat::Rgba8,
@@ -6618,18 +6711,29 @@ fn compress_android_textures_incremental(
                     ) {
                         Ok(b) => {
                             let packed = unbound_bundle::utex::compress_envelope(b);
-                            let comp_len = packed.len();
-                            encoded_stats = Some((rgba_len as u64, comp_len as u64));
-                            total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
-                            total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
-                            Some(EncodedTex::Utex(packed))
+                            // Always pack baked/data textures (normal maps, etc.) and textures
+                            // meeting the 1 MiB oversized-PNG budget or shrinking under UTZ1;
+                            // keep smaller compact PNGs for detailed < 1 MiB isReadable/uncompressed
+                            // textures so APK size never regresses.
+                            if force_baked
+                                || reference_len >= OVERSIZED_PNG_BUDGET_BYTES
+                                || packed.len() < reference_len
+                            {
+                                let comp_len = packed.len();
+                                encoded_stats = Some((rgba_len as u64, comp_len as u64));
+                                total_rgba_bytes.fetch_add(rgba_len, Ordering::Relaxed);
+                                total_compressed_bytes.fetch_add(comp_len, Ordering::Relaxed);
+                                Some(EncodedTex::Utex(packed))
+                            } else {
+                                fallback_png.map(EncodedTex::ResizedPng)
+                            }
                         }
                         Err(err) => {
                             tracing::warn!(
                                 "Android lossless .utex encode failed for {}: {err:#}",
                                 job.source_path.display()
                             );
-                            None
+                            fallback_png.map(EncodedTex::ResizedPng)
                         }
                     }
                 } else if decoded.jpeg && opaque {
@@ -6639,9 +6743,11 @@ fn compress_android_textures_incremental(
                             encode_resized_png_rgba8(&rgba, w, h, true).map(EncodedTex::ResizedPng)
                         })?;
                     Some(encoded)
-                } else {
+                } else if resize_target.is_some() {
                     let bytes = encode_resized_png_rgba8(&rgba, w, h, opaque)?;
                     Some(EncodedTex::ResizedPng(bytes))
+                } else {
+                    None
                 }
             })();
 
@@ -10312,6 +10418,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(
             root.join("Packages/manifest.json"),
             r#"{"dependencies":{}}"#,
         )
@@ -10468,6 +10579,11 @@ mod tests {
         fs::write(
             root.join("ProjectSettings/ProjectVersion.txt"),
             "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
         )
         .unwrap();
         fs::write(
@@ -10706,6 +10822,11 @@ mod tests {
         fs::write(
             root.join("ProjectSettings/ProjectVersion.txt"),
             "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
         )
         .unwrap();
         fs::write(
@@ -11210,6 +11331,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(
             root.join("Packages/manifest.json"),
             r#"{"dependencies":{}}"#,
         )
@@ -11312,6 +11438,11 @@ mod tests {
         fs::write(
             root.join("ProjectSettings/ProjectVersion.txt"),
             "m_EditorVersion: 6000.0.71f1\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
         )
         .unwrap();
         fs::write(
@@ -11782,6 +11913,11 @@ mod tests {
         )
         .unwrap();
         fs::write(
+            root.join("ProjectSettings/ProjectSettings.asset"),
+            "%YAML 1.1\n--- !u!129 &1\nPlayerSettings:\n  m_BuildTargetGroupLightmapEncodingQuality:\n  - m_BuildTarget: Android\n    m_EncodingQuality: 1\n",
+        )
+        .unwrap();
+        fs::write(
             root.join("Packages/manifest.json"),
             r#"{"dependencies":{}}"#,
         )
@@ -11837,13 +11973,50 @@ mod tests {
         )
         .unwrap();
 
-        // 4) Large 512x512 `isReadable: 1` diffuse PNG:
-        //    must stay lossless Rgba8 (for CPU GetPixels32) inside UTZ1 .utex (no oversized raw PNG!).
-        let readable_big = root.join("Assets/ReadableBig.png");
-        write_png(&readable_big, 512, 512, Box::new(|_, _| [33, 66, 99, 200]));
+        // 4a) Large uncompressed 512x512 `isReadable: 1` TGA (>= 1 MiB source):
+        //     must stay lossless Rgba8 (for CPU GetPixels32) inside UTZ1 .utex, shrinking raw TGA.
+        let readable_tga = root.join("Assets/ReadableBig.tga");
+        {
+            let mut tga = Vec::with_capacity(18 + 512 * 512 * 4);
+            tga.extend_from_slice(&[0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 32, 8]);
+            for _ in 0..(512 * 512) {
+                tga.extend_from_slice(&[99, 66, 33, 200]); // BGRA -> RGBA [33, 66, 99, 200]
+            }
+            fs::write(&readable_tga, &tga).unwrap();
+            assert!(fs::metadata(&readable_tga).unwrap().len() >= 1024 * 1024);
+        }
         fs::write(
-            root.join("Assets/ReadableBig.png.meta"),
+            root.join("Assets/ReadableBig.tga.meta"),
             "fileFormatVersion: 2\nguid: 10101010101010101010101010101004\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 4b) Control: realistic detailed 512x512 `isReadable: 1` PNG (< 1 MiB source) where PNG
+        //     filtering + deflate is much smaller than LZ4 UTZ1 must remain compact PNG instead of
+        //     bloating APK size.
+        let readable_noisy_png = root.join("Assets/ReadableNoisy.png");
+        write_png(
+            &readable_noisy_png,
+            512,
+            512,
+            Box::new(|x, y| {
+                let h = (x.wrapping_mul(2654435761) ^ y.wrapping_mul(2246822519))
+                    .wrapping_mul(0x9e3779b1);
+                [
+                    (((x / 2) + (h & 0x0f)) & 0xff) as u8,
+                    (((y / 2) + ((h >> 8) & 0x0f)) & 0xff) as u8,
+                    ((((x + y) / 4) + ((h >> 16) & 0x0f)) & 0xff) as u8,
+                    255,
+                ]
+            }),
+        );
+        assert!(
+            fs::metadata(&readable_noisy_png).unwrap().len() < 1024 * 1024,
+            "noisy 512x512 control PNG must be below the 1 MiB budget"
+        );
+        fs::write(
+            root.join("Assets/ReadableNoisy.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101007\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  isReadable: 1\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
         )
         .unwrap();
 
@@ -11860,6 +12033,31 @@ mod tests {
         // 6) Control: 512x512 PNG inside StreamingAssets/ must stay untouched raw PNG.
         let sa_png = root.join("Assets/StreamingAssets/RawNormal.png");
         write_png(&sa_png, 512, 512, Box::new(|_, _| [128, 128, 255, 255]));
+
+        // 7) RGBM Lightmap (`textureType: 6`, `alphaUsage: 0`) under Android Normal quality:
+        //    must preserve the RGBM multiplier alpha channel in Etc2Rgba8 (never strip to Etc2Rgb8!).
+        let lightmap_png = root.join("Assets/Scene_Lightmap.png");
+        write_png(&lightmap_png, 64, 64, Box::new(|_, _| [128, 128, 128, 255]));
+        fs::write(
+            root.join("Assets/Scene_Lightmap.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101008\nTextureImporter:\n  serializedVersion: 12\n  textureType: 6\n  alphaUsage: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
+        // 8) Shadowmask (`textureType: 11`, `alphaUsage: 0`) with 4th occlusion channel = 100:
+        //    must preserve alpha channel in Etc2Rgba8 (never strip to Etc2Rgb8!).
+        let shadowmask_png = root.join("Assets/Scene_Shadowmask.png");
+        write_png(
+            &shadowmask_png,
+            64,
+            64,
+            Box::new(|_, _| [200, 150, 100, 100]),
+        );
+        fs::write(
+            root.join("Assets/Scene_Shadowmask.png.meta"),
+            "fileFormatVersion: 2\nguid: 10101010101010101010101010101009\nTextureImporter:\n  serializedVersion: 12\n  textureType: 11\n  alphaUsage: 0\n  platformSettings:\n  - buildTarget: DefaultTexturePlatform\n    maxTextureSize: 2048\n    textureCompression: 1\n",
+        )
+        .unwrap();
 
         let project = Project::open_with_options(
             &root,
@@ -11889,8 +12087,8 @@ mod tests {
             ),
             (
                 "10101010101010101010101010101004",
-                "Assets/ReadableBig.png",
-                &readable_big,
+                "Assets/ReadableBig.tga",
+                &readable_tga,
             ),
             (
                 "10101010101010101010101010101005",
@@ -11901,6 +12099,21 @@ mod tests {
                 "10101010101010101010101010101006",
                 "Assets/StreamingAssets/RawNormal.png",
                 &sa_png,
+            ),
+            (
+                "10101010101010101010101010101007",
+                "Assets/ReadableNoisy.png",
+                &readable_noisy_png,
+            ),
+            (
+                "10101010101010101010101010101008",
+                "Assets/Scene_Lightmap.png",
+                &lightmap_png,
+            ),
+            (
+                "10101010101010101010101010101009",
+                "Assets/Scene_Shadowmask.png",
+                &shadowmask_png,
             ),
         ];
 
@@ -11978,12 +12191,12 @@ mod tests {
         assert!(!d2.srgb);
         assert_eq!(&d2.blocks()[0..4], &[140, 120, 250, 255]);
 
-        // 4) Large isReadable texture -> lossless UTZ1 Rgba8 .utex with exact CPU-readable pixels.
+        // 4a) Large uncompressed isReadable TGA (>= 1 MiB) -> lossless UTZ1 Rgba8 .utex with exact pixels.
         assert_eq!(
             asset_index[3].pack_path,
-            "assets/Assets/ReadableBig.png.utex"
+            "assets/Assets/ReadableBig.tga.utex"
         );
-        let b3 = fs::read(&sources["assets/Assets/ReadableBig.png.utex"]).unwrap();
+        let b3 = fs::read(&sources["assets/Assets/ReadableBig.tga.utex"]).unwrap();
         assert_eq!(&b3[..4], unbound_bundle::utex::UTEX_LZ4_MAGIC);
         assert!(
             b3.len() < 512 * 512 * 4 / 10,
@@ -12011,6 +12224,47 @@ mod tests {
         assert_eq!(
             sources["assets/Assets/StreamingAssets/RawNormal.png"],
             sa_png
+        );
+
+        // 4b) Control: noisy < 1 MiB isReadable PNG stays compact PNG (never bloats into UTZ1).
+        assert_eq!(asset_index[6].pack_path, "assets/Assets/ReadableNoisy.png");
+        assert_eq!(
+            sources["assets/Assets/ReadableNoisy.png"],
+            readable_noisy_png
+        );
+
+        // 7) RGBM Lightmap with alphaUsage: 0 -> Etc2Rgba8 preserving RGBM multiplier alpha (< 255).
+        assert_eq!(
+            asset_index[7].pack_path,
+            "assets/Assets/Scene_Lightmap.png.utex"
+        );
+        let b7 = fs::read(&sources["assets/Assets/Scene_Lightmap.png.utex"]).unwrap();
+        let d7 = unbound_bundle::utex::decode(&b7).unwrap();
+        assert_eq!(d7.format, unbound_bundle::utex::UtexFormat::Etc2Rgba8);
+        let rgba7 =
+            unbound_bundle::utex::decode_to_rgba8(d7.format, d7.width, d7.height, d7.blocks())
+                .unwrap();
+        assert!(
+            rgba7[3] < 200,
+            "RGBM lightmap multiplier alpha must not be clobbered to 255, got {}",
+            rgba7[3]
+        );
+
+        // 8) Shadowmask with alphaUsage: 0 -> Etc2Rgba8 preserving 4th occlusion channel (~100).
+        assert_eq!(
+            asset_index[8].pack_path,
+            "assets/Assets/Scene_Shadowmask.png.utex"
+        );
+        let b8 = fs::read(&sources["assets/Assets/Scene_Shadowmask.png.utex"]).unwrap();
+        let d8 = unbound_bundle::utex::decode(&b8).unwrap();
+        assert_eq!(d8.format, unbound_bundle::utex::UtexFormat::Etc2Rgba8);
+        let rgba8 =
+            unbound_bundle::utex::decode_to_rgba8(d8.format, d8.width, d8.height, d8.blocks())
+                .unwrap();
+        assert!(
+            (rgba8[3] as i32 - 100).abs() <= 8,
+            "Shadowmask 4th channel alpha must be preserved (~100), got {}",
+            rgba8[3]
         );
 
         let _ = fs::remove_dir_all(&root);
@@ -12260,9 +12514,22 @@ mod tests {
             ),
             Some(UtexFormat::Astc4x4)
         );
+        // Consistent with Etc2: explicit ETC2_RGBA8 (47) on a NormalMap must not emit Etc2Rgba8.
+        assert_eq!(
+            select_android_block_format(
+                AndroidTextureCompression::AstcAuto,
+                64,
+                64,
+                true,
+                Some(47),
+                1,
+                TextureType::NormalMap
+            ),
+            Some(UtexFormat::Astc4x4)
+        );
 
         // End-to-end AstcAuto encode of a 64x64 albedo (downscaled from 128x128 via Android maxTextureSize)
-        // produces a valid, GPU-aligned Astc8x8 .utex that is 4x smaller than Astc4x4 in VRAM.
+        // plus a legacy ASTC_RGBA_4x4 (textureFormat: 54) transparent sprite preserving alpha.
         let root = std::env::temp_dir().join(format!(
             "unbound_android_astc_auto_test_{}",
             crate::incremental::unique_tmp_suffix()
@@ -12290,6 +12557,18 @@ mod tests {
         )
         .unwrap();
 
+        let legacy_astc_path = root.join("Assets/LegacyAstcRgba.png");
+        let mut legacy_img = image::RgbaImage::new(64, 64);
+        for p in legacy_img.pixels_mut() {
+            *p = image::Rgba([180, 90, 45, 90]);
+        }
+        legacy_img.save(&legacy_astc_path).unwrap();
+        fs::write(
+            root.join("Assets/LegacyAstcRgba.png.meta"),
+            "fileFormatVersion: 2\nguid: 20202020202020202020202020202002\nTextureImporter:\n  serializedVersion: 12\n  textureType: 0\n  platformSettings:\n  - buildTarget: Android\n    overridden: 1\n    maxTextureSize: 2048\n    textureFormat: 54\n    textureCompression: 1\n",
+        )
+        .unwrap();
+
         let project = Project::open_with_options(
             &root,
             &unbound_project::OpenOptions {
@@ -12298,19 +12577,38 @@ mod tests {
             },
         )
         .unwrap();
-        let mut packed_assets = vec!["assets/Assets/Terrain.png".to_string()];
-        let mut asset_index = vec![PackedAssetEntry {
-            guid: "20202020202020202020202020202001".into(),
-            unity_path: "Assets/Terrain.png".into(),
-            pack_path: "assets/Assets/Terrain.png".into(),
-            kind: "texture".into(),
-            main_file_id: 0,
-            main_name: None,
-            shader_name: None,
-            texture: None,
-        }];
+        let mut packed_assets = vec![
+            "assets/Assets/Terrain.png".to_string(),
+            "assets/Assets/LegacyAstcRgba.png".to_string(),
+        ];
+        let mut asset_index = vec![
+            PackedAssetEntry {
+                guid: "20202020202020202020202020202001".into(),
+                unity_path: "Assets/Terrain.png".into(),
+                pack_path: "assets/Assets/Terrain.png".into(),
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "20202020202020202020202020202002".into(),
+                unity_path: "Assets/LegacyAstcRgba.png".into(),
+                pack_path: "assets/Assets/LegacyAstcRgba.png".into(),
+                kind: "texture".into(),
+                main_file_id: 0,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+        ];
         let mut sources = BTreeMap::new();
         sources.insert("assets/Assets/Terrain.png".into(), tex_path.clone());
+        sources.insert(
+            "assets/Assets/LegacyAstcRgba.png".into(),
+            legacy_astc_path.clone(),
+        );
 
         compress_android_textures_incremental(
             &project,
@@ -12329,6 +12627,29 @@ mod tests {
         assert_eq!((decoded.width, decoded.height), (64, 64));
         assert_eq!(decoded.format, UtexFormat::Astc8x8);
         assert_eq!(decoded.blocks().len(), (64 / 8) * (64 / 8) * 16);
+
+        // Legacy ASTC_RGBA_4x4 (textureFormat: 54) must keep Astc4x4 and preserve alpha (~90).
+        assert_eq!(
+            asset_index[1].pack_path,
+            "assets/Assets/LegacyAstcRgba.png.utex"
+        );
+        let legacy_dec = unbound_bundle::utex::decode(
+            &fs::read(&sources["assets/Assets/LegacyAstcRgba.png.utex"]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(legacy_dec.format, UtexFormat::Astc4x4);
+        let legacy_rgba = unbound_bundle::utex::decode_to_rgba8(
+            legacy_dec.format,
+            legacy_dec.width,
+            legacy_dec.height,
+            legacy_dec.blocks(),
+        )
+        .unwrap();
+        assert!(
+            (legacy_rgba[3] as i32 - 90).abs() <= 12,
+            "legacy ASTC_RGBA_4x4 (54) alpha must not be clobbered to 255, got {}",
+            legacy_rgba[3]
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -12461,21 +12782,30 @@ mod tests {
             &shader_headers,
         );
 
-        // Raw .shader and .compute payloads are dropped while preserving asset_index + shader_headers.
+        // Raw .shader and .compute payloads are dropped while preserving asset_index + shader_headers
+        // and clearing `pack_path` so runtime extraction skips the omitted payload.
         assert!(!staged_sources.contains_key("assets/Assets/Shaders/Custom.shader"));
         assert!(!packed_assets.contains(&"assets/Assets/Shaders/Custom.shader".to_string()));
+        let shader_entry = asset_index.iter().find(|e| e.guid == shader_guid).expect(
+            "shader asset_index metadata must remain intact for Shader.Find / material refs",
+        );
+        assert_eq!(shader_entry.shader_name.as_deref(), Some("Custom/Test"));
         assert!(
-            asset_index
-                .iter()
-                .any(|e| e.guid == shader_guid && e.shader_name.as_deref() == Some("Custom/Test")),
-            "shader asset_index metadata must remain intact for Shader.Find / material refs"
+            shader_entry.pack_path.is_empty(),
+            "pruned shader entry must clear pack_path, got {:?}",
+            shader_entry.pack_path
         );
         assert!(shader_headers.contains_key("Custom/Test"));
 
         assert!(!staged_sources.contains_key("assets/Assets/Resources/Sim.compute"));
+        let compute_entry = asset_index
+            .iter()
+            .find(|e| e.guid == compute_guid)
+            .expect("compute asset_index entry must remain intact");
         assert!(
-            asset_index.iter().any(|e| e.guid == compute_guid),
-            "compute asset_index entry must remain intact"
+            compute_entry.pack_path.is_empty(),
+            "pruned compute entry must clear pack_path, got {:?}",
+            compute_entry.pack_path
         );
         assert!(shader_headers.contains_key("Assets/Resources/Sim.compute"));
 
@@ -12493,6 +12823,72 @@ mod tests {
         assert!(staged_sources.contains_key("assets/Assets/Resources/Data.txt"));
         assert!(staged_sources.contains_key("assets/Assets/StreamingAssets/Raw.shader"));
         assert!(staged_sources.contains_key("assets/Assets/StreamingAssets/Include.hlsl"));
+
+        // Control: when ANY non-StreamingAssets shader lacks `shader_name`, raw `.shader` payloads
+        // must stay staged so Android `Shader.Find` fallback scan still works, and baked `yaml`
+        // `.hlsl` outputs from `ScriptedImporter` must not be pruned.
+        let mut fallback_packed = vec![
+            "assets/Assets/Shaders/Named.shader".to_string(),
+            "assets/Assets/Shaders/Unnamed.shader".to_string(),
+            "assets/Assets/Custom/Baked.hlsl".to_string(),
+        ];
+        let mut fallback_index = vec![
+            PackedAssetEntry {
+                guid: "40404040404040404040404040404001".into(),
+                unity_path: "Assets/Shaders/Named.shader".into(),
+                pack_path: "assets/Assets/Shaders/Named.shader".into(),
+                kind: "shader".into(),
+                main_file_id: 4800000,
+                main_name: None,
+                shader_name: Some("Custom/Named".into()),
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "40404040404040404040404040404002".into(),
+                unity_path: "Assets/Shaders/Unnamed.shader".into(),
+                pack_path: "assets/Assets/Shaders/Unnamed.shader".into(),
+                kind: "shader".into(),
+                main_file_id: 4800000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+            PackedAssetEntry {
+                guid: "40404040404040404040404040404003".into(),
+                unity_path: "Assets/Custom/Baked.hlsl".into(),
+                pack_path: "assets/Assets/Custom/Baked.hlsl".into(),
+                kind: "yaml".into(),
+                main_file_id: 11400000,
+                main_name: None,
+                shader_name: None,
+                texture: None,
+            },
+        ];
+        let mut fallback_sources = BTreeMap::new();
+        for p in &fallback_packed {
+            fallback_sources.insert(p.clone(), root.join(p));
+        }
+        prune_android_redundant_staged_assets(
+            &mut fallback_packed,
+            &mut fallback_index,
+            &mut fallback_sources,
+            &BTreeMap::new(),
+        );
+        assert!(fallback_sources.contains_key("assets/Assets/Shaders/Named.shader"));
+        assert!(fallback_sources.contains_key("assets/Assets/Shaders/Unnamed.shader"));
+        assert_eq!(
+            fallback_index[0].pack_path,
+            "assets/Assets/Shaders/Named.shader"
+        );
+        assert!(
+            fallback_sources.contains_key("assets/Assets/Custom/Baked.hlsl"),
+            "baked ScriptedImporter yaml output must not be pruned"
+        );
+        assert!(
+            fallback_index
+                .iter()
+                .any(|e| e.unity_path == "Assets/Custom/Baked.hlsl")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -55,13 +55,25 @@ pub struct DiscoveredAssets {
     pub reachable_guids: BTreeSet<String>,
 }
 
-/// Returns true if any path segment matches Unity's documented editor-only special folders
-/// (`Editor`, `Editor Default Resources`, or `Gizmos`, case-insensitive).
+/// Returns true if the path lies inside Unity's documented editor-only special folders:
+/// `Editor` at any folder depth, or `Editor Default Resources` / `Gizmos` directly at the `Assets/`
+/// root (case-insensitive).
 pub fn has_editor_segment(unity_path: &str) -> bool {
-    unity_path.split(['/', '\\']).any(|seg| {
-        seg.eq_ignore_ascii_case("Editor")
-            || seg.eq_ignore_ascii_case("Editor Default Resources")
-            || seg.eq_ignore_ascii_case("Gizmos")
+    let segs: Vec<&str> = unity_path
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segs.iter().any(|seg| seg.eq_ignore_ascii_case("Editor")) {
+        return true;
+    }
+    let root_dir = match segs.first().copied() {
+        Some(first) if first.eq_ignore_ascii_case("Assets") => (segs.len() >= 3).then(|| segs[1]),
+        Some(first) if first.eq_ignore_ascii_case("Packages") => None,
+        Some(first) => (segs.len() >= 2).then_some(first),
+        None => None,
+    };
+    root_dir.is_some_and(|seg| {
+        seg.eq_ignore_ascii_case("Editor Default Resources") || seg.eq_ignore_ascii_case("Gizmos")
     })
 }
 
@@ -1231,8 +1243,17 @@ mod tests {
             "Assets/Editor Default Resources/Skin.guiskin"
         ));
         assert!(has_editor_segment("Assets/Gizmos/LightIcon.png"));
+        assert!(has_editor_segment("Gizmos/LightIcon.png"));
+        assert!(has_editor_segment("Editor Default Resources/Skin.guiskin"));
         assert!(!has_editor_segment("Assets/Resources/Hud.png"));
         assert!(!has_editor_segment("Assets/Editorials/Banner.png"));
+        // Controls: `Gizmos` and `Editor Default Resources` are only editor-only at `Assets/` root.
+        assert!(!has_editor_segment("Assets/Resources/Gizmos/Gear.prefab"));
+        assert!(!has_editor_segment("Assets/Shaders/Gizmos/Outline.shader"));
+        assert!(!has_editor_segment("Packages/com.foo/Gizmos/Icon.png"));
+        assert!(!has_editor_segment(
+            "Assets/Sub/Editor Default Resources/RuntimeAsset.asset"
+        ));
 
         assert!(has_test_segment("Assets/Plugins/Extras~/Demo.png", false));
         assert!(has_test_segment(
