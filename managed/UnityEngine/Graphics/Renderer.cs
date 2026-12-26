@@ -2261,15 +2261,24 @@ namespace UnityEngine
             return new Matrix4x4[length];
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        void BumpVersion()
+        {
+            m_Version++;
+            if (m_LegacyValues != null)
+            {
+                m_LegacyValues.Clear();
+                m_LegacyValuesVersion = -1;
+            }
+        }
+
         public void Clear()
         {
             if (m_Entries.Count > 0) m_StructureVersion++;
             RecycleOwnedArrays();
             m_Entries.Clear();
             m_MatrixValues?.Clear();
-            m_LegacyValues?.Clear();
-            m_LegacyValuesVersion = -1;
-            m_Version++;
+            BumpVersion();
         }
 
         object ToBoxedObject(in PropertyValue v) => v.Kind switch
@@ -2470,7 +2479,7 @@ namespace UnityEngine
             m_Entries[nameID] = value;
             if (oldMatrixSlot >= 0)
                 ReleaseMatrixSlot(oldMatrixSlot);
-            m_Version++;
+            BumpVersion();
         }
 
         internal void Remove(int nameID)
@@ -2480,7 +2489,7 @@ namespace UnityEngine
                 if (existing.Kind == PropertyKind.Matrix)
                     ReleaseMatrixSlot(existing.IntValue);
                 m_StructureVersion++;
-                m_Version++;
+                BumpVersion();
             }
         }
 
@@ -2530,7 +2539,7 @@ namespace UnityEngine
                         break;
                 }
             }
-            m_Version++;
+            BumpVersion();
         }
 
         /// <summary>Replaces all properties in this block with a single <see cref="Vector4"/>
@@ -2541,7 +2550,7 @@ namespace UnityEngine
             {
                 if (FloatBits.Same(existing.Vec, value)) return false;
                 m_Entries[nameID] = PropertyValue.FromVector(value);
-                m_Version++;
+                BumpVersion();
                 return true;
             }
             RecycleOwnedArrays();
@@ -2549,7 +2558,7 @@ namespace UnityEngine
             m_MatrixValues?.Clear();
             m_Entries[nameID] = PropertyValue.FromVector(value);
             m_StructureVersion++;
-            m_Version++;
+            BumpVersion();
             return true;
         }
 
@@ -2622,7 +2631,7 @@ namespace UnityEngine
                             break;
                     }
                 }
-                m_Version++;
+                BumpVersion();
                 return true;
             }
             RecycleOwnedArrays();
@@ -2749,7 +2758,7 @@ namespace UnityEngine
             var array = PrepareFloatArraySlot(nameID, values.Length);
             int count = Math.Min(array.Length, values.Length);
             Array.Copy(values, 0, array, 0, count);
-            m_Version++;
+            BumpVersion();
         }
 
         void SetFloatArrayCore(int nameID, List<float> values)
@@ -2759,7 +2768,7 @@ namespace UnityEngine
             var array = PrepareFloatArraySlot(nameID, values.Count);
             int count = Math.Min(array.Length, values.Count);
             for (int i = 0; i < count; i++) array[i] = values[i];
-            m_Version++;
+            BumpVersion();
         }
 
         void SetVectorArrayCore(int nameID, Vector4[] values)
@@ -2769,7 +2778,7 @@ namespace UnityEngine
             var array = PrepareVectorArraySlot(nameID, values.Length);
             int count = Math.Min(array.Length, values.Length);
             Array.Copy(values, 0, array, 0, count);
-            m_Version++;
+            BumpVersion();
         }
 
         void SetVectorArrayCore(int nameID, List<Vector4> values)
@@ -2779,7 +2788,7 @@ namespace UnityEngine
             var array = PrepareVectorArraySlot(nameID, values.Count);
             int count = Math.Min(array.Length, values.Count);
             for (int i = 0; i < count; i++) array[i] = values[i];
-            m_Version++;
+            BumpVersion();
         }
 
         void SetMatrixArrayCore(int nameID, Matrix4x4[] values)
@@ -2789,7 +2798,7 @@ namespace UnityEngine
             var array = PrepareMatrixArraySlot(nameID, values.Length);
             int count = Math.Min(array.Length, values.Length);
             Array.Copy(values, 0, array, 0, count);
-            m_Version++;
+            BumpVersion();
         }
 
         void SetMatrixArrayCore(int nameID, List<Matrix4x4> values)
@@ -2799,7 +2808,7 @@ namespace UnityEngine
             var array = PrepareMatrixArraySlot(nameID, values.Count);
             int count = Math.Min(array.Length, values.Count);
             for (int i = 0; i < count; i++) array[i] = values[i];
-            m_Version++;
+            BumpVersion();
         }
 
         T[] GetArray<T>(int nameID, PropertyKind kind) =>
@@ -2830,7 +2839,7 @@ namespace UnityEngine
             if (m_Entries.TryGetValue(nameID, out var existing) && existing.Kind == PropertyKind.Matrix)
             {
                 m_MatrixValues[existing.IntValue] = value;
-                m_Version++;
+                BumpVersion();
                 return;
             }
             m_MatrixValues ??= new List<Matrix4x4>();
@@ -2838,7 +2847,7 @@ namespace UnityEngine
             m_MatrixValues.Add(value);
             m_Entries[nameID] = PropertyValue.FromMatrixIndex(idx);
             m_StructureVersion++;
-            m_Version++;
+            BumpVersion();
         }
         public void SetTexture(string name, Texture value) => SetTexture(Shader.PropertyToID(name), value);
         /// <summary>The texture with its decode values under `&lt;name&gt;_HDR`, which a vector of
@@ -3000,7 +3009,7 @@ namespace UnityEngine
         void CopySH(IReadOnlyList<SphericalHarmonicsL2> lightProbes, int sourceStart, int destStart, int count)
         {
             if (count == 0) return;
-            m_Version++;
+            BumpVersion();
             var a0 = ProbeArray(s_ShArrayIds[0], count);
             var a1 = ProbeArray(s_ShArrayIds[1], count);
             var a2 = ProbeArray(s_ShArrayIds[2], count);
@@ -3025,7 +3034,7 @@ namespace UnityEngine
         void CopyOcclusion(IReadOnlyList<Vector4> occlusionProbes, int sourceStart, int destStart, int count)
         {
             if (count == 0) return;
-            m_Version++;
+            BumpVersion();
             var array = ProbeArray(s_ProbesOcclusionId, count);
             for (int i = 0; i < count && destStart + i < array.Length; i++) array[destStart + i] = occlusionProbes[sourceStart + i];
         }

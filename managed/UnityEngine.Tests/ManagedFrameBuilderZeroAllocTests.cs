@@ -16,23 +16,72 @@ namespace UnityEngine.Tests
 
         public ManagedFrameBuilderZeroAllocTests(ITestOutputHelper output) => m_Output = output;
 
+        sealed class InnerShadowCameraObserver : MonoBehaviour
+        {
+            internal int PostRenderCount;
+            internal bool ObservedShadowCasters;
+            internal RenderTexture ObservedDepth;
+            internal RenderTexture ObservedShadowMask;
+
+            void OnPostRender()
+            {
+                PostRenderCount++;
+                ObservedShadowCasters = FrameBuilder.CollectedCastersForTests.Count > 0;
+                ObservedDepth = FrameBuilder.CameraDepthForTests;
+                ObservedShadowMask = FrameBuilder.ScreenShadowMaskForTests;
+            }
+        }
+
         sealed class NestedShadowCameraTrigger : MonoBehaviour
         {
             internal Camera NestedCamera;
-            internal int PreRenderCount;
+            internal int PostRenderCount;
             internal int NestedTriggerCount;
-            internal bool InnerHadShadowDraws;
+            internal RenderTexture OuterDepthBefore;
+            internal RenderTexture OuterDepthAfter;
+            internal RenderTexture OuterShadowMaskBefore;
+            internal RenderTexture OuterShadowMaskAfter;
+            internal bool OuterHasScreenShadowsBefore;
+            internal bool OuterHasScreenShadowsAfter;
+            internal int OuterCastersBefore;
+            internal int OuterCastersAfter;
+            internal byte[] LastNestedStreamBytes;
 
-            void OnPreRender()
+            void OnPostRender()
             {
-                PreRenderCount++;
+                PostRenderCount++;
                 if (NestedCamera != null)
                 {
                     NestedTriggerCount++;
+                    OuterDepthBefore = FrameBuilder.CameraDepthForTests;
+                    OuterShadowMaskBefore = FrameBuilder.ScreenShadowMaskForTests;
+                    OuterHasScreenShadowsBefore = FrameBuilder.HasScreenShadowsForTests;
+                    OuterCastersBefore = FrameBuilder.CollectedCastersForTests.Count;
+
+                    int streamStart = GfxStream.RecordedLength;
+                    uint epochStart = GfxStream.CurrentStreamEpoch;
                     NestedCamera.Render();
-                    InnerHadShadowDraws = FrameBuilder.CollectedCastersForTests.Count > 0;
+                    int sliceStart = GfxStream.CurrentStreamEpoch == epochStart ? streamStart : 0;
+                    LastNestedStreamBytes = GfxStream.CopyForTests(sliceStart);
+
+                    OuterDepthAfter = FrameBuilder.CameraDepthForTests;
+                    OuterShadowMaskAfter = FrameBuilder.ScreenShadowMaskForTests;
+                    OuterHasScreenShadowsAfter = FrameBuilder.HasScreenShadowsForTests;
+                    OuterCastersAfter = FrameBuilder.CollectedCastersForTests.Count;
                 }
             }
+        }
+
+        static int LastIndexOfBytes(byte[] haystack, byte[] needle)
+        {
+            if (needle.Length == 0 || haystack.Length < needle.Length) return -1;
+            for (int i = haystack.Length - needle.Length; i >= 0; i--)
+            {
+                int j = 0;
+                while (j < needle.Length && haystack[i + j] == needle[j]) j++;
+                if (j == needle.Length) return i;
+            }
+            return -1;
         }
 
         static Mesh CreateUnitCubeMesh()
@@ -712,16 +761,28 @@ namespace UnityEngine.Tests
             var prevShadows = QualitySettings.shadows;
             var prevCascades = QualitySettings.shadowCascades;
             var prevDist = QualitySettings.shadowDistance;
+            var prevCollectorMode = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
+            var prevCollectorShader = GraphicsSettings.GetCustomShader(BuiltinShaderType.ScreenSpaceShadows);
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
             CommandBuffer outerLightCb = null;
             try
             {
                 FrameBuilder.EnsureRegistered();
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{\"RenderType\":\"Opaque\"},\"passes\":["
+                    + "{\"name\":\"Forward\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":false},"
+                    + "{\"name\":\"Shadow\",\"tags\":{\"LightMode\":\"ShadowCaster\"},\"lighting\":false}"
+                    + "]}";
                 QualitySettings.shadows = ShadowQuality.All;
                 QualitySettings.shadowCascades = 4;
                 QualitySettings.shadowDistance = 60f;
 
                 var mesh = Own(CreateUnitCubeMesh());
                 var shader = Own(CreateShadowedShader("ZeroAllocTest/Reentrant", "Geometry"));
+                GraphicsSettings.SetCustomShader(BuiltinShaderType.ScreenSpaceShadows, shader);
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.ScreenSpaceShadows, BuiltinShaderMode.UseCustom);
                 var mat = Own(new Material(shader));
                 var outerRt = Own(new RenderTexture(128, 128, 24)); outerRt.Create();
                 var innerRt = Own(new RenderTexture(64, 64, 24)); innerRt.Create();
@@ -747,6 +808,7 @@ namespace UnityEngine.Tests
                 var innerCam = innerCamGo.AddComponent<Camera>();
                 innerCam.targetTexture = innerRt;
                 innerCam.depthTextureMode = DepthTextureMode.Depth;
+                var innerObserver = innerCamGo.AddComponent<InnerShadowCameraObserver>();
 
                 var outerCamGo = Own(new GameObject("OuterShadowCam"));
                 outerCamGo.transform.position = new Vector3(0f, 2f, -8f);
@@ -757,24 +819,69 @@ namespace UnityEngine.Tests
                 trigger.NestedCamera = innerCam;
 
                 // Render twice to exercise both first-frame creation and steady-state pooled RT reuse
-                // across nested shadowed Camera.Render() invocations.
-                outerCam.Render();
-                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, cubeMr));
-                GfxStream.Flush();
+                // across nested shadowed Camera.Render() invocations triggered while outer depth and
+                // shadow temporaries are live (OnPostRender).
+                for (int pass = 1; pass <= 2; pass++)
+                {
+                    outerCam.Render();
+                    Assert.Equal(pass, trigger.PostRenderCount);
+                    Assert.Equal(pass, trigger.NestedTriggerCount);
+                    Assert.Equal(pass, innerObserver.PostRenderCount);
+                    Assert.True(innerObserver.ObservedShadowCasters, "Inner camera must collect shadow casters while active");
+                    Assert.NotNull(trigger.OuterDepthBefore);
+                    Assert.NotNull(innerObserver.ObservedDepth);
+                    Assert.NotSame(trigger.OuterDepthBefore, innerObserver.ObservedDepth);
+                    Assert.Same(trigger.OuterDepthBefore, trigger.OuterDepthAfter);
+                    Assert.Equal(trigger.OuterHasScreenShadowsBefore, trigger.OuterHasScreenShadowsAfter);
+                    Assert.Same(trigger.OuterShadowMaskBefore, trigger.OuterShadowMaskAfter);
+                    Assert.True(trigger.OuterCastersBefore > 0);
+                    Assert.Equal(trigger.OuterCastersBefore, trigger.OuterCastersAfter);
+                    Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, cubeMr));
 
-                outerCam.Render();
-                Assert.Equal(2, trigger.PreRenderCount);
-                Assert.Equal(2, trigger.NestedTriggerCount);
-                Assert.True(trigger.InnerHadShadowDraws);
-                Assert.Contains(FrameBuilder.CollectedCastersForTests, d => ReferenceEquals(d.Renderer, cubeMr));
-                GfxStream.Flush();
+                    // Verify PopShadowCameraState re-binds outer _CameraDepthTexture and _ShadowMapTexture
+                    // AFTER inner's ReleaseShadowTemporaries unbinds them. Encode reference packets BEFORE
+                    // GfxStream.Flush() so they use the exact same per-flush interned string IDs.
+                    ulong outerDepthHandle = TextureHandles.Of(trigger.OuterDepthBefore);
+                    Assert.NotEqual(0UL, outerDepthHandle);
+                    Assert.True(trigger.OuterHasScreenShadowsBefore, "Outer camera must have active screen shadows");
+                    Assert.NotNull(trigger.OuterShadowMaskBefore);
+                    ulong outerMaskHandle = TextureHandles.Of(trigger.OuterShadowMaskBefore);
+                    Assert.NotEqual(0UL, outerMaskHandle);
+                    byte[] nestedBytes = trigger.LastNestedStreamBytes;
+
+                    int startUnbind = GfxStream.RecordedLength;
+                    GfxStream.GlobalTexture("_CameraDepthTexture", 0);
+                    byte[] unbindDepthPacket = GfxStream.CopyForTests(startUnbind);
+
+                    int startRebind = GfxStream.RecordedLength;
+                    GfxStream.GlobalTexture(Shader.PropertyToID("_CameraDepthTexture"), outerDepthHandle);
+                    byte[] rebindDepthPacket = GfxStream.CopyForTests(startRebind);
+
+                    int startMaskRebind = GfxStream.RecordedLength;
+                    GfxStream.GlobalTexture(Shader.PropertyToID("_ShadowMapTexture"), outerMaskHandle);
+                    byte[] rebindMaskPacket = GfxStream.CopyForTests(startMaskRebind);
+
+                    GfxStream.Flush();
+
+                    int unbindPos = LastIndexOfBytes(nestedBytes, unbindDepthPacket);
+                    int rebindPos = LastIndexOfBytes(nestedBytes, rebindDepthPacket);
+                    int rebindMaskPos = LastIndexOfBytes(nestedBytes, rebindMaskPacket);
+                    Assert.True(unbindPos >= 0, "Inner ReleaseShadowTemporaries must unbind _CameraDepthTexture");
+                    Assert.True(rebindPos > unbindPos, "PopShadowCameraState must re-bind outer _CameraDepthTexture after inner unbind");
+                    Assert.True(rebindMaskPos > unbindPos, "PopShadowCameraState must re-bind outer _ShadowMapTexture after inner shadow pass");
+                }
             }
             finally
             {
                 outerLightCb?.Dispose();
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.ScreenSpaceShadows, prevCollectorMode);
+                GraphicsSettings.SetCustomShader(BuiltinShaderType.ScreenSpaceShadows, prevCollectorShader);
                 QualitySettings.shadows = prevShadows;
                 QualitySettings.shadowCascades = prevCascades;
                 QualitySettings.shadowDistance = prevDist;
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
                 for (int i = owned.Count - 1; i >= 0; i--) Object.DestroyImmediate(owned[i]);
                 GfxStream.Flush();
             }
@@ -911,6 +1018,134 @@ namespace UnityEngine.Tests
             finally
             {
                 QualitySettings.shadows = prevShadows;
+            }
+        }
+
+        [Fact]
+        public void ShadowCasters_LightEventDirtyMaterial_ReSyncsBeforeDrawCasters()
+        {
+            var owned = new List<Object>();
+            T Own<T>(T obj) where T : Object { owned.Add(obj); return obj; }
+
+            var prevShadows = QualitySettings.shadows;
+            var prevCascades = QualitySettings.shadowCascades;
+            var prevDist = QualitySettings.shadowDistance;
+            var prevPassCall = ShaderPassInfo.s_CallForTests;
+            CommandBuffer beforeShadowCb = null;
+            try
+            {
+                FrameBuilder.EnsureRegistered();
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = name =>
+                    "{\"shader\":\"" + name + "\",\"found\":true,\"tags\":{\"RenderType\":\"Opaque\"},\"passes\":["
+                    + "{\"name\":\"Forward\",\"tags\":{\"LightMode\":\"ForwardBase\"},\"lighting\":false},"
+                    + "{\"name\":\"Shadow\",\"tags\":{\"LightMode\":\"ShadowCaster\"},\"lighting\":false}"
+                    + "]}";
+                QualitySettings.shadows = ShadowQuality.All;
+                QualitySettings.shadowCascades = 2;
+                QualitySettings.shadowDistance = 60f;
+
+                var mesh = Own(CreateUnitCubeMesh());
+                var shader = Own(CreateShadowedShader("ZeroAllocTest/LightEventDirty", "Geometry"));
+                var mat = Own(new Material(shader));
+                var rt = Own(new RenderTexture(64, 64, 24)); rt.Create();
+
+                var camGo = Own(new GameObject("DirtyCasterCam"));
+                camGo.transform.position = new Vector3(0f, 2f, -6f);
+                var cam = camGo.AddComponent<Camera>();
+                cam.targetTexture = rt;
+
+                var lightGo = Own(new GameObject("DirtyCasterLight"));
+                lightGo.transform.rotation = Quaternion.Euler(45f, -30f, 0f);
+                var light = lightGo.AddComponent<Light>();
+                light.type = LightType.Directional;
+                light.shadows = LightShadows.Hard;
+
+                var cubeGo = Own(new GameObject("ShadowsOnlyCube"));
+                cubeGo.transform.position = new Vector3(0f, 0f, 3f);
+                cubeGo.AddComponent<MeshFilter>().sharedMesh = mesh;
+                var mr = cubeGo.AddComponent<MeshRenderer>();
+                mr.sharedMaterial = mat;
+                // ShadowsOnly ensures ForwardBase never draws or syncs mat; only DrawCasters does.
+                mr.shadowCastingMode = ShadowCastingMode.ShadowsOnly;
+
+                beforeShadowCb = new CommandBuffer { name = "DirtyCasterKeyword" };
+                var kw = new LocalKeyword(shader, "_SHADOW_LIGHT_EVENT_KW");
+                beforeShadowCb.EnableKeyword(mat, in kw);
+                light.AddCommandBuffer(LightEvent.BeforeShadowMap, beforeShadowCb);
+
+                // Pre-sync so mat is clean when CollectCasters runs, then dirtied by BeforeShadowMap.
+                mat.Sync(profileDraw: false);
+                Assert.False(mat.m_Dirty);
+
+                cam.Render();
+                GfxStream.Flush();
+
+                Assert.True(mat.IsKeywordEnabled("_SHADOW_LIGHT_EVENT_KW"));
+                Assert.False(mat.m_Dirty, "DrawCasters must re-sync caster materials dirtied by LightEvent.BeforeShadowMap");
+            }
+            finally
+            {
+                beforeShadowCb?.Dispose();
+                QualitySettings.shadows = prevShadows;
+                QualitySettings.shadowCascades = prevCascades;
+                QualitySettings.shadowDistance = prevDist;
+                ShaderPassInfo.ResetForTests();
+                FrameBuilder.ResetShaderPassCachesForTests();
+                ShaderPassInfo.s_CallForTests = prevPassCall;
+                for (int i = owned.Count - 1; i >= 0; i--) Object.DestroyImmediate(owned[i]);
+                GfxStream.Flush();
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference MaterializeLegacyValuesThenOverwriteViaGetPropertyBlock(MeshRenderer emptyRenderer, MaterialPropertyBlock mpb)
+        {
+            var oldTex = new Texture2D(4, 4);
+            mpb.SetTexture("_MainTex", oldTex);
+            // Force materialization of m_LegacyValues while holding oldTex.
+            Assert.Same(oldTex, mpb.m_Values[Shader.PropertyToID("_MainTex")]);
+
+            // Overwrite mpb via Renderer.GetPropertyBlock (which routes through Assign).
+            emptyRenderer.GetPropertyBlock(mpb);
+            Assert.Null(mpb.GetTexture("_MainTex"));
+
+            var weak = new WeakReference(oldTex);
+            Object.DestroyImmediate(oldTex);
+            Destruction.BeginDelivery();
+            Destruction.DeliverRequested();
+            Destruction.RunDelayed();
+            Destruction.FlushEndOfFrame();
+            return weak;
+        }
+
+        [Fact]
+        public void MaterialPropertyBlock_AssignViaGetPropertyBlock_DoesNotRetainLegacyValuesForGc()
+        {
+            var go = new GameObject("LegacyValuesGcCube");
+            try
+            {
+                var mr = go.AddComponent<MeshRenderer>();
+                var emptyBlock = new MaterialPropertyBlock();
+                emptyBlock.SetFloat("_OtherProp", 1f);
+                mr.SetPropertyBlock(emptyBlock);
+
+                var reusedMpb = new MaterialPropertyBlock();
+                var oldTexRef = MaterializeLegacyValuesThenOverwriteViaGetPropertyBlock(mr, reusedMpb);
+
+                for (int i = 0; i < 4; i++)
+                {
+                    GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true, compacting: true);
+                    GC.WaitForPendingFinalizers();
+                }
+
+                Assert.False(oldTexRef.IsAlive, "Stale m_LegacyValues entry retained Texture2D after GetPropertyBlock/Assign");
+                GC.KeepAlive(reusedMpb);
+            }
+            finally
+            {
+                Object.DestroyImmediate(go);
             }
         }
     }

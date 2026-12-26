@@ -18,6 +18,7 @@ namespace Unbound.Runtime
         {
             internal Material Material;
             internal ulong MaterialHandle;
+            internal int SourceVersion;
             internal int Pass;
             internal bool TwoSided;
             internal bool TrustsBounds;
@@ -91,6 +92,8 @@ namespace Unbound.Runtime
         static readonly float[] s_ShadowOffsets = new float[16];
         static readonly int s_LightShadowBiasId = Shader.PropertyToID("unity_LightShadowBias");
         static readonly int s_CameraDepthTextureId = Shader.PropertyToID("_CameraDepthTexture");
+        static readonly int s_CameraDepthNormalsTextureId = Shader.PropertyToID("_CameraDepthNormalsTexture");
+        static readonly int s_CameraMotionVectorsTextureId = Shader.PropertyToID("_CameraMotionVectorsTexture");
         static readonly int s_ShadowFadeCenterAndTypeId = Shader.PropertyToID("unity_ShadowFadeCenterAndType");
         static readonly int s_ShadowSplitSpheresId = Shader.PropertyToID("unity_ShadowSplitSpheres");
         static readonly int s_ShadowSplitSqRadiiId = Shader.PropertyToID("unity_ShadowSplitSqRadii");
@@ -173,6 +176,17 @@ namespace Unbound.Runtime
             s_ScreenShadowMask = saved.ScreenShadowMask;
             saved.ClearReferences();
             if (s_ShadowStatePool.Count < 8) s_ShadowStatePool.Push(saved);
+
+            // Re-bind outer camera and shadow globals that the nested camera's
+            // ReleaseShadowTemporaries() or shadow passes may have unbound or overwritten.
+            if (s_CameraDepth != null)
+                GfxStream.GlobalTexture(s_CameraDepthTextureId, TextureHandles.Of(s_CameraDepth));
+            if (s_CameraDepthNormals != null)
+                GfxStream.GlobalTexture(s_CameraDepthNormalsTextureId, TextureHandles.Of(s_CameraDepthNormals));
+            if (s_CameraMotionVectors != null)
+                GfxStream.GlobalTexture(s_CameraMotionVectorsTextureId, TextureHandles.Of(s_CameraMotionVectors));
+            if (s_ScreenShadows && s_ScreenShadowMask != null)
+                GfxStream.GlobalTexture(s_ShadowMapTextureId, TextureHandles.Of(s_ScreenShadowMask));
         }
 
         internal static void ClearShadowCachesForDomainReload()
@@ -572,10 +586,16 @@ namespace Unbound.Runtime
             var model = (context.Projection * context.View).inverseDoublePrecision;
             // Its shader declares _ShadowMapTexture, so the map is the draw's, not a global.
             s_CollectorProperties.Clear();
-            s_CollectorProperties.SetTexture(s_ShadowMapTextureId, shadowMap);
-            Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
-            GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, typedProperties: s_CollectorProperties);
-            s_CollectorProperties.Clear();
+            try
+            {
+                s_CollectorProperties.SetTexture(s_ShadowMapTextureId, shadowMap);
+                Unbound.Runtime.Profiling.RenderStats.NextDrawMesh(quad, 0);
+                GfxStream.Draw(quad.Sync(), 0, collector.Sync(), CollectorPass(collector.shader, soft), model, Color.white, typedProperties: s_CollectorProperties);
+            }
+            finally
+            {
+                s_CollectorProperties.Clear();
+            }
             RunLightEvent(camera, light, LightEvent.AfterScreenspaceMask, mask);
             GfxStream.Keyword("SHADOWS_SPLIT_SPHERES", false);
             GfxStream.Keyword("SHADOWS_SINGLE_CASCADE", false);
@@ -996,6 +1016,7 @@ namespace Unbound.Runtime
                     {
                         Material = drawnMat,
                         MaterialHandle = matHandle,
+                        SourceVersion = srcMat.m_Version,
                         Pass = pass,
                         TwoSided = CastingOf(in source) == ShadowCastingMode.TwoSided,
                         TrustsBounds = trustsBounds,
@@ -1006,6 +1027,7 @@ namespace Unbound.Runtime
         }
 
         internal static List<DrawItem> CollectedCastersForTests => s_Casters;
+        internal static RenderTexture CameraDepthForTests => s_CameraDepth;
         internal static RenderTexture ScreenShadowMaskForTests => s_ScreenShadowMask;
         internal static bool HasScreenShadowsForTests => s_ScreenShadows;
         internal static void RenderShadowsForTests(Camera camera, CameraContext context, int width, int height, bool deferred = false) =>
@@ -1047,7 +1069,7 @@ namespace Unbound.Runtime
                 var resolved = CollectionsMarshal.AsSpan(s_ResolvedCasters);
                 for (int i = 0; i < casters.Length; i++)
                 {
-                    ref readonly var rc = ref resolved[i];
+                    ref var rc = ref resolved[i];
                     if (rc.Pass < 0) continue;
                     if (hasPlanes && rc.TrustsBounds && !ShadowCasterCulling.InsidePlanes(rc.CullBounds, split)) continue;
                     ref readonly var source = ref casters[i];
@@ -1057,9 +1079,32 @@ namespace Unbound.Runtime
                         GfxStream.CullOverride(twoSided ? CullMode.Off : (CullMode?)null);
                     }
                     if (ReferenceEquals(rc.Material, source.Material))
-                        EmitDraw(in source, rc.MaterialHandle, rc.Pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    {
+                        ulong matHandle = rc.Material.m_Dirty ? (rc.MaterialHandle = rc.Material.Sync(profileDraw: false)) : rc.MaterialHandle;
+                        EmitDraw(in source, matHandle, rc.Pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
+                    }
                     else
                     {
+                        if (source.Material.m_Dirty || source.Material.m_Version != rc.SourceVersion)
+                        {
+                            source.Material.Sync(profileDraw: false);
+                            if (!ShadowCaster(source.Material, out var refreshed, out int refreshedPass))
+                            {
+                                rc.Material = null;
+                                rc.MaterialHandle = 0;
+                                rc.Pass = -1;
+                                rc.SourceVersion = source.Material.m_Version;
+                                continue;
+                            }
+                            rc.Material = refreshed;
+                            rc.Pass = refreshedPass;
+                            rc.MaterialHandle = refreshed.Sync(profileDraw: false);
+                            rc.SourceVersion = source.Material.m_Version;
+                        }
+                        else if (rc.Material.m_Dirty)
+                        {
+                            rc.MaterialHandle = rc.Material.Sync(profileDraw: false);
+                        }
                         var item = source;
                         item.Material = rc.Material;
                         EmitDraw(in item, rc.MaterialHandle, rc.Pass, false, false, dispatch: RenderDispatchContext.NoSpriteMasking, reflectionProbes: false);
