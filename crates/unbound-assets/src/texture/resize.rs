@@ -9,6 +9,13 @@
 //! count.
 //! Every resized case of tests/projects/textureimport matches byte for byte.
 use super::{Image, TextureFormat, read_f32};
+use std::sync::OnceLock;
+
+/// Bit-exact `u8 as f32 / 255.0` lookup table avoiding per-channel float divisions.
+fn u8_to_f32_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| i as f32 / 255.0))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kernel {
@@ -52,11 +59,12 @@ impl Kernel {
 /// Every kernel reaches two texels out.
 const SUPPORT: f32 = 2.0;
 
-/// The output texels one input texel scatters to (shrinking) or the input texels one output
-/// texel gathers (enlarging), with their weights.
-struct Contributor {
-    n0: i32,
-    n1: i32,
+/// Flat storage for all filter contributors along one axis: avoids one heap allocation per
+/// input/output texel while preserving identical weight ordering.
+struct Contributors {
+    /// `(n0, n1, weight_offset)` per contributor; weights live at `weights[offset..]` indexed by
+    /// `(k - n0) as usize`.
+    spans: Vec<(i32, i32, u32)>,
     weights: Vec<f32>,
 }
 
@@ -81,117 +89,127 @@ fn contributors(
     shift: f32,
     input: usize,
     output: usize,
-) -> Vec<Contributor> {
+) -> Contributors {
     if upsampling(scale) {
         let radius = SUPPORT * scale;
-        return (0..output)
-            .map(|n| {
-                let centre = n as f32 + 0.5;
-                let lower = (centre - radius + shift) / scale;
-                let upper = (centre + radius + shift) / scale;
-                let in_centre = (centre + shift) / scale;
-                let mut first = (lower as f64 + 0.5).floor() as i32;
-                let last = (upper as f64 - 0.5).floor() as i32;
-                let mut weights = Vec::new();
-                let mut total = 0f32;
-                let mut i = 0;
-                while i <= last - first {
-                    let w = kernel.at(in_centre - ((i + first) as f32 + 0.5));
-                    if i == 0 && w == 0.0 {
-                        first += 1;
-                        continue;
-                    }
-                    weights.push(w);
-                    total += w;
-                    i += 1;
-                }
-                let normalize = 1.0 / total;
-                weights.iter_mut().for_each(|w| *w *= normalize);
-                let mut n1 = last;
-                for (i, &w) in weights.iter().enumerate().rev() {
-                    if w != 0.0 {
-                        break;
-                    }
-                    n1 = first + i as i32 - 1;
-                }
-                Contributor {
-                    n0: first,
-                    n1,
-                    weights,
-                }
-            })
-            .collect();
-    }
-    let radius = SUPPORT / scale;
-    let margin = margin(scale);
-    let mut contributors: Vec<Contributor> = (0..input as i32 + 2 * margin)
-        .map(|n| {
-            let centre = (n - margin) as f32 + 0.5;
-            let lower = (centre - radius) * scale - shift;
-            let upper = (centre + radius) * scale - shift;
-            let out_centre = centre * scale - shift;
-            let first = (lower as f64 + 0.5).floor() as i32;
+        let max_taps = (radius * 2.0).ceil() as usize + 2;
+        let mut spans = Vec::with_capacity(output);
+        let mut weights = Vec::with_capacity(output * max_taps);
+        for n in 0..output {
+            let centre = n as f32 + 0.5;
+            let lower = (centre - radius + shift) / scale;
+            let upper = (centre + radius + shift) / scale;
+            let in_centre = (centre + shift) / scale;
+            let mut first = (lower as f64 + 0.5).floor() as i32;
             let last = (upper as f64 - 0.5).floor() as i32;
-            let weights: Vec<f32> = (0..=last - first)
-                .map(|i| kernel.at(((i + first) as f32 + 0.5) - out_centre) * scale)
-                .collect();
+            let offset = weights.len();
+            let mut total = 0f32;
+            let mut i = 0;
+            while i <= last - first {
+                let w = kernel.at(in_centre - ((i + first) as f32 + 0.5));
+                if i == 0 && w == 0.0 {
+                    first += 1;
+                    continue;
+                }
+                weights.push(w);
+                total += w;
+                i += 1;
+            }
+            let normalize = 1.0 / total;
+            let slice = &mut weights[offset..];
+            slice.iter_mut().for_each(|w| *w *= normalize);
             let mut n1 = last;
-            for (i, &w) in weights.iter().enumerate().rev() {
+            for (idx, &w) in slice.iter().enumerate().rev() {
                 if w != 0.0 {
                     break;
                 }
-                n1 = first + i as i32 - 1;
+                n1 = first + idx as i32 - 1;
             }
-            Contributor {
-                n0: first,
-                n1,
-                weights,
+            spans.push((first, n1, offset as u32));
+        }
+        return Contributors { spans, weights };
+    }
+    let radius = SUPPORT / scale;
+    let margin = margin(scale);
+    let count = input + 2 * margin as usize;
+    let width = (SUPPORT * 2.0).ceil() as usize;
+    let mut spans = Vec::with_capacity(count);
+    let mut weights = Vec::with_capacity(count * (width + 1));
+    for n in 0..count as i32 {
+        let centre = (n - margin) as f32 + 0.5;
+        let lower = (centre - radius) * scale - shift;
+        let upper = (centre + radius) * scale - shift;
+        let out_centre = centre * scale - shift;
+        let first = (lower as f64 + 0.5).floor() as i32;
+        let last = (upper as f64 - 0.5).floor() as i32;
+        let offset = weights.len();
+        for i in 0..=last - first {
+            weights.push(kernel.at(((i + first) as f32 + 0.5) - out_centre) * scale);
+        }
+        let slice = &weights[offset..];
+        let mut n1 = last;
+        for (idx, &w) in slice.iter().enumerate().rev() {
+            if w != 0.0 {
+                break;
             }
-        })
-        .collect();
+            n1 = first + idx as i32 - 1;
+        }
+        spans.push((first, n1, offset as u32));
+    }
     // Every output texel's weights sum to 1 (exact same float addition order as scanning
     // contributors in ascending order, in O(input + output) time).
     let mut totals = vec![0f32; output];
-    for c in &contributors {
-        let lo = c.n0.max(0);
-        let hi = c.n1.min(output as i32 - 1);
+    for &(n0, n1, offset) in &spans {
+        let lo = n0.max(0);
+        let hi = n1.min(output as i32 - 1);
+        let base = offset as usize;
         for i in lo..=hi {
-            totals[i as usize] += c.weights[(i - c.n0) as usize];
+            totals[i as usize] += weights[base + (i - n0) as usize];
         }
     }
     let norms: Vec<f32> = totals.into_iter().map(|t| 1.0 / t).collect();
-    for c in &mut contributors {
-        let lo = c.n0.max(0);
-        let hi = c.n1.min(output as i32 - 1);
+    for &(n0, n1, offset) in &spans {
+        let lo = n0.max(0);
+        let hi = n1.min(output as i32 - 1);
+        let base = offset as usize;
         for i in lo..=hi {
-            c.weights[(i - c.n0) as usize] *= norms[i as usize];
+            weights[base + (i - n0) as usize] *= norms[i as usize];
         }
     }
     // Leading zero weights and texels before the image are skipped.
-    let width = (SUPPORT * 2.0).ceil() as usize;
-    for c in &mut contributors {
-        let mut skip = c.weights.iter().take_while(|&&w| w == 0.0).count();
-        c.n0 += skip as i32;
-        while c.n0 < 0 {
-            c.n0 += 1;
+    for idx in 0..spans.len() {
+        let (mut n0, mut n1, offset) = spans[idx];
+        let base = offset as usize;
+        let end = spans
+            .get(idx + 1)
+            .map_or(weights.len(), |&(_, _, next_off)| next_off as usize);
+        let wlen = end - base;
+        let mut skip = weights[base..end].iter().take_while(|&&w| w == 0.0).count();
+        n0 += skip as i32;
+        while n0 < 0 {
+            n0 += 1;
             skip += 1;
         }
-        let range = (c.n1 - c.n0 + 1).max(0) as usize;
-        let mut shifted = c.weights.clone();
+        let range = (n1 - n0 + 1).max(0) as usize;
+        // Shift left in place within this contributor's slice: `i <= i + skip` so reading
+        // `base + i + skip` before writing `base + i` never overwrites an unread element.
         for i in 0..width.min(range) {
             if i + skip >= width {
                 break;
             }
-            let w = c.weights.get(i + skip).copied().unwrap_or(0.0);
-            match shifted.get_mut(i) {
-                Some(slot) => *slot = w,
-                None => shifted.push(w),
+            let w = if i + skip < wlen {
+                weights[base + i + skip]
+            } else {
+                0.0
+            };
+            if i < wlen {
+                weights[base + i] = w;
             }
         }
-        c.weights = shifted;
-        c.n1 = c.n1.min(output as i32 - 1);
+        n1 = n1.min(output as i32 - 1);
+        spans[idx] = (n0, n1, offset);
     }
-    contributors
+    Contributors { spans, weights }
 }
 
 #[inline]
@@ -199,29 +217,42 @@ fn clamp_index(k: i32, len: usize) -> usize {
     k.clamp(0, len as i32 - 1) as usize
 }
 
-/// Decodes bottom-up row `bottom_up_y` of `image` (stored top-down) and resamples it horizontally
-/// into `out_row`, matching stb's exact accumulation order.
+/// Decodes bottom-up row `bottom_up_y` of `src_data` and resamples it horizontally into `out_row`,
+/// matching stb's exact accumulation order.
+#[allow(clippy::too_many_arguments)]
 fn resample_horizontal_row(
-    image: &Image,
+    src_data: &[u8],
+    format: TextureFormat,
+    w: usize,
+    h: usize,
+    top_down: bool,
     bottom_up_y: usize,
-    x_filters: &[Contributor],
+    x_filters: &Contributors,
     x_scale: f32,
     x_margin: i32,
     src_row: &mut [[f32; 4]],
     out_row: &mut [[f32; 4]],
 ) {
-    let w = image.width as usize;
-    let h = image.height as usize;
-    let top_y = h - 1 - bottom_up_y;
-    match image.format {
+    let row_y = if top_down {
+        h - 1 - bottom_up_y
+    } else {
+        bottom_up_y
+    };
+    match format {
         TextureFormat::Rgba8 => {
-            let bytes = &image.data[top_y * w * 4..(top_y + 1) * w * 4];
+            let lut = u8_to_f32_lut();
+            let bytes = &src_data[row_y * w * 4..(row_y + 1) * w * 4];
             for (dst, p) in src_row.iter_mut().zip(bytes.as_chunks::<4>().0) {
-                *dst = p.map(|v| v as f32 / 255.0);
+                *dst = [
+                    lut[p[0] as usize],
+                    lut[p[1] as usize],
+                    lut[p[2] as usize],
+                    lut[p[3] as usize],
+                ];
             }
         }
         TextureFormat::Rgba32F => {
-            let bytes = &image.data[top_y * w * 16..(top_y + 1) * w * 16];
+            let bytes = &src_data[row_y * w * 16..(row_y + 1) * w * 16];
             for (dst, p) in src_row.iter_mut().zip(bytes.as_chunks::<16>().0) {
                 *dst = std::array::from_fn(|c| read_f32(&p[c * 4..c * 4 + 4]));
             }
@@ -229,20 +260,23 @@ fn resample_horizontal_row(
     }
     out_row.fill([0.0; 4]);
     if upsampling(x_scale) {
-        for (x, c) in x_filters.iter().enumerate() {
-            for k in c.n0..=c.n1 {
+        for (x, &(n0, n1, offset)) in x_filters.spans.iter().enumerate() {
+            let base = offset as usize;
+            let dst = &mut out_row[x];
+            for k in n0..=n1 {
                 let v = src_row[clamp_index(k, w)];
-                let weight = c.weights[(k - c.n0) as usize];
+                let weight = x_filters.weights[base + (k - n0) as usize];
                 for ch in 0..4 {
-                    out_row[x][ch] += v[ch] * weight;
+                    dst[ch] += v[ch] * weight;
                 }
             }
         }
     } else {
-        for (n, c) in x_filters.iter().enumerate() {
+        for (n, &(n0, n1, offset)) in x_filters.spans.iter().enumerate() {
             let v = src_row[clamp_index(n as i32 - x_margin, w)];
-            for k in c.n0..=c.n1 {
-                let weight = c.weights[(k - c.n0) as usize];
+            let base = offset as usize;
+            for k in n0..=n1 {
+                let weight = x_filters.weights[base + (k - n0) as usize];
                 let dst = &mut out_row[k as usize];
                 for ch in 0..4 {
                     dst[ch] += v[ch] * weight;
@@ -252,25 +286,30 @@ fn resample_horizontal_row(
     }
 }
 
-/// Encodes one completed bottom-up output row directly into top-down `data`.
+/// Encodes one completed bottom-up output row directly into `data` (top-down or bottom-up).
 fn write_output_row(
     data: &mut [u8],
     format: TextureFormat,
     dw: usize,
     dh: usize,
+    top_down: bool,
     bottom_up_y: usize,
     row: &[[f32; 4]],
 ) {
-    let top_y = dh - 1 - bottom_up_y;
+    let dst_y = if top_down {
+        dh - 1 - bottom_up_y
+    } else {
+        bottom_up_y
+    };
     match format {
         TextureFormat::Rgba8 => {
-            let dst = &mut data[top_y * dw * 4..(top_y + 1) * dw * 4];
+            let dst = &mut data[dst_y * dw * 4..(dst_y + 1) * dw * 4];
             for (out_px, t) in dst.as_chunks_mut::<4>().0.iter_mut().zip(row) {
                 *out_px = t.map(|v| ((v.clamp(0.0, 1.0) * 255.0) as f64 + 0.5) as u8);
             }
         }
         TextureFormat::Rgba32F => {
-            let dst = &mut data[top_y * dw * 16..(top_y + 1) * dw * 16];
+            let dst = &mut data[dst_y * dw * 16..(dst_y + 1) * dw * 16];
             for (out_px, t) in dst.as_chunks_mut::<16>().0.iter_mut().zip(row) {
                 for c in 0..4 {
                     out_px[c * 4..c * 4 + 4].copy_from_slice(&t[c].to_le_bytes());
@@ -315,25 +354,69 @@ pub(super) fn mitchell(image: &Image, width: u32, height: u32) -> Image {
     mitchell_with_parallelism(image, width, height, true)
 }
 
+/// Resizes bottom-up RGBA8 texels directly without cloning or flipping rows.
+pub(super) fn mitchell_bottom_up(
+    src_data: &[u8],
+    src_width: u32,
+    src_height: u32,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
+    mitchell_raw(
+        src_data,
+        src_width,
+        src_height,
+        TextureFormat::Rgba8,
+        width,
+        height,
+        false,
+        true,
+    )
+}
+
 fn mitchell_with_parallelism(
     image: &Image,
     width: u32,
     height: u32,
     allow_parallel: bool,
 ) -> Image {
-    let (w, h) = (image.width as usize, image.height as usize);
+    let data = mitchell_raw(
+        &image.data,
+        image.width,
+        image.height,
+        image.format,
+        width,
+        height,
+        true,
+        allow_parallel,
+    );
+    Image {
+        width,
+        height,
+        format: image.format,
+        data,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mitchell_raw(
+    src_data: &[u8],
+    src_width: u32,
+    src_height: u32,
+    format: TextureFormat,
+    width: u32,
+    height: u32,
+    top_down: bool,
+    allow_parallel: bool,
+) -> Vec<u8> {
+    let (w, h) = (src_width as usize, src_height as usize);
     let (dw, dh) = (width as usize, height as usize);
-    let bpp = image.format.bytes_per_pixel();
+    let bpp = format.bytes_per_pixel();
     if w == 0 || h == 0 || dw == 0 || dh == 0 {
-        return Image {
-            width,
-            height,
-            format: image.format,
-            data: vec![0u8; dw * dh * bpp],
-        };
+        return vec![0u8; dw * dh * bpp];
     }
 
-    let shrink = if image.format == TextureFormat::Rgba32F {
+    let shrink = if format == TextureFormat::Rgba32F {
         Kernel::MitchellModified
     } else {
         Kernel::Mitchell
@@ -373,22 +456,28 @@ fn mitchell_with_parallelism(
             )
         };
         let v_filters = contributors(v_kernel, scale, shift, h, count);
-        // `band_data` stores top-down rows covering bottom-up range `start..start + count`,
-        // so bottom-up row `start + k` sits at local top-down row `count - 1 - k`.
+        // When `top_down`, `band_data` stores top-down rows covering bottom-up range
+        // `start..start + count`, so bottom-up row `start + k` sits at local row `count - 1 - k`.
+        // When `!top_down`, bottom-up row `start + k` sits directly at local row `k`.
         if upsampling(scale) {
             const UPSAMPLE_CACHE: usize = 8;
             let mut up_cache: Vec<(Option<usize>, Vec<[f32; 4]>)> = (0..UPSAMPLE_CACHE)
                 .map(|_| (None, vec![[0f32; 4]; dw]))
                 .collect();
             let mut up_out = vec![[0f32; 4]; dw];
-            for (y_in_band, c) in v_filters.iter().enumerate() {
+            for (y_in_band, &(n0, n1, offset)) in v_filters.spans.iter().enumerate() {
+                let base = offset as usize;
                 up_out.fill([0.0; 4]);
-                for k in c.n0..=c.n1 {
+                for k in n0..=n1 {
                     let sy = clamp_index(k, h);
                     let slot = &mut up_cache[sy % UPSAMPLE_CACHE];
                     if slot.0 != Some(sy) {
                         resample_horizontal_row(
-                            image,
+                            src_data,
+                            format,
+                            w,
+                            h,
+                            top_down,
                             sy,
                             &x_filters,
                             x_scale,
@@ -398,14 +487,14 @@ fn mitchell_with_parallelism(
                         );
                         slot.0 = Some(sy);
                     }
-                    let weight = c.weights[(k - c.n0) as usize];
+                    let weight = v_filters.weights[base + (k - n0) as usize];
                     for (dst, src) in up_out.iter_mut().zip(&slot.1) {
                         for ch in 0..4 {
                             dst[ch] += src[ch] * weight;
                         }
                     }
                 }
-                write_output_row(band_data, image.format, dw, count, y_in_band, &up_out);
+                write_output_row(band_data, format, dw, count, top_down, y_in_band, &up_out);
             }
         } else {
             let mut down_cached_sy: Option<usize> = None;
@@ -414,19 +503,23 @@ fn mitchell_with_parallelism(
             let mut free_rows: Vec<Vec<[f32; 4]>> = Vec::new();
             let v_margin = margin(scale);
             let mut last_n = vec![usize::MAX; count];
-            for (n, c) in v_filters.iter().enumerate() {
-                for k in c.n0..=c.n1 {
+            for (n, &(n0, n1, _)) in v_filters.spans.iter().enumerate() {
+                for k in n0..=n1 {
                     last_n[k as usize] = n;
                 }
             }
-            for (n, c) in v_filters.iter().enumerate() {
-                if c.n0 > c.n1 {
+            for (n, &(n0, n1, offset)) in v_filters.spans.iter().enumerate() {
+                if n0 > n1 {
                     continue;
                 }
                 let sy = clamp_index(n as i32 - v_margin, h);
                 if down_cached_sy != Some(sy) {
                     resample_horizontal_row(
-                        image,
+                        src_data,
+                        format,
+                        w,
+                        h,
+                        top_down,
                         sy,
                         &x_filters,
                         x_scale,
@@ -436,9 +529,10 @@ fn mitchell_with_parallelism(
                     );
                     down_cached_sy = Some(sy);
                 }
-                for k in c.n0..=c.n1 {
+                let base = offset as usize;
+                for k in n0..=n1 {
                     let ku = k as usize;
-                    let weight = c.weights[(k - c.n0) as usize];
+                    let weight = v_filters.weights[base + (k - n0) as usize];
                     let pos = match active.iter().position(|(row_k, _)| *row_k == ku) {
                         Some(pos) => pos,
                         None => {
@@ -455,7 +549,7 @@ fn mitchell_with_parallelism(
                     }
                     if last_n[ku] == n {
                         let (_, mut finished) = active.swap_remove(pos);
-                        write_output_row(band_data, image.format, dw, count, ku, &finished);
+                        write_output_row(band_data, format, dw, count, top_down, ku, &finished);
                         finished.fill([0.0; 4]);
                         free_rows.push(finished);
                     }
@@ -465,16 +559,22 @@ fn mitchell_with_parallelism(
         }
     };
 
-    // Split `data` (top-down rows) into disjoint slices matching bottom-up bands:
-    // bottom-up band `(start, count)` maps to top-down rows `dh - (start + count) .. dh - start`.
     if allow_parallel && bands.len() >= 2 && (w * h >= 512 * 512 || dw * dh >= 256 * 256) {
         use rayon::prelude::*;
         let mut slices: Vec<(usize, usize, &mut [u8])> = Vec::with_capacity(bands.len());
         let mut rest = data.as_mut_slice();
-        for &(start, count) in bands.iter().rev() {
-            let (head, tail) = rest.split_at_mut(count * row_bytes);
-            slices.push((start, count, head));
-            rest = tail;
+        if top_down {
+            for &(start, count) in bands.iter().rev() {
+                let (head, tail) = rest.split_at_mut(count * row_bytes);
+                slices.push((start, count, head));
+                rest = tail;
+            }
+        } else {
+            for &(start, count) in &bands {
+                let (head, tail) = rest.split_at_mut(count * row_bytes);
+                slices.push((start, count, head));
+                rest = tail;
+            }
         }
         debug_assert!(rest.is_empty());
         slices
@@ -482,18 +582,16 @@ fn mitchell_with_parallelism(
             .for_each(|(start, count, slice)| run_band(start, count, slice));
     } else {
         for &(start, count) in &bands {
-            let top_start = (dh - (start + count)) * row_bytes;
-            let top_end = (dh - start) * row_bytes;
-            run_band(start, count, &mut data[top_start..top_end]);
+            let (slice_start, slice_end) = if top_down {
+                ((dh - (start + count)) * row_bytes, (dh - start) * row_bytes)
+            } else {
+                (start * row_bytes, (start + count) * row_bytes)
+            };
+            run_band(start, count, &mut data[slice_start..slice_end]);
         }
     }
 
-    Image {
-        width,
-        height,
-        format: image.format,
-        data,
-    }
+    data
 }
 
 #[cfg(test)]
@@ -507,9 +605,9 @@ mod tests {
             let got = contributors(Kernel::Mitchell, scale, 0.0, input, output);
             for i in 0..output as i32 {
                 let mut sum = 0f32;
-                for c in &got {
-                    if (c.n0..=c.n1).contains(&i) {
-                        sum += c.weights[(i - c.n0) as usize];
+                for &(n0, n1, offset) in &got.spans {
+                    if (n0..=n1).contains(&i) {
+                        sum += got.weights[offset as usize + (i - n0) as usize];
                     }
                 }
                 assert!(

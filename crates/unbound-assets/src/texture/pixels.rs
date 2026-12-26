@@ -1,7 +1,8 @@
 //! Pixel buffer representation, dimension math, resizing, dilation, and row/color transforms.
 
-use super::{NpotScale, ResizeAlgorithm, TextureFormat, TextureSettings, resize};
+use super::{NpotScale, ResizeAlgorithm, TextureFormat, TextureSettings, astc, resize};
 use anyhow::Result;
+use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// The size after non-power-of-two scaling. Power-of-two sizes are kept.
@@ -148,7 +149,7 @@ impl Image {
 
     pub(super) fn has_alpha(&self) -> bool {
         match self.format {
-            TextureFormat::Rgba8 => self.data.as_chunks::<4>().0.iter().any(|p| p[3] < 255),
+            TextureFormat::Rgba8 => !astc::is_opaque_rgba8(&self.data),
             TextureFormat::Rgba32F => self
                 .data
                 .as_chunks::<16>()
@@ -201,66 +202,158 @@ impl Image {
                 .collect()
         };
         let bpp = self.format.bytes_per_pixel();
-        let lerp = |a: &[u8], b: &[u8], t: f64, out: &mut Vec<u8>| match self.format {
-            TextureFormat::Rgba8 => (0..4)
-                .for_each(|c| out.push((a[c] as f64 * (1.0 - t) + b[c] as f64 * t).floor() as u8)),
-            TextureFormat::Rgba32F => (0..4).for_each(|c| {
-                let (a, b) = (
-                    read_f32(&a[c * 4..c * 4 + 4]),
-                    read_f32(&b[c * 4..c * 4 + 4]),
-                );
-                out.extend_from_slice(&(a * (1.0 - t as f32) + b * t as f32).to_le_bytes());
-            }),
-        };
         let w = self.width as usize;
         let dw = width as usize;
+        let dh = height as usize;
+        if w == 0 || self.height == 0 || dw == 0 || dh == 0 {
+            return Image {
+                width,
+                height,
+                format: self.format,
+                data: vec![0u8; dw * dh * bpp],
+            };
+        }
         let x_taps = taps(self.width, width);
         let y_taps = taps(self.height, height);
-        let resample_row = |y: usize, dst: &mut Vec<u8>| {
-            dst.clear();
-            let row_base = y * w;
-            for &(a, b, t) in &x_taps {
-                let at = |x: usize| &self.data[(row_base + x) * bpp..(row_base + x + 1) * bpp];
-                lerp(at(a), at(b), t, dst);
+        let mut data = vec![0u8; dw * dh * bpp];
+        let row_bytes = dw * bpp;
+        const BAND_ROWS: usize = 32;
+        match self.format {
+            TextureFormat::Rgba8 => {
+                let src_px = self.data.as_chunks::<4>().0;
+                let resample_row = |y: usize, dst: &mut [[u8; 4]]| {
+                    let row = &src_px[y * w..(y + 1) * w];
+                    for (&(a, b, t), out_px) in x_taps.iter().zip(dst.iter_mut()) {
+                        let one_minus_t = 1.0 - t;
+                        let pa = row[a];
+                        let pb = row[b];
+                        // `pa`, `pb` are non-negative and `t in [0, 1)`, so truncation equals floor.
+                        *out_px = [
+                            (pa[0] as f64 * one_minus_t + pb[0] as f64 * t) as u8,
+                            (pa[1] as f64 * one_minus_t + pb[1] as f64 * t) as u8,
+                            (pa[2] as f64 * one_minus_t + pb[2] as f64 * t) as u8,
+                            (pa[3] as f64 * one_minus_t + pb[3] as f64 * t) as u8,
+                        ];
+                    }
+                };
+                let run_band = |(band_idx, band_out): (usize, &mut [u8])| {
+                    let y_start = band_idx * BAND_ROWS;
+                    let mut cache: [(Option<usize>, Vec<[u8; 4]>); 2] =
+                        [(None, vec![[0u8; 4]; dw]), (None, vec![[0u8; 4]; dw])];
+                    for (dy, out_row) in band_out.chunks_exact_mut(row_bytes).enumerate() {
+                        let (ya, yb, t) = y_taps[y_start + dy];
+                        let ia = if cache[0].0 == Some(ya) {
+                            0
+                        } else if cache[1].0 == Some(ya) {
+                            1
+                        } else {
+                            let slot = if cache[0].0 == Some(yb) { 1 } else { 0 };
+                            resample_row(ya, &mut cache[slot].1);
+                            cache[slot].0 = Some(ya);
+                            slot
+                        };
+                        let ib = if ya == yb {
+                            ia
+                        } else if cache[0].0 == Some(yb) {
+                            0
+                        } else if cache[1].0 == Some(yb) {
+                            1
+                        } else {
+                            let slot = 1 - ia;
+                            resample_row(yb, &mut cache[slot].1);
+                            cache[slot].0 = Some(yb);
+                            slot
+                        };
+                        let (row_a, row_b) = (&cache[ia].1, &cache[ib].1);
+                        let one_minus_t = 1.0 - t;
+                        for ((pa, pb), dst_px) in row_a
+                            .iter()
+                            .zip(row_b.iter())
+                            .zip(out_row.as_chunks_mut::<4>().0)
+                        {
+                            *dst_px = [
+                                (pa[0] as f64 * one_minus_t + pb[0] as f64 * t) as u8,
+                                (pa[1] as f64 * one_minus_t + pb[1] as f64 * t) as u8,
+                                (pa[2] as f64 * one_minus_t + pb[2] as f64 * t) as u8,
+                                (pa[3] as f64 * one_minus_t + pb[3] as f64 * t) as u8,
+                            ];
+                        }
+                    }
+                };
+                if dw * dh >= 16_384 && dh > BAND_ROWS {
+                    data.par_chunks_mut(BAND_ROWS * row_bytes)
+                        .enumerate()
+                        .for_each(run_band);
+                } else {
+                    run_band((0, &mut data));
+                }
             }
-        };
-        let mut cache: [(Option<usize>, Vec<u8>); 2] = [
-            (None, Vec::with_capacity(dw * bpp)),
-            (None, Vec::with_capacity(dw * bpp)),
-        ];
-        let mut data = Vec::with_capacity(dw * height as usize * bpp);
-        for &(ya, yb, t) in &y_taps {
-            let ia = if cache[0].0 == Some(ya) {
-                0
-            } else if cache[1].0 == Some(ya) {
-                1
-            } else {
-                let slot = if cache[0].0 == Some(yb) { 1 } else { 0 };
-                resample_row(ya, &mut cache[slot].1);
-                cache[slot].0 = Some(ya);
-                slot
-            };
-            let ib = if ya == yb {
-                ia
-            } else if cache[0].0 == Some(yb) {
-                0
-            } else if cache[1].0 == Some(yb) {
-                1
-            } else {
-                let slot = 1 - ia;
-                resample_row(yb, &mut cache[slot].1);
-                cache[slot].0 = Some(yb);
-                slot
-            };
-            let (row_a, row_b) = (&cache[ia].1, &cache[ib].1);
-            for x in 0..dw {
-                let start = x * bpp;
-                lerp(
-                    &row_a[start..start + bpp],
-                    &row_b[start..start + bpp],
-                    t,
-                    &mut data,
-                );
+            TextureFormat::Rgba32F => {
+                let src_px = self.data.as_chunks::<16>().0;
+                let resample_row = |y: usize, dst: &mut [[f32; 4]]| {
+                    let row = &src_px[y * w..(y + 1) * w];
+                    for (&(a, b, t), out_px) in x_taps.iter().zip(dst.iter_mut()) {
+                        let tf = t as f32;
+                        let one_minus_t = 1.0 - tf;
+                        let pa = row[a];
+                        let pb = row[b];
+                        *out_px = std::array::from_fn(|c| {
+                            let va = read_f32(&pa[c * 4..c * 4 + 4]);
+                            let vb = read_f32(&pb[c * 4..c * 4 + 4]);
+                            va * one_minus_t + vb * tf
+                        });
+                    }
+                };
+                let run_band = |(band_idx, band_out): (usize, &mut [u8])| {
+                    let y_start = band_idx * BAND_ROWS;
+                    let mut cache: [(Option<usize>, Vec<[f32; 4]>); 2] =
+                        [(None, vec![[0f32; 4]; dw]), (None, vec![[0f32; 4]; dw])];
+                    for (dy, out_row) in band_out.chunks_exact_mut(row_bytes).enumerate() {
+                        let (ya, yb, t) = y_taps[y_start + dy];
+                        let ia = if cache[0].0 == Some(ya) {
+                            0
+                        } else if cache[1].0 == Some(ya) {
+                            1
+                        } else {
+                            let slot = if cache[0].0 == Some(yb) { 1 } else { 0 };
+                            resample_row(ya, &mut cache[slot].1);
+                            cache[slot].0 = Some(ya);
+                            slot
+                        };
+                        let ib = if ya == yb {
+                            ia
+                        } else if cache[0].0 == Some(yb) {
+                            0
+                        } else if cache[1].0 == Some(yb) {
+                            1
+                        } else {
+                            let slot = 1 - ia;
+                            resample_row(yb, &mut cache[slot].1);
+                            cache[slot].0 = Some(yb);
+                            slot
+                        };
+                        let (row_a, row_b) = (&cache[ia].1, &cache[ib].1);
+                        let tf = t as f32;
+                        let one_minus_t = 1.0 - tf;
+                        for ((pa, pb), dst_px) in row_a
+                            .iter()
+                            .zip(row_b.iter())
+                            .zip(out_row.as_chunks_mut::<16>().0)
+                        {
+                            for c in 0..4 {
+                                let v = pa[c] * one_minus_t + pb[c] * tf;
+                                dst_px[c * 4..c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                            }
+                        }
+                    }
+                };
+                if dw * dh >= 16_384 && dh > BAND_ROWS {
+                    data.par_chunks_mut(BAND_ROWS * row_bytes)
+                        .enumerate()
+                        .for_each(run_band);
+                } else {
+                    run_band((0, &mut data));
+                }
             }
         }
         Image {
@@ -277,21 +370,13 @@ impl Image {
             return self;
         }
         let table = srgb_to_linear_table();
-        let data = self
-            .data
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| {
-                [
-                    table[p[0] as usize],
-                    table[p[1] as usize],
-                    table[p[2] as usize],
-                    p[3] as f32 / 255.0,
-                ]
-            })
-            .flat_map(f32::to_le_bytes)
-            .collect();
+        let mut data = Vec::with_capacity(self.data.len() * 4);
+        for p in self.data.as_chunks::<4>().0 {
+            data.extend_from_slice(&table[p[0] as usize].to_le_bytes());
+            data.extend_from_slice(&table[p[1] as usize].to_le_bytes());
+            data.extend_from_slice(&table[p[2] as usize].to_le_bytes());
+            data.extend_from_slice(&(p[3] as f32 / 255.0).to_le_bytes());
+        }
         Image {
             width: self.width,
             height: self.height,

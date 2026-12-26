@@ -2,8 +2,8 @@
 
 use super::{
     AlphaSource, Image, ImportedTexture, MipLevel, TextureFormat, TextureSettings, TextureShape,
-    TextureType, cube_convolves, decode, import_cubemap, import_flipbook, imported_2d_dimensions,
-    mipmaps, read_f32, resize, usage_mode,
+    TextureType, astc, cube_convolves, decode, import_cubemap, import_flipbook,
+    imported_2d_dimensions, mipmaps, read_f32, resize, usage_mode,
 };
 use crate::{asset_name, meta::importer, sprite};
 use anyhow::{Context, Result};
@@ -65,10 +65,10 @@ pub fn import_generated(
                 colors.len()
             );
             let gamma: Vec<[f32; 4]> = colors.iter().map(|&c| gamma_color(c)).collect();
-            let bytes = gamma
-                .iter()
-                .flat_map(|c| c.map(|v| mipmaps::quantize((v * 255.0) as f64)))
-                .collect();
+            let mut bytes = Vec::with_capacity(count * 4);
+            for c in &gamma {
+                bytes.extend_from_slice(&c.map(|v| mipmaps::quantize((v * 255.0) as f64)));
+            }
             (bytes, Some((colors, gamma)))
         }
     };
@@ -100,17 +100,7 @@ pub fn import_generated(
             let srgb = (settings.srgb || settings.single_channel_mip_srgb)
                 && settings.texture_type != TextureType::Lightmap;
             let floats = if srgb { linear } else { gamma };
-            let data: Vec<u8> = floats
-                .iter()
-                .flat_map(|c| c.iter().flat_map(|v| v.to_le_bytes()))
-                .collect();
-            let top = mipmaps::Level::from_bytes(
-                width,
-                height,
-                data,
-                TextureFormat::Rgba32F,
-                mipmaps::Top::Bytes,
-            );
+            let top = mipmaps::Level::from_floats(width, height, floats);
             let options = mip_options(settings);
             let encoding = mip_encoding(settings, None, srgb);
             let mut level = mipmaps::next_level(&top, &options, None);
@@ -239,7 +229,7 @@ fn import_image(
     let format = settings.output_format(image.format);
     let mips = mip_chain(image, &settings);
     let has_alpha = match format {
-        TextureFormat::Rgba8 => mips[0].data.as_chunks::<4>().0.iter().any(|p| p[3] < 255),
+        TextureFormat::Rgba8 => !astc::is_opaque_rgba8(&mips[0].data),
         TextureFormat::Rgba32F => mips[0]
             .data
             .as_chunks::<16>()
@@ -359,7 +349,7 @@ pub fn import_pixels(
         data: texels,
     };
     let mips = mip_chain(image, &settings);
-    let has_alpha = mips[0].data.as_chunks::<4>().0.iter().any(|p| p[3] < 255);
+    let has_alpha = !astc::is_opaque_rgba8(&mips[0].data);
     ImportedTexture {
         name: name.to_string(),
         width,
@@ -406,17 +396,7 @@ pub fn resize_pixels(
     to_width: u32,
     to_height: u32,
 ) -> Vec<u8> {
-    let mut image = Image {
-        width,
-        height,
-        format: TextureFormat::Rgba8,
-        data: texels.to_vec(),
-    };
-    // The filter runs on the image as decoded (rows top-down).
-    image.flip_rows();
-    let mut resized = resize::mitchell(&image, to_width, to_height);
-    resized.flip_rows();
-    resized.data
+    resize::mitchell_bottom_up(texels, width, height, to_width, to_height)
 }
 
 /// The imported mip chain of a 2D texture (just its top level without mipmaps).

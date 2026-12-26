@@ -16,15 +16,19 @@ pub(super) fn decode_block_level(
     flip_top_down: bool,
 ) -> Vec<u8> {
     let mut data = if format == BlockFormat::Bc6h {
-        bcn::decode_bc6h_f32(blocks, width, height)
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect()
+        let floats = bcn::decode_bc6h_f32(blocks, width, height);
+        let mut out = Vec::with_capacity(floats.len() * 4);
+        for v in floats {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     } else if format.is_astc_hdr() {
-        astc::decode_f32(blocks, width, height, format)
-            .into_iter()
-            .flat_map(f32::to_le_bytes)
-            .collect()
+        let floats = astc::decode_f32(blocks, width, height, format);
+        let mut out = Vec::with_capacity(floats.len() * 4);
+        for v in floats {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
     } else {
         bcn::decode_level(format, blocks, width, height)
     };
@@ -110,49 +114,53 @@ pub(super) fn compress_blocks(
     // addresses a face (the import keeps them bottom-up: they are turned for the blocks and
     // back for the decoded pixels).
     let cube = texture.settings.shape == TextureShape::Cube;
-    let row_bytes = |m: &MipLevel| m.data.len() / m.height.max(1) as usize;
-    let mips: Vec<serde_bytes::ByteBuf> = texture
-        .mips
-        .iter()
-        .map(|m| {
-            let turned;
-            let data: &[u8] = if cube {
-                let mut rows = m.data.clone();
-                flip_rows(&mut rows, row_bytes(m));
-                turned = rows;
-                &turned
-            } else {
-                &m.data
-            };
-            serde_bytes::ByteBuf::from(if let Some(encoder) = &astc {
-                encoder.compress(data, m.width, m.height)
-            } else if project.encoders.measured_import_encoders {
-                bcn::compress_import_level(
-                    format,
-                    data,
-                    m.width,
-                    m.height,
-                    texture.settings.compression_quality,
-                    texture.srgb,
-                    project.bc7_compressor,
-                )
-            } else if format == BlockFormat::Bc6h {
-                bcn::compress_level_f32(data, m.width, m.height)
-            } else {
-                bcn::compress_level(format, data, m.width, m.height)
-            })
-        })
-        .collect();
-    texture.blocks_top_down = cube;
-    if decode_mips {
-        for (mip, blocks) in texture.mips.iter_mut().zip(&mips) {
-            mip.data = decode_block_level(format, blocks, mip.width, mip.height, cube);
+    let compression_quality = texture.settings.compression_quality;
+    let srgb = texture.srgb;
+    let encode_mip = |m: &mut MipLevel| -> serde_bytes::ByteBuf {
+        if cube {
+            let row = m.data.len() / m.height.max(1) as usize;
+            // Both `decode_mips` (which replaces `m.data` immediately below) and `!decode_mips`
+            // (which drops `m`) discard the original uncompressed bytes, so flip in place.
+            flip_rows(&mut m.data, row);
         }
+        serde_bytes::ByteBuf::from(if let Some(encoder) = &astc {
+            encoder.compress(&m.data, m.width, m.height)
+        } else if project.encoders.measured_import_encoders {
+            bcn::compress_import_level(
+                format,
+                &m.data,
+                m.width,
+                m.height,
+                compression_quality,
+                srgb,
+                project.bc7_compressor,
+            )
+        } else if format == BlockFormat::Bc6h {
+            bcn::compress_level_f32(&m.data, m.width, m.height)
+        } else {
+            bcn::compress_level(format, &m.data, m.width, m.height)
+        })
+    };
+    texture.blocks_top_down = cube;
+    let mips: Vec<serde_bytes::ByteBuf> = if decode_mips {
+        let mut encoded = Vec::with_capacity(texture.mips.len());
+        for mip in &mut texture.mips {
+            let blocks = encode_mip(mip);
+            mip.data = decode_block_level(format, &blocks, mip.width, mip.height, cube);
+            encoded.push(blocks);
+        }
+        encoded
     } else {
+        // Drain each uncompressed mip as soon as it is compressed so mip 0's RGBA buffer is
+        // freed before compressing mips 1..N.
         texture.stored_mip_count = texture.mip_count() as u32;
-        texture.mips.clear();
+        let mut encoded = Vec::with_capacity(texture.mips.len());
+        for mut mip in texture.mips.drain(..) {
+            encoded.push(encode_mip(&mut mip));
+        }
         texture.mips.shrink_to_fit();
-    }
+        encoded
+    };
     if format.approximates_editor() {
         texture.approximation = Some(format!(
             "{format:?} textures are compressed by Unbound's own encoder: their format and sizes \
@@ -223,30 +231,41 @@ pub fn compress_bc7(texture: &ImportedTexture) -> Option<Vec<serde_bytes::ByteBu
                     &mip.data
                 } else {
                     let mut out = vec![0u8; pw * ph * 4];
+                    let src_row_bytes = w * 4;
+                    let dst_row_bytes = pw * 4;
                     for y in 0..ph {
-                        for x in 0..pw {
-                            let from = (y.min(h - 1) * w + x.min(w - 1)) * 4;
-                            out[(y * pw + x) * 4..][..4].copy_from_slice(&mip.data[from..from + 4]);
+                        let sy = y.min(h - 1);
+                        let src_row = &mip.data[sy * src_row_bytes..(sy + 1) * src_row_bytes];
+                        let dst_row = &mut out[y * dst_row_bytes..(y + 1) * dst_row_bytes];
+                        dst_row[..src_row_bytes].copy_from_slice(src_row);
+                        if pw > w {
+                            let last = &src_row[src_row_bytes - 4..src_row_bytes];
+                            for pad in dst_row[src_row_bytes..].chunks_exact_mut(4) {
+                                pad.copy_from_slice(last);
+                            }
                         }
                     }
                     padded = out;
                     &padded
                 };
-                // Strips of 16 block rows compress in parallel; their blocks follow each other.
+                // Strips of 16 block rows compress in parallel directly into the output buffer.
                 let strip = 64.min(ph);
-                let blocks: Vec<Vec<u8>> = data
-                    .par_chunks(pw * 4 * strip)
-                    .map(|rows| {
+                let bw = pw / 4;
+                let bh = ph / 4;
+                let mut blocks = vec![0u8; bw * bh * 16];
+                let strip_block_bytes = (strip / 4) * bw * 16;
+                data.par_chunks(pw * 4 * strip)
+                    .zip(blocks.par_chunks_mut(strip_block_bytes))
+                    .for_each(|(rows, dst_blocks)| {
                         let surface = intel_tex_2::RgbaSurface {
                             data: rows,
                             width: pw as u32,
                             height: (rows.len() / (pw * 4)) as u32,
                             stride: (pw * 4) as u32,
                         };
-                        intel_tex_2::bc7::compress_blocks(&settings, &surface)
-                    })
-                    .collect();
-                serde_bytes::ByteBuf::from(blocks.concat())
+                        intel_tex_2::bc7::compress_blocks_into(&settings, &surface, dst_blocks);
+                    });
+                serde_bytes::ByteBuf::from(blocks)
             })
             .collect(),
     )
