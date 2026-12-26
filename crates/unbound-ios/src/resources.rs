@@ -150,6 +150,7 @@ fn index() -> &'static Mutex<ResourceIndex> {
 
 /// Loads `Data/unbound/resources.json` and `Data/unbound/assets/index.json` for native queries.
 pub fn load_from_data_dir(data_dir: &Path, unity_version: &str) {
+    crate::bundles::clear_sprite_texel_cache();
     set_bundle_data_dir(data_dir.to_path_buf());
     let mut next = ResourceIndex {
         data_dir: data_dir.to_path_buf(),

@@ -524,24 +524,20 @@ pub(crate) fn generate_ios_xcode_project(
     };
     let packed_scenes = finalize_packed_ios_scenes(&scene_paths, &scenes_out_dir)?;
 
-    // Stage UI default theme via a scratch dir so unchanged ui_default_theme.bin keeps its mtime
-    // and is pruned when UI Toolkit assets are removed.
+    // Stage baked standalone built-in resources (`Resources/ui_default_theme.bin`: always includes
+    // `GameSkin` from `unity default resources`, plus the UI Toolkit default theme when used) via a
+    // scratch dir so an unchanged file keeps its mtime.
     let ui_theme_dest = data_dir.join("Resources/ui_default_theme.bin");
-    if asset_summary.has_ui_toolkit_assets {
-        let ui_stage_dir = ios_build_root(&project_unbound_dir).join("ui-theme-stage");
-        let staged_theme = ui_stage_dir.join("Resources/ui_default_theme.bin");
-        remove_file_if_exists(&staged_theme)?;
-        let staged = crate::desktop_pack_helpers::stage_ui_default_theme_if_needed(
-            &project,
-            true,
-            &ui_stage_dir,
-        )?;
-        if staged && staged_theme.is_file() {
-            copy_file_if_changed(&staged_theme, &ui_theme_dest)?;
-        } else {
-            remove_file_if_exists(&ui_theme_dest)?;
-            prune_directory_to_expected(&data_dir.join("Resources"), &BTreeSet::new(), true)?;
-        }
+    let ui_stage_dir = ios_build_root(&project_unbound_dir).join("ui-theme-stage");
+    let staged_theme = ui_stage_dir.join("Resources/ui_default_theme.bin");
+    remove_file_if_exists(&staged_theme)?;
+    let staged = crate::desktop_pack_helpers::stage_ui_default_theme_if_needed(
+        &project,
+        asset_summary.has_ui_toolkit_assets,
+        &ui_stage_dir,
+    )?;
+    if staged && staged_theme.is_file() {
+        copy_file_if_changed(&staged_theme, &ui_theme_dest)?;
     } else {
         remove_file_if_exists(&ui_theme_dest)?;
         prune_directory_to_expected(&data_dir.join("Resources"), &BTreeSet::new(), true)?;

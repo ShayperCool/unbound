@@ -698,10 +698,8 @@ fn yaml_first_file_id(local_file: &std::path::Path) -> i64 {
 }
 
 pub fn register_extracted_assets(data_dir: PathBuf, manifest: &AndroidPackManifest) {
-    if let Some(cache) = TRACED_SPRITE_TEXELS.get()
-        && let Ok(mut guard) = cache.lock()
-    {
-        *guard = None;
+    if let Some(cache) = TRACED_SPRITE_TEXELS.get() {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     if let Ok(mut table) = extracted_assets().lock() {
         table.data_dir = data_dir.clone();
@@ -2159,9 +2157,8 @@ fn resolve_android_sprite_texels(
             .texture_dimensions
             .insert(guid_lower.to_string(), (decoded.width, decoded.height));
     }
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((guid_lower.to_string(), decoded.clone()));
-    }
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((guid_lower.to_string(), decoded.clone()));
     Ok(decoded)
 }
 

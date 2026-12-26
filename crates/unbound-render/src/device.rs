@@ -1052,7 +1052,9 @@ mod tests {
             return;
         };
 
-        // Verify the EGL config selected by wgpu-hal has full 8-bit RGB channels (never 5-6-5).
+        // Verify the EGL config selected by wgpu-hal has full 8-bit RGB channels (never 5-6-5)
+        // when use32BitDisplayBuffer=true, and that toggling use32BitDisplayBuffer=false still
+        // initializes a valid EGL config cleanly as a control.
         if let Some(hal_instance) = unsafe { instance.as_hal::<wgpu::hal::api::Gles>() } {
             let (r_bits, g_bits, b_bits, a_bits) = hal_instance.egl_color_bits();
             assert!(
@@ -1060,6 +1062,30 @@ mod tests {
                 "expected >= 8-bit RGB EGL config for use32BitDisplayBuffer=true, got RGBA=({r_bits},{g_bits},{b_bits},{a_bits})"
             );
         }
+        configure_gles_display_buffer_depth(false);
+        let instance_16 = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::GL,
+            flags: wgpu::InstanceFlags::empty(),
+            memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
+            display: None,
+            backend_options: wgpu::BackendOptions {
+                gl: wgpu::GlBackendOptions {
+                    gles_minor_version: wgpu::Gles3MinorVersion::Automatic,
+                    fence_behavior: wgpu::GlFenceBehavior::Normal,
+                    debug_fns: wgpu::GlDebugFns::Auto,
+                },
+                ..Default::default()
+            },
+        });
+        if let Some(hal_16) = unsafe { instance_16.as_hal::<wgpu::hal::api::Gles>() } {
+            let (r_bits, g_bits, b_bits, _a_bits) = hal_16.egl_color_bits();
+            assert!(
+                r_bits >= 5 && g_bits >= 6 && b_bits >= 5,
+                "expected valid >=565 EGL config for use32BitDisplayBuffer=false control, got RGB=({r_bits},{g_bits},{b_bits})"
+            );
+        }
+        drop(instance_16);
+        configure_gles_display_buffer_depth(true);
 
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("gles 8-bit gradient regression"),

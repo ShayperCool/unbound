@@ -3,9 +3,50 @@
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::sync::{Mutex, OnceLock};
 
 pub use unbound_mobile_runtime::bundles::{close, decode_base64, open, read_stream_slice};
 use unbound_mobile_runtime::editor_resources::handle_editor_resource;
+use unbound_mobile_runtime::sprite_geometry::{
+    DecodedSpriteTexels, decode_png_or_jpeg_sprite_texels, decode_utex_sprite_texels,
+    handle_sprite_geometry,
+};
+
+static TRACED_SPRITE_TEXELS: OnceLock<Mutex<Option<(String, DecodedSpriteTexels)>>> =
+    OnceLock::new();
+
+pub(crate) fn clear_sprite_texel_cache() {
+    if let Some(cache) = TRACED_SPRITE_TEXELS.get() {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn resolve_ios_sprite_texels(guid_lower: &str) -> Result<DecodedSpriteTexels> {
+    let cache = TRACED_SPRITE_TEXELS.get_or_init(|| Mutex::new(None));
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_guid, texels)) = guard.as_ref()
+            && cached_guid == guid_lower
+        {
+            return Ok(texels.clone());
+        }
+    }
+    let path = crate::resources::lookup_packed_texture(guid_lower)
+        .map(|m| m.full_path)
+        .or_else(|| crate::resources::resolve_asset_raw_guid(guid_lower))
+        .with_context(|| format!("sprite-geometry: texture guid `{guid_lower}` not found"))?;
+    let bytes = std::fs::read(&path)
+        .with_context(|| format!("sprite-geometry: reading {}", path.display()))?;
+    let decoded = if unbound_bundle::utex::is_utex(&bytes) {
+        decode_utex_sprite_texels(&bytes)?
+    } else {
+        decode_png_or_jpeg_sprite_texels(&bytes)
+            .with_context(|| format!("sprite-geometry: decoding {}", path.display()))?
+    };
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((guid_lower.to_string(), decoded.clone()));
+    Ok(decoded)
+}
 
 fn handle_ime_state() -> String {
     json!({
@@ -43,22 +84,7 @@ pub fn handle_native_call(method: &str, request: &str) -> Result<String> {
     let data_dir = crate::resources::bundle_data_dir();
     match method {
         "editor-resource" => handle_editor_resource(&data_dir, request, "iOS", |_, _| None),
-        "sprite-geometry" => {
-            unbound_mobile_runtime::sprite_geometry::handle_sprite_geometry(request, |guid| {
-                let path = crate::resources::resolve_asset_raw_guid(guid)
-                    .with_context(|| format!("sprite-geometry: texture guid `{guid}` not found"))?;
-                let bytes = std::fs::read(&path)
-                    .with_context(|| format!("sprite-geometry: reading {}", path.display()))?;
-                if unbound_bundle::utex::is_utex(&bytes) {
-                    unbound_mobile_runtime::sprite_geometry::decode_utex_sprite_texels(&bytes)
-                } else {
-                    unbound_mobile_runtime::sprite_geometry::decode_png_or_jpeg_sprite_texels(
-                        &bytes,
-                    )
-                    .with_context(|| format!("sprite-geometry: decoding {}", path.display()))
-                }
-            })
-        }
+        "sprite-geometry" => handle_sprite_geometry(request, resolve_ios_sprite_texels),
         "ime-state" => Ok(handle_ime_state()),
         "ime-request" => handle_ime_request(request),
         "bundle-open" => unbound_mobile_runtime::bundles::open_request(request, Some(&data_dir)),
@@ -364,6 +390,109 @@ mod tests {
             .is_err()
         );
         assert!(handle_native_call("editor-resource", "{}").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_rpc_sprite_geometry_traces_packed_utex_and_inline_rgba() {
+        let _guard = crate::resources::TEST_INDEX_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!(
+            "unbound-ios-sprite-geometry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tex_dir = dir.join("unbound/assets/textures");
+        std::fs::create_dir_all(&tex_dir).unwrap();
+
+        let size = 32u32;
+        let mut rgba = vec![0u8; (size * size * 4) as usize];
+        for y in 0..size as i32 {
+            for x in 0..size as i32 {
+                if (x - 16).abs() + (y - 16).abs() <= 10 {
+                    let i = ((y as u32 * size + x as u32) * 4) as usize;
+                    rgba[i..i + 4].copy_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+        let guid = "dddddddddddddddddddddddddddddddd";
+        let utex_bytes = unbound_bundle::utex::encode(
+            unbound_bundle::utex::UtexFormat::Rgba8,
+            true,
+            size,
+            size,
+            &rgba,
+        )
+        .unwrap();
+        std::fs::write(tex_dir.join(format!("{guid}.utex")), utex_bytes).unwrap();
+        let index_json = json!({
+            "textures": {
+                guid: {
+                    "pack_path": format!("assets/textures/{guid}.utex"),
+                    "width": size,
+                    "height": size,
+                    "srgb": true
+                }
+            }
+        });
+        std::fs::write(
+            dir.join("unbound/assets/index.json"),
+            index_json.to_string(),
+        )
+        .unwrap();
+        crate::resources::load_from_data_dir(&dir, "6000.0.71f1");
+
+        // 1. Packed iOS .utex GUID resolves through lookup_packed_texture and traces tight mesh.
+        let guid_req = json!({
+            "guid": guid,
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": true,
+        })
+        .to_string();
+        let guid_resp: Value =
+            serde_json::from_str(&handle_native_call("sprite-geometry", &guid_req).unwrap())
+                .unwrap();
+        assert!(guid_resp["mesh"]["vertices"].as_array().unwrap().len() >= 4);
+        assert!(guid_resp["mesh"]["triangles"].as_array().unwrap().len() >= 6);
+        assert!(!guid_resp["physics"].as_array().unwrap().is_empty());
+
+        // 2. Inline base64 RGBA request produces identical geometry.
+        let inline_req = json!({
+            "rgba": unbound_mobile_runtime::bundles::base64_encode(&rgba),
+            "width": size,
+            "height": size,
+            "window": [0, 0, size, size],
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": true,
+        })
+        .to_string();
+        let inline_resp: Value =
+            serde_json::from_str(&handle_native_call("sprite-geometry", &inline_req).unwrap())
+                .unwrap();
+        assert_eq!(inline_resp, guid_resp);
+
+        // 3. Unknown GUID fails cleanly.
+        let missing_req = json!({
+            "guid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+            "rect": [0.0, 0.0, 32.0, 32.0],
+            "pivot": [0.5, 0.5],
+            "pixelsPerUnit": 100.0,
+            "extrude": 1,
+            "tight": true,
+            "physics": false,
+        })
+        .to_string();
+        assert!(handle_native_call("sprite-geometry", &missing_req).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

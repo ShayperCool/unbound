@@ -57,24 +57,25 @@ pub fn decode_png_or_jpeg_sprite_texels(bytes: &[u8]) -> Result<DecodedSpriteTex
         let pixels = &buf[..info.buffer_size()];
         let w = info.width;
         let h = info.height;
+        let pixel_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         let mut rgba = match info.color_type {
             png::ColorType::Rgba => pixels.to_vec(),
             png::ColorType::Rgb => {
-                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                let mut out = Vec::with_capacity(pixel_bytes);
                 for px in pixels.chunks_exact(3) {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
                 out
             }
             png::ColorType::GrayscaleAlpha => {
-                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                let mut out = Vec::with_capacity(pixel_bytes);
                 for px in pixels.chunks_exact(2) {
                     out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
                 }
                 out
             }
             png::ColorType::Grayscale => {
-                let mut out = Vec::with_capacity((w * h * 4) as usize);
+                let mut out = Vec::with_capacity(pixel_bytes);
                 for &g in pixels {
                     out.extend_from_slice(&[g, g, g, 255]);
                 }
@@ -164,10 +165,18 @@ where
         (width, height, window, Some(rgba), None)
     };
 
+    let width_i32 = i32::try_from(width).context("texture width exceeds i32::MAX")?;
+    let height_i32 = i32::try_from(height).context("texture height exceeds i32::MAX")?;
+    let window_i32 = [
+        i32::try_from(window[0]).context("texel window x exceeds i32::MAX")?,
+        i32::try_from(window[1]).context("texel window y exceeds i32::MAX")?,
+        i32::try_from(window[2]).context("texel window width exceeds i32::MAX")?,
+        i32::try_from(window[3]).context("texel window height exceeds i32::MAX")?,
+    ];
     let rgba_slice: Option<&[u8]> = owned_rgba.as_deref().or(borrowed_rgba.as_deref());
     let texture = Texture {
-        window: window.map(|v| v as i32),
-        ..Texture::whole(width as i32, height as i32, rgba_slice)
+        window: window_i32,
+        ..Texture::whole(width_i32, height_i32, rgba_slice)
     };
     let geometry = sprite_geometry(
         &texture,

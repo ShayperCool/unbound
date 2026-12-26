@@ -638,11 +638,15 @@ impl Inner {
         let prefer_32bit = prefer_32bit_color_buffer();
         let (config, supports_native_window) =
             choose_config(&egl, display, srgb_kind, prefer_32bit)?;
-        // 16-bit RGB565 configs cannot pair with EGL_GL_COLORSPACE_SRGB on Android drivers.
+        // 16-bit RGB565 and 24-bit RGB888 configs cannot preserve upstream's 8-bit RGBA sRGB
+        // framebuffer invariant on Android/EGL drivers.
         let red_bits = egl
             .get_config_attrib(display, config, khronos_egl::RED_SIZE)
             .unwrap_or(0);
-        let srgb_kind = if red_bits < 8 {
+        let alpha_bits = egl
+            .get_config_attrib(display, config, khronos_egl::ALPHA_SIZE)
+            .unwrap_or(0);
+        let srgb_kind = if red_bits < 8 || alpha_bits < 8 {
             SrgbFrameBufferKind::None
         } else {
             srgb_kind
