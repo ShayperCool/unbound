@@ -220,6 +220,12 @@ fn lower_function(
 
     function.expressions = new_exprs;
 
+    for (_, local) in function.local_variables.iter_mut() {
+        if let Some(init) = &mut local.init {
+            remap_handle(init, &last_new);
+        }
+    }
+
     let old_named = std::mem::take(&mut function.named_expressions);
     for (old_h, name) in old_named {
         function
@@ -625,5 +631,75 @@ fn fs(@location(0) x: vec4<f32>) -> @location(0) vec4<f32> {
             "float vector select should take the fast path without modifying the arena"
         );
         validate_and_wgsl(&module);
+    }
+
+    #[test]
+    fn remaps_local_variable_init_after_lowered_select() {
+        // Verifies that `LocalVariable::init` handles placed after a lowered non-float vector
+        // `Select` in `function.expressions` are remapped to the new expression arena.
+        let wgsl = r#"
+@fragment
+fn fs(@location(0) x: vec4<f32>) -> @location(0) vec4<f32> {
+    let cond = x > vec4<f32>(0.5, 0.5, 0.5, 0.5);
+    let picked = select(vec4<i32>(0, 0, 0, 0), vec4<i32>(1, 1, 1, 1), cond);
+    var bias: i32 = 42;
+    return vec4<f32>(picked + vec4<i32>(bias));
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        // Ensure the test actually exercises a non-None `local.init` positioned after a lowered
+        // `Select` in `function.expressions`.
+        let select_pos = find_nonfloat_vector_selects(&module, &module.entry_points[0].function)
+            .keys()
+            .next()
+            .expect("fixture must contain a non-float vector select")
+            .index();
+        let has_init_after_select = module.entry_points[0]
+            .function
+            .local_variables
+            .iter()
+            .any(|(_, lv)| lv.init.is_some_and(|h| h.index() > select_pos));
+        assert!(
+            has_init_after_select,
+            "fixture must place LocalVariable::init after the lowered Select"
+        );
+
+        lower_nonfloat_vector_selects(&mut module);
+        let out = validate_and_wgsl(&module);
+        assert!(
+            out.contains("42"),
+            "initialized local variable value must be preserved after handle remapping:\n{out}"
+        );
+    }
+
+    #[test]
+    fn collapses_splat_condition_without_component_expansion() {
+        // Verifies that `Expression::Splat { value, .. }` conditions on non-float vector selects
+        // collapse directly to a single scalar-condition `Select` without expanding into
+        // per-component `AccessIndex` + `Compose`.
+        let wgsl = r#"
+@fragment
+fn fs(@location(0) flag: f32) -> @location(0) vec4<f32> {
+    let cond = vec4<bool>(flag > 0.5);
+    let picked = select(vec4<i32>(1, 2, 3, 4), vec4<i32>(5, 6, 7, 8), cond);
+    return vec4<f32>(picked);
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(wgsl).unwrap();
+        let before_count = module.entry_points[0].function.expressions.len();
+        lower_nonfloat_vector_selects(&mut module);
+        assert_eq!(
+            module.entry_points[0].function.expressions.len(),
+            before_count,
+            "splat-condition collapse should replace the Select in place without adding expressions"
+        );
+        let out = validate_and_wgsl(&module);
+        let reparsed = naga::front::wgsl::parse_str(&out).unwrap();
+        for ep in &reparsed.entry_points {
+            assert!(
+                find_nonfloat_vector_selects(&reparsed, &ep.function).is_empty(),
+                "collapsed select must have scalar condition:\n{out}"
+            );
+        }
     }
 }

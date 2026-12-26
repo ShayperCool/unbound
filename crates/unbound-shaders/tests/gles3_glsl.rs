@@ -1,3 +1,5 @@
+#![cfg(feature = "compile")]
+
 use std::path::PathBuf;
 
 use unbound_shaders::compute::ComputeProgram;
@@ -328,4 +330,46 @@ void CSMain(uint3 id : SV_DispatchThreadID) {
         .compile_kernel(&prog, "CSMain", &[], &[])
         .expect("compute shader must compile");
     assert_no_nonfloat_vector_select_in_wgsl(&compiled.wgsl);
+}
+
+#[test]
+fn vertex_shader_nonfloat_vector_select_lowers_for_gles300() {
+    let hlsl = r#"
+#pragma vertex vert
+#pragma fragment frag
+
+int4 _OffsetA;
+int4 _OffsetB;
+
+struct v2f {
+    float4 pos : SV_POSITION;
+    float4 col : COLOR0;
+};
+
+v2f vert(float4 pos : POSITION, float4 uv : TEXCOORD0) {
+    v2f o;
+    bool4 mask = uv > float4(0.5, 0.5, 0.5, 0.5);
+    int4 chosen = mask ? _OffsetA : _OffsetB;
+    o.pos = pos + float4(chosen) * 0.001;
+    o.col = float4(1 - mask);
+    return o;
+}
+
+float4 frag(v2f i) : SV_Target {
+    return i.col;
+}
+"#;
+    let compiled = compile_hlsl(hlsl);
+    assert_no_nonfloat_vector_select_in_wgsl(&compiled.vertex);
+    let glsl = wgsl_to_gles300(
+        &compiled.vertex,
+        naga::ShaderStage::Vertex,
+        &compiled.vertex_entry,
+    )
+    .expect("vertex WGSL must emit GLSL ES 3.00");
+    assert_no_nonfloat_vector_mix_in_gles300(&glsl);
+    assert!(
+        glsl.contains("ivec4(("),
+        "expected lowered component-wise ivec4 ternary in vertex GLSL ES 3.00:\n{glsl}"
+    );
 }
