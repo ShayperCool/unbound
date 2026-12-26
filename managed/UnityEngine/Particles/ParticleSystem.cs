@@ -326,16 +326,48 @@ namespace UnityEngine
 
         // ------------------------------------------------------------------ playback
 
+        static readonly Stack<List<ParticleSystem>> s_SystemListPool = new Stack<List<ParticleSystem>>(4);
+        static readonly Stack<HashSet<ParticleSystem>> s_SystemSetPool = new Stack<HashSet<ParticleSystem>>(2);
+
+        static List<ParticleSystem> RentSystemList() =>
+            s_SystemListPool.Count > 0 ? s_SystemListPool.Pop() : new List<ParticleSystem>(4);
+
+        static void ReturnSystemList(List<ParticleSystem> list)
+        {
+            list.Clear();
+            if (s_SystemListPool.Count < 8) s_SystemListPool.Push(list);
+        }
+
+        static HashSet<ParticleSystem> RentSystemSet() =>
+            s_SystemSetPool.Count > 0 ? s_SystemSetPool.Pop() : new HashSet<ParticleSystem>();
+
+        static void ReturnSystemSet(HashSet<ParticleSystem> set)
+        {
+            set.Clear();
+            if (s_SystemSetPool.Count < 4) s_SystemSetPool.Push(set);
+        }
+
+        bool HasChildObjects => m_GameObject != null && m_GameObject.m_Transform.m_Children.Count > 0;
+        bool HasEnabledSubEmitters => m_SubEmitters.enabled && m_SubEmitters.emitters.Count > 0;
+
         public void Play() => Play(true);
 
         public void Play([Internal.DefaultValue("true")] bool withChildren)
         {
             ThrowIfDestroyed();
             SyncForWrite();
-            foreach (var ps in Systems(withChildren, includeSubEmitters: false))
+            if (!withChildren || !HasChildObjects)
             {
-                ps.PlaySelf();
+                PlaySelf();
+                return;
             }
+            var systems = RentSystemList();
+            try
+            {
+                CollectSystemsInto(withChildren: true, includeSubEmitters: false, systems);
+                for (int i = 0; i < systems.Count; i++) systems[i].PlaySelf();
+            }
+            finally { ReturnSystemList(systems); }
         }
 
         public void Pause() => Pause(true);
@@ -343,7 +375,18 @@ namespace UnityEngine
         public void Pause([Internal.DefaultValue("true")] bool withChildren)
         {
             SyncForWrite();
-            foreach (var ps in Systems(withChildren, includeSubEmitters: true)) ps.m_IsPaused = true;
+            if (!withChildren || !HasChildObjects)
+            {
+                m_IsPaused = true;
+                return;
+            }
+            var systems = RentSystemList();
+            try
+            {
+                CollectSystemsInto(withChildren: true, includeSubEmitters: true, systems);
+                for (int i = 0; i < systems.Count; i++) systems[i].m_IsPaused = true;
+            }
+            finally { ReturnSystemList(systems); }
         }
 
         public void Stop() => Stop(true, ParticleSystemStopBehavior.StopEmitting);
@@ -353,19 +396,50 @@ namespace UnityEngine
         public void Stop([Internal.DefaultValue("true")] bool withChildren, [Internal.DefaultValue("ParticleSystemStopBehavior.StopEmitting")] ParticleSystemStopBehavior stopBehavior)
         {
             SyncForWrite();
-            var systems = Systems(withChildren, includeSubEmitters: true);
-            // Finish clearing linked buffers before StopSelf dispatches stop actions.
-            // A stop callback may emit again; those new particles must survive.
-            if (stopBehavior == ParticleSystemStopBehavior.StopEmittingAndClear)
-                foreach (var ps in ClearedSystems(withChildren))
+            if ((!withChildren || !HasChildObjects)
+                && (stopBehavior != ParticleSystemStopBehavior.StopEmittingAndClear || !HasEnabledSubEmitters))
+            {
+                if (stopBehavior == ParticleSystemStopBehavior.StopEmittingAndClear)
                 {
-                    ps.FinishStartedJobs();
-                    ps.ClearParticles();
-                    // Linked-only systems receive Clear's playback transition, but
-                    // selected systems retain StopSelf's callback eligibility.
-                    if (ps.m_StopEmitting && !systems.Contains(ps)) ps.m_IsPlaying = false;
+                    FinishStartedJobs();
+                    ClearParticles();
                 }
-            foreach (var ps in systems) ps.StopSelf(stopBehavior);
+                StopSelf(stopBehavior);
+                return;
+            }
+            var systems = RentSystemList();
+            try
+            {
+                CollectSystemsInto(withChildren, includeSubEmitters: true, systems);
+                // Finish clearing linked buffers before StopSelf dispatches stop actions.
+                // A stop callback may emit again; those new particles must survive.
+                if (stopBehavior == ParticleSystemStopBehavior.StopEmittingAndClear)
+                {
+                    var cleared = RentSystemList();
+                    var seen = RentSystemSet();
+                    try
+                    {
+                        CollectClearedSystemsInto(systems, cleared, seen);
+                        int selectedCount = systems.Count;
+                        for (int i = 0; i < cleared.Count; i++)
+                        {
+                            var ps = cleared[i];
+                            ps.FinishStartedJobs();
+                            ps.ClearParticles();
+                            // Linked-only systems receive Clear's playback transition, but
+                            // selected systems retain StopSelf's callback eligibility.
+                            if (i >= selectedCount && ps.m_StopEmitting) ps.m_IsPlaying = false;
+                        }
+                    }
+                    finally
+                    {
+                        ReturnSystemSet(seen);
+                        ReturnSystemList(cleared);
+                    }
+                }
+                for (int i = 0; i < systems.Count; i++) systems[i].StopSelf(stopBehavior);
+            }
+            finally { ReturnSystemList(systems); }
         }
 
         public void Clear() => Clear(true);
@@ -376,36 +450,68 @@ namespace UnityEngine
         public void Clear([Internal.DefaultValue("true")] bool withChildren)
         {
             SyncForWrite();
-            foreach (var ps in ClearedSystems(withChildren))
+            if ((!withChildren || !HasChildObjects) && !HasEnabledSubEmitters)
             {
-                ps.FinishStartedJobs();
-                ps.ClearParticles();
-                if (ps.m_StopEmitting) ps.m_IsPlaying = false;
+                FinishStartedJobs();
+                ClearParticles();
+                if (m_StopEmitting) m_IsPlaying = false;
+                Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
+                return;
+            }
+            var cleared = RentSystemList();
+            var seen = RentSystemSet();
+            try
+            {
+                CollectSystemsInto(withChildren, includeSubEmitters: true, cleared);
+                ExpandSubEmittersInto(cleared, seen);
+                for (int i = 0; i < cleared.Count; i++)
+                {
+                    var ps = cleared[i];
+                    ps.FinishStartedJobs();
+                    ps.ClearParticles();
+                    if (ps.m_StopEmitting) ps.m_IsPlaying = false;
+                }
+            }
+            finally
+            {
+                ReturnSystemSet(seen);
+                ReturnSystemList(cleared);
             }
             Unbound.Runtime.RenderWorldNative.InvalidateDynamicSync();
         }
 
-        /// <summary>The systems Clear empties: <see cref="Systems"/>, then every system linked by
+        /// <summary>The systems Clear empties: <paramref name="selected"/>, then every system linked by
         /// an enabled sub-emitters module of one already in the list, each once. The docs do not
         /// say whether nested links or a disabled module's list count; this follows nested links
         /// (the set Simulate with restart empties) and treats a disabled module as unlinked, as
         /// emission does. The visited set only guarantees termination for shared and cyclic links;
         /// the order is not observable (clearing raises no callback).</summary>
-        List<ParticleSystem> ClearedSystems(bool withChildren)
+        static void CollectClearedSystemsInto(List<ParticleSystem> selected, List<ParticleSystem> into, HashSet<ParticleSystem> seen)
         {
-            var list = Systems(withChildren, includeSubEmitters: true);
-            var seen = new HashSet<ParticleSystem>(list);
+            into.AddRange(selected);
+            ExpandSubEmittersInto(into, seen);
+        }
+
+        static void ExpandSubEmittersInto(List<ParticleSystem> list, HashSet<ParticleSystem> seen)
+        {
+            bool anySub = false;
+            for (int i = 0; i < list.Count; i++)
+            {
+                if (list[i].HasEnabledSubEmitters) { anySub = true; break; }
+            }
+            if (!anySub) return;
+            for (int i = 0; i < list.Count; i++) seen.Add(list[i]);
             for (int i = 0; i < list.Count; i++)
             {
                 var data = list[i].m_SubEmitters;
                 if (!data.enabled) continue;
-                foreach (var e in data.emitters)
+                var emitters = data.emitters;
+                for (int j = 0; j < emitters.Count; j++)
                 {
-                    var sub = e.system;
+                    var sub = emitters[j].system;
                     if (sub != null && !sub.m_Destroyed && sub.m_GameObject != null && seen.Add(sub)) list.Add(sub);
                 }
             }
-            return list;
         }
 
         public bool IsAlive() => IsAlive(true);
@@ -414,8 +520,28 @@ namespace UnityEngine
         {
             SyncForRead();
             // A paused system counts as alive even with nothing left (measured after Simulate).
-            foreach (var ps in Systems(withChildren, includeSubEmitters: true))
-                if (ps.m_Count > 0 || (ps.m_IsPlaying && !ps.m_StopEmitting) || ps.m_IsPaused) return true;
+            if (IsSelfAlive()) return true;
+            if (!withChildren || !HasChildObjects) return false;
+            return AnyChildAlive(m_GameObject.m_Transform);
+        }
+
+        bool IsSelfAlive() => m_Count > 0 || (m_IsPlaying && !m_StopEmitting) || m_IsPaused;
+
+        static bool AnyChildAlive(Transform t)
+        {
+            var children = t.m_Children;
+            for (int i = 0; i < children.Count; i++)
+            {
+                var child = children[i];
+                var comps = child.m_GameObject.m_Components;
+                for (int c = 0; c < comps.Count; c++)
+                {
+                    if (comps[c] is ParticleSystem ps && !ps.m_Destroyed && ps.IsSelfAlive())
+                        return true;
+                }
+                if (child.m_Children.Count > 0 && AnyChildAlive(child))
+                    return true;
+            }
             return false;
         }
 
@@ -1435,12 +1561,11 @@ namespace UnityEngine
             }
         }
 
-        /// <summary>This system, then (with children) the systems below it, depth first.</summary>
-        List<ParticleSystem> Systems(bool withChildren, bool includeSubEmitters)
+        /// <summary>Appends this system, then (with children) the systems below it, depth first.</summary>
+        void CollectSystemsInto(bool withChildren, bool includeSubEmitters, List<ParticleSystem> into)
         {
-            var list = new List<ParticleSystem> { this };
-            if (withChildren && m_GameObject != null) Collect(m_GameObject.m_Transform, list, includeSubEmitters);
-            return list;
+            into.Add(this);
+            if (withChildren && m_GameObject != null) Collect(m_GameObject.m_Transform, into, includeSubEmitters);
         }
 
         static void Collect(Transform t, List<ParticleSystem> into, bool includeSubEmitters)
@@ -1898,7 +2023,12 @@ namespace UnityEngine
             if (parentSimulates) StartWithParent(parent);
             // A frame that moves time gives the renderer its bounds, culled or not (a culled
             // system's bounds are unmeasured; this keeps it from staying hidden for good).
-            if ((m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime) > 0f) GiveBounds();
+            // Skip redundant dynamic sync invalidation on already-bounded, idle 0-particle systems.
+            if ((m_Main.useUnscaledTime ? Time.unscaledDeltaTime : Time.deltaTime) > 0f)
+            {
+                if (!m_HasBounds || m_BoundsFrozen || m_DrawPending || m_IsPlaying || m_Count > 0 || HasAliveTrails)
+                    GiveBounds();
+            }
             else
             {
                 if (m_HasBounds) m_BoundsFrozen = true;
@@ -2366,6 +2496,7 @@ namespace Unbound.Runtime
             CompleteUpdate();
             StopIdleSubEmitters();
             int n = s_Systems.Count;
+            if (n == 0) return;
             if (s_Snapshot.Length < n) s_Snapshot = new ParticleSystem[Math.Max(n, s_Snapshot.Length * 2)];
             s_Systems.CopyTo(s_Snapshot);
             ParticleSystem.AssignRayBudgets(s_Snapshot, n);
@@ -2408,7 +2539,7 @@ namespace Unbound.Runtime
             for (int i = 0; i < n; i++)
             {
                 var ps = s_Snapshot[i];
-                if (ps == null) continue;
+                if (ps == null || (!ps.m_Lights.enabled && ps.m_ModuleLights.Count == 0)) continue;
                 try { ps.UpdateModuleLights(); }
                 catch (Exception e) { Debug.LogException(e, ps); }
             }

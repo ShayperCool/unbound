@@ -322,9 +322,10 @@ namespace UnityEngine
 
         /// <summary>The emitter's world position a particle that has lived <paramref name="age"/>
         /// seconds of the current step was born at.</summary>
-        Vector3 EmitterPositionAt(float age)
+        Vector3 EmitterPositionAt(float age) => EmitterPositionAt(age, m_GameObject.m_Transform.position);
+
+        Vector3 EmitterPositionAt(float age, Vector3 position)
         {
-            var position = m_GameObject.m_Transform.position;
             if (m_StepDt <= 0f || !m_HasLastPosition) return position;
             float f = Mathf.Clamp01(m_StepTo - (m_StepTo - m_StepFrom) * (age / m_StepDt));
             return Vector3.LerpUnclamped(m_FrameStartPosition, position, f);
@@ -1012,6 +1013,7 @@ namespace UnityEngine
             var marks = SlotMarks(m_Count);
             var overrides = default(EmitParams);
             var emitterFrame = EmitterMatrix();
+            var currentEmitterPos = m_GameObject.m_Transform.position;
             float duration = Mathf.Max(m_Main.duration, 0.0001f);
             int requestIndex = 0, requestStart = 0;
             m_Newborn = true;
@@ -1060,7 +1062,7 @@ namespace UnityEngine
                         birthTime = m_Time;
                         m_SpeedNt = Mathf.Clamp01((birthTime - age) / duration);
                     }
-                    emitterPos = EmitterPositionAt(age);
+                    emitterPos = EmitterPositionAt(age, currentEmitterPos);
                     shapeTime = m_TotalTime - age;
                 }
                 int index = aligned + j;
@@ -1886,11 +1888,18 @@ namespace UnityEngine
             else if (S.randomPositionAmount > 0f)
                 pos += RandomUnitVector() * (S.randomPositionAmount * Mathf.Pow(ShapeValue(), 1f / 3f));
 
-            var rot = Quaternion.Euler(S.rotation);
-            var shapeMatrix = Matrix4x4.TRS(S.position, rot, S.scale);
-            pos = shapeMatrix.MultiplyPoint3x4(pos);
-            var d = shapeMatrix.MultiplyVector(dir);
-            dir = d.sqrMagnitude > 1e-12f ? d.normalized : rot * dir;
+            if (S.position != Vector3.zero || S.rotation != Vector3.zero || S.scale != Vector3.one)
+            {
+                var rot = Quaternion.Euler(S.rotation);
+                var shapeMatrix = Matrix4x4.TRS(S.position, rot, S.scale);
+                pos = shapeMatrix.MultiplyPoint3x4(pos);
+                var d = shapeMatrix.MultiplyVector(dir);
+                dir = d.sqrMagnitude > 1e-12f ? d.normalized : rot * dir;
+            }
+            else if (dir.sqrMagnitude > 1e-12f)
+            {
+                dir = dir.normalized;
+            }
 
             if (!measuredModifiers && S.sphericalDirectionAmount > 0f)
             {
@@ -2778,11 +2787,12 @@ namespace UnityEngine
             if (birthCatchup >= 0f && (prewarm || !m_LifetimeByEmitterSpeed.enabled
                 && (lifetime.mode == ParticleSystemCurveMode.Constant || lifetime.mode == ParticleSystemCurveMode.TwoConstants))
                 && birthCatchup >= (prewarm ? m_PrewarmLifetime : lifetime.MaxValue)) return;
-            var origin = parentSystem.SimulationToWorld().MultiplyPoint3x4(parent.m_Position);
+            var parentSimToWorld = parentSystem.SimulationToWorld();
+            var origin = parentSimToWorld.MultiplyPoint3x4(parent.m_Position);
             Quaternion? frame = null;
             if (eventEmission || birthCatchup >= 0f)
             {
-                var travel = parentSystem.SimulationToWorld().MultiplyVector(parent.m_Velocity + parent.m_AnimatedVelocity);
+                var travel = parentSimToWorld.MultiplyVector(parent.m_Velocity + parent.m_AnimatedVelocity);
                 if (travel.sqrMagnitude > 1e-12f)
                 {
                     var simRotation = Quaternion.Inverse(parentSystem.WorldToSimulationRotation());
@@ -2848,6 +2858,7 @@ namespace UnityEngine
                 ? (lanes <= 64 ? stackalloc int[64] : RentUnbatchedSubSlots(lanes, out rentedSubSlots))
                 : Span<int>.Empty;
             int unbatchedCount = 0;
+            var worldBirthVelocity = birthRequests == null ? parentSimToWorld.MultiplyVector(birthVelocity) : Vector3.zero;
             try
             {
                 for (int k = 0; k < lanes; k++)
@@ -2863,7 +2874,7 @@ namespace UnityEngine
                 // A padding lane takes the last particle's age and place.
                 bool padding = k >= used;
                 int lane = padding ? used - 1 : k;
-                var birthOrigin = origin + parentSystem.SimulationToWorld().MultiplyVector(birthVelocity) * (birthSpacing * lane);
+                var birthOrigin = origin + worldBirthVelocity * (birthSpacing * lane);
                 float particleAge = Mathf.Max(0f, preAge - birthSpacing * lane);
                 if (birthRequests != null)
                 {
@@ -2872,7 +2883,7 @@ namespace UnityEngine
                     var request = birthRequests[requestIndex];
                     int local = lane - requestStart;
                     particleAge = Mathf.Max(0f, request.age - request.spacing * local);
-                    birthOrigin = parentSystem.SimulationToWorld().MultiplyPoint3x4(request.position + request.velocity * (request.spacing * local));
+                    birthOrigin = parentSimToWorld.MultiplyPoint3x4(request.position + request.velocity * (request.spacing * local));
                 }
                 m_ShapeSampleDiscarded = padding;
                 bool initialized = InitParticle(ref p, emitter, startNt, false, ref none, k, count, birthOrigin,

@@ -161,6 +161,7 @@ namespace UnityEngine
 
         internal void UpdateModuleLights()
         {
+            if (!m_Lights.enabled && m_ModuleLights.Count == 0) return;
             if (!Compat.RenderingMeasured)
             {
                 UpdateModuleLightsUnmeasured();

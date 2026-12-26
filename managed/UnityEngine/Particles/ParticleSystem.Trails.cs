@@ -12,8 +12,14 @@ namespace UnityEngine
     {
         internal sealed class Trail
         {
-            internal readonly List<Vector3> Points = new List<Vector3>();
-            internal readonly List<float> Times = new List<float>();
+            internal readonly List<Vector3> Points;
+            internal readonly List<float> Times;
+
+            internal Trail(int initialCapacity = 0)
+            {
+                Points = initialCapacity > 0 ? new List<Vector3>(initialCapacity) : new List<Vector3>();
+                Times = initialCapacity > 0 ? new List<float>(initialCapacity) : new List<float>();
+            }
             /// <summary>How long a point lives.</summary>
             internal float Lifetime;
             /// <summary>Where the particle is now (the head; it stays put once the particle died).</summary>
@@ -169,26 +175,66 @@ namespace UnityEngine
         /// <summary>Freed trails kept for reuse, so a birth does not allocate one.</summary>
         readonly Stack<Trail> m_TrailPool = new Stack<Trail>();
 
+        readonly struct TrailHeadContext
+        {
+            internal readonly Matrix4x4 ToWorld;
+            internal readonly bool WorldSpace;
+            internal readonly bool NonUniform;
+            internal readonly bool IsMeshRenderer;
+            internal readonly bool SizeAffectsWidth;
+            internal readonly bool SizeAffectsLifetime;
+            internal readonly bool InheritColor;
+
+            internal TrailHeadContext(ParticleSystem ps)
+            {
+                WorldSpace = ps.m_Trails.worldSpace;
+                ToWorld = WorldSpace ? ps.SimulationToWorld() : Matrix4x4.identity;
+                NonUniform = ps.hasNonUniformParticleSizes;
+                IsMeshRenderer = NonUniform && ps.CullingRenderer is ParticleSystemRenderer pr && pr.renderMode == ParticleSystemRenderMode.Mesh;
+                SizeAffectsWidth = ps.m_Trails.sizeAffectsWidth;
+                SizeAffectsLifetime = ps.m_Trails.sizeAffectsLifetime;
+                InheritColor = ps.m_Trails.inheritParticleColor;
+            }
+        }
+
+        Trail NewTrail(ref Particle p, in TrailHeadContext ctx)
+        {
+            Trail trail;
+            if (m_TrailPool.Count > 0)
+            {
+                trail = m_TrailPool.Pop();
+            }
+            else
+            {
+                int cap = m_TrailStoragePoints > 0 ? Math.Min(NextPowerOfTwo(m_TrailStoragePoints), 64) : 8;
+                trail = new Trail(cap);
+            }
+            SetTrailDraws(ref p, trail);
+            UpdateTrailHead(ref p, trail, in ctx);
+            return trail;
+        }
+
         /// <summary>An empty trail for the particle: its lifetime and draws come from its seed, its
         /// head from where it is.</summary>
         Trail NewTrail(ref Particle p)
         {
-            var trail = m_TrailPool.Count > 0 ? m_TrailPool.Pop() : new Trail();
-            SetTrailDraws(ref p, trail);
-            UpdateTrailHead(ref p, trail);
-            return trail;
+            var ctx = new TrailHeadContext(this);
+            return NewTrail(ref p, in ctx);
         }
 
         /// <summary>Computes a particle's current trail point lifetime from its age, seed, and size
         /// (6000.0.71f1, tests/projects/particletrails).</summary>
-        float CalculateTrailLifetime(ref Particle p)
+        float CalculateTrailLifetime(ref Particle p) =>
+            CalculateTrailLifetime(ref p, m_Trails.sizeAffectsLifetime, hasNonUniformParticleSizes);
+
+        float CalculateTrailLifetime(ref Particle p, bool sizeAffectsLifetime, bool nonUniform)
         {
             float t = Mathf.Clamp(p.m_AgePercent * 0.01f, 0f, 0.99999f);
             float mult = m_Trails.lifetime.Evaluate(t, TrailRandom(p.m_RandomSeed, 0x34bbab1bu));
-            if (m_Trails.sizeAffectsLifetime)
+            if (sizeAffectsLifetime)
             {
                 var size = CurrentSize3D(ref p);
-                mult *= hasNonUniformParticleSizes ? Mathf.Max(size.x, Mathf.Max(size.y, size.z)) : size.x;
+                mult *= nonUniform ? Mathf.Max(size.x, Mathf.Max(size.y, size.z)) : size.x;
             }
             return p.m_InvStartLifetime > 0f ? mult / p.m_InvStartLifetime : mult * p.m_StartLifetime;
         }
@@ -237,16 +283,28 @@ namespace UnityEngine
 
         void UpdateTrailHead(ref Particle p, Trail trail)
         {
-            trail.Head = TrailSpacePoint(p.m_Position);
+            var ctx = new TrailHeadContext(this);
+            UpdateTrailHead(ref p, trail, in ctx);
+        }
+
+        void UpdateTrailHead(ref Particle p, Trail trail, in TrailHeadContext ctx)
+        {
+            trail.Head = ctx.WorldSpace ? ctx.ToWorld.MultiplyPoint3x4(p.m_Position) : p.m_Position;
             trail.HeadTime = (float)m_TrailTime;
-            var size = CurrentSize3D(ref p);
-            float width = size.x;
-            if (hasNonUniformParticleSizes)
-                width = CullingRenderer is ParticleSystemRenderer pr && pr.renderMode == ParticleSystemRenderMode.Mesh
-                    ? Mathf.Pow(size.x * size.y * size.z, 1f / 3f) : Mathf.Sqrt(size.x * size.y);
-            trail.Width = m_Trails.sizeAffectsWidth ? width : 1f;
+            if (ctx.SizeAffectsWidth)
+            {
+                var size = CurrentSize3D(ref p);
+                float width = size.x;
+                if (ctx.NonUniform)
+                    width = ctx.IsMeshRenderer ? Mathf.Pow(size.x * size.y * size.z, 1f / 3f) : Mathf.Sqrt(size.x * size.y);
+                trail.Width = width;
+            }
+            else
+            {
+                trail.Width = 1f;
+            }
             trail.Age01 = p.Age01;
-            Color32 color = m_Trails.inheritParticleColor ? CurrentColor(ref p) : new Color32(255, 255, 255, 255);
+            Color32 color = ctx.InheritColor ? CurrentColor(ref p) : new Color32(255, 255, 255, 255);
             // Lifetime tint adds one to the gradient operand, the reverse of the trail tint.
             trail.Color = TrailTint(TrailColor(m_Trails.colorOverLifetime.Evaluate(p.Age01,
                 TrailRandom(p.m_RandomSeed, 0x591bc05cu))), color);
@@ -270,6 +328,7 @@ namespace UnityEngine
         {
             if (!m_Trails.enabled || m_TrailList.Count == 0) return;
             EnsureTrailStorageForCount();
+            var ctx = new TrailHeadContext(this);
             float stamp = (float)m_TrailTime;
             for (int i = 0; i < m_Count; i++)
             {
@@ -277,7 +336,7 @@ namespace UnityEngine
                 if (p.m_TrailId == 0 || p.m_AgePercent >= 100f) continue;
                 var trail = m_TrailList[p.m_TrailId - 1];
                 if (trail == null || trail.Orphan || trail.Points.Count > 0) continue;
-                UpdateTrailHead(ref p, trail);
+                UpdateTrailHead(ref p, trail, in ctx);
                 trail.Points.Add(trail.BirthPosition ?? trail.Head);
                 trail.Times.Add(stamp);
                 trail.BirthPosition = null;
@@ -295,6 +354,7 @@ namespace UnityEngine
             {
                 if (m_TrailList.Count == 0) return;
                 EnsureTrailStorageForCount();
+                var legacyCtx = new TrailHeadContext(this);
                 float legacyMinDist = Mathf.Max(m_Trails.minVertexDistance, 0f);
                 double legacyNow = m_TrailTime;
                 for (int i = 0; i < m_Count; i++)
@@ -303,7 +363,7 @@ namespace UnityEngine
                     if (p.m_TrailId == 0) continue;
                     var trail = m_TrailList[p.m_TrailId - 1];
                     if (trail == null || trail.Orphan) continue;
-                    UpdateTrailHead(ref p, trail);
+                    UpdateTrailHead(ref p, trail, in legacyCtx);
                     if (p.m_AgePercent >= 100f) continue;
                     int newest = trail.Points.Count - 1;
                     bool stale = newest >= 0 && TrailPointExpired(legacyNow, trail.Times[newest], trail.Lifetime, false);
@@ -351,6 +411,7 @@ namespace UnityEngine
             bool perParticleActive = m_Trails.enabled && m_Trails.mode == ParticleSystemTrailMode.PerParticle;
             if (m_TrailList.Count == 0 && !(perParticleActive && m_Count > 0)) return;
             EnsureTrailStorageForCount();
+            var ctx = new TrailHeadContext(this);
             float minDistance = Mathf.Max(m_Trails.minVertexDistance, 0f);
             float minDistSq = minDistance * minDistance;
             double now = m_TrailTime;
@@ -362,7 +423,7 @@ namespace UnityEngine
                 var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
                 if (trail != null && !trail.Spent && trail.Points.Count > 0)
                 {
-                    float lifetime = CalculateTrailLifetime(ref p);
+                    float lifetime = CalculateTrailLifetime(ref p, ctx.SizeAffectsLifetime, ctx.NonUniform);
                     trail.Lifetime = lifetime;
                     int count = trail.Points.Count;
                     int remove = 0;
@@ -384,12 +445,12 @@ namespace UnityEngine
                 {
                     if (trail == null)
                     {
-                        trail = NewTrail(ref p);
+                        trail = NewTrail(ref p, in ctx);
                         p.m_TrailId = AddTrail(trail) + 1;
                     }
                     if (!trail.Orphan)
                     {
-                        UpdateTrailHead(ref p, trail);
+                        UpdateTrailHead(ref p, trail, in ctx);
                         int newest = trail.Points.Count - 1;
                         if (newest < 0 || (trail.Points[newest] - trail.Head).sqrMagnitude > minDistSq)
                         {
@@ -402,7 +463,7 @@ namespace UnityEngine
                 }
                 else if (trail != null && !trail.Orphan)
                 {
-                    UpdateTrailHead(ref p, trail);
+                    UpdateTrailHead(ref p, trail, in ctx);
                     if (trail.Points.Count > 0)
                         m_TrailStoragePoints = Math.Max(m_TrailStoragePoints, trail.Points.Count);
                 }
@@ -699,23 +760,27 @@ namespace UnityEngine
             if (m_Trails.mode == ParticleSystemTrailMode.PerParticle)
             {
                 int pass = ++m_RenderPass;
+                bool measured = Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured;
+                bool sizeAffectsLifetime = m_Trails.sizeAffectsLifetime;
+                bool nonUniform = hasNonUniformParticleSizes;
                 for (int i = 0; i < m_Count; i++)
                 {
                     int link = m_Particles[i].m_TrailId;
                     var trail = link > 0 && link <= m_TrailList.Count ? m_TrailList[link - 1] : null;
                     if (trail == null || trail.RenderPass == pass) continue;
-                    if (Unbound.Runtime.Compat.ParticleTrailsAndBakeMeasured)
-                        trail.Lifetime = CalculateTrailLifetime(ref m_Particles[i]);
+                    if (measured)
+                        trail.Lifetime = CalculateTrailLifetime(ref m_Particles[i], sizeAffectsLifetime, nonUniform);
                     trail.RenderPass = pass;
                     into.Add(trail);
                 }
                 return;
             }
+            var ribbonCtx = new TrailHeadContext(this);
             int ribbons = Mathf.Max(1, m_Trails.ribbonCount);
             bool attach = m_Trails.attachRibbonsToTransform;
             int minParticles = attach ? 1 : 2;
             Vector3 anchorPoint = attach
-                ? (m_Trails.worldSpace ? transform.position : SimulationToWorld().inverse.MultiplyPoint3x4(transform.position))
+                ? (ribbonCtx.WorldSpace ? transform.position : SimulationToWorld().inverse.MultiplyPoint3x4(transform.position))
                 : Vector3.zero;
             int used = 0;
 
@@ -730,13 +795,13 @@ namespace UnityEngine
                 order.Sort(m_RibbonComparison ??= CompareRibbonAge);
                 if (attach)
                 {
-                    UpdateTrailHead(ref m_Particles[order[0]], trail);
+                    UpdateTrailHead(ref m_Particles[order[0]], trail, in ribbonCtx);
                     trail.Points.Add(anchorPoint); trail.Times.Add((float)m_TrailTime);
                     trail.Widths.Add(trail.Width); trail.Colors.Add(trail.Color);
                 }
                 for (int k = 0; k < order.Count; k++)
                 {
-                    UpdateTrailHead(ref m_Particles[order[k]], trail);
+                    UpdateTrailHead(ref m_Particles[order[k]], trail, in ribbonCtx);
                     trail.Points.Add(trail.Head); trail.Times.Add((float)m_TrailTime);
                     trail.Widths.Add(trail.Width); trail.Colors.Add(trail.Color);
                 }
